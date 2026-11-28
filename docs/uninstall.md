@@ -32,10 +32,12 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
   root (#3307), even while it does not exist yet: roots and stale search
   sessions (also the startup sweep) are emptied around it, a linked folder
   stays a link, a linked journal keeps its target, and a folder that cannot be
-  fully listed keeps every root. Then each journal (`*.json`, any case) is
-  settled on its own, in the folder the path resolved to when a link on the
-  way is gone. A journal is removed only when it equals its note or its
-  export was written to a new file, flushed (`fsync` of the file, of its
+  fully listed keeps every root. Then each journal (`*.json`, any case, and
+  the `.okilum-save-*.prepared`/`.previous`/`.raced` copies an interrupted
+  Windows journal write leaves) is settled on its own, in the folder the path resolved to when a link on the
+  way is gone. A journal is removed only when it equals its note (and has no
+  pending input, such as an Undo back to the saved text) or its export was
+  written to a new file, flushed (`fsync` of the file, of its
   folder and of every folder the export created; one failed folder flush
   keeps every draft) and read back unchanged; removal moves it aside under a
   name unique to this uninstall and compares it again, so a revision a
@@ -43,13 +45,16 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
   unjudged. Every other journal stays: an export that fails (folder not
   writable, full volume, the folder name taken by a file, a name the volume
   refuses, an export folder inside anything uninstall removes, including the
-  macOS post-quit Library folders and Velopack's install folder), a journal
+  macOS post-quit Library folders, Velopack's install folder and its
+  `%TEMP%\velopack_BeFeast.Okilum`), a journal
   the editor itself would not read (unreadable, garbled, or missing `path`,
   `base` or `text`), a journal that is a link. Beside the journals only the
   editor's bookkeeping (`*.lock`, `.tmp*`, `source-history`) is removed;
   folders left only for the drafts go once empty, and the macOS post-quit
-  cleanup never removes a Library folder that holds the state or drafts
-  folder. The user is told which drafts were kept and where: Linux prints
+  cleanup never removes a Library folder that holds the state folder, the
+  drafts folder or a linked journal's target. A drafts folder linked into
+  Velopack's install folder is not supported: Velopack empties that folder
+  after the hook. The user is told which drafts were kept and where: Linux prints
   every one and exits 1; macOS shows a warning before it quits (an
   `osascript` alert when the window is gone); Windows starts the detached
   cleanup before the purge, and once Update.exe has exited it lists the
