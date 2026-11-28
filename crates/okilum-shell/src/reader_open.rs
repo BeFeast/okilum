@@ -1810,8 +1810,14 @@ pub(crate) fn open_reader_window(
     super::reader_ui_state::guard_window_root(&key, cx);
     let (restored_options, frame_key) =
         super::window_state::prepare_slot(window_options(cx), &key, opts.frame_slot, cx);
-    let duplicate = duplicate_options.is_some();
-    let mut options = duplicate_options.unwrap_or(restored_options);
+    // A restored second window of a vault shares the session but keeps its
+    // own saved frame; only New Window cascades from its source.
+    let restoring = opts.frame_slot.is_some();
+    let duplicate = duplicate_options.is_some() && !restoring;
+    let mut options = match duplicate_options {
+        Some(duplicate_options) if !restoring => duplicate_options,
+        _ => restored_options,
+    };
     // The window in front: the one with the keyboard now (the user may
     // have switched while a late window waited), else the restored front.
     let behind = behind

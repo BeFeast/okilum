@@ -127,7 +127,18 @@ pub fn prepare_slot(
         options.show = false;
     }
     let next = *state.next.get(key).unwrap_or(&0);
-    let slot = slot.unwrap_or(next);
+    // A requested slot an open window already holds (a window opened while
+    // restore ran, or an update restart's own opens) is not taken twice:
+    // two windows on one key would save over each other's frame.
+    let open = cx.windows();
+    let taken = |slot: usize| {
+        let wanted = format!("{key}#{slot}");
+        state
+            .windows
+            .iter()
+            .any(|(held, handle)| *held == wanted && open.contains(handle))
+    };
+    let slot = slot.filter(|slot| !taken(*slot)).unwrap_or(next);
     let key_with_slot = format!("{key}#{slot}");
     let saved = crate::reader_ui_state::window_frame(&key_with_slot, cx)
         .or_else(|| state.saved.frames.get(&key_with_slot).cloned())
