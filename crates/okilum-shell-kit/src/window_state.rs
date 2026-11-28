@@ -98,6 +98,11 @@ pub fn prepare(
     let Some(state) = cx.try_global::<State>() else {
         return (options, None);
     };
+    // Shown by `track`/`track_with_restore` once the frame is final and drawn.
+    #[cfg(target_os = "macos")]
+    {
+        options.show = false;
+    }
     let slot = *state.next.get(key).unwrap_or(&0);
     let key_with_slot = format!("{key}#{slot}");
     let saved = crate::reader_ui_state::window_frame(&key_with_slot, cx)
@@ -373,17 +378,38 @@ pub fn track_with_restore(
         });
     }
     #[cfg(target_os = "macos")]
-    if let Some(frame) = crate::reader_ui_state::window_frame(&key, cx)
-        .or_else(|| cx.global::<State>().saved.frames.get(&key).cloned())
-        .or_else(|| crate::reader_ui_state::inherited_window_frame(&key, cx))
-        .filter(|frame| restore && frame.valid())
     {
-        if frame.fullscreen || frame.maximized {
-            cx.global_mut::<State>()
-                .restoring
-                .insert(key.clone(), frame.clone());
+        // `prepare` created this window hidden. Frame and zoom are applied
+        // before it is ordered in: a visible window showed GPUI's black
+        // background, then animated `zoom:` on the main thread (~350 ms per
+        // restored window on an M4).
+        let hidden = !macos::is_visible(window);
+        if hidden {
+            use gpui_component::ActiveTheme as _;
+            macos::prime(window, cx.theme().background.into());
         }
-        macos::restore(&frame, window, cx);
+        let frame = crate::reader_ui_state::window_frame(&key, cx)
+            .or_else(|| cx.global::<State>().saved.frames.get(&key).cloned())
+            .or_else(|| crate::reader_ui_state::inherited_window_frame(&key, cx))
+            .filter(|frame| restore && frame.valid());
+        // AppKit enters full screen only from a visible window.
+        let fullscreen = frame.as_ref().is_some_and(|frame| frame.fullscreen);
+        if hidden && fullscreen {
+            macos::order_front(window);
+        }
+        if let Some(frame) = frame {
+            if frame.fullscreen || frame.maximized {
+                cx.global_mut::<State>()
+                    .restoring
+                    .insert(key.clone(), frame.clone());
+            }
+            macos::restore(&frame, window, cx);
+        }
+        if hidden && !fullscreen {
+            // Deferred past `open_window`'s first draw: the window appears
+            // with its content at its final frame.
+            window.defer(cx, |window, _| window.activate_window());
+        }
     }
     record(&key, window, cx);
     root.update(cx, |_, cx| {

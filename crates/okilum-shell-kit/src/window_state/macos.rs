@@ -112,7 +112,7 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{restore, snapshot};
+pub(super) use native::{is_visible, order_front, prime, restore, snapshot};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -185,6 +185,44 @@ mod native {
                 f32::from(bounds.size.height) as f64,
             ),
         )
+    }
+
+    /// Whether AppKit has ordered the window in.
+    pub(crate) fn is_visible(window: &Window) -> bool {
+        // SAFETY: UI-thread message to the live NSWindow; BOOL return.
+        with_window(window, |native| unsafe {
+            let visible: Bool = msg_send![native, isVisible];
+            visible.as_bool()
+        })
+        .unwrap_or(true)
+    }
+
+    /// Before a hidden window is ordered in: the theme background behind its
+    /// first frame instead of GPUI's opaque black, and no open animation.
+    pub(crate) fn prime(window: &Window, background: gpui::Rgba) {
+        // SAFETY: UI-thread messages to the live NSWindow. The autoreleased
+        // NSColor is retained by the window before this call returns.
+        let _ = with_window(window, |native| unsafe {
+            let color: *mut AnyObject = msg_send![
+                objc2::class!(NSColor),
+                colorWithSRGBRed: background.r as f64,
+                green: background.g as f64,
+                blue: background.b as f64,
+                alpha: 1.0_f64
+            ];
+            if let Some(color) = color.as_ref() {
+                let _: () = msg_send![native, setBackgroundColor: color];
+            }
+            // NSWindowAnimationBehaviorNone.
+            let _: () = msg_send![native, setAnimationBehavior: 2_isize];
+        });
+    }
+
+    pub(crate) fn order_front(window: &Window) {
+        // SAFETY: UI-thread message to the live NSWindow.
+        let _ = with_window(window, |native| unsafe {
+            let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        });
     }
 
     pub(crate) fn snapshot(window: &Window, cx: &App) -> Option<Frame> {
