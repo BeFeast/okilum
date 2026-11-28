@@ -28,7 +28,17 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
 - **Unsaved drafts:** `<state>/editor-drafts/*.json` whose `text` differs from the
   file on disk, or whose file is gone, are exported to
   `Documents/Okilum unsaved drafts/` before the state is removed. Drafts equal to
-  the saved file are dropped.
+  the saved file are dropped. A journal is removed only when it equals its
+  note or its export was written to a new file, flushed (`fsync` of the file
+  and its folder) and read back unchanged (#3307). Every other journal stays
+  in `<state>/editor-drafts/`, and the purge empties its root around it: an
+  export that fails (folder not writable, full volume, the folder name taken by
+  a file, a name the volume refuses), a journal that cannot be read or parsed,
+  or one without its `text` or note path. A drafts folder that cannot be listed
+  stays whole, and a symlinked root holding a kept journal is left as it is.
+  The user is told which drafts were kept and where: Linux prints them and
+  exits 1, macOS shows a warning before it quits, and Windows shows a message
+  box once the uninstall has finished (the detached cleanup shows it).
 - **Inside vaults:** `.okilum-save-*` / `.okilum-create-*` transient files may
   remain after a crash. They are part of the vault and are never deleted
   automatically.
