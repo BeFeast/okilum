@@ -187,6 +187,24 @@ pub fn prepare(
     (options, Some(key_with_slot))
 }
 
+/// Session restore opens windows out of their recorded order (the front one
+/// first). The next `prepare` for `key` takes `slot`, the slot the window had
+/// when its frame was saved, so windows of one folder do not swap geometry.
+pub fn assign_slot(key: &str, slot: usize, cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().next.insert(key.into(), slot);
+    }
+}
+
+/// After a restore: later windows of `key` start at `floor` or above, so they
+/// never take a restored window's slot.
+pub fn raise_slot_floor(key: &str, floor: usize, cx: &mut App) {
+    if cx.has_global::<State>() {
+        let next = cx.global_mut::<State>().next.entry(key.into()).or_insert(0);
+        *next = (*next).max(floor);
+    }
+}
+
 /// A new window with no saved frame (#1007): the preferred size, shrunk to the
 /// primary display's visible area and centred in it. `Bounds::centered` uses
 /// the full display, so a 1500-px window on a 1280-px screen started at -110.
@@ -362,12 +380,10 @@ pub fn record_window(window: &Window, cx: &mut App) {
 /// its first frame is drawn and its saved frame applied. Synchronous, so a
 /// window the caller opens next stays in front and keeps the keyboard.
 pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    // Also when already visible (a full-screen frame is ordered in before it
+    // is restored): the window the user opened takes the keyboard.
     #[cfg(target_os = "macos")]
-    let _ = handle.update(cx, |_, window, _| {
-        if !macos::is_visible(window) {
-            macos::order_front(window);
-        }
-    });
+    let _ = handle.update(cx, |_, window, _| macos::order_front(window));
     #[cfg(not(target_os = "macos"))]
     let _ = (handle, cx);
 }
@@ -450,7 +466,10 @@ pub fn track_with_restore(
         // AppKit enters full screen only from a visible window.
         let fullscreen = frame.as_ref().is_some_and(|frame| frame.fullscreen);
         if hidden && fullscreen {
-            macos::order_front(window);
+            // Visible, but not key or in front of a window that has the
+            // keyboard: a window restored behind the front one stays behind.
+            // `reveal` makes a window the user opened key afterwards.
+            macos::order_front_regardless(window);
         }
         if let Some(frame) = frame {
             if frame.fullscreen || frame.maximized {

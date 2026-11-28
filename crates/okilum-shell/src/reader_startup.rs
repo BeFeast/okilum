@@ -529,6 +529,21 @@ fn restore_order<T>(mut windows: Vec<T>) -> Vec<T> {
     windows
 }
 
+/// Each recorded window's frame slot: windows of one folder share a frame key
+/// and took slots in their recorded order when their frames were saved.
+fn recorded_slots(windows: &[(super::reader_open_windows::Window, bool)]) -> Vec<usize> {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(index, ((root, _), _))| {
+            windows[..index]
+                .iter()
+                .filter(|((other, _), _)| other == root)
+                .count()
+        })
+        .collect()
+}
+
 fn restore_session_windows(
     windows: Vec<(super::reader_open_windows::Window, bool)>,
     base: Opts,
@@ -555,7 +570,14 @@ fn restore_session_windows_with_first(
         // only once the vault is prepared: seconds on a large vault. They
         // open behind the front window when it does and hold nothing back.
         let mut sharing = Vec::new();
-        for ((root, note), single_file) in restore_order(windows) {
+        // Windows restored behind the front one.
+        let mut behind: Vec<AnyWindowHandle> = Vec::new();
+        let slots = recorded_slots(&windows);
+        let count = windows.len();
+        let mut slot_floors: Vec<(String, usize)> = Vec::new();
+        for (((root, note), single_file), slot) in
+            restore_order(windows).into_iter().zip(restore_order(slots))
+        {
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -608,6 +630,9 @@ fn restore_session_windows_with_first(
                     continue;
                 }
             };
+            let key = super::window_state::reader_key(&opts);
+            cx.update(|cx| super::window_state::assign_slot(&key, slot, cx));
+            slot_floors.push((key, count));
             let handle = match cx
                 .update(|cx| reader_open::open_reader_window(opts, None, None, front, cx))
             {
@@ -623,6 +648,9 @@ fn restore_session_windows_with_first(
             // note, so restored windows never prepare at once. The front
             // window waits for the frame that shows its note.
             let painted = front.is_none();
+            if !painted {
+                behind.push(handle);
+            }
             front.get_or_insert(handle);
             for _ in 0..RESTORE_PATIENCE.as_millis() / 50 {
                 if cx.update(|cx| settled(handle, painted, cx)) {
@@ -633,11 +661,20 @@ fn restore_session_windows_with_first(
                     .await;
             }
         }
+        cx.update(|cx| {
+            for (key, floor) in &slot_floors {
+                super::window_state::raise_slot_floor(key, *floor, cx);
+            }
+        });
         if let Some(front) = front.filter(|_| !sharing.is_empty() || opened > 1) {
             // The front window keeps the keyboard on platforms that give it to
-            // each new window.
+            // each new window: only when a window restored behind it took it.
+            // A window or app the user switched to meanwhile keeps it.
             cx.update(|cx| {
-                if cx.active_window() != Some(front) {
+                if cx
+                    .active_window()
+                    .is_some_and(|active| active != front && behind.contains(&active))
+                {
                     let _ = front.update(cx, |_, window, _| window.activate_window());
                 }
             });
@@ -1304,6 +1341,38 @@ mod tests {
     use super::*;
     // `gpui::*` brings its own `test`, which `#[gpui::test]` expands into.
     use ::core::prelude::v1::test;
+
+    /// Restore opens the front window first, but every window keeps the
+    /// frame slot it had in recorded order, so a vault window and a
+    /// single-file window of the same folder never swap geometry.
+    #[test]
+    fn restored_windows_keep_their_recorded_frame_slots() {
+        let vault = PathBuf::from("/v");
+        let other = PathBuf::from("/o");
+        let windows = vec![
+            ((vault.clone(), Some("A.md".to_owned())), false),
+            ((other.clone(), None), false),
+            ((vault.clone(), Some("B.md".to_owned())), true),
+            ((vault.clone(), Some("C.md".to_owned())), true),
+        ];
+        let slots = recorded_slots(&windows);
+        assert_eq!(slots, [0, 0, 1, 2]);
+        let order: Vec<_> = restore_order(windows)
+            .into_iter()
+            .map(|((_, note), _)| note)
+            .zip(restore_order(slots))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (Some("C.md".to_owned()), 2),
+                (Some("A.md".to_owned()), 0),
+                (None, 0),
+                (Some("B.md".to_owned()), 1),
+            ],
+            "the front window opens first and still takes its own slot"
+        );
+    }
 
     #[test]
     fn session_restore_uses_the_start_note_only_for_vault_windows_in_saved_now_mode() {

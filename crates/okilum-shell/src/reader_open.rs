@@ -1888,28 +1888,40 @@ pub(crate) fn open_reader_window(
 fn new_window(cx: &mut App) {
     let active = cx.active_window();
     let open = cx.windows();
-    // The front vault window, else the most recent one: with a single-file
-    // window in front, New Window opens another window of that vault
-    // instead of doing nothing.
+    // The front vault window. With a single-file window in front, New Window
+    // opens another window of the vault that holds its file, else of the
+    // most recent vault window, instead of doing nothing.
+    let readers = readers(cx);
+    // Single-file Readers are not registered; read the front one's folder
+    // from its window.
+    let front_folder = active
+        .and_then(|window| window.downcast::<Root>())
+        .and_then(|root| root.read(cx).ok())
+        .and_then(|root| root.view().clone().downcast::<super::Reader>().ok())
+        .map(|reader| reader.read(cx))
+        .filter(|reader| reader.single_file)
+        .map(|reader| reader.vault_root.clone());
     let mut front = None;
+    let mut holding = None;
     let mut recent = None;
-    if let Some(readers) = cx.try_global::<Readers>() {
-        for (weak, _) in readers.0.iter().rev() {
-            let Some(reader) = weak.upgrade() else {
-                continue;
-            };
-            let reader = reader.read(cx);
-            if reader.single_file || !open.contains(&reader.reader_window) {
-                continue;
-            }
-            if Some(reader.reader_window) == active {
-                front = Some(weak.clone());
-                break;
-            }
-            recent.get_or_insert_with(|| weak.clone());
+    for entity in readers.iter().rev() {
+        let reader = entity.read(cx);
+        if reader.single_file || !open.contains(&reader.reader_window) {
+            continue;
         }
+        if Some(reader.reader_window) == active {
+            front = Some(entity.downgrade());
+            break;
+        }
+        if front_folder
+            .as_ref()
+            .is_some_and(|folder| folder.starts_with(&reader.vault_root))
+        {
+            holding.get_or_insert_with(|| entity.downgrade());
+        }
+        recent.get_or_insert_with(|| entity.downgrade());
     }
-    let Some(source) = front.or(recent) else {
+    let Some(source) = front.or(holding).or(recent) else {
         return;
     };
     duplicate_window(source, None, cx).detach();
@@ -3873,10 +3885,14 @@ mod entry_tests {
         });
         cx.run_until_parked();
         let loose = cx.update(|cx| {
-            readers(cx)
+            let vault: Vec<_> = readers(cx)
                 .into_iter()
-                .find(|reader| reader.read(cx).single_file)
+                .filter(|reader| !reader.read(cx).single_file)
                 .map(|reader| reader.read(cx).reader_window)
+                .collect();
+            cx.windows()
+                .into_iter()
+                .find(|window| !vault.contains(window))
                 .unwrap()
         });
         cx.update(|cx| {
