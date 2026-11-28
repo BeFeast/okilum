@@ -2703,7 +2703,7 @@ mod tests {
     #[test]
     fn windows_hook_keeps_an_unexported_draft_and_reports_it() {
         let fixture = tempfile::tempdir().unwrap();
-        let mut host = FakeHost::new(fixture.path());
+        let host = FakeHost::new(fixture.path());
         let journal = host.state.join("editor-drafts/k.json");
         let text = serde_json::json!({
             "path": fixture.path().join("O’Brien.md"), "base": "", "text": "only"
@@ -2726,8 +2726,8 @@ mod tests {
         );
         assert_eq!(*host.notice.borrow(), None, "the cleanup lists them");
         // The cleanup cannot start: the hook shows the notice.
+        let mut host = FakeHost::new(fixture.path());
         host.armed = false;
-        host.notice.borrow_mut().take();
         let report = windows_hook(&host).unwrap();
         assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
         let notice = host.notice.borrow().clone().unwrap();
@@ -3852,8 +3852,10 @@ mod tests {
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/main.rs", 1),
         // Roots, crash dumps, the Velopack log folder, the Linux sync units,
-        // the drafts export and the macOS home (all in the inventory).
-        ("crates/okilum-shell/src/app_footprint.rs", 11),
+        // the drafts export, the macOS home, and the places removed after the
+        // purge that exports must avoid (macOS Library, Velopack's install
+        // folder; all in the inventory).
+        ("crates/okilum-shell/src/app_footprint.rs", 13),
         // The macOS terminal command is removed separately as an owned file.
         ("crates/okilum-shell-kit/src/macos_cli/mod.rs", 1),
         // Suggests ~/Downloads in the export dialog: the user picks the target.
