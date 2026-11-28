@@ -411,10 +411,10 @@ fn restorable_windows(
         .collect()
 }
 
-/// Reopen every recorded vault window, one after another so the window that
-/// was in front (recorded last) is in front again (#1325), each on the note
-/// it showed (#1375). A vault that is gone or unreadable is skipped and named
-/// in a notice; the others open. Resolves to whether any window opened.
+/// Reopen every recorded vault window, each on the note it showed (#1375),
+/// with the window that was in front (recorded last) in front again (#1325).
+/// A vault that is gone or unreadable is skipped and named in a notice; the
+/// others open. Resolves to whether any window opened.
 pub(crate) fn restore_windows(
     windows: Vec<super::reader_open_windows::Window>,
     base: Opts,
@@ -428,6 +428,15 @@ pub(crate) fn restore_windows(
     )
 }
 
+/// The order windows reopen in: the front one (recorded last) first, then the
+/// others in their recorded order.
+fn restore_order<T>(mut windows: Vec<T>) -> Vec<T> {
+    if let Some(front) = windows.pop() {
+        windows.insert(0, front);
+    }
+    windows
+}
+
 fn restore_session_windows(
     windows: Vec<(super::reader_open_windows::Window, bool)>,
     base: Opts,
@@ -436,7 +445,16 @@ fn restore_session_windows(
     cx.spawn(async move |cx| {
         let mut opened = 0;
         let mut skipped = Vec::new();
-        for ((root, note), single_file) in windows {
+        // The front window opens first and alone: its note is on screen as
+        // early as a lone window's, and nothing opened later takes the front
+        // or the keyboard from it. The others open behind it once its note
+        // has been painted, so they never delay that first paint.
+        let mut front: Option<AnyWindowHandle> = None;
+        // Second windows of a vault share its session (#1335), which exists
+        // only once the vault is prepared: seconds on a large vault. They
+        // open behind the front window when it does and hold nothing back.
+        let mut sharing = Vec::new();
+        for ((root, note), single_file) in restore_order(windows) {
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -446,13 +464,21 @@ fn restore_session_windows(
                     .then(|| reader_open::reader_of(&root, cx))
                     .flatten()
             }) {
-                let duplicating =
-                    cx.update(|cx| reader_open::duplicate_window(source, note.clone(), cx));
-                // It waits for the vault to load; one that is still loading
-                // does not hold back the vaults after it.
+                let duplicating = cx.update(|cx| {
+                    reader_open::duplicate_window_behind(source, note.clone(), front, cx)
+                });
+                if front.is_some() {
+                    sharing.push(duplicating);
+                    continue;
+                }
+                // Only an update restart into an already open vault gets
+                // here: that window is the front one.
                 let patience = cx.background_executor().timer(RESTORE_PATIENCE);
                 match futures::future::select(duplicating, patience).await {
-                    futures::future::Either::Left((true, _)) => opened += 1,
+                    futures::future::Either::Left((true, _)) => {
+                        opened += 1;
+                        front = cx.update(|cx| cx.active_window());
+                    }
                     futures::future::Either::Left((false, _)) => {}
                     futures::future::Either::Right((_, duplicating)) => duplicating.detach(),
                 }
@@ -466,35 +492,54 @@ fn restore_session_windows(
                 ..base.clone()
             };
             let resolving = cx.update(|cx| reader_open::resolve(opts, cx));
-            match resolving.await {
-                Ok(opts) => {
-                    if single_file {
-                        if let Err(error) =
-                            cx.update(|cx| reader_open::create_window(opts, None, None, cx))
-                        {
-                            diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
-                            skipped.push(root);
-                            continue;
-                        }
-                    } else {
-                        cx.update(|cx| reader_open::finish_open(Ok(opts), cx));
-                    }
-                    opened += 1;
-                    // One window at a time: the next opens once this one has
-                    // its note, so restored windows never prepare at once.
-                    for _ in 0..RESTORE_PATIENCE.as_millis() / 50 {
-                        if cx.update(|cx| settled(&root, cx)) {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(50))
-                            .await;
-                    }
-                }
+            let opts = match resolving.await {
+                Ok(opts) => opts,
                 Err(error) => {
                     diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                     skipped.push(root);
+                    continue;
                 }
+            };
+            let handle = match cx
+                .update(|cx| reader_open::open_reader_window(opts, None, None, front, cx))
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                    skipped.push(root);
+                    continue;
+                }
+            };
+            opened += 1;
+            // One window at a time: the next opens once this one has its
+            // note, so restored windows never prepare at once. The front
+            // window waits for the frame that shows its note.
+            let painted = front.is_none();
+            front.get_or_insert(handle);
+            for _ in 0..RESTORE_PATIENCE.as_millis() / 50 {
+                if cx.update(|cx| settled(handle, painted, cx)) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+            }
+        }
+        if let Some(front) = front.filter(|_| !sharing.is_empty() || opened > 1) {
+            // The front window keeps the keyboard on platforms that give it to
+            // each new window.
+            cx.update(|cx| {
+                if cx.active_window() != Some(front) {
+                    let _ = front.update(cx, |_, window, _| window.activate_window());
+                }
+            });
+        }
+        for duplicating in sharing {
+            let patience = cx.background_executor().timer(RESTORE_PATIENCE);
+            match futures::future::select(duplicating, patience).await {
+                futures::future::Either::Left((true, _)) => opened += 1,
+                futures::future::Either::Left((false, _)) => {}
+                futures::future::Either::Right((_, duplicating)) => duplicating.detach(),
             }
         }
         if opened > 0 && !skipped.is_empty() {
@@ -507,13 +552,31 @@ fn restore_session_windows(
 /// How long a restored window may take to show its note before the next opens.
 const RESTORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The window of this vault shows its note, or its preparation has ended.
-fn settled(root: &std::path::Path, cx: &App) -> bool {
-    reader_open::readers(cx).iter().any(|reader| {
-        let reader = reader.read(cx);
-        reader.vault_root == root
-            && (reader.document_ready() || reader.loading.as_ref().is_some_and(|l| !l.active))
-    })
+/// The Reader shown in this window.
+fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
+    let root = handle.downcast::<Root>()?;
+    root.read(cx)
+        .ok()?
+        .view()
+        .clone()
+        .downcast::<super::Reader>()
+        .ok()
+}
+
+/// The window shows its note (`painted`: in a drawn frame), or its
+/// preparation has ended without one.
+fn settled(handle: AnyWindowHandle, painted: bool, cx: &App) -> bool {
+    let Some(reader) = reader_in(handle, cx) else {
+        // Closed, or not a Reader: nothing to wait for.
+        return true;
+    };
+    let reader = reader.read(cx);
+    let ended = reader.loading.as_ref().is_some_and(|load| !load.active);
+    if painted {
+        reader.document_painted || (ended && !reader.document_ready())
+    } else {
+        reader.document_ready() || ended
+    }
 }
 
 /// A quiet notice in the front window naming the vaults that did not reopen.
@@ -1216,7 +1279,7 @@ mod tests {
         cx.update(|cx| {
             let readers = reader_open::readers(cx);
             assert_eq!(readers.len(), 2);
-            let modes: Vec<_> = readers
+            let mut modes: Vec<_> = readers
                 .iter()
                 .map(|reader| {
                     let reader = reader.read(cx);
@@ -1224,7 +1287,10 @@ mod tests {
                     reader.single_file
                 })
                 .collect();
-            assert_eq!(modes, vec![false, true]);
+            // The quick viewer was in front: it opens first.
+            assert_eq!(modes, vec![true, false]);
+            modes.sort();
+            assert_eq!(modes, vec![false, true], "one window in each mode");
         });
     }
 
