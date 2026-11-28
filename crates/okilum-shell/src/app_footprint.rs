@@ -424,10 +424,10 @@ fn export_refused(export: &Path, plan: &Plan, sessions: &[PathBuf]) -> Option<St
 fn settle_drafts(folder: &Path, export: &Path, refused: Option<&str>, report: &mut Report) {
     const ROUNDS: usize = 5;
     let mut skip = BTreeSet::new();
-    let mut keep = |report: &mut Report, skip: &mut BTreeSet<PathBuf>, kept: KeptDraft| {
+    fn keep(report: &mut Report, skip: &mut BTreeSet<PathBuf>, kept: KeptDraft) {
         skip.insert(kept.source.clone());
         report.kept_drafts.push(kept);
-    };
+    }
     for _ in 0..ROUNDS {
         let entries = match std::fs::read_dir(folder) {
             Ok(entries) => entries,
@@ -529,10 +529,11 @@ enum Settled {
 }
 
 #[cfg(test)]
+type ClaimHook = Box<dyn FnMut(&Path)>;
+#[cfg(test)]
 thread_local! {
     /// Runs just before a judged journal is moved aside (a racing writer).
-    static BEFORE_CLAIM: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
-        std::cell::RefCell::new(None);
+    static BEFORE_CLAIM: std::cell::RefCell<Option<ClaimHook>> = std::cell::RefCell::new(None);
 }
 
 fn settle_journal(
