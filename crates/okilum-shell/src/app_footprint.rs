@@ -572,8 +572,8 @@ fn settle_drafts(
                     .any(|kept| resolve_final(&path).is_ok_and(|p| inside(kept, &p, IGNORE_CASE)));
                 if editor_bookkeeping(&entry.file_name()) && !holds {
                     match remove_entry(&path, kind.as_ref().ok()) {
-                        Ok(()) => report.removed.push(path),
-                        Err(error) => report.failed.push((path, error.to_string())),
+                        Ok(()) => report.removed.push(path.clone()),
+                        Err(error) => report.failed.push((path.clone(), error.to_string())),
                     }
                 }
                 skip.insert(path);
