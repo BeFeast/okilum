@@ -655,6 +655,9 @@ struct Reader {
     /// The document's parse state as last seen; see `content_changed`.
     content_status: Option<bool>,
     shared_session: Option<reader_session::Shared>,
+    /// A frame with the document in it has been painted: a restore opens the
+    /// windows behind the front one only after this (see `reader_startup`).
+    document_painted: bool,
     shared_version: u64,
     shared_service_version: u64,
     /// When the current note was requested, for the `note_open_*` phases (#1003).

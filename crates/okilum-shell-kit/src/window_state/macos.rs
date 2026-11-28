@@ -123,7 +123,8 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) use native::{
-    is_visible, order_front, order_front_regardless, prime, restore, snapshot,
+    is_visible, order_behind, order_front, order_front_regardless, prime, restore, snapshot,
+    window_number,
 };
 
 #[cfg(target_os = "macos")]
@@ -252,6 +253,40 @@ mod native {
                 // NSWindowBelow the current key window.
                 let number: isize = msg_send![&*key, windowNumber];
                 let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+            }
+        });
+    }
+
+    /// AppKit's window number, for ordering another window relative to it.
+    pub(crate) fn window_number(window: &Window) -> Option<isize> {
+        // SAFETY: UI-thread message to the live NSWindow; NSInteger return.
+        with_window(window, |native| unsafe { msg_send![native, windowNumber] })
+    }
+
+    /// Visible and never key: just below the window that has the keyboard,
+    /// else below `front`, else at the back. A restored window opened after
+    /// the front one stays behind it, even when the app is not active.
+    pub(crate) fn order_behind(window: &Window, front: Option<isize>) {
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication.
+        let _ = with_window(window, |native| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let key: *mut AnyObject = match app.as_ref() {
+                Some(app) => msg_send![app, keyWindow],
+                None => std::ptr::null_mut(),
+            };
+            let own: isize = msg_send![native, windowNumber];
+            let key = key
+                .as_ref()
+                .map(|key| -> isize { msg_send![key, windowNumber] })
+                .filter(|number| *number != own);
+            match key.or(front).filter(|number| *number != own) {
+                // NSWindowBelow.
+                Some(number) => {
+                    let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+                }
+                None => {
+                    let _: () = msg_send![native, orderBack: std::ptr::null::<AnyObject>()];
+                }
             }
         });
     }

@@ -372,6 +372,29 @@ pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
     let _ = (handle, cx);
 }
 
+/// `reveal` for a window that opens behind `front` (a restored window after
+/// the one that was in front): shown without taking key status or the front.
+/// Platforms without a z-order request give the keyboard back to `front`.
+pub fn reveal_behind(handle: gpui::AnyWindowHandle, front: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let number = front
+            .update(cx, |_, window, _| macos::window_number(window))
+            .ok()
+            .flatten();
+        let _ = handle.update(cx, |_, window, _| {
+            if !macos::is_visible(window) {
+                macos::order_behind(window, number);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = handle;
+        let _ = front.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
 pub fn track(root: &Entity<Root>, key: Option<String>, window: &mut Window, cx: &mut App) {
     track_with_restore(root, key, true, window, cx);
 }

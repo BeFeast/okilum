@@ -1970,6 +1970,7 @@ impl Reader {
                                     if this.perf_probe.is_some() {
                                         this.drive_perf_probe(document_ready, window, cx);
                                     }
+                                    this.document_painted |= document_ready;
                                 });
                                 let drag_view = view.clone();
                                 window.on_mouse_event(

@@ -1791,13 +1791,40 @@ pub(crate) fn create_window(
     duplicate_options: Option<WindowOptions>,
     cx: &mut App,
 ) -> Result<()> {
+    open_reader_window(opts, shared, duplicate_options, None, cx).map(drop)
+}
+
+/// `create_window`, returning the new window. With `behind`, the window is a
+/// restored one opened after the front window: it is shown behind that
+/// window and does not take the keyboard from it.
+pub(crate) fn open_reader_window(
+    opts: super::Opts,
+    shared: Option<super::reader_session::Shared>,
+    duplicate_options: Option<WindowOptions>,
+    behind: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle> {
     let _phase = super::reader_diagnostics::phase(cx, "native_window_open");
     let _key_phase = super::reader_diagnostics::phase(cx, "window_key_and_geometry");
     let key = super::window_state::reader_key(&opts);
     super::reader_ui_state::guard_window_root(&key, cx);
     let (restored_options, frame_key) = super::window_state::prepare(window_options(cx), &key, cx);
     let duplicate = duplicate_options.is_some();
-    let options = duplicate_options.unwrap_or(restored_options);
+    let mut options = duplicate_options.unwrap_or(restored_options);
+    // The window in front: the one with the keyboard now (the user may
+    // have switched while a late window waited), else the restored front.
+    let behind = behind
+        .map(|front| cx.active_window().unwrap_or(front))
+        .filter(|front| cx.windows().contains(front));
+    if behind.is_some() {
+        options.focus = false;
+        // A duplicate's options are not `prepare`d: without this AppKit
+        // would order it in front as it is created (`reveal_behind` shows it).
+        #[cfg(target_os = "macos")]
+        {
+            options.show = false;
+        }
+    }
     drop(_key_phase);
     // `open_window` creates the platform window and its renderer, then runs the
     // closure, then draws once. Each step reports its own phase, so the first
@@ -1846,10 +1873,16 @@ pub(crate) fn create_window(
         root
     });
     drop(first_draw);
-    super::window_state::reveal(opened?.into(), cx);
+    let handle: AnyWindowHandle = opened?.into();
     super::reader_startup::supersede(cx);
-    cx.activate(true);
-    Ok(())
+    match behind {
+        Some(front) => super::window_state::reveal_behind(handle, front, cx),
+        None => {
+            super::window_state::reveal(handle, cx);
+            cx.activate(true);
+        }
+    }
+    Ok(handle)
 }
 
 fn new_window(cx: &mut App) {
@@ -1889,6 +1922,19 @@ pub(crate) fn duplicate_window(
     note: Option<String>,
     cx: &mut App,
 ) -> Task<bool> {
+    duplicate_window_behind(source, note, None, cx)
+}
+
+/// `duplicate_window` for a restored window opened behind `behind`
+/// (`open_reader_window`). The source shares its session only once its vault
+/// is prepared and its incremental baseline is built (`share_session`), which
+/// on a large vault is seconds after its note is shown.
+pub(crate) fn duplicate_window_behind(
+    source: WeakEntity<super::Reader>,
+    note: Option<String>,
+    behind: Option<AnyWindowHandle>,
+    cx: &mut App,
+) -> Task<bool> {
     cx.spawn(async move |cx| loop {
         let outcome = source.update(cx, |reader, cx| {
             reader.record_ui_state(true, cx);
@@ -1921,8 +1967,8 @@ pub(crate) fn duplicate_window(
                         super::window_state::duplicate_options(window_options(cx), window, cx)
                     });
                     let Ok(options) = options else { return false };
-                    match create_window(opts, Some(session), Some(options), cx) {
-                        Ok(()) => true,
+                    match open_reader_window(opts, Some(session), Some(options), behind, cx) {
+                        Ok(_) => true,
                         Err(error) => {
                             show_error(error, cx);
                             false
@@ -4749,6 +4795,136 @@ mod entry_tests {
             "Amber's second window opens once Amber is ready"
         );
         drop(restoring);
+    }
+
+    /// The window that was in front opens first and stays in front: on the
+    /// M4 a second window of the open vault came up ~6 s into the launch, once
+    /// the vault could share its session, and took the front from the window
+    /// shown until then. Here Front.md (recorded last) is that second window.
+    /// It must open first and keep the keyboard; the others open behind it
+    /// after its note is painted, and Older.md, which has to share Front's
+    /// session (#1335), does not hold back the single-file window.
+    #[gpui::test]
+    fn restore_opens_the_front_window_first_and_keeps_it_in_front(cx: &mut TestAppContext) {
+        use super::super::{reader_history::TestSessionDirectory, reader_startup, Opts};
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root = fixture.path().join("Amber");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        for note in ["Older", "Loose", "Front"] {
+            std::fs::write(root.join(format!("{note}.md")), format!("# {note}\n")).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::to_vec(&serde_json::json!({"version": 1,
+                "roots": [&root, &root, &root],
+                "notes": ["Older.md", "Loose.md", "Front.md"],
+                "single_file": [false, true, false]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let base = Opts {
+            session_directory: Some(state.clone()),
+            index_dir: Some(fixture.path().join("index")),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            crate::test_init(cx);
+            install(cx);
+            cx.set_global(TestSessionDirectory(state.clone()));
+            super::super::reader_open_windows::install(state.clone(), cx);
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            reader_startup::launch(base.clone(), cx);
+        });
+        let shown = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| {
+                        let reader = readers(cx)
+                            .into_iter()
+                            .find(|reader| reader.read(cx).reader_window == handle)?;
+                        let reader = reader.read(cx);
+                        Some((reader.pane.current_rel.clone(), reader.single_file))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        // The front window alone, its note painted, before any other opens.
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1, "{:?}", shown(cx));
+        assert_eq!(shown(cx), vec![("Front.md".to_string(), false)]);
+        let front = cx.update(|cx| reader_of(&root, cx)).unwrap();
+        let front_window = cx.update(|cx| front.upgrade().unwrap().read(cx).reader_window);
+        cx.update(|cx| {
+            let front = front.upgrade().unwrap();
+            let reader = front.read(cx);
+            assert!(reader.document_painted, "Front.md is painted first");
+            assert!(reader.shared_session.is_none());
+        });
+        // Its vault is not ready to share a session yet (on the M4: seconds).
+        front
+            .update(cx, |reader, _| reader.incremental_initializing = true)
+            .unwrap();
+        for _ in 0..30 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            shown(cx),
+            vec![
+                ("Front.md".to_string(), false),
+                ("Loose.md".to_string(), true)
+            ],
+            "the single-file window opens while Older.md waits for the session"
+        );
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(front_window));
+        front
+            .update(cx, |reader, _| reader.incremental_initializing = false)
+            .unwrap();
+        for _ in 0..30 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            shown(cx),
+            vec![
+                ("Front.md".to_string(), false),
+                ("Loose.md".to_string(), true),
+                ("Older.md".to_string(), false),
+            ],
+            "every window is back on its note (#1375)"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(front_window),
+            "the late window did not take the front (#1325)"
+        );
+        cx.update(|cx| {
+            let vault_windows: Vec<_> = readers(cx)
+                .into_iter()
+                .filter(|reader| !reader.read(cx).single_file)
+                .collect();
+            assert_eq!(vault_windows.len(), 2);
+            let sessions: Vec<_> = vault_windows
+                .iter()
+                .map(|reader| reader.read(cx).shared_session.clone().unwrap())
+                .collect();
+            assert!(
+                std::sync::Arc::ptr_eq(&sessions[0], &sessions[1]),
+                "one vault preparation, shared by both windows (#1335)"
+            );
+        });
+        cx.update(super::super::reader_open_windows::quit);
+        assert_eq!(
+            super::super::reader_open_windows::load_windows(&state).last(),
+            Some(&(root.clone(), Some("Front.md".to_string()))),
+            "Front.md is still recorded as the front window"
+        );
     }
 
     /// #1049: a link to a vault name that two known vaults share opens a
