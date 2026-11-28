@@ -4,8 +4,7 @@
 #[path = "../../okilum-shell-platform/src/network_write_qa.rs"]
 mod network_write_qa;
 #[cfg(unix)]
-#[path = "../../okilum-shell-platform/src/reader_trash_fs.rs"]
-mod trash;
+use okilum_shell_platform::reader_trash_fs as trash;
 
 #[cfg(unix)]
 mod diagnostics {
