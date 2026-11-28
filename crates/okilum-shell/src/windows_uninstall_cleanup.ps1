@@ -1,6 +1,6 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
 # app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
-# and $Notice (unsaved drafts kept instead of exported, #3307; empty: none).
+# and $Drafts (Okilum's editor drafts folder, #3307; empty: none).
 #
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
@@ -55,9 +55,25 @@ foreach ($count in Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersio
     Remove-Values (Join-Path $count.PSPath 'Count') { param($n) ConvertFrom-Rot13 $n }
 }
 
-# Unsaved drafts that could not be exported stay in Okilum's state folder;
-# tell the user where once the uninstall itself has finished.
-if ($Notice) {
-    Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($Notice, 'Okilum: unsaved drafts were kept', 'OK', 'Warning')
+# Unsaved drafts that could not be exported stay in Okilum's drafts folder
+# (#3307). They are listed from disk, so the list is right even when Velopack
+# ended the hook before the purge finished.
+if ($Drafts -and (Test-Path -LiteralPath $Drafts)) {
+    $kept = @(Get-ChildItem -LiteralPath $Drafts -File -Force -EA SilentlyContinue |
+        Where-Object { $_.Extension -eq '.json' })
+    if ($kept.Count -gt 0) {
+        $shown = foreach ($file in ($kept | Select-Object -First 10)) {
+            $note = 'unknown note'
+            try {
+                $parsed = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($parsed.path) { $note = $parsed.path }
+            } catch { }
+            "* $note`n  $($file.FullName)"
+        }
+        $text = "$($kept.Count) unsaved draft(s) could not be saved to Documents\Okilum unsaved drafts and were kept in ${Drafts}:`n`n" + ($shown -join "`n`n")
+        if ($kept.Count -gt 10) { $text += "`n`n...and $($kept.Count - 10) more in the same folder." }
+        $text += "`n`nThe draft text is the `"text`" field of each file. Installing Okilum again and opening the note also offers to recover it."
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show($text, 'Okilum: unsaved drafts were kept', 'OK', 'Warning')
+    }
 }
