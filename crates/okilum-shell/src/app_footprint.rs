@@ -1565,6 +1565,38 @@ fn draft_spellings(state: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// How long the hook waits for one detached-helper launch (#3307).
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELPER_LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `command` to completion within `limit`: true only when it exited
+/// successfully in time; one still running at the deadline is killed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_bounded(command: &mut std::process::Command, limit: std::time::Duration) -> bool {
+    let Ok(mut child) = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// `windows_uninstall_cleanup.ps1` with its install root, local app data and
 /// the drafts folder whose remaining journals it lists (empty: none).
 // Called by the Windows uninstall hook; tested everywhere.
@@ -2144,13 +2176,14 @@ mod windows {
         };
         // Exit status 0 only when WMI answers and reports the process created.
         let launch = format!(
-            "try {{ $created = Invoke-CimMethod -ErrorAction Stop -ClassName Win32_Process \
-             -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
+            "try {{ $created = Invoke-CimMethod -ErrorAction Stop -OperationTimeoutSec 8 \
+             -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
              -NonInteractive -WindowStyle Hidden -EncodedCommand {}'}} }} catch {{ exit 1 }}; \
              if ($null -ne $created -and $created.ReturnValue -eq 0) {{ exit 0 }} else {{ exit 1 }}",
             super::encoded_command(&super::cleanup_script(&local, drafts, remove, notify))
         );
-        Command::new("powershell.exe")
+        let mut command = Command::new("powershell.exe");
+        command
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2159,9 +2192,10 @@ mod windows {
                 "-Command",
                 &launch,
             ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|status| status.success())
+            .creation_flags(CREATE_NO_WINDOW);
+        // Two launches fit Velopack's 60 s hook limit with the Sync stop and
+        // the purge: a launcher that hangs counts as not started.
+        super::run_bounded(&mut command, super::HELPER_LAUNCH_LIMIT)
     }
 
     /// Windows Error Reporting keeps local dumps named after the executable.
@@ -2921,6 +2955,33 @@ mod tests {
             1,
             "only the drafts folder stays"
         );
+    }
+
+    /// #3307: a helper launch that never returns cannot hold the Windows
+    /// hook past its budget; it counts as not started and is killed.
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_helper_launch_is_bounded_and_counts_as_not_started() {
+        let limit = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        assert!(!run_bounded(
+            std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]),
+            limit
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!run_bounded(
+            std::process::Command::new("/bin/sh").args(["-c", "exit 1"]),
+            limit
+        ));
+        assert!(!run_bounded(
+            &mut std::process::Command::new("/nonexistent/okilum-launcher"),
+            limit
+        ));
+        // Positive control: a launch that succeeds in time.
+        assert!(run_bounded(
+            std::process::Command::new("/bin/sh").args(["-c", "exit 0"]),
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     /// #3307: Sync cannot be stopped, so the hook removes nothing; the drafts
