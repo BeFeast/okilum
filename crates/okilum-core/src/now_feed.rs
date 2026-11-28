@@ -572,7 +572,7 @@ fn fold_answers(
         let folded = pieces
             .iter()
             .filter(|other| project_of(other) == Some(project))
-            .map(|other| render(other))
+            .map(&render)
             .collect::<Vec<_>>();
         rows.push(PresentedRow::Fold {
             project: project.to_owned(),
