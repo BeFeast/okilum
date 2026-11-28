@@ -28,7 +28,47 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
 - **Unsaved drafts:** `<state>/editor-drafts/*.json` whose `text` differs from the
   file on disk, or whose file is gone, are exported to
   `Documents/Okilum unsaved drafts/` before the state is removed. Drafts equal to
-  the saved file are dropped.
+  the saved file are dropped. The drafts folder is never removed with its
+  root (#3307), even while it does not exist yet: roots and stale search
+  sessions (also the startup sweep) are emptied around it, a linked folder
+  stays a link, a linked journal keeps its target, and a folder that cannot be
+  fully listed keeps every root. Then each journal (`*.json`, any case, a
+  journal write in flight `.tmp*`, and the `.okilum-save-*.prepared`/
+  `.previous`/`.raced` copies an interrupted Windows journal write leaves) is
+  settled on its own, in the folder the path resolved to when a link on the
+  way is gone. A journal is removed only when it equals its note (and has no
+  pending input, such as an Undo back to the saved text) or its export was
+  written to a new file, flushed (`fsync` of the file, of its
+  folder and of every folder the export created; one failed folder flush
+  keeps every draft) and read back unchanged; removal moves it aside under a
+  name unique to this uninstall and compares it again, so a revision a
+  still-running editor published meanwhile is settled in turn, never removed
+  unjudged. Every other journal stays: an export that fails (folder not
+  writable, full volume, the folder name taken by a file, a name the volume
+  refuses, an export folder inside anything uninstall removes, including the
+  macOS post-quit Library folders, Velopack's install folder and its
+  `%TEMP%\velopack_BeFeast.Okilum`), a journal
+  the editor itself would not read (unreadable, garbled, or missing `path`,
+  `base` or `text`), a journal that is a link. Beside the journals only the
+  editor's bookkeeping (`*.lock`, `source-history`) is removed;
+  folders left only for the drafts go once empty, and the macOS post-quit
+  cleanup never removes a Library folder that holds the state folder, the
+  drafts folder or a linked journal's target. A drafts folder linked into
+  Velopack's install folder is not supported: Velopack empties that folder
+  after the hook. The user is told which drafts were kept and where: Linux prints
+  every one and exits 1; macOS first saves every open editor or makes its
+  latest text a durable journal (the update-restart boundary; if that fails,
+  nothing is removed), leaves the emptied drafts folder for the editors that
+  run until quit (the post-quit cleanup removes it when still empty), then
+  shows a warning before it quits (an
+  `osascript` alert when the window is gone); Windows first starts a
+  read-only helper, before the Sync stop and the purge, that lists the
+  journals still in the drafts folder from disk once Update.exe has exited,
+  so a hook that fails, refuses to purge (Sync could not be stopped; Velopack
+  still removes the app) or is ended by Velopack's 60 s hook limit is
+  covered; if it cannot start, the removing cleanup gives the notice, and if
+  that cannot start either, the hook shows the message itself. A journal an editor writes after the drafts were
+  settled is not removed either, but only Windows lists it.
 - **Inside vaults:** `.okilum-save-*` / `.okilum-create-*` transient files may
   remain after a crash. They are part of the vault and are never deleted
   automatically.
