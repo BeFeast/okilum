@@ -195,7 +195,7 @@ pub(super) fn check_managed() -> anyhow::Result<()> {
 pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
     // A moved app first takes Sync with it; the restart below needs the
     // binding to name this bundle. Registration starts the helper itself.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     match relocate_managed()? {
         Some(Relocation::Relocated { .. }) => return Ok(()),
         Some(Relocation::OtherCopy(helper)) => anyhow::bail!(
@@ -228,13 +228,13 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
     restart_managed()
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 use okilum_sync_controller::sidecar::macos::relocation::Outcome as Relocation;
 
 /// The app was moved to another bundle path (for example from `/Applications`
 /// to `~/Applications`, where an account without admin rights can update it):
 /// rebind account Sync to this signed bundle. None in an isolated profile.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 fn relocate_managed() -> anyhow::Result<Option<Relocation>> {
     if reader_history::isolated_state_directory().is_some() {
         return Ok(None);

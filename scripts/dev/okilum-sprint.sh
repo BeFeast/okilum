@@ -407,6 +407,12 @@ restore_sprint_app() {
         rm -rf "$app"
         if [[ -e $backup ]]; then mv "$backup" "$app"; fi
         if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
+        # A /Applications copy moved aside for this install goes back too.
+        if [[ -n ${legacy_backup:-} && -e $legacy_backup && ! -e $legacy_app/Contents ]]; then
+            rmdir "$legacy_app" 2>/dev/null || true
+            mv "$legacy_backup" "$legacy_app"
+            if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$legacy_app" >/dev/null 2>&1 || true; fi
+        fi
         restore_on_failure=0
         echo 'Rejected Sprint installation removed; previous app restored when available.'
     fi
@@ -636,7 +642,7 @@ close_for_replacement() {
 # launchd starts it again from the new bundle. Never SIGKILL: that orphans its
 # Sync runtime, which the helper lease then refuses.
 restart_old_sync_helper() {
-    local old=$1 live attempt pid rc output
+    local old=$1 kick=${2:-kickstart} live attempt pid rc output
     if [[ -z $old ]]; then echo 'Sync helper: none ran from the replaced bundle.'; return 0; fi
     live=$(live_identities "$old" "$SYNC_HELPER")
     if [[ -n $live ]]; then
@@ -649,6 +655,10 @@ restart_old_sync_helper() {
                 "$(identity_pids "$(live_identities "$live" "$SYNC_HELPER")")" "$SYNC_HELPER_WAIT"
             return 0
         fi
+    fi
+    if [[ $kick != kickstart ]]; then
+        echo 'Sync helper: the app registers it again from its new location when it starts.'
+        return 0
     fi
     # Start it now rather than after launchd's 30 s throttle. launchctl can
     # hang, so the request is bounded; its real exit status is reported.
@@ -893,6 +903,22 @@ if [[ -d $app ]]; then
     if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
     ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
 fi
+# Earlier Sprints installed /Applications/Okilum.app. Where this account may
+# change /Applications (admin), close that copy too and move it aside like the
+# previous app: otherwise its helper keeps Sync and a new launch is forwarded
+# to its still running instance. Without admin rights it stays on disk.
+legacy_backup=
+legacy_helper=
+if [[ $legacy_app != "$app" && -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
+    installed_app=$app; app=$legacy_app
+    closed=0; close_for_replacement || closed=$?
+    legacy_helper=$(bundle_processes "$SYNC_HELPER")
+    app=$installed_app
+    if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
+    ((closed == 0)) || { echo "Okilum in $legacy_app could not be closed; app was not replaced." >&2; exit 1; }
+    legacy_backup="$root/$STAGE_DIR/legacy-Okilum.app"
+    rm -rf "$legacy_backup"
+fi
 # Only these dedicated Sprint paths can be replaced; keep the previous app on failure.
 backup="$root/$STAGE_DIR/previous-Okilum.app"
 rm -rf "$backup"
@@ -900,12 +926,16 @@ rm -rf "$backup"
 old_sync_helper=$(bundle_processes "$SYNC_HELPER")
 if [[ -e $app ]]; then mv "$app" "$backup"; unregister "$backup"; fi
 restore_on_failure=1
+if [[ -n $legacy_backup ]]; then
+    mv "$legacy_app" "$legacy_backup"; unregister "$legacy_backup"
+    printf 'Moved the old %s aside to %s\n' "$legacy_app" "$legacy_backup"
+fi
 mkdir -p "${app%/*}"
 ditto "$bundle_stage" "$app"
 printf 'Launching installed Sprint app: %s (source %s)\n' "$app" "$sha"
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict -v "$app"
-unregister "$bundle_stage" "$backup"
+unregister "$bundle_stage" "$backup" ${legacy_backup:+"$legacy_backup"}
 if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
     unregister "$legacy_app"
     printf 'LaunchServices: unregistered the old %s (left on disk; removing it needs admin rights)\n' "$legacy_app"
@@ -915,9 +945,31 @@ if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
 fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
+if [[ -n $legacy_backup ]]; then
+    # launchd still names the old path: no kickstart, the new app re-registers.
+    installed_app=$app; app=$legacy_app
+    restart_old_sync_helper "$legacy_helper" no-kickstart
+    app=$installed_app
+fi
 set_stage launch
 open "$app"
 restore_on_failure=0
+# The app moves Sync to its new location a few seconds after it starts.
+# Report what launchd runs; a missing helper is a warning, not a failure.
+if [[ $legacy_app != "$app" && ( -n $legacy_backup || -e $legacy_app ) \
+      && -f "$HOME/Library/Application Support/Okilum/Sync/sidecar.json" ]]; then
+    helper_now=
+    for ((attempt=0; attempt<45; attempt++)); do
+        helper_now=$(bundle_processes "$SYNC_HELPER")
+        [[ -z $helper_now ]] || break
+        sleep 1
+    done
+    if [[ -n $helper_now ]]; then
+        printf 'Sync helper runs from %s (pid %s).\n' "$app" "$(identity_pids "$helper_now")"
+    else
+        printf 'WARNING: no Sync helper runs from %s 45 s after launch; open Settings → Sync and press Fix.\n' "$app"
+    fi
+fi
 write_context
 cp "$context" "$root/sprint-context.json"
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s\n' "$branch" "$short_sha" "$build" "$build" "$((SECONDS - started))" "$app"

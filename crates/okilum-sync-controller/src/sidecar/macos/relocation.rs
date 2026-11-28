@@ -26,11 +26,25 @@ use std::{io::ErrorKind, path::Path, time::Instant};
 
 pub(crate) const MARKER: &str = "relocation.json";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Phase {
+    /// The journal names this bundle; the previous location's agent
+    /// registration may still exist.
+    Rebound,
+    /// That registration is confirmed gone; any registration now is this
+    /// bundle's own, so a retry never removes it.
+    Unregistered,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
     from: String,
     to: String,
+    /// The journal this relocation belongs to; a repaired or new enrollment
+    /// never inherits it.
+    journal_epoch: uuid::Uuid,
+    phase: Phase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,8 +158,12 @@ pub(crate) fn relocate(
         // Already bound here. Only this bundle's own unfinished relocation
         // continues; no marker, no registration change.
         return match marker {
-            Some(marker) if marker.to == helper && claimed(&saved) => {
-                register_relocated(&store, &saved, &marker_path, marker.from, port, deadline)
+            Some(marker)
+                if marker.to == helper
+                    && marker.journal_epoch == saved.journal_epoch()
+                    && claimed(&saved) =>
+            {
+                register_relocated(&store, &saved, &marker_path, marker, port, deadline)
             }
             Some(_) => {
                 remove_marker(&marker_path)?;
@@ -175,52 +193,72 @@ pub(crate) fn relocate(
     );
     let relocated = saved.relocate_supervisor(helper.into())?;
     port.verify(relocated.binding())?;
+    let marker = Marker {
+        from: bound.clone(),
+        to: helper.into(),
+        journal_epoch: relocated.journal_epoch(),
+        phase: Phase::Rebound,
+    };
     {
         let mut tx = store.begin(deadline)?;
         ensure!(
             tx.current()? == Some(&saved),
             "Sync changed while it was moving with the app; retry"
         );
-        private::write(
-            &marker_path,
-            &serde_json::to_vec(&Marker {
-                from: bound.clone(),
-                to: helper.into(),
-            })?,
-        )?;
+        private::write(&marker_path, &serde_json::to_vec(&marker)?)?;
         tx.commit(relocated.clone())?;
     }
-    register_relocated(&store, &relocated, &marker_path, bound, port, deadline)
+    register_relocated(&store, &relocated, &marker_path, marker, port, deadline)
 }
 
 /// The journal already names this bundle's helper (`expected`). Replace the
-/// previous location's agent registration with this bundle's.
+/// previous location's agent registration with this bundle's, recording the
+/// confirmed removal before the registration so a retry can tell them apart.
 fn register_relocated(
     store: &UnixStore,
     expected: &Envelope,
-    marker: &Path,
-    from: String,
+    path: &Path,
+    mut marker: Marker,
     port: &mut impl Port,
     deadline: Instant,
 ) -> Result<Outcome> {
-    // Nothing can run the previous location's helper any more, so a live
-    // helper was started by this bundle's registration before a crash lost
-    // the marker removal: done.
-    if port.helper_running()? {
-        remove_marker(marker)?;
-        return Ok(Outcome::Relocated {
+    let done = |approval_required: bool, from: String| -> Result<Outcome> {
+        remove_marker(path)?;
+        Ok(Outcome::Relocated {
             from,
-            approval_required: false,
-        });
+            approval_required,
+        })
+    };
+    if marker.phase == Phase::Unregistered {
+        // Only this bundle can have registered since: a live helper or an
+        // existing registration is ours, never removed again.
+        if port.helper_running()? {
+            return done(false, marker.from);
+        }
+        match port.status()? {
+            Status::Enabled => return done(false, marker.from),
+            Status::RequiresApproval => return done(true, marker.from),
+            Status::NotRegistered | Status::NotFound => {}
+        }
+    } else {
+        // The previous registration may still exist. A helper it started
+        // refuses the journal (it names this bundle), so wait for its exit.
+        ensure!(
+            !port.helper_running()?,
+            "a Sync helper is running from the previous registration; retry after it exits"
+        );
+        port.verify(expected.binding())?;
+        if !unregistered(port.status()?) {
+            port.unregister()?;
+            ensure!(
+                unregistered(port.status()?),
+                "the previous Sync agent registration is still being removed; retry"
+            );
+        }
+        marker.phase = Phase::Unregistered;
+        private::write(path, &serde_json::to_vec(&marker)?)?;
     }
     port.verify(expected.binding())?;
-    if !unregistered(port.status()?) {
-        port.unregister()?;
-        ensure!(
-            unregistered(port.status()?),
-            "the previous Sync agent registration is still being removed; retry"
-        );
-    }
     {
         let tx = store.begin(deadline)?;
         ensure!(
@@ -240,11 +278,7 @@ fn register_relocated(
         matches!(status, Status::Enabled | Status::RequiresApproval),
         "Sync agent registration did not persist"
     );
-    remove_marker(marker)?;
-    Ok(Outcome::Relocated {
-        from,
-        approval_required: status == Status::RequiresApproval,
-    })
+    done(status == Status::RequiresApproval, marker.from)
 }
 
 #[cfg(test)]

@@ -157,11 +157,32 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_prefers_the_per_user_app_and_falls_back_to_the_system_one() {
+    fn the_launcher_runs_the_per_user_app_and_falls_back_to_the_system_one() {
+        let home = tempfile::tempdir().unwrap();
+        let launcher = home.path().join("okilum");
+        fs::write(&launcher, LAUNCHER).unwrap();
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .arg(&launcher)
+                .args(["open", "note.md"])
+                .env("HOME", home.path())
+                .output()
+                .unwrap()
+        };
+        // Without a per-user app the system one is used. Not executed here: a
+        // developer Mac may have a real /Applications/Okilum.app.
         let text = std::str::from_utf8(LAUNCHER).unwrap();
-        assert!(LAUNCHER.starts_with(OWNED_HEADER));
-        let user = text.find("$HOME/Applications/Okilum.app").unwrap();
-        let system = text.find("app=/Applications/Okilum.app").unwrap();
-        assert!(user < system);
+        assert!(
+            text.contains("[ -x \"$app/Contents/MacOS/okilum\" ] || app=/Applications/Okilum.app")
+        );
+        let executable = home
+            .path()
+            .join("Applications/Okilum.app/Contents/MacOS/okilum");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, "#!/bin/sh\necho per-user \"$@\"\n").unwrap();
+        fs::set_permissions(&executable, Permissions::from_mode(0o755)).unwrap();
+        let user = run();
+        assert!(user.status.success(), "{user:?}");
+        assert_eq!(user.stdout, b"per-user open note.md\n");
     }
 }

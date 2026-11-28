@@ -33,10 +33,16 @@ What it does:
 4. Closes Okilum and replaces `~/Applications/Okilum.app` (Oleg 15.11),
    creating `~/Applications` when it is missing. An account without admin
    rights can neither replace `/Applications/Okilum.app` nor let Sparkle update
-   it there (28.11). A copy left in `/Applications` by earlier Sprints is only
-   unregistered from LaunchServices, since deleting it needs admin rights; on
-   its next launch the app moves Sync to its new location by itself (same
-   signing identity, device identity, peers and vaults kept).
+   it there (28.11). A copy left in `/Applications` by earlier Sprints is
+   closed the same way and moved aside to `…/sprint/staging.noindex/legacy-Okilum.app`
+   when the account may change `/Applications` (admin); its Sync helper gets
+   SIGTERM without a kickstart. Without admin rights it stays on disk and is
+   only unregistered from LaunchServices. A few seconds after launch the app
+   moves Sync to its new location by itself, once the old helper file is gone
+   and no helper runs (same signing identity; device identity, peers and
+   vaults kept); a copy whose helper still exists keeps Sync. When a Sync
+   journal exists, the Sprint then reports whether launchd runs the helper
+   from `~/Applications` within 45 s (a warning, never a failure).
    Activity in T3 Code or another foreground app does not block this path.
    When Okilum is frontmost, keyboard/mouse input must have been idle for at
    least 60 s (waits up to 2 min). The guard reads only foreground app identity

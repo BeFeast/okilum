@@ -84,16 +84,18 @@ pub(super) fn start() {
 /// previous app recorded before the update (see `restart_replaced_helper`),
 /// off the launch path. Failures are logged and never affect app or updater.
 #[cfg(not(test))]
-pub(super) fn refresh_sync_helper() {
+pub(super) fn refresh_sync_helper(access: okilum_t3::NetworkAccess) {
     use okilum_sync_controller::sidecar::macos::replaced::{Kick, Outcome};
     let spawned = std::thread::Builder::new()
         .name("sync-helper-refresh".into())
-        .spawn(|| {
+        .spawn(move || {
             // Keep the cold launch free of launchd, process and signature reads.
             std::thread::sleep(std::time::Duration::from_secs(5));
             // A moved app (for example /Applications → ~/Applications) takes
-            // Sync with it before anything else inspects the helper.
-            {
+            // Sync with it before anything else inspects the helper. It
+            // registers the agent, so only while Sync is on in this Reader.
+            if access.allowed() {
+                let _scope = access.enter();
                 use okilum_sync_controller::sidecar::macos::relocation::Outcome as Moved;
                 match crate::reader_settings_sync::relocate_moved_app() {
                     Ok(Some(Moved::Relocated {

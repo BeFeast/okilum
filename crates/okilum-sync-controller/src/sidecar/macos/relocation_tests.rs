@@ -168,6 +168,7 @@ fn a_moved_app_rebinds_only_the_helper_path_and_registers_its_own_agent() {
             "status",
             "unregister",
             "status",
+            "verify",
             "register",
             "status"
         ]
@@ -226,7 +227,8 @@ fn an_existing_copy_at_the_bound_path_is_never_adopted() {
 
 #[test]
 fn a_running_helper_a_foreign_signature_or_an_unsettled_journal_change_nothing() {
-    let refusals: [(&str, fn(&mut Fake)); 2] = [
+    type Setup = fn(&mut Fake);
+    let refusals: [(&str, Setup); 2] = [
         ("running", |port| port.running = true),
         ("signature", |port| port.foreign_signature = true),
     ];
@@ -306,7 +308,7 @@ fn an_interrupted_registration_is_finished_by_the_next_launch_without_a_second_r
     );
     assert_eq!(
         port.calls,
-        ["running", "verify", "status", "register", "status"]
+        ["running", "status", "verify", "register", "status"]
     );
     assert_eq!(saved(&f.store), rebound);
     assert_eq!(rebound.revision(), before.revision() + 1);
@@ -335,9 +337,15 @@ fn a_marker_of_another_bundle_or_without_a_journal_is_dropped_without_effects() 
     let mut port = Fake::new(&f.store, &f.helper);
     relocate(&f.state, &f.helper, &mut port, soon()).unwrap();
     let after = saved(&f.store);
+    let foreign = Marker {
+        from: "/elsewhere/helper".into(),
+        to: "/another/helper".into(),
+        journal_epoch: after.journal_epoch(),
+        phase: Phase::Unregistered,
+    };
     private::write(
         &f.state.join(MARKER),
-        br#"{"from":"/elsewhere/helper","to":"/another/helper"}"#,
+        &serde_json::to_vec(&foreign).unwrap(),
     )
     .unwrap();
     let mut port = Fake::new(&f.store, &f.helper);
@@ -348,6 +356,21 @@ fn a_marker_of_another_bundle_or_without_a_journal_is_dropped_without_effects() 
     assert!(port.calls.is_empty());
     assert!(!f.state.join(MARKER).exists());
     assert_eq!(saved(&f.store), after);
+    // This bundle's marker from another journal epoch is not inherited either.
+    let stale = Marker {
+        to: f.helper.clone(),
+        journal_epoch: Uuid::new_v4(),
+        ..foreign
+    };
+    private::write(&f.state.join(MARKER), &serde_json::to_vec(&stale).unwrap()).unwrap();
+    let mut port = Fake::new(&f.store, &f.helper);
+    port.status = Status::NotRegistered;
+    assert_eq!(
+        relocate(&f.state, &f.helper, &mut port, soon()).unwrap(),
+        Outcome::NotNeeded
+    );
+    assert!(port.calls.is_empty());
+    assert!(!f.state.join(MARKER).exists());
     // A missing state folder: nothing to relocate, nothing created.
     let missing = f.root.join("missing");
     let mut port = Fake::new(&f.store, &f.helper);
@@ -383,4 +406,56 @@ fn only_the_system_or_account_applications_folder_is_an_install_location() {
             "{refused}"
         );
     }
+}
+
+/// The registration persisted but the marker removal was lost: the retry
+/// sees this bundle's own record and never unregisters it.
+#[test]
+fn a_retry_after_a_persisted_registration_never_removes_it() {
+    for (status, approval) in [(Status::Enabled, false), (Status::RequiresApproval, true)] {
+        let f = enrolled(true);
+        let mut failing = Fake::new(&f.store, &f.helper);
+        failing.register_fails = true;
+        assert!(relocate(&f.state, &f.helper, &mut failing, soon()).is_err());
+        let mut port = Fake::new(&f.store, &f.helper);
+        port.status = status;
+        assert_eq!(
+            relocate(&f.state, &f.helper, &mut port, soon()).unwrap(),
+            Outcome::Relocated {
+                from: f.binding.supervisor.clone(),
+                approval_required: approval
+            }
+        );
+        assert_eq!(port.calls, ["running", "status"], "{status:?}");
+        assert!(!f.state.join(MARKER).exists());
+    }
+}
+
+/// Rebound but the previous registration not yet confirmed gone (crash right
+/// after the journal revision): a running helper is not taken for ours.
+#[test]
+fn a_running_helper_before_the_old_registration_is_removed_is_not_taken_for_ours() {
+    let f = enrolled(true);
+    let saved_before = saved(&f.store);
+    let rebound = saved_before.relocate_supervisor(f.helper.clone()).unwrap();
+    let marker = Marker {
+        from: f.binding.supervisor.clone(),
+        to: f.helper.clone(),
+        journal_epoch: rebound.journal_epoch(),
+        phase: Phase::Rebound,
+    };
+    private::write(&f.state.join(MARKER), &serde_json::to_vec(&marker).unwrap()).unwrap();
+    f.store.begin(soon()).unwrap().commit(rebound).unwrap();
+    let mut port = Fake::new(&f.store, &f.helper);
+    port.running = true;
+    assert!(relocate(&f.state, &f.helper, &mut port, soon()).is_err());
+    assert_eq!(port.calls, ["running"]);
+    assert!(f.state.join(MARKER).exists());
+    // Once it exited, the stale registration is replaced as usual.
+    let mut port = Fake::new(&f.store, &f.helper);
+    assert!(matches!(
+        relocate(&f.state, &f.helper, &mut port, soon()).unwrap(),
+        Outcome::Relocated { .. }
+    ));
+    assert!(port.calls.contains(&"unregister"));
 }
