@@ -20,12 +20,25 @@ struct Readers {
 }
 impl Global for Readers {}
 
-/// Installs the kit store, then the Reader registry and its hook: quit and
-/// `prepare_for_restart` record every open Reader first.
-pub(crate) fn install(directory: &Path, cx: &mut App) {
-    okilum_shell_kit::reader_ui_state::install(directory, cx);
+/// Installs a pre-loaded kit store, then the Reader registry and its hook: quit
+/// and `prepare_for_restart` record every open Reader first.
+pub(crate) fn install_prepared(
+    prepared: okilum_shell_kit::reader_ui_state::Prepared,
+    cx: &mut App,
+) {
+    okilum_shell_kit::reader_ui_state::install_prepared(prepared, cx);
     cx.set_global(Readers::default());
     set_record_open_windows(record_open_readers, cx);
+}
+
+/// Installs the kit store, then the Reader registry and its hook: quit and
+/// `prepare_for_restart` record every open Reader first.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn install(directory: &Path, cx: &mut App) {
+    install_prepared(
+        okilum_shell_kit::reader_ui_state::Prepared::load(directory),
+        cx,
+    );
 }
 
 fn record_open_readers(cx: &mut App) {

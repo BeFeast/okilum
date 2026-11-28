@@ -25,10 +25,16 @@ struct Coordinator {
 impl Global for Coordinator {}
 
 pub fn install(cx: &mut App) {
+    install_without_menus(cx);
+    set_menus(cx);
+}
+
+/// Register the Quit action and shortcut without building the native menu bar
+/// yet; startup defers `set_menus` until after the first window opens.
+pub fn install_without_menus(cx: &mut App) {
     cx.default_global::<Coordinator>();
     cx.on_action(|_: &Quit, cx| cx.defer(request));
     cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
-    set_menus(cx);
 }
 
 /// Also called again when an updater menu item changes its checked state.

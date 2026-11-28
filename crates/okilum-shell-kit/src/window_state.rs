@@ -62,15 +62,26 @@ struct State {
 }
 impl Global for State {}
 
-pub fn install(directory: PathBuf, cx: &mut App) {
-    let path = directory.join("window-frames.json");
-    let saved = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+pub struct Prepared {
+    path: PathBuf,
+    saved: Saved,
+}
+
+impl Prepared {
+    pub fn load(directory: PathBuf) -> Self {
+        let path = directory.join("window-frames.json");
+        let saved = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { path, saved }
+    }
+}
+
+pub fn install_prepared(prepared: Prepared, cx: &mut App) {
     cx.set_global(State {
-        path,
-        saved,
+        path: prepared.path,
+        saved: prepared.saved,
         next: BTreeMap::new(),
         pending: None,
         dirty: false,
@@ -89,10 +100,22 @@ pub fn install(directory: PathBuf, cx: &mut App) {
     .detach();
 }
 
+pub fn install(directory: PathBuf, cx: &mut App) {
+    install_prepared(Prepared::load(directory), cx);
+}
+
 /// Duplicate windows of one root use separate creation-order slots.
-pub fn prepare(
+pub fn prepare(options: WindowOptions, key: &str, cx: &mut App) -> (WindowOptions, Option<String>) {
+    prepare_slot(options, key, None, cx)
+}
+
+/// `prepare` with the slot a restored window had when its frame was saved
+/// (session restore opens the front window first). Later windows of `key`
+/// start after every slot handed out, so slots never collide.
+pub fn prepare_slot(
     mut options: WindowOptions,
     key: &str,
+    slot: Option<usize>,
     cx: &mut App,
 ) -> (WindowOptions, Option<String>) {
     let Some(state) = cx.try_global::<State>() else {
@@ -103,13 +126,27 @@ pub fn prepare(
     {
         options.show = false;
     }
-    let slot = *state.next.get(key).unwrap_or(&0);
+    let next = *state.next.get(key).unwrap_or(&0);
+    // A requested slot an open window already holds (a window opened while
+    // restore ran, or an update restart's own opens) is not taken twice:
+    // two windows on one key would save over each other's frame.
+    let open = cx.windows();
+    let taken = |slot: usize| {
+        let wanted = format!("{key}#{slot}");
+        state
+            .windows
+            .iter()
+            .any(|(held, handle)| *held == wanted && open.contains(handle))
+    };
+    let slot = slot.filter(|slot| !taken(*slot)).unwrap_or(next);
     let key_with_slot = format!("{key}#{slot}");
     let saved = crate::reader_ui_state::window_frame(&key_with_slot, cx)
         .or_else(|| state.saved.frames.get(&key_with_slot).cloned())
         .or_else(|| crate::reader_ui_state::inherited_window_frame(&key_with_slot, cx))
         .filter(Frame::valid);
-    cx.global_mut::<State>().next.insert(key.into(), slot + 1);
+    cx.global_mut::<State>()
+        .next
+        .insert(key.into(), next.max(slot + 1));
     if let Some(frame) = saved {
         let displays = cx.displays();
         let original = displays.iter().find(|d| {
@@ -347,14 +384,35 @@ pub fn record_window(window: &Window, cx: &mut App) {
 /// its first frame is drawn and its saved frame applied. Synchronous, so a
 /// window the caller opens next stays in front and keeps the keyboard.
 pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    // Also when already visible (a full-screen frame is ordered in before it
+    // is restored): the window the user opened takes the keyboard.
     #[cfg(target_os = "macos")]
-    let _ = handle.update(cx, |_, window, _| {
-        if !macos::is_visible(window) {
-            macos::order_front(window);
-        }
-    });
+    let _ = handle.update(cx, |_, window, _| macos::order_front(window));
     #[cfg(not(target_os = "macos"))]
     let _ = (handle, cx);
+}
+
+/// `reveal` for a window that opens behind `front` (a restored window after
+/// the one that was in front): shown without taking key status or the front.
+/// Platforms without a z-order request give the keyboard back to `front`.
+pub fn reveal_behind(handle: gpui::AnyWindowHandle, front: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let number = front
+            .update(cx, |_, window, _| macos::window_number(window))
+            .ok()
+            .flatten();
+        let _ = handle.update(cx, |_, window, _| {
+            if !macos::is_visible(window) {
+                macos::order_behind(window, number);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = handle;
+        let _ = front.update(cx, |_, window, _| window.activate_window());
+    }
 }
 
 pub fn track(root: &Entity<Root>, key: Option<String>, window: &mut Window, cx: &mut App) {
@@ -412,7 +470,10 @@ pub fn track_with_restore(
         // AppKit enters full screen only from a visible window.
         let fullscreen = frame.as_ref().is_some_and(|frame| frame.fullscreen);
         if hidden && fullscreen {
-            macos::order_front(window);
+            // Visible, but not key or in front of a window that has the
+            // keyboard: a window restored behind the front one stays behind.
+            // `reveal` makes a window the user opened key afterwards.
+            macos::order_front_regardless(window);
         }
         if let Some(frame) = frame {
             if frame.fullscreen || frame.maximized {

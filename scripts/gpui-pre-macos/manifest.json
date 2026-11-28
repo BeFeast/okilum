@@ -15,11 +15,16 @@
     {
       "path": "../patches/gpui-pre-macos/0003-external-data-drops.diff",
       "sha256": "5c6adc296aaf5688d33de7b849b610d85325c373f6147164e94311ec9015e76b"
+    },
+    {
+      "path": "../patches/gpui-pre-macos/0004-defer-startup-platform-init.diff",
+      "sha256": "bb20b0a7532464e2faf44226c875143eb3b5219b745a4511577cc3940fbe58e7"
     }
   ],
-  "tree_sha256": "5d3e52fb11356d5c5aaeac3220276532be3bde643c1fc7c1e63af6a0df6e232a",
+  "tree_sha256": "272506dce93233e7b29f3e308de5489c6f57be717069d5cd57f356e8b3ed9aba",
   "generated_path": "vendor/gpui-pre-macos-0.3.3",
   "changed_files": [
+    "src/keyboard.rs",
     "src/platform.rs",
     "src/window.rs"
   ]

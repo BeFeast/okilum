@@ -123,7 +123,8 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) use native::{
-    is_visible, order_front, order_front_regardless, prime, restore, snapshot,
+    is_visible, order_behind, order_front, order_front_regardless, prime, restore, snapshot,
+    window_number,
 };
 
 #[cfg(target_os = "macos")]
@@ -239,19 +240,66 @@ mod native {
 
     /// Visible, but neither key nor in front of the window that has the keyboard.
     pub(crate) fn order_front_regardless(window: &Window) {
-        // SAFETY: UI-thread message to the live NSWindow.
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication;
+        // the autoreleased window array lives for this call.
+        let first = with_window(window, |native| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let Some(app) = app.as_ref() else {
+                return true;
+            };
+            let windows: *mut AnyObject = msg_send![app, orderedWindows];
+            let Some(windows) = windows.as_ref() else {
+                return true;
+            };
+            let count: usize = msg_send![windows, count];
+            !(0..count).any(|index| {
+                let other: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+                other.as_ref().is_some_and(|other| {
+                    let visible: Bool = msg_send![other, isVisible];
+                    !std::ptr::eq(other, native) && visible.as_bool()
+                })
+            })
+        })
+        .unwrap_or(true);
+        if first {
+            order_front(window);
+        } else {
+            // Another window of the app is on screen, key or not (activation
+            // is asynchronous): never take the keyboard or the front from it.
+            order_behind(window, None);
+        }
+    }
+
+    /// AppKit's window number, for ordering another window relative to it.
+    pub(crate) fn window_number(window: &Window) -> Option<isize> {
+        // SAFETY: UI-thread message to the live NSWindow; NSInteger return.
+        with_window(window, |native| unsafe { msg_send![native, windowNumber] })
+    }
+
+    /// Visible and never key: just below the window that has the keyboard,
+    /// else below `front`, else at the back. A restored window opened after
+    /// the front one stays behind it, even when the app is not active.
+    pub(crate) fn order_behind(window: &Window, front: Option<isize>) {
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication.
         let _ = with_window(window, |native| unsafe {
             let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
             let key: *mut AnyObject = match app.as_ref() {
                 Some(app) => msg_send![app, keyWindow],
                 None => std::ptr::null_mut(),
             };
-            if key.is_null() {
-                let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
-            } else {
-                // NSWindowBelow the current key window.
-                let number: isize = msg_send![&*key, windowNumber];
-                let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+            let own: isize = msg_send![native, windowNumber];
+            let key = key
+                .as_ref()
+                .map(|key| -> isize { msg_send![key, windowNumber] })
+                .filter(|number| *number != own);
+            match key.or(front).filter(|number| *number != own) {
+                // NSWindowBelow.
+                Some(number) => {
+                    let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+                }
+                None => {
+                    let _: () = msg_send![native, orderBack: std::ptr::null::<AnyObject>()];
+                }
             }
         });
     }

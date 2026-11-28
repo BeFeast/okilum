@@ -30,7 +30,7 @@ verify_only=0
 python3 "$ROOT/scripts/comrak-setup.py" "$@"
 python3 "$ROOT/scripts/velopack-setup.py" "$@"
 python3 "$ROOT/scripts/gpui-pre-windows-setup.py" "$@"
-# Oleg 2026-11-13 (#2825): cold first-window macOS patches, checksum-pinned.
+# Checksum-pinned macOS patches for window startup and external drops.
 python3 "$ROOT/scripts/gpui-pre-apple-setup.py" "$@"
 python3 "$ROOT/scripts/gpui-pre-setup.py" "$@"
 python3 "$ROOT/scripts/gpui-pre-linux-setup.py" "$@"

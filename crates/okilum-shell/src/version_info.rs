@@ -43,14 +43,21 @@ pub(crate) fn help_menu() -> Menu {
 /// `Okilum 0.1.10467 (build 10467, beta channel) — macOS 15.6 arm64 — app in
 /// /Applications — source beed5ef1`
 pub(crate) fn report() -> String {
+    report_with(package().as_deref(), crate::updater::channel())
+}
+
+/// Format the version line using already-captured updater metadata so callers
+/// (such as the startup diagnostic writer thread) can query OS and bundle
+/// details off the main thread without racing updater initialization.
+pub(crate) fn report_with(package: Option<&str>, channel_name: &str) -> String {
     let install = install_kind();
     format!(
         "Okilum {} ({}) — {} {} — {} — source {}",
         env!("OKILUM_RELEASE_VERSION"),
         build_part(
             env!("OKILUM_BUILD_VERSION"),
-            package().as_deref(),
-            &channel(crate::updater::channel()),
+            package,
+            &channel(channel_name),
             &install
         ),
         os(),

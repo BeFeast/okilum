@@ -2,13 +2,20 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241000,
+      "max_lines": 241400,
       "measured": {
         "lines": 238623,
         "commit": "split 8/8 okilum-shell-sync (#3240)",
         "date": "2026-11-27",
         "lowered_from": 253000,
         "reason": "Extracted okilum-shell-sync (-11,725 lines from okilum-shell, #3240, epic #3241)."
+      },
+      "raised": {
+        "to": 241400,
+        "from": 241000,
+        "pr": "#3337",
+        "date": "2026-11-28",
+        "reason": "P0 macOS cold launch (Oleg's showstopper): startup ordering lives in okilum-shell's main.rs, reader_startup.rs and reader_open.rs (+1,074 net lines incl. tests). Moving the restore/preload startup path into a split crate is follow-up work for epic #3241."
       }
     }
   }
