@@ -1,6 +1,6 @@
 //! Reader glue and integration tests for iCloud hydration (#3234).
 pub(crate) use okilum_shell_platform::reader_icloud::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Request submission is independent of inventory refreshes. Dropping the owning
 /// load (vault switch/window close) stops submission of the remaining requests.

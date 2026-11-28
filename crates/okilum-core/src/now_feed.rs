@@ -1091,11 +1091,15 @@ mod tests {
         std::fs::create_dir_all(root.path().join("@views/out")).unwrap();
         let payload = root.path().join("payload.json");
         std::fs::write(&payload, b"{}").unwrap();
-        std::os::unix::fs::symlink(&payload, root.path().join("@views/out/now.json")).unwrap();
-        assert!(
-            matches!(NowFeed::load(root.path()), LoadOutcome::Invalid(message) if message.contains("symlink"))
-        );
-        std::fs::remove_file(root.path().join("@views/out/now.json")).unwrap();
+        // Windows needs privileges for symlinks; the refusal is the same code path.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&payload, root.path().join("@views/out/now.json")).unwrap();
+            assert!(
+                matches!(NowFeed::load(root.path()), LoadOutcome::Invalid(message) if message.contains("symlink"))
+            );
+            std::fs::remove_file(root.path().join("@views/out/now.json")).unwrap();
+        }
         std::fs::write(
             root.path().join("@views/out/now.json"),
             vec![b'x'; MAX_BYTES + 1],

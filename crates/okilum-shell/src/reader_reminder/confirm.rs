@@ -3,7 +3,6 @@
 //! confirms and Escape cancels with no modal chain.
 use super::*;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::WindowExt as _;
 
 struct ConfirmDialog {
     reader: WeakEntity<Reader>,
@@ -43,10 +42,8 @@ impl ConfirmDialog {
                 InputEvent::PressEnter { .. } => {
                     this.submit(window, cx);
                 }
-                InputEvent::Change => {
-                    if this.error.take().is_some() {
-                        cx.notify();
-                    }
+                InputEvent::Change if this.error.take().is_some() => {
+                    cx.notify();
                 }
                 _ => {}
             },
@@ -58,10 +55,8 @@ impl ConfirmDialog {
                 InputEvent::PressEnter { .. } => {
                     this.submit(window, cx);
                 }
-                InputEvent::Change => {
-                    if this.error.take().is_some() {
-                        cx.notify();
-                    }
+                InputEvent::Change if this.error.take().is_some() => {
+                    cx.notify();
                 }
                 _ => {}
             },

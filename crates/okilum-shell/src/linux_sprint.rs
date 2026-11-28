@@ -65,6 +65,7 @@ pub(crate) fn initialize() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn credential_key(key: &str) -> String {
     if enabled() {
         format!("okilum-sprint:{key}")

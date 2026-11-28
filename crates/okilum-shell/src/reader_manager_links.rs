@@ -91,6 +91,7 @@ pub(crate) enum PageRequest {
 }
 
 /// An http(s) URL the system browser may open; anything else is refused.
+#[cfg(test)]
 pub(crate) fn external_url(raw: &str) -> Option<url::Url> {
     url::Url::parse(raw)
         .ok()

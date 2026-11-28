@@ -103,6 +103,7 @@ pub(super) fn restore_gateway(
 
 /// Board, Projects, icons and read-only summaries use the native bearer on
 /// Linux and macOS. MCP remains available when no native credential exists.
+#[cfg(test)]
 pub(super) fn manager_gateway(
     env: okilum_t3::Environment,
     mcp: Arc<dyn okilum_t3::ManagerGateway>,

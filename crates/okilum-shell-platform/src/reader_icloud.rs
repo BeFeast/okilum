@@ -1,5 +1,6 @@
 //! Explicit user-requested hydration only. Inventory/indexing never calls this module.
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
@@ -7,6 +8,7 @@ use std::time::Instant;
 pub const DOWNLOADING: &str = "Downloading from iCloud…";
 pub const KEEP_DOWNLOADED: &str =
     "To keep files available, select this folder in Finder and choose Keep Downloaded.";
+#[cfg(any(target_os = "macos", test))]
 const SF_DATALESS: u32 = 0x4000_0000;
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub fn prepare_explicit_open(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn placeholder_name(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
@@ -80,10 +83,12 @@ fn placeholder_name(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn dataless(flags: u32) -> bool {
     flags & SF_DATALESS != 0
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn pending_state(flags: Option<u32>, stub_exists: bool, requested: bool) -> bool {
     match flags {
         Some(flags) => dataless(flags),
@@ -117,6 +122,7 @@ pub fn request_download(path: &Path) -> anyhow::Result<()> {
 
 /// Dependency-injected polling keeps timeout, cancellation and controls testable
 /// without iCloud. Called exclusively by the Reader's background executor.
+#[cfg(any(target_os = "macos", test))]
 fn wait_for_download(
     mut pending: impl FnMut() -> anyhow::Result<bool>,
     request: impl FnOnce() -> anyhow::Result<()>,

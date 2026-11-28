@@ -5,10 +5,12 @@ use crate::note_paste::{
 };
 use gpui_component::input::clipboard::ClipboardReadError as Error;
 
+#[cfg(any(windows, test))]
 pub(super) mod formats;
 
 const MAX_BYTES: usize = offer::MAX_TEXT_BYTES;
 /// Two text flavors plus one presence byte and one separator; no JSON expansion.
+#[cfg(any(windows, test))]
 pub(super) const MAX_SNAPSHOT_BYTES: usize = MAX_BYTES * 2 + 64 * 1024;
 
 #[derive(Clone, Default)]
@@ -26,6 +28,7 @@ pub struct NativeOffer {
 
 type ReadFlavor = std::sync::Arc<dyn Fn(&str) -> Result<Option<Vec<u8>>, Error> + Send + Sync>;
 pub(super) const VERIFY: &str = "verify-sequence";
+#[cfg(any(windows, test))]
 impl Snapshot {
     pub(super) fn encode(self) -> String {
         if let Some(native) = self.native {
@@ -207,6 +210,7 @@ impl Pasteboard for Board {
 #[cfg(test)]
 mod board_tests;
 
+#[cfg(test)]
 fn route_snapshot(
     snapshot: Snapshot,
     context: &router::RouteContext,

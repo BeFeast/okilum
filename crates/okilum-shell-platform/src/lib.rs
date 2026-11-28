@@ -13,8 +13,8 @@ mod diagnostic_io;
 pub mod hooks;
 #[cfg(windows)]
 pub mod markdown_handler;
-#[cfg(any(test, feature = "test-support"))]
-pub mod network_write_qa;
+#[cfg(test)]
+mod network_write_qa;
 pub mod note_paste;
 pub mod note_upload;
 pub mod open_in;

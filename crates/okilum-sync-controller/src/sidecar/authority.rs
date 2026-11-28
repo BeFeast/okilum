@@ -403,7 +403,9 @@ impl Envelope {
                 ensure!(
                     next.journal_epoch == current.journal_epoch
                         && current.revision.checked_add(1) == Some(next.revision)
-                        && (next.binding == current.binding || current.is_supervisor_restage(next)),
+                        && (next.binding == current.binding
+                            || current.is_supervisor_restage(next)
+                            || current.is_supervisor_relocation(next)),
                     "stale or non-sequential journal revision"
                 );
             }
@@ -430,6 +432,43 @@ impl Envelope {
         self.binding.supervisor != next.binding.supervisor
             && self
                 .restage_supervisor(next.binding.supervisor.clone())
+                .is_ok_and(|expected| expected == *next)
+    }
+
+    /// macOS only: the same signed app now runs from another bundle path (moved
+    /// from `/Applications` to `~/Applications`, say), so launchd cannot spawn the
+    /// helper the binding names. Only the supervisor path changes; enrollment,
+    /// device identity, intent and the claimed launch generation are kept. The
+    /// relocated helper re-claims under its lifetime lease (`restart_claim`), as
+    /// after any launchd restart, so no launch permission is granted here. This
+    /// is the single-revision form of Disable, `restage_supervisor`, Enable,
+    /// which a crash cannot leave half done.
+    pub fn relocate_supervisor(&self, path: String) -> Result<Self> {
+        ensure!(
+            self.intent == Intent::Enabled
+                && self.stop.is_none()
+                && self.update.is_none()
+                && self.launch.as_ref().is_some_and(|registration| {
+                    registration.phase() == launch::Phase::Claimed && !self.native_launch_retired()
+                }),
+            "supervisor relocation requires a claimed Enabled helper without pending stop/update"
+        );
+        super::safe_text(&path)?;
+        ensure!(
+            path != self.binding.supervisor,
+            "supervisor relocation must change the path"
+        );
+        let mut next = self.next()?;
+        next.binding.supervisor = path;
+        Ok(next)
+    }
+
+    fn is_supervisor_relocation(&self, next: &Self) -> bool {
+        // Exact comparison of the whole envelope: no other binding field, intent
+        // or launch authority can change with the path.
+        self.binding.supervisor != next.binding.supervisor
+            && self
+                .relocate_supervisor(next.binding.supervisor.clone())
                 .is_ok_and(|expected| expected == *next)
     }
 

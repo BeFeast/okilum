@@ -75,6 +75,16 @@ fn to_appkit(frame: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
+/// The content size GPUI creates the window with: the size it will have once
+/// `restore` has applied the saved mode (full screen is entered later).
+pub(super) fn initial_bounds(frame: &Frame, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    if frame.fullscreen {
+        normal_bounds(frame, visible)
+    } else {
+        zoom_bounds(frame, visible)
+    }
+}
+
 fn zoom_bounds(frame: &Frame, visible: Bounds<Pixels>) -> Bounds<Pixels> {
     if frame.maximized {
         visible
@@ -112,7 +122,10 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{restore, snapshot};
+pub(super) use native::{
+    is_visible, order_behind, order_front, order_front_regardless, prime, restore, snapshot,
+    window_number,
+};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -185,6 +198,110 @@ mod native {
                 f32::from(bounds.size.height) as f64,
             ),
         )
+    }
+
+    /// Whether AppKit has ordered the window in.
+    pub(crate) fn is_visible(window: &Window) -> bool {
+        // SAFETY: UI-thread message to the live NSWindow; BOOL return.
+        with_window(window, |native| unsafe {
+            let visible: Bool = msg_send![native, isVisible];
+            visible.as_bool()
+        })
+        .unwrap_or(true)
+    }
+
+    /// Before a hidden window is ordered in: the theme background behind its
+    /// first frame instead of GPUI's opaque black, and no open animation.
+    pub(crate) fn prime(window: &Window, background: gpui::Rgba) {
+        // SAFETY: UI-thread messages to the live NSWindow. The autoreleased
+        // NSColor is retained by the window before this call returns.
+        let _ = with_window(window, |native| unsafe {
+            let color: *mut AnyObject = msg_send![
+                objc2::class!(NSColor),
+                colorWithSRGBRed: background.r as f64,
+                green: background.g as f64,
+                blue: background.b as f64,
+                alpha: 1.0_f64
+            ];
+            if let Some(color) = color.as_ref() {
+                let _: () = msg_send![native, setBackgroundColor: color];
+            }
+            // NSWindowAnimationBehaviorNone.
+            let _: () = msg_send![native, setAnimationBehavior: 2_isize];
+        });
+    }
+
+    pub(crate) fn order_front(window: &Window) {
+        // SAFETY: UI-thread message to the live NSWindow.
+        let _ = with_window(window, |native| unsafe {
+            let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        });
+    }
+
+    /// Visible, but neither key nor in front of the window that has the keyboard.
+    pub(crate) fn order_front_regardless(window: &Window) {
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication;
+        // the autoreleased window array lives for this call.
+        let first = with_window(window, |native| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let Some(app) = app.as_ref() else {
+                return true;
+            };
+            let windows: *mut AnyObject = msg_send![app, orderedWindows];
+            let Some(windows) = windows.as_ref() else {
+                return true;
+            };
+            let count: usize = msg_send![windows, count];
+            !(0..count).any(|index| {
+                let other: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+                other.as_ref().is_some_and(|other| {
+                    let visible: Bool = msg_send![other, isVisible];
+                    !std::ptr::eq(other, native) && visible.as_bool()
+                })
+            })
+        })
+        .unwrap_or(true);
+        if first {
+            order_front(window);
+        } else {
+            // Another window of the app is on screen, key or not (activation
+            // is asynchronous): never take the keyboard or the front from it.
+            order_behind(window, None);
+        }
+    }
+
+    /// AppKit's window number, for ordering another window relative to it.
+    pub(crate) fn window_number(window: &Window) -> Option<isize> {
+        // SAFETY: UI-thread message to the live NSWindow; NSInteger return.
+        with_window(window, |native| unsafe { msg_send![native, windowNumber] })
+    }
+
+    /// Visible and never key: just below the window that has the keyboard,
+    /// else below `front`, else at the back. A restored window opened after
+    /// the front one stays behind it, even when the app is not active.
+    pub(crate) fn order_behind(window: &Window, front: Option<isize>) {
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication.
+        let _ = with_window(window, |native| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let key: *mut AnyObject = match app.as_ref() {
+                Some(app) => msg_send![app, keyWindow],
+                None => std::ptr::null_mut(),
+            };
+            let own: isize = msg_send![native, windowNumber];
+            let key = key
+                .as_ref()
+                .map(|key| -> isize { msg_send![key, windowNumber] })
+                .filter(|number| *number != own);
+            match key.or(front).filter(|number| *number != own) {
+                // NSWindowBelow.
+                Some(number) => {
+                    let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+                }
+                None => {
+                    let _: () = msg_send![native, orderBack: std::ptr::null::<AnyObject>()];
+                }
+            }
+        });
     }
 
     pub(crate) fn snapshot(window: &Window, cx: &App) -> Option<Frame> {
@@ -279,6 +396,29 @@ mod tests {
     }
     fn visible() -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(30.)), size(px(1600.), px(830.)))
+    }
+
+    #[test]
+    fn a_window_is_created_at_the_size_its_restored_mode_shows() {
+        let windowed = normal();
+        assert_eq!(
+            initial_bounds(&windowed, visible()),
+            normal_bounds(&windowed, visible())
+        );
+        let zoomed = Frame {
+            maximized: true,
+            ..normal()
+        };
+        assert_eq!(initial_bounds(&zoomed, visible()), visible());
+        let fullscreen = Frame {
+            fullscreen: true,
+            maximized: true,
+            ..normal()
+        };
+        assert_eq!(
+            initial_bounds(&fullscreen, visible()),
+            normal_bounds(&fullscreen, visible())
+        );
     }
 
     #[test]

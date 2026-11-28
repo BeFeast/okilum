@@ -32,6 +32,8 @@ pub fn warm_icons() {
     icons::warm();
 }
 
+// Detection is used by production and this crate's unit tests. A dependency
+// built with test-support only installs synthetic editors for the app tests.
 /// How an editor takes "open this file at line N".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LineArg {
@@ -40,6 +42,7 @@ enum LineArg {
     /// `path:line` (Zed, Sublime Text).
     Suffix,
     /// Path only (`open -a` on macOS without a bundled CLI).
+    #[cfg(any(test, not(feature = "test-support")))]
     None,
 }
 
@@ -50,10 +53,13 @@ struct Known {
     /// Arguments the launcher needs before the file.
     flags: &'static [&'static str],
     /// macOS bundle name and its command-line launcher inside the bundle.
+    #[cfg(any(test, not(feature = "test-support")))]
     mac: &'static [(&'static str, &'static str)],
     /// Executable names on `PATH`, `/snap/bin` and Flatpak exports.
+    #[cfg(any(test, not(feature = "test-support")))]
     unix: &'static [&'static str],
     /// Relative to `%LOCALAPPDATA%` or `%ProgramFiles%`.
+    #[cfg(any(test, not(feature = "test-support")))]
     windows: &'static [&'static str],
     /// Linux desktop-entry ids (`<id>.desktop`) that carry the editor's icon:
     /// distribution packages, Flatpak and Snap (`<snap>_<app>`).
@@ -67,8 +73,11 @@ const KNOWN: &[Known] = &[
         label: "Zed",
         line: LineArg::Suffix,
         flags: &[],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[("Zed.app", "Contents/MacOS/cli")],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["zed", "zeditor", "dev.zed.Zed"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &["Programs\\Zed\\zed.exe"],
         desktop: &["dev.zed.Zed", "zed", "dev.zed.Zed-Preview"],
     },
@@ -81,8 +90,11 @@ const KNOWN: &[Known] = &[
         // classic editor window; `--reuse-window` would pick the Agents one
         // (#1398).
         flags: &["--new-window"],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[("Cursor.app", "Contents/Resources/app/bin/cursor")],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["cursor"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &["Programs\\cursor\\Cursor.exe"],
         desktop: &["cursor", "co.anysphere.cursor"],
     },
@@ -91,8 +103,11 @@ const KNOWN: &[Known] = &[
         label: "VS Code",
         line: LineArg::Goto,
         flags: &[],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[("Visual Studio Code.app", "Contents/Resources/app/bin/code")],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["code", "com.visualstudio.code"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &[
             "Programs\\Microsoft VS Code\\Code.exe",
             "Microsoft VS Code\\Code.exe",
@@ -109,11 +124,14 @@ const KNOWN: &[Known] = &[
         label: "VS Code Insiders",
         line: LineArg::Goto,
         flags: &[],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[(
             "Visual Studio Code - Insiders.app",
             "Contents/Resources/app/bin/code-insiders",
         )],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["code-insiders"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &["Programs\\Microsoft VS Code Insiders\\Code - Insiders.exe"],
         desktop: &["code-insiders", "code-insiders_code-insiders"],
     },
@@ -122,8 +140,11 @@ const KNOWN: &[Known] = &[
         label: "Windsurf",
         line: LineArg::Goto,
         flags: &[],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[("Windsurf.app", "Contents/Resources/app/bin/windsurf")],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["windsurf"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &["Programs\\Windsurf\\Windsurf.exe"],
         desktop: &["windsurf"],
     },
@@ -132,8 +153,11 @@ const KNOWN: &[Known] = &[
         label: "Sublime Text",
         line: LineArg::Suffix,
         flags: &[],
+        #[cfg(any(test, not(feature = "test-support")))]
         mac: &[("Sublime Text.app", "Contents/SharedSupport/bin/subl")],
+        #[cfg(any(test, not(feature = "test-support")))]
         unix: &["subl", "com.sublimetext.three"],
+        #[cfg(any(test, not(feature = "test-support")))]
         windows: &["Sublime Text\\subl.exe", "Sublime Text\\sublime_text.exe"],
         desktop: &["sublime_text", "com.sublimetext.three", "sublime-text_subl"],
     },
@@ -197,6 +221,7 @@ fn with_line(path: &Path, line: usize) -> OsString {
 }
 
 /// Where to look; injectable for tests.
+#[cfg(any(test, not(feature = "test-support")))]
 #[derive(Default)]
 struct Probe {
     mac_apps: Vec<PathBuf>,
@@ -204,8 +229,8 @@ struct Probe {
     windows_roots: Vec<PathBuf>,
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
 impl Probe {
-    #[cfg_attr(test, allow(dead_code))]
     fn current() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut probe = Probe::default();
@@ -245,6 +270,7 @@ impl Probe {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -260,6 +286,7 @@ fn executable(path: &Path) -> bool {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn detect_with(probe: &Probe) -> Vec<Editor> {
     KNOWN
         .iter()

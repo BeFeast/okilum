@@ -60,6 +60,7 @@ pub(crate) struct Keymap {
     pub document: Document,
     pub error: Option<String>,
     pub rows: Vec<Row>,
+    rows_ready: bool,
     seen: Option<Vec<u8>>,
     read_error: bool,
     _poll: Option<Task<()>>,
@@ -297,10 +298,15 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn adopt(bytes: Result<Option<Vec<u8>>, String>, cx: &mut App) {
+    adopt_with_menus(bytes, true, cx);
+}
+
+fn adopt_with_menus(bytes: Result<Option<Vec<u8>>, String>, update_menus: bool, cx: &mut App) {
     let state = cx.global::<Keymap>();
     if bytes.as_ref().is_ok_and(|bytes| *bytes == state.seen) && !state.read_error {
         return;
     }
+    let rows_ready = state.rows_ready;
     let parsed = bytes
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))
@@ -311,13 +317,19 @@ fn adopt(bytes: Result<Option<Vec<u8>>, String>, cx: &mut App) {
         .and_then(|document| Ok((compile(&document, &state.defaults, cx)?, document)));
     match parsed {
         Ok((effective, document)) => {
-            let rows = rows(&state.defaults, &effective, &document, cx);
+            let rows = if rows_ready {
+                rows(&state.defaults, &effective, &document, cx)
+            } else {
+                Vec::new()
+            };
             cx.clear_key_bindings();
             cx.bind_keys(effective);
-            #[cfg(all(unix, feature = "brain"))]
-            brain::app_quit::set_menus(cx);
-            #[cfg(not(all(unix, feature = "brain")))]
-            reader_app_menu::set_menus(cx);
+            if update_menus {
+                #[cfg(all(unix, feature = "brain"))]
+                brain::app_quit::set_menus(cx);
+                #[cfg(not(all(unix, feature = "brain")))]
+                reader_app_menu::set_menus(cx);
+            }
             cx.update_global::<Keymap, _>(|state, _| {
                 state.document = document;
                 state.rows = rows;
@@ -347,10 +359,58 @@ fn adopt(bytes: Result<Option<Vec<u8>>, String>, cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub(crate) fn install(cx: &mut App) {
-    let path = reader_layout::config_base().map(|base| base.join("okilum/keymap.json"));
-    install_at(path.clone(), cx);
-    if let Some(path) = path {
+pub(crate) struct Prepared {
+    path: Option<PathBuf>,
+    bytes: Option<Result<Option<Vec<u8>>, String>>,
+}
+
+impl Prepared {
+    pub(crate) fn load(path: Option<PathBuf>) -> Self {
+        let bytes = path.as_deref().map(read);
+        Self { path, bytes }
+    }
+}
+
+pub(crate) fn default_path() -> Option<PathBuf> {
+    reader_layout::config_base().map(|base| base.join("okilum/keymap.json"))
+}
+
+pub(crate) fn ensure_rows(cx: &mut App) {
+    if !cx.has_global::<Keymap>() || cx.global::<Keymap>().rows_ready {
+        return;
+    }
+    let effective: Vec<_> = cx.key_bindings().borrow().bindings().cloned().collect();
+    let built = {
+        let state = cx.global::<Keymap>();
+        rows(&state.defaults, &effective, &state.document, cx)
+    };
+    cx.update_global::<Keymap, _>(|state, _| {
+        state.rows = built;
+        state.rows_ready = true;
+    });
+}
+
+/// Install keymap using pre-read `keymap.json` bytes and defer building
+/// Settings → Keyboard UI rows until that panel opens.
+pub(crate) fn install_prepared(prepared: Prepared, update_menus: bool, cx: &mut App) {
+    let defaults: Vec<_> = cx.key_bindings().borrow().bindings().cloned().collect();
+    cx.set_global(Keymap {
+        defaults,
+        path: prepared.path.clone(),
+        document: Document::default(),
+        error: None,
+        rows: Vec::new(),
+        rows_ready: false,
+        seen: None,
+        read_error: false,
+        _poll: None,
+        generation: 0,
+        recording: None,
+    });
+    if let Some(bytes) = prepared.bytes {
+        adopt_with_menus(bytes, update_menus, cx);
+    }
+    if let Some(path) = prepared.path {
         poll_file(path, cx);
     }
 }
@@ -390,6 +450,7 @@ fn install_at(path: Option<PathBuf>, cx: &mut App) {
         document: Document::default(),
         error: None,
         rows,
+        rows_ready: true,
         seen: None,
         read_error: false,
         _poll: None,

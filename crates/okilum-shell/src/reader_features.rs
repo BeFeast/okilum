@@ -105,26 +105,41 @@ pub(crate) fn install_defaults(cx: &mut App) {
     cx.set_global(state);
 }
 
-pub(crate) fn install(directory: &Path, cx: &mut App) {
-    // Publish fail-closed defaults even when the profile is unreadable.
-    let path = directory.join("features.json");
-    let saved = if path.exists() {
-        std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= 16 * 1024)
-            .and_then(|_| std::fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-    } else {
-        Some(Saved::default())
-    };
-    let mut state = Features::new(saved.unwrap_or_default(), Some(path));
-    if saved.is_none() {
-        state.error = Some(
-            "Could not read module preferences. The original file is preserved; modules are off."
-                .into(),
-        );
+pub(crate) struct Prepared {
+    state: Features,
+}
+
+impl Prepared {
+    pub(crate) fn load(directory: &Path) -> Self {
+        // Publish fail-closed defaults even when the profile is unreadable.
+        let path = directory.join("features.json");
+        let saved = if path.exists() {
+            std::fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= 16 * 1024)
+                .and_then(|_| std::fs::read(&path).ok())
+                .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+        } else {
+            Some(Saved::default())
+        };
+        let mut state = Features::new(saved.unwrap_or_default(), Some(path));
+        if saved.is_none() {
+            state.error = Some(
+                "Could not read module preferences. The original file is preserved; modules are off."
+                    .into(),
+            );
+        }
+        Self { state }
     }
-    cx.set_global(state);
+}
+
+pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
+    cx.set_global(prepared.state);
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn install(directory: &Path, cx: &mut App) {
+    install_prepared(Prepared::load(directory), cx);
 }
 /// Absent or unreadable application preferences never grant module access.
 pub(crate) fn enabled(feature: Feature, cx: &App) -> bool {

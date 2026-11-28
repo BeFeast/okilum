@@ -1,7 +1,7 @@
 //! Reader glue and integration tests for rendered Markdown table copy (#2025, #3238).
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use gpui_component::text::{TableData, TableSecondaryPress};
+use gpui_component::text::TableSecondaryPress;
 pub(crate) use okilum_shell_viewers::reader_table_copy::*;
 
 /// Install the table menu on a Read-mode TextView. Live Preview is left alone:

@@ -52,7 +52,7 @@ static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSSt
         if (error) *error = @"Okilum is not ready to open the folder.";
         return;
     }
-    // No subprocess or shell: the running app queues this URL before app.run.
+    // The running app queues this URL for its open dispatcher.
     folderOpen(url.absoluteString.UTF8String);
     [NSApp activateIgnoringOtherApps:YES];
 }
@@ -83,5 +83,5 @@ void okilum_folder_service_install(OkilumFolderOpen vaultCallback, OkilumFolderO
     singleFileOpen = singleFileCallback;
     static OkilumFolderService *provider;
     if (!provider) provider = [OkilumFolderService new];
-    [NSApp setServicesProvider:provider];
+    [[NSApplication sharedApplication] setServicesProvider:provider];
 }

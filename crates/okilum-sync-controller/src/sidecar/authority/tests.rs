@@ -407,3 +407,100 @@ fn supervisor_restage_changes_only_supervisor_while_disabled_without_pending_wor
 fn first_with_launch_for_restage_test() -> Envelope {
     Envelope::first_with_launch(binding())
 }
+
+/// An Enabled journal whose macOS helper has claimed its launch generation.
+fn claimed_for_relocation_test() -> Result<Envelope> {
+    let mut value = serde_json::to_value(Envelope::first_with_launch(binding()))?;
+    value["launch"]["phase"] = "Claimed".into();
+    Envelope::from_slice(&serde_json::to_vec(&value)?)
+}
+
+#[test]
+fn supervisor_relocation_changes_only_the_path_of_a_claimed_enabled_helper() -> Result<()> {
+    let claimed = claimed_for_relocation_test()?;
+    let next = claimed.relocate_supervisor("/moved/helper".into())?;
+    Envelope::check_successor(&Stored::Current(claimed.clone()), &next)?;
+    let mut expected = claimed.clone();
+    expected.revision += 1;
+    expected.binding.supervisor = "/moved/helper".into();
+    assert_eq!(next, expected);
+    // The launch generation is kept: the relocated helper re-claims it under
+    // its lease; relocation never grants a fresh Ready generation.
+    assert_eq!(next.launch, claimed.launch);
+    assert!(claimed
+        .relocate_supervisor(claimed.binding.supervisor.clone())
+        .is_err());
+    assert!(claimed.relocate_supervisor("bad\npath".into()).is_err());
+    Ok(())
+}
+
+#[test]
+fn supervisor_relocation_is_refused_outside_a_settled_claimed_enabled_journal() -> Result<()> {
+    let claimed = claimed_for_relocation_test()?;
+    let (stopping, token) = claimed.disable(scope(9))?;
+    let refused = [
+        // Never enrolled through native launch (Windows, legacy), or not yet
+        // registered: there is no claimed helper to move.
+        Envelope::first(binding()),
+        Envelope::first_with_launch(binding()),
+        // User intent other than Enabled, or a pending Stop.
+        claimed.set_intent(Intent::Disabled)?,
+        claimed.set_intent(Intent::Removed)?,
+        stopping.clone(),
+        stopping.complete_stop(&token, &scope(9))?,
+        // An unfinished runtime update.
+        claimed
+            .begin_update(runtime("v2.1.6"), runtime("v2.1.7"))?
+            .expect("new update"),
+    ];
+    for saved in refused {
+        assert!(
+            saved.relocate_supervisor("/moved/helper".into()).is_err(),
+            "{saved:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn supervisor_relocation_cannot_carry_any_other_change() -> Result<()> {
+    let claimed = claimed_for_relocation_test()?;
+    let next = claimed.relocate_supervisor("/moved/helper".into())?;
+    for key in [
+        "instance",
+        "installation",
+        "owner",
+        "state_directory",
+        "device_identity",
+    ] {
+        let mut value = serde_json::to_value(&next)?;
+        value["binding"][key] = if matches!(key, "instance" | "installation") {
+            Uuid::new_v4().to_string().into()
+        } else {
+            "foreign".into()
+        };
+        let forged = Envelope::from_slice(&serde_json::to_vec(&value)?)?;
+        assert!(
+            Envelope::check_successor(&Stored::Current(claimed.clone()), &forged).is_err(),
+            "{key}"
+        );
+    }
+    // Nor a new launch generation, another intent, a Stop or a skipped revision.
+    let mut value = serde_json::to_value(&next)?;
+    value["launch"]["generation"] = Uuid::new_v4().to_string().into();
+    let regenerated = Envelope::from_slice(&serde_json::to_vec(&value)?)?;
+    let mut skipped = next.clone();
+    skipped.revision += 1;
+    for mut forged in [
+        claimed.set_intent(Intent::Disabled)?,
+        claimed.set_intent(Intent::Removed)?,
+        claimed.disable(scope(10))?.0,
+    ] {
+        forged.binding.supervisor = "/moved/helper".into();
+        assert!(Envelope::check_successor(&Stored::Current(claimed.clone()), &forged).is_err());
+    }
+    for forged in [regenerated, skipped] {
+        assert!(Envelope::check_successor(&Stored::Current(claimed.clone()), &forged).is_err());
+    }
+    Ok(())
+}

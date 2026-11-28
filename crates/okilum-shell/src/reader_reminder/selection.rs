@@ -434,7 +434,7 @@ impl Request {
 
     fn apply_line_unchecked(
         &self,
-        reader: &mut Reader,
+        _reader: &mut Reader,
         line: String,
         date: time::Date,
         window: &mut Window,

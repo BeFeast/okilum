@@ -30,6 +30,8 @@ impl KeyboardSettings {
     ) -> Self {
         if !cx.has_global::<Keymap>() {
             install_at(None, cx);
+        } else {
+            ensure_rows(cx);
         }
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search actions, contexts or shortcuts")

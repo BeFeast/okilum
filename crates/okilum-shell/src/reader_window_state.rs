@@ -114,6 +114,7 @@ impl Reader {
             outline_section: None,
             content_status: None,
             shared_session: None,
+            document_painted: false,
             shared_version: 0,
             shared_service_version: 0,
             vault_publication_revision: (0, 0),

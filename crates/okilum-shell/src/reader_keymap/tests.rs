@@ -525,3 +525,36 @@ fn code2809_view_and_bracket_bindings_keep_source_editing_context_and_follow_ove
         );
     });
 }
+
+#[gpui::test]
+fn prepared_install_applies_overrides_immediately_and_builds_rows_lazily(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keymap.json");
+    std::fs::write(
+        &path,
+        bytes(vec![override_for(
+            "Global",
+            "f8",
+            Some(Second::name_for_type()),
+        )]),
+    )
+    .unwrap();
+    let prepared = Prepared::load(Some(path));
+    cx.update(|cx| {
+        cx.bind_keys([KeyBinding::new("f8", First, None)]);
+        install_prepared(prepared, false, cx);
+        assert_eq!(actions("f8", &[], cx), vec![Second::name_for_type()]);
+        assert!(
+            cx.global::<Keymap>().rows.is_empty(),
+            "UI rows stay empty until Settings → Keyboard requests them"
+        );
+        ensure_rows(cx);
+        assert!(
+            cx.global::<Keymap>()
+                .rows
+                .iter()
+                .any(|row| row.action == Second::name_for_type() && row.changed),
+            "lazy rows include adopted overrides"
+        );
+    });
+}

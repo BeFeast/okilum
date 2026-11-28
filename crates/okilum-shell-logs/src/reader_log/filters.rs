@@ -876,13 +876,13 @@ impl LogView {
 pub(crate) struct FilterChipsChanged(pub Vec<FilterChip>);
 impl EventEmitter<FilterChipsChanged> for LogView {}
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl LogView {
     pub fn filter_picker_for_test(&self) -> Option<Entity<ValuePicker>> {
         self.filter_ui.picker.borrow().clone()
     }
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl ValuePicker {
     pub fn counts_for_test(&self) -> Option<Result<Arc<ColumnCounts>, String>> {
         self.counts.clone()
