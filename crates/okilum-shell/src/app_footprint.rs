@@ -1465,7 +1465,7 @@ trait WindowsHost {
     /// dumps now and Okilum's records then; with `notify`, once the
     /// uninstall has finished, a list of the journals still in `drafts`
     /// (#3307). Returns whether that cleanup started.
-    fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> bool;
+    fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> Launch;
     /// Shown by the hook itself when the detached cleanup could not start.
     fn show_notice(&self, notice: &str);
 }
@@ -1478,12 +1478,13 @@ trait WindowsHost {
 /// resolved or the stop fails, it removes nothing.
 #[cfg(any(windows, test))]
 fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
-    // The drafts notice is armed first, read-only, before anything that can
-    // fail or take the hook's time (#3307): after Update.exe has exited it
-    // lists the journals still in the drafts folder, whatever happened here.
+    // The drafts notice is launched first, read-only and on its own thread
+    // (#3307), so it never takes time from the Sync stop or the purge: after
+    // Update.exe has exited it lists the journals still in the drafts folder,
+    // whatever happened here.
     let state = host.state_directory();
     let drafts = state.as_deref().map(draft_spellings).unwrap_or_default();
-    let notifying = host.remove_leftovers(&drafts, false, true);
+    let notice = host.remove_leftovers(&drafts, false, true);
     let outcome = stop_then_remove(
         || {
             use anyhow::Context as _;
@@ -1500,30 +1501,53 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
         },
         |plan| {
             host.remove_registrations();
-            // The removing cleanup is started before the slow purge too; it
-            // also gives the notice when the first helper did not start.
-            let removing = host.remove_leftovers(&drafts, true, !notifying);
-            let report = purge_planned(
+            purge_planned(
                 &plan,
                 state.as_deref(),
                 &host.temp_directory(),
                 &host.documents_directory(),
-            );
-            if !notifying && !removing {
-                if let Some(notice) = kept_drafts_notice(&report, NOTICE_DIALOG) {
-                    host.show_notice(&notice);
-                }
-            }
-            report
+            )
         },
     );
-    if outcome.is_err() && !notifying {
-        // Nothing was removed, yet Velopack still removes the app.
-        if let Some(notice) = drafts_stay_notice(&drafts) {
-            host.show_notice(&notice);
+    let notifying = notice.started();
+    match &outcome {
+        Ok(report) => {
+            // As on main, the removing cleanup starts after the purge; it also
+            // carries the notice when the first helper did not start.
+            let removing = host.remove_leftovers(&drafts, true, !notifying).started();
+            if !notifying && !removing {
+                if let Some(text) = kept_drafts_notice(report, NOTICE_DIALOG) {
+                    host.show_notice(&text);
+                }
+            }
         }
+        // Nothing was removed, yet Velopack still removes the app.
+        Err(_) if !notifying => {
+            if let Some(text) = drafts_stay_notice(&drafts) {
+                host.show_notice(&text);
+            }
+        }
+        Err(_) => {}
     }
     outcome
+}
+
+/// A detached-helper launch, done or still running on its own thread.
+#[cfg(any(windows, test))]
+pub(crate) enum Launch {
+    Done(bool),
+    Running(std::thread::JoinHandle<bool>),
+}
+#[cfg(any(windows, test))]
+impl Launch {
+    /// Whether the helper started (waits for a launch still running; each is
+    /// bounded by `HELPER_LAUNCH_LIMIT`).
+    fn started(self) -> bool {
+        match self {
+            Self::Done(started) => started,
+            Self::Running(launch) => launch.join().unwrap_or(false),
+        }
+    }
 }
 
 /// When the hook removed nothing: the journals that stay, read-only.
@@ -1589,8 +1613,8 @@ fn run_bounded(command: &mut std::process::Command, limit: std::time::Duration) 
                 std::thread::sleep(std::time::Duration::from_millis(50))
             }
             _ => {
+                // Termination is asynchronous on Windows: never wait for it.
                 let _ = child.kill();
-                let _ = child.wait();
                 return false;
             }
         }
@@ -2127,11 +2151,20 @@ mod windows {
             drafts: &[std::path::PathBuf],
             remove: bool,
             notify: bool,
-        ) -> bool {
+        ) -> super::Launch {
             if remove {
                 remove_crash_dumps();
+                return super::Launch::Done(remove_leftovers_after_exit(drafts, remove, notify));
             }
-            remove_leftovers_after_exit(drafts, remove, notify)
+            // The read-only notice launch must not hold up the hook.
+            let drafts = drafts.to_vec();
+            match std::thread::Builder::new()
+                .name("uninstall-notice".into())
+                .spawn(move || remove_leftovers_after_exit(&drafts, remove, notify))
+            {
+                Ok(launch) => super::Launch::Running(launch),
+                Err(_) => super::Launch::Done(false),
+            }
         }
         fn show_notice(&self, notice: &str) {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
@@ -2957,6 +2990,34 @@ mod tests {
         );
     }
 
+    /// #3307: a slow read-only notice launch never delays the Sync stop or
+    /// the purge; its outcome is only awaited after them.
+    #[test]
+    fn a_slow_notice_launch_does_not_delay_the_stop_or_the_purge() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::new(fixture.path());
+        host.notice_launch = Some(std::time::Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let report = windows_hook(&host).unwrap();
+        let stopped = host.stopped_at.get().unwrap();
+        assert!(
+            stopped.duration_since(started) < std::time::Duration::from_secs(1),
+            "the stop waited for the launch"
+        );
+        assert!(!host.state.join("settings.json").exists(), "{report:?}");
+        assert_eq!(
+            host.events(),
+            [
+                "state",
+                "notice",
+                "roots",
+                "stop",
+                "registrations",
+                "leftovers"
+            ]
+        );
+    }
+
     /// #3307: a helper launch that never returns cannot hold the Windows
     /// hook past its budget; it counts as not started and is killed.
     #[cfg(unix)]
@@ -3405,6 +3466,10 @@ mod tests {
         events: std::cell::RefCell<Vec<&'static str>>,
         /// Whether the detached cleanup starts; the drafts folder it got.
         armed: bool,
+        /// How long the read-only notice launch takes, if it runs on a thread.
+        notice_launch: Option<std::time::Duration>,
+        /// When the Sync stop was reached.
+        stopped_at: std::cell::Cell<Option<std::time::Instant>>,
         drafts: std::cell::RefCell<Vec<PathBuf>>,
         /// What the hook showed itself when the cleanup could not start.
         notice: std::cell::RefCell<Option<String>>,
@@ -3432,6 +3497,8 @@ mod tests {
                 isolated: false,
                 events: Default::default(),
                 armed: true,
+                notice_launch: None,
+                stopped_at: Default::default(),
                 drafts: Default::default(),
                 notice: Default::default(),
             }
@@ -3463,6 +3530,7 @@ mod tests {
         }
         fn stop_sync(&self) -> anyhow::Result<()> {
             self.event("stop");
+            self.stopped_at.set(Some(std::time::Instant::now()));
             assert!(
                 self.untouched(),
                 "Sync is stopped before anything is removed"
@@ -3482,14 +3550,21 @@ mod tests {
         fn documents_directory(&self) -> PathBuf {
             self.documents.clone()
         }
-        fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> bool {
+        fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> Launch {
             self.event(match (remove, notify) {
                 (false, _) => "notice",
                 (true, false) => "leftovers",
                 (true, true) => "leftovers+notice",
             });
             *self.drafts.borrow_mut() = drafts.to_vec();
-            self.armed
+            let armed = self.armed;
+            match self.notice_launch {
+                Some(delay) if !remove => Launch::Running(std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    armed
+                })),
+                _ => Launch::Done(armed),
+            }
         }
         fn show_notice(&self, notice: &str) {
             *self.notice.borrow_mut() = Some(notice.to_owned());
