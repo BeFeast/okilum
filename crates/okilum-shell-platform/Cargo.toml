@@ -15,7 +15,7 @@ default = []
 # Mirrors okilum-shell's `linux-sprint` (credential key isolation in text_platform).
 linux-sprint = []
 # Test seams the app crate's tests rely on (open_in test editors, pdf_engine
-# fixture, rich_clipboard test_sink, own_window_capture, network_write_qa).
+# fixture, rich_clipboard test_sink, own_window_capture).
 # okilum-shell enables it as a dev-dependency only; `okilum --build-info`
 # reports it and native_binary_guard.py refuses it.
 test-support = []

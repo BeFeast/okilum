@@ -317,8 +317,6 @@ use okilum_shell_kit::{
     reader_recent_vaults, reader_sidebar, reader_sync_help,
 };
 // Former app modules, now in okilum-shell-platform (#3234).
-#[cfg(test)]
-use okilum_shell_platform::network_write_qa;
 #[cfg(any(windows, test))]
 use okilum_shell_platform::own_window_capture;
 #[cfg(windows)]
