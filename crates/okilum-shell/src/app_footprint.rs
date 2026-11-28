@@ -2226,8 +2226,8 @@ mod windows {
                 &launch,
             ])
             .creation_flags(CREATE_NO_WINDOW);
-        // Two launches fit Velopack's 60 s hook limit with the Sync stop and
-        // the purge: a launcher that hangs counts as not started.
+        // A launcher that hangs counts as not started; the hook never waits
+        // on it before the Sync stop and the purge.
         super::run_bounded(&mut command, super::HELPER_LAUNCH_LIMIT)
     }
 
@@ -2994,15 +2994,38 @@ mod tests {
     /// the purge; its outcome is only awaited after them.
     #[test]
     fn a_slow_notice_launch_does_not_delay_the_stop_or_the_purge() {
+        use std::sync::atomic::Ordering::SeqCst;
         let fixture = tempfile::tempdir().unwrap();
         let mut host = FakeHost::new(fixture.path());
         host.notice_launch = Some(std::time::Duration::from_secs(2));
+        // The purge starts while the notice launch is still pending.
+        let (done, purged) = (host.notice_done.clone(), host.purged.clone());
+        let pending_at_purge = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pending = pending_at_purge.clone();
+        PURGE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |event, _: &Path| {
+                if event == "guarded" {
+                    pending.store(!done.load(SeqCst), SeqCst);
+                    purged.store(true, SeqCst);
+                }
+            }))
+        });
         let started = std::time::Instant::now();
-        let report = windows_hook(&host).unwrap();
+        let report = windows_hook(&host);
+        PURGE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let report = report.unwrap();
         let stopped = host.stopped_at.get().unwrap();
         assert!(
             stopped.duration_since(started) < std::time::Duration::from_secs(1),
             "the stop waited for the launch"
+        );
+        assert!(
+            pending_at_purge.load(SeqCst),
+            "the purge waited for the launch"
+        );
+        assert!(
+            host.notice_done.load(SeqCst),
+            "the launch was awaited after"
         );
         assert!(!host.state.join("settings.json").exists(), "{report:?}");
         assert_eq!(
@@ -3470,6 +3493,10 @@ mod tests {
         notice_launch: Option<std::time::Duration>,
         /// When the Sync stop was reached.
         stopped_at: std::cell::Cell<Option<std::time::Instant>>,
+        /// Set when the notice launch thread has finished; checked by the
+        /// removing launch, which must come after the purge (`purged`).
+        notice_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        purged: std::sync::Arc<std::sync::atomic::AtomicBool>,
         drafts: std::cell::RefCell<Vec<PathBuf>>,
         /// What the hook showed itself when the cleanup could not start.
         notice: std::cell::RefCell<Option<String>>,
@@ -3499,6 +3526,8 @@ mod tests {
                 armed: true,
                 notice_launch: None,
                 stopped_at: Default::default(),
+                notice_done: Default::default(),
+                purged: Default::default(),
                 drafts: Default::default(),
                 notice: Default::default(),
             }
@@ -3557,12 +3586,22 @@ mod tests {
                 (true, true) => "leftovers+notice",
             });
             *self.drafts.borrow_mut() = drafts.to_vec();
+            if remove && self.notice_launch.is_some() {
+                assert!(
+                    self.purged.load(std::sync::atomic::Ordering::SeqCst),
+                    "the removing cleanup is launched after the purge"
+                );
+            }
             let armed = self.armed;
             match self.notice_launch {
-                Some(delay) if !remove => Launch::Running(std::thread::spawn(move || {
-                    std::thread::sleep(delay);
-                    armed
-                })),
+                Some(delay) if !remove => {
+                    let done = self.notice_done.clone();
+                    Launch::Running(std::thread::spawn(move || {
+                        std::thread::sleep(delay);
+                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                        armed
+                    }))
+                }
                 _ => Launch::Done(armed),
             }
         }
