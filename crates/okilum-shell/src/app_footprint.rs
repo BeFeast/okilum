@@ -2898,6 +2898,31 @@ mod tests {
         assert_eq!(*host.notice.borrow(), None);
     }
 
+    /// #3307, macOS: the app runs its editors until quit, so the purge leaves
+    /// the emptied drafts folder for their next journal write; the post-quit
+    /// cleanup removes it when it is still empty.
+    #[test]
+    fn a_purge_for_a_running_app_leaves_the_empty_drafts_folder() {
+        let fixture = DraftFixture::new();
+        let plan = Plan::remove_all(std::slice::from_ref(&fixture.state)).leaving_drafts_folder();
+        let report = purge_planned(
+            &plan,
+            Some(&fixture.state),
+            &fixture.base.join("tmp"),
+            &fixture.documents,
+        );
+        assert_eq!(report.exported_drafts.len(), 1, "{report:?}");
+        let drafts = fixture.state.join("editor-drafts");
+        assert!(drafts.is_dir(), "{report:?}");
+        assert_eq!(std::fs::read_dir(&drafts).unwrap().count(), 0);
+        assert!(!fixture.state.join("settings.json").exists());
+        assert_eq!(
+            std::fs::read_dir(&fixture.state).unwrap().count(),
+            1,
+            "only the drafts folder stays"
+        );
+    }
+
     /// #3307: Sync cannot be stopped, so the hook removes nothing; the drafts
     /// notice was armed before the stop, and when it could not start the
     /// hook names the journals that stay itself.
