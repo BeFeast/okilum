@@ -1,4 +1,5 @@
 //! Re-exports archive viewer + keeps Reader-hosted tests (#996, #3238).
+#[cfg(test)]
 use super::*;
 #[cfg(test)]
 use okilum_shell_viewers::reader_archive::size;

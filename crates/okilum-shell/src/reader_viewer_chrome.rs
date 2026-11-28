@@ -875,7 +875,6 @@ fn find_slot(reader: &Reader, chrome: &ViewerChrome, plan: &HeaderLayout) -> Any
 }
 
 #[inline(never)]
-
 fn file_actions_slot(reader: &Reader, plan: &HeaderLayout, cx: &mut Context<Reader>) -> AnyElement {
     let weak = cx.entity().downgrade();
     let copy_weak = weak.clone();

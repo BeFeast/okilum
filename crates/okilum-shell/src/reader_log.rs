@@ -3,11 +3,11 @@
 //! live in `crates/okilum-shell-logs`.
 use super::*;
 pub(crate) use okilum_shell_logs::reader_log::{
-    bind_keys, chrome, http, remote, view_stack, ClearLogFilters, CopyRawLine, ExtendNextRecord,
-    ExtendPreviousRecord, FocusLogFilter, InvestigationBack, LogData, LogDocument, LogView,
-    NextMark, OpenLogColumns, OpenLogExport, OpenLogFiles, OpenLogLevels, OpenLogSavedViews,
-    OpenLogTimeRange, PreviousMark, RowText, SelectNextRecord, SelectPreviousRecord,
-    ToggleLogFollow, ToggleLogQuery, ToggleMark,
+    bind_keys, chrome, http, remote, ClearLogFilters, CopyRawLine, ExtendNextRecord,
+    ExtendPreviousRecord, FocusLogFilter, InvestigationBack, LogDocument, LogView, NextMark,
+    OpenLogColumns, OpenLogExport, OpenLogFiles, OpenLogLevels, OpenLogSavedViews,
+    OpenLogTimeRange, PreviousMark, SelectNextRecord, SelectPreviousRecord, ToggleLogFollow,
+    ToggleLogQuery, ToggleMark,
 };
 
 pub(crate) mod virtual_sources {
@@ -15,8 +15,6 @@ pub(crate) mod virtual_sources {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
-        use crate::reader_log::{LogData, LogView};
         use crate::*;
         use ::core::prelude::v1::test;
         use gpui::TestAppContext;

@@ -8,13 +8,14 @@ pub(crate) use okilum_shell_sync::reader_settings_sync::managed_service_director
 #[cfg(target_os = "macos")]
 pub(crate) use okilum_shell_sync::reader_settings_sync::native_signing_policy;
 pub(crate) use okilum_shell_sync::reader_settings_sync::{
-    active_controller, presentation, serial_actions, serve_paired, shared, suspend, SyncSettings,
-    ADMISSION,
+    active_controller, presentation, serve_paired, shared, suspend, SyncSettings,
 };
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use okilum_shell_sync::reader_settings_sync::{
     capture_helper_before_update, restart_replaced_helper,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use okilum_shell_sync::reader_settings_sync::{serial_actions, ADMISSION};
 
 #[cfg(unix)]
 pub(crate) mod cli {

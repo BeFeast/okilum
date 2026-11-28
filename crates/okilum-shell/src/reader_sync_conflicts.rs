@@ -7,19 +7,22 @@ use gpui::{App, WeakEntity, Window};
 use std::path::{Path, PathBuf};
 
 pub(crate) use okilum_shell_sync::reader_sync_conflicts::{
-    append_history, show_startup_notice, InventoryView, StartupNotice,
+    append_history, show_startup_notice, StartupNotice,
 };
 
-fn owner_dirty_fn(
-    owner: Option<WeakEntity<crate::Reader>>,
-) -> Option<Box<dyn Fn(&Path, &App) -> bool>> {
+#[cfg(test)]
+use okilum_shell_sync::reader_sync_conflicts::InventoryView;
+
+type OwnerDirty = Box<dyn Fn(&Path, &App) -> bool>;
+
+fn owner_dirty_fn(owner: Option<WeakEntity<crate::Reader>>) -> Option<OwnerDirty> {
     owner.map(|owner| {
         Box::new(move |root: &Path, cx: &App| {
             owner.upgrade().is_some_and(|reader| {
                 let reader = reader.read(cx);
                 reader.vault_root == root && reader.source_is_dirty(cx)
             })
-        }) as Box<dyn Fn(&Path, &App) -> bool>
+        }) as OwnerDirty
     })
 }
 
