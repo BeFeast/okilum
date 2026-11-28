@@ -1,7 +1,7 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
 # app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
-# $Drafts (Okilum's editor drafts folder, one spelling per line, #3307; empty: none)
-# and $Remove ($false when the hook refused to purge: only the drafts notice runs).
+# $Drafts (Okilum's editor drafts folder, one spelling per line, #3307; empty: none),
+# $Remove (remove Okilum's records) and $Notify (list the drafts that stay).
 #
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
@@ -63,7 +63,7 @@ if ($Remove) {
 # ended the hook before the purge finished. $Drafts holds every spelling of
 # the folder (as named, resolved); the first one that still exists is read.
 $folder = $Drafts -split "`n" | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-if ($folder) {
+if ($Notify -and $folder) {
     $text = $null
     try {
         $kept = @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction Stop | Where-Object {
@@ -82,8 +82,7 @@ if ($folder) {
             } catch { }
             "* $note`n  $($file.FullName)"
         }
-        $why = if ($Remove) { 'could not be saved to Documents\Okilum unsaved drafts and were kept' } else { 'stay, because Okilum could not stop Sync and removed none of its data; they are' }
-        $text = "$($kept.Count) unsaved draft(s) $why in $($folder):`n`n" + ($shown -join "`n`n")
+        $text = "$($kept.Count) unsaved draft(s) were kept in $($folder): Okilum could not save them to Documents\Okilum unsaved drafts, or could not finish removing its data.`n`n" + ($shown -join "`n`n")
         if ($kept.Count -gt 10) { $text += "`n`n...and $($kept.Count - 10) more in the same folder." }
         $text += "`n`nThe draft text is the `"text`" field of each file. Installing Okilum again and opening the note also offers to recover it."
     }

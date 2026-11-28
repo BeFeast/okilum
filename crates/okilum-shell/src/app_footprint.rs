@@ -950,6 +950,9 @@ pub(crate) fn purge(
 pub(crate) struct Plan {
     roots: Vec<(PathBuf, Step)>,
     keep: Vec<PathBuf>,
+    /// Leave the (empty) drafts folder for a cleanup after quit: the app
+    /// still runs its editors, whose next journal write needs it (#3307).
+    leave_drafts_folder: bool,
 }
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -969,6 +972,7 @@ impl Plan {
                 .map(|root| (root.clone(), Step::Remove))
                 .collect(),
             keep: Vec::new(),
+            leave_drafts_folder: false,
         }
     }
     /// Sync's retained identity survives even when a root contains it: on
@@ -1048,7 +1052,14 @@ impl Plan {
         Ok(Self {
             roots: steps,
             keep: resolved_keep,
+            leave_drafts_folder: false,
         })
+    }
+    /// See `leave_drafts_folder`.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn leaving_drafts_folder(mut self) -> Self {
+        self.leave_drafts_folder = true;
+        self
     }
 }
 
@@ -1192,6 +1203,7 @@ pub(crate) fn purge_planned(
     // An empty drafts folder goes (a linked one as a link, its target
     // stays), then the folders between it and an emptied root, then the root.
     match std::fs::symlink_metadata(&folder) {
+        Ok(_) if plan.leave_drafts_folder => {}
         Ok(metadata) if metadata.file_type().is_symlink() => {
             if std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_none()) {
                 let _ = remove_entry(&folder, Some(&metadata.file_type()));
@@ -1449,11 +1461,11 @@ trait WindowsHost {
     fn state_directory(&self) -> Option<PathBuf>;
     fn temp_directory(&self) -> PathBuf;
     fn documents_directory(&self) -> PathBuf;
-    /// Crash dumps and the detached cleanup that waits for Update.exe; once
-    /// the uninstall has finished it lists the journals still in `drafts`
-    /// (#3307). With `remove` false it removes nothing and only lists them
-    /// (the hook refused to purge). Returns whether that cleanup started.
-    fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool) -> bool;
+    /// The detached cleanup that waits for Update.exe: with `remove`, crash
+    /// dumps now and Okilum's records then; with `notify`, once the
+    /// uninstall has finished, a list of the journals still in `drafts`
+    /// (#3307). Returns whether that cleanup started.
+    fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> bool;
     /// Shown by the hook itself when the detached cleanup could not start.
     fn show_notice(&self, notice: &str);
 }
@@ -1466,6 +1478,12 @@ trait WindowsHost {
 /// resolved or the stop fails, it removes nothing.
 #[cfg(any(windows, test))]
 fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
+    // The drafts notice is armed first, read-only, before anything that can
+    // fail or take the hook's time (#3307): after Update.exe has exited it
+    // lists the journals still in the drafts folder, whatever happened here.
+    let state = host.state_directory();
+    let drafts = state.as_deref().map(draft_spellings).unwrap_or_default();
+    let notifying = host.remove_leftovers(&drafts, false, true);
     let outcome = stop_then_remove(
         || {
             use anyhow::Context as _;
@@ -1482,19 +1500,16 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
         },
         |plan| {
             host.remove_registrations();
-            let state = host.state_directory();
-            // Armed before the slow work: the detached cleanup reads the kept
-            // drafts from disk, so it names them even when Velopack's hook
-            // limit ends this hook mid-purge.
-            let drafts = state.as_deref().map(draft_spellings).unwrap_or_default();
-            let armed = host.remove_leftovers(&drafts, true);
+            // The removing cleanup is started before the slow purge too; it
+            // also gives the notice when the first helper did not start.
+            let removing = host.remove_leftovers(&drafts, true, !notifying);
             let report = purge_planned(
                 &plan,
                 state.as_deref(),
                 &host.temp_directory(),
                 &host.documents_directory(),
             );
-            if !armed {
+            if !notifying && !removing {
                 if let Some(notice) = kept_drafts_notice(&report, NOTICE_DIALOG) {
                     host.show_notice(&notice);
                 }
@@ -1502,17 +1517,35 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
             report
         },
     );
-    if outcome.is_err() {
-        // Nothing was removed, yet Velopack still removes the app: the
-        // detached helper only says where unsaved drafts stay (#3307).
-        let drafts = host
-            .state_directory()
-            .as_deref()
-            .map(draft_spellings)
-            .unwrap_or_default();
-        host.remove_leftovers(&drafts, false);
+    if outcome.is_err() && !notifying {
+        // Nothing was removed, yet Velopack still removes the app.
+        if let Some(notice) = drafts_stay_notice(&drafts) {
+            host.show_notice(&notice);
+        }
     }
     outcome
+}
+
+/// When the hook removed nothing: the journals that stay, read-only.
+#[cfg(any(windows, test))]
+fn drafts_stay_notice(drafts: &[PathBuf]) -> Option<String> {
+    let folder = drafts.iter().find(|folder| folder.is_dir())?;
+    let mut report = Report::default();
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let path = entry.path();
+        if is_journal(&path) {
+            let note = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|value| value["path"].as_str().map(PathBuf::from));
+            report.kept_drafts.push(KeptDraft {
+                source: path,
+                note,
+                reason: "Okilum could not stop Sync and removed none of its data".into(),
+            });
+        }
+    }
+    kept_drafts_notice(&report, NOTICE_DIALOG)
 }
 
 /// Every spelling the drafts folder has now (as named, resolved without and
@@ -1536,14 +1569,13 @@ fn draft_spellings(state: &Path) -> Vec<PathBuf> {
 /// the drafts folder whose remaining journals it lists (empty: none).
 // Called by the Windows uninstall hook; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn cleanup_script(local: &Path, drafts: &[PathBuf], remove: bool) -> String {
+fn cleanup_script(local: &Path, drafts: &[PathBuf], remove: bool, notify: bool) -> String {
     let drafts: Vec<String> = drafts.iter().map(|d| d.display().to_string()).collect();
     format!(
-        "$Root={}\n$Local={}\n$Drafts={}\n$Remove=${}\n{}",
+        "$Root={}\n$Local={}\n$Drafts={}\n$Remove=${remove}\n$Notify=${notify}\n{}",
         powershell_string(&local.join("BeFeast.Okilum").display().to_string()),
         powershell_string(&local.display().to_string()),
         powershell_string(&drafts.join("\n")),
-        remove,
         include_str!("windows_uninstall_cleanup.ps1")
     )
 }
@@ -1760,6 +1792,9 @@ defaults delete "$id" >/dev/null 2>&1
 # nothing else is in it.
 if [ -n "$state" ]; then
     rm -f "$state/reader-diagnostic.log" "$state/reader-diagnostic.log.previous"
+    # The drafts folder the purge left for the editors that ran until quit;
+    # a journal one wrote after the purge keeps it (#3307).
+    rmdir "$state/editor-drafts" 2>/dev/null
     rmdir "$state" 2>/dev/null
 fi
 lib="$HOME/Library"
@@ -1829,7 +1864,7 @@ fn stop_sync_for_uninstall() -> anyhow::Result<Plan> {
         .context("Sync state parent unavailable")?
         .join("SyncDirect");
     // Decided before the helper stops: an unresolvable path changes nothing.
-    let plan = Plan::keeping(&roots(), &[sync, direct])?;
+    let plan = Plan::keeping(&roots(), &[sync, direct])?.leaving_drafts_folder();
     if crate::reader_history::isolated_state_directory().is_none() {
         // Checks the login agent even when Sync's state folder is gone; the
         // signing policy is needed only when a journal exists.
@@ -2055,11 +2090,16 @@ mod windows {
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(std::env::temp_dir)
         }
-        fn remove_leftovers(&self, drafts: &[std::path::PathBuf], remove: bool) -> bool {
+        fn remove_leftovers(
+            &self,
+            drafts: &[std::path::PathBuf],
+            remove: bool,
+            notify: bool,
+        ) -> bool {
             if remove {
                 remove_crash_dumps();
             }
-            remove_leftovers_after_exit(drafts, remove)
+            remove_leftovers_after_exit(drafts, remove, notify)
         }
         fn show_notice(&self, notice: &str) {
             use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
@@ -2092,7 +2132,11 @@ mod windows {
     /// executables while they are removed. Velopack runs the hook in a job that
     /// ends with it, which kills ordinary child processes, so the waiting
     /// cleanup is created through WMI (`Win32_Process.Create`), outside that job.
-    pub(super) fn remove_leftovers_after_exit(drafts: &[std::path::PathBuf], remove: bool) -> bool {
+    pub(super) fn remove_leftovers_after_exit(
+        drafts: &[std::path::PathBuf],
+        remove: bool,
+        notify: bool,
+    ) -> bool {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let Some(local) = dirs::data_local_dir() else {
@@ -2104,7 +2148,7 @@ mod windows {
              -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
              -NonInteractive -WindowStyle Hidden -EncodedCommand {}'}} }} catch {{ exit 1 }}; \
              if ($null -ne $created -and $created.ReturnValue -eq 0) {{ exit 0 }} else {{ exit 1 }}",
-            super::encoded_command(&super::cleanup_script(&local, drafts, remove))
+            super::encoded_command(&super::cleanup_script(&local, drafts, remove, notify))
         );
         Command::new("powershell.exe")
             .args([
@@ -2167,7 +2211,7 @@ mod tests {
             local.join("okilum").join("editor-drafts"),
             PathBuf::from(r"D:\Okilum’s drafts"),
         ];
-        let script = cleanup_script(local, &drafts, true);
+        let script = cleanup_script(local, &drafts, true, false);
         let root = local.join("BeFeast.Okilum").display().to_string();
         let mut lines = script.lines();
         assert_eq!(
@@ -2201,9 +2245,9 @@ mod tests {
         assert!(script.contains("Get-ChildItem -LiteralPath $folder"));
         assert!(script.contains("$Drafts -split"));
         assert!(script.contains("MessageBox]::Show($text"));
-        assert!(script.contains("\n$Remove=$true\n"));
-        let notice_only = cleanup_script(local, &[], false);
-        assert!(notice_only.contains("FromBase64String(''))\n$Remove=$false\n"));
+        assert!(script.contains("\n$Remove=$true\n$Notify=$false\n"));
+        let notice_only = cleanup_script(local, &[], false, true);
+        assert!(notice_only.contains("FromBase64String(''))\n$Remove=$false\n$Notify=$true\n"));
         for wanted in [
             "velopack_BeFeast.Okilum.log",
             r"Shell\MuiCache",
@@ -2854,6 +2898,37 @@ mod tests {
         assert_eq!(*host.notice.borrow(), None);
     }
 
+    /// #3307: Sync cannot be stopped, so the hook removes nothing; the drafts
+    /// notice was armed before the stop, and when it could not start the
+    /// hook names the journals that stay itself.
+    #[test]
+    fn windows_hook_names_the_drafts_that_stay_when_sync_cannot_be_stopped() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::new(fixture.path());
+        let journal = host.state.join("editor-drafts/k.json");
+        let text =
+            serde_json::json!({"path": fixture.path().join("n.md"), "base": "", "text": "only"})
+                .to_string();
+        write(&journal, &text);
+        host.stop = Err("Sync helper is not answering");
+        assert!(windows_hook(&host).is_err());
+        assert_eq!(host.events(), ["state", "notice", "roots", "stop"]);
+        assert!(host
+            .drafts
+            .borrow()
+            .contains(&host.state.join("editor-drafts")));
+        assert_eq!(*host.notice.borrow(), None, "the armed helper lists them");
+        let mut host = FakeHost::new(fixture.path());
+        host.stop = Err("Sync helper is not answering");
+        host.armed = false;
+        assert!(windows_hook(&host).is_err());
+        assert!(host.untouched());
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), text);
+        let notice = host.notice.borrow().clone().unwrap();
+        assert!(notice.contains(&journal.display().to_string()), "{notice}");
+        assert!(notice.contains("could not stop Sync"), "{notice}");
+    }
+
     /// #3307: an editor that starts its first draft after the guard looked
     /// (no drafts folder yet) creates it in a root that is emptied around it,
     /// so the new journal is judged, not removed with the root.
@@ -3321,8 +3396,12 @@ mod tests {
         fn documents_directory(&self) -> PathBuf {
             self.documents.clone()
         }
-        fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool) -> bool {
-            self.event(if remove { "leftovers" } else { "notice only" });
+        fn remove_leftovers(&self, drafts: &[PathBuf], remove: bool, notify: bool) -> bool {
+            self.event(match (remove, notify) {
+                (false, _) => "notice",
+                (true, false) => "leftovers",
+                (true, true) => "leftovers+notice",
+            });
             *self.drafts.borrow_mut() = drafts.to_vec();
             self.armed
         }
@@ -3343,7 +3422,14 @@ mod tests {
         let report = windows_hook(&host).unwrap();
         assert_eq!(
             host.events(),
-            ["roots", "stop", "registrations", "state", "leftovers"]
+            [
+                "state",
+                "notice",
+                "roots",
+                "stop",
+                "registrations",
+                "leftovers"
+            ]
         );
         assert!(!host.state.join("settings.json").exists(), "{report:?}");
         assert!(!host.state.join("reader").exists(), "{report:?}");
@@ -3368,7 +3454,7 @@ mod tests {
         host.stop = Err("Sync helper is not answering");
         let error = windows_hook(&host).unwrap_err();
         assert!(format!("{error:#}").contains("not answering"), "{error:#}");
-        assert_eq!(host.events(), ["roots", "stop", "state", "notice only"]);
+        assert_eq!(host.events(), ["state", "notice", "roots", "stop"]);
         assert!(host.untouched());
     }
 
@@ -3380,7 +3466,7 @@ mod tests {
         let mut host = FakeHost::new(fixture.path());
         host.sync = PathBuf::from("Okilum").join("Sync");
         assert!(windows_hook(&host).is_err());
-        assert_eq!(host.events(), ["roots", "state", "notice only"]);
+        assert_eq!(host.events(), ["state", "notice", "roots"]);
         assert!(host.untouched());
         // A dangling link as the final component of a root (#3112 review).
         #[cfg(unix)]
@@ -3390,7 +3476,7 @@ mod tests {
             std::fs::remove_dir_all(&config).unwrap();
             std::os::unix::fs::symlink(fixture.path().join("gone"), &config).unwrap();
             assert!(windows_hook(&host).is_err());
-            assert_eq!(host.events(), ["roots", "state", "notice only"]);
+            assert_eq!(host.events(), ["state", "notice", "roots"]);
             assert!(host.state.join("settings.json").exists());
             assert!(std::fs::symlink_metadata(&config).is_ok(), "link kept");
         }
@@ -3406,7 +3492,7 @@ mod tests {
         windows_hook(&host).unwrap();
         assert_eq!(
             host.events(),
-            ["roots", "registrations", "state", "leftovers"]
+            ["state", "notice", "roots", "registrations", "leftovers"]
         );
         assert!(host.sync.join("config/cert.pem").exists());
         assert!(!host.state.join("settings.json").exists());
@@ -3566,7 +3652,7 @@ mod tests {
         std::fs::remove_dir(&gone).unwrap();
         let error = windows_hook(&host).unwrap_err();
         assert!(format!("{error:#}").contains("cannot resolve"), "{error:#}");
-        assert_eq!(host.events(), ["roots", "state", "notice only"]);
+        assert_eq!(host.events(), ["state", "notice", "roots"]);
         assert!(host.state.join("settings.json").exists());
         assert!(host.state.join("Sync/config/cert.pem").exists());
         assert!(is_link(&config), "the junction stays");
