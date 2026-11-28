@@ -1,5 +1,6 @@
 //! Reader glue, native harnesses, and Reader-integration tests for code files (#998, #3238).
 use super::*;
+#[cfg(test)]
 use gpui_component::input::EditorState;
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -9,6 +10,7 @@ pub(crate) use okilum_shell_viewers::reader_code_file::*;
 pub(crate) use okilum_shell_viewers::reader_code_file::{
     bind_keys, structure, Availability, TreeDown, TreeLeft, TreeRight, TreeUp, View,
 };
+#[cfg(any(test, feature = "data-view-native-harness"))]
 use std::time::Instant;
 
 #[cfg(test)]

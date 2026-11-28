@@ -1,17 +1,19 @@
 //! Source-bound link presentation (`impl Reader` glue; non-Reader types and
 //! helpers live in `okilum_shell_text::prepared_links`, #3235).
 use super::*;
+#[cfg(test)]
+use okilum_core::document_links::prepared::LinkState;
 use okilum_core::document_links::{
     self,
-    prepared::{LinkPreparation, LinkState, TargetSnapshot},
+    prepared::{LinkPreparation, TargetSnapshot},
 };
+#[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use okilum_shell_text::prepared_links::{
-    decorate_snippet, external_tooltip, presentation, snippet_links, PreparedDocument,
-    SnippetLinks, States,
+    decorate_snippet, external_tooltip, presentation, snippet_links, PreparedDocument, States,
 };
 
 /// Where to land once the document is rendered.

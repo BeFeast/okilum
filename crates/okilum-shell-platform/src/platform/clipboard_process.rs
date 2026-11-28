@@ -1,23 +1,32 @@
 //! Finite, bounded transport for same-executable native clipboard readers.
+//! Linux app tests share only TIMEOUT via the injected Windows paste provider;
+//! the transport itself runs on macOS/Windows or in this crate's unit tests.
+#[cfg(any(target_os = "macos", windows, test))]
 use gpui_component::input::clipboard::ClipboardReadError as Error;
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 use std::io::ErrorKind;
+use std::time::Duration;
+#[cfg(any(target_os = "macos", windows, test))]
 use std::{
     io::Read,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
+#[cfg(any(target_os = "macos", windows, test))]
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 // Windows flavors use base64 plus a sequence number. One bounded DIB may
 // acquire a 14-byte BMP header; plain reads still pass MAX_BYTES below.
+#[cfg(any(target_os = "macos", windows, test))]
 const MAX_FRAME_BYTES: usize =
     (crate::note_paste::offer::MAX_IMAGE_BYTES + 14).div_ceil(3) * 4 + 32;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(any(target_os = "macos", windows, test))]
 struct Reap(Child);
+#[cfg(any(target_os = "macos", windows, test))]
 impl Drop for Reap {
     fn drop(&mut self) {
         // Kill is harmless after a successful wait; wait also reaps every early return.
@@ -81,6 +90,7 @@ mod windows_tests {
     }
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 pub(super) fn read(
     command: &mut Command,
     deadline: Instant,
@@ -91,6 +101,7 @@ pub(super) fn read(
 
 /// Each caller keeps its payload budget. The admission ceiling also fits the
 /// existing bounded Windows image flavor encoded as base64 plus framing.
+#[cfg(any(target_os = "macos", windows, test))]
 pub(super) fn read_with_limit(
     command: &mut Command,
     deadline: Instant,
@@ -116,13 +127,13 @@ pub(super) fn read_with_limit(
     let stdout = child.0.stdout.take().ok_or(Error::Io)?;
     #[cfg(windows)]
     return read_windows(child, stdout, deadline, cancelled, max_bytes);
-    #[cfg(unix)]
+    #[cfg(all(unix, any(target_os = "macos", test)))]
     {
         read_unix(&mut child, stdout, deadline, cancelled, max_bytes)
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 fn read_unix(
     child: &mut Reap,
     mut stdout: std::process::ChildStdout,
@@ -241,6 +252,7 @@ fn read_windows(
     result
 }
 
+#[cfg(any(target_os = "macos", windows, test))]
 fn decode(bytes: &[u8]) -> Result<Option<String>, Error> {
     let (&status, payload) = bytes.split_first().ok_or(Error::Io)?;
     if status == 0 {

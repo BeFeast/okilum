@@ -720,7 +720,7 @@ fn fix2888_detail_values_select_and_copy_in_full(cx: &mut TestAppContext) {
     draw(visual);
     assert_eq!(har.read_with(visual, |har, _| har.detail_row), Some(url));
     let items: Vec<String> = har.read_with(visual, |har, _| match &har.detail {
-        Some(Detail::Ready(rows)) => copy_items(&rows, url)
+        Some(Detail::Ready(rows)) => copy_items(rows, url)
             .into_iter()
             .map(|(l, _)| l.to_string())
             .collect(),

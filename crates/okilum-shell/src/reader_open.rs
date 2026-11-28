@@ -2848,10 +2848,7 @@ mod entry_tests {
     }
 
     fn explicit_delivery_wins_startup(cx: &mut TestAppContext, entry_first: bool) {
-        use super::super::{
-            reader_history::{ReadingHistory, TestSessionDirectory},
-            reader_startup, Opts,
-        };
+        use super::super::{reader_history::ReadingHistory, reader_startup, Opts};
         let fixture =
             std::env::temp_dir().join(format!("okilum-startup-delivery-{}", uuid::Uuid::new_v4()));
         let state = fixture.join("state");
@@ -2927,10 +2924,7 @@ mod entry_tests {
     /// start screen when there is none. With a window it opens nothing new.
     #[gpui::test]
     fn reopen_without_windows_restores_the_last_vault_or_the_start_screen(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::{ReadingHistory, TestSessionDirectory},
-            reader_startup, Opts,
-        };
+        use super::super::{reader_history::ReadingHistory, reader_startup, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let root = fixture.path().join("Notes");
@@ -3009,8 +3003,7 @@ mod entry_tests {
     #[gpui::test]
     fn launch_reopens_every_vault_window_and_skips_a_missing_one(cx: &mut TestAppContext) {
         use super::super::{
-            reader_history::{ReadingHistory, TestSessionDirectory},
-            reader_open_windows, reader_startup, Opts,
+            reader_history::ReadingHistory, reader_open_windows, reader_startup, Opts,
         };
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
@@ -3401,7 +3394,7 @@ mod entry_tests {
     /// window draws took that window's title.
     #[gpui::test]
     fn every_reader_stays_bound_to_its_own_window(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, Opts};
+        use super::super::Opts;
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Amber", "Bravo", "Charlie"]
@@ -3489,7 +3482,7 @@ mod entry_tests {
     /// the folder and open the renamed vault; a blank name is the folder.
     #[gpui::test]
     fn a_renamed_vault_titles_its_windows_and_links_still_open(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, vault_name, Opts};
+        use super::super::{vault_name, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Gate1", "Gate2"]
@@ -3606,7 +3599,7 @@ mod entry_tests {
     /// without a restart. A broken file afterwards means the folder name.
     #[gpui::test]
     fn a_name_synced_from_another_machine_shows_without_restart(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, vault_name, Opts};
+        use super::super::{vault_name, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let root = fixture.path().join("Gate1");
@@ -3682,10 +3675,7 @@ mod entry_tests {
     /// restored windows carry it.
     #[gpui::test]
     fn a_vault_name_survives_restart_and_restore(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::TestSessionDirectory, reader_open_windows, reader_startup, vault_name,
-            Opts,
-        };
+        use super::super::{reader_open_windows, reader_startup, vault_name, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Gate1", "Gate2", "Gate3"]
@@ -3773,7 +3763,7 @@ mod entry_tests {
     /// every other window of the vault.
     #[gpui::test]
     fn a_rename_from_inside_a_window_retitles_it_and_its_siblings(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, vault_name, Opts};
+        use super::super::{vault_name, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let root = fixture.path().join("Gate1");
@@ -3830,10 +3820,7 @@ mod entry_tests {
     /// launch), and a vault without a name by its folder.
     #[gpui::test]
     fn the_start_screen_names_vaults_like_everywhere_else(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::{ReadingHistory, TestSessionDirectory},
-            reader_startup, vault_name, Opts,
-        };
+        use super::super::{reader_history::ReadingHistory, reader_startup, vault_name, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Gate1", "Gate2", "Gone"]
@@ -3884,9 +3871,7 @@ mod entry_tests {
     /// saw A+A → A on Linux and Windows.
     #[gpui::test]
     fn restore_multiple_vaults_ignores_ask_policy(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::TestSessionDirectory, reader_open_windows, reader_startup, Opts,
-        };
+        use super::super::{reader_open_windows, reader_startup, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Amber", "Bravo"]
@@ -4071,9 +4056,7 @@ mod entry_tests {
     /// vault» converts it; after that the same folder opens as the vault.
     #[gpui::test]
     fn a_plain_folder_open_is_a_folder_view_until_converted(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::ReadingHistory, reader_history::TestSessionDirectory, Opts,
-        };
+        use super::super::{reader_history::ReadingHistory, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let root = fixture.path().join("Cline");
@@ -4236,7 +4219,6 @@ mod entry_tests {
     fn the_vault_service_url_opens_a_vault_and_a_plain_folder_url_does_not(
         cx: &mut TestAppContext,
     ) {
-        use super::super::reader_history::TestSessionDirectory;
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let make = |name: &str| {
@@ -4517,9 +4499,7 @@ mod entry_tests {
     /// its own note, not both on the note used last.
     #[gpui::test]
     fn two_windows_of_one_vault_come_back_on_their_own_notes(cx: &mut TestAppContext) {
-        use super::super::{
-            reader_history::TestSessionDirectory, reader_open_windows, reader_startup, Opts,
-        };
+        use super::super::{reader_open_windows, reader_startup, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let amber = fixture.path().join("Amber");
@@ -4677,7 +4657,7 @@ mod entry_tests {
     /// back the vaults after it; it opens once the vault is ready.
     #[gpui::test]
     fn a_loading_vault_does_not_hold_back_the_restore(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, reader_startup, Opts};
+        use super::super::{reader_startup, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let roots: Vec<PathBuf> = ["Amber", "Bravo"]
@@ -5429,7 +5409,7 @@ mod entry_tests {
     /// and the vault opens. A plain folder pick is a folder view (#3098).
     #[gpui::test]
     fn first_run_choosing_a_vault_folder_keeps_a_window_until_it_opens(cx: &mut TestAppContext) {
-        use super::super::{reader_history::TestSessionDirectory, reader_startup, Opts};
+        use super::super::{reader_startup, Opts};
         let fixture = tempfile::tempdir().unwrap();
         let state = fixture.path().join("state");
         let root = fixture.path().join("Brain");

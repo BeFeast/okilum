@@ -900,12 +900,24 @@ mod tests {
 
         // Matching name without matching UUID is never accepted.
         assert_eq!(
-            resolve_successor_root(&archive, GROVE_ID, &[], &[namesake.clone()], None),
+            resolve_successor_root(
+                &archive,
+                GROVE_ID,
+                &[],
+                std::slice::from_ref(&namesake),
+                None
+            ),
             SuccessorMatch::NotFound
         );
         // Unique UUID match resolves cleanly.
         assert_eq!(
-            resolve_successor_root(&archive, GROVE_ID, &[grove.clone()], &[namesake], None),
+            resolve_successor_root(
+                &archive,
+                GROVE_ID,
+                std::slice::from_ref(&grove),
+                &[namesake],
+                None
+            ),
             SuccessorMatch::Found(grove.canonicalize().unwrap())
         );
         // Duplicate distinct roots with the same UUID require a choice.
@@ -1013,7 +1025,7 @@ mod tests {
         );
         // When outer is known and inner is not: outer (innermost known) wins.
         assert_eq!(
-            find_enclosing_marked_vault(&note, &[outer.clone()]),
+            find_enclosing_marked_vault(&note, std::slice::from_ref(&outer)),
             Some(outer.canonicalize().unwrap())
         );
         // When both are known: innermost known (inner) wins.
