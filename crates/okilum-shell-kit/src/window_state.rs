@@ -187,24 +187,6 @@ pub fn prepare(
     (options, Some(key_with_slot))
 }
 
-/// Session restore opens windows out of their recorded order (the front one
-/// first). The next `prepare` for `key` takes `slot`, the slot the window had
-/// when its frame was saved, so windows of one folder do not swap geometry.
-pub fn assign_slot(key: &str, slot: usize, cx: &mut App) {
-    if cx.has_global::<State>() {
-        cx.global_mut::<State>().next.insert(key.into(), slot);
-    }
-}
-
-/// After a restore: later windows of `key` start at `floor` or above, so they
-/// never take a restored window's slot.
-pub fn raise_slot_floor(key: &str, floor: usize, cx: &mut App) {
-    if cx.has_global::<State>() {
-        let next = cx.global_mut::<State>().next.entry(key.into()).or_insert(0);
-        *next = (*next).max(floor);
-    }
-}
-
 /// A new window with no saved frame (#1007): the preferred size, shrunk to the
 /// primary display's visible area and centred in it. `Bounds::centered` uses
 /// the full display, so a 1500-px window on a 1280-px screen started at -110.

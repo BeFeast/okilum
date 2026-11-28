@@ -240,21 +240,34 @@ mod native {
 
     /// Visible, but neither key nor in front of the window that has the keyboard.
     pub(crate) fn order_front_regardless(window: &Window) {
-        // SAFETY: UI-thread message to the live NSWindow.
-        let _ = with_window(window, |native| unsafe {
+        // SAFETY: UI-thread messages to the live NSWindow and NSApplication;
+        // the autoreleased window array lives for this call.
+        let first = with_window(window, |native| unsafe {
             let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
-            let key: *mut AnyObject = match app.as_ref() {
-                Some(app) => msg_send![app, keyWindow],
-                None => std::ptr::null_mut(),
+            let Some(app) = app.as_ref() else {
+                return true;
             };
-            if key.is_null() {
-                let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
-            } else {
-                // NSWindowBelow the current key window.
-                let number: isize = msg_send![&*key, windowNumber];
-                let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
-            }
-        });
+            let windows: *mut AnyObject = msg_send![app, orderedWindows];
+            let Some(windows) = windows.as_ref() else {
+                return true;
+            };
+            let count: usize = msg_send![windows, count];
+            !(0..count).any(|index| {
+                let other: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+                other.as_ref().is_some_and(|other| {
+                    let visible: Bool = msg_send![other, isVisible];
+                    !std::ptr::eq(other, native) && visible.as_bool()
+                })
+            })
+        })
+        .unwrap_or(true);
+        if first {
+            order_front(window);
+        } else {
+            // Another window of the app is on screen, key or not (activation
+            // is asynchronous): never take the keyboard or the front from it.
+            order_behind(window, None);
+        }
     }
 
     /// AppKit's window number, for ordering another window relative to it.
