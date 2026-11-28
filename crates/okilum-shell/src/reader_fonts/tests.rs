@@ -2,6 +2,33 @@ use super::*;
 use ::core::prelude::v1::test;
 
 #[test]
+fn bundled_selections_resolve_before_enumeration() {
+    for (requested, role, expected) in [
+        ("noto sans", Role::Note, brand::SANS_FONT),
+        ("CASCADIA CODE", Role::Code, brand::MONO_FONT),
+        ("cascadia code", Role::Note, brand::MONO_FONT),
+        ("NOTO SANS", Role::Code, brand::SANS_FONT),
+    ] {
+        assert_eq!(
+            resolve_lazy(requested, role, || {
+                panic!("bundled selection requested the system catalog")
+            }),
+            expected
+        );
+    }
+
+    let catalog = Catalog::new(vec!["Example Sans".into()]);
+    assert_eq!(
+        resolve_lazy("example sans", Role::Note, || &catalog),
+        "Example Sans"
+    );
+    assert_eq!(
+        resolve_lazy("Missing Font", Role::Code, || &catalog),
+        brand::MONO_FONT
+    );
+}
+
+#[test]
 fn catalog_uses_available_names_and_embedded_fallbacks() {
     let catalog = Catalog::new(vec![
         "Example Sans".into(),
@@ -34,8 +61,9 @@ fn document_fonts_persist_and_missing_fonts_fall_back_without_rewriting(cx: &mut
         crate::test_init(cx);
         brand::apply_theme(cx);
         brand::load_fonts(cx).unwrap();
-        install(cx);
         reader_ui_state::install(directory.path(), cx);
+        prepare_catalog(cx);
+        install(cx);
         assert_eq!(note(cx), brand::SANS_FONT);
         assert_eq!(code(cx), brand::MONO_FONT);
         reader_ui_state::set_selected_font(Role::Note, brand::MONO_FONT, cx);
@@ -44,6 +72,11 @@ fn document_fonts_persist_and_missing_fonts_fall_back_without_rewriting(cx: &mut
         reader_ui_state::install(directory.path(), cx);
         assert_eq!(note(cx), brand::MONO_FONT);
         assert_eq!(code(cx), brand::SANS_FONT);
+        if LAZY_CATALOG {
+            let fonts = cx.global::<DocumentFonts>();
+            assert!(fonts.catalog.get().is_none());
+            assert!(fonts.pending.take().is_none());
+        }
         let style = reader_text_zoom::document_style(cx);
         assert_eq!(
             style.inline_code_font_family.as_deref(),

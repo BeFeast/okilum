@@ -1,14 +1,16 @@
 //! Document typography. The application chrome keeps the branded UI font.
 use super::*;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use std::cell::{Cell, OnceCell};
 
 #[cfg(test)]
 mod list_layout_tests;
 
 pub(crate) use okilum_shell_kit::font_role::Role;
 
+const LAZY_CATALOG: bool = cfg!(target_os = "macos");
+
 struct Catalog(Vec<SharedString>);
-impl Global for Catalog {}
 impl Catalog {
     fn new(names: Vec<String>) -> Self {
         let mut names = names;
@@ -27,16 +29,81 @@ impl Catalog {
     }
 }
 
-/// Enumerate once after registering embedded fonts, never per frame or note.
-pub(crate) fn install(cx: &mut App) {
-    if cx.try_global::<Catalog>().is_none() {
-        cx.set_global(Catalog::new(cx.text_system().all_font_names()));
+#[derive(Default)]
+struct DocumentFonts {
+    catalog: OnceCell<Catalog>,
+    pending: Cell<Option<Task<Catalog>>>,
+}
+
+impl Global for DocumentFonts {}
+
+impl DocumentFonts {
+    fn catalog(&self, cx: &App) -> &Catalog {
+        self.catalog.get_or_init(|| match self.pending.take() {
+            Some(pending) => futures::executor::block_on(pending),
+            None => Catalog::new(cx.text_system().all_font_names()),
+        })
     }
 }
+
+fn embedded_family(selected: &str) -> Option<&'static str> {
+    [brand::SANS_FONT, brand::MONO_FONT]
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(selected))
+}
+
+fn resolve_lazy<'a>(
+    selected: &str,
+    role: Role,
+    catalog: impl FnOnce() -> &'a Catalog,
+) -> SharedString {
+    match embedded_family(selected) {
+        Some(name) => name.into(),
+        None => catalog().resolve(selected, role),
+    }
+}
+
+/// Overlap CoreText enumeration with the rest of startup only when saved
+/// preferences need a system family. Bundled selections never wait for it.
+pub(crate) fn prepare_catalog(cx: &mut App) {
+    if LAZY_CATALOG
+        && [Role::Note, Role::Code]
+            .into_iter()
+            .any(|role| embedded_family(reader_ui_state::selected_font(role, cx)).is_none())
+    {
+        let text = cx.text_system().clone();
+        let pending = cx
+            .background_executor()
+            .spawn(async move { Catalog::new(text.all_font_names()) });
+        // Catalog::new includes both bundled families even if this task
+        // enumerates before brand::load_fonts registers their faces.
+        cx.default_global::<DocumentFonts>()
+            .pending
+            .set(Some(pending));
+    }
+}
+
+/// Keep eager enumeration after font registration on Linux and Windows.
+/// On macOS, only a system selection or the Settings picker needs the list.
+pub(crate) fn install(cx: &mut App) {
+    if !cx.has_global::<DocumentFonts>() {
+        cx.set_global(DocumentFonts::default());
+    }
+    if !LAZY_CATALOG {
+        cx.global::<DocumentFonts>().catalog(cx);
+    }
+}
+
 pub(crate) fn family(role: Role, cx: &App) -> SharedString {
-    cx.try_global::<Catalog>()
-        .map(|catalog| catalog.resolve(reader_ui_state::selected_font(role, cx), role))
-        .unwrap_or_else(|| role.default_family().into())
+    let Some(fonts) = cx.try_global::<DocumentFonts>() else {
+        return role.default_family().into();
+    };
+    let selected = reader_ui_state::selected_font(role, cx);
+    if LAZY_CATALOG {
+        resolve_lazy(selected, role, || fonts.catalog(cx))
+    } else {
+        fonts.catalog(cx).resolve(selected, role)
+    }
 }
 pub(crate) fn note(cx: &App) -> SharedString {
     family(Role::Note, cx)
@@ -87,7 +154,8 @@ impl Picker {
         self.choices = Some([Role::Note, Role::Code].map(|role| {
             let selected = family(role, cx);
             let items = cx
-                .global::<Catalog>()
+                .global::<DocumentFonts>()
+                .catalog(cx)
                 .0
                 .iter()
                 .cloned()
@@ -95,7 +163,7 @@ impl Picker {
                 .collect::<Vec<_>>();
             let index = items
                 .iter()
-                .position(|item| item.0 == selected)
+                .position(|item| item.0.eq_ignore_ascii_case(&selected))
                 .map(|row| gpui_component::IndexPath::default().row(row));
             let choice = cx.new(|cx| {
                 SelectState::new(SearchableVec::new(items), index, window, cx).searchable(true)

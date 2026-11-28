@@ -1231,6 +1231,7 @@ fn main() {
             window_state::install(directory, cx);
         }
         drop(recovery_phase);
+        reader_fonts::prepare_catalog(cx);
         cx.set_global(platform::ManagedClipboard(clipboard));
         // Notes take images and rich text where the platform can read them (#1602).
         if let Some(clipboard) = note_paste::platform_note_clipboard() {
