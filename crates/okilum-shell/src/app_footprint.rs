@@ -672,8 +672,9 @@ enum Settled {
 }
 
 /// Test-only: runs at `"guarded"` (after the drafts guard, before any
-/// removal; the state folder) and `"claim"` (just before a judged journal is
-/// moved aside; the journal), standing in for a racing editor.
+/// removal; the state folder), `"claim"` (just before a judged journal is
+/// moved aside; the journal), standing in for a racing editor, and
+/// `"purged"` (when the purge has finished; the state folder).
 #[cfg(test)]
 type PurgeHook = Box<dyn FnMut(&'static str, &Path)>;
 #[cfg(test)]
@@ -1120,6 +1121,15 @@ pub(crate) fn purge_planned(
     temp: &Path,
     documents: &Path,
 ) -> Report {
+    let report = purge_and_settle(plan, state, temp, documents);
+    #[cfg(test)]
+    if let Some(state) = state {
+        purge_hook("purged", state);
+    }
+    report
+}
+
+fn purge_and_settle(plan: &Plan, state: Option<&Path>, temp: &Path, documents: &Path) -> Report {
     let mut report = Report::default();
     let vaults = state.map(recorded_vaults).unwrap_or_default();
     let guard = state.map(DraftGuard::of).unwrap_or_default();
@@ -3003,11 +3013,10 @@ mod tests {
         let pending_at_purge = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pending = pending_at_purge.clone();
         PURGE_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |event, _: &Path| {
-                if event == "guarded" {
-                    pending.store(!done.load(SeqCst), SeqCst);
-                    purged.store(true, SeqCst);
-                }
+            *hook.borrow_mut() = Some(Box::new(move |event, _: &Path| match event {
+                "guarded" => pending.store(!done.load(SeqCst), SeqCst),
+                "purged" => purged.store(true, SeqCst),
+                _ => {}
             }))
         });
         let started = std::time::Instant::now();
@@ -3588,8 +3597,9 @@ mod tests {
             *self.drafts.borrow_mut() = drafts.to_vec();
             if remove && self.notice_launch.is_some() {
                 assert!(
-                    self.purged.load(std::sync::atomic::Ordering::SeqCst),
-                    "the removing cleanup is launched after the purge"
+                    self.purged.load(std::sync::atomic::Ordering::SeqCst)
+                        && !self.state.join("settings.json").exists(),
+                    "the removing cleanup is launched after the purge has finished"
                 );
             }
             let armed = self.armed;
