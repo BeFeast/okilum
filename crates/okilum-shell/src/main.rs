@@ -1256,7 +1256,7 @@ fn main() {
     // Register before launch: macOS can deliver files before the launch callback.
     let (open_tx, open_rx) = async_channel::unbounded();
     #[cfg(target_os = "macos")]
-    folder_service::install(open_tx.clone());
+    let service_open_tx = open_tx.clone();
     app.on_open_urls(move |urls| {
         let _ = open_tx.try_send(urls);
     });
@@ -1274,6 +1274,9 @@ fn main() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
+        // GPUI must create its NSApplication subclass before Services uses it.
+        #[cfg(target_os = "macos")]
+        folder_service::install(service_open_tx);
         reader_reminder_notify::install(cx);
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);

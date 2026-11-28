@@ -1,10 +1,8 @@
-# Defer macOS platform-init waits at cold launch (gpui-pre-macos / gpui-pre-apple 0.3.3) — PROPOSAL (needs Oleg OK)
+# Defer macOS platform initialization at cold launch (GPUI 0.3.3)
 
-Status: **Proposal only — not wired into the build.** Requires Oleg's approval per
-`AGENTS.md` («Vendored `gpui-kit`»). Prepared un-wired patches live at:
-
-- `scripts/patches/gpui-pre-macos/0004-defer-startup-platform-init.diff`
-- `scripts/patches/gpui-pre-apple/0002-background-metal-device-creation.diff`
+**Approved by Oleg on 2026-11-28 and wired into the checksum-pinned vendor setup.**
+The performance estimates below are based on the original M4 traces. The
+patched build still needs a native launch comparison.
 
 ## Problem (measured on Apple Silicon M4)
 
@@ -15,11 +13,11 @@ In cold-launch traces (`after3/launch-1..5.jsonl`) and Instruments Time Profiler
 `app.run` callback even executes. Four GPUI/AppKit platform-init operations
 account for a large share of that main-thread stall:
 
-| wait | where today | measured M4 cost | proposed change | expected saving |
+| wait | baseline source | measured M4 cost | change | expected saving |
 |---|---|---|---|---|
 | `TISCopyCurrentKeyboardLayoutInputSource` (called **twice**: `MacPlatform::new` + `App::new_app`) | `gpui-pre-macos/src/platform.rs`, `src/keyboard.rs` | 5+ on-CPU ms + ~28 ms off-CPU XPC wait (~33 ms wall) | Make `MacKeyboardLayout` and `MacKeyboardMapper` lazy (`Rc<OnceCell<...>>`, main-thread-only) and share one cached instance across `MacPlatform` and `App` | **~30–35 ms** |
-| `MacPlatform::on_system_wake` → `[GPUIApplication sharedApplication]` + `did_finish_launching` → `[NSWorkspace sharedWorkspace]` XPC | `gpui-pre-macos/src/platform.rs` | 9 on-CPU ms + ~17 ms off-CPU wait in `on_system_wake`; `NSWorkspace` XPC before `finish_launching` | Track `delegate_installed` in `MacPlatformState` (avoid premature `sharedApplication` before `run()`), and defer `register_system_wake_observer` via `DispatchQueue::main().exec_async_f` until after `finish_launching` returns | **~15–25 ms** |
-| `MetalRenderer::create_device` (`MTLCopyAllDevices`) synchronous in `prepare_pipelines()` and repeated in `MetalRenderer::new()` | `gpui-pre-apple/src/metal_renderer.rs` | 7 on-CPU ms + XPC wait (~10–15 ms wall) in `MacPlatform::new`, plus second call in first `open_window` | Move `create_device()` inside the `gpui-metal-pipelines` background thread started by `prepare_pipelines()`, cache in `SharedDevice`, and reuse in `MetalRenderer::new()` | **~10–18 ms** |
+| `MacPlatform::on_system_wake` → `[GPUIApplication sharedApplication]` + `did_finish_launching` → `[NSWorkspace sharedWorkspace]` XPC | `gpui-pre-macos/src/platform.rs` | 9 on-CPU ms + ~17 ms off-CPU wait in `on_system_wake`; `NSWorkspace` XPC before `finish_launching` | Store the callback without touching AppKit and queue registration on the main queue after the launch callback | **~15–25 ms** |
+| `MetalRenderer::create_device` (`MTLCopyAllDevices`) synchronous in `prepare_pipelines()` and repeated in `MetalRenderer::new()` | `gpui-pre-apple/src/metal_renderer.rs` | 7 on-CPU ms + XPC wait (~10–15 ms wall) in `MacPlatform::new`, plus second call in first `open_window` | Move `create_device()` inside the `gpui-metal-pipelines` background thread started by `prepare_pipelines()`, publish the selected device and reuse it in both renderer constructors | **~10–18 ms** |
 | `Pasteboard::general()` / `find()` eager in `MacPlatform::new`; `MacPlatform::os_version()` called per menu item | `gpui-pre-macos/src/platform.rs` | ~2–5 ms pasteboard IPC + repeated `NSProcessInfo` calls during `create_menu_bar` | Lazy `Option<Pasteboard>` initialized on first clipboard access; cache `os_version()` in `OnceLock<Version>` | **~2–5 ms** |
 | AppKit `-[NSApplication finishLaunching]` → `_customizeMainMenu` / `_addTextInputMenuItems:` / `+[NSWritingToolsCoordinator isWritingToolsAvailable]` | AppKit internal (before `applicationDidFinishLaunching:`) | ~8–12 ms on-CPU | **No GPUI core patch proposed** (see below) | 0 ms in GPUI; app-side menu deferral already removes the second pass (`_agent_pushMenuBarItems`) |
 
@@ -31,9 +29,9 @@ Total expected main-thread saving before the first window: **~57–83 ms**.
 
 1. **Lazy keyboard layout & mapper (`src/keyboard.rs`, `src/platform.rs`)**:
    - `MacKeyboardLayout` wraps `Rc<OnceCell<MacKeyboardLayoutInfo>>` (`Clone`).
-     `MacKeyboardLayout::lazy()` performs no Carbon/TIS call; `id()` / `name()`
-     initialize it on first use on the main thread (preserving Apple's
-     main-thread requirement for `TISCopyCurrentKeyboardLayoutInputSource`).
+     `MacKeyboardLayout::new()` only allocates the cache. On first use,
+     `id()` and `name()` resolve the layout on the main thread, as required by
+     `TISCopyCurrentKeyboardLayoutInputSource`.
    - `MacKeyboardMapper` holds a clone of that `MacKeyboardLayout` plus
      `OnceCell<Option<HashMap<char, char>>>`. `map_key_equivalent(..., false)`
      (used by `KeyBinding::new`) never queries TIS; `map_key_equivalent(..., true)`
@@ -44,21 +42,22 @@ Total expected main-thread saving before the first window: **~57–83 ms**.
    - `on_keyboard_layout_change` swaps in fresh lazy instances so layout
      switches still refresh accurately with at most one TIS query.
 2. **Deferred system-wake observer (`src/platform.rs`)**:
-   - `MacPlatformState` tracks `delegate_installed: bool`, set in `MacPlatform::run`
-     after `app.setDelegate_(app_delegate)`.
-   - `MacPlatform::on_system_wake` skips `[APP_CLASS sharedApplication]` while
-     `!state.delegate_installed` (before `run()`, `delegate` was always `nil`,
-     so the `sharedApplication` call in `App::new_app` did wasted work).
-   - `did_finish_launching` invokes `finish_launching()` first, then defers
-     `register_system_wake_observer(observer)` onto `DispatchQueue::main()` via
-     `exec_async_f` (retaining `observer` until the deferred registration
-     finishes and releases it). System wake cannot occur during the cold-launch
-     callback.
-   - **Okilum integration note**: `crates/okilum-shell/src/folder_service/bridge.m`
-     currently calls `[NSApp setServicesProvider:provider]` before `app.run()`,
-     which relied on `on_system_wake` having already called `sharedApplication`.
-     When wiring this patch in, either call `[NSApplication sharedApplication]`
-     or move `folder_service::install` into `app.run` (or `will_finish_launching`).
+   - `MacPlatform::on_system_wake` stores the callback without instantiating
+     AppKit. After the launch callback returns, `did_finish_launching` makes
+     the original GPUI delegate available for registration.
+   - Once both the callback and delegate are available, the delegate is consumed
+     as a one-shot registration token. This also covers a callback installed
+     after launch. Registration uses the delegate from GPUI's launch even if
+     application code wraps the current delegate.
+   - Main-queue registration and wake delivery retain the delegate and check
+     its platform pointer, which is cleared when `app.run()` returns. The
+     observer starts receiving notifications when registration runs. Its
+     initialization can still precede the first displayed frame.
+   - Okilum installs its Finder Services provider at the start of the launch
+     callback, after GPUI initializes its `NSApplication` subclass. The
+     Objective-C bridge uses `[NSApplication sharedApplication]` at that point.
+     The URL callback and the shared open queue are set up before launch so
+     early macOS file and URL opens can still be queued.
 3. **Lazy pasteboards and cached OS version (`src/platform.rs`)**:
    - `general_pasteboard` and `find_pasteboard` become `Option<Pasteboard>`,
      initialized on first read/write.
@@ -67,16 +66,15 @@ Total expected main-thread saving before the first window: **~57–83 ms**.
 
 ### 2. `scripts/patches/gpui-pre-apple/0002-background-metal-device-creation.diff`
 
-- Extends `0001-shared-background-metal-pipelines.diff` in `src/metal_renderer.rs`:
-  - Adds a process-wide `SharedDevice` (`Mutex<Option<metal::Device>>` +
-    `Condvar`) initialized inside the `gpui-metal-pipelines` background thread
-    that `prepare_pipelines()` spawns from `MacPlatform::new`.
-  - `prepare_pipelines()` spawns the thread immediately without calling
-    `MetalRenderer::create_device()` (`MTLCopyAllDevices`) on the main thread.
-  - `MetalRenderer::new()` obtains its device from `shared_device()` (reusing
-    the already-enumerated device from the background thread, or waiting if
-    still in flight) instead of calling `MTLCopyAllDevices` a second time when
-    opening the first window.
+- Extends `0001-shared-background-metal-pipelines.diff` in
+  `src/metal_renderer.rs`. The existing `gpui-metal-pipelines` thread chooses a
+  device with the existing selection rules and publishes the owned
+  `metal::Device` before compiling the shaders. Both windowed and offscreen
+  renderers use that device. Window-layer setup remains on its usual thread.
+- Window creation waits only if device selection is still in progress. The
+  first draw still waits for the pipelines if compilation is in progress. A
+  panic during device selection or pipeline compilation wakes the waiters and
+  propagates the error at the affected operation.
 
 ### 3. Why `_customizeMainMenu` / `_addTextInputMenuItems:` is not patched in GPUI
 
@@ -95,19 +93,16 @@ Deferring `cx.set_menus(...)` on the app side (implemented separately on
 
 - **Upkeep cost**: Low. All changes are self-contained inside
   `gpui_macos/src/{keyboard.rs,platform.rs}` and
-  `gpui_apple/src/metal_renderer.rs` (three files that Okilum already patches
-  for #2825 and #1615). No GPUI trait signatures change (`Platform`,
-  `PlatformKeyboardLayout`, `PlatformKeyboardMapper` stay identical). On a
-  `gpui-pre*` upgrade, rebasing ~120 lines across those three files takes
-  minutes and is guarded by the existing checksum-pinned `gpui-pre-apple-setup.py`
-  verifier and macOS vendor unit tests (`scripts/ci/gpui-macos-vendor-tests.sh`).
+  `gpui_apple/src/metal_renderer.rs`. The patches preserve the GPUI trait
+  signatures. Rebase against these three files on a GPUI snapshot upgrade
+  and run the checksum-pinned vendor verifier and macOS vendor unit tests.
 - **Alternatives considered**:
   - App-side changes alone (already implemented on `perf/launch-preinit`) cut
     ~75–90 ms from Okilum's own startup path, but cannot touch the ~206 ms spent
     inside `MacPlatform::new` + `App::new_app` + `NSApplication finishLaunching`.
   - Calling `TISCopyCurrentKeyboardLayoutInputSource` on a background thread is
     unsafe (Apple's HIToolbox/TSM asserts main-thread affinity on macOS).
-    Main-thread lazy initialization is safe and removes it from startup entirely.
+    Main-thread lazy initialization postpones the query until a caller needs the layout or its key equivalents.
 
 ## Upstream plan
 
@@ -117,21 +112,24 @@ Deferring `cx.set_menus(...)` on the app side (implemented separately on
 - **Snapshot publisher**: [Jason Lee (`huacnlee`)](https://crates.io/api/v1/crates/gpui-pre/owners)
   publishes the `gpui-pre*` crates.io snapshots from `zed-industries/zed`
   (`Cargo.toml` metadata points to `zed-industries/zed`).
-- **Upstreamability**: High. All three changes (lazy TIS keyboard layout/mapper,
+- **Upstreamability**: High. The changes (lazy TIS keyboard layout/mapper,
   deferred `NSWorkspace` wake observer without premature `sharedApplication`,
   background Metal device selection shared with pipeline compilation, plus lazy
   pasteboard/cached `os_version`) are completely general with zero Okilum hooks
   and benefit every GPUI macOS app's cold launch.
 - **Submission**: Opening any upstream issue or PR to `zed-industries/zed`
-  awaits Oleg's separate approval after this proposal is approved and measured on
-  M4.
+  awaits Oleg's separate approval. Measure the wired build on M4 before
+  proposing submission.
 
-## Wiring & rollback (once approved)
+## Verification and rollback
 
-- Wiring: add the patch entries and updated `tree_sha256` / `changed_files` to
-  `scripts/gpui-pre-macos/manifest.json` and `scripts/gpui-pre-apple/manifest.json`,
-  add a unit test in `gpui-pre-macos` covering lazy layout/mapper and
-  `delegate_installed`, and update `crates/okilum-shell/src/folder_service/bridge.m`
-  to ensure `NSApplication` exists before `setServicesProvider:`.
-- Rollback: remove the two patch entries from the manifests and restore the
-  prior `tree_sha256` / `changed_files` values.
+- `scripts/vendor-setup.sh` applies both patches after their crate's existing
+  patch stack. The manifests pin patch digests, the exact archives, the
+  generated trees and the list of changed files.
+- `scripts/ci/gpui-macos-vendor-tests.sh` requires the keyboard-cache and wake
+  registration tests to run. The M4 smoke should measure cold launch to first
+  frame, switch input sources and try a layout-specific shortcut, exercise
+  clipboard and Find, check wake delivery after sleep, and invoke both Finder
+  Services with the app closed and already running.
+- Roll back the integration commit to restore the previous manifests and
+  startup behavior together.

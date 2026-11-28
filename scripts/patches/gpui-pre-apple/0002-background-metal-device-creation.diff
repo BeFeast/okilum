@@ -1,133 +1,224 @@
 gpui_apple: move Metal device enumeration onto the pipeline startup thread
 
-PROPOSAL (needs Oleg OK — not wired into scripts/gpui-pre-apple/manifest.json).
-
-Moves `MetalRenderer::create_device` (`MTLCopyAllDevices`) into the background
-thread spawned by `prepare_pipelines()` and caches the chosen `metal::Device`
-in `SharedDevice`, so neither `MacPlatform::new` nor the first `MetalRenderer::new`
-blocks the main thread enumerating Metal devices.
+Select the device in the existing background pipeline task. Publish the
+owned device before compilation so window setup can overlap with it, and
+use the same device for windowed and offscreen renderers. Propagate a
+selection failure to waiting renderers as well as pipeline waiters.
 
 diff --git a/src/metal_renderer.rs b/src/metal_renderer.rs
-index bcda3dfc2..bca1faef1 100644
+index bcda3df..cc8fbd5 100644
 --- a/src/metal_renderer.rs
 +++ b/src/metal_renderer.rs
-@@ -153,7 +153,7 @@ pub struct PathRasterizationVertex {
+@@ -126,7 +126,6 @@ pub struct MetalRenderer {
+     /// For headless rendering, tracks whether output should be opaque
+     opaque: bool,
+     command_queue: CommandQueue,
+-    shared_pipelines: Arc<SharedPipelines>,
+     pipelines: OnceLock<Arc<Pipelines>>,
+     unit_vertices: metal::Buffer,
+     #[allow(clippy::arc_with_non_send_sync)]
+@@ -153,7 +152,7 @@ pub struct PathRasterizationVertex {
  impl MetalRenderer {
      /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
      pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>, transparent: bool) -> Self {
 -        let device = Self::create_device();
-+        let device = shared_device();
- 
++        let device = shared_startup().device();
+
          let layer = metal::MetalLayer::new();
          layer.set_device(&device);
-@@ -1202,7 +1202,77 @@ fn read_texture_to_image(texture: &metal::TextureRef) -> Result<RgbaImage> {
+@@ -184,7 +183,7 @@ impl MetalRenderer {
+     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
+     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
+-        let device = Self::create_device();
++        let device = shared_startup().device();
+         Self::new_internal(device, None, true, instance_buffer_pool)
+     }
+
+@@ -216,9 +215,6 @@ impl MetalRenderer {
+         opaque: bool,
+         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+     ) -> Self {
+-        // Built once per device on a background thread; see `SharedPipelines`.
+-        let shared_pipelines = shared_pipelines(&device);
+-
+         fn to_float2_bits(point: PointF) -> u64 {
+             let mut output = point.y.to_bits() as u64;
+             output <<= 32;
+@@ -267,7 +263,6 @@ impl MetalRenderer {
+             is_unified_memory,
+             opaque,
+             command_queue,
+-            shared_pipelines,
+             pipelines: OnceLock::new(),
+             unit_vertices,
+             instance_buffer_pool,
+@@ -284,7 +279,7 @@ impl MetalRenderer {
+     /// Waits for the shared pipelines the first time a draw needs them, so a
+     /// frame is never encoded without them.
+     fn pipelines(&self) -> &Pipelines {
+-        self.pipelines.get_or_init(|| self.shared_pipelines.wait())
++        self.pipelines.get_or_init(|| shared_startup().pipelines())
+     }
+
+     pub fn layer(&self) -> Option<&metal::MetalLayerRef> {
+@@ -1202,87 +1197,95 @@ fn read_texture_to_image(texture: &metal::TextureRef) -> Result<RgbaImage> {
  /// (runtime shader source, empty Metal cache), and renderers created later
  /// reuse the result instead of building it on the main thread.
  pub fn prepare_pipelines() {
 -    shared_pipelines(&MetalRenderer::create_device());
-+    let _ = start_shared_device_and_pipelines();
-+}
-+
-+struct SharedDevice {
-+    device: Mutex<Option<metal::Device>>,
-+    ready: Condvar,
-+}
-+
-+impl SharedDevice {
-+    fn wait(&self) -> metal::Device {
-+        let mut device = self.device.lock();
-+        while device.is_none() {
-+            self.ready.wait(&mut device);
-+        }
-+        device.as_ref().unwrap().clone()
-+    }
-+}
-+
-+struct SharedStartup {
-+    device: Arc<SharedDevice>,
-+    pipelines: Arc<SharedPipelines>,
-+}
-+
-+fn shared_device() -> metal::Device {
-+    start_shared_device_and_pipelines().device.wait()
-+}
-+
-+fn start_shared_device_and_pipelines() -> &'static SharedStartup {
-+    static STARTUP: OnceLock<SharedStartup> = OnceLock::new();
-+    STARTUP.get_or_init(|| {
-+        let device = Arc::new(SharedDevice {
-+            device: Mutex::new(None),
-+            ready: Condvar::new(),
-+        });
-+        let pipelines = Arc::new(SharedPipelines {
-+            registry_id: Mutex::new(None),
-+            result: Mutex::new(None),
-+            ready: Condvar::new(),
-+        });
-+        let build = {
-+            let device = device.clone();
-+            let pipelines = pipelines.clone();
-+            move || {
-+                objc::rc::autoreleasepool(|| {
-+                    let chosen = MetalRenderer::create_device();
-+                    *pipelines.registry_id.lock() = Some(chosen.registry_id());
-+                    *device.device.lock() = Some(chosen.clone());
-+                    device.ready.notify_all();
-+
-+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                        Arc::new(build_pipelines(&chosen))
-+                    }))
-+                    .map_err(|panic| {
-+                        panic
-+                            .downcast_ref::<&str>()
-+                            .map(|message| message.to_string())
-+                            .or_else(|| panic.downcast_ref::<String>().cloned())
-+                            .unwrap_or_else(|| "error building metal pipelines".into())
-+                    });
-+                    *pipelines.result.lock() = Some(result);
-+                    pipelines.ready.notify_all();
-+                });
-+            }
-+        };
-+        let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
-+        if let Err(error) = builder.spawn(build.clone()) {
-+            log::error!("building metal pipelines on the main thread: {error}");
-+            build();
-+        }
-+        SharedStartup { device, pipelines }
-+    })
++    shared_startup();
  }
- 
- /// The library and pipelines depend only on the device, not on a window.
-@@ -1218,7 +1288,7 @@ struct Pipelines {
+
+-/// The library and pipelines depend only on the device, not on a window.
+-struct Pipelines {
+-    paths_rasterization: metal::RenderPipelineState,
+-    path_sprites: metal::RenderPipelineState,
+-    shadows: metal::RenderPipelineState,
+-    quads: metal::RenderPipelineState,
+-    underlines: metal::RenderPipelineState,
+-    monochrome_sprites: metal::RenderPipelineState,
+-    polychrome_sprites: metal::RenderPipelineState,
+-    surfaces: metal::RenderPipelineState,
++#[derive(Default)]
++struct StartupResult {
++    device: Option<metal::Device>,
++    pipelines: Option<std::result::Result<Arc<Pipelines>, String>>,
  }
- 
- struct SharedPipelines {
+
+-struct SharedPipelines {
 -    registry_id: u64,
-+    registry_id: Mutex<Option<u64>>,
-     result: Mutex<Option<std::result::Result<Arc<Pipelines>, String>>>,
+-    result: Mutex<Option<std::result::Result<Arc<Pipelines>, String>>>,
++#[derive(Default)]
++struct SharedStartup {
++    result: Mutex<StartupResult>,
      ready: Condvar,
  }
-@@ -1239,10 +1309,9 @@ impl SharedPipelines {
- /// One background build per process for the first device; another device
- /// (rare) gets its own build.
- fn shared_pipelines(device: &metal::Device) -> Arc<SharedPipelines> {
+
+-impl SharedPipelines {
+-    fn wait(&self) -> Arc<Pipelines> {
++impl SharedStartup {
++    fn device(&self) -> metal::Device {
+         let mut result = self.result.lock();
+-        while result.is_none() {
+-            self.ready.wait(&mut result);
++        self.ready.wait_while(&mut result, |result| {
++            result.device.is_none() && result.pipelines.is_none()
++        });
++        if let Some(device) = &result.device {
++            return device.clone();
+         }
+-        match result.as_ref().unwrap() {
+-            Ok(pipelines) => pipelines.clone(),
++        match result.pipelines.as_ref().unwrap() {
+             Err(message) => panic!("{message}"),
++            Ok(_) => unreachable!("Metal pipelines were built without a device"),
+         }
+     }
+-}
+
+-/// One background build per process for the first device; another device
+-/// (rare) gets its own build.
+-fn shared_pipelines(device: &metal::Device) -> Arc<SharedPipelines> {
 -    static FIRST: OnceLock<Arc<SharedPipelines>> = OnceLock::new();
 -    let first = FIRST.get_or_init(|| start_pipelines(device.clone()));
 -    if first.registry_id == device.registry_id() {
 -        first.clone()
-+    let startup = start_shared_device_and_pipelines();
-+    if *startup.pipelines.registry_id.lock() == Some(device.registry_id()) {
-+        startup.pipelines.clone()
-     } else {
-         start_pipelines(device.clone())
+-    } else {
+-        start_pipelines(device.clone())
++    fn pipelines(&self) -> Arc<Pipelines> {
++        let mut result = self.result.lock();
++        self.ready
++            .wait_while(&mut result, |result| result.pipelines.is_none());
++        match result.pipelines.as_ref().unwrap() {
++            Ok(pipelines) => pipelines.clone(),
++            Err(message) => panic!("{message}"),
++        }
      }
-@@ -1250,7 +1319,7 @@ fn shared_pipelines(device: &metal::Device) -> Arc<SharedPipelines> {
- 
- fn start_pipelines(device: metal::Device) -> Arc<SharedPipelines> {
-     let shared = Arc::new(SharedPipelines {
+ }
+
+-fn start_pipelines(device: metal::Device) -> Arc<SharedPipelines> {
+-    let shared = Arc::new(SharedPipelines {
 -        registry_id: device.registry_id(),
-+        registry_id: Mutex::new(Some(device.registry_id())),
-         result: Mutex::new(None),
-         ready: Condvar::new(),
-     });
+-        result: Mutex::new(None),
+-        ready: Condvar::new(),
+-    });
+-    let build = {
+-        let shared = shared.clone();
+-        move || {
+-            // A failed build still fails the first draw, as it did in `new`.
+-            // This thread has no autorelease pool of its own: drain the
+-            // strings and descriptors the bindings autorelease. The pool sits
+-            // outside `catch_unwind`, so it is popped on failure too.
+-            let result = objc::rc::autoreleasepool(|| {
+-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-                    Arc::new(build_pipelines(&device))
+-                }))
+-            })
+-            .map_err(|panic| {
+-                panic
+-                    .downcast_ref::<&str>()
+-                    .map(|message| message.to_string())
+-                    .or_else(|| panic.downcast_ref::<String>().cloned())
+-                    .unwrap_or_else(|| "error building metal pipelines".into())
+-            });
+-            *shared.result.lock() = Some(result);
+-            shared.ready.notify_all();
++fn shared_startup() -> &'static SharedStartup {
++    static STARTUP: OnceLock<Arc<SharedStartup>> = OnceLock::new();
++    STARTUP.get_or_init(|| {
++        let startup = Arc::new(SharedStartup::default());
++        let build = {
++            let startup = startup.clone();
++            move || {
++                let result = objc::rc::autoreleasepool(|| {
++                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                        let device = MetalRenderer::create_device();
++                        // Renderers can set up their layer and queue while the same
++                        // device builds the pipelines.
++                        startup.result.lock().device = Some(device.clone());
++                        startup.ready.notify_all();
++                        Arc::new(build_pipelines(&device))
++                    }))
++                })
++                .map_err(|panic| {
++                    panic
++                        .downcast_ref::<&str>()
++                        .map(|message| message.to_string())
++                        .or_else(|| panic.downcast_ref::<String>().cloned())
++                        .unwrap_or_else(|| "error initializing Metal device or pipelines".into())
++                });
++                // A panic before publishing the device must also wake device waiters.
++                startup.result.lock().pipelines = Some(result);
++                startup.ready.notify_all();
++            }
++        };
++        let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
++        if let Err(error) = builder.spawn(build.clone()) {
++            log::error!("initializing Metal on the calling thread: {error}");
++            build();
+         }
+-    };
+-    let builder = std::thread::Builder::new().name("gpui-metal-pipelines".into());
+-    if let Err(error) = builder.spawn(build.clone()) {
+-        log::error!("building metal pipelines on the main thread: {error}");
+-        build();
+-    }
+-    shared
++        startup
++    })
++}
++
++/// The library and pipelines depend only on the device, not on a window.
++struct Pipelines {
++    paths_rasterization: metal::RenderPipelineState,
++    path_sprites: metal::RenderPipelineState,
++    shadows: metal::RenderPipelineState,
++    quads: metal::RenderPipelineState,
++    underlines: metal::RenderPipelineState,
++    monochrome_sprites: metal::RenderPipelineState,
++    polychrome_sprites: metal::RenderPipelineState,
++    surfaces: metal::RenderPipelineState,
+ }
+
+ fn build_pipelines(device: &metal::Device) -> Pipelines {

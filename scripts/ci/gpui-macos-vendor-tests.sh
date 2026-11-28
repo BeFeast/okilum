@@ -37,6 +37,11 @@ for test in data_drags_are_told_by_type_and_only_accepted_flavors_are_read \
     grep -q "window::tests::$test \.\.\. ok" "$log" \
         || { echo "gpui-macos-vendor-tests: $test did not run" >&2; exit 1; }
 done
+for test in keyboard::tests::keyboard_layout_and_mapper_share_lazy_input_source \
+            platform::tests::system_wake_observer_is_scheduled_once_after_launch; do
+    grep -q "$test \.\.\. ok" "$log" \
+        || { echo "gpui-macos-vendor-tests: $test did not run" >&2; exit 1; }
+done
 passed="$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$log" | tail -1)"
 [ "${passed:-0}" -ge 10 ] \
     || { echo "gpui-macos-vendor-tests: expected at least 10 passing tests, got ${passed:-0}" >&2; exit 1; }

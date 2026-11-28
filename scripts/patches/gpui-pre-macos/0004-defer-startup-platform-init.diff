@@ -1,18 +1,16 @@
 gpui_macos: defer keyboard layout, wake observer and pasteboard setup at startup
 
-PROPOSAL (needs Oleg OK — not wired into scripts/gpui-pre-macos/manifest.json).
-
-Removes eager Carbon TIS queries (called twice during MacPlatform::new and
-App::new_app), premature [GPUIApplication sharedApplication] + synchronous
-[NSWorkspace sharedWorkspace] wake observer registration before
-finish_launching, eager NSPasteboard lookups, and per-menu-item OS version
-queries from the macOS cold-launch critical path.
+Share a main-thread layout query between the keyboard layout and mapper,
+replacing both caches on input-source changes. Record the wake callback
+without creating NSApplication, and register its observer once after
+launch using the original delegate. Defer pasteboard lookups to first
+use and cache the system version for menu construction.
 
 diff --git a/src/keyboard.rs b/src/keyboard.rs
-index 2b5b644a3..03749679f 100644
+index 2b5b644..9959633 100644
 --- a/src/keyboard.rs
 +++ b/src/keyboard.rs
-@@ -1,5 +1,9 @@
+@@ -1,31 +1,42 @@
  use collections::HashMap;
 -use std::ffi::{CStr, c_void};
 +use std::{
@@ -20,19 +18,23 @@ index 2b5b644a3..03749679f 100644
 +    ffi::{CStr, c_void},
 +    rc::Rc,
 +};
- 
+
  use objc::{msg_send, runtime::Object, sel, sel_impl};
- 
-@@ -10,22 +14,28 @@ use crate::{
+
+ use gpui::{KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper};
++use objc2::MainThreadMarker;
+
+ use crate::{
+     TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty, kTISPropertyInputSourceID,
      kTISPropertyLocalizedName,
  };
- 
+
 -pub(crate) struct MacKeyboardLayout {
 +struct MacKeyboardLayoutInfo {
      id: String,
      name: String,
  }
- 
+
 +#[derive(Clone)]
 +pub(crate) struct MacKeyboardLayout {
 +    info: Rc<OnceCell<MacKeyboardLayoutInfo>>,
@@ -43,31 +45,39 @@ index 2b5b644a3..03749679f 100644
 +    layout: MacKeyboardLayout,
 +    key_equivalents: OnceCell<Option<HashMap<char, char>>>,
  }
- 
+
  impl PlatformKeyboardLayout for MacKeyboardLayout {
      fn id(&self) -> &str {
 -        &self.id
 +        &self.resolve().id
      }
- 
+
      fn name(&self) -> &str {
 -        &self.name
 +        &self.resolve().name
      }
  }
- 
-@@ -35,7 +45,7 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
+
+@@ -35,23 +46,36 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
          mut keystroke: Keystroke,
          use_key_equivalents: bool,
      ) -> KeybindingKeystroke {
 -        if use_key_equivalents && let Some(key_equivalents) = &self.key_equivalents {
-+        if use_key_equivalents && let Some(key_equivalents) = self.get_key_equivalents() {
-             if keystroke.key.chars().count() == 1
-                 && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
-             {
-@@ -46,12 +56,31 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
+-            if keystroke.key.chars().count() == 1
+-                && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
+-            {
+-                keystroke.key = key.to_string();
+-            }
++        if use_key_equivalents
++            && keystroke.key.chars().count() == 1
++            && let Some(key_equivalents) = self.get_key_equivalents()
++            && let Some(key) = key_equivalents.get(&keystroke.key.chars().next().unwrap())
++        {
++            keystroke.key = key.to_string();
+         }
+         KeybindingKeystroke::from_keystroke(keystroke)
      }
- 
+
      fn get_key_equivalents(&self) -> Option<&HashMap<char, char>> {
 -        self.key_equivalents.as_ref()
 +        self.key_equivalents
@@ -75,19 +85,12 @@ index 2b5b644a3..03749679f 100644
 +            .as_ref()
      }
  }
- 
+
  impl MacKeyboardLayout {
-+    pub(crate) fn lazy() -> Self {
+     pub(crate) fn new() -> Self {
 +        Self {
 +            info: Rc::new(OnceCell::new()),
 +        }
-+    }
-+
-+    #[allow(dead_code)]
-     pub(crate) fn new() -> Self {
-+        let layout = Self::lazy();
-+        let _ = layout.resolve();
-+        layout
 +    }
 +
 +    fn resolve(&self) -> &MacKeyboardLayoutInfo {
@@ -95,46 +98,76 @@ index 2b5b644a3..03749679f 100644
 +    }
 +
 +    fn query_current() -> MacKeyboardLayoutInfo {
++        MainThreadMarker::new().expect("keyboard layout must be queried on the main thread");
          unsafe {
              let current_keyboard = TISCopyCurrentKeyboardLayoutInputSource();
- 
-@@ -71,16 +100,27 @@ impl MacKeyboardLayout {
- 
+
+@@ -71,16 +95,17 @@ impl MacKeyboardLayout {
+
              let _: () = msg_send![current_keyboard, release];
- 
+
 -            Self { id, name }
 +            MacKeyboardLayoutInfo { id, name }
          }
      }
  }
- 
+
  impl MacKeyboardMapper {
 -    pub(crate) fn new(layout_id: &str) -> Self {
 -        let key_equivalents = get_key_equivalents(layout_id);
-+    pub(crate) fn lazy(layout: MacKeyboardLayout) -> Self {
+-
+-        Self { key_equivalents }
++    pub(crate) fn new(layout: MacKeyboardLayout) -> Self {
 +        Self {
 +            layout,
 +            key_equivalents: OnceCell::new(),
 +        }
-+    }
- 
--        Self { key_equivalents }
-+    #[allow(dead_code)]
-+    pub(crate) fn new(layout_id: &str) -> Self {
-+        let key_equivalents = OnceCell::new();
-+        let _ = key_equivalents.set(get_key_equivalents(layout_id));
-+        Self {
-+            layout: MacKeyboardLayout::lazy(),
-+            key_equivalents,
-+        }
      }
  }
- 
+
+@@ -1500,3 +1525,29 @@ fn get_key_equivalents(layout_id: &str) -> Option<HashMap<char, char>> {
+
+     Some(HashMap::from_iter(mappings.iter().cloned()))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn keyboard_layout_and_mapper_share_lazy_input_source() {
++        let layout = MacKeyboardLayout::new();
++        let mapper = MacKeyboardMapper::new(layout.clone());
++        assert!(layout.info.get().is_none());
++        assert!(mapper.key_equivalents.get().is_none());
++
++        // The test harness runs off-main. Seed the cached result of the TIS query.
++        let info = layout.info.get_or_init(|| MacKeyboardLayoutInfo {
++            id: "com.apple.keylayout.German".into(),
++            name: "German".into(),
++        });
++        assert_eq!(layout.id(), info.id);
++        assert_eq!(layout.name(), info.name);
++        assert_eq!(mapper.get_key_equivalents().unwrap().get(&'['), Some(&'ö'));
++
++        let replacement = MacKeyboardLayout::new();
++        assert!(replacement.info.get().is_none());
++        assert_eq!(layout.id(), "com.apple.keylayout.German");
++    }
++}
 diff --git a/src/platform.rs b/src/platform.rs
-index aea6b9a67..6f7a16009 100644
+index aea6b9a..32cb7df 100644
 --- a/src/platform.rs
 +++ b/src/platform.rs
-@@ -172,12 +172,13 @@ pub(crate) struct MacPlatformState {
+@@ -41,6 +41,7 @@ use objc::{
+     class,
+     declare::ClassDecl,
+     msg_send,
++    rc::StrongPtr,
+     runtime::{Class, Object, Sel},
+     sel, sel_impl,
+ };
+@@ -172,13 +173,12 @@ pub(crate) struct MacPlatformState {
      text_system: Arc<dyn PlatformTextSystem>,
      renderer_context: renderer::Context,
      headless: bool,
@@ -145,12 +178,13 @@ index aea6b9a67..6f7a16009 100644
      reopen: Option<Box<dyn FnMut()>>,
      on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
      on_thermal_state_change: Option<Box<dyn FnMut()>>,
-     on_system_wake: Option<Box<dyn FnMut()>>,
-+    delegate_installed: bool,
-     system_wake_observer_registered: bool,
+-    on_system_wake: Option<Box<dyn FnMut()>>,
+-    system_wake_observer_registered: bool,
++    system_wake: SystemWakeObserver,
      quit: Option<Box<dyn FnMut() -> bool>>,
      menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
-@@ -188,6 +189,7 @@ pub(crate) struct MacPlatformState {
+     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
+@@ -188,12 +188,27 @@ pub(crate) struct MacPlatformState {
      finish_launching: Option<Box<dyn FnOnce()>>,
      dock_menu: Option<id>,
      menus: Option<Vec<OwnedMenu>>,
@@ -158,18 +192,36 @@ index aea6b9a67..6f7a16009 100644
      keyboard_mapper: Rc<MacKeyboardMapper>,
      /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
      cursor_visible: Arc<AtomicBool>,
-@@ -218,8 +220,8 @@ impl MacPlatform {
-             renderer::prepare_pipelines();
+     system_notifications: crate::system_notifications::SystemNotificationState,
+ }
+
++#[derive(Default)]
++struct SystemWakeObserver {
++    callback: Option<Box<dyn FnMut()>>,
++    // Filled after the launch callback, consumed when registration is scheduled.
++    pending_delegate: Option<id>,
++}
++
++impl SystemWakeObserver {
++    fn take_pending_delegate(&mut self) -> Option<id> {
++        self.callback.as_ref()?;
++        self.pending_delegate.take()
++    }
++}
++
+ impl MacPlatform {
+     pub fn new(headless: bool) -> Self {
+         let marker = MainThreadMarker::new().expect("Mac platform not created on main thread");
+@@ -219,7 +234,7 @@ impl MacPlatform {
          }
- 
--        let keyboard_layout = MacKeyboardLayout::new();
+
+         let keyboard_layout = MacKeyboardLayout::new();
 -        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
-+        let keyboard_layout = MacKeyboardLayout::lazy();
-+        let keyboard_mapper = Rc::new(MacKeyboardMapper::lazy(keyboard_layout.clone()));
- 
++        let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.clone()));
+
          let state = Mutex::new(MacPlatformState {
              headless,
-@@ -227,8 +229,8 @@ impl MacPlatform {
+@@ -227,8 +242,8 @@ impl MacPlatform {
              background_executor: BackgroundExecutor::new(dispatcher.clone()),
              foreground_executor: ForegroundExecutor::new(dispatcher),
              renderer_context: renderer::Context::default(),
@@ -180,20 +232,21 @@ index aea6b9a67..6f7a16009 100644
              reopen: None,
              quit: None,
              menu_command: None,
-@@ -241,8 +243,10 @@ impl MacPlatform {
+@@ -240,9 +255,9 @@ impl MacPlatform {
+             dock_menu: None,
              on_keyboard_layout_change: None,
              on_thermal_state_change: None,
-             on_system_wake: None,
-+            delegate_installed: false,
-             system_wake_observer_registered: false,
+-            on_system_wake: None,
+-            system_wake_observer_registered: false,
++            system_wake: SystemWakeObserver::default(),
              menus: None,
 +            keyboard_layout,
              keyboard_mapper,
              cursor_visible: Arc::new(AtomicBool::new(true)),
              system_notifications: crate::system_notifications::SystemNotificationState::new(),
-@@ -472,15 +476,20 @@ impl MacPlatform {
+@@ -472,15 +487,20 @@ impl MacPlatform {
      }
- 
+
      fn os_version() -> Version {
 -        let version = unsafe {
 -            let process_info = NSProcessInfo::processInfo(nil);
@@ -220,42 +273,74 @@ index aea6b9a67..6f7a16009 100644
 +            .clone()
      }
  }
- 
-@@ -512,6 +521,7 @@ impl Platform for MacPlatform {
-             let app: id = msg_send![APP_CLASS, sharedApplication];
-             let app_delegate: id = msg_send![APP_DELEGATE_CLASS, new];
-             app.setDelegate_(app_delegate);
-+            self.0.lock().delegate_installed = true;
- 
-             let self_ptr = self as *const Self as *const c_void;
-             (*app).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
-@@ -981,12 +991,12 @@ impl Platform for MacPlatform {
-     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
-         let mut state = self.0.lock();
-         state.on_system_wake = Some(callback);
--        if state.system_wake_observer_registered {
-+        if !state.delegate_installed || state.system_wake_observer_registered {
-             return;
-         }
-         drop(state);
- 
--        // SAFETY: APP_CLASS is registered during startup and returns the shared NSApplication.
-+        // SAFETY: delegate_installed is set in run() after sharedApplication and setDelegate_.
+
+@@ -510,19 +530,20 @@ impl Platform for MacPlatform {
+
          unsafe {
              let app: id = msg_send![APP_CLASS, sharedApplication];
-             let delegate: id = msg_send![app, delegate];
-@@ -1033,7 +1043,7 @@ impl Platform for MacPlatform {
+-            let app_delegate: id = msg_send![APP_DELEGATE_CLASS, new];
+-            app.setDelegate_(app_delegate);
++            let app_delegate = StrongPtr::new(msg_send![APP_DELEGATE_CLASS, new]);
+
+             let self_ptr = self as *const Self as *const c_void;
+             (*app).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
+-            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
++            (**app_delegate).set_ivar(MAC_PLATFORM_IVAR, self_ptr);
++            app.setDelegate_(*app_delegate);
+
+             let pool = NSAutoreleasePool::new(nil);
+             app.run();
+             pool.drain();
+
+             (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+-            (*NSWindow::delegate(app)).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
++            (**app_delegate).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
++            self.0.lock().system_wake.pending_delegate = None;
+         }
      }
- 
+
+@@ -979,21 +1000,14 @@ impl Platform for MacPlatform {
+     }
+
+     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
+-        let mut state = self.0.lock();
+-        state.on_system_wake = Some(callback);
+-        if state.system_wake_observer_registered {
+-            return;
+-        }
+-        drop(state);
+-
+-        // SAFETY: APP_CLASS is registered during startup and returns the shared NSApplication.
+-        unsafe {
+-            let app: id = msg_send![APP_CLASS, sharedApplication];
+-            let delegate: id = msg_send![app, delegate];
+-            if delegate != nil {
+-                register_system_wake_observer(delegate);
+-                self.0.lock().system_wake_observer_registered = true;
+-            }
++        let delegate = {
++            let mut state = self.0.lock();
++            state.system_wake.callback = Some(callback);
++            state.system_wake.take_pending_delegate()
++        };
++        if let Some(delegate) = delegate {
++            // SAFETY: app.run() keeps the launched delegate alive.
++            unsafe { dispatch_with_delegate(delegate, register_system_wake_deferred) };
+         }
+     }
+
+@@ -1033,7 +1047,7 @@ impl Platform for MacPlatform {
+     }
+
      fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
 -        Box::new(MacKeyboardLayout::new())
 +        Box::new(self.0.lock().keyboard_layout.clone())
      }
- 
+
      fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-@@ -1131,23 +1141,35 @@ impl Platform for MacPlatform {
+@@ -1131,23 +1145,35 @@ impl Platform for MacPlatform {
      }
- 
+
      fn read_from_clipboard(&self) -> Option<ClipboardItem> {
 -        let state = self.0.lock();
 -        state.general_pasteboard.read()
@@ -265,7 +350,7 @@ index aea6b9a67..6f7a16009 100644
 +            .get_or_insert_with(Pasteboard::general)
 +            .read()
      }
- 
+
      fn write_to_clipboard(&self, item: ClipboardItem) {
 -        let state = self.0.lock();
 -        state.general_pasteboard.write(item);
@@ -275,7 +360,7 @@ index aea6b9a67..6f7a16009 100644
 +            .get_or_insert_with(Pasteboard::general)
 +            .write(item);
      }
- 
+
      fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
 -        let state = self.0.lock();
 -        state.find_pasteboard.read()
@@ -285,7 +370,7 @@ index aea6b9a67..6f7a16009 100644
 +            .get_or_insert_with(Pasteboard::find)
 +            .read()
      }
- 
+
      fn write_to_find_pasteboard(&self, item: ClipboardItem) {
 -        let state = self.0.lock();
 -        state.find_pasteboard.write(item);
@@ -295,53 +380,134 @@ index aea6b9a67..6f7a16009 100644
 +            .get_or_insert_with(Pasteboard::find)
 +            .write(item);
      }
- 
+
      fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-@@ -1312,17 +1334,31 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
- 
+@@ -1312,17 +1338,38 @@ extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
+
          let observer = this as *mut Object as id;
          let platform = get_mac_platform(this);
 -        let callback = {
-+        let (callback, defer_wake_observer) = {
-             let mut state = platform.0.lock();
+-            let mut state = platform.0.lock();
 -            if state.on_system_wake.is_some() && !state.system_wake_observer_registered {
 -                register_system_wake_observer(observer);
-+            let defer = state.on_system_wake.is_some() && !state.system_wake_observer_registered;
-+            if defer {
-                 state.system_wake_observer_registered = true;
-             }
+-                state.system_wake_observer_registered = true;
+-            }
 -            state.finish_launching.take()
-+            (state.finish_launching.take(), defer)
-         };
+-        };
++        let callback = platform.0.lock().finish_launching.take();
          if let Some(callback) = callback {
              callback();
          }
-+        if defer_wake_observer {
-+            // Defer [NSWorkspace sharedWorkspace] XPC initialization until after
-+            // finish_launching returns so it does not stall the first window.
-+            let _: id = msg_send![observer, retain];
-+            DispatchQueue::main().exec_async_f(observer as *mut c_void, register_system_wake_deferred);
++
++        let delegate = {
++            let mut state = platform.0.lock();
++            state.system_wake.pending_delegate = Some(observer);
++            state.system_wake.take_pending_delegate()
++        };
++        if let Some(delegate) = delegate {
++            // Defer NSWorkspace initialization until the launch callback returns.
++            dispatch_with_delegate(delegate, register_system_wake_deferred);
 +        }
++    }
++}
++
++unsafe fn dispatch_with_delegate(delegate: id, callback: extern "C" fn(*mut c_void)) {
++    // Retain the notification target until the main queue consumes the context.
++    unsafe {
++        let _: id = msg_send![delegate, retain];
++        DispatchQueue::main().exec_async_f(delegate.cast(), callback);
 +    }
 +}
 +
 +extern "C" fn register_system_wake_deferred(observer: *mut c_void) {
 +    unsafe {
-+        let observer = observer as id;
-+        register_system_wake_observer(observer);
-+        let _: () = msg_send![observer, release];
++        let observer = StrongPtr::new(observer.cast());
++        let platform: *mut c_void = *(**observer).get_ivar(MAC_PLATFORM_IVAR);
++        if !platform.is_null() {
++            register_system_wake_observer(*observer);
++        }
      }
  }
- 
-@@ -1365,8 +1401,9 @@ extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
- extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
+
+@@ -1366,7 +1413,8 @@ extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {
      let platform = unsafe { get_mac_platform(this) };
      let mut lock = platform.0.lock();
--    let keyboard_layout = MacKeyboardLayout::new();
+     let keyboard_layout = MacKeyboardLayout::new();
 -    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
-+    let keyboard_layout = MacKeyboardLayout::lazy();
-+    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::lazy(keyboard_layout.clone()));
++    lock.keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.clone()));
 +    lock.keyboard_layout = keyboard_layout;
      if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
          drop(lock);
          callback();
+@@ -1404,22 +1452,26 @@ extern "C" fn on_thermal_state_change(this: &mut Object, _: Sel, _: id) {
+ }
+
+ extern "C" fn on_system_wake(this: &mut Object, _: Sel, _: id) {
+-    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+-    let platform = unsafe { get_mac_platform(this) };
+-    let platform_ptr = platform as *const MacPlatform as *mut c_void;
+-    // SAFETY: platform lives for the process lifetime while callbacks are registered.
+-    unsafe {
+-        DispatchQueue::main().exec_async_f(platform_ptr, on_system_wake);
+-    }
++    // NSWorkspace notifications can arrive while App is already borrowed.
++    unsafe { dispatch_with_delegate(this, deliver_system_wake) };
+
+-    extern "C" fn on_system_wake(context: *mut c_void) {
+-        // SAFETY: context is the MacPlatform pointer queued above.
+-        let platform = unsafe { &*(context as *const MacPlatform) };
+-        let mut lock = platform.0.lock();
+-        if let Some(mut callback) = lock.on_system_wake.take() {
+-            drop(lock);
+-            callback();
+-            platform.0.lock().on_system_wake.get_or_insert(callback);
++    extern "C" fn deliver_system_wake(context: *mut c_void) {
++        unsafe {
++            let observer = StrongPtr::new(context.cast());
++            let platform: *mut c_void = *(**observer).get_ivar(MAC_PLATFORM_IVAR);
++            let Some(platform) = platform.cast::<MacPlatform>().as_ref() else {
++                return;
++            };
++            let callback = platform.0.lock().system_wake.callback.take();
++            if let Some(mut callback) = callback {
++                callback();
++                platform
++                    .0
++                    .lock()
++                    .system_wake
++                    .callback
++                    .get_or_insert(callback);
++            }
+         }
+     }
+ }
+@@ -1576,3 +1628,29 @@ mod security {
+     pub const errSecUserCanceled: OSStatus = -128;
+     pub const errSecItemNotFound: OSStatus = -25300;
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn system_wake_observer_is_scheduled_once_after_launch() {
++        // Exercise both orderings. The delegate is an opaque token here.
++        let delegate = ptr::dangling_mut();
++        for callback_before_launch in [true, false] {
++            let mut observer = SystemWakeObserver::default();
++            if callback_before_launch {
++                observer.callback = Some(Box::new(|| {}));
++                assert!(observer.take_pending_delegate().is_none());
++            }
++            observer.pending_delegate = Some(delegate);
++            if !callback_before_launch {
++                assert!(observer.take_pending_delegate().is_none());
++                observer.callback = Some(Box::new(|| {}));
++            }
++            assert_eq!(observer.take_pending_delegate(), Some(delegate));
++            observer.callback = Some(Box::new(|| {}));
++            assert!(observer.take_pending_delegate().is_none());
++        }
++    }
++}
