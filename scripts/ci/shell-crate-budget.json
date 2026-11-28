@@ -23,7 +23,7 @@
           "from": 241400,
           "pr": "#3335",
           "date": "2026-11-29",
-          "reason": "Uninstall draft protection (#3307, data loss): app_footprint.rs, which owns the uninstall purge, gains per-journal settlement and its failure-mode tests (+1,630 lines). Uninstall has no okilum-shell-<area> crate yet; extracting it is follow-up work for epic #3241."
+          "reason": "Uninstall draft protection (#3307, data loss): app_footprint.rs, which owns the uninstall purge, gains per-journal settlement and its failure-mode tests (+2,193 lines over main at 241,162). Uninstall has no okilum-shell-<area> crate yet; extracting it is follow-up work for epic #3241."
         }
       ]
     }
