@@ -87,99 +87,185 @@ pub(crate) fn reopen(cx: &mut App) {
     launch(base, cx);
 }
 
-pub(crate) fn launch(mut opts: Opts, cx: &mut App) {
+/// Startup history, restorable windows, and pre-resolved first window loaded
+/// off the main thread so disk I/O overlaps with platform initialization.
+pub(crate) struct Preloaded {
+    restorable: Vec<(super::reader_open_windows::Window, bool)>,
+    first_resolved: Option<anyhow::Result<Opts>>,
+    history: anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)>,
+    names: Vec<(PathBuf, String)>,
+    status: Vec<(PathBuf, Status)>,
+    sync_names: Vec<(PathBuf, String)>,
+    listing: Listing,
+}
+
+fn load_startup_data(
+    directory: Option<PathBuf>,
+    diagnostics: Option<super::reader_diagnostics::Trace>,
+    resolve_base: Option<Opts>,
+) -> Preloaded {
+    let _phase = diagnostics
+        .as_ref()
+        .map(|trace| trace.phase("startup_history_and_root_validation"));
+    let directory = directory
+        .map(Ok)
+        .unwrap_or_else(reader_history::state_directory);
+    // #3208: the user's own history drops folders nobody chose
+    // as a vault (fixtures, temp and app-support folders).
+    if let Ok(directory) = &directory {
+        if reader_recent_vaults::users_history(directory) {
+            if let Err(error) =
+                reader_recent_vaults::prune(directory, reader_recent_vaults::Places::current())
+            {
+                diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
+            }
+        }
+    }
+    // The window set does not depend on the reading history: a
+    // damaged history still reopens every recorded window.
+    let restorable = directory
+        .as_deref()
+        .map(|directory| {
+            restorable_windows(
+                directory,
+                super::reader_open_windows::load_session_windows(directory),
+            )
+        })
+        .unwrap_or_default();
+    let first_resolved = resolve_base.and_then(|mut base| {
+        let ((root, note), single_file) = restorable.first()?.clone();
+        if let Ok(dir) = &directory {
+            base.session_directory = Some(dir.clone());
+        }
+        let state = base.session_directory.clone();
+        let opts = Opts {
+            vault: Some(root),
+            note,
+            single_file,
+            restore_workspace: true,
+            ..base
+        };
+        Some(reader_open::resolve_sync(opts, state))
+    });
+    let history = history(directory);
+    let listing = history
+        .as_ref()
+        .map(|(directory, _, _)| Listing::read(directory))
+        .unwrap_or_default();
+    // Why a listed vault cannot be opened (#1368, #3208), each
+    // folder on its own thread with a deadline: a dead network
+    // share must not hold up the start screen.
+    let status: Vec<(PathBuf, Status)> = history
+        .as_ref()
+        .map(|(_, roots, restore)| {
+            let mut checked: Vec<PathBuf> = roots
+                .iter()
+                .take(2 * reader_recent_vaults::LIMIT)
+                .cloned()
+                .collect();
+            // The window that did not reopen is named by its reason
+            // too, even a quick viewer's folder off the list.
+            if let Some((last, Err(_))) = restore {
+                if !checked.contains(last) {
+                    checked.push(last.clone());
+                }
+            }
+            reader_recent_vaults::check_all(
+                &checked,
+                &listing.network,
+                reader_recent_vaults::CHECK_PATIENCE,
+            )
+        })
+        .unwrap_or_default();
+    let unavailable = |root: &PathBuf| {
+        status
+            .iter()
+            .any(|(checked, status)| checked == root && status.unavailable().is_some())
+    };
+    // The start screen lists vaults by their names too (#1364).
+    let names: Vec<(PathBuf, String)> = history
+        .as_ref()
+        .map(|(_, roots, _)| {
+            roots
+                .iter()
+                .filter(|root| !unavailable(root))
+                .filter_map(|root| super::vault_name::read(root).map(|name| (root.clone(), name)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sync_names = history
+        .as_ref()
+        .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
+        .unwrap_or_default();
+    Preloaded {
+        restorable,
+        first_resolved,
+        history,
+        names,
+        status,
+        sync_names,
+        listing,
+    }
+}
+
+/// Preload startup history and resolve the first restorable window off the
+/// main thread while platform initialization runs.
+pub(crate) fn preload(mut opts: Opts) -> Preloaded {
+    opts.restore_workspace = true;
+    let directory = opts.session_directory.clone();
+    let diagnostics = opts.diagnostics.clone();
+    load_startup_data(directory, diagnostics, Some(opts))
+}
+
+pub(crate) fn launch(opts: Opts, cx: &mut App) {
+    launch_with_preloaded(opts, None, cx);
+}
+
+pub(crate) fn launch_with_preloaded(
+    mut opts: Opts,
+    preloaded: Option<std::thread::JoinHandle<Preloaded>>,
+    cx: &mut App,
+) {
     opts.restore_workspace = true;
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
     cx.spawn(async move |cx| {
-        let (restorable, history) = cx
-            .background_executor()
-            .spawn(async move {
-                let _phase = diagnostics
-                    .as_ref()
-                    .map(|trace| trace.phase("startup_history_and_root_validation"));
-                let directory = directory
-                    .map(Ok)
-                    .unwrap_or_else(reader_history::state_directory);
-                // #3208: the user's own history drops folders nobody chose
-                // as a vault (fixtures, temp and app-support folders).
-                if let Ok(directory) = &directory {
-                    if reader_recent_vaults::users_history(directory) {
-                        if let Err(error) = reader_recent_vaults::prune(
-                            directory,
-                            reader_recent_vaults::Places::current(),
-                        ) {
-                            diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
-                        }
-                    }
+        if let Some(trace) = &diagnostics {
+            trace.event("startup_launch_task_start", serde_json::json!({}));
+        }
+        let preloaded = match preloaded {
+            Some(handle) if handle.is_finished() => match handle.join() {
+                Ok(data) => data,
+                Err(_) => {
+                    cx.background_executor()
+                        .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                        .await
                 }
-                // The window set does not depend on the reading history: a
-                // damaged history still reopens every recorded window.
-                let windows = directory
-                    .as_deref()
-                    .map(|directory| {
-                        restorable_windows(
-                            directory,
-                            super::reader_open_windows::load_session_windows(directory),
-                        )
+            },
+            Some(handle) => {
+                cx.background_executor()
+                    .spawn(async move {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| load_startup_data(directory, diagnostics, None))
                     })
-                    .unwrap_or_default();
-                let history = history(directory);
-                let listing = history
-                    .as_ref()
-                    .map(|(directory, _, _)| Listing::read(directory))
-                    .unwrap_or_default();
-                // Why a listed vault cannot be opened (#1368, #3208), each
-                // folder on its own thread with a deadline: a dead network
-                // share must not hold up the start screen.
-                let status: Vec<(PathBuf, Status)> = history
-                    .as_ref()
-                    .map(|(_, roots, restore)| {
-                        let mut checked: Vec<PathBuf> = roots
-                            .iter()
-                            .take(2 * reader_recent_vaults::LIMIT)
-                            .cloned()
-                            .collect();
-                        // The window that did not reopen is named by its reason
-                        // too, even a quick viewer's folder off the list.
-                        if let Some((last, Err(_))) = restore {
-                            if !checked.contains(last) {
-                                checked.push(last.clone());
-                            }
-                        }
-                        reader_recent_vaults::check_all(
-                            &checked,
-                            &listing.network,
-                            reader_recent_vaults::CHECK_PATIENCE,
-                        )
-                    })
-                    .unwrap_or_default();
-                let unavailable = |root: &PathBuf| {
-                    status
-                        .iter()
-                        .any(|(checked, status)| checked == root && status.unavailable().is_some())
-                };
-                // The start screen lists vaults by their names too (#1364).
-                let names: Vec<(PathBuf, String)> = history
-                    .as_ref()
-                    .map(|(_, roots, _)| {
-                        roots
-                            .iter()
-                            .filter(|root| !unavailable(root))
-                            .filter_map(|root| {
-                                super::vault_name::read(root).map(|name| (root.clone(), name))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let sync_names = history
-                    .as_ref()
-                    .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
-                    .unwrap_or_default();
-                (windows, (history, names, status, sync_names, listing))
-            })
-            .await;
-        let (history, names, status, sync_names, listing) = history;
+                    .await
+            }
+            None => {
+                cx.background_executor()
+                    .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                    .await
+            }
+        };
+        let Preloaded {
+            restorable,
+            first_resolved,
+            history,
+            names,
+            status,
+            sync_names,
+            listing,
+        } = preloaded;
         cx.update(|cx| {
             super::vault_name::remember(names, cx);
             super::vault_name::remember_sync(sync_names, cx);
@@ -192,7 +278,12 @@ pub(crate) fn launch(mut opts: Opts, cx: &mut App) {
                 if let Ok((directory, ..)) = &history {
                     opts.session_directory = Some(directory.clone());
                 }
-                Some(restore_session_windows(restorable, opts.clone(), cx))
+                Some(restore_session_windows_with_first(
+                    restorable,
+                    first_resolved,
+                    opts.clone(),
+                    cx,
+                ))
             });
             let Some(restoring) = restored else {
                 return;
@@ -433,6 +524,15 @@ fn restore_session_windows(
     base: Opts,
     cx: &mut App,
 ) -> Task<bool> {
+    restore_session_windows_with_first(windows, None, base, cx)
+}
+
+fn restore_session_windows_with_first(
+    windows: Vec<(super::reader_open_windows::Window, bool)>,
+    mut first_resolved: Option<anyhow::Result<Opts>>,
+    base: Opts,
+    cx: &mut App,
+) -> Task<bool> {
     cx.spawn(async move |cx| {
         let mut opened = 0;
         let mut skipped = Vec::new();
@@ -446,6 +546,7 @@ fn restore_session_windows(
                     .then(|| reader_open::reader_of(&root, cx))
                     .flatten()
             }) {
+                let _ = first_resolved.take();
                 let duplicating =
                     cx.update(|cx| reader_open::duplicate_window(source, note.clone(), cx));
                 // It waits for the vault to load; one that is still loading
@@ -458,15 +559,21 @@ fn restore_session_windows(
                 }
                 continue;
             }
-            let opts = Opts {
-                vault: Some(root.clone()),
-                note,
-                single_file,
-                restore_workspace: true,
-                ..base.clone()
+            let resolved = match first_resolved.take() {
+                Some(resolved) => resolved,
+                None => {
+                    let opts = Opts {
+                        vault: Some(root.clone()),
+                        note,
+                        single_file,
+                        restore_workspace: true,
+                        ..base.clone()
+                    };
+                    let resolving = cx.update(|cx| reader_open::resolve(opts, cx));
+                    resolving.await
+                }
             };
-            let resolving = cx.update(|cx| reader_open::resolve(opts, cx));
-            match resolving.await {
+            match resolved {
                 Ok(opts) => {
                     if single_file {
                         if let Err(error) =
@@ -1864,5 +1971,50 @@ mod tests {
         let listing = Listing::read(&state);
         assert_eq!(listing.drafts.len(), 1);
         assert_eq!(listing.drafts[0].label, "Plan");
+    }
+
+    #[gpui::test]
+    fn preloaded_startup_restores_saved_session_window(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let state = base.join("state");
+        let vault = base.join("vault");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("a.md"), "# Hello\n").unwrap();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "roots": [&vault],
+                "notes": ["a.md"],
+                "single_file": [false]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = Opts {
+            session_directory: Some(state.clone()),
+            cache_base_override: Some(base.join("cache")),
+            ..Default::default()
+        };
+        let preloaded = std::thread::spawn({
+            let opts = opts.clone();
+            move || preload(opts)
+        });
+        cx.update(|cx| {
+            crate::test_init(cx);
+            reader_open::install(cx);
+            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
+            launch_with_preloaded(opts, Some(preloaded), cx);
+        });
+        cx.run_until_parked();
+        let opened: Vec<_> = cx.update(|cx| {
+            reader_open::readers(cx)
+                .into_iter()
+                .map(|r| r.read(cx).vault_root.clone())
+                .collect()
+        });
+        assert_eq!(opened, vec![vault]);
     }
 }

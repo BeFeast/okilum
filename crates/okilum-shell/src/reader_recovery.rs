@@ -180,36 +180,49 @@ pub(crate) fn is_recovering(cx: &App) -> bool {
         .is_some_and(|state| state.0)
 }
 
-pub(crate) fn install(directory: &Path, config_directory: Option<&Path>, cx: &mut App) {
+/// Durable launch markers prepared off the main thread before platform init
+/// completes, so the fsyncs overlap with AppKit/Metal startup.
+pub(crate) struct Prepared {
+    runs: Vec<Run>,
+    recovering: bool,
+}
+
+impl Prepared {
+    pub(crate) fn begin(directory: &Path, config_directory: Option<&Path>) -> Self {
+        // Track both historical locations: moving either one aside must not hide a
+        // crash recorded in the other. Neither journals nor preferences are moved.
+        let mut directories = vec![directory.to_path_buf()];
+        if let Some(config) = config_directory {
+            if config != directory {
+                directories.push(config.to_path_buf());
+            }
+        }
+        let mut runs = Vec::new();
+        let mut recovering = false;
+        for directory in directories {
+            match Run::begin(&directory) {
+                Ok(run) => {
+                    recovering |= !run.stale.is_empty();
+                    runs.push(run);
+                }
+                Err(error) => {
+                    recovering = true;
+                    diagnostic_error!("Cannot record Reader launch: {error}");
+                }
+            }
+        }
+        Self { runs, recovering }
+    }
+}
+
+pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
     // Tests install their own isolated signal handlers in subprocesses.
     #[cfg(unix)]
     if !cfg!(test) {
         install_termination(cx);
     }
-    // Track both historical locations: moving either one aside must not hide a
-    // crash recorded in the other. Neither journals nor preferences are moved.
-    let mut directories = vec![directory.to_path_buf()];
-    if let Some(config) = config_directory {
-        if config != directory {
-            directories.push(config.to_path_buf());
-        }
-    }
-    let mut runs = Vec::new();
-    let mut recovering = false;
-    for directory in directories {
-        match Run::begin(&directory) {
-            Ok(run) => {
-                recovering |= !run.stale.is_empty();
-                runs.push(run);
-            }
-            Err(error) => {
-                recovering = true;
-                diagnostic_error!("Cannot record Reader launch: {error}");
-            }
-        }
-    }
-    cx.set_global(RecoveryStartup(recovering));
-    let runs = Arc::new(runs);
+    cx.set_global(RecoveryStartup(prepared.recovering));
+    let runs = Arc::new(prepared.runs);
     cx.on_app_quit(move |cx| {
         let protected = super::reader_editor::protect_all_for_quit(cx);
         let runs = runs.clone();
@@ -227,6 +240,11 @@ pub(crate) fn install(directory: &Path, config_directory: Option<&Path>, cx: &mu
         }
     })
     .detach();
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn install(directory: &Path, config_directory: Option<&Path>, cx: &mut App) {
+    install_prepared(Prepared::begin(directory, config_directory), cx);
 }
 
 #[cfg(test)]
@@ -354,5 +372,29 @@ mod tests {
         assert!(clean.stale.is_empty());
         clean.clean().unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn prepared_markers_install_detect_crashes_and_clean_on_shutdown(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("bundle");
+        let config = root.path().join("config");
+        let crashed = Prepared::begin(&state, Some(&config));
+        assert!(!crashed.recovering);
+        drop(crashed);
+        let prepared = Prepared::begin(&state, Some(&config));
+        assert!(prepared.recovering);
+        cx.update(|cx| {
+            install_prepared(prepared, cx);
+            assert!(is_recovering(cx));
+            cx.shutdown();
+        });
+        let next = Prepared::begin(&state, Some(&config));
+        assert!(!next.recovering);
+        for run in &next.runs {
+            run.clean().unwrap();
+        }
     }
 }

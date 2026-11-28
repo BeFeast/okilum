@@ -3,13 +3,18 @@ use gpui::{App, KeyBinding, Menu, MenuItem};
 
 gpui::actions!(okilum, [Quit]);
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn install(cx: &mut App) {
+    install_without_menus(cx);
+    set_menus(cx);
+}
+
+pub(crate) fn install_without_menus(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| {
         // Defer until the dispatching Reader releases its entity borrow.
         cx.defer(request_quit);
     });
     cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
-    set_menus(cx);
 }
 
 fn request_quit(cx: &mut App) {

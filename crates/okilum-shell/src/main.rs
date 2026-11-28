@@ -1059,7 +1059,6 @@ fn main() {
         .on_before_uninstall_fast_callback(|_| app_footprint::uninstall())
         .run();
     let process_start = std::time::Instant::now();
-    std::thread::spawn(app_footprint::sweep_stale_search_sessions);
     // Before any thread exists (see `init_local_offset`).
     reader_properties::init_local_offset();
     let offset_elapsed = process_start.elapsed();
@@ -1148,6 +1147,7 @@ fn main() {
         app_footprint::enter_managed_appimage();
     }
 
+    let instance_phase = diagnostics.phase("instance_connect");
     let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
@@ -1166,10 +1166,13 @@ fn main() {
     } else {
         (None, None)
     };
+    drop(instance_phase);
     let _instance_lock = instance_lock;
     // Only the instance that owns the profile answers paired computers (#2589).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let serves_sync = _instance_lock.is_some();
+    #[cfg(target_os = "macos")]
+    let install_macos_cli = _instance_lock.is_some();
     // A forwarded launch never races the active Reader's apply operation. The
     // primary repairs interrupted decisions before any path validation, cache
     // load, indexing, or managed Sync initialization can observe missing notes.
@@ -1183,12 +1186,66 @@ fn main() {
     if _instance_lock.is_some() {
         app_footprint::install_appimage_desktop();
     }
-    #[cfg(target_os = "macos")]
-    if _instance_lock.is_some() {
-        if let Err(error) = okilum_shell_kit::macos_cli::install() {
-            diagnostic_error!("Cannot install the Okilum terminal command: {error}");
-        }
+
+    // Prepare recovery markers (fsyncs), persisted preferences, window geometry,
+    // keymap bytes and session-restore history on background threads while GPUI
+    // and AppKit initialize on the main thread.
+    struct PreloadedState {
+        directory: Option<PathBuf>,
+        recovery: Option<reader_recovery::Prepared>,
+        features: Option<reader_features::Prepared>,
+        ui_state: Option<okilum_shell_kit::reader_ui_state::Prepared>,
+        window_state: Option<okilum_shell_kit::window_state::Prepared>,
+        keymap: reader_keymap::Prepared,
     }
+    let preinit_directory = opts.session_directory.clone();
+    let preloaded_state = std::thread::Builder::new()
+        .name("startup-preinit".into())
+        .spawn(move || {
+            let directory = preinit_directory
+                .map(Ok)
+                .unwrap_or_else(reader_history::state_directory)
+                .ok();
+            let config_directory = reader_layout::config_base().map(|base| base.join("okilum"));
+            let keymap = reader_keymap::Prepared::load(reader_keymap::default_path());
+            let (recovery, features, ui_state, window_state) = match &directory {
+                Some(directory) => (
+                    Some(reader_recovery::Prepared::begin(
+                        directory,
+                        config_directory.as_deref(),
+                    )),
+                    Some(reader_features::Prepared::load(directory)),
+                    Some(okilum_shell_kit::reader_ui_state::Prepared::load(directory)),
+                    Some(okilum_shell_kit::window_state::Prepared::load(
+                        directory.clone(),
+                    )),
+                ),
+                None => (None, None, None, None),
+            };
+            PreloadedState {
+                directory,
+                recovery,
+                features,
+                ui_state,
+                window_state,
+                keymap,
+            }
+        })
+        .ok();
+    let preloaded_startup = if opts.link.is_none()
+        && opts.vault.is_none()
+        && opts.open_path.is_none()
+        && opts.brain_endpoint.is_none()
+        && !opts.managed_workspace
+    {
+        let preload_opts = opts.clone();
+        std::thread::Builder::new()
+            .name("startup-history".into())
+            .spawn(move || reader_startup::preload(preload_opts))
+            .ok()
+    } else {
+        None
+    };
 
     let platform_phase = diagnostics.phase("platform_application");
     let clipboard = platform::managed_clipboard();
@@ -1205,31 +1262,72 @@ fn main() {
     });
     app.on_reopen(reader_startup::reopen);
     app.run(move |cx| {
+        struct CallbackEnd(reader_diagnostics::Trace);
+        impl Drop for CallbackEnd {
+            fn drop(&mut self) {
+                self.0.event("app_run_callback_end", serde_json::json!({}));
+            }
+        }
+        let _callback_end = CallbackEnd(diagnostics.clone());
         #[cfg(target_os = "linux")]
         cx.set_global(reader_sync_conflicts::StartupNotice(
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
-        // Editor icons for «Open in ▸» load on their own thread (#1400).
-        open_in::warm_icons();
         reader_reminder_notify::install(cx);
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);
         reader_features::install_defaults(cx);
         let recovery_phase = diagnostics.phase("recovery_and_window_state");
-        if let Ok(directory) = opts
-            .session_directory
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(reader_history::state_directory)
-        {
-            let config_directory = reader_layout::config_base().map(|base| base.join("okilum"));
-            reader_recovery::install(&directory, config_directory.as_deref(), cx);
-            reader_features::install(&directory, cx);
-            reader_ui_state::install(&directory, cx);
-            reader_open_windows::install(directory.clone(), cx);
-            window_state::install(directory, cx);
-        }
+        let preloaded_keymap = match preloaded_state.and_then(|handle| handle.join().ok()) {
+            Some(preloaded) => {
+                if let Some(directory) = preloaded.directory {
+                    if let Some(recovery) = preloaded.recovery {
+                        reader_recovery::install_prepared(recovery, cx);
+                    }
+                    if let Some(features) = preloaded.features {
+                        reader_features::install_prepared(features, cx);
+                    }
+                    if let Some(ui_state) = preloaded.ui_state {
+                        reader_ui_state::install_prepared(ui_state, cx);
+                    }
+                    reader_open_windows::install(directory, cx);
+                    if let Some(window_state) = preloaded.window_state {
+                        window_state::install_prepared(window_state, cx);
+                    }
+                }
+                preloaded.keymap
+            }
+            None => {
+                if let Ok(directory) = opts
+                    .session_directory
+                    .clone()
+                    .map(Ok)
+                    .unwrap_or_else(reader_history::state_directory)
+                {
+                    let config_directory =
+                        reader_layout::config_base().map(|base| base.join("okilum"));
+                    reader_recovery::install_prepared(
+                        reader_recovery::Prepared::begin(&directory, config_directory.as_deref()),
+                        cx,
+                    );
+                    reader_features::install_prepared(
+                        reader_features::Prepared::load(&directory),
+                        cx,
+                    );
+                    reader_ui_state::install_prepared(
+                        okilum_shell_kit::reader_ui_state::Prepared::load(&directory),
+                        cx,
+                    );
+                    reader_open_windows::install(directory.clone(), cx);
+                    window_state::install_prepared(
+                        okilum_shell_kit::window_state::Prepared::load(directory),
+                        cx,
+                    );
+                }
+                reader_keymap::Prepared::load(reader_keymap::default_path())
+            }
+        };
         drop(recovery_phase);
         cx.set_global(platform::ManagedClipboard(clipboard));
         // Notes take images and rich text where the platform can read them (#1602).
@@ -1409,6 +1507,7 @@ fn main() {
         reader_mermaid::register();
         drop(components_phase);
         let services_phase = diagnostics.phase("menus_and_updater");
+        let keys_phase = diagnostics.phase("bind_keys");
         bind_keys(cx);
         reader_open::install(cx);
         reader_open::receive_events(open_rx, cx);
@@ -1420,27 +1519,29 @@ fn main() {
             brain::bind_keys(cx);
             brain::source_trace::install(cx);
         }
+        drop(keys_phase);
+        let updater_phase = diagnostics.phase("updater_install");
         updater::install(cx);
-        // Paired computers reach this app without Settings → Sync (#2589).
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if serves_sync {
-            reader_settings_sync::serve_paired(cx);
-        }
+        drop(updater_phase);
         #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
         appimage_acceptance::install(cx);
         version_info::install(cx);
+        // Install Quit action + shortcut now so keymap snapshots include it;
+        // defer building the native NSMenu bar until right after the first window opens.
         #[cfg(all(unix, feature = "brain"))]
-        brain::app_quit::install(cx);
+        brain::app_quit::install_without_menus(cx);
         #[cfg(not(all(unix, feature = "brain")))]
-        reader_app_menu::install(cx);
+        reader_app_menu::install_without_menus(cx);
         drop(services_phase);
         let fonts_phase = diagnostics.phase("fonts_load");
         if let Err(error) = brand::load_fonts(cx) {
             diagnostic_error!("Embedded typography unavailable: {error}");
         }
         reader_fonts::install(cx);
-        reader_keymap::install(cx);
         drop(fonts_phase);
+        let keymap_phase = diagnostics.phase("keymap_load");
+        reader_keymap::install_prepared(preloaded_keymap, false, cx);
+        drop(keymap_phase);
         let appearance_phase = diagnostics.phase("appearance_load");
         let (appearance, theme) = load_appearance(cx);
         cx.set_global(appearance);
@@ -1469,6 +1570,69 @@ fn main() {
         cx.activate(true);
         drop(appearance_phase);
 
+        // Defer menus, Sync serving, editor icon warming, CLI install and temp
+        // search-session cleanup until right after the first window opens (with
+        // a short fallback timer in case startup opens no window immediately).
+        {
+            let deferred_ran = Rc::new(std::cell::Cell::new(false));
+            let run_deferred = {
+                let deferred_ran = deferred_ran.clone();
+                let diagnostics = diagnostics.clone();
+                move |cx: &mut App| {
+                    if deferred_ran.replace(true) {
+                        return;
+                    }
+                    let menus_phase = diagnostics.phase("deferred_menus_install");
+                    #[cfg(all(unix, feature = "brain"))]
+                    brain::app_quit::set_menus(cx);
+                    #[cfg(not(all(unix, feature = "brain")))]
+                    reader_app_menu::set_menus(cx);
+                    drop(menus_phase);
+                    // Paired computers reach this app without Settings → Sync (#2589).
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    if serves_sync {
+                        reader_settings_sync::serve_paired(cx);
+                    }
+                    // Editor icons for «Open in ▸» load on their own thread (#1400).
+                    open_in::warm_icons();
+                    cx.background_executor()
+                        .spawn(async move {
+                            app_footprint::sweep_stale_search_sessions();
+                            #[cfg(target_os = "macos")]
+                            if install_macos_cli {
+                                if let Err(error) = okilum_shell_kit::macos_cli::install() {
+                                    diagnostic_error!(
+                                        "Cannot install the Okilum terminal command: {error}"
+                                    );
+                                }
+                            }
+                        })
+                        .detach();
+                    diagnostics.event("deferred_startup_done", serde_json::json!({}));
+                }
+            };
+            let trigger = run_deferred.clone();
+            let trigger_ran = deferred_ran.clone();
+            cx.observe_new::<Root>(move |_, _, cx| {
+                if trigger_ran.get() {
+                    return;
+                }
+                let trigger = trigger.clone();
+                cx.spawn(async move |_, cx| {
+                    cx.update(|cx| trigger(cx));
+                })
+                .detach();
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                cx.update(|cx| run_deferred(cx));
+            })
+            .detach();
+        }
+
         // A macOS reopen with no window starts like a plain launch,
         // whatever this launch opened (#1137).
         cx.set_global(reader_startup::ReopenBase(Opts {
@@ -1494,7 +1658,7 @@ fn main() {
             return;
         }
         if opts.brain_endpoint.is_none() && !opts.managed_workspace {
-            reader_startup::launch(opts, cx);
+            reader_startup::launch_with_preloaded(opts, preloaded_startup, cx);
             #[cfg(all(unix, feature = "brain"))]
             return;
         }

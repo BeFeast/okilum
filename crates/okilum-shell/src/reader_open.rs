@@ -1280,6 +1280,77 @@ pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
     Ok(())
 }
 
+/// Pure filesystem resolution shared by [`resolve`] and startup preloading.
+pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Result<super::Opts> {
+    let path = opts
+        .open_path
+        .clone()
+        .or_else(|| {
+            opts.vault.as_ref().map(|root| {
+                opts.note
+                    .as_ref()
+                    .map_or_else(|| root.clone(), |note| root.join(note))
+            })
+        })
+        .context("No file or vault was requested")?;
+    let plain_open = opts.open_path.is_some() && opts.vault.is_none();
+    let path = if opts.open_path.is_some() {
+        let (path, created) = resolve_explicit_path(&path, opts.vault.as_deref())?;
+        opts.created_note |= created;
+        path
+    } else {
+        okilum_core::vault::canonical_root(&path)
+            .context("This file or folder couldn’t be opened.")?
+    };
+    let explicit_single_file = opts.single_file;
+    if explicit_single_file && opts.open_path.is_some() && path.is_dir() {
+        bail!("--single-file requires a file, not a folder");
+    }
+    // #3098: a folder opened like a file is a folder view, with
+    // «Open folder as vault» to convert it, unless it already is a vault.
+    // A folder view restored after a restart arrives as a single-file
+    // request whose path is the folder itself.
+    let folder_view = path.is_dir()
+        && (opts.single_file
+            || (plain_open && {
+                #[cfg(not(test))]
+                let state = state.or_else(|| super::reader_history::state_directory().ok());
+                !is_known_vault(&path, &opts.reusable_roots, state.as_deref())
+            }));
+    let marked_quick_viewer = plain_open
+        && path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        && okilum_core::vault_descriptor::find_enclosing_marked_vault(&path, &[]).is_some();
+    let intent = OpenIntent::validate_cached(
+        &path,
+        if folder_view {
+            None
+        } else {
+            opts.vault.as_deref()
+        },
+        if explicit_single_file || marked_quick_viewer {
+            None
+        } else {
+            opts.reusable_roots
+                .iter()
+                .find(|root| path.starts_with(root))
+                .map(PathBuf::as_path)
+        },
+    )?;
+    opts.vault = Some(intent.root.clone());
+    opts.single_file |= intent.single_file || folder_view;
+    opts.prefer_quick_viewer |= marked_quick_viewer || explicit_single_file;
+    if folder_view {
+        opts.note = None;
+    } else if intent.note.is_some() {
+        opts.note = intent.note;
+    }
+    opts.open_path = None;
+    Ok(opts)
+}
+
 /// Validate a request off the UI thread; `finish_open` then shows it.
 pub(crate) fn resolve(mut opts: super::Opts, cx: &mut App) -> gpui::Task<Result<super::Opts>> {
     if opts.reusable_roots.is_empty() {
@@ -1292,75 +1363,8 @@ pub(crate) fn resolve(mut opts: super::Opts, cx: &mut App) -> gpui::Task<Result<
         cx.try_global::<super::reader_history::TestSessionDirectory>()
             .map(|directory| directory.0.clone())
     });
-    cx.background_executor().spawn(async move {
-        let path = opts
-            .open_path
-            .clone()
-            .or_else(|| {
-                opts.vault.as_ref().map(|root| {
-                    opts.note
-                        .as_ref()
-                        .map_or_else(|| root.clone(), |note| root.join(note))
-                })
-            })
-            .context("No file or vault was requested")?;
-        let plain_open = opts.open_path.is_some() && opts.vault.is_none();
-        let path = if opts.open_path.is_some() {
-            let (path, created) = resolve_explicit_path(&path, opts.vault.as_deref())?;
-            opts.created_note |= created;
-            path
-        } else {
-            okilum_core::vault::canonical_root(&path)
-                .context("This file or folder couldn’t be opened.")?
-        };
-        let explicit_single_file = opts.single_file;
-        if explicit_single_file && opts.open_path.is_some() && path.is_dir() {
-            bail!("--single-file requires a file, not a folder");
-        }
-        // #3098: a folder opened like a file is a folder view, with
-        // «Open folder as vault» to convert it, unless it already is a vault.
-        // A folder view restored after a restart arrives as a single-file
-        // request whose path is the folder itself.
-        let folder_view = path.is_dir()
-            && (opts.single_file
-                || (plain_open && {
-                    #[cfg(not(test))]
-                    let state = state.or_else(|| super::reader_history::state_directory().ok());
-                    !is_known_vault(&path, &opts.reusable_roots, state.as_deref())
-                }));
-        let marked_quick_viewer = plain_open
-            && path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            && okilum_core::vault_descriptor::find_enclosing_marked_vault(&path, &[]).is_some();
-        let intent = OpenIntent::validate_cached(
-            &path,
-            if folder_view {
-                None
-            } else {
-                opts.vault.as_deref()
-            },
-            if explicit_single_file || marked_quick_viewer {
-                None
-            } else {
-                opts.reusable_roots
-                    .iter()
-                    .find(|root| path.starts_with(root))
-                    .map(PathBuf::as_path)
-            },
-        )?;
-        opts.vault = Some(intent.root.clone());
-        opts.single_file |= intent.single_file || folder_view;
-        opts.prefer_quick_viewer |= marked_quick_viewer || explicit_single_file;
-        if folder_view {
-            opts.note = None;
-        } else if intent.note.is_some() {
-            opts.note = intent.note;
-        }
-        opts.open_path = None;
-        Ok::<_, anyhow::Error>(opts)
-    })
+    cx.background_executor()
+        .spawn(async move { resolve_sync(opts, state) })
 }
 
 pub(crate) fn finish_open(resolved: Result<super::Opts>, cx: &mut App) {

@@ -400,11 +400,18 @@ fn read(path: &Path) -> anyhow::Result<Saved> {
     Ok(saved)
 }
 
-pub fn install(directory: &Path, cx: &mut App) {
-    let path = directory.join("reader-ui.json");
-    let saved = match read(&path) {
-        Ok(mut saved) => {
-            if !path.exists() {
+pub struct Prepared {
+    path: PathBuf,
+    exists: bool,
+    saved: anyhow::Result<Saved>,
+}
+
+impl Prepared {
+    pub fn load(directory: &Path) -> Self {
+        let path = directory.join("reader-ui.json");
+        let exists = path.exists();
+        let saved = read(&path).map(|mut saved| {
+            if !exists {
                 // Legacy appearance is migration input only.
                 if let Some(json) = crate::appearance::appearance_settings_path()
                     .and_then(|path| std::fs::read(path).ok())
@@ -422,25 +429,37 @@ pub fn install(directory: &Path, cx: &mut App) {
                 }
             }
             saved
+        });
+        Self {
+            path,
+            exists,
+            saved,
         }
+    }
+}
+
+pub fn install_prepared(prepared: Prepared, cx: &mut App) {
+    let saved = match prepared.saved {
+        Ok(saved) => saved,
         Err(error) => {
             diagnostic_error!("Cannot restore UI state: {error:#}");
             // Preserve unreadable/future data; do not overwrite it with defaults.
             return;
         }
     };
+    let migrated = !prepared.exists;
     cx.set_global(Store {
-        path: path.clone(),
+        path: prepared.path,
         saved,
         changed: Default::default(),
-        appearance_changed: !path.exists(),
-        theme_changed: !path.exists(),
-        font_changed: !path.exists(),
+        appearance_changed: migrated,
+        theme_changed: migrated,
+        font_changed: migrated,
         font_families_changed: [false; 2],
-        zoom_changed: !path.exists(),
-        ui_zoom_changed: !path.exists(),
+        zoom_changed: migrated,
+        ui_zoom_changed: migrated,
         ui_zoom_step_changed: false,
-        width_changed: !path.exists(),
+        width_changed: migrated,
         find_changed: false,
         // No migration input: opening a new window must not overwrite a
         // different process's newly saved mappings with our startup defaults.
@@ -484,6 +503,10 @@ pub fn install(directory: &Path, cx: &mut App) {
         async {}
     })
     .detach();
+}
+
+pub fn install(directory: &Path, cx: &mut App) {
+    install_prepared(Prepared::load(directory), cx);
 }
 
 pub fn layout(root: &Path, cx: &App) -> Option<(Layout, bool)> {

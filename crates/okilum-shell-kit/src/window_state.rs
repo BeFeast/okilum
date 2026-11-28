@@ -62,15 +62,26 @@ struct State {
 }
 impl Global for State {}
 
-pub fn install(directory: PathBuf, cx: &mut App) {
-    let path = directory.join("window-frames.json");
-    let saved = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+pub struct Prepared {
+    path: PathBuf,
+    saved: Saved,
+}
+
+impl Prepared {
+    pub fn load(directory: PathBuf) -> Self {
+        let path = directory.join("window-frames.json");
+        let saved = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { path, saved }
+    }
+}
+
+pub fn install_prepared(prepared: Prepared, cx: &mut App) {
     cx.set_global(State {
-        path,
-        saved,
+        path: prepared.path,
+        saved: prepared.saved,
         next: BTreeMap::new(),
         pending: None,
         dirty: false,
@@ -87,6 +98,10 @@ pub fn install(directory: PathBuf, cx: &mut App) {
         async {}
     })
     .detach();
+}
+
+pub fn install(directory: PathBuf, cx: &mut App) {
+    install_prepared(Prepared::load(directory), cx);
 }
 
 /// Duplicate windows of one root use separate creation-order slots.

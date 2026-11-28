@@ -89,28 +89,51 @@ impl Trace {
         start: std::time::Instant,
     ) -> Self {
         let (send, receive) = std::sync::mpsc::channel::<(Option<PathBuf>, serde_json::Value)>();
+        let launch = uuid::Uuid::new_v4().to_string();
+        let start_elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+        let start_time = timestamp();
+        let package = crate::version_info::package();
+        let channel = crate::updater::channel();
         let writer_state = state.clone();
+        let writer_root = root.clone();
+        let writer_launch = launch.clone();
         std::thread::spawn(move || {
+            // Query OS version and bundle path on the writer thread so
+            // cold launch does not block the main thread on Foundation/NSProcessInfo.
+            let start_report = serde_json::json!({
+                "time": start_time,
+                "launch": writer_launch,
+                "phase": "process_start",
+                "elapsed_ms": start_elapsed_ms,
+                "vault": writer_root.as_deref().map(okilum_core::vault::display_path),
+                "details": {
+                    "version": env!("OKILUM_RELEASE_VERSION"),
+                    "package": package,
+                    "build": env!("OKILUM_BUILD_VERSION"),
+                    "os": std::env::consts::OS,
+                    "version_info": crate::version_info::report_with(package.as_deref(), channel),
+                },
+            });
+            append_report(
+                writer_root.as_deref(),
+                writer_state.as_deref(),
+                &start_report,
+            );
             let state = writer_state;
             while let Ok((root, report)) = receive.recv() {
                 append_report(root.as_deref(), state.as_deref(), &report);
             }
         });
-        let trace = Self {
+        Self {
             inner: Arc::new(TraceInner {
                 start,
                 state,
-                launch: uuid::Uuid::new_v4().to_string(),
+                launch,
                 send,
                 seen: Default::default(),
             }),
             root,
-        };
-        trace.event(
-            "process_start",
-            serde_json::json!({ "version": env!("OKILUM_RELEASE_VERSION"), "package": crate::version_info::package(), "build": env!("OKILUM_BUILD_VERSION"), "os": std::env::consts::OS, "version_info": crate::version_info::report() }),
-        );
-        trace
+        }
     }
 
     pub(crate) fn for_root(&self, root: PathBuf) -> Self {
