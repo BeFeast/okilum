@@ -205,24 +205,11 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
     );
 }
 
-#[cfg(test)]
-pub(crate) fn bind_keys(cx: &mut gpui::App) {
-    reader_code_file::bind_keys(cx);
-    reader_har::bind_keys(cx);
-    cx.bind_keys([
-        gpui::KeyBinding::new("escape", Dismiss, None),
-        gpui::KeyBinding::new("secondary-f", FindInNote, None),
-        gpui::KeyBinding::new("secondary-g", FindNext, None),
-        gpui::KeyBinding::new("secondary-shift-g", FindPrev, None),
-        gpui::KeyBinding::new("alt-z", ToggleSoftWrap, None),
-    ]);
-}
-
 /// What viewer modules take from the root, as `use super::*` did in the app.
 #[allow(unused_imports)]
 pub(crate) mod prelude {
     #[cfg(test)]
-    pub(crate) use crate::{bind_keys, test_init};
+    pub(crate) use crate::test_init;
     pub(crate) use crate::{
         brand, count_label, markdown_plugins, open_in, pdf_engine, platform, prepared_links,
         reader_archive, reader_audio, reader_canvas, reader_code, reader_code_file,
