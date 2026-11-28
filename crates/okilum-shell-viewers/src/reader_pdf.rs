@@ -79,8 +79,8 @@ impl<T> PageCache<T> {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
     }
     pub fn contains(&self, page: usize, width: u32) -> bool {
