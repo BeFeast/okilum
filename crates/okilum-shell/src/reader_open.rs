@@ -1887,14 +1887,29 @@ pub(crate) fn open_reader_window(
 
 fn new_window(cx: &mut App) {
     let active = cx.active_window();
-    let source = cx.try_global::<Readers>().and_then(|readers| {
-        readers.0.iter().rev().find_map(|(weak, _)| {
-            let reader = weak.upgrade()?;
-            (Some(reader.read(cx).reader_window) == active && !reader.read(cx).single_file)
-                .then_some(weak.clone())
-        })
-    });
-    let Some(source) = source else {
+    let open = cx.windows();
+    // The front vault window, else the most recent one: with a single-file
+    // window in front, New Window opens another window of that vault
+    // instead of doing nothing.
+    let mut front = None;
+    let mut recent = None;
+    if let Some(readers) = cx.try_global::<Readers>() {
+        for (weak, _) in readers.0.iter().rev() {
+            let Some(reader) = weak.upgrade() else {
+                continue;
+            };
+            let reader = reader.read(cx);
+            if reader.single_file || !open.contains(&reader.reader_window) {
+                continue;
+            }
+            if Some(reader.reader_window) == active {
+                front = Some(weak.clone());
+                break;
+            }
+            recent.get_or_insert_with(|| weak.clone());
+        }
+    }
+    let Some(source) = front.or(recent) else {
         return;
     };
     duplicate_window(source, None, cx).detach();
@@ -3807,6 +3822,86 @@ mod entry_tests {
             ],
             "all three restored, the renamed one by its name"
         );
+    }
+
+    /// New Window with a single-file window in front opens another window
+    /// of the open vault; it used to do nothing.
+    #[gpui::test]
+    fn new_window_from_a_single_file_window_opens_the_vault(cx: &mut TestAppContext) {
+        use super::super::Opts;
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root = fixture.path().join("Vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Plan.md"), "# Plan").unwrap();
+        std::fs::write(root.join("Loose.md"), "# Loose").unwrap();
+        let root = root.canonicalize().unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            install(cx);
+            cx.set_global(super::super::reader_history::TestSessionDirectory(
+                state.clone(),
+            ));
+            open_window(
+                Opts {
+                    vault: Some(root.clone()),
+                    note: Some("Plan.md".into()),
+                    session_directory: Some(state.clone()),
+                    index_dir: Some(fixture.path().join("index")),
+                    ..Default::default()
+                },
+                cx,
+            )
+            .unwrap();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            create_window(
+                Opts {
+                    vault: Some(root.clone()),
+                    note: Some("Loose.md".into()),
+                    single_file: true,
+                    session_directory: Some(state.clone()),
+                    index_dir: Some(fixture.path().join("index")),
+                    ..Default::default()
+                },
+                None,
+                None,
+                cx,
+            )
+            .unwrap();
+        });
+        cx.run_until_parked();
+        let loose = cx.update(|cx| {
+            readers(cx)
+                .into_iter()
+                .find(|reader| reader.read(cx).single_file)
+                .map(|reader| reader.read(cx).reader_window)
+                .unwrap()
+        });
+        cx.update(|cx| {
+            let _ = loose.update(cx, |_, window, _| window.activate_window());
+        });
+        cx.run_until_parked();
+        let vault_windows = |cx: &App| {
+            readers(cx)
+                .into_iter()
+                .filter(|reader| !reader.read(cx).single_file)
+                .count()
+        };
+        assert_eq!(cx.update(|cx| vault_windows(cx)), 1);
+        cx.update(new_window);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| vault_windows(cx)),
+            2,
+            "New Window opened a second window of the vault"
+        );
+        cx.update(|cx| {
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
     }
 
     /// #1364: a rename made in a vault window (its sidebar menu or its
