@@ -28,17 +28,27 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
 - **Unsaved drafts:** `<state>/editor-drafts/*.json` whose `text` differs from the
   file on disk, or whose file is gone, are exported to
   `Documents/Okilum unsaved drafts/` before the state is removed. Drafts equal to
-  the saved file are dropped. A journal is removed only when it equals its
-  note or its export was written to a new file, flushed (`fsync` of the file
-  and its folder) and read back unchanged (#3307). Every other journal stays
-  in `<state>/editor-drafts/`, and the purge empties its root around it: an
-  export that fails (folder not writable, full volume, the folder name taken by
-  a file, a name the volume refuses), a journal that cannot be read or parsed,
-  or one without its `text` or note path. A drafts folder that cannot be listed
-  stays whole, and a symlinked root holding a kept journal is left as it is.
-  The user is told which drafts were kept and where: Linux prints them and
-  exits 1, macOS shows a warning before it quits, and Windows shows a message
-  box once the uninstall has finished (the detached cleanup shows it).
+  the saved file are dropped. The drafts folder is never removed with its
+  root (#3307): roots and stale search sessions are emptied around it (a
+  linked folder stays a link, a linked journal keeps its target), then each
+  journal is settled on its own. A journal is removed only when it equals its
+  note or its export was written to a new file, flushed (`fsync` of the file,
+  of its folder and of every folder the export created) and read back
+  unchanged; removal moves it aside and compares it again, so a revision a
+  still-running editor published meanwhile is settled in turn, never removed
+  unjudged. Every other journal stays in `<state>/editor-drafts/`: an export
+  that fails (folder not writable, full volume, the folder name taken by a
+  file, a name the volume refuses, an export folder inside a folder uninstall
+  removes), a journal the editor itself would not read (unreadable, garbled,
+  or missing `path`, `base` or `text`), a journal that is a link. A drafts
+  folder that cannot be listed stays whole. Folders left only for the drafts
+  are removed once empty; the macOS post-quit cleanup never removes a Library
+  folder that still holds the state folder. The user is told which drafts
+  were kept and where: Linux prints every one and exits 1, macOS shows a
+  warning before it quits, and Windows shows a message box once the
+  uninstall has finished (the detached cleanup shows it; the text travels as
+  base64, so any apostrophe in a path is safe). A journal an editor writes
+  after the drafts were settled is not removed either, but is not listed.
 - **Inside vaults:** `.okilum-save-*` / `.okilum-create-*` transient files may
   remain after a crash. They are part of the vault and are never deleted
   automatically.
