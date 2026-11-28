@@ -27,6 +27,8 @@ pub mod recovery;
 #[cfg(unix)]
 pub mod registration;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub mod relocation;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod replaced;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(crate) mod uninstall;
@@ -176,6 +178,12 @@ pub mod native;
 /// One production authority root per account, independent of HOME and CLI flags.
 #[cfg(target_os = "macos")]
 pub fn account_state_directory() -> Result<std::path::PathBuf> {
+    Ok(account_home()?.join("Library/Application Support/Okilum/Sync"))
+}
+
+/// This account's home directory from the user database, not HOME.
+#[cfg(target_os = "macos")]
+pub fn account_home() -> Result<std::path::PathBuf> {
     use std::{ffi::CStr, ffi::OsStr, os::unix::ffi::OsStrExt};
     let mut buffer = vec![0u8; 4096];
     let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
@@ -194,8 +202,7 @@ pub fn account_state_directory() -> Result<std::path::PathBuf> {
         "cannot determine the home directory"
     );
     let home = unsafe { CStr::from_ptr(entry.pw_dir) };
-    Ok(std::path::PathBuf::from(OsStr::from_bytes(home.to_bytes()))
-        .join("Library/Application Support/Okilum/Sync"))
+    Ok(std::path::PathBuf::from(OsStr::from_bytes(home.to_bytes())))
 }
 
 /// Normal launches always use the account root. Only explicit native QA launch

@@ -1756,7 +1756,7 @@ mod ignore_editor;
 #[path = "reader_settings_sync/health.rs"]
 mod health;
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
-pub use health::{capture_helper_before_update, restart_replaced_helper};
+pub use health::{capture_helper_before_update, relocate_moved_app, restart_replaced_helper};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {

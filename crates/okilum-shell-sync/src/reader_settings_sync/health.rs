@@ -193,6 +193,19 @@ pub(super) fn check_managed() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
+    // A moved app first takes Sync with it; the repair below needs the
+    // binding to name this bundle. Right after the move, restart at once: it
+    // first stops a runtime of the previous helper through its authenticated
+    // REST, so that cannot keep the new helper from taking its lease. A later
+    // Fix repairs vaults as usual.
+    #[cfg(not(any(test, feature = "test-support")))]
+    match relocate_managed()? {
+        Some(Relocation::OtherCopy(helper)) => anyhow::bail!(
+            "Sync belongs to the Okilum copy whose helper is {helper}; open that copy or remove it"
+        ),
+        Some(Relocation::Relocated { .. }) => return restart_managed(),
+        Some(Relocation::NotNeeded) | None => {}
+    }
     // Fix is explicit consent to refresh this computer's existing replica
     // witness. It never adds a new vault or changes peers/device identity.
     let snapshot = controller.snapshot()?;
@@ -216,6 +229,31 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
         }
     }
     restart_managed()
+}
+
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+use okilum_sync_controller::sidecar::macos::relocation::Outcome as Relocation;
+
+/// The app was moved to another bundle path (for example from `/Applications`
+/// to `~/Applications`, where an account without admin rights can update it):
+/// rebind account Sync to this signed bundle. None in an isolated profile.
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+fn relocate_managed() -> anyhow::Result<Option<Relocation>> {
+    if reader_history::isolated_state_directory().is_some() {
+        return Ok(None);
+    }
+    okilum_sync_controller::sidecar::macos::bootstrap::relocate_current_app(
+        super::native_signing_policy,
+    )
+    .map(Some)
+}
+
+/// At launch, off the launch path: `relocate_managed` for a moved app.
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+pub fn relocate_moved_app() -> anyhow::Result<Option<Relocation>> {
+    // Never rebind while an uninstall stops the helper (#588).
+    let _serial = super::admitted_actions()?;
+    relocate_managed()
 }
 
 /// The enabled account Sync binding, after the same checks every native

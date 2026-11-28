@@ -1,5 +1,4 @@
 use super::*;
-use crate::project::*;
 use ::core::prelude::v1::test;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use okilum_core::agent_skills::{Freshness, Provider};

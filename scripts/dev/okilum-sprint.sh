@@ -21,7 +21,17 @@ sha=unknown
 short_sha=unknown
 root="$bootstrap"
 # One app (Oleg, 2026-11-04 #2589): the fast local build replaces the working Okilum.
-app="/Applications/Okilum.app"
+# It lives in ~/Applications (28.11): an account without admin rights can
+# neither replace /Applications/Okilum.app nor let Sparkle update it there.
+app="$HOME/Applications/Okilum.app"
+# Earlier Sprints installed here. An account that can still replace that copy
+# keeps updating it in place, so Sync and the running instance never split
+# across two copies. Otherwise it is only unregistered from LaunchServices and
+# the app moves Sync to ~/Applications by itself once its helper file is gone.
+legacy_app=/Applications/Okilum.app
+if [[ ! -e $app && -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
+    app=$legacy_app
+fi
 bundle_stage=
 STAGE_DIR=staging.noindex
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -52,7 +62,7 @@ ENDPOINT = 'https://pomoi.co/api/feedback/okilum'
 MAX_LOG = 250 * 1024
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 # Staged and previous bundles live here: Spotlight skips *.noindex, so
-# LaunchServices does not register them next to /Applications/Okilum.app.
+# LaunchServices does not register them next to ~/Applications/Okilum.app.
 STAGE_DIR = 'staging.noindex'
 
 
@@ -406,7 +416,7 @@ restore_sprint_app() {
         echo 'Rejected Sprint installation removed; previous app restored when available.'
     fi
 }
-# Bundle copies must not stay registered next to /Applications/Okilum.app: with
+# Bundle copies must not stay registered next to ~/Applications/Okilum.app: with
 # several com.befeast.okilum bundles SMAppService and Sync helper registration
 # pick the wrong one (04.11). Best effort, never a build failure.
 unregister() {
@@ -715,7 +725,7 @@ if [[ $root != /* || $root == / || $root == "$HOME" ]]; then
     echo 'OKILUM_SPRINT_HOME must be an absolute, dedicated directory.' >&2; exit 1
 fi
 # Refuse symlinked workspaces/destinations rather than affecting another checkout.
-for path in "$root" "$root/src" "$root/target" "$root/$STAGE_DIR" "$app"; do
+for path in "$root" "$root/src" "$root/target" "$root/$STAGE_DIR" "${app%/*}" "$app"; do
     if [[ -L $path ]]; then echo "Refusing symlink: $path" >&2; exit 1; fi
 done
 # Earlier versions kept a separate clone; move its warm cache here and delete it.
@@ -888,6 +898,24 @@ if [[ -d $app ]]; then
     if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
     ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
 fi
+# A still running copy from /Applications would receive the new launch through
+# the single-instance lock, so the new build would never run. It is never
+# closed from here (its use is not checked): defer until it is quit. An
+# unreadable process list defers too.
+if [[ $legacy_app != "$app" && -e $legacy_app/Contents ]]; then
+    if ! processes=$(ps -axo uid=,comm= 2>/dev/null); then
+        echo 'Sprint deferred: process list unavailable; the next delivery tick retries.'
+        exit "$SPRINT_DEFERRED"
+    fi
+    legacy_open=0
+    while read -r owner command; do
+        if [[ $owner == "$(id -u)" && $command == "$legacy_app/Contents/MacOS/okilum" ]]; then legacy_open=1; fi
+    done <<< "$processes"
+    if ((legacy_open)); then
+        printf 'Sprint deferred: Okilum from %s is open; quit it, the next delivery tick retries.\n' "$legacy_app"
+        exit "$SPRINT_DEFERRED"
+    fi
+fi
 # Only these dedicated Sprint paths can be replaced; keep the previous app on failure.
 backup="$root/$STAGE_DIR/previous-Okilum.app"
 rm -rf "$backup"
@@ -895,16 +923,39 @@ rm -rf "$backup"
 old_sync_helper=$(bundle_processes "$SYNC_HELPER")
 if [[ -e $app ]]; then mv "$app" "$backup"; unregister "$backup"; fi
 restore_on_failure=1
+mkdir -p "${app%/*}"
 ditto "$bundle_stage" "$app"
 printf 'Launching installed Sprint app: %s (source %s)\n' "$app" "$sha"
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict -v "$app"
 unregister "$bundle_stage" "$backup"
+if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
+    unregister "$legacy_app"
+    printf 'LaunchServices: unregistered the old %s (left on disk; removing it needs admin rights)\n' "$legacy_app"
+    if [[ -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then
+        printf 'WARNING: Sync stays with %s until an administrator removes that copy; quit it if it is running.\n' "$legacy_app"
+    fi
+fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
 open "$app"
 restore_on_failure=0
+# A few seconds after it starts the app moves Sync from the old location.
+# Report what launchd runs; a missing helper is a warning, not a failure.
+if [[ $app != "$legacy_app" && -f "$HOME/Library/Application Support/Okilum/Sync/sidecar.json" ]]; then
+    helper_now=
+    for ((attempt=0; attempt<45; attempt++)); do
+        helper_now=$(bundle_processes "$SYNC_HELPER")
+        [[ -z $helper_now ]] || break
+        sleep 1
+    done
+    if [[ -n $helper_now ]]; then
+        printf 'Sync helper runs from %s (pid %s).\n' "$app" "$(identity_pids "$helper_now")"
+    else
+        printf 'WARNING: no Sync helper runs from %s 45 s after launch; open Settings → Sync and press Fix.\n' "$app"
+    fi
+fi
 write_context
 cp "$context" "$root/sprint-context.json"
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s\n' "$branch" "$short_sha" "$build" "$build" "$((SECONDS - started))" "$app"

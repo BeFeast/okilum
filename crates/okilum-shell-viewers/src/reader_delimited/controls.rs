@@ -18,7 +18,7 @@ impl TablePreview {
         // The external UI can outlive this view; reap it without occupying a
         // GPUI executor. Keep stdin open so the CLI cannot exit at pipe EOF.
         let started = std::thread::Builder::new().name("duckdb-ui".into()).spawn(move || {
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let program = duckdb_program();
             #[cfg(any(test, feature = "test-support"))]
             let program = program_override.unwrap_or_else(duckdb_program);

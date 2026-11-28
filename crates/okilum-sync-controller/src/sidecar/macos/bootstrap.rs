@@ -659,6 +659,109 @@ impl<F: FnOnce() -> Result<SigningPolicy>> super::uninstall::Port for NativeUnin
     }
 }
 
+/// The signed app was moved (for example from `/Applications`, which a
+/// non-admin account cannot update, to `~/Applications`): rebind account Sync
+/// to this bundle's helper and register its agent from here (`relocation`).
+/// Cheap when nothing moved: the journal is read, no signature is checked.
+pub fn relocate_current_app(
+    policy: impl FnOnce() -> Result<SigningPolicy>,
+) -> Result<super::relocation::Outcome> {
+    use super::relocation::{relocate, Outcome};
+    if super::isolation::selected()?.is_some() {
+        return Ok(Outcome::NotNeeded);
+    }
+    let state = super::account_state_directory()?;
+    let (app, executable) = installed_app()?;
+    let helper = app
+        .join(bundle::HELPER)
+        .to_str()
+        .context("helper path must be UTF-8")?
+        .to_owned();
+    let mut port = NativeRelocation {
+        state: state.clone(),
+        home: super::account_home()?,
+        app,
+        executable,
+        policy: Some(policy),
+        signed: None,
+    };
+    relocate(
+        &state,
+        &helper,
+        &mut port,
+        Instant::now() + std::time::Duration::from_secs(30),
+    )
+}
+
+struct NativeRelocation<F> {
+    state: std::path::PathBuf,
+    home: std::path::PathBuf,
+    app: std::path::PathBuf,
+    executable: String,
+    policy: Option<F>,
+    signed: Option<SigningPolicy>,
+}
+impl<F: FnOnce() -> Result<SigningPolicy>> super::relocation::Port for NativeRelocation<F> {
+    fn verify(&mut self, binding: &Binding) -> Result<()> {
+        ensure!(
+            super::relocation::install_location_allowed(&self.app, &self.home),
+            "Sync moves only with an app in /Applications or ~/Applications"
+        );
+        ensure!(
+            okilum_sync::NetworkAccess::current().allowed(),
+            "Sync is disabled"
+        );
+        if self.signed.is_none() {
+            let policy = self
+                .policy
+                .take()
+                .context("Sync signing policy unavailable")?;
+            self.signed = Some(policy()?);
+        }
+        let policy = self.signed.as_ref().unwrap();
+        // The whole bundle and its helper against the compiled team and bundle
+        // identifiers: a differently signed copy never passes.
+        BundleGuard::new(
+            &self.app,
+            &self.executable,
+            binding.clone(),
+            policy.app.clone(),
+            policy.helper.clone(),
+            NativeSignature,
+        )?
+        .verify(binding)?;
+        // The prepared runtime and identity live in private state and are the
+        // same ones the helper will verify; the move changes neither.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let selection = UnixStore::open_existing(&self.state)?
+            .read_selection(deadline)?
+            .context("recovery pending: missing runtime selection")?;
+        let saved: Receipt =
+            serde_json::from_slice(&private::read(&self.state.join("prepared-identity.json"))?)?;
+        ensure!(
+            saved.identity.device_id == binding.device_identity,
+            "saved identity binding changed"
+        );
+        use super::bundle::SignatureVerifier as _;
+        NativeSignature.verify(&selection.verify_file(&self.state)?, &policy.runtime)?;
+        Payload::new(binding.clone(), selection, saved.identity).verify(binding)?;
+        Ok(())
+    }
+    fn helper_running(&mut self) -> Result<bool> {
+        super::health::account_helper_running()
+    }
+    fn status(&mut self) -> Result<Status> {
+        super::native::service_status(super::PLIST)
+    }
+    fn unregister(&mut self) -> Result<()> {
+        super::native::unregister_relocated()
+    }
+    fn register(&mut self, deadline: Instant) -> Result<()> {
+        use super::registration::RegistrationPort as _;
+        super::native::RegistrationService.register(deadline)
+    }
+}
+
 /// The signed installed app running this process: its bundle and executable name.
 fn installed_app() -> Result<(std::path::PathBuf, String)> {
     let own = std::env::current_exe()?.canonicalize()?;

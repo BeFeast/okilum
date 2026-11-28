@@ -152,6 +152,7 @@ mod reader_settings_sync;
 mod reader_settings_vaults;
 mod reader_shortcuts;
 mod reader_side_panel;
+#[cfg(test)]
 mod reader_split;
 mod reader_stignore;
 #[cfg(target_os = "linux")]
@@ -259,10 +260,11 @@ mod workspace;
 use reader_actions::*;
 #[cfg(test)]
 use reader_agent_document::agent_publication_is_current;
+#[cfg(test)]
 use reader_document_navigation::{reader_landing_state, ReaderLanding};
 use reader_markdown::{
     backlink_occurrence, markdown_plugins, note_outline, reader_plugins, reader_plugins_at,
-    reader_text_style, MarkdownImage, MarkdownLinkHandler, MarkdownScope,
+    reader_text_style, MarkdownImage, MarkdownScope,
 };
 #[cfg(test)]
 use reader_sidebar_view::{
@@ -301,10 +303,7 @@ use gpui_component::{
 // recognise what core emitted; two independent definitions are free to drift,
 // and the click handler would then quietly stop matching links the renderer
 // had produced.
-use okilum_core::callout::{self, CalloutHeader, CalloutKind};
-use okilum_core::render::{
-    split_open_url, AMBIGUOUS_SCHEME, EMBED_LANG, EMBED_MISSING, UNRESOLVED_SCHEME, WIKI_SCHEME,
-};
+use okilum_core::render::{split_open_url, AMBIGUOUS_SCHEME, UNRESOLVED_SCHEME, WIKI_SCHEME};
 use okilum_core::{Backlink, Searcher, Vault, VaultWatcher};
 
 // Former app modules, now in okilum-shell-kit (#3233); `crate::brand::…`
@@ -313,24 +312,18 @@ use okilum_shell_kit::appearance::{appearance_settings_path, AppearancePreferenc
 #[cfg(test)]
 use okilum_shell_kit::reader_layout::READER_MAX_WIDTH;
 use okilum_shell_kit::{
-    brand, contextual_help, count_label, reader_history, reader_projects_help,
-    reader_recent_vaults, reader_sidebar, reader_sync_help,
+    brand, count_label, reader_history, reader_projects_help, reader_recent_vaults, reader_sidebar,
 };
 // Former app modules, now in okilum-shell-platform (#3234).
-#[cfg(test)]
-use okilum_shell_platform::network_write_qa;
 #[cfg(any(windows, test))]
 use okilum_shell_platform::own_window_capture;
 #[cfg(windows)]
 use okilum_shell_platform::{markdown_handler, url_protocol};
-use okilum_shell_platform::{
-    note_paste, note_upload, pdf_engine, platform, reader_ssh_askpass, reader_trash_fs,
-};
+use okilum_shell_platform::{note_paste, note_upload, pdf_engine, platform, reader_trash_fs};
 // Former app modules, now in okilum-shell-text (#3235).
 use okilum_shell_text::{
-    reader_agent_imports, reader_agent_language, reader_agents_context, reader_code,
-    reader_code_language, reader_embeds, reader_mermaid, reader_obsidian, reader_remote_markdown,
-    source_presentation,
+    reader_agent_imports, reader_agent_language, reader_agents_context, reader_code_language,
+    reader_mermaid, reader_obsidian, reader_remote_markdown, source_presentation,
 };
 
 /// Body size for the reader; the heading scale and the sidebar derive from it.
