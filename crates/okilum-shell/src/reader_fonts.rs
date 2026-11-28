@@ -152,18 +152,12 @@ impl Picker {
         }
         install(cx);
         self.choices = Some([Role::Note, Role::Code].map(|role| {
-            let selected = family(role, cx);
-            let items = cx
-                .global::<DocumentFonts>()
-                .catalog(cx)
-                .0
-                .iter()
-                .cloned()
-                .map(FontItem)
-                .collect::<Vec<_>>();
+            let catalog = cx.global::<DocumentFonts>().catalog(cx);
+            let selected = catalog.resolve(reader_ui_state::selected_font(role, cx), role);
+            let items = catalog.0.iter().cloned().map(FontItem).collect::<Vec<_>>();
             let index = items
                 .iter()
-                .position(|item| item.0.eq_ignore_ascii_case(&selected))
+                .position(|item| item.0 == selected)
                 .map(|row| gpui_component::IndexPath::default().row(row));
             let choice = cx.new(|cx| {
                 SelectState::new(SearchableVec::new(items), index, window, cx).searchable(true)
