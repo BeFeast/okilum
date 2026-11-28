@@ -139,8 +139,11 @@ pub fn prepare(
         if let Some(display) = target {
             #[cfg(not(target_os = "macos"))]
             let bounds = frame.fitted(display.visible_bounds());
+            // A zoomed window starts at its zoomed size: the first frame is
+            // drawn before track() zooms the hidden window, and a smaller
+            // first frame left a black band until the next resize.
             #[cfg(target_os = "macos")]
-            let bounds = macos::normal_bounds(&frame, display.visible_bounds());
+            let bounds = macos::initial_bounds(&frame, display.visible_bounds());
             options.display_id = Some(display.id());
             // X11 ignores state messages sent before the window is mapped.
             // Apply Linux fullscreen/maximize after the first frame in track().

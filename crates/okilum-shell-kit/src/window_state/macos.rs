@@ -75,6 +75,16 @@ fn to_appkit(frame: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
+/// The content size GPUI creates the window with: the size it will have once
+/// `restore` has applied the saved mode (full screen is entered later).
+pub(super) fn initial_bounds(frame: &Frame, visible: Bounds<Pixels>) -> Bounds<Pixels> {
+    if frame.fullscreen {
+        normal_bounds(frame, visible)
+    } else {
+        zoom_bounds(frame, visible)
+    }
+}
+
 fn zoom_bounds(frame: &Frame, visible: Bounds<Pixels>) -> Bounds<Pixels> {
     if frame.maximized {
         visible
@@ -317,6 +327,29 @@ mod tests {
     }
     fn visible() -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(30.)), size(px(1600.), px(830.)))
+    }
+
+    #[test]
+    fn a_window_is_created_at_the_size_its_restored_mode_shows() {
+        let windowed = normal();
+        assert_eq!(
+            initial_bounds(&windowed, visible()),
+            normal_bounds(&windowed, visible())
+        );
+        let zoomed = Frame {
+            maximized: true,
+            ..normal()
+        };
+        assert_eq!(initial_bounds(&zoomed, visible()), visible());
+        let fullscreen = Frame {
+            fullscreen: true,
+            maximized: true,
+            ..normal()
+        };
+        assert_eq!(
+            initial_bounds(&fullscreen, visible()),
+            normal_bounds(&fullscreen, visible())
+        );
     }
 
     #[test]
