@@ -188,8 +188,9 @@ pub(crate) struct Report {
     pub kept_drafts: Vec<KeptDraft>,
     /// Roots emptied around those journals, or left whole, instead of removed.
     pub kept_for_drafts: Vec<PathBuf>,
-    /// The drafts folder (resolved) when it is still there after the purge.
-    pub drafts_left: Option<PathBuf>,
+    /// What still holds kept drafts after the purge, resolved: the drafts
+    /// folder and the targets of linked journals. Later cleanup keeps them.
+    pub drafts_left: Vec<PathBuf>,
 }
 
 /// An unsaved draft the purge left where the app stores it, and why.
@@ -311,7 +312,7 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 /// as strictly as the editor reads it: a journal the editor would refuse is
 /// not a draft the purge may judge, so it is kept.
 #[derive(serde::Deserialize)]
-#[allow(dead_code)] // `base` and `pending_input` are only validated.
+#[allow(dead_code)] // `base` is only validated.
 struct Journal {
     path: PathBuf,
     base: String,
@@ -501,9 +502,11 @@ fn after_purge_targets() -> Vec<PathBuf> {
 }
 #[cfg(all(not(test), windows))]
 fn after_purge_targets() -> Vec<PathBuf> {
-    dirs::data_local_dir()
-        .map(|local| vec![local.join("BeFeast.Okilum")])
-        .unwrap_or_default()
+    // Velopack 1.2.161 `uninstall`: the install root's contents and
+    // `%TEMP%\velopack_<id>` are removed after the hook.
+    let mut targets = vec![std::env::temp_dir().join("velopack_BeFeast.Okilum")];
+    targets.extend(dirs::data_local_dir().map(|local| local.join("BeFeast.Okilum")));
+    targets
 }
 
 /// After the roots are purged, settle every journal in the drafts folder:
@@ -628,10 +631,19 @@ fn settle_drafts(
 }
 
 /// A recovery journal: `*.json`, any case (case-insensitive volumes open
-/// `<key>.JSON` as the editor's `<key>.json`).
+/// `<key>.JSON` as the editor's `<key>.json`), and the copies an interrupted
+/// Windows journal write leaves beside it (`.okilum-save-*.prepared`,
+/// `.previous`, `.raced`), which hold journal bytes too.
 fn is_journal(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".json")
+        || (name.starts_with(".okilum-save-")
+            && [".prepared", ".previous", ".raced"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix)))
 }
 
 /// What the editor keeps beside its journals: note locks (`*.lock`),
@@ -701,7 +713,11 @@ fn settle_journal(
             };
         }
     };
-    let saved = std::fs::read(&journal.path).is_ok_and(|disk| disk == journal.text.as_bytes());
+    // Pending input (an Undo back to the saved text, say) is a newer intent
+    // than the file even when the bytes match: a save still in flight can
+    // publish an older revision over it. It is exported like any change.
+    let saved = !journal.pending_input
+        && std::fs::read(&journal.path).is_ok_and(|disk| disk == journal.text.as_bytes());
     if !saved {
         let failed = |error: &dyn std::fmt::Display| Settled::Kept {
             note: Some(journal.path.clone()),
@@ -789,7 +805,7 @@ enum ExportFault {
     Short,
     /// The text is written but flushing it to disk fails.
     Flush,
-    /// Flushing a newly created export folder into its parent fails.
+    /// The first flush of the export folder chain fails; later ones work.
     FolderFlush,
 }
 #[cfg(test)]
@@ -812,7 +828,9 @@ fn export_durably(folder: &Path, name: &str, text: &[u8]) -> std::io::Result<Pat
     }
 }
 
-/// `create_dir_all` that flushes each new folder's entry into its parent.
+/// `create_dir_all`, then flush the export folder, Documents and the folder
+/// that holds Documents, also when they already existed: an earlier run may
+/// have created them and failed before its flush.
 fn create_folders_durably(folder: &Path) -> std::io::Result<()> {
     let mut missing = Vec::new();
     let mut existing = folder;
@@ -839,16 +857,19 @@ fn create_folders_durably(folder: &Path) -> std::io::Result<()> {
             }
             Err(error) => return Err(error),
         }
-        if let Some(parent) = created.parent() {
-            #[cfg(test)]
-            if matches!(
-                EXPORT_FAULT.with(std::cell::Cell::get),
-                Some(ExportFault::FolderFlush)
-            ) {
-                return Err(std::io::Error::other("injected folder flush failure"));
+    }
+    for dir in folder.ancestors().take(3) {
+        #[cfg(test)]
+        if EXPORT_FAULT.with(|fault| {
+            let once = matches!(fault.get(), Some(ExportFault::FolderFlush));
+            if once {
+                fault.set(None);
             }
-            sync_directory(parent)?;
+            once
+        }) {
+            return Err(std::io::Error::other("injected folder flush failure"));
         }
+        sync_directory(dir)?;
     }
     Ok(())
 }
@@ -1177,9 +1198,19 @@ pub(crate) fn purge_planned(
         }
     }
     let drafts_left = std::fs::symlink_metadata(&folder).is_ok();
-    report.drafts_left = drafts_left
-        .then(|| std::fs::canonicalize(&folder).ok())
-        .flatten();
+    if drafts_left {
+        report.drafts_left = std::fs::canonicalize(&folder)
+            .into_iter()
+            .chain(
+                guard
+                    .protected
+                    .iter()
+                    .filter_map(|path| std::fs::canonicalize(path).ok()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     for (root, resolved) in &emptied {
         prune_up_to(guard.resolved.as_deref(), resolved);
         match std::fs::remove_dir(resolved) {
@@ -1359,13 +1390,20 @@ pub(crate) fn sweep_stale_search_sessions() {
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
     // A state folder placed inside a session (an override) is never swept
     // with it: it may hold kept drafts (#3307).
-    let state = crate::reader_history::state_directory()
-        .ok()
-        .map(|state| resolved_forms(&state));
+    // Neither is the drafts folder, wherever it is linked to.
+    let held = crate::reader_history::state_directory().ok().map(|state| {
+        let guard = DraftGuard::of(&state);
+        resolved_forms(&state)
+            .filter(|_| !guard.unresolved)
+            .map(|mut forms| {
+                forms.extend(guard.protected);
+                forms
+            })
+    });
     for session in search_sessions(&std::env::temp_dir()) {
-        let holds_state = match (&state, resolved_forms(&session)) {
+        let holds_state = match (&held, resolved_forms(&session)) {
             (None, _) => false,
-            (Some(Some(state)), Some(session)) => state
+            (Some(Some(held)), Some(session)) => held
                 .iter()
                 .any(|s| session.iter().any(|f| inside(s, f, IGNORE_CASE))),
             _ => true,
@@ -1410,7 +1448,7 @@ trait WindowsHost {
     /// Crash dumps and the detached cleanup that waits for Update.exe; once
     /// the uninstall has finished it lists the journals still in `drafts`
     /// (#3307). Returns whether that cleanup was started.
-    fn remove_leftovers(&self, drafts: Option<&Path>) -> bool;
+    fn remove_leftovers(&self, drafts: &[PathBuf]) -> bool;
     /// Shown by the hook itself when the detached cleanup could not start.
     fn show_notice(&self, notice: &str);
 }
@@ -1443,8 +1481,24 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
             // Armed before the slow work: the detached cleanup reads the kept
             // drafts from disk, so it names them even when Velopack's 30 s
             // limit ends this hook mid-purge.
-            let drafts = state.as_ref().map(|state| state.join("editor-drafts"));
-            let armed = host.remove_leftovers(drafts.as_deref());
+            // Every spelling the folder has now, so the list still finds it
+            // when a link on the way is removed with a root.
+            let drafts: Vec<PathBuf> = state
+                .as_ref()
+                .map(|state| {
+                    let folder = state.join("editor-drafts");
+                    let resolved = [
+                        resolve_final(&folder).ok(),
+                        std::fs::canonicalize(&folder).ok(),
+                    ];
+                    std::iter::once(folder)
+                        .chain(resolved.into_iter().flatten())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let armed = host.remove_leftovers(&drafts);
             let report = purge_planned(
                 &plan,
                 state.as_deref(),
@@ -1465,12 +1519,13 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
 /// the drafts folder whose remaining journals it lists (empty: none).
 // Called by the Windows uninstall hook; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn cleanup_script(local: &Path, drafts: Option<&Path>) -> String {
+fn cleanup_script(local: &Path, drafts: &[PathBuf]) -> String {
+    let drafts: Vec<String> = drafts.iter().map(|d| d.display().to_string()).collect();
     format!(
         "$Root={}\n$Local={}\n$Drafts={}\n{}",
         powershell_string(&local.join("BeFeast.Okilum").display().to_string()),
         powershell_string(&local.display().to_string()),
-        powershell_string(&drafts.map(|d| d.display().to_string()).unwrap_or_default()),
+        powershell_string(&drafts.join("\n")),
         include_str!("windows_uninstall_cleanup.ps1")
     )
 }
@@ -1669,10 +1724,13 @@ fn enrollment_lock() -> Option<PathBuf> {
 /// preferences go through `defaults` (cfprefsd caches them), and AppKit
 /// writes Saved Application State on quit, and Okilum logs its own quit to
 /// the state folder after the purge (#1284). Arguments: bundle path, pid,
-/// state folder, the resolved drafts folder when drafts were kept (#3307).
+/// state folder, then every resolved path that still holds kept drafts
+/// (#3307).
 #[cfg(any(target_os = "macos", test))]
 const MACOS_CLEANUP: &str = r#"
-app=$1; pid=$2; state=$3; drafts=$4
+app=$1; pid=$2; state=$3
+# What follows the state folder: paths that still hold kept drafts (#3307).
+if [ $# -ge 3 ]; then shift 3; else set --; fi
 while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
 sleep 1
 # Only a real Okilum bundle names what to clean: no bundle, no guess.
@@ -1690,11 +1748,11 @@ lib="$HOME/Library"
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 for target in "$lib/Preferences/$id.plist" "$lib/Saved Application State/$id.savedState" \
     "$lib/HTTPStorages/$id" "$lib/HTTPStorages/$id.binarycookies" "$lib/Caches/$id" "$lib/WebKit/$id"; do
-    # The state folder or the (resolved) drafts folder still there holds kept
-    # unsaved drafts (#3307): never remove a folder that contains either.
-    # APFS compares names without case.
+    # The state folder, or a path that still holds kept unsaved drafts (the
+    # resolved drafts folder, a linked journal's target; #3307): never remove
+    # a folder that contains one. APFS compares names without case.
     held=
-    for kept in "$state" "$drafts"; do
+    for kept in "$state" "$@"; do
         if [ -n "$kept" ] && [ -e "$kept" ]; then
             case "$(lower "$kept")/" in "$(lower "$target")"/*) held=1 ;; esac
         fi
@@ -1859,7 +1917,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                         .arg(&app)
                         .arg(std::process::id().to_string())
                         .arg(state.as_deref().unwrap_or(Path::new("")))
-                        .arg(report.drafts_left.as_deref().unwrap_or(Path::new("")))
+                        .args(&report.drafts_left)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -1959,7 +2017,7 @@ mod windows {
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(std::env::temp_dir)
         }
-        fn remove_leftovers(&self, drafts: Option<&std::path::Path>) -> bool {
+        fn remove_leftovers(&self, drafts: &[std::path::PathBuf]) -> bool {
             remove_crash_dumps();
             remove_leftovers_after_exit(drafts)
         }
@@ -1994,17 +2052,18 @@ mod windows {
     /// executables while they are removed. Velopack runs the hook in a job that
     /// ends with it, which kills ordinary child processes, so the waiting
     /// cleanup is created through WMI (`Win32_Process.Create`), outside that job.
-    pub(super) fn remove_leftovers_after_exit(drafts: Option<&std::path::Path>) -> bool {
+    pub(super) fn remove_leftovers_after_exit(drafts: &[std::path::PathBuf]) -> bool {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let Some(local) = dirs::data_local_dir() else {
             return false;
         };
-        // Exit status 0 only when WMI reports the process created.
+        // Exit status 0 only when WMI answers and reports the process created.
         let launch = format!(
-            "$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments \
-             @{{CommandLine='powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden \
-             -EncodedCommand {}'}}; exit [int]$created.ReturnValue",
+            "try {{ $created = Invoke-CimMethod -ErrorAction Stop -ClassName Win32_Process \
+             -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
+             -NonInteractive -WindowStyle Hidden -EncodedCommand {}'}} }} catch {{ exit 1 }}; \
+             if ($null -ne $created -and $created.ReturnValue -eq 0) {{ exit 0 }} else {{ exit 1 }}",
             super::encoded_command(&super::cleanup_script(&local, drafts))
         );
         Command::new("powershell.exe")
@@ -2064,8 +2123,11 @@ mod tests {
     fn windows_cleanup_script_quotes_its_paths_and_covers_shell_records() {
         // A typographic apostrophe ends a single-quoted PowerShell string too.
         let local = Path::new("C:\\Users\\o’brien\\AppData\\Local");
-        let drafts = local.join("okilum").join("editor-drafts");
-        let script = cleanup_script(local, Some(&drafts));
+        let drafts = [
+            local.join("okilum").join("editor-drafts"),
+            PathBuf::from(r"D:\Okilum’s drafts"),
+        ];
+        let script = cleanup_script(local, &drafts);
         let root = local.join("BeFeast.Okilum").display().to_string();
         let mut lines = script.lines();
         assert_eq!(
@@ -2081,7 +2143,7 @@ mod tests {
             Some(
                 format!(
                     "$Drafts={}",
-                    powershell_string(&drafts.display().to_string())
+                    powershell_string(&format!("{}\n{}", drafts[0].display(), drafts[1].display()))
                 )
                 .as_str()
             )
@@ -2096,9 +2158,10 @@ mod tests {
             powershell_string("O’Brien"),
             "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('T+KAmUJyaWVu'))"
         );
-        assert!(script.contains("Get-ChildItem -LiteralPath $Drafts"));
+        assert!(script.contains("Get-ChildItem -LiteralPath $folder"));
+        assert!(script.contains("$Drafts -split"));
         assert!(script.contains("MessageBox]::Show($text"));
-        assert!(cleanup_script(local, None).contains("FromBase64String(''))\n"));
+        assert!(cleanup_script(local, &[]).contains("FromBase64String(''))\n"));
         for wanted in [
             "velopack_BeFeast.Okilum.log",
             r"Shell\MuiCache",
@@ -2720,9 +2783,12 @@ mod tests {
         assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
         assert_eq!(report.kept_for_sync, vec![host.state.clone()]);
         assert_eq!(report.kept_for_drafts, vec![host.state.clone()]);
-        assert_eq!(
-            *host.drafts.borrow(),
-            Some(host.state.join("editor-drafts"))
+        assert!(
+            host.drafts
+                .borrow()
+                .contains(&host.state.join("editor-drafts")),
+            "{:?}",
+            host.drafts.borrow()
         );
         assert_eq!(*host.notice.borrow(), None, "the cleanup lists them");
         // The cleanup cannot start: the hook shows the notice.
@@ -2837,8 +2903,60 @@ mod tests {
             .contains(&real.display().to_string()));
     }
 
+    /// #3307: pending input whose text equals the note (an Undo back to the
+    /// saved text while an older save is in flight) is a newer intent than
+    /// the file: it is exported, or kept, never dropped as saved.
+    #[test]
+    fn pending_input_equal_to_the_note_is_exported_not_dropped() {
+        let fixture = DraftFixture::new();
+        let pending = fixture.state.join("editor-drafts/k2.json");
+        let text = serde_json::json!({
+            "path": fixture.note, "base": "older", "text": "saved text", "pending_input": true
+        })
+        .to_string();
+        write(&pending, &text);
+        write(&fixture.export(), "not a folder");
+        let report = fixture.purge();
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), text);
+        assert!(report.kept_drafts.iter().any(|kept| kept.source == pending));
+        std::fs::remove_file(fixture.export()).unwrap();
+        let report = fixture.purge();
+        let exported: BTreeSet<String> = report
+            .exported_drafts
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert_eq!(
+            exported,
+            BTreeSet::from(["only copy".to_owned(), "saved text".to_owned()]),
+            "{report:?}"
+        );
+        assert!(!fixture.state.exists(), "{report:?}");
+    }
+
+    /// #3307: what an interrupted Windows journal write leaves beside the
+    /// journal holds journal bytes: it is settled like a journal, so a
+    /// normal uninstall still removes everything.
+    #[test]
+    fn interrupted_windows_journal_writes_are_settled_like_journals() {
+        let fixture = DraftFixture::new();
+        let prepared = fixture
+            .state
+            .join("editor-drafts/.okilum-save-0f1e.prepared");
+        write(
+            &prepared,
+            &serde_json::json!({"path": fixture.note, "base": "saved text", "text": "prepared"})
+                .to_string(),
+        );
+        let report = fixture.purge();
+        assert!(report.kept_drafts.is_empty(), "{report:?}");
+        assert_eq!(report.exported_drafts.len(), 2, "{report:?}");
+        assert!(!fixture.state.exists(), "{report:?}");
+    }
+
     /// #3307: a newly created export folder whose entry cannot be flushed
-    /// into its parent keeps every draft, not only the first.
+    /// into its parent keeps every draft, not only the first: the failure
+    /// is remembered although a second flush would work.
     #[test]
     fn a_new_export_folder_that_cannot_be_flushed_keeps_every_draft() {
         let fixture = DraftFixture::new();
@@ -2967,12 +3085,16 @@ mod tests {
         write(&state.join("settings.json"), "{}");
         let drafts = lib.join("Caches/com.befeast.okilum/linked-drafts");
         write(&drafts.join("k.json"), "linked draft");
+        // A linked journal's target in another cleaned folder stays too.
+        let target = lib.join("WebKit/com.befeast.okilum/k2.json");
+        write(&target, "linked journal");
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
             .arg(&app)
             .arg(pid.to_string())
             .arg(&state)
             .arg(&drafts)
+            .arg(&target)
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .status()
@@ -2982,6 +3104,7 @@ mod tests {
             std::fs::read_to_string(drafts.join("k.json")).unwrap(),
             "linked draft"
         );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "linked journal");
     }
 
     #[cfg(target_os = "linux")]
@@ -3068,7 +3191,7 @@ mod tests {
         events: std::cell::RefCell<Vec<&'static str>>,
         /// Whether the detached cleanup starts; the drafts folder it got.
         armed: bool,
-        drafts: std::cell::RefCell<Option<PathBuf>>,
+        drafts: std::cell::RefCell<Vec<PathBuf>>,
         /// What the hook showed itself when the cleanup could not start.
         notice: std::cell::RefCell<Option<String>>,
     }
@@ -3145,9 +3268,9 @@ mod tests {
         fn documents_directory(&self) -> PathBuf {
             self.documents.clone()
         }
-        fn remove_leftovers(&self, drafts: Option<&Path>) -> bool {
+        fn remove_leftovers(&self, drafts: &[PathBuf]) -> bool {
             self.event("leftovers");
-            *self.drafts.borrow_mut() = drafts.map(Path::to_path_buf);
+            *self.drafts.borrow_mut() = drafts.to_vec();
             self.armed
         }
         fn show_notice(&self, notice: &str) {

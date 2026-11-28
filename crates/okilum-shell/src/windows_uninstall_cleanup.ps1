@@ -1,6 +1,6 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
 # app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
-# and $Drafts (Okilum's editor drafts folder, #3307; empty: none).
+# and $Drafts (Okilum's editor drafts folder, one spelling per line, #3307; empty: none).
 #
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
@@ -57,22 +57,33 @@ foreach ($count in Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersio
 
 # Unsaved drafts that could not be exported stay in Okilum's drafts folder
 # (#3307). They are listed from disk, so the list is right even when Velopack
-# ended the hook before the purge finished.
-if ($Drafts -and (Test-Path -LiteralPath $Drafts)) {
-    $kept = @(Get-ChildItem -LiteralPath $Drafts -File -Force -EA SilentlyContinue |
-        Where-Object { $_.Extension -eq '.json' })
+# ended the hook before the purge finished. $Drafts holds every spelling of
+# the folder (as named, resolved); the first one that still exists is read.
+$folder = $Drafts -split "`n" | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+if ($folder) {
+    $text = $null
+    try {
+        $kept = @(Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction Stop | Where-Object {
+            $_.Extension -eq '.json' -or ($_.Name -like '.okilum-save-*' -and $_.Extension -in '.prepared', '.previous', '.raced')
+        })
+    } catch {
+        $kept = @()
+        $text = "Okilum could not check its unsaved drafts folder $($folder): $($_.Exception.Message)`n`nIt may still hold unsaved drafts that could not be saved to Documents\Okilum unsaved drafts."
+    }
     if ($kept.Count -gt 0) {
         $shown = foreach ($file in ($kept | Select-Object -First 10)) {
             $note = 'unknown note'
             try {
-                $parsed = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                $parsed = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
                 if ($parsed.path) { $note = $parsed.path }
             } catch { }
             "* $note`n  $($file.FullName)"
         }
-        $text = "$($kept.Count) unsaved draft(s) could not be saved to Documents\Okilum unsaved drafts and were kept in ${Drafts}:`n`n" + ($shown -join "`n`n")
+        $text = "$($kept.Count) unsaved draft(s) could not be saved to Documents\Okilum unsaved drafts and were kept in $($folder):`n`n" + ($shown -join "`n`n")
         if ($kept.Count -gt 10) { $text += "`n`n...and $($kept.Count - 10) more in the same folder." }
         $text += "`n`nThe draft text is the `"text`" field of each file. Installing Okilum again and opening the note also offers to recover it."
+    }
+    if ($text) {
         Add-Type -AssemblyName System.Windows.Forms
         [void][System.Windows.Forms.MessageBox]::Show($text, 'Okilum: unsaved drafts were kept', 'OK', 'Warning')
     }
