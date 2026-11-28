@@ -2,13 +2,19 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241000,
+      "max_lines": 242500,
       "measured": {
         "lines": 238623,
         "commit": "split 8/8 okilum-shell-sync (#3240)",
         "date": "2026-11-27",
         "lowered_from": 253000,
         "reason": "Extracted okilum-shell-sync (-11,725 lines from okilum-shell, #3240, epic #3241)."
+      },
+      "raised": {
+        "from": 241000,
+        "to": 242500,
+        "date": "2026-11-29",
+        "reason": "Uninstall draft protection (#3307, data loss): app_footprint.rs, which owns the uninstall purge, gains journal settlement and its failure-mode tests (+1,630 lines). Uninstall has no okilum-shell-<area> crate yet."
       }
     }
   }

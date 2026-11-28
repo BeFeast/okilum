@@ -2520,7 +2520,7 @@ mod tests {
     #[cfg(unix)]
     fn permissions_ignored(still_works: bool) -> bool {
         if still_works {
-            eprintln!("skipped: this process ignores file permissions");
+            diagnostic_error!("skipped: this process ignores file permissions");
         }
         still_works
     }
