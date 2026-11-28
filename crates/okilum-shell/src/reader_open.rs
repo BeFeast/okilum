@@ -1808,7 +1808,8 @@ pub(crate) fn open_reader_window(
     let _key_phase = super::reader_diagnostics::phase(cx, "window_key_and_geometry");
     let key = super::window_state::reader_key(&opts);
     super::reader_ui_state::guard_window_root(&key, cx);
-    let (restored_options, frame_key) = super::window_state::prepare(window_options(cx), &key, cx);
+    let (restored_options, frame_key) =
+        super::window_state::prepare_slot(window_options(cx), &key, opts.frame_slot, cx);
     let duplicate = duplicate_options.is_some();
     let mut options = duplicate_options.unwrap_or(restored_options);
     // The window in front: the one with the keyboard now (the user may
@@ -1949,7 +1950,7 @@ pub(crate) fn duplicate_window(
     note: Option<String>,
     cx: &mut App,
 ) -> Task<bool> {
-    duplicate_window_behind(source, note, None, cx)
+    duplicate_window_behind(source, note, None, None, cx)
 }
 
 /// `duplicate_window` for a restored window opened behind `behind`
@@ -1960,6 +1961,7 @@ pub(crate) fn duplicate_window_behind(
     source: WeakEntity<super::Reader>,
     note: Option<String>,
     behind: Option<AnyWindowHandle>,
+    frame_slot: Option<usize>,
     cx: &mut App,
 ) -> Task<bool> {
     cx.spawn(async move |cx| loop {
@@ -1974,6 +1976,7 @@ pub(crate) fn duplicate_window_behind(
                 session_directory: reader.session_directory.clone(),
                 use_html: reader.pane.use_html,
                 defer_loading: true,
+                frame_slot,
                 ..Default::default()
             };
             let session = reader.share_session();

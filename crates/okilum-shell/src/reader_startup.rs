@@ -529,6 +529,21 @@ fn restore_order<T>(mut windows: Vec<T>) -> Vec<T> {
     windows
 }
 
+/// Each recorded window's frame slot: windows of one folder share a frame key
+/// and are numbered in recorded order, the order they opened in before.
+fn recorded_slots(windows: &[(super::reader_open_windows::Window, bool)]) -> Vec<usize> {
+    windows
+        .iter()
+        .enumerate()
+        .map(|(index, ((root, _), _))| {
+            windows[..index]
+                .iter()
+                .filter(|((other, _), _)| other == root)
+                .count()
+        })
+        .collect()
+}
+
 fn restore_session_windows(
     windows: Vec<(super::reader_open_windows::Window, bool)>,
     base: Opts,
@@ -557,7 +572,10 @@ fn restore_session_windows_with_first(
         let mut sharing = Vec::new();
         // Windows restored behind the front one.
         let mut behind: Vec<AnyWindowHandle> = Vec::new();
-        for ((root, note), single_file) in restore_order(windows) {
+        let slots = recorded_slots(&windows);
+        for (((root, note), single_file), slot) in
+            restore_order(windows).into_iter().zip(restore_order(slots))
+        {
             // A single-file window without a file is a folder view (#3098);
             // `resolve` refuses a folder that is gone, and it is skipped below.
             // A second window of a vault already back: New Window's path,
@@ -569,7 +587,13 @@ fn restore_session_windows_with_first(
             }) {
                 let _ = first_resolved.take();
                 let duplicating = cx.update(|cx| {
-                    reader_open::duplicate_window_behind(source, note.clone(), front, cx)
+                    reader_open::duplicate_window_behind(
+                        source,
+                        note.clone(),
+                        front,
+                        Some(slot),
+                        cx,
+                    )
                 });
                 if front.is_some() {
                     sharing.push(duplicating);
@@ -603,7 +627,10 @@ fn restore_session_windows_with_first(
                 }
             };
             let opts = match resolved {
-                Ok(opts) => opts,
+                Ok(opts) => Opts {
+                    frame_slot: Some(slot),
+                    ..opts
+                },
                 Err(error) => {
                     diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
                     skipped.push(root);
@@ -638,16 +665,16 @@ fn restore_session_windows_with_first(
                     .await;
             }
         }
-        // The front window keeps the keyboard on platforms that give it to
-        // each new window: only when a window restored behind it took it.
-        // macOS orders those windows in without key status, so a window the
-        // user clicked meanwhile keeps it there.
-        #[cfg(not(target_os = "macos"))]
+        // Wayland and X11 compositors focus each new window: hand the
+        // keyboard back to the front window only when the window restore
+        // opened last took it. macOS and Windows open restored windows behind
+        // without focus, so a window the user picked meanwhile keeps it.
+        #[cfg(target_os = "linux")]
         if let Some(front) = front.filter(|_| !sharing.is_empty() || opened > 1) {
             cx.update(|cx| {
                 if cx
                     .active_window()
-                    .is_some_and(|active| active != front && behind.contains(&active))
+                    .is_some_and(|active| active != front && behind.last() == Some(&active))
                 {
                     let _ = front.update(cx, |_, window, _| window.activate_window());
                 }
@@ -1315,6 +1342,37 @@ mod tests {
     use super::*;
     // `gpui::*` brings its own `test`, which `#[gpui::test]` expands into.
     use ::core::prelude::v1::test;
+
+    /// Restore opens the front window first, but each window keeps the frame
+    /// slot it had in recorded order (`window-frames.json` keys frames by it).
+    #[test]
+    fn restored_windows_keep_their_recorded_frame_slots() {
+        let vault = PathBuf::from("/v");
+        let other = PathBuf::from("/o");
+        let windows = vec![
+            ((vault.clone(), Some("A.md".to_owned())), false),
+            ((other.clone(), None), false),
+            ((vault.clone(), Some("B.md".to_owned())), true),
+            ((vault.clone(), Some("C.md".to_owned())), true),
+        ];
+        let slots = recorded_slots(&windows);
+        assert_eq!(slots, [0, 0, 1, 2]);
+        let order: Vec<_> = restore_order(windows)
+            .into_iter()
+            .map(|((_, note), _)| note)
+            .zip(restore_order(slots))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (Some("C.md".to_owned()), 2),
+                (Some("A.md".to_owned()), 0),
+                (None, 0),
+                (Some("B.md".to_owned()), 1),
+            ],
+            "the front window opens first and still takes its own slot"
+        );
+    }
 
     #[test]
     fn session_restore_uses_the_start_note_only_for_vault_windows_in_saved_now_mode() {

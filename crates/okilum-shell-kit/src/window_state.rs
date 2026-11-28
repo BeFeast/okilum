@@ -105,9 +105,17 @@ pub fn install(directory: PathBuf, cx: &mut App) {
 }
 
 /// Duplicate windows of one root use separate creation-order slots.
-pub fn prepare(
+pub fn prepare(options: WindowOptions, key: &str, cx: &mut App) -> (WindowOptions, Option<String>) {
+    prepare_slot(options, key, None, cx)
+}
+
+/// `prepare` with the slot a restored window had when its frame was saved
+/// (session restore opens the front window first). Later windows of `key`
+/// start after every slot handed out, so slots never collide.
+pub fn prepare_slot(
     mut options: WindowOptions,
     key: &str,
+    slot: Option<usize>,
     cx: &mut App,
 ) -> (WindowOptions, Option<String>) {
     let Some(state) = cx.try_global::<State>() else {
@@ -118,13 +126,16 @@ pub fn prepare(
     {
         options.show = false;
     }
-    let slot = *state.next.get(key).unwrap_or(&0);
+    let next = *state.next.get(key).unwrap_or(&0);
+    let slot = slot.unwrap_or(next);
     let key_with_slot = format!("{key}#{slot}");
     let saved = crate::reader_ui_state::window_frame(&key_with_slot, cx)
         .or_else(|| state.saved.frames.get(&key_with_slot).cloned())
         .or_else(|| crate::reader_ui_state::inherited_window_frame(&key_with_slot, cx))
         .filter(Frame::valid);
-    cx.global_mut::<State>().next.insert(key.into(), slot + 1);
+    cx.global_mut::<State>()
+        .next
+        .insert(key.into(), next.max(slot + 1));
     if let Some(frame) = saved {
         let displays = cx.displays();
         let original = displays.iter().find(|d| {

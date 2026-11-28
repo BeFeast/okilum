@@ -515,6 +515,9 @@ struct Opts {
     exact_restore: bool,
     /// Session replay may supply a note without making it an external intent.
     restore_workspace: bool,
+    /// Session restore: the frame slot this window had in recorded order, so
+    /// windows reopened out of that order keep their own saved frames.
+    frame_slot: Option<usize>,
     diagnostics: Option<reader_diagnostics::Trace>,
     /// Explicit manual refresh verifies canonical bytes even with unchanged revisions.
     force_source_read: bool,
