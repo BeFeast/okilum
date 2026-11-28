@@ -1831,6 +1831,20 @@ pub(crate) fn open_reader_window(
         {
             options.show = false;
         }
+        // Win32 maximizes with SW_MAXIMIZE, which activates the window: a
+        // maximized window restored behind would take the front and the
+        // keyboard. It fills its display's work area without being zoomed.
+        #[cfg(windows)]
+        if let Some(WindowBounds::Maximized(_)) = options.window_bounds {
+            let display = cx
+                .displays()
+                .into_iter()
+                .find(|display| Some(display.id()) == options.display_id)
+                .or_else(|| cx.primary_display());
+            if let Some(display) = display {
+                options.window_bounds = Some(WindowBounds::Windowed(display.visible_bounds()));
+            }
+        }
     }
     drop(_key_phase);
     // `open_window` creates the platform window and its renderer, then runs the
