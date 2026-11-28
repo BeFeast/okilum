@@ -180,6 +180,14 @@ pub(super) fn unregister_unowned() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("ServiceManagement unregister failed: {error}"))
 }
 
+/// App relocation only (`relocation`), once the journal names this bundle's
+/// helper, the previous location's helper file is gone and launchd runs no
+/// helper: the registration left behind can never spawn anything again.
+pub(super) fn unregister_relocated() -> Result<()> {
+    unsafe { service(PLIST)?.unregisterAndReturnError() }
+        .map_err(|error| anyhow::anyhow!("ServiceManagement unregister failed: {error}"))
+}
+
 /// Only after the controller durably recorded both authenticated owned-tree
 /// Stop and captured supervisor exit. No ordinary registration/absence probe
 /// may unregister an existing service to obtain another launch permission.

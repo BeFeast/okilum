@@ -263,7 +263,10 @@ pub(crate) fn install(_cx: &mut App) {
     {
         macos::start();
         #[cfg(not(test))]
-        macos::refresh_sync_helper();
+        macos::refresh_sync_helper(crate::reader_features::access(
+            crate::reader_features::Feature::Sync,
+            _cx,
+        ));
         _cx.on_action(|_: &AboutOkilum, cx| crate::about::show_from_menu(cx));
         // Explicit update entry overrides the remembered Settings pane (#1496).
         _cx.on_action(|_: &CheckForUpdates, cx| {
