@@ -122,7 +122,9 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use native::{is_visible, order_front, prime, restore, snapshot};
+pub(super) use native::{
+    is_visible, order_front, order_front_regardless, prime, restore, snapshot,
+};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -232,6 +234,25 @@ mod native {
         // SAFETY: UI-thread message to the live NSWindow.
         let _ = with_window(window, |native| unsafe {
             let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        });
+    }
+
+    /// Visible, but neither key nor in front of the window that has the keyboard.
+    pub(crate) fn order_front_regardless(window: &Window) {
+        // SAFETY: UI-thread message to the live NSWindow.
+        let _ = with_window(window, |native| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let key: *mut AnyObject = match app.as_ref() {
+                Some(app) => msg_send![app, keyWindow],
+                None => std::ptr::null_mut(),
+            };
+            if key.is_null() {
+                let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+            } else {
+                // NSWindowBelow the current key window.
+                let number: isize = msg_send![&*key, windowNumber];
+                let _: () = msg_send![native, orderWindow: -1_isize, relativeTo: number];
+            }
         });
     }
 

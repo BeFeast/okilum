@@ -343,6 +343,20 @@ pub fn record_window(window: &Window, cx: &mut App) {
     }
 }
 
+/// Show a window `prepare` created hidden, right after `open_window` returned:
+/// its first frame is drawn and its saved frame applied. Synchronous, so a
+/// window the caller opens next stays in front and keeps the keyboard.
+pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let _ = handle.update(cx, |_, window, _| {
+        if !macos::is_visible(window) {
+            macos::order_front(window);
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, cx);
+}
+
 pub fn track(root: &Entity<Root>, key: Option<String>, window: &mut Window, cx: &mut App) {
     track_with_restore(root, key, true, window, cx);
 }
@@ -409,9 +423,16 @@ pub fn track_with_restore(
             macos::restore(&frame, window, cx);
         }
         if hidden && !fullscreen {
-            // Deferred past `open_window`'s first draw: the window appears
-            // with its content at its final frame.
-            window.defer(cx, |window, _| window.activate_window());
+            // Callers order the window in with `reveal` as soon as
+            // `open_window` returns (after its first draw), before they open
+            // anything else. This deferred step only catches a caller that
+            // did not; it orders the window in without taking key status
+            // from a window opened after it.
+            window.defer(cx, |window, _| {
+                if !macos::is_visible(window) {
+                    macos::order_front_regardless(window);
+                }
+            });
         }
     }
     record(&key, window, cx);
