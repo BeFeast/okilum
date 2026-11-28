@@ -4365,6 +4365,9 @@ mod tests {
         // Records the managed AppImage build beside
         // ~/.local/share/okilum/Okilum.AppImage, removed by installation::remove.
         ("crates/okilum-shell/src/updater/appimage.rs", 1),
+        // Reads HOME only to say whether the app is in ~/Applications (About,
+        // version info); writes nothing there.
+        ("crates/okilum-shell/src/version_info.rs", 1),
         // Moves notes to the system trash; not an app-owned location.
         ("crates/okilum-shell-platform/src/reader_trash_fs.rs", 2),
         // Reads the home folder only to suggest ~/Documents when a new untitled
