@@ -9,7 +9,6 @@
 use crate::prelude::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use std::ffi::OsString;
-#[cfg(not(any(test, feature = "test-support")))]
 use std::sync::OnceLock;
 
 actions!(okilum, [OpenInDefaultEditor]);
@@ -75,11 +74,11 @@ const KNOWN: &[Known] = &[
         line: LineArg::Suffix,
         flags: &[],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[("Zed.app", "Contents/MacOS/cli")],
+        mac: &[("Zed.app", "Contents/MacOS/cli")],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["zed", "zeditor", "dev.zed.Zed"],
+        unix: &["zed", "zeditor", "dev.zed.Zed"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &["Programs\\Zed\\zed.exe"],
+        windows: &["Programs\\Zed\\zed.exe"],
         desktop: &["dev.zed.Zed", "zed", "dev.zed.Zed-Preview"],
     },
     Known {
@@ -92,11 +91,11 @@ const KNOWN: &[Known] = &[
         // (#1398).
         flags: &["--new-window"],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[("Cursor.app", "Contents/Resources/app/bin/cursor")],
+        mac: &[("Cursor.app", "Contents/Resources/app/bin/cursor")],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["cursor"],
+        unix: &["cursor"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &["Programs\\cursor\\Cursor.exe"],
+        windows: &["Programs\\cursor\\Cursor.exe"],
         desktop: &["cursor", "co.anysphere.cursor"],
     },
     Known {
@@ -105,11 +104,11 @@ const KNOWN: &[Known] = &[
         line: LineArg::Goto,
         flags: &[],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[("Visual Studio Code.app", "Contents/Resources/app/bin/code")],
+        mac: &[("Visual Studio Code.app", "Contents/Resources/app/bin/code")],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["code", "com.visualstudio.code"],
+        unix: &["code", "com.visualstudio.code"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &[
+        windows: &[
             "Programs\\Microsoft VS Code\\Code.exe",
             "Microsoft VS Code\\Code.exe",
         ],
@@ -126,14 +125,14 @@ const KNOWN: &[Known] = &[
         line: LineArg::Goto,
         flags: &[],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[(
+        mac: &[(
             "Visual Studio Code - Insiders.app",
             "Contents/Resources/app/bin/code-insiders",
         )],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["code-insiders"],
+        unix: &["code-insiders"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &["Programs\\Microsoft VS Code Insiders\\Code - Insiders.exe"],
+        windows: &["Programs\\Microsoft VS Code Insiders\\Code - Insiders.exe"],
         desktop: &["code-insiders", "code-insiders_code-insiders"],
     },
     Known {
@@ -142,11 +141,11 @@ const KNOWN: &[Known] = &[
         line: LineArg::Goto,
         flags: &[],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[("Windsurf.app", "Contents/Resources/app/bin/windsurf")],
+        mac: &[("Windsurf.app", "Contents/Resources/app/bin/windsurf")],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["windsurf"],
+        unix: &["windsurf"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &["Programs\\Windsurf\\Windsurf.exe"],
+        windows: &["Programs\\Windsurf\\Windsurf.exe"],
         desktop: &["windsurf"],
     },
     Known {
@@ -155,11 +154,11 @@ const KNOWN: &[Known] = &[
         line: LineArg::Suffix,
         flags: &[],
         #[cfg(any(test, not(feature = "test-support")))]
-    mac: &[("Sublime Text.app", "Contents/SharedSupport/bin/subl")],
+        mac: &[("Sublime Text.app", "Contents/SharedSupport/bin/subl")],
         #[cfg(any(test, not(feature = "test-support")))]
-    unix: &["subl", "com.sublimetext.three"],
+        unix: &["subl", "com.sublimetext.three"],
         #[cfg(any(test, not(feature = "test-support")))]
-    windows: &["Sublime Text\\subl.exe", "Sublime Text\\sublime_text.exe"],
+        windows: &["Sublime Text\\subl.exe", "Sublime Text\\sublime_text.exe"],
         desktop: &["sublime_text", "com.sublimetext.three", "sublime-text_subl"],
     },
 ];
