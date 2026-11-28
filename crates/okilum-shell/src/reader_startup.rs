@@ -635,6 +635,7 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
             // Updating a typed WindowHandle<Root> also borrows Root. Notifications
             // update Root themselves, so use the window-only handle here.
             let window = AnyWindowHandle::from(window);
+            super::window_state::reveal(window, cx);
             cx.global_mut::<Startup>().entry = Some(window);
             #[cfg(target_os = "linux")]
             let _ = window.update(cx, |_, window, cx| {

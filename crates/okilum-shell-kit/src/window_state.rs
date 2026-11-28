@@ -98,6 +98,11 @@ pub fn prepare(
     let Some(state) = cx.try_global::<State>() else {
         return (options, None);
     };
+    // Shown by `track`/`track_with_restore` once the frame is final and drawn.
+    #[cfg(target_os = "macos")]
+    {
+        options.show = false;
+    }
     let slot = *state.next.get(key).unwrap_or(&0);
     let key_with_slot = format!("{key}#{slot}");
     let saved = crate::reader_ui_state::window_frame(&key_with_slot, cx)
@@ -134,8 +139,11 @@ pub fn prepare(
         if let Some(display) = target {
             #[cfg(not(target_os = "macos"))]
             let bounds = frame.fitted(display.visible_bounds());
+            // A zoomed window starts at its zoomed size: the first frame is
+            // drawn before track() zooms the hidden window, and a smaller
+            // first frame left a black band until the next resize.
             #[cfg(target_os = "macos")]
-            let bounds = macos::normal_bounds(&frame, display.visible_bounds());
+            let bounds = macos::initial_bounds(&frame, display.visible_bounds());
             options.display_id = Some(display.id());
             // X11 ignores state messages sent before the window is mapped.
             // Apply Linux fullscreen/maximize after the first frame in track().
@@ -335,6 +343,20 @@ pub fn record_window(window: &Window, cx: &mut App) {
     }
 }
 
+/// Show a window `prepare` created hidden, right after `open_window` returned:
+/// its first frame is drawn and its saved frame applied. Synchronous, so a
+/// window the caller opens next stays in front and keeps the keyboard.
+pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let _ = handle.update(cx, |_, window, _| {
+        if !macos::is_visible(window) {
+            macos::order_front(window);
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = (handle, cx);
+}
+
 pub fn track(root: &Entity<Root>, key: Option<String>, window: &mut Window, cx: &mut App) {
     track_with_restore(root, key, true, window, cx);
 }
@@ -373,17 +395,45 @@ pub fn track_with_restore(
         });
     }
     #[cfg(target_os = "macos")]
-    if let Some(frame) = crate::reader_ui_state::window_frame(&key, cx)
-        .or_else(|| cx.global::<State>().saved.frames.get(&key).cloned())
-        .or_else(|| crate::reader_ui_state::inherited_window_frame(&key, cx))
-        .filter(|frame| restore && frame.valid())
     {
-        if frame.fullscreen || frame.maximized {
-            cx.global_mut::<State>()
-                .restoring
-                .insert(key.clone(), frame.clone());
+        // `prepare` created this window hidden. Frame and zoom are applied
+        // before it is ordered in: a visible window showed GPUI's black
+        // background, then animated `zoom:` on the main thread (~350 ms per
+        // restored window on an M4).
+        let hidden = !macos::is_visible(window);
+        if hidden {
+            use gpui_component::ActiveTheme as _;
+            macos::prime(window, cx.theme().background.into());
         }
-        macos::restore(&frame, window, cx);
+        let frame = crate::reader_ui_state::window_frame(&key, cx)
+            .or_else(|| cx.global::<State>().saved.frames.get(&key).cloned())
+            .or_else(|| crate::reader_ui_state::inherited_window_frame(&key, cx))
+            .filter(|frame| restore && frame.valid());
+        // AppKit enters full screen only from a visible window.
+        let fullscreen = frame.as_ref().is_some_and(|frame| frame.fullscreen);
+        if hidden && fullscreen {
+            macos::order_front(window);
+        }
+        if let Some(frame) = frame {
+            if frame.fullscreen || frame.maximized {
+                cx.global_mut::<State>()
+                    .restoring
+                    .insert(key.clone(), frame.clone());
+            }
+            macos::restore(&frame, window, cx);
+        }
+        if hidden && !fullscreen {
+            // Callers order the window in with `reveal` as soon as
+            // `open_window` returns (after its first draw), before they open
+            // anything else. This deferred step only catches a caller that
+            // did not; it orders the window in without taking key status
+            // from a window opened after it.
+            window.defer(cx, |window, _| {
+                if !macos::is_visible(window) {
+                    macos::order_front_regardless(window);
+                }
+            });
+        }
     }
     record(&key, window, cx);
     root.update(cx, |_, cx| {

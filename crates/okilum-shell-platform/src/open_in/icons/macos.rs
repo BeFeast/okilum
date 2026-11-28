@@ -38,11 +38,12 @@ pub(super) fn load(path: &Path) -> Option<Arc<RenderImage>> {
                 return None;
             }
             let len: usize = msg_send![data, length];
-            let bytes: *const u8 = msg_send![data, bytes];
+            // `-[NSData bytes]` returns `const void *`; objc2 checks the type.
+            let bytes: *const std::ffi::c_void = msg_send![data, bytes];
             if bytes.is_null() || len == 0 {
                 return None;
             }
-            raster(std::slice::from_raw_parts(bytes, len))
+            raster(std::slice::from_raw_parts(bytes.cast::<u8>(), len))
         }
     })
 }

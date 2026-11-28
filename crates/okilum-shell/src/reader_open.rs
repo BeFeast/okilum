@@ -1842,7 +1842,7 @@ pub(crate) fn create_window(
         root
     });
     drop(first_draw);
-    opened?;
+    super::window_state::reveal(opened?.into(), cx);
     super::reader_startup::supersede(cx);
     cx.activate(true);
     Ok(())
@@ -2293,8 +2293,9 @@ pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
         super::window_state::track(&root, frame_key, window, cx);
         root
     });
-    if let Err(error) = result {
-        diagnostic_error!("Cannot show open failure: {error:#}");
+    match result {
+        Ok(handle) => super::window_state::reveal(handle.into(), cx),
+        Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
     }
 }
 
