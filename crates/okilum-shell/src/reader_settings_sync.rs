@@ -13,7 +13,7 @@ pub(crate) use okilum_shell_sync::reader_settings_sync::{
 };
 #[cfg(all(target_os = "macos", not(test)))]
 pub(crate) use okilum_shell_sync::reader_settings_sync::{
-    capture_helper_before_update, restart_replaced_helper,
+    capture_helper_before_update, relocate_moved_app, restart_replaced_helper,
 };
 
 #[cfg(unix)]

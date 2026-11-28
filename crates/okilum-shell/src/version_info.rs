@@ -262,8 +262,11 @@ pub(crate) fn install_kind() -> String {
         // Okilum.app/Contents/MacOS/okilum
         match exe.as_deref().and_then(|exe| exe.ancestors().nth(3)) {
             Some(app) if app.extension().is_some_and(|e| e == "app") => {
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
                 if app.starts_with("/Applications") {
                     "app in /Applications".into()
+                } else if home.is_some_and(|home| app.starts_with(home.join("Applications"))) {
+                    "app in ~/Applications".into()
                 } else {
                     "app outside /Applications".into()
                 }

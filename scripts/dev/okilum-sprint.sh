@@ -21,7 +21,12 @@ sha=unknown
 short_sha=unknown
 root="$bootstrap"
 # One app (Oleg, 2026-11-04 #2589): the fast local build replaces the working Okilum.
-app="/Applications/Okilum.app"
+# It lives in ~/Applications (28.11): an account without admin rights can
+# neither replace /Applications/Okilum.app nor let Sparkle update it there.
+app="$HOME/Applications/Okilum.app"
+# Earlier Sprints installed here. It cannot be deleted without admin rights,
+# so it is only unregistered from LaunchServices; the app moves Sync itself.
+legacy_app=/Applications/Okilum.app
 bundle_stage=
 STAGE_DIR=staging.noindex
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -52,7 +57,7 @@ ENDPOINT = 'https://pomoi.co/api/feedback/okilum'
 MAX_LOG = 250 * 1024
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 # Staged and previous bundles live here: Spotlight skips *.noindex, so
-# LaunchServices does not register them next to /Applications/Okilum.app.
+# LaunchServices does not register them next to ~/Applications/Okilum.app.
 STAGE_DIR = 'staging.noindex'
 
 
@@ -406,7 +411,7 @@ restore_sprint_app() {
         echo 'Rejected Sprint installation removed; previous app restored when available.'
     fi
 }
-# Bundle copies must not stay registered next to /Applications/Okilum.app: with
+# Bundle copies must not stay registered next to ~/Applications/Okilum.app: with
 # several com.befeast.okilum bundles SMAppService and Sync helper registration
 # pick the wrong one (04.11). Best effort, never a build failure.
 unregister() {
@@ -715,7 +720,7 @@ if [[ $root != /* || $root == / || $root == "$HOME" ]]; then
     echo 'OKILUM_SPRINT_HOME must be an absolute, dedicated directory.' >&2; exit 1
 fi
 # Refuse symlinked workspaces/destinations rather than affecting another checkout.
-for path in "$root" "$root/src" "$root/target" "$root/$STAGE_DIR" "$app"; do
+for path in "$root" "$root/src" "$root/target" "$root/$STAGE_DIR" "${app%/*}" "$app"; do
     if [[ -L $path ]]; then echo "Refusing symlink: $path" >&2; exit 1; fi
 done
 # Earlier versions kept a separate clone; move its warm cache here and delete it.
@@ -895,11 +900,19 @@ rm -rf "$backup"
 old_sync_helper=$(bundle_processes "$SYNC_HELPER")
 if [[ -e $app ]]; then mv "$app" "$backup"; unregister "$backup"; fi
 restore_on_failure=1
+mkdir -p "${app%/*}"
 ditto "$bundle_stage" "$app"
 printf 'Launching installed Sprint app: %s (source %s)\n' "$app" "$sha"
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict -v "$app"
 unregister "$bundle_stage" "$backup"
+if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
+    unregister "$legacy_app"
+    printf 'LaunchServices: unregistered the old %s (left on disk; removing it needs admin rights)\n' "$legacy_app"
+    if [[ -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then
+        printf 'Sync stays with %s until that copy is removed.\n' "$legacy_app"
+    fi
+fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch

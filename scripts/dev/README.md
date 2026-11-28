@@ -30,7 +30,13 @@ What it does:
 3. Builds the `sprint` profile, adds the Sync helper and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).
    It does not notarize.
-4. Closes Okilum and replaces `/Applications/Okilum.app` (Oleg 15.11).
+4. Closes Okilum and replaces `~/Applications/Okilum.app` (Oleg 15.11),
+   creating `~/Applications` when it is missing. An account without admin
+   rights can neither replace `/Applications/Okilum.app` nor let Sparkle update
+   it there (28.11). A copy left in `/Applications` by earlier Sprints is only
+   unregistered from LaunchServices, since deleting it needs admin rights; on
+   its next launch the app moves Sync to its new location by itself (same
+   signing identity, device identity, peers and vaults kept).
    Activity in T3 Code or another foreground app does not block this path.
    When Okilum is frontmost, keyboard/mouse input must have been idle for at
    least 60 s (waits up to 2 min). The guard reads only foreground app identity
@@ -43,7 +49,7 @@ What it does:
    (-128)» is not a refusal, because Okilum cancels the first Quit while its
    updater/editor guard runs and then quits by itself. Then SIGTERM, which
    saves like Quit. Signals go only to the processes found at the start (pid,
-   start time, exact `/Applications/Okilum.app` executable, your uid),
+   start time, exact `~/Applications/Okilum.app` executable, your uid),
    checked again right before the signal. **No SIGKILL:** if Okilum is still
    open 30 s after SIGTERM, it keeps running. If frontmost Okilum is active,
    a probe is unknown, or Okilum stays open, the build is kept and the Sprint
@@ -60,7 +66,7 @@ What it does:
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left
    by older versions of this script, a mounted DMG) is unregistered as well, so
-   SMAppService and the Sync helper resolve to `/Applications/Okilum.app`.
+   SMAppService and the Sync helper resolve to `~/Applications/Okilum.app`.
    Unregistering deletes nothing.
 6. **Lock:** `build.lock/owner` records the pid and start time. If that process
    is gone (crash, closed Terminal, reboot), the next run removes the lock. A

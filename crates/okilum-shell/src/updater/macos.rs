@@ -91,6 +91,29 @@ pub(super) fn refresh_sync_helper() {
         .spawn(|| {
             // Keep the cold launch free of launchd, process and signature reads.
             std::thread::sleep(std::time::Duration::from_secs(5));
+            // A moved app (for example /Applications → ~/Applications) takes
+            // Sync with it before anything else inspects the helper.
+            {
+                use okilum_sync_controller::sidecar::macos::relocation::Outcome as Moved;
+                match crate::reader_settings_sync::relocate_moved_app() {
+                    Ok(Some(Moved::Relocated {
+                        from,
+                        approval_required,
+                    })) => log::warn!(
+                        "Sync moved with the app from {from}; agent registered from this bundle{}",
+                        if approval_required {
+                            ", waiting for approval in System Settings → Login Items"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Ok(Some(Moved::OtherCopy(helper))) => log::warn!(
+                        "Sync stays with the Okilum copy whose helper is {helper}"
+                    ),
+                    Ok(Some(Moved::NotNeeded) | None) => {}
+                    Err(error) => log::warn!("Sync relocation with the app failed: {error:#}"),
+                }
+            }
             match crate::reader_settings_sync::restart_replaced_helper() {
                 Ok(Some(Outcome::Restarted {
                     old,
