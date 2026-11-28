@@ -7,9 +7,13 @@
     {
       "path": "../patches/gpui-pre-apple/0001-shared-background-metal-pipelines.diff",
       "sha256": "d8c791b32158f1d958c9d9ca8a88a9db59e880b62b20568256ba7dfc20d0de0a"
+    },
+    {
+      "path": "../patches/gpui-pre-apple/0002-background-metal-device-creation.diff",
+      "sha256": "f2df85141fe8f17a289ebbac2ed96aec9c9c70e9d9293e1b06ebf76f05189d21"
     }
   ],
-  "tree_sha256": "a3a9cc815241c332884f52528511315eda634c848b6caee72c087588b5a89f05",
+  "tree_sha256": "a8d9dae449138f99d58234c202f9a7098788c2be9670870272cfb38bf6c20989",
   "generated_path": "vendor/gpui-pre-apple-0.3.3",
   "changed_files": [
     "src/metal_renderer.rs"

@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Recreate/verify the checksum-pinned GPUI macOS crates plus the approved first-window patches.
+"""Recreate/verify the checksum-pinned GPUI macOS crates with their approved patches.
 
-Oleg approved two core GPUI patches on 2026-11-13 (#2825): no tab-group query for windows
-without tabbing, and the Metal shader library/pipelines built off the first window's
-critical path. On 2026-11-17 (#1615) he approved the macOS window accepting
-drags of text, HTML, RTF, URLs and image data. Each crate is extracted from its exact crates.io archive, the listed
-patches are applied in order, and the result must match the pinned tree digest.
+Each crate is extracted from its exact crates.io archive, the patches in its
+manifest are applied in order, and the result must match the pinned tree digest.
 """
 import argparse
 import hashlib
