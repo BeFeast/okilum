@@ -1,5 +1,6 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
-# app_footprint::uninstall prepends $Root (the install root) and $Local (%LOCALAPPDATA%).
+# app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
+# and $Notice (unsaved drafts kept instead of exported, #3307; empty: none).
 #
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
@@ -52,4 +53,11 @@ function ConvertFrom-Rot13([string]$text) {
 }
 foreach ($count in Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist' -EA SilentlyContinue) {
     Remove-Values (Join-Path $count.PSPath 'Count') { param($n) ConvertFrom-Rot13 $n }
+}
+
+# Unsaved drafts that could not be exported stay in Okilum's state folder;
+# tell the user where once the uninstall itself has finished.
+if ($Notice) {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show($Notice, 'Okilum: unsaved drafts were kept', 'OK', 'Warning')
 }

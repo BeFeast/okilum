@@ -184,6 +184,59 @@ pub(crate) struct Report {
     pub failed: Vec<(PathBuf, String)>,
     /// Roots emptied around Sync's retained identity instead of removed (#588).
     pub kept_for_sync: Vec<PathBuf>,
+    /// Draft journals whose export was not confirmed: left in place (#3307).
+    pub kept_drafts: Vec<KeptDraft>,
+    /// Roots emptied around those journals, or left whole, instead of removed.
+    pub kept_for_drafts: Vec<PathBuf>,
+}
+
+/// An unsaved draft the purge left where the app stores it, and why.
+#[derive(Debug, PartialEq)]
+pub(crate) struct KeptDraft {
+    /// The journal (or, when it cannot be listed, the whole drafts folder).
+    pub source: PathBuf,
+    /// The note the draft belongs to, when the journal says.
+    pub note: Option<PathBuf>,
+    pub reason: String,
+}
+
+/// At most this many drafts are named in the notice; the rest are counted.
+const NOTICE_DRAFTS: usize = 20;
+
+/// What the user is told when drafts were kept instead of exported, or `None`
+/// when every unsaved draft was exported.
+pub(crate) fn kept_drafts_notice(report: &Report) -> Option<String> {
+    if report.kept_drafts.is_empty() {
+        return None;
+    }
+    let mut notice = format!(
+        "{} unsaved draft(s) could not be saved to Documents/{DRAFT_EXPORT_FOLDER} and \
+         were kept where Okilum stores them:\n",
+        report.kept_drafts.len()
+    );
+    for kept in report.kept_drafts.iter().take(NOTICE_DRAFTS) {
+        let note = kept
+            .note
+            .as_deref()
+            .map(|note| note.display().to_string())
+            .unwrap_or_else(|| "unknown note".into());
+        notice.push_str(&format!(
+            "\n• {note}\n  kept in {}\n  ({})\n",
+            kept.source.display(),
+            kept.reason
+        ));
+    }
+    if report.kept_drafts.len() > NOTICE_DRAFTS {
+        notice.push_str(&format!(
+            "\n…and {} more in the same folder.\n",
+            report.kept_drafts.len() - NOTICE_DRAFTS
+        ));
+    }
+    notice.push_str(
+        "\nThe draft text is the \"text\" field of each file. Installing Okilum again \
+         and opening the note also offers to recover it.",
+    );
+    Some(notice)
 }
 
 /// Vault roots recorded in the state dir. Windows stores verbatim prefixes.
@@ -223,21 +276,94 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// Draft sources the purge must not remove, resolved like the plan's roots.
+#[derive(Debug, Default)]
+struct KeptSources {
+    paths: Vec<PathBuf>,
+    /// A kept source could not be resolved: no root may be removed.
+    unresolved: bool,
+}
+
 /// Export drafts whose text differs from the file on disk (or whose file is
-/// gone) so removing the state never loses unsaved work.
-fn export_unsaved_drafts(state: &Path, export: &Path, report: &mut Report) {
-    let Ok(entries) = std::fs::read_dir(state.join("editor-drafts")) else {
-        return;
+/// gone) so removing the state never loses unsaved work. A journal is
+/// removable only when it equals its note or its export was written, flushed
+/// and read back (#3307); every other journal, an unreadable or unparseable
+/// one included, is reported in `kept_drafts` and returned to be kept.
+fn export_unsaved_drafts(state: &Path, export: &Path, report: &mut Report) -> KeptSources {
+    let drafts = state.join("editor-drafts");
+    let mut kept = Vec::new();
+    let mut keep = |report: &mut Report, source: PathBuf, note: Option<&str>, reason: String| {
+        kept.push(source.clone());
+        report.kept_drafts.push(KeptDraft {
+            source,
+            note: note.map(PathBuf::from),
+            reason,
+        });
     };
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(&drafts) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return KeptSources::default()
+        }
+        Err(error) => {
+            keep(
+                report,
+                drafts,
+                None,
+                format!("cannot list the drafts folder: {error}"),
+            );
+            return resolve_kept(kept);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                // An entry that cannot be listed may be a draft: keep them all.
+                keep(
+                    report,
+                    drafts.clone(),
+                    None,
+                    format!("cannot list the drafts folder: {error}"),
+                );
+                continue;
+            }
+        };
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let Some(draft) = read_json(&path) else {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                keep(
+                    report,
+                    path,
+                    None,
+                    format!("cannot read the draft: {error}"),
+                );
+                continue;
+            }
+        };
+        let draft: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(draft) => draft,
+            Err(error) => {
+                keep(
+                    report,
+                    path,
+                    None,
+                    format!("cannot parse the draft: {error}"),
+                );
+                continue;
+            }
+        };
+        let note = draft["path"].as_str();
+        let Some(text) = draft["text"].as_str() else {
+            keep(report, path, note, "the draft has no text field".into());
             continue;
         };
-        let (Some(note), Some(text)) = (draft["path"].as_str(), draft["text"].as_str()) else {
+        let Some(note) = note else {
+            keep(report, path, None, "the draft names no note".into());
             continue;
         };
         if std::fs::read(note).is_ok_and(|disk| disk == text.as_bytes()) {
@@ -247,25 +373,114 @@ fn export_unsaved_drafts(state: &Path, export: &Path, report: &mut Report) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "draft.md".into());
-        let target = unique(export, &name);
-        let written = std::fs::create_dir_all(export).and_then(|()| std::fs::write(&target, text));
-        match written {
-            Ok(()) => report.exported_drafts.push(target),
-            Err(error) => report.failed.push((path, format!("export draft: {error}"))),
+        match export_durably(export, &name, text.as_bytes()) {
+            Ok(target) => report.exported_drafts.push(target),
+            Err(error) => keep(
+                report,
+                path,
+                Some(note),
+                format!("cannot save it to {}: {error}", export.display()),
+            ),
+        }
+    }
+    resolve_kept(kept)
+}
+
+fn resolve_kept(kept: Vec<PathBuf>) -> KeptSources {
+    let mut sources = KeptSources::default();
+    for path in kept {
+        match resolve_final(&path) {
+            Ok(resolved) => sources.paths.push(resolved),
+            Err(_) => sources.unresolved = true,
+        }
+    }
+    sources
+}
+
+/// Test-only faults injected into `export_durably` after its file exists.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum ExportFault {
+    /// The volume is full: the write fails.
+    Full,
+    /// Only half of the text reaches the file: verification must catch it.
+    Short,
+}
+#[cfg(test)]
+thread_local! {
+    static EXPORT_FAULT: std::cell::Cell<Option<ExportFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Write `text` to a new file in `folder` named after `name`, flush it to
+/// disk with its folder entry and read it back. Any failure removes the
+/// partial file and returns the error; the draft's journal is then kept.
+fn export_durably(folder: &Path, name: &str, text: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let (file, target) = create_unique(folder, name)?;
+    match write_verified(file, &target, text) {
+        Ok(()) => Ok(target),
+        Err(error) => {
+            let _ = std::fs::remove_file(&target);
+            Err(error)
         }
     }
 }
 
-fn unique(folder: &Path, name: &str) -> PathBuf {
-    let candidate = folder.join(name);
-    if !candidate.exists() {
-        return candidate;
+fn write_verified(mut file: std::fs::File, target: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(test)]
+    match EXPORT_FAULT.with(std::cell::Cell::get) {
+        Some(ExportFault::Full) => return Err(std::io::ErrorKind::StorageFull.into()),
+        Some(ExportFault::Short) => file.write_all(&text[..text.len() / 2])?,
+        None => file.write_all(text)?,
     }
+    #[cfg(not(test))]
+    file.write_all(text)?;
+    file.sync_all()?;
+    drop(file);
+    if std::fs::read(target)? != text {
+        return Err(std::io::Error::other(
+            "the saved copy does not match the draft",
+        ));
+    }
+    let folder = target.parent().unwrap_or(target);
+    sync_directory(folder)?;
+    // A just-created export folder needs its own entry flushed too.
+    if let Some(parent) = folder.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+/// Flush a folder's entries; NTFS commits them with the file's own flush.
+fn sync_directory(folder: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(folder)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
+}
+
+/// Create a new file `name`, or `stem (n).ext`, never replacing one.
+fn create_unique(folder: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, "md"));
-    (2..)
-        .map(|n| folder.join(format!("{stem} ({n}).{extension}")))
-        .find(|path| !path.exists())
-        .expect("unbounded")
+    let candidates = std::iter::once(folder.join(name))
+        .chain((2..10_000).map(|n| folder.join(format!("{stem} ({n}).{extension}"))));
+    for candidate in candidates {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free file name",
+    ))
 }
 
 /// Remove `roots` and stale search sessions in `temp`, keeping vaults.
@@ -392,7 +607,6 @@ impl Plan {
 /// components are appended, and the final component itself is never
 /// followed: an existing final directory or file is resolved too, a final
 /// symlink or junction is not. Any error other than "missing" fails.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 fn resolve_final(path: &Path) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
     let invalid = || {
@@ -444,9 +658,11 @@ pub(crate) fn purge_planned(
 ) -> Report {
     let mut report = Report::default();
     let vaults = state.map(recorded_vaults).unwrap_or_default();
-    if let Some(state) = state {
-        export_unsaved_drafts(state, &documents.join(DRAFT_EXPORT_FOLDER), &mut report);
-    }
+    let drafts = state
+        .map(|state| {
+            export_unsaved_drafts(state, &documents.join(DRAFT_EXPORT_FOLDER), &mut report)
+        })
+        .unwrap_or_default();
     for (root, step) in &plan.roots {
         if *step == Step::Leave {
             report.kept_for_sync.push(root.clone());
@@ -465,9 +681,31 @@ pub(crate) fn purge_planned(
             report.kept_holding_vault.push(root.clone());
             continue;
         }
+        // A kept draft that cannot be located safely keeps every root.
+        if drafts.unresolved {
+            report.kept_for_drafts.push(root.clone());
+            continue;
+        }
         if let Step::EmptyAround(resolved) = step {
-            remove_except(resolved, &plan.keep, &mut report);
+            let keep: Vec<PathBuf> = plan.keep.iter().chain(&drafts.paths).cloned().collect();
+            remove_except(resolved, &keep, &mut report);
             report.kept_for_sync.push(root.clone());
+            if holds_kept_draft(root, &drafts) {
+                report.kept_for_drafts.push(root.clone());
+            }
+            continue;
+        }
+        if holds_kept_draft(root, &drafts) {
+            // Empty the resolved root around the journals; a symlinked root
+            // is never followed, so it stays whole with its target.
+            let resolved = std::fs::symlink_metadata(root)
+                .ok()
+                .filter(|metadata| !metadata.file_type().is_symlink())
+                .and_then(|_| resolve_final(root).ok());
+            if let Some(resolved) = resolved {
+                remove_except(&resolved, &drafts.paths, &mut report);
+            }
+            report.kept_for_drafts.push(root.clone());
             continue;
         }
         // Removes a symlinked root's link, never its target.
@@ -483,6 +721,29 @@ pub(crate) fn purge_planned(
         }
     }
     report
+}
+
+/// Whether a kept draft journal lies in `root`, also through a symlinked
+/// root. A root that cannot be resolved is assumed to hold one.
+fn holds_kept_draft(root: &Path, drafts: &KeptSources) -> bool {
+    if drafts.paths.is_empty() {
+        return false;
+    }
+    let Ok(resolved) = resolve_final(root) else {
+        return true;
+    };
+    let mut forms = vec![resolved];
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::canonicalize(root) {
+            Ok(target) => forms.push(target),
+            Err(_) => return true,
+        },
+        _ => {}
+    }
+    drafts
+        .paths
+        .iter()
+        .any(|kept| forms.iter().any(|form| inside(kept, form, IGNORE_CASE)))
 }
 
 /// macOS (APFS default) and Windows compare names without case.
@@ -627,8 +888,9 @@ trait WindowsHost {
     fn state_directory(&self) -> Option<PathBuf>;
     fn temp_directory(&self) -> PathBuf;
     fn documents_directory(&self) -> PathBuf;
-    /// Crash dumps and the detached cleanup that waits for Update.exe.
-    fn remove_leftovers(&self);
+    /// Crash dumps and the detached cleanup that waits for Update.exe; it
+    /// shows `notice` (kept drafts, #3307) once the uninstall has finished.
+    fn remove_leftovers(&self, notice: Option<&str>);
 }
 
 /// The Windows hook (#3109). The purge plan that keeps Sync's identity
@@ -662,21 +924,25 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
                 &host.temp_directory(),
                 &host.documents_directory(),
             );
-            host.remove_leftovers();
+            host.remove_leftovers(kept_drafts_notice(&report).as_deref());
             report
         },
     )
 }
 
-/// `windows_uninstall_cleanup.ps1` with its install root and local app data.
+/// `windows_uninstall_cleanup.ps1` with its install root, local app data and
+/// the notice it shows at the end (empty: none).
 // Called by the Windows uninstall hook; tested everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn cleanup_script(local: &Path) -> String {
-    let quote = |path: &Path| path.display().to_string().replace('\'', "''");
+fn cleanup_script(local: &Path, notice: Option<&str>) -> String {
+    let quote = |text: &str| text.replace('\'', "''");
+    // The encoded script must fit a Windows command line (32767 characters).
+    let notice: String = notice.unwrap_or_default().chars().take(4000).collect();
     format!(
-        "$Root='{}'\n$Local='{}'\n{}",
-        quote(&local.join("BeFeast.Okilum")),
-        quote(local),
+        "$Root='{}'\n$Local='{}'\n$Notice='{}'\n{}",
+        quote(&local.join("BeFeast.Okilum").display().to_string()),
+        quote(&local.display().to_string()),
+        quote(&notice),
         include_str!("windows_uninstall_cleanup.ps1")
     )
 }
@@ -844,7 +1110,10 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     for (path, error) in &report.failed {
         diagnostic_error!("Could not remove {}: {error}", path.display());
     }
-    if report.failed.is_empty() {
+    if let Some(notice) = kept_drafts_notice(&report) {
+        diagnostic_error!("{notice}");
+    }
+    if report.failed.is_empty() && report.kept_drafts.is_empty() {
         0
     } else {
         1
@@ -1018,27 +1287,49 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                         .stderr(std::process::Stdio::null())
                         .process_group(0)
                         .spawn();
+                    kept_drafts_notice(&report)
                 })
             })
             .await;
-        if let Err(error) = removed {
-            diagnostic_error!("Okilum uninstall cancelled, Sync could not be stopped: {error:#}");
+        let notice = match removed {
+            Ok(notice) => notice,
+            Err(error) => {
+                diagnostic_error!(
+                    "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
+                );
+                let shown = asking.update(cx, |_, window, cx| {
+                    window.prompt(
+                        gpui::PromptLevel::Critical,
+                        "Okilum was not uninstalled",
+                        Some(SYNC_STOP_FAILED),
+                        &["OK"],
+                        cx,
+                    )
+                });
+                // Okilum stays: admit Sync actions and serve paired computers again.
+                crate::reader_settings_sync::ADMISSION.reopen();
+                cx.update(crate::reader_settings_sync::serve_paired);
+                if let Ok(answer) = shown {
+                    let _ = answer.await;
+                }
+                return;
+            }
+        };
+        // Drafts whose export failed stay in the state folder (#3307); say
+        // where before the app quits and goes to the Trash.
+        if let Some(notice) = notice {
             let shown = asking.update(cx, |_, window, cx| {
                 window.prompt(
-                    gpui::PromptLevel::Critical,
-                    "Okilum was not uninstalled",
-                    Some(SYNC_STOP_FAILED),
+                    gpui::PromptLevel::Warning,
+                    "Some unsaved drafts were kept",
+                    Some(notice.as_str()),
                     &["OK"],
                     cx,
                 )
             });
-            // Okilum stays: admit Sync actions and serve paired computers again.
-            crate::reader_settings_sync::ADMISSION.reopen();
-            cx.update(crate::reader_settings_sync::serve_paired);
             if let Ok(answer) = shown {
                 let _ = answer.await;
             }
-            return;
         }
         cx.update(|cx| cx.quit());
     })
@@ -1086,9 +1377,9 @@ mod windows {
                 .or_else(dirs::home_dir)
                 .unwrap_or_else(std::env::temp_dir)
         }
-        fn remove_leftovers(&self) {
+        fn remove_leftovers(&self, notice: Option<&str>) {
             remove_crash_dumps();
-            remove_leftovers_after_exit();
+            remove_leftovers_after_exit(notice);
         }
     }
 
@@ -1104,7 +1395,7 @@ mod windows {
     /// executables while they are removed. Velopack runs the hook in a job that
     /// ends with it, which kills ordinary child processes, so the waiting
     /// cleanup is created through WMI (`Win32_Process.Create`), outside that job.
-    pub(super) fn remove_leftovers_after_exit() {
+    pub(super) fn remove_leftovers_after_exit(notice: Option<&str>) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let Some(local) = dirs::data_local_dir() else {
@@ -1114,7 +1405,7 @@ mod windows {
             "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments \
              @{{CommandLine='powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden \
              -EncodedCommand {}'}} | Out-Null",
-            super::encoded_command(&super::cleanup_script(&local))
+            super::encoded_command(&super::cleanup_script(&local, notice))
         );
         let _ = Command::new("powershell.exe")
             .args([
@@ -1171,7 +1462,7 @@ mod tests {
     #[test]
     fn windows_cleanup_script_quotes_its_paths_and_covers_shell_records() {
         let local = Path::new(r"C:\Users\o'brien\AppData\Local");
-        let script = cleanup_script(local);
+        let script = cleanup_script(local, Some("Draft 'a' kept"));
         let root = local.join("BeFeast.Okilum").display().to_string();
         let mut lines = script.lines();
         assert_eq!(
@@ -1182,6 +1473,9 @@ mod tests {
             lines.next(),
             Some(r"$Local='C:\Users\o''brien\AppData\Local'")
         );
+        assert_eq!(lines.next(), Some("$Notice='Draft ''a'' kept'"));
+        assert!(script.contains("MessageBox]::Show($Notice"));
+        assert!(cleanup_script(local, None).contains("\n$Notice=''\n"));
         for wanted in [
             "velopack_BeFeast.Okilum.log",
             r"Shell\MuiCache",
@@ -1267,6 +1561,7 @@ mod tests {
             "only drafts that differ from disk are exported"
         );
         assert!(report.failed.is_empty(), "{report:?}");
+        assert!(report.kept_drafts.is_empty(), "{report:?}");
         // A second run has lost the vault records with the state dir, yet
         // still keeps the root holding notes and changes nothing else.
         let again = purge(&roots, Some(&state), &temp, &documents);
@@ -1276,6 +1571,377 @@ mod tests {
         );
         assert_eq!(again.kept_holding_vault, vec![base.join("cache/okilum")]);
         assert!(inner_vault.join("note.md").exists());
+    }
+
+    /// #3307: a state root whose only unsaved draft must reach Documents.
+    struct DraftFixture {
+        _dir: tempfile::TempDir,
+        base: PathBuf,
+        state: PathBuf,
+        documents: PathBuf,
+        note: PathBuf,
+        journal: PathBuf,
+        journal_text: String,
+    }
+    impl DraftFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_path_buf();
+            let state = base.join("state/okilum");
+            let note = base.join("Notes/edited.md");
+            write(&note, "saved text");
+            let journal = state.join("editor-drafts/k1.json");
+            let journal_text =
+                serde_json::json!({"path": note, "base": "saved text", "text": "only copy"})
+                    .to_string();
+            write(&journal, &journal_text);
+            write(&state.join("editor-drafts/k1.lock"), "");
+            write(&state.join("editor-drafts/source-history/old.json"), "{}");
+            write(&state.join("settings.json"), "{}");
+            write(&state.join("reader/index.bin"), "index");
+            Self {
+                documents: base.join("Documents"),
+                _dir: dir,
+                base,
+                state,
+                note,
+                journal,
+                journal_text,
+            }
+        }
+        fn export(&self) -> PathBuf {
+            self.documents.join(DRAFT_EXPORT_FOLDER)
+        }
+        fn purge(&self) -> Report {
+            purge(
+                std::slice::from_ref(&self.state),
+                Some(&self.state),
+                &self.base.join("tmp"),
+                &self.documents,
+            )
+        }
+        /// The draft's journal survived intact, everything else of the state
+        /// root went, and the report and notice say which draft and where.
+        fn assert_kept(&self, report: &Report, reason: &str) {
+            assert_eq!(
+                std::fs::read_to_string(&self.journal).unwrap(),
+                self.journal_text,
+                "{report:?}"
+            );
+            assert!(!self.state.join("settings.json").exists(), "{report:?}");
+            assert!(!self.state.join("reader").exists(), "{report:?}");
+            assert!(!self.state.join("editor-drafts/k1.lock").exists());
+            assert!(report.exported_drafts.is_empty(), "{report:?}");
+            assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+            let kept = &report.kept_drafts[0];
+            assert_eq!(kept.source, self.journal);
+            assert_eq!(kept.note.as_deref(), Some(self.note.as_path()));
+            assert!(kept.reason.contains(reason), "{kept:?}");
+            assert_eq!(report.kept_for_drafts, vec![self.state.clone()]);
+            assert!(!report.removed.contains(&self.state), "{report:?}");
+            let notice = kept_drafts_notice(report).unwrap();
+            assert!(
+                notice.contains(&self.journal.display().to_string()),
+                "{notice}"
+            );
+            assert!(
+                notice.contains(&self.note.display().to_string()),
+                "{notice}"
+            );
+        }
+        /// Positive control: with a working export the same purge exports the
+        /// draft durably and removes the whole state root.
+        fn assert_exports_once_fixed(&self) {
+            let report = self.purge();
+            assert!(report.kept_drafts.is_empty(), "{report:?}");
+            assert_eq!(report.exported_drafts.len(), 1, "{report:?}");
+            assert_eq!(
+                std::fs::read_to_string(&report.exported_drafts[0]).unwrap(),
+                "only copy"
+            );
+            assert!(report.exported_drafts[0].starts_with(self.export()));
+            assert!(!self.state.exists(), "{report:?}");
+            assert_eq!(kept_drafts_notice(&report), None);
+        }
+    }
+
+    /// Whether this process ignores file permissions (root, CAP_DAC_OVERRIDE),
+    /// seen by `still_works` succeeding on a locked path: permission cases
+    /// cannot fail for it and are skipped, loudly.
+    #[cfg(unix)]
+    fn permissions_ignored(still_works: bool) -> bool {
+        if still_works {
+            eprintln!("skipped: this process ignores file permissions");
+        }
+        still_works
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// #3307: `Documents/Okilum unsaved drafts` is a regular file.
+    #[test]
+    fn a_draft_whose_export_folder_is_a_file_is_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        write(&fixture.export(), "not a folder");
+        let report = fixture.purge();
+        fixture.assert_kept(&report, "cannot save it to");
+        assert_eq!(
+            std::fs::read_to_string(fixture.export()).unwrap(),
+            "not a folder"
+        );
+        std::fs::remove_file(fixture.export()).unwrap();
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: the export folder exists but is not writable.
+    #[cfg(unix)]
+    #[test]
+    fn a_draft_whose_export_folder_is_read_only_is_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        std::fs::create_dir_all(fixture.export()).unwrap();
+        set_mode(&fixture.export(), 0o555);
+        let probe = fixture.export().join(".probe");
+        if permissions_ignored(std::fs::write(&probe, "").is_ok()) {
+            return;
+        }
+        let report = fixture.purge();
+        set_mode(&fixture.export(), 0o755);
+        fixture.assert_kept(&report, "cannot save it to");
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: the volume is full while the export is written; the partial
+    /// file is removed and the journal stays.
+    #[test]
+    fn a_draft_whose_export_hits_a_full_volume_is_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        EXPORT_FAULT.with(|fault| fault.set(Some(ExportFault::Full)));
+        let report = fixture.purge();
+        EXPORT_FAULT.with(|fault| fault.set(None));
+        fixture.assert_kept(&report, "cannot save it to");
+        assert_eq!(
+            std::fs::read_dir(fixture.export()).unwrap().count(),
+            0,
+            "no partial export is left behind"
+        );
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: an export that reads back different from the draft is not
+    /// confirmed.
+    #[test]
+    fn a_draft_whose_export_does_not_verify_is_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        EXPORT_FAULT.with(|fault| fault.set(Some(ExportFault::Short)));
+        let report = fixture.purge();
+        EXPORT_FAULT.with(|fault| fault.set(None));
+        fixture.assert_kept(&report, "does not match");
+        assert_eq!(std::fs::read_dir(fixture.export()).unwrap().count(), 0);
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: a journal that does not parse, or lacks its text or note, is
+    /// kept, not skipped and deleted; a clean draft still goes.
+    #[test]
+    fn unparseable_journals_are_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        let drafts = fixture.state.join("editor-drafts");
+        write(&drafts.join("garbled.json"), "{\"path\": \"/x.md\", \"te");
+        write(
+            &drafts.join("no-text.json"),
+            &serde_json::json!({"path": fixture.note}).to_string(),
+        );
+        write(&drafts.join("no-note.json"), r#"{"text": "orphan"}"#);
+        let clean = drafts.join("clean.json");
+        write(
+            &clean,
+            &serde_json::json!({"path": fixture.note, "base": "", "text": "saved text"})
+                .to_string(),
+        );
+        // The only valid unsaved draft is exported, so its journal may go.
+        let report = fixture.purge();
+        assert_eq!(report.exported_drafts.len(), 1, "{report:?}");
+        assert!(!fixture.journal.exists(), "an exported journal goes");
+        assert!(!clean.exists(), "a draft equal to its note goes");
+        let kept: BTreeSet<(PathBuf, String)> = report
+            .kept_drafts
+            .iter()
+            .map(|kept| (kept.source.clone(), kept.reason.clone()))
+            .collect();
+        let sources: BTreeSet<PathBuf> = kept.iter().map(|(source, _)| source.clone()).collect();
+        assert_eq!(
+            sources,
+            BTreeSet::from([
+                drafts.join("garbled.json"),
+                drafts.join("no-text.json"),
+                drafts.join("no-note.json"),
+            ])
+        );
+        assert!(kept
+            .iter()
+            .any(|(_, reason)| reason.contains("cannot parse")));
+        assert!(kept.iter().any(|(_, reason)| reason.contains("no text")));
+        assert!(kept
+            .iter()
+            .any(|(_, reason)| reason.contains("names no note")));
+        for name in ["garbled.json", "no-text.json", "no-note.json"] {
+            assert!(drafts.join(name).exists(), "{name} kept: {report:?}");
+        }
+        assert!(!fixture.state.join("settings.json").exists());
+        assert_eq!(report.kept_for_drafts, vec![fixture.state.clone()]);
+    }
+
+    /// #3307: a journal that cannot be read is kept.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_journal_is_kept_not_purged() {
+        let fixture = DraftFixture::new();
+        set_mode(&fixture.journal, 0o000);
+        if permissions_ignored(std::fs::read(&fixture.journal).is_ok()) {
+            return;
+        }
+        let report = fixture.purge();
+        set_mode(&fixture.journal, 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.journal).unwrap(),
+            fixture.journal_text
+        );
+        assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+        assert_eq!(report.kept_drafts[0].source, fixture.journal);
+        assert!(report.kept_drafts[0].reason.contains("cannot read"));
+        assert!(!fixture.state.join("settings.json").exists());
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: a drafts folder that cannot be listed is kept whole.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_drafts_folder_is_kept_whole() {
+        let fixture = DraftFixture::new();
+        let drafts = fixture.state.join("editor-drafts");
+        set_mode(&drafts, 0o000);
+        if permissions_ignored(std::fs::read_dir(&drafts).is_ok()) {
+            set_mode(&drafts, 0o755);
+            return;
+        }
+        let report = fixture.purge();
+        set_mode(&drafts, 0o755);
+        assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+        assert_eq!(report.kept_drafts[0].source, drafts);
+        assert!(report.kept_drafts[0].reason.contains("cannot list"));
+        assert_eq!(
+            std::fs::read_to_string(&fixture.journal).unwrap(),
+            fixture.journal_text
+        );
+        assert!(drafts.join("source-history/old.json").exists());
+        assert!(!fixture.state.join("settings.json").exists(), "{report:?}");
+        fixture.assert_exports_once_fixed();
+    }
+
+    /// #3307: one draft exports, another cannot: only the unconfirmed one
+    /// stays.
+    #[test]
+    fn only_drafts_without_a_confirmed_export_are_kept() {
+        let fixture = DraftFixture::new();
+        // No volume takes a 300-byte file name, so this export fails while
+        // the first draft's export works.
+        let other_note = fixture
+            .base
+            .join("Notes")
+            .join(format!("{}.md", "a".repeat(300)));
+        let other = fixture.state.join("editor-drafts/k2.json");
+        write(
+            &other,
+            &serde_json::json!({"path": other_note, "base": "", "text": "second"}).to_string(),
+        );
+        let report = fixture.purge();
+        assert_eq!(report.exported_drafts.len(), 1, "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(&report.exported_drafts[0]).unwrap(),
+            "only copy"
+        );
+        assert!(!fixture.journal.exists(), "{report:?}");
+        assert!(other.exists(), "{report:?}");
+        assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+        assert_eq!(report.kept_drafts[0].source, other);
+        assert!(!fixture.state.join("settings.json").exists());
+    }
+
+    /// #3307: a symlinked state root holding a kept draft is left whole,
+    /// neither unlinked nor followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_state_root_holding_a_kept_draft_stays() {
+        let fixture = DraftFixture::new();
+        let real = fixture.base.join("real-state");
+        std::fs::rename(&fixture.state, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &fixture.state).unwrap();
+        write(&fixture.export(), "not a folder");
+        let report = fixture.purge();
+        assert!(
+            std::fs::symlink_metadata(&fixture.state).is_ok(),
+            "{report:?}"
+        );
+        assert!(real.join("settings.json").exists(), "never followed");
+        assert_eq!(
+            std::fs::read_to_string(&fixture.journal).unwrap(),
+            fixture.journal_text
+        );
+        assert_eq!(report.kept_for_drafts, vec![fixture.state.clone()]);
+        // Positive control: once exported, the link goes and its target stays.
+        std::fs::remove_file(fixture.export()).unwrap();
+        let report = fixture.purge();
+        assert!(report.kept_drafts.is_empty(), "{report:?}");
+        assert!(std::fs::symlink_metadata(&fixture.state).is_err());
+        assert!(real.join("settings.json").exists());
+    }
+
+    /// #3307 through the Windows hook: a kept draft stays beside Sync's
+    /// identity in the state root, and the cleanup is told to say so.
+    #[test]
+    fn windows_hook_keeps_an_unexported_draft_and_reports_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let host = FakeHost::new(fixture.path());
+        let journal = host.state.join("editor-drafts/k.json");
+        let text =
+            serde_json::json!({"path": fixture.path().join("gone.md"), "text": "only"}).to_string();
+        write(&journal, &text);
+        write(&host.documents.join(DRAFT_EXPORT_FOLDER), "not a folder");
+        let report = windows_hook(&host).unwrap();
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), text);
+        assert!(!host.state.join("settings.json").exists(), "{report:?}");
+        assert!(host.sync.join("config/cert.pem").exists());
+        assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+        assert_eq!(report.kept_for_sync, vec![host.state.clone()]);
+        assert_eq!(report.kept_for_drafts, vec![host.state.clone()]);
+        let notice = host.notice.borrow().clone().unwrap();
+        assert!(notice.contains(&journal.display().to_string()), "{notice}");
+        // Positive control: no kept draft, no notice.
+        let fixture = tempfile::tempdir().unwrap();
+        let host = FakeHost::new(fixture.path());
+        windows_hook(&host).unwrap();
+        assert_eq!(*host.notice.borrow(), None);
+    }
+
+    #[test]
+    fn the_kept_drafts_notice_names_a_bounded_number_of_drafts() {
+        let mut report = Report::default();
+        for n in 0..NOTICE_DRAFTS + 3 {
+            report.kept_drafts.push(KeptDraft {
+                source: PathBuf::from(format!("/state/editor-drafts/{n}.json")),
+                note: None,
+                reason: "cannot parse the draft".into(),
+            });
+        }
+        let notice = kept_drafts_notice(&report).unwrap();
+        assert!(notice.starts_with(&format!("{} unsaved draft", NOTICE_DRAFTS + 3)));
+        assert!(notice.contains("/state/editor-drafts/0.json"));
+        assert!(!notice.contains(&format!("/{}.json", NOTICE_DRAFTS)));
+        assert!(notice.contains("…and 3 more"), "{notice}");
     }
 
     #[cfg(target_os = "linux")]
@@ -1360,6 +2026,7 @@ mod tests {
         stop: Result<(), &'static str>,
         isolated: bool,
         events: std::cell::RefCell<Vec<&'static str>>,
+        notice: std::cell::RefCell<Option<String>>,
     }
     impl FakeHost {
         /// `%LOCALAPPDATA%\okilum` with Sync's identity inside it (Sync's own
@@ -1383,6 +2050,7 @@ mod tests {
                 stop: Ok(()),
                 isolated: false,
                 events: Default::default(),
+                notice: Default::default(),
             }
         }
         fn event(&self, name: &'static str) {
@@ -1431,8 +2099,9 @@ mod tests {
         fn documents_directory(&self) -> PathBuf {
             self.documents.clone()
         }
-        fn remove_leftovers(&self) {
+        fn remove_leftovers(&self, notice: Option<&str>) {
             self.event("leftovers");
+            *self.notice.borrow_mut() = notice.map(str::to_owned);
         }
     }
 
