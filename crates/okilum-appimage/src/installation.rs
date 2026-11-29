@@ -67,6 +67,17 @@ fn write_build(image: &Path, build: u64, bytes: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn recorded_build_for(image: &Path) -> Option<u64> {
+    recorded_build(image)
+}
+
+pub(crate) fn restore_build_record(image: &Path, build: u64) -> Result<()> {
+    if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage")) && owned(image).is_ok() {
+        write_build(image, build, image)?;
+    }
+    Ok(())
+}
+
 /// Before the update helper renames `staged` over `image`, record the incoming
 /// build for the staged file's identity, which the rename preserves. Until the
 /// rename, or if it never happens, the record does not match `image` and the
@@ -238,22 +249,38 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         .open(image.with_file_name(".install-lock"))?;
     lock.lock()?;
     let old = default_image(home);
+    let launcher = crate::recovery::launcher_path(&image);
+    let old_launcher = crate::recovery::launcher_path(&old);
     let linked = fs::read_link(&command).ok();
     // A dangling legacy link is recoverable when both ownership markers and
     // the active image survived an interrupted migration. A symlink or other
     // foreign file at the old image path never proves ownership.
     let retired = old != image && missing(&old) && regular(&image).is_ok() && owned(&image).is_ok();
-    let previous_command = linked.as_deref() == Some(old.as_path())
+    let old_launcher_valid = linked.as_deref() == Some(old_launcher.as_path())
+        && (missing(&old_launcher)
+            || crate::recovery::validate_owned_launcher(&old_launcher).is_ok());
+    let previous_command = (linked.as_deref() == Some(old.as_path()) || old_launcher_valid)
         && owned(&old).is_ok()
         && (regular(&old).is_ok() || retired);
-    let foreign_command = command.symlink_metadata().is_ok()
-        && linked.as_deref() != Some(image.as_path())
-        && !previous_command;
+    let current_command =
+        linked.as_deref() == Some(image.as_path()) || linked.as_deref() == Some(launcher.as_path());
+    // A foreign command (a hand-written wrapper, another package) is never
+    // replaced. It blocks installing other bytes, but not an ordinary launch
+    // of the managed image itself: that launch still records its owner marker
+    // and build, or a delivered or self-updated build stays unknown (#3248).
+    let foreign_command =
+        command.symlink_metadata().is_ok() && !current_command && !previous_command;
     let already_running_managed =
         source == image || regular(&image).is_ok_and(|current| same_file(&current, &metadata));
     ensure!(
         !foreign_command || already_running_managed,
         "Refusing to replace unowned okilum command"
+    );
+    let foreign_launcher = launcher.symlink_metadata().is_ok()
+        && crate::recovery::validate_owned_launcher(&launcher).is_err();
+    ensure!(
+        !foreign_launcher || already_running_managed,
+        "Refusing to replace unowned okilum launcher"
     );
     let migrated = migrate_owned_default(&old, &image)?;
     let running_managed = already_running_managed
@@ -276,6 +303,17 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         // adoption; another source may only replace our marked installation.
         if !running_managed || marker(&image).symlink_metadata().is_ok() {
             owned(&image)?;
+        }
+        if !running_managed {
+            if let crate::recovery::RecoveryOutcome::ProbeStillRunning { previous, pid, .. } =
+                crate::recovery::recover_for_managed_handoff(&image)?
+            {
+                anyhow::bail!(
+                    "An AppImage update is still starting (PID {pid}) and has not confirmed; restore {} or run with {} first.",
+                    previous.display(),
+                    crate::RESTORE_FLAG
+                );
+            }
         }
     }
     let current = if image.symlink_metadata().is_ok() {
@@ -315,18 +353,24 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     if replace || running_managed {
         write_build(&image, build, &image)?;
     }
+    if !foreign_launcher {
+        crate::recovery::write_launcher(&launcher, &image)?;
+    }
     fs::File::open(image.parent().unwrap())?.sync_all()?;
+    let command_target = if !foreign_launcher { &launcher } else { &image };
     if missing(&command) {
-        std::os::unix::fs::symlink(&image, &command)?;
-    } else if previous_command && linked.as_deref() != Some(image.as_path()) {
+        std::os::unix::fs::symlink(command_target, &command)?;
+    } else if !foreign_command && !foreign_launcher && linked.as_deref() != Some(launcher.as_path())
+    {
         let staged = tempfile::tempdir_in(command.parent().unwrap())?;
         let replacement = staged.path().join("okilum");
-        std::os::unix::fs::symlink(&image, &replacement)?;
+        std::os::unix::fs::symlink(command_target, &replacement)?;
         ensure!(
-            fs::read_link(&command)? == old,
+            fs::read_link(&command).ok() == linked,
             "The okilum command changed during installation"
         );
         fs::rename(replacement, &command)?;
+        let _ = fs::File::open(command.parent().unwrap()).and_then(|dir| dir.sync_all());
     }
     // Publish both the launcher and folder action before removing their old
     // executable. A failed refresh leaves the legacy installation launchable.
@@ -334,6 +378,11 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     if (migrated.is_some() || (retired && previous_command)) && owned(&old).is_ok() {
         if regular(&build_record(&old)).is_ok() {
             fs::remove_file(build_record(&old))?;
+        }
+        if old_launcher.symlink_metadata().is_ok()
+            && crate::recovery::validate_owned_launcher(&old_launcher).is_ok()
+        {
+            fs::remove_file(&old_launcher)?;
         }
         fs::remove_file(marker(&old))?;
     }
@@ -385,10 +434,22 @@ impl PreparedUninstall {
 fn validate_owned(image: &Path, command: &Path) -> Result<()> {
     regular(image)?;
     owned(image)?;
+    let launcher = crate::recovery::launcher_path(image);
     if command.symlink_metadata().is_ok() {
         ensure!(
-            fs::read_link(command).is_ok_and(|path| path == image),
+            fs::read_link(command).is_ok_and(|path| path == image || path == launcher),
             "Refusing to remove unowned okilum command"
+        );
+    }
+    if launcher.symlink_metadata().is_ok() {
+        crate::recovery::validate_owned_launcher(&launcher)?;
+    }
+    let state = crate::recovery::apply_state_path(image)?;
+    if state.symlink_metadata().is_ok() {
+        crate::recovery::validate_owned_apply_state(&state)?;
+        ensure!(
+            !crate::recovery::has_live_unconfirmed_probe(image)?,
+            "An AppImage update probe is still running"
         );
     }
     Ok(())
@@ -428,9 +489,10 @@ fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
         image == guard.image,
         "install path changed during uninstall"
     );
+    let launcher = crate::recovery::launcher_path(&image);
     if command.symlink_metadata().is_ok() {
         ensure!(
-            fs::read_link(&command).is_ok_and(|path| path == image),
+            fs::read_link(&command).is_ok_and(|path| path == image || path == launcher),
             "Refusing to remove unowned okilum command"
         );
         fs::remove_file(&command)?;
@@ -443,6 +505,15 @@ fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
     let _ = fs::remove_file(build_record(&image));
     let _ = fs::remove_file(image.with_file_name(".install-lock"));
     fs::remove_file(crate::update_lock_path(&image)?)?;
+    if launcher.symlink_metadata().is_ok() {
+        crate::recovery::validate_owned_launcher(&launcher)?;
+        fs::remove_file(&launcher)?;
+    }
+    let state = crate::recovery::apply_state_path(&image)?;
+    if state.symlink_metadata().is_ok() {
+        crate::recovery::validate_owned_apply_state(&state)?;
+        fs::remove_file(&state)?;
+    }
     let _ = fs::remove_dir(image.parent().context("Missing install directory")?);
     drop(guard);
     Ok(())
@@ -465,6 +536,20 @@ fn missing(path: &Path) -> bool {
 fn migrate_owned_default(old: &Path, image: &Path) -> Result<Option<fs::Metadata>> {
     if !missing(image) || regular(old).is_err() || owned(old).is_err() {
         return Ok(None);
+    }
+    match crate::recovery::recover_for_managed_handoff(old)? {
+        crate::recovery::RecoveryOutcome::Ready
+        | crate::recovery::RecoveryOutcome::RestoredPrevious { .. } => {}
+        crate::recovery::RecoveryOutcome::HelperActive => {
+            anyhow::bail!("Another AppImage updater is active on the previous install");
+        }
+        crate::recovery::RecoveryOutcome::ProbeStillRunning { previous, pid, .. } => {
+            anyhow::bail!(
+                "An AppImage update is still starting (PID {pid}) and has not confirmed; restore {} or run with {} first.",
+                previous.display(),
+                crate::RESTORE_FLAG
+            );
+        }
     }
     let _update = crate::update_lock(old)?;
     let metadata = regular(old)?;
@@ -618,7 +703,8 @@ mod tests {
                 home.path().join(".local/share/okilum/Okilum.AppImage")
             );
             let command = home.path().join(".local/bin/okilum");
-            assert_eq!(fs::read_link(&command).unwrap(), image);
+            let launcher = crate::recovery::launcher_path(&image);
+            assert_eq!(fs::read_link(&command).unwrap(), launcher);
             let entry = fs::read_to_string(&desktop).unwrap();
             assert!(!entry.contains("Applications/"));
             assert_eq!(
@@ -709,6 +795,7 @@ mod tests {
         crate::desktop::install(home.path(), &image).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
         let launch = crate::desktop::launcher(home.path()).unwrap();
+        let launcher = crate::recovery::launcher_path(&image);
         let entry = fs::read_to_string(&desktop).unwrap();
         assert!(entry.matches(&launch.to_string_lossy().to_string()).count() == 3);
         assert!(entry.contains("--vault %f") && entry.contains("--single-file %f"));
@@ -723,7 +810,10 @@ mod tests {
         fs::set_permissions(&update, fs::Permissions::from_mode(0o755)).unwrap();
         install(home.path(), &update, 7538).unwrap();
         assert_eq!(fs::read(&image).unwrap(), b"new");
-        assert_eq!(fs::read_link(paths(home.path()).unwrap().1).unwrap(), image);
+        assert_eq!(
+            fs::read_link(paths(home.path()).unwrap().1).unwrap(),
+            launcher
+        );
         crate::desktop::remove(home.path()).unwrap();
         remove(home.path()).unwrap();
         assert!(!desktop.exists());
@@ -1182,7 +1272,10 @@ mod tests {
         assert_eq!(fs::read(&image).unwrap(), b"previous");
         assert_eq!(recorded_build(&image), Some(expected_build));
         assert!(!old.exists());
-        assert_eq!(fs::read_link(&command).unwrap(), image);
+        assert_eq!(
+            fs::read_link(&command).unwrap(),
+            crate::recovery::launcher_path(&image)
+        );
         assert!(crate::desktop::paths(&home).unwrap().0.is_file());
     }
 
@@ -1240,5 +1333,71 @@ mod tests {
             b"incomplete backup"
         );
         assert!(install_dir.is_dir());
+    }
+    #[test]
+    fn next_command_launch_after_helper_sigkill_restores_previous_image() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::ExitStatusExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let original = b"#!/bin/sh\nprintf 'previous image launched\\n'\n";
+        let replacement = b"#!/bin/sh\nexit 42\n";
+        let download = home.path().join("download.AppImage");
+        executable(&download, original);
+        let image = install(home.path(), &download, 7547).unwrap();
+        let (_, command) = paths(home.path()).unwrap();
+        let stage = crate::stage_directory(&image).unwrap();
+        let next = stage.path().join("new.AppImage");
+        executable(&next, replacement);
+        fs::hard_link(&image, stage.path().join("previous.AppImage")).unwrap();
+
+        // Intercept sync immediately after the actual rename and fsync. The
+        // checkpoint is shared with main's APPLY, so the same test fails there.
+        let bin = home.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        executable(
+            &bin.join("sync"),
+            br#"#!/bin/sh
+"$REAL_SYNC" "$@" || exit
+if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
+"#,
+        );
+        let system_path = std::env::var_os("PATH").unwrap();
+        let real_sync = std::env::split_paths(&system_path)
+            .map(|directory| directory.join("sync"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let test_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&system_path)))
+                .unwrap();
+        let lock = crate::update_lock(&image).unwrap();
+        let mut helper = crate::helper_command(crate::APPLY);
+        helper
+            .env("PATH", test_path)
+            .env("REAL_SYNC", real_sync)
+            .env("UPDATE_TARGET", &image)
+            .arg(i32::MAX.to_string())
+            .arg(&image)
+            .arg(stage.path())
+            .arg(crate::sha(&next).unwrap())
+            .arg(crate::sha(&image).unwrap());
+        let (mut helper, _) = crate::start_helper(helper, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(fs::read(&image).unwrap(), replacement);
+        assert_eq!(
+            fs::read(stage.path().join("previous.AppImage")).unwrap(),
+            original
+        );
+
+        let launch = Command::new(command).output().unwrap();
+        assert!(
+            launch.status.success(),
+            "next launch failed ({}): {}",
+            launch.status,
+            String::from_utf8_lossy(&launch.stderr)
+        );
+        assert_eq!(launch.stdout, b"previous image launched\n");
+        assert_eq!(fs::read(&image).unwrap(), original);
     }
 }

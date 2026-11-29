@@ -45,7 +45,6 @@ pub(crate) fn roots() -> Vec<PathBuf> {
 /// ordinary launch performs migration. CLI/QA routes never reach this function.
 #[cfg(target_os = "linux")]
 pub(crate) fn enter_managed_appimage() {
-    use std::os::unix::process::CommandExt;
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
         return;
@@ -57,39 +56,15 @@ pub(crate) fn enter_managed_appimage() {
     else {
         return;
     };
-    let source = PathBuf::from(source);
-    // A non-numeric (development) build never replaces a known managed build.
     let build = env!("OKILUM_BUILD_VERSION").parse().unwrap_or(0);
-    let target = match okilum_appimage::installation::install(Path::new(&home), &source, build) {
-        Ok(target) => target,
-        Err(error) => {
-            diagnostic_error!("AppImage installation: {error:#}");
-            return;
+    match okilum_appimage::enter_managed(Path::new(&home), &PathBuf::from(source), build) {
+        okilum_appimage::EnterManaged::Continue(Some(message)) => diagnostic_error!("{message}"),
+        okilum_appimage::EnterManaged::Continue(None) => {}
+        okilum_appimage::EnterManaged::Exit { code, message } => {
+            diagnostic_error!("{message}");
+            std::process::exit(code);
         }
-    };
-    refresh_desktop_database(Path::new(&home));
-    if target == source {
-        return;
     }
-    let error = std::process::Command::new(&target)
-        .args(std::env::args_os().skip(1))
-        .env_remove("APPIMAGE")
-        .env_remove("APPDIR")
-        .env_remove("LD_LIBRARY_PATH")
-        .env("APPIMAGE_EXTRACT_AND_RUN", "1")
-        .exec();
-    // #3308: exec denial (noexec mount, mode) must not kill the image that
-    // just launched. Installation already refused to retarget launchers;
-    // this is the backstop when the handoff itself is refused.
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        diagnostic_error!(
-            "Cannot execute installed AppImage {}: {error}; continuing the current image",
-            target.display()
-        );
-        return;
-    }
-    diagnostic_error!("Cannot launch installed AppImage: {error}");
-    std::process::exit(1);
 }
 
 /// Ordinary Linux AppImage startup only; CLI commands and acceptance fixtures
@@ -116,42 +91,8 @@ pub(crate) fn install_appimage_desktop() {
                 diagnostic_error!("AppImage desktop integration: {error:#}");
                 return;
             }
-            refresh_desktop_database(&home);
+            okilum_appimage::desktop::refresh_caches(&home);
         });
-}
-
-#[cfg(target_os = "linux")]
-fn refresh_desktop_database(home: &Path) {
-    let Ok((desktop, icon)) = okilum_appimage::desktop::paths(home) else {
-        return;
-    };
-    // Optional cache refresh only, never change defaults or MIME associations.
-    if let Some(directory) = desktop.parent() {
-        let _ = std::process::Command::new("update-desktop-database")
-            .arg(directory)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_PRELOAD")
-            .status();
-    }
-    if let Some(theme) = icon
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .filter(|theme| theme.is_dir())
-    {
-        let _ = std::process::Command::new("gtk-update-icon-cache")
-            .args(["--force", "--ignore-theme-index"])
-            .arg(theme)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_PRELOAD")
-            .status();
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -188,7 +129,7 @@ fn apply_appimage_uninstall(
             report.failed.push((path, error.to_string()));
         }
     }
-    refresh_desktop_database(home);
+    okilum_appimage::desktop::refresh_caches(home);
 }
 
 #[cfg(all(test, target_os = "linux"))]

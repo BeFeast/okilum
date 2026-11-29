@@ -85,14 +85,28 @@ Restart first collects supported relaunch arguments, protects editors and persis
 window state using the existing restart contract. It then arms a bounded external
 helper and quits through GPUI. The helper inherits the lock, waits up to 120 seconds
 for the original process to stop, rechecks the original inode/hash and staged hash,
-then atomically renames the payload over the original pathname and flushes storage.
-It relaunches the AppImage through its extraction fallback and forwards arguments
-without shell interpolation. The child closes the inherited transaction descriptor.
-A compiled build/source/hash confirmation after GPUI has an active window commits
-the transaction and releases the helper lock. The confirmation is bounded to 60
-seconds; if the application remains open without confirming, the helper leaves it
-open and retains the previous copy for explicit recovery. Exit before confirmation
-restores the old executable only if installed bytes still match the replacement.
+writes durable apply state beside the target (`.<target>.apply-state`, mode 0600,
+non-symlink), then atomically renames the payload over the original pathname and
+flushes storage. The helper records the probe PID and `/proc/<pid>/stat` start time
+before letting the probe execute the AppImage. The probe closes the inherited
+transaction descriptor and uses the extraction fallback with the original arguments.
+Recovery verifies the stage's per-target binding and both image checksums before
+restoring a backup. A compiled build/source/hash confirmation after GPUI has
+an active window commits the transaction, clears the apply state, and releases the
+helper lock. The confirmation is bounded to 60 seconds; if the application remains
+open without confirming, the helper records `phase=timed_out`, releases the lock,
+and offers a recovery dialog/notification to stop the stuck process, restore the
+previous copy, and launch it; if the user keeps waiting, the live process and backup
+stay intact for explicit recovery (`okilum --restore-previous-update` or the managed
+`okilum-launch` entry point). Exit before confirmation restores the old executable
+only if installed bytes still match the replacement, clears the apply state, and
+automatically relaunches the restored previous AppImage with the original arguments.
+If the helper dies after rename, the next launch through `okilum-launch` (used by
+`~/.local/bin/okilum` and `okilum-appimage.desktop`), `okilum --restore-previous-update`,
+or an external download checks the durable apply state: dead probes are rolled back
+and the previous copy launched automatically; live stuck probes offer a confirmation
+to stop and restore without spawning another broken instance; confirmed updates are
+finalized and never rolled back.
 The helper inherits no descriptor other than the lock and stdio (#3076): the
 AppImage runtime keeps its mount directory open as fd 1023 in the app, and
 passing that on kept the replaced image's runtime and FUSE mount alive for the

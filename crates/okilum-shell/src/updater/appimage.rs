@@ -76,9 +76,19 @@ pub(super) fn ready_package() -> Option<String> {
 pub(super) fn ready() -> bool {
     PENDING.lock().unwrap().is_some()
 }
+fn start_rolled_back() {
+    let message = "The update could not open, so Okilum restored the previous version.";
+    status::set(CheckStatus::Note(message.into()));
+    super::restart_feedback::offer(message);
+}
+
 pub(super) fn start() {
     #[cfg(feature = "appimage-acceptance-harness")]
     if crate::appimage_acceptance::active() {
+        return;
+    }
+    if std::env::var_os(okilum_appimage::ROLLED_BACK_ENV).is_some() {
+        start_rolled_back();
         return;
     }
     if packaged() && std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_none() {
@@ -355,7 +365,12 @@ pub(super) fn confirm_startup() {
             env!("OKILUM_BUILD_VERSION"),
             env!("OKILUM_SOURCE_COMMIT"),
         ) {
-            status::set(CheckStatus::Failed(format!("Update startup confirmation failed: {error}. Previous AppImage retained beside this file.")));
+            let message = format!(
+                "Update startup confirmation failed: {error}. Run with {} or restore previous.AppImage beside this file.",
+                okilum_appimage::RESTORE_FLAG
+            );
+            status::set(CheckStatus::Failed(message.clone()));
+            super::restart_feedback::refused(message);
             return;
         }
         // The managed install now holds this build: an older launcher copy
@@ -401,6 +416,17 @@ mod restart_tests {
         assert!(super::super::restart_feedback::pending_message()
             .is_some_and(|reason| reason.contains("busy") && reason.contains("Restart now again")));
         assert!(!ready());
+    }
+
+    #[test]
+    fn rolled_back_launch_publishes_restore_notice_and_note_status() {
+        let _guard = super::super::restart_feedback::TEST_LOCK.lock().unwrap();
+        start_rolled_back();
+        assert!(matches!(status::get(), CheckStatus::Note(ref msg) if msg.contains("restored")));
+        assert!(super::super::restart_feedback::pending_message()
+            .is_some_and(|msg| msg.contains("restored")));
+        super::super::restart_feedback::clear_pending();
+        status::set(CheckStatus::Idle);
     }
 }
 

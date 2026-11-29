@@ -1,0 +1,2248 @@
+//! Durable AppImage apply state, external launcher recovery, and interrupted-update rollback (#3309).
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub const RESTORE_FLAG: &str = "--restore-previous-update";
+pub const ROLLED_BACK_ENV: &str = "OKILUM_APPIMAGE_ROLLED_BACK";
+const LAUNCHER_HEADER: &str = "#!/bin/sh\n# Okilum managed AppImage launcher v1\n";
+const RECOVERY_NOTICE_TITLE: &str = "Okilum update did not open";
+
+/// POSIX `/bin/sh` helpers shared by `APPLY` and `okilum-launch` so apply-state
+/// parsing, `/proc` PID-reuse checks, descendant cleanup, and live-probe
+/// recovery dialogs follow one contract.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! posix_recovery_helpers {
+    () => {
+        r#"
+proc_stat_info() {
+    _ps_raw=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    _ps_rest=${_ps_raw##*)}
+    (
+        set -- $_ps_rest
+        test "$#" -ge 20 || exit 1
+        _ps_state=$1
+        shift 19
+        printf '%s %s\n' "$_ps_state" "$1"
+    )
+}
+child_alive() {
+    test -n "$1" && test "$1" -gt 0 2>/dev/null || return 1
+    kill -0 "$1" 2>/dev/null || return 1
+    if _ca_info=$(proc_stat_info "$1"); then
+        _ca_state=${_ca_info%% *}
+        _ca_start=${_ca_info#* }
+        case $_ca_state in
+            Z|X) return 1 ;;
+        esac
+        if test "$2" != 0 && test "$_ca_start" != "$2"; then
+            return 1
+        fi
+    fi
+    return 0
+}
+descendants_of() {
+    (
+        _do_queue=$1
+        _do_found=""
+        while test -n "$_do_queue"; do
+            _do_next=""
+            for _do_p in $_do_queue; do
+                for _do_f in /proc/[0-9]*/stat; do
+                    test -r "$_do_f" || continue
+                    _do_raw=$(cat "$_do_f" 2>/dev/null) || continue
+                    _do_cpid=${_do_f#/proc/}; _do_cpid=${_do_cpid%/stat}
+                    _do_rest=${_do_raw##*)}
+                    set -- $_do_rest
+                    test "$#" -ge 20 || continue
+                    if test "$2" = "$_do_p" && test "$1" != Z && test "$1" != X; then
+                        _do_found="$_do_cpid:${20}
+$_do_found"
+                        _do_next="$_do_next $_do_cpid"
+                    fi
+                done
+            done
+            _do_queue=$_do_next
+        done
+        printf '%s' "$_do_found"
+    )
+}
+stop_probe_tree() {
+    _sp_pid=$1; _sp_start=$2
+    child_alive "$_sp_pid" "$_sp_start" || return 0
+    _sp_desc=$(descendants_of "$_sp_pid")
+    for _sp_entry in $_sp_desc; do
+        _sp_dp=${_sp_entry%%:*}; _sp_ds=${_sp_entry#*:}
+        if child_alive "$_sp_dp" "$_sp_ds"; then
+            kill -TERM "$_sp_dp" 2>/dev/null || :
+        fi
+    done
+    if child_alive "$_sp_pid" "$_sp_start"; then
+        kill -TERM "$_sp_pid" 2>/dev/null || :
+    fi
+    _sp_n=0
+    while child_alive "$_sp_pid" "$_sp_start" && test "$_sp_n" -lt 50; do
+        _sp_n=$((_sp_n + 1))
+        sleep 0.1
+    done
+    for _sp_entry in $_sp_desc; do
+        _sp_dp=${_sp_entry%%:*}; _sp_ds=${_sp_entry#*:}
+        if child_alive "$_sp_dp" "$_sp_ds"; then
+            kill -KILL "$_sp_dp" 2>/dev/null || :
+        fi
+    done
+    if child_alive "$_sp_pid" "$_sp_start"; then
+        kill -KILL "$_sp_pid" 2>/dev/null || :
+    fi
+    _sp_n=0
+    while child_alive "$_sp_pid" "$_sp_start" && test "$_sp_n" -lt 20; do
+        _sp_n=$((_sp_n + 1))
+        sleep 0.1
+    done
+}
+is_owned_regular_file() {
+    test ! -L "$1" && test -f "$1" || return 1
+    _ir_uid=$(id -u)
+    _ir_meta=$(stat -c '%u %h' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = "$_ir_uid 1"
+}
+is_owned_regular_0600() {
+    test ! -L "$1" && test -f "$1" || return 1
+    _ir_uid=$(id -u)
+    _ir_meta=$(stat -c '%u %h %a' "$1" 2>/dev/null) || return 1
+    test "$_ir_meta" = "$_ir_uid 1 600"
+}
+is_owned_stage_dir() {
+    test ! -L "$1" && test -d "$1" || return 1
+    _is_name=${1##*/}
+    case $_is_name in
+        .okilum-update-*) ;;
+        *) return 1 ;;
+    esac
+    _is_uid=$(id -u)
+    _is_meta=$(stat -c '%u %a' "$1" 2>/dev/null) || return 1
+    test "$_is_meta" = "$_is_uid 700"
+}
+is_bound_stage() {
+    is_owned_stage_dir "$1" && is_owned_regular_0600 "$1/target.json" || return 1
+    _bs_sha=$(printf '%s' "$2" | sha256sum) || return 1
+    _bs_sha=${_bs_sha%% *}
+    case ${1##*/} in
+        ".okilum-update-$_bs_sha-"?*) ;;
+        *) return 1 ;;
+    esac
+    _bs_b64=$(printf '%s' "$2" | base64 -w0) || return 1
+    _bs_binding=$(cat -- "$1/target.json") || return 1
+    test "$_bs_binding" = "$(printf '{"schema":1,"name_b64":"%s","name_sha256":"%s"}' "$_bs_b64" "$_bs_sha")"
+}
+is_hex64() {
+    case $1 in
+        *[!0-9a-f]*) return 1 ;;
+        *) test "${#1}" -eq 64 ;;
+    esac
+}
+is_uint() {
+    case $1 in
+        ""|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+read_apply_state_sh() {
+    _ra_file=$1
+    is_owned_regular_0600 "$_ra_file" || return 1
+    as_version=""; as_stage=""; as_new_sha=""; as_old_sha=""
+    as_phase=""; as_pid=""; as_start=""
+    while IFS='=' read -r _ra_k _ra_v || test -n "$_ra_k"; do
+        case $_ra_k in
+            version) as_version=$_ra_v ;;
+            stage) as_stage=$_ra_v ;;
+            new_sha256) as_new_sha=$_ra_v ;;
+            old_sha256) as_old_sha=$_ra_v ;;
+            phase) as_phase=$_ra_v ;;
+            probe_pid) as_pid=$_ra_v ;;
+            probe_start) as_start=$_ra_v ;;
+        esac
+    done < "$_ra_file"
+    test "$as_version" = 1 || return 1
+    case $as_stage in
+        .okilum-update-*) ;;
+        *) return 1 ;;
+    esac
+    case $as_stage in
+        */*|..|.) return 1 ;;
+    esac
+    is_hex64 "$as_new_sha" && is_hex64 "$as_old_sha" || return 1
+    case $as_phase in
+        applying|probing|timed_out) ;;
+        *) return 1 ;;
+    esac
+    is_uint "$as_pid" && is_uint "$as_start" || return 1
+    return 0
+}
+offer_live_recovery_sh() {
+    _ol_target=$1; _ol_stage=$2; _ol_pid=$3
+    case $_ol_target in
+        */*) _ol_parent=${_ol_target%/*}; [ -n "$_ol_parent" ] || _ol_parent=/ ;;
+        *) _ol_parent=. ;;
+    esac
+    _ol_cli=$_ol_target
+    _ol_launcher="$_ol_parent/okilum-launch"
+    if test ! -L "$_ol_launcher" && test -f "$_ol_launcher" && test -x "$_ol_launcher"; then
+        _ol_cli=$_ol_launcher
+    fi
+    _ol_msg="Okilum update (PID $_ol_pid) has not opened a window yet.
+Previous version backup: $_ol_stage/previous.AppImage
+CLI recovery: $_ol_cli --restore-previous-update"
+    if test -t 0 && test -t 2; then
+        printf '%s\nStop it and restore the previous version now? [y/N] ' "$_ol_msg" >&2
+        _ol_reply=""
+        IFS= read -r _ol_reply || _ol_reply=""
+        case $_ol_reply in
+            y|Y|yes|YES) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    if test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}"; then
+        if command -v zenity >/dev/null 2>&1; then
+            if zenity --question --title="Okilum update did not open" \
+                --ok-label="Restore previous version" \
+                --cancel-label="Keep waiting" \
+                --text="$_ol_msg" >/dev/null 2>&1; then
+                return 0
+            fi
+            return 1
+        fi
+        if command -v kdialog >/dev/null 2>&1; then
+            if kdialog --title "Okilum update did not open" \
+                --yes-label "Restore previous version" \
+                --no-label "Keep waiting" \
+                --yesno "$_ol_msg" >/dev/null 2>&1; then
+                return 0
+            fi
+            return 1
+        fi
+        if test -n "${DISPLAY:-}" && command -v xmessage >/dev/null 2>&1; then
+            _ol_rc=0
+            xmessage -center -title "Okilum update did not open" \
+                -buttons "Restore previous version:101,Keep waiting:102" \
+                -default "Keep waiting" "$_ol_msg" >/dev/null 2>&1 || _ol_rc=$?
+            test "$_ol_rc" = 101 && return 0
+            return 1
+        fi
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -u critical "Okilum update did not open" "$_ol_msg" >/dev/null 2>&1 || :
+        fi
+    fi
+    printf '%s\n' "$_ol_msg" >&2
+    return 1
+}
+"#
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApplyPhase {
+    Applying,
+    Probing,
+    TimedOut,
+}
+
+impl ApplyPhase {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "applying" => Ok(Self::Applying),
+            "probing" => Ok(Self::Probing),
+            "timed_out" => Ok(Self::TimedOut),
+            other => bail!("Invalid apply phase: {other}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApplyState {
+    pub(crate) stage: String,
+    pub(crate) new_sha256: String,
+    pub(crate) old_sha256: String,
+    pub(crate) phase: ApplyPhase,
+    pub(crate) probe_pid: u32,
+    pub(crate) probe_start: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    Ready,
+    RestoredPrevious {
+        stage: PathBuf,
+    },
+    ProbeStillRunning {
+        stage: PathBuf,
+        previous: PathBuf,
+        pid: u32,
+        timed_out: bool,
+    },
+    HelperActive,
+}
+
+pub enum EnterManaged {
+    Continue(Option<String>),
+    Exit { code: i32, message: String },
+}
+
+pub fn launcher_path(image: &Path) -> PathBuf {
+    image.with_file_name("okilum-launch")
+}
+
+pub(crate) fn apply_state_path(target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let name = target.file_name().context("Missing AppImage name")?;
+    let mut state_name = OsString::from(".");
+    state_name.push(name);
+    state_name.push(".apply-state");
+    Ok(parent.join(state_name))
+}
+
+pub(crate) fn validate_apply_state_target(target: &Path) -> Result<()> {
+    let state = apply_state_path(target)?;
+    match fs::symlink_metadata(&state) {
+        Ok(_) => {
+            validate_owned_apply_state(&state)?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn validate_owned_apply_state(state: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(state)?;
+    ensure!(
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o777 == 0o600,
+        "Refusing unsafe AppImage apply state: {}",
+        state.display()
+    );
+    Ok(metadata)
+}
+
+pub fn validate_owned_launcher(launcher: &Path) -> Result<()> {
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(launcher)?;
+    let metadata = fd.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() },
+        "Refusing unowned AppImage launcher: {}",
+        launcher.display()
+    );
+    let mut bytes = vec![0u8; LAUNCHER_HEADER.len()];
+    use std::io::Read;
+    let mut reader = fd;
+    reader.read_exact(&mut bytes)?;
+    ensure!(
+        bytes.as_slice() == LAUNCHER_HEADER.as_bytes(),
+        "Refusing foreign AppImage launcher: {}",
+        launcher.display()
+    );
+    Ok(())
+}
+
+fn shell_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+pub(crate) fn launcher_body() -> String {
+    let helpers = posix_recovery_helpers!();
+    format!(
+        r#"set -e
+case $target in
+    */*) parent=${{target%/*}}; [ -n "$parent" ] || parent=/; target_name=${{target##*/}} ;;
+    *) parent=.; target_name=$target ;;
+esac
+state="$parent/.$target_name.apply-state"
+lock="$parent/.$target_name.update-lock"
+restore=0
+for arg do
+    case $arg in
+        --) break ;;
+        {RESTORE_FLAG}) restore=1; break ;;
+    esac
+done
+if [ "$restore" = 0 ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    exec "$target" "$@"
+fi
+if [ "$restore" = 1 ]; then
+    _kept=0
+    _dd=0
+    for arg do
+        if [ "$_kept" = 0 ]; then
+            set --
+            _kept=1
+        fi
+        if [ "$_dd" = 0 ] && [ "$arg" = "--" ]; then
+            _dd=1
+        elif [ "$_dd" = 0 ] && [ "$arg" = "{RESTORE_FLAG}" ]; then
+            restore=2
+            continue
+        fi
+        set -- "$@" "$arg"
+    done
+fi
+{helpers}
+if test -L "$target" || test ! -f "$target"; then
+    printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
+    exit 1
+fi
+open_lock() {{
+    if test -L "$1" || test -d "$1"; then
+        return 1
+    fi
+    if test ! -e "$1"; then
+        (umask 077; set -C; : > "$1") 2>/dev/null || :
+    fi
+    is_owned_regular_0600 "$1"
+}}
+commit_confirmed() {{
+    _cc_stage=$1
+    if test ! -f "$_cc_stage/completed"; then
+        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp")
+        sync -- "$_cc_stage/completed.tmp"
+        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"
+    fi
+    rm -f -- "$state"
+    sync -- "$_cc_stage" "$parent"
+}}
+if test -e "$state" || test -L "$state"; then
+    if ! read_apply_state_sh "$state"; then
+        printf '%s\n' "Refusing unsafe AppImage apply state: $state" >&2
+        exit 1
+    fi
+    stage="$parent/$as_stage"
+    if ! is_bound_stage "$stage" "$target_name"; then
+        printf '%s\n' "Refusing unsafe AppImage update stage: $stage" >&2
+        exit 1
+    fi
+    if test -f "$stage/started" || test -f "$stage/completed"; then
+        if open_lock "$lock"; then
+            exec 9<"$lock"
+            if flock -x -n 9 2>/dev/null; then
+                commit_confirmed "$stage"
+            fi
+            exec 9>&-
+        fi
+        exec "$target" "$@"
+    fi
+    if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
+        chosen_live_probe=$as_pid:$as_start
+        if test "$restore" = 0; then
+            if ! offer_live_recovery_sh "$target" "$stage" "$as_pid"; then
+                exit 1
+            fi
+        fi
+    fi
+    chosen_stage=$as_stage
+    if ! open_lock "$lock"; then
+        printf '%s\n' "Refusing unsafe AppImage update lock: $lock" >&2
+        exit 1
+    fi
+    exec 9<"$lock"
+    if ! flock -x -w 15 9; then
+        exec 9>&-
+        printf '%s\n' "Another AppImage update operation is active" >&2
+        exit 1
+    fi
+    if test ! -e "$state" && test ! -L "$state"; then
+        exec 9>&-
+        exec "$target" "$@"
+    fi
+    if ! read_apply_state_sh "$state"; then
+        exec 9>&-
+        printf '%s\n' "Refusing unsafe AppImage apply state: $state" >&2
+        exit 1
+    fi
+    if test "$as_stage" != "$chosen_stage"; then
+        printf '%s\n' "Another AppImage update replaced this transaction" >&2
+        exit 1
+    fi
+    stage="$parent/$as_stage"
+    if ! is_bound_stage "$stage" "$target_name"; then
+        exec 9>&-
+        printf '%s\n' "Refusing unsafe AppImage update stage: $stage" >&2
+        exit 1
+    fi
+    if test -f "$stage/started" || test -f "$stage/completed"; then
+        commit_confirmed "$stage"
+        exec 9>&-
+        exec "$target" "$@"
+    fi
+    if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
+        if test "$restore" = 0 && test "${{chosen_live_probe:-}}" != "$as_pid:$as_start"; then
+            printf '%s\n' "The AppImage update is still starting" >&2
+            exit 1
+        fi
+        stop_probe_tree "$as_pid" "$as_start"
+        if child_alive "$as_pid" "$as_start"; then
+            printf '%s\n' "Could not stop the pending AppImage update" >&2
+            exit 1
+        fi
+        if test -f "$stage/started"; then
+            commit_confirmed "$stage"
+            exec 9>&-
+            exec "$target" "$@"
+        fi
+    fi
+    if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+        rm -f -- "$stage/previous.AppImage"
+        sync -- "$stage"
+        rm -f -- "$state"
+        sync -- "$parent"
+        exec 9>&-
+        exec "$target" "$@"
+    fi
+    _cur_sha=$(sha256sum < "$target"); _cur_sha=${{_cur_sha%% *}}
+    if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" && test "$_cur_sha" = "$as_old_sha"; then
+        rm -f -- "$state"
+        sync -- "$parent"
+        exec 9>&-
+        exec "$target" "$@"
+    fi
+    if ! is_owned_regular_file "$target" || ! is_owned_regular_file "$stage/previous.AppImage"; then
+        exec 9>&-
+        printf '%s\n' "Refusing AppImage recovery on unsafe or linked file" >&2
+        exit 1
+    fi
+    if test "$_cur_sha" != "$as_new_sha"; then
+        exec 9>&-
+        printf '%s\n' "AppImage changed outside updater; leaving installed file unchanged" >&2
+        exit 1
+    fi
+    _prev_sha=$(sha256sum < "$stage/previous.AppImage"); _prev_sha=${{_prev_sha%% *}}
+    if test "$_prev_sha" != "$as_old_sha"; then
+        exec 9>&-
+        printf '%s\n' "Previous AppImage backup checksum mismatch; leaving installed file unchanged" >&2
+        exit 1
+    fi
+    mv -f -- "$stage/previous.AppImage" "$target"
+    sync -- "$target" "$parent"
+    rm -f -- "$state"
+    sync -- "$parent"
+    if test ! -L "$stage/apply.log" && test -w "$stage"; then
+        printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
+    fi
+    exec 9>&-
+    {ROLLED_BACK_ENV}="$stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
+fi
+if ! open_lock "$lock"; then
+    printf '%s\n' "Refusing unsafe AppImage update lock: $lock" >&2
+    exit 1
+fi
+exec 9<"$lock"
+if ! flock -x -w 15 9; then
+    exec 9>&-
+    printf '%s\n' "Another AppImage update operation is active" >&2
+    exit 1
+fi
+exec 9>&-
+printf '%s\n' "No interrupted AppImage update found to restore." >&2
+exit 1
+"#
+    )
+}
+
+pub(crate) fn launcher_script(image: &Path) -> Result<String> {
+    let target = image.to_str().context("AppImage path is not UTF-8")?;
+    ensure!(
+        !target.chars().any(|c| c == '\0'),
+        "AppImage path contains NUL"
+    );
+    let quoted_target = shell_single_quote(target);
+    let body = launcher_body();
+    Ok(format!(
+        "{LAUNCHER_HEADER}set -eu\ntarget={quoted_target}\n{body}"
+    ))
+}
+
+pub(crate) fn write_launcher(launcher: &Path, image: &Path) -> Result<()> {
+    let contents = launcher_script(image)?;
+    if launcher.symlink_metadata().is_ok() {
+        validate_owned_launcher(launcher)?;
+        if fs::read(launcher).ok().as_deref() == Some(contents.as_bytes()) {
+            return Ok(());
+        }
+    }
+    let parent = launcher.parent().context("Missing launcher parent")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    temp.as_file().sync_all()?;
+    if launcher.symlink_metadata().is_ok() {
+        validate_owned_launcher(launcher)?;
+        temp.persist(launcher)?;
+    } else {
+        match temp.persist_noclobber(launcher) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                validate_owned_launcher(launcher)?;
+                let mut retry = tempfile::NamedTempFile::new_in(parent)?;
+                retry.write_all(contents.as_bytes())?;
+                retry
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o755))?;
+                retry.as_file().sync_all()?;
+                retry.persist(launcher)?;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn read_apply_state(state: &Path) -> Result<Option<ApplyState>> {
+    match fs::symlink_metadata(state) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    validate_owned_apply_state(state)?;
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(state)?;
+    let metadata = fd.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o777 == 0o600,
+        "Refusing unsafe AppImage apply state: {}",
+        state.display()
+    );
+    let mut text = String::new();
+    use std::io::Read;
+    let mut reader = fd;
+    reader.read_to_string(&mut text)?;
+    let parsed = parse_apply_state(&text)?;
+    Ok(Some(parsed))
+}
+
+fn parse_apply_state(text: &str) -> Result<ApplyState> {
+    let mut version = None;
+    let mut stage = None;
+    let mut new_sha256 = None;
+    let mut old_sha256 = None;
+    let mut phase = None;
+    let mut probe_pid = None;
+    let mut probe_start = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "version" => version = value.parse::<u64>().ok(),
+            "stage" => stage = Some(value.to_owned()),
+            "new_sha256" => new_sha256 = Some(value.to_owned()),
+            "old_sha256" => old_sha256 = Some(value.to_owned()),
+            "phase" => phase = Some(ApplyPhase::parse(value)?),
+            "probe_pid" => probe_pid = value.parse::<u32>().ok(),
+            "probe_start" => probe_start = value.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    ensure!(version == Some(1), "Unsupported apply state version");
+    let stage = stage.context("Missing apply state stage")?;
+    ensure!(
+        stage.starts_with(".okilum-update-")
+            && !stage.contains('/')
+            && stage != "."
+            && stage != "..",
+        "Unsafe apply state stage name"
+    );
+    let new_sha256 = new_sha256.context("Missing apply state new_sha256")?;
+    let old_sha256 = old_sha256.context("Missing apply state old_sha256")?;
+    ensure!(
+        crate::hex(&new_sha256, 64) && crate::hex(&old_sha256, 64),
+        "Invalid apply state checksum"
+    );
+    Ok(ApplyState {
+        stage,
+        new_sha256,
+        old_sha256,
+        phase: phase.context("Missing apply state phase")?,
+        probe_pid: probe_pid.context("Missing apply state probe_pid")?,
+        probe_start: probe_start.context("Missing apply state probe_start")?,
+    })
+}
+
+fn proc_stat_info_in(proc_root: &Path, pid: u32) -> Option<(char, u32, u64)> {
+    let text = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let rest = text.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let starttime = fields.nth(17)?.parse::<u64>().ok()?;
+    Some((state, ppid, starttime))
+}
+
+pub(crate) fn process_alive_in(proc_root: &Path, pid: u32, expected_start: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return false;
+    }
+    let Some((state, _, starttime)) = proc_stat_info_in(proc_root, pid) else {
+        return false;
+    };
+    if matches!(state, 'Z' | 'X') {
+        return false;
+    }
+    expected_start == 0 || starttime == expected_start
+}
+
+fn process_alive(pid: u32, expected_start: u64) -> bool {
+    process_alive_in(Path::new("/proc"), pid, expected_start)
+}
+
+fn descendants_of(proc_root: &Path, root_pid: u32) -> Vec<(u32, u64)> {
+    let mut queue = vec![root_pid];
+    let mut found = Vec::new();
+    while !queue.is_empty() {
+        let mut next = Vec::new();
+        let Ok(entries) = fs::read_dir(proc_root) else {
+            break;
+        };
+        let mut all = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if let Some((state, ppid, starttime)) = proc_stat_info_in(proc_root, pid) {
+                if !matches!(state, 'Z' | 'X') {
+                    all.push((pid, ppid, starttime));
+                }
+            }
+        }
+        for parent in queue {
+            for &(pid, ppid, starttime) in &all {
+                if ppid == parent && pid != root_pid && !found.iter().any(|&(p, _)| p == pid) {
+                    found.push((pid, starttime));
+                    next.push(pid);
+                }
+            }
+        }
+        queue = next;
+    }
+    found.reverse();
+    found
+}
+
+fn stop_probe_tree(pid: u32, expected_start: u64) {
+    if pid == 0 || pid == std::process::id() || !process_alive(pid, expected_start) {
+        return;
+    }
+    let desc = descendants_of(Path::new("/proc"), pid);
+    for &(dpid, dstart) in &desc {
+        if dpid != std::process::id() && process_alive(dpid, dstart) {
+            unsafe { libc::kill(dpid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    if process_alive(pid, expected_start) {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    let term_deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(pid, expected_start) && Instant::now() < term_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for &(dpid, dstart) in &desc {
+        if dpid != std::process::id() && process_alive(dpid, dstart) {
+            unsafe { libc::kill(dpid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+    if process_alive(pid, expected_start) {
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    while process_alive(pid, expected_start) && Instant::now() < kill_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn validate_stage_dir(target: &Path, stage_name: &str) -> Result<PathBuf> {
+    ensure!(
+        stage_name.starts_with(".okilum-update-")
+            && !stage_name.contains('/')
+            && stage_name != "."
+            && stage_name != "..",
+        "Invalid update stage name"
+    );
+    let stage = target
+        .parent()
+        .context("Missing AppImage parent")?
+        .join(stage_name);
+    ensure!(
+        crate::is_private_stage_dir(&stage)?
+            && crate::classify_stage_binding(&stage, target) == crate::StageBinding::Owned,
+        "Refusing unsafe or unbound update stage: {}",
+        stage.display()
+    );
+    Ok(stage)
+}
+
+fn is_confirmed(stage: &Path) -> bool {
+    fs::symlink_metadata(stage.join("started")).is_ok_and(|m| m.is_file())
+        || fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file())
+}
+
+pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
+    if !fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file()) {
+        crate::atomic_receipt(&stage.join("completed"), b"committed\n")?;
+    }
+    remove_apply_state_for_stage(target, stage)?;
+    File::open(stage)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn remove_apply_state_for_stage(target: &Path, stage: &Path) -> Result<()> {
+    let state_path = apply_state_path(target)?;
+    let Some(parsed) = read_apply_state(&state_path)? else {
+        return Ok(());
+    };
+    if stage
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new(&parsed.stage))
+    {
+        fs::remove_file(&state_path)?;
+        if let Some(parent) = target.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn referenced_stage(target: &Path) -> Result<Option<PathBuf>> {
+    read_apply_state(&apply_state_path(target)?)?
+        .map(|state| validate_stage_dir(target, &state.stage))
+        .transpose()
+}
+
+fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match crate::update_lock(target) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("Another AppImage updater is active") =>
+            {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn restore_verified(
+    target: &Path,
+    parent: &Path,
+    stage: &Path,
+    expected_new_sha: Option<&str>,
+    expected_old_sha: Option<&str>,
+) -> Result<()> {
+    let target_meta = fs::symlink_metadata(target)?;
+    ensure!(
+        target_meta.is_file()
+            && target_meta.nlink() == 1
+            && target_meta.uid() == unsafe { libc::geteuid() },
+        "Refusing recovery on linked, symlinked, or foreign AppImage: {}",
+        target.display()
+    );
+    let previous = stage.join("previous.AppImage");
+    let prev_meta = fs::symlink_metadata(&previous)?;
+    ensure!(
+        prev_meta.is_file()
+            && prev_meta.nlink() == 1
+            && prev_meta.uid() == unsafe { libc::geteuid() },
+        "Refusing recovery from linked, symlinked, or foreign backup: {}",
+        previous.display()
+    );
+    if let Some(new_sha) = expected_new_sha {
+        ensure!(
+            crate::sha(target)? == new_sha,
+            "AppImage changed outside updater; leaving installed file unchanged"
+        );
+    }
+    if let Some(old_sha) = expected_old_sha {
+        ensure!(
+            crate::sha(&previous)? == old_sha,
+            "Previous AppImage backup checksum mismatch; leaving installed file unchanged"
+        );
+    }
+    fs::rename(&previous, target)?;
+    File::open(target)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    if let Ok(build_text) = fs::read_to_string(stage.join("previous-build")) {
+        if let Ok(old_build) = build_text.trim().parse::<u64>() {
+            let _ = crate::installation::restore_build_record(target, old_build);
+        }
+    }
+    if let Ok(state_path) = apply_state_path(target) {
+        if read_apply_state(&state_path)?.is_some() {
+            let _ = fs::remove_file(&state_path);
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    let log = stage.join("apply.log");
+    if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log)
+        {
+            let _ = writeln!(
+                file,
+                "Recovered interrupted AppImage update; restored previous AppImage"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn recover_pre_rename_link(target: &Path, parent: &Path, stage: &Path) -> Result<bool> {
+    let previous = stage.join("previous.AppImage");
+    let Ok(old) = fs::symlink_metadata(&previous) else {
+        return Ok(false);
+    };
+    let current = fs::symlink_metadata(target)?;
+    if old.is_file() && old.dev() == current.dev() && old.ino() == current.ino() {
+        fs::remove_file(&previous)
+            .with_context(|| format!("Remove abandoned update link {}", previous.display()))?;
+        File::open(stage)?.sync_all()?;
+        remove_apply_state_for_stage(target, stage)?;
+        File::open(parent)?.sync_all()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn recover_internal(
+    target: &Path,
+    kill_live_probe: bool,
+    wait_for_lock: Duration,
+) -> Result<RecoveryOutcome> {
+    ensure!(target.is_absolute(), "APPIMAGE path must be absolute");
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let target_meta = fs::symlink_metadata(target)?;
+    ensure!(
+        target_meta.is_file() && target_meta.uid() == unsafe { libc::geteuid() },
+        "AppImage must be a regular file owned by you, without links"
+    );
+    let state_path = apply_state_path(target)?;
+    let initial_state = read_apply_state(&state_path)?;
+    if initial_state.is_none() && target_meta.nlink() == 1 {
+        return Ok(RecoveryOutcome::Ready);
+    }
+    if let Some(ref state) = initial_state {
+        let stage = validate_stage_dir(target, &state.stage)?;
+        if !kill_live_probe
+            && !is_confirmed(&stage)
+            && state.probe_pid != 0
+            && state.probe_pid != std::process::id()
+            && process_alive(state.probe_pid, state.probe_start)
+        {
+            return Ok(RecoveryOutcome::ProbeStillRunning {
+                previous: stage.join("previous.AppImage"),
+                stage,
+                pid: state.probe_pid,
+                timed_out: state.phase == ApplyPhase::TimedOut,
+            });
+        }
+    }
+    let Some(_lock) = acquire_lock_wait(target, wait_for_lock)? else {
+        return Ok(RecoveryOutcome::HelperActive);
+    };
+    if target_meta.nlink() > 1 {
+        for stage in crate::owned_stages(target)? {
+            let _ = recover_pre_rename_link(target, parent, &stage)?;
+        }
+    }
+    let state = read_apply_state(&state_path)?;
+    if let Some(state) = state {
+        let stage = validate_stage_dir(target, &state.stage)?;
+        if is_confirmed(&stage) {
+            commit_and_clear_state(&stage, target, parent)?;
+            return Ok(RecoveryOutcome::Ready);
+        }
+        if recover_pre_rename_link(target, parent, &stage)? {
+            return Ok(RecoveryOutcome::Ready);
+        }
+        if !stage.join("previous.AppImage").exists() && crate::sha(target)? == state.old_sha256 {
+            remove_apply_state_for_stage(target, &stage)?;
+            return Ok(RecoveryOutcome::Ready);
+        }
+        if kill_live_probe
+            && state.probe_pid != 0
+            && initial_state.as_ref().is_some_and(|initial| {
+                initial.stage == state.stage
+                    && initial.probe_pid == state.probe_pid
+                    && initial.probe_start == state.probe_start
+            })
+        {
+            stop_probe_tree(state.probe_pid, state.probe_start);
+            if is_confirmed(&stage) {
+                commit_and_clear_state(&stage, target, parent)?;
+                return Ok(RecoveryOutcome::Ready);
+            }
+        }
+        if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
+            return Ok(RecoveryOutcome::ProbeStillRunning {
+                previous: stage.join("previous.AppImage"),
+                stage,
+                pid: state.probe_pid,
+                timed_out: state.phase == ApplyPhase::TimedOut,
+            });
+        }
+        restore_verified(
+            target,
+            parent,
+            &stage,
+            Some(&state.new_sha256),
+            Some(&state.old_sha256),
+        )?;
+        return Ok(RecoveryOutcome::RestoredPrevious { stage });
+    }
+    Ok(RecoveryOutcome::Ready)
+}
+
+pub fn recover_startup(target: &Path) -> Result<RecoveryOutcome> {
+    recover_internal(target, false, Duration::from_secs(15))
+}
+
+pub(crate) fn recover_for_managed_handoff(target: &Path) -> Result<RecoveryOutcome> {
+    recover_internal(target, false, Duration::ZERO)
+}
+
+pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
+    match recover_internal(target, false, Duration::ZERO)? {
+        RecoveryOutcome::Ready => Ok(()),
+        RecoveryOutcome::HelperActive => bail!("Another AppImage updater is active"),
+        RecoveryOutcome::RestoredPrevious { .. } => bail!(
+            "An interrupted AppImage update did not confirm and the previous version was restored. Quit and reopen Okilum to run the restored version."
+        ),
+        RecoveryOutcome::ProbeStillRunning { previous, pid, .. } => bail!(
+            "An AppImage update is still starting (PID {pid}) and has not confirmed. Quit Okilum and run with {RESTORE_FLAG}, or restore {} while Okilum is closed.",
+            previous.display()
+        ),
+    }
+}
+
+pub fn restore_previous_update(target: &Path) -> Result<RecoveryOutcome> {
+    recover_internal(target, true, Duration::from_secs(15))
+}
+
+pub(crate) fn has_live_unconfirmed_probe(target: &Path) -> Result<bool> {
+    let state_path = apply_state_path(target)?;
+    let Some(state) = read_apply_state(&state_path)? else {
+        return Ok(false);
+    };
+    let stage = validate_stage_dir(target, &state.stage)?;
+    if is_confirmed(&stage) {
+        return Ok(false);
+    }
+    Ok(state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start))
+}
+
+fn live_recovery_message(target: &Path, stage: &Path, pid: u32, timed_out: bool) -> String {
+    let status = if timed_out {
+        format!("Okilum update (PID {pid}) timed out before opening a window.")
+    } else {
+        format!("Okilum update (PID {pid}) has not opened a window yet.")
+    };
+    let launcher = launcher_path(target);
+    let cli_target = if validate_owned_launcher(&launcher).is_ok()
+        && fs::symlink_metadata(&launcher).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    {
+        launcher
+    } else {
+        target.to_path_buf()
+    };
+    format!(
+        "{status}\nPrevious version backup: {}\nCLI recovery: {} {RESTORE_FLAG}",
+        stage.join("previous.AppImage").display(),
+        cli_target.display()
+    )
+}
+
+fn command_available(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        let candidate = dir.join(name);
+        fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
+fn prompt_live_recovery(target: &Path, stage: &Path, pid: u32, timed_out: bool) -> bool {
+    let message = live_recovery_message(target, stage, pid, timed_out);
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDERR_FILENO) == 1 } {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{message}\nStop it and restore the previous version now? [y/N] "
+        );
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            return matches!(line.trim(), "y" | "Y" | "yes" | "YES");
+        }
+        return false;
+    }
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_display {
+        return false;
+    }
+    if command_available("zenity") {
+        return Command::new("zenity")
+            .args([
+                "--question",
+                "--title",
+                RECOVERY_NOTICE_TITLE,
+                "--ok-label",
+                "Restore previous version",
+                "--cancel-label",
+                "Keep waiting",
+                "--text",
+                &message,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    if command_available("kdialog") {
+        return Command::new("kdialog")
+            .args([
+                "--title",
+                RECOVERY_NOTICE_TITLE,
+                "--yes-label",
+                "Restore previous version",
+                "--no-label",
+                "Keep waiting",
+                "--yesno",
+                &message,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) && command_available("xmessage") {
+        return Command::new("xmessage")
+            .args([
+                "-center",
+                "-title",
+                RECOVERY_NOTICE_TITLE,
+                "-buttons",
+                "Restore previous version:101,Keep waiting:102",
+                "-default",
+                "Keep waiting",
+                &message,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.code() == Some(101));
+    }
+    if command_available("notify-send") {
+        let _ = Command::new("notify-send")
+            .args(["-u", "critical", RECOVERY_NOTICE_TITLE, &message])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    false
+}
+
+pub fn offer_live_recovery(
+    target: &Path,
+    stage: &Path,
+    pid: u32,
+    timed_out: bool,
+) -> Result<Option<PathBuf>> {
+    if !prompt_live_recovery(target, stage, pid, timed_out) {
+        return Ok(None);
+    }
+    match restore_previous_update(target)? {
+        RecoveryOutcome::RestoredPrevious { stage } => Ok(Some(stage)),
+        _ => Ok(None),
+    }
+}
+
+fn filtered_args_for_relaunch() -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut after_double_dash = false;
+    let mut skipped_flag = false;
+    for arg in std::env::args_os().skip(1) {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            out.push(arg);
+            continue;
+        }
+        if !after_double_dash && !skipped_flag && arg == RESTORE_FLAG {
+            skipped_flag = true;
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+fn exec_image(
+    target: &Path,
+    args: &[OsString],
+    rolled_back_stage: Option<&Path>,
+) -> std::io::Error {
+    let mut command = Command::new(target);
+    command
+        .args(args)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
+        .env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    if let Some(stage) = rolled_back_stage {
+        command.env(ROLLED_BACK_ENV, stage);
+    } else {
+        command.env_remove(ROLLED_BACK_ENV);
+    }
+    command.exec()
+}
+
+/// Handle `okilum --restore-previous-update` before single-instance handoff or GPUI startup.
+pub fn cli_restore_previous_update() -> Option<i32> {
+    let mut after_dd = false;
+    let requested = std::env::args_os().skip(1).any(|arg| {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            return false;
+        }
+        !after_dd && arg == RESTORE_FLAG
+    });
+    if !requested {
+        return None;
+    }
+    let target = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        crate::installation::paths(&home).ok().map(|(img, _)| img)
+    });
+    let Some(target) = target else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "AppImage path not found; run the AppImage directly with {RESTORE_FLAG}."
+        );
+        return Some(1);
+    };
+    let args = filtered_args_for_relaunch();
+    match restore_previous_update(&target) {
+        Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
+            let err = exec_image(&target, &args, Some(&stage));
+            let _ = writeln!(
+                std::io::stderr(),
+                "Restored {}, but could not launch it: {err}",
+                target.display()
+            );
+            Some(1)
+        }
+        Ok(RecoveryOutcome::Ready) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "No interrupted AppImage update found to restore."
+            );
+            Some(1)
+        }
+        Ok(RecoveryOutcome::HelperActive) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Another AppImage update operation is active; try again shortly."
+            );
+            Some(1)
+        }
+        Ok(RecoveryOutcome::ProbeStillRunning { pid, .. }) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Could not stop the pending update process (PID {pid})."
+            );
+            Some(1)
+        }
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "AppImage recovery failed: {error:#}");
+            Some(1)
+        }
+    }
+}
+
+/// Managed AppImage startup entry point: recover interrupted updates, install or
+/// hand off to the per-user AppImage, and handle `EACCES` cleanly (#3308, #3309).
+pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match recover_startup(source) {
+        Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
+            // `source` was rolled back to the previous image while this process
+            // holds the failed replacement's compiled build; launch the
+            // restored image directly without stamping our broken build over it.
+            let error = exec_image(source, &args, Some(&stage));
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return EnterManaged::Continue(Some(format!(
+                    "Cannot execute restored AppImage {}: {error}; continuing the current image",
+                    source.display()
+                )));
+            }
+            return EnterManaged::Exit {
+                code: 1,
+                message: format!("Cannot launch restored AppImage: {error}"),
+            };
+        }
+        Ok(RecoveryOutcome::ProbeStillRunning {
+            stage,
+            previous,
+            pid,
+            timed_out,
+        }) => match offer_live_recovery(source, &stage, pid, timed_out) {
+            Ok(Some(restored)) => {
+                let error = exec_image(source, &args, Some(&restored));
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    return EnterManaged::Continue(Some(format!(
+                        "Cannot execute restored AppImage {}: {error}; continuing the current image",
+                        source.display()
+                    )));
+                }
+                return EnterManaged::Exit {
+                    code: 1,
+                    message: format!("Cannot launch restored AppImage: {error}"),
+                };
+            }
+            Ok(None) => {
+                return EnterManaged::Exit {
+                    code: 1,
+                    message: live_recovery_message(source, &stage, pid, timed_out),
+                };
+            }
+            Err(error) => {
+                return EnterManaged::Exit {
+                    code: 1,
+                    message: format!(
+                        "AppImage update recovery failed: {error:#} (backup: {})",
+                        previous.display()
+                    ),
+                };
+            }
+        },
+        Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => {}
+        Err(error) => {
+            return EnterManaged::Exit {
+                code: 1,
+                message: format!("AppImage update recovery error: {error:#}"),
+            };
+        }
+    }
+
+    let managed = crate::installation::paths(home)
+        .ok()
+        .map(|(path, _)| path)
+        .filter(|path| path != source && path.symlink_metadata().is_ok());
+    let mut rolled_back_stage = None;
+    if let Some(ref managed_path) = managed {
+        match recover_startup(managed_path) {
+            Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
+                rolled_back_stage = Some(stage);
+            }
+            Ok(RecoveryOutcome::ProbeStillRunning {
+                stage,
+                previous,
+                pid,
+                timed_out,
+            }) => match offer_live_recovery(managed_path, &stage, pid, timed_out) {
+                Ok(Some(restored)) => rolled_back_stage = Some(restored),
+                Ok(None) => {
+                    return EnterManaged::Exit {
+                        code: 1,
+                        message: live_recovery_message(managed_path, &stage, pid, timed_out),
+                    };
+                }
+                Err(error) => {
+                    return EnterManaged::Exit {
+                        code: 1,
+                        message: format!(
+                            "AppImage update recovery failed: {error:#} (backup: {})",
+                            previous.display()
+                        ),
+                    };
+                }
+            },
+            Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => {}
+            Err(error) => {
+                return EnterManaged::Exit {
+                    code: 1,
+                    message: format!("AppImage update recovery error: {error:#}"),
+                };
+            }
+        }
+    }
+    let managed_before = if rolled_back_stage.is_some() {
+        managed
+            .as_deref()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+    } else {
+        None
+    };
+
+    let target = match crate::installation::install(home, source, build) {
+        Ok(target) => target,
+        Err(error) => {
+            return EnterManaged::Continue(Some(format!("AppImage installation: {error:#}")));
+        }
+    };
+    if let Some(before) = managed_before {
+        let after = fs::symlink_metadata(&target)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
+        if Some(before) != after {
+            rolled_back_stage = None;
+        }
+    }
+    crate::desktop::refresh_caches(home);
+    if target == source && rolled_back_stage.is_none() {
+        return EnterManaged::Continue(None);
+    }
+    let error = exec_image(&target, &args, rolled_back_stage.as_deref());
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return EnterManaged::Continue(Some(format!(
+            "Cannot execute installed AppImage {}: {error}; continuing the current image",
+            target.display()
+        )));
+    }
+    EnterManaged::Exit {
+        code: 1,
+        message: format!("Cannot launch installed AppImage: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child alive").id()
+        }
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.0.as_mut().expect("child").try_wait()
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn executable(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_test_state(
+        target: &Path,
+        stage: &Path,
+        new_sha: &str,
+        old_sha: &str,
+        phase: &str,
+        pid: u32,
+        start: u64,
+    ) -> PathBuf {
+        let state = apply_state_path(target).unwrap();
+        let stage_name = stage.file_name().unwrap().to_str().unwrap();
+        let body = format!(
+            "version=1\nstage={stage_name}\nnew_sha256={new_sha}\nold_sha256={old_sha}\nphase={phase}\nprobe_pid={pid}\nprobe_start={start}\n"
+        );
+        fs::write(&state, body).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+        state
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if path.is_file() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    fn wait_for_exit(pid: u32, expected_start: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !process_alive(pid, expected_start) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn test_release(sha256: &str) -> crate::Release {
+        serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "platform": "linux-appimage",
+            "channel": "beta",
+            "build": 5011,
+            "version": "0.1.5011",
+            "source": "a".repeat(40),
+            "filename": crate::IMAGE,
+            "sha256": sha256,
+            "size": 100,
+            "key": format!("okilum/linux/builds/5011/{}", crate::IMAGE),
+            "fingerprint": crate::FINGERPRINT,
+            "provenance_sha256": "c".repeat(64)
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn killed_helper_after_rename_recovers_and_launches_previous_via_launcher_and_rust() {
+        let home = tempfile::tempdir().unwrap();
+        let receipt = home.path().join("launched-v1.txt");
+        let v1_script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" \"$#\" \"$@\" > '{}'\n",
+            receipt.display()
+        );
+        let download = home.path().join("download.AppImage");
+        executable(&download, v1_script.as_bytes());
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let (_, command) = crate::installation::paths(home.path()).unwrap();
+        let launcher = launcher_path(&image);
+        assert_eq!(fs::read_link(&command).unwrap(), launcher);
+
+        // Simulate helper killed right after mv: nlink==1, broken v2 on target,
+        // previous.AppImage in private stage, durable apply-state with dead PID.
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), v1_script.as_bytes());
+        let v2_script = b"#!/bin/sh\nexit 42\n";
+        executable(&image, v2_script);
+        let new_sha = crate::sha(&image).unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        fs::write(
+            stage.join("expected.json"),
+            serde_json::to_vec(&test_release(&new_sha)).unwrap(),
+        )
+        .unwrap();
+        let state = write_test_state(
+            &image,
+            &stage,
+            &new_sha,
+            &old_sha,
+            "probing",
+            999_999_991,
+            12345,
+        );
+
+        let output = Command::new(&command)
+            .args(["--vault", "vault with spaces"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "launcher recovery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!state.exists(), "apply-state cleared after recovery");
+        assert_eq!(fs::read(&image).unwrap(), v1_script.as_bytes());
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            format!("{}\n2\n--vault\nvault with spaces\n", stage.display())
+        );
+
+        // Now verify Rust recover_interrupted_at_path also recovers post-rename
+        // interrupted updates when nlink==1 and returns an explicit restart prompt.
+        let stage2 = crate::stage_directory(&image).unwrap().keep();
+        executable(&stage2.join("previous.AppImage"), v1_script.as_bytes());
+        executable(&image, v2_script);
+        let state2 = write_test_state(&image, &stage2, &new_sha, &old_sha, "applying", 0, 0);
+        let err = recover_interrupted_at_path(&image).unwrap_err();
+        assert!(
+            err.to_string().contains("previous version was restored"),
+            "{err:#}"
+        );
+        assert!(!state2.exists());
+        assert_eq!(fs::read(&image).unwrap(), v1_script.as_bytes());
+    }
+
+    #[test]
+    fn apply_early_exit_restores_and_relaunches_previous_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum with spaces.AppImage");
+        let launched = dir.path().join("relaunch-v1.txt");
+        let v1_script = format!(
+            "#!/bin/sh\n\
+             fd9='present'\n\
+             if ! (exec 9<&-) 2>/dev/null; then fd9='closed'; fi\n\
+             printf '%s|%s|%s|%s|%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" \"${{OKILUM_APPIMAGE_UPDATE_RECEIPT:-}}\" \"$1\" \"$2\" \"$3\" > '{}'\n",
+            launched.display()
+        );
+        executable(&target, v1_script.as_bytes());
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let v2_script = b"#!/bin/sh\nexit 42\n";
+        executable(&stage.join("new.AppImage"), v2_script);
+        let old_sha = crate::sha(&target).unwrap();
+        let new_sha = crate::sha(&stage.join("new.AppImage")).unwrap();
+        let lock = crate::update_lock(&target).unwrap();
+        use std::os::fd::AsRawFd;
+        let log_path = stage.join("apply.log");
+        let log = File::create(&log_path).unwrap();
+        let mut command = crate::helper_command(crate::APPLY);
+        command
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(&new_sha)
+            .arg(&old_sha)
+            .args(["--vault", "path with spaces"])
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        let status = helper.wait().unwrap();
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(status.success(), "{status}: {log_text}");
+        assert!(
+            log_text.contains("restoring previous AppImage"),
+            "{log_text}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), v1_script.as_bytes());
+        assert!(!apply_state_path(&target).unwrap().exists());
+        wait_for_file(&launched, Duration::from_secs(5));
+        assert_eq!(
+            fs::read_to_string(&launched).unwrap(),
+            format!(
+                "{}||--appimage-extract-and-run|--vault|path with spaces\n",
+                stage.display()
+            )
+        );
+    }
+
+    #[test]
+    fn apply_timeout_and_live_probe_offer_way_back_and_restore_on_choice() {
+        // Part 1: user clicks Keep waiting on timeout -> live probe & backup stay,
+        // phase=timed_out written, lock released; then launcher prompts and restores.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let v1_marker = dir.path().join("v1-restored.txt");
+        let v1_script = format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" \"$*\" > '{}'\n",
+            v1_marker.display()
+        );
+        executable(&target, v1_script.as_bytes());
+        let launcher = launcher_path(&target);
+        write_launcher(&launcher, &target).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let probe_pid_file = stage.join("probe.pid");
+        let v2_stuck = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            probe_pid_file.display()
+        );
+        executable(&stage.join("new.AppImage"), v2_stuck.as_bytes());
+        let old_sha = crate::sha(&target).unwrap();
+        let new_sha = crate::sha(&stage.join("new.AppImage")).unwrap();
+
+        let fake_bin = dir.path().join("fake-bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let zenity_log = dir.path().join("zenity-calls.log");
+        let zenity_mode = dir.path().join("zenity-mode");
+        fs::write(&zenity_mode, "wait").unwrap();
+        let zenity_script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nmode=$(cat '{}')\ntest \"$mode\" = restore\n",
+            zenity_log.display(),
+            zenity_mode.display()
+        );
+        executable(&fake_bin.join("zenity"), zenity_script.as_bytes());
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        assert!(crate::APPLY.contains("test \"$n\" -le 60"));
+        let fast_apply = crate::APPLY
+            .replace("test \"$n\" -le 60", "test \"$n\" -le 2")
+            .replace("sleep 1", "sleep 0.05");
+        let lock = crate::update_lock(&target).unwrap();
+        use std::os::fd::AsRawFd;
+        let log_path = stage.join("apply.log");
+        let log = File::create(&log_path).unwrap();
+        let mut command = crate::helper_command(&fast_apply);
+        command
+            .env("DISPLAY", "okilum-test-display")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", &path_env)
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(&new_sha)
+            .arg(&old_sha)
+            .args(["--vault", "v"])
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        let status = helper.wait().unwrap();
+        assert!(
+            !status.success(),
+            "timeout with keep-waiting exits non-zero"
+        );
+
+        let probe_pid: u32 = fs::read_to_string(&probe_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let probe_start = proc_stat_info_in(Path::new("/proc"), probe_pid)
+            .expect("stuck probe still running")
+            .2;
+        struct PidCleanup(u32, u64);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                stop_probe_tree(self.0, self.1);
+            }
+        }
+        let _probe_guard = PidCleanup(probe_pid, probe_start);
+
+        let state_path = apply_state_path(&target).unwrap();
+        let parsed = read_apply_state(&state_path).unwrap().unwrap();
+        assert_eq!(parsed.phase, ApplyPhase::TimedOut);
+        assert_eq!(parsed.probe_pid, probe_pid);
+        assert_eq!(parsed.probe_start, probe_start);
+        assert!(stage.join("previous.AppImage").is_file());
+        // Helper released lock on timeout so recovery isn't blocked.
+        drop(crate::update_lock(&target).expect("lock released on timeout"));
+
+        // Launching via okilum-launch while zenity says "wait" keeps probe alive.
+        let keep = Command::new(&launcher)
+            .env("DISPLAY", "okilum-test-display")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(!keep.status.success());
+        assert!(process_alive(probe_pid, probe_start));
+        assert_eq!(fs::read(&target).unwrap(), v2_stuck.as_bytes());
+
+        // When only notify-send is available in PATH (with no zenity/kdialog/xmessage),
+        // launcher notifies with the recovery command and backup path without killing the live probe.
+        let notify_bin = dir.path().join("notify-bin");
+        fs::create_dir(&notify_bin).unwrap();
+        for tool in [
+            "sh",
+            "cat",
+            "sleep",
+            "id",
+            "stat",
+            "sha256sum",
+            "base64",
+            "flock",
+            "rm",
+            "mv",
+            "sync",
+            "dirname",
+        ] {
+            for bin_dir in ["/bin", "/usr/bin"] {
+                let candidate = Path::new(bin_dir).join(tool);
+                if candidate.exists() && !notify_bin.join(tool).exists() {
+                    symlink(&candidate, notify_bin.join(tool)).unwrap();
+                    break;
+                }
+            }
+        }
+        let notify_log = dir.path().join("notify-calls.log");
+        executable(
+            &notify_bin.join("notify-send"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                notify_log.display()
+            )
+            .as_bytes(),
+        );
+        let notify_only = Command::new(&launcher)
+            .env("DISPLAY", "okilum-test-display")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", &notify_bin)
+            .output()
+            .unwrap();
+        assert!(!notify_only.status.success());
+        assert!(process_alive(probe_pid, probe_start));
+        assert!(stage.join("previous.AppImage").is_file());
+        let notify_text = fs::read_to_string(&notify_log).unwrap();
+        assert!(
+            notify_text.contains("Okilum update did not open"),
+            "{notify_text}"
+        );
+        assert!(
+            notify_text.contains("--restore-previous-update"),
+            "{notify_text}"
+        );
+        assert!(
+            notify_text.contains(&launcher.to_string_lossy().to_string()),
+            "{notify_text}"
+        );
+
+        // Switching zenity to "restore" stops the live probe, restores v1, and launches it.
+        fs::write(&zenity_mode, "restore").unwrap();
+        let restored = Command::new(&launcher)
+            .env("DISPLAY", "okilum-test-display")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", &path_env)
+            .args(["--note", "Recovered.md"])
+            .output()
+            .unwrap();
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert!(wait_for_exit(
+            probe_pid,
+            probe_start,
+            Duration::from_secs(5)
+        ));
+        assert!(!state_path.exists());
+        assert_eq!(fs::read(&target).unwrap(), v1_script.as_bytes());
+        assert_eq!(
+            fs::read_to_string(&v1_marker).unwrap(),
+            format!("{}|--note Recovered.md\n", stage.display())
+        );
+        assert!(fs::read_to_string(&zenity_log)
+            .unwrap()
+            .contains("Restore previous version"));
+
+        // Part 2: APPLY timeout directly restores & relaunches when zenity returns restore.
+        let _ = fs::remove_file(&v1_marker);
+        let stage2 = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage2.join("previous.AppImage")).unwrap();
+        let probe_pid2_file = stage2.join("probe.pid");
+        let v2_stuck2 = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            probe_pid2_file.display()
+        );
+        executable(&stage2.join("new.AppImage"), v2_stuck2.as_bytes());
+        let new_sha2 = crate::sha(&stage2.join("new.AppImage")).unwrap();
+        let lock2 = crate::update_lock(&target).unwrap();
+        let log2 = File::create(stage2.join("apply.log")).unwrap();
+        let mut cmd2 = crate::helper_command(&fast_apply);
+        cmd2.env("DISPLAY", "okilum-test-display")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("PATH", &path_env)
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage2)
+            .arg(&new_sha2)
+            .arg(&old_sha)
+            .stdout(Stdio::from(log2.try_clone().unwrap()))
+            .stderr(Stdio::from(log2));
+        let (mut helper2, _) = crate::start_helper(cmd2, lock2.as_raw_fd(), false).unwrap();
+        drop(lock2);
+        let status2 = helper2.wait().unwrap();
+        assert!(status2.success(), "APPLY direct timeout restore succeeds");
+        let pid2: u32 = fs::read_to_string(&probe_pid2_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard2 = PidCleanup(pid2, 0);
+        assert!(wait_for_exit(pid2, 0, Duration::from_secs(5)));
+        assert_eq!(fs::read(&target).unwrap(), v1_script.as_bytes());
+        wait_for_file(&v1_marker, Duration::from_secs(5));
+        assert!(fs::read_to_string(&v1_marker)
+            .unwrap()
+            .starts_with(&format!("{}|", stage2.display())));
+    }
+
+    #[test]
+    fn pid_reuse_with_mismatched_starttime_does_not_kill_unrelated_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let marker = dir.path().join("v1-ran");
+        let v1 = format!("#!/bin/sh\nprintf ok > '{}'\n", marker.display());
+        executable(&target, v1.as_bytes());
+        let launcher = launcher_path(&target);
+        write_launcher(&launcher, &target).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), v1.as_bytes());
+        executable(&target, b"#!/bin/sh\nexit 42\n");
+        let new_sha = crate::sha(&target).unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+
+        let mut unrelated = ChildGuard::new(Command::new("sleep").arg("30").spawn().unwrap());
+        let actual_start = proc_stat_info_in(Path::new("/proc"), unrelated.id())
+            .unwrap()
+            .2;
+        let bogus_start = actual_start.wrapping_add(12345).max(1);
+        let state = write_test_state(
+            &target,
+            &stage,
+            &new_sha,
+            &old_sha,
+            "probing",
+            unrelated.id(),
+            bogus_start,
+        );
+
+        let output = Command::new(&launcher).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process with reused PID must stay untouched"
+        );
+        assert!(!state.exists());
+        assert_eq!(fs::read(&target).unwrap(), v1.as_bytes());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "ok");
+    }
+
+    #[test]
+    fn confirmed_update_never_rolls_back_and_late_confirm_clears_state() {
+        const NAME: &str =
+            "recovery::tests::confirmed_update_never_rolls_back_and_late_confirm_clears_state";
+        if std::env::var_os("OKILUM_TEST_LATE_CONFIRM").is_some() {
+            assert!(crate::confirm_startup("5011", &"a".repeat(40)).unwrap());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let marker = dir.path().join("ran");
+        let v2 = format!(
+            "#!/bin/sh\nprintf 'v2:%s' \"$*\" > '{}'\n",
+            marker.display()
+        );
+        executable(&target, v2.as_bytes());
+        let launcher = launcher_path(&target);
+        write_launcher(&launcher, &target).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), b"#!/bin/sh\nprintf v1\n");
+        let mut expected = test_release(&crate::sha(&target).unwrap());
+        expected.build = 5011;
+        fs::write(
+            stage.join("expected.json"),
+            serde_json::to_vec(&expected).unwrap(),
+        )
+        .unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        let state = write_test_state(
+            &target,
+            &stage,
+            &expected.sha256,
+            &old_sha,
+            "timed_out",
+            0,
+            0,
+        );
+
+        // Late GUI confirmation after helper exited / timed out: confirm_startup
+        // writes `started`, commits `completed`, and clears `.apply-state` when lock is free.
+        let confirm = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env("OKILUM_TEST_LATE_CONFIRM", "1")
+            .env("APPIMAGE", &target)
+            .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage)
+            .output()
+            .unwrap();
+        assert!(
+            confirm.status.success(),
+            "late confirm failed: {}",
+            String::from_utf8_lossy(&confirm.stderr)
+        );
+        assert!(stage.join("started").is_file());
+        assert!(stage.join("completed").is_file());
+        assert!(!state.exists(), "late confirm clears durable apply state");
+
+        // Second scenario: `started` was written but helper crashed before committing
+        // `completed` / clearing `.apply-state`; even with RESTORE_FLAG, launcher
+        // commits `completed`, strips RESTORE_FLAG, and runs the confirmed update.
+        let stage2 = crate::stage_directory(&target).unwrap().keep();
+        executable(&stage2.join("previous.AppImage"), b"#!/bin/sh\nprintf v1\n");
+        fs::write(
+            stage2.join("expected.json"),
+            serde_json::to_vec(&expected).unwrap(),
+        )
+        .unwrap();
+        fs::write(stage2.join("started"), b"startup confirmed\n").unwrap();
+        let state2 = write_test_state(
+            &target,
+            &stage2,
+            &expected.sha256,
+            &old_sha,
+            "timed_out",
+            0,
+            0,
+        );
+        let output = Command::new(&launcher)
+            .args([RESTORE_FLAG, "--vault", "keep"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stage2.join("completed").is_file());
+        assert!(!state2.exists());
+        assert_eq!(fs::read(&target).unwrap(), v2.as_bytes());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "v2:--vault keep");
+    }
+
+    #[test]
+    fn recovery_refuses_symlinks_foreign_files_and_external_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let outside = dir.path().join("outside-foreign");
+        executable(&outside, b"foreign-keep");
+        let launcher = launcher_path(&target);
+        write_launcher(&launcher, &target).unwrap();
+
+        // 1. Symlinked apply-state must refuse without clobbering outside file.
+        executable(&target, b"#!/bin/sh\nexit 1\n");
+        let state = apply_state_path(&target).unwrap();
+        symlink(&outside, &state).unwrap();
+        assert!(!Command::new(&launcher).status().unwrap().success());
+        assert!(recover_startup(&target).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"foreign-keep");
+        fs::remove_file(&state).unwrap();
+
+        // 2. Wrong-mode apply-state (0644) refuses.
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), b"v1");
+        let new_sha = crate::sha(&target).unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        write_test_state(&target, &stage, &new_sha, &old_sha, "probing", 0, 0);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!Command::new(&launcher).status().unwrap().success());
+        assert_eq!(fs::read(&target).unwrap(), b"#!/bin/sh\nexit 1\n");
+
+        // 3. External replacement at target stays untouched.
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+        executable(&target, b"external-installer-bytes");
+        assert!(!Command::new(&launcher).status().unwrap().success());
+        assert_eq!(fs::read(&target).unwrap(), b"external-installer-bytes");
+
+        // 4. Symlinked target refuses without overwriting symlink destination.
+        fs::remove_file(&target).unwrap();
+        symlink(&outside, &target).unwrap();
+        assert!(!Command::new(&launcher).status().unwrap().success());
+        assert_eq!(fs::read(&outside).unwrap(), b"foreign-keep");
+        fs::remove_file(&target).unwrap();
+        fs::remove_file(&state).unwrap();
+
+        // 5. prune_stages retains stage referenced by owned apply-state.
+        let active_stage = crate::stage_directory(&target).unwrap().keep();
+        executable(&target, b"v2");
+        write_test_state(
+            &target,
+            &active_stage,
+            &crate::sha(&target).unwrap(),
+            &old_sha,
+            "applying",
+            0,
+            0,
+        );
+        crate::prune_stages(&target).unwrap();
+        assert!(active_stage.is_dir());
+    }
+
+    #[test]
+    fn pre_rename_interrupted_apply_cleans_link_and_launches_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let marker = dir.path().join("v1-ok");
+        let v1 = format!("#!/bin/sh\nprintf original > '{}'\n", marker.display());
+        executable(&target, v1.as_bytes());
+        let launcher = launcher_path(&target);
+        write_launcher(&launcher, &target).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let old_sha = crate::sha(&target).unwrap();
+        let state = write_test_state(&target, &stage, &"f".repeat(64), &old_sha, "applying", 0, 0);
+
+        let output = Command::new(&launcher).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!state.exists());
+        assert!(!stage.join("previous.AppImage").exists());
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "original");
+    }
+
+    #[test]
+    fn managed_install_upgrades_old_symlink_and_gio_desktop_recovers_interrupted_update() {
+        let home = tempfile::tempdir().unwrap();
+        let (image, command) = crate::installation::paths(home.path()).unwrap();
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        let receipt = home.path().join("desktop-recovered");
+        let v1 = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" > '{}'\n",
+            receipt.display()
+        );
+        let download = home.path().join("download.AppImage");
+        executable(&download, v1.as_bytes());
+        // Pre-seed old pre-#3309 ~/.local/bin/okilum symlink pointing directly to Okilum.AppImage.
+        symlink(&image, &command).unwrap();
+        assert_eq!(
+            crate::installation::install(home.path(), &download, 7600).unwrap(),
+            image
+        );
+        let launcher = launcher_path(&image);
+        assert_eq!(fs::read_link(&command).unwrap(), launcher);
+
+        // Simulate post-rename interrupted apply and launch via real libgio desktop parser.
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), v1.as_bytes());
+        fs::write(stage.join("previous-build"), b"7600").unwrap();
+        executable(&image, b"#!/bin/sh\nexit 42\n");
+        let new_sha = crate::sha(&image).unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        write_test_state(
+            &image,
+            &stage,
+            &new_sha,
+            &old_sha,
+            "probing",
+            999_999_992,
+            1,
+        );
+
+        let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
+        let gio_result = Command::new("python3")
+            .args([
+                "-c",
+                r#"import ctypes, sys
+gio = ctypes.CDLL('libgio-2.0.so.0')
+gio.g_desktop_app_info_new_from_filename.argtypes = [ctypes.c_char_p]
+gio.g_desktop_app_info_new_from_filename.restype = ctypes.c_void_p
+gio.g_app_info_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+gio.g_app_info_launch.restype = ctypes.c_int
+app = gio.g_desktop_app_info_new_from_filename(sys.argv[1].encode())
+assert app, 'GLib rejected desktop entry'
+err = ctypes.c_void_p()
+assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch failed'
+"#,
+            ])
+            .arg(&desktop)
+            .output()
+            .unwrap();
+        assert!(
+            gio_result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&gio_result.stderr)
+        );
+        wait_for_file(&receipt, Duration::from_secs(5));
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            format!("{}\n", stage.display())
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1.as_bytes());
+
+        // Launching an older external download after an interrupted self-update
+        // restores v1 and its build record without downgrading to the older download.
+        let older = home.path().join("old-launcher.AppImage");
+        executable(&older, b"#!/bin/sh\nprintf older\n");
+        let stage2 = crate::stage_directory(&image).unwrap().keep();
+        executable(&stage2.join("previous.AppImage"), v1.as_bytes());
+        fs::write(stage2.join("previous-build"), b"7600").unwrap();
+        executable(&image, b"#!/bin/sh\nexit 42\n");
+        let new_sha2 = crate::sha(&image).unwrap();
+        write_test_state(&image, &stage2, &new_sha2, &old_sha, "probing", 0, 0);
+        assert_eq!(
+            crate::installation::install(home.path(), &older, 7400).unwrap(),
+            image
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1.as_bytes());
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+
+        // Uninstall removes okilum-launch and apply-state cleanly once no live probe runs.
+        let live_child = ChildGuard::new(Command::new("sleep").arg("30").spawn().unwrap());
+        let live_start = proc_stat_info_in(Path::new("/proc"), live_child.id())
+            .unwrap()
+            .2;
+        let state_live = write_test_state(
+            &image,
+            &stage2,
+            &new_sha2,
+            &old_sha,
+            "probing",
+            live_child.id(),
+            live_start,
+        );
+        assert!(crate::installation::PreparedUninstall::prepare(home.path()).is_err());
+        drop(live_child);
+        fs::remove_file(&state_live).unwrap();
+        crate::desktop::remove(home.path()).unwrap();
+        crate::installation::remove(home.path()).unwrap();
+        assert!(!image.parent().unwrap().exists());
+    }
+}
