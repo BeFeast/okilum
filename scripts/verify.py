@@ -871,12 +871,15 @@ def run(args, scenario, output, result):
                                 box = {k: v - earlier[k] for k, v in box.items()}
                                 check['window_delta'] = box
                             require(all(abs(box.get(k, float('nan')) - v) <= 1 for k, v in rule.items()), check)
-                        if 'ui_scale' in step:
-                            scales = [e['details']['scale']['ui_zoom'] for e in trace_events(root)
-                                      if e.get('phase') == 'ui_scale']
-                            check['ui_scale'] = scales[-1] if scales else None
-                            require(check['ui_scale'] is not None
-                                    and abs(check['ui_scale'] - step['ui_scale']) < 1e-6, check)
+                        scale_fields = {'ui_scale': 'ui_zoom', 'render_scale': 'render_scale'}
+                        if step.keys() & scale_fields.keys():
+                            scale = next((e['details']['scale'] for e in reversed(trace_events(root))
+                                          if e.get('phase') == 'ui_scale'), {})
+                            for field, diagnostic in scale_fields.items():
+                                if field in step:
+                                    check[field] = scale.get(diagnostic)
+                                    require(check[field] is not None
+                                            and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
             if proc is not None:
