@@ -1937,7 +1937,8 @@ mod windows {
     use std::time::{Duration, Instant};
 
     use okilum_shell_platform::windows_uninstall::{
-        hook_step, remove_leftovers_after_exit, remove_owned_registrations, settings_uninstall,
+        hook_step, remove_leftovers_after_exit, remove_owned_registrations, running_updater,
+        settings_uninstall,
     };
 
     pub(super) fn install_root() -> anyhow::Result<std::path::PathBuf> {
@@ -2121,7 +2122,14 @@ mod windows {
             let drafts = drafts.to_vec();
             let launch = move || {
                 install_root().is_ok_and(|root| {
-                    remove_leftovers_after_exit(&root, &drafts, remove, notify, sync_unverified)
+                    remove_leftovers_after_exit(
+                        &root,
+                        running_updater(),
+                        &drafts,
+                        remove,
+                        notify,
+                        sync_unverified,
+                    )
                 })
             };
             if remove || sync_unverified {

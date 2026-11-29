@@ -189,6 +189,7 @@ impl Launch {
 #[cfg(windows)]
 pub fn remove_leftovers_after_exit(
     root: &Path,
+    updater: Option<u32>,
     drafts: &[PathBuf],
     remove: bool,
     notify: bool,
@@ -205,7 +206,7 @@ pub fn remove_leftovers_after_exit(
          -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
          -NonInteractive -WindowStyle Hidden -EncodedCommand {}'}} }} catch {{ exit 1 }}; \
          if ($null -ne $created -and $created.ReturnValue -eq 0) {{ exit 0 }} else {{ exit 1 }}",
-        encoded_command(&cleanup_script(root, &local, drafts, remove, notify, sync_unverified.then_some(WINDOWS_SYNC_UNVERIFIED)))
+        encoded_command(&cleanup_script(root, updater, &local, drafts, remove, notify, sync_unverified.then_some(WINDOWS_SYNC_UNVERIFIED)))
     );
     let mut command = Command::new("powershell.exe");
     command
@@ -256,10 +257,36 @@ fn run_bounded(command: &mut std::process::Command, limit: std::time::Duration) 
     }
 }
 
-/// `windows_uninstall_cleanup.ps1` with its install root, local app data and
-/// the drafts folder whose remaining journals it lists (empty: none).
+/// The Velopack Update.exe that runs this hook, for the cleanup to wait on
+/// (#3330): Velopack starts the hook as its own child.
+#[cfg(windows)]
+pub fn running_updater() -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let own = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[own]), ProcessRefreshKind::new());
+    let parent = system.process(own)?.parent()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[parent]),
+        ProcessRefreshKind::new(),
+    );
+    updater_process(parent.as_u32(), system.process(parent).map(|p| p.name()))
+}
+
+/// `parent` when its executable is Velopack's `Update.exe`: a hook started
+/// some other way has no uninstaller to wait on.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn updater_process(parent: u32, name: Option<&std::ffi::OsStr>) -> Option<u32> {
+    name.is_some_and(|name| name.eq_ignore_ascii_case("Update.exe"))
+        .then_some(parent)
+}
+
+/// `windows_uninstall_cleanup.ps1` with its install root, the running
+/// Update.exe's process id (0: unknown), local app data and the drafts
+/// folder whose remaining journals it lists (empty: none).
 fn cleanup_script(
     root: &Path,
+    updater: Option<u32>,
     local: &Path,
     drafts: &[PathBuf],
     remove: bool,
@@ -268,8 +295,9 @@ fn cleanup_script(
 ) -> String {
     let drafts: Vec<String> = drafts.iter().map(|d| d.display().to_string()).collect();
     format!(
-        "$Root={}\n$Local={}\n$Drafts={}\n$Remove=${remove}\n$Notify=${notify}\n$SyncWarning={}\n{}",
+        "$Root={}\n$Updater={}\n$Local={}\n$Drafts={}\n$Remove=${remove}\n$Notify=${notify}\n$SyncWarning={}\n{}",
         powershell_string(&root.display().to_string()),
+        updater.unwrap_or(0),
         powershell_string(&local.display().to_string()),
         powershell_string(&drafts.join("\n")),
         powershell_string(sync_warning.unwrap_or_default()),
@@ -380,6 +408,50 @@ mod tests {
         assert_eq!(encoded_command("ls 'a'"), "bABzACAAJwBhACcA");
     }
 
+    /// #3330: a moved or machine-wide install. The wait for Update.exe and the
+    /// Explorer records follow the root and process id the hook passes, not
+    /// `%LOCALAPPDATA%\BeFeast.Okilum`, and the id is waited on without reading
+    /// the process path (unreadable for an elevated Update.exe).
+    #[test]
+    fn windows_cleanup_waits_on_the_passed_root_and_updater_id() {
+        let shell = include_str!("windows_uninstall_cleanup.ps1");
+        let wait = &shell[shell.find("$prefix = ").unwrap()..shell.find("Start-Sleep 2").unwrap()];
+        assert!(
+            !wait.contains("LOCALAPPDATA") && !wait.contains("BeFeast.Okilum"),
+            "{wait}"
+        );
+        assert!(wait.starts_with("$prefix = $Root.TrimEnd("), "{wait}");
+        assert!(
+            wait.contains("$Updater -and (Get-Process -Id $Updater -EA SilentlyContinue | Where-Object { $_.ProcessName -eq 'Update' })"),
+            "the wait ignores the running Update.exe's id: {wait}"
+        );
+        assert!(shell.contains("$name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)"));
+    }
+
+    #[test]
+    fn windows_cleanup_script_carries_the_running_updater() {
+        let local = Path::new(r"C:\Users\o\AppData\Local");
+        let root = Path::new(r"D:\Apps\Okilum moved");
+        let script = cleanup_script(root, Some(4242), local, &[], true, false, None);
+        let mut lines = script.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("$Root={}", powershell_string(r"D:\Apps\Okilum moved")).as_str())
+        );
+        assert_eq!(lines.next(), Some("$Updater=4242"));
+        assert!(!script.contains(&powershell_string(
+            r"C:\Users\o\AppData\Local\BeFeast.Okilum"
+        )));
+
+        let update = std::ffi::OsStr::new("UPDATE.EXE");
+        assert_eq!(updater_process(4242, Some(update)), Some(4242));
+        assert_eq!(
+            updater_process(4242, Some(std::ffi::OsStr::new("explorer.exe"))),
+            None
+        );
+        assert_eq!(updater_process(4242, None), None);
+    }
+
     #[test]
     fn windows_cleanup_script_quotes_its_paths_and_covers_shell_records() {
         // A typographic apostrophe ends a single-quoted PowerShell string too.
@@ -389,13 +461,14 @@ mod tests {
             PathBuf::from(r"D:\Okilum’s drafts"),
         ];
         let root = local.join("Moved [Okilum]");
-        let script = cleanup_script(&root, local, &drafts, true, false, None);
+        let script = cleanup_script(&root, None, local, &drafts, true, false, None);
         let root_text = root.display().to_string();
         let mut lines = script.lines();
         assert_eq!(
             lines.next(),
             Some(format!("$Root={}", powershell_string(&root_text)).as_str())
         );
+        assert_eq!(lines.next(), Some("$Updater=0"));
         assert_eq!(
             lines.next(),
             Some(format!("$Local={}", powershell_string(&local.display().to_string())).as_str())
@@ -411,7 +484,7 @@ mod tests {
             )
         );
         // Only base64 sits between quotes: no apostrophe of any kind.
-        let head: String = script.lines().take(3).collect();
+        let head: String = script.lines().take(4).collect();
         for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '"'] {
             assert!(!head.contains(quote), "{head}");
         }
@@ -424,7 +497,7 @@ mod tests {
         assert!(script.contains("$Drafts -split"));
         assert!(script.contains("MessageBox]::Show($text"));
         assert!(script.contains("\n$Remove=$true\n$Notify=$false\n"));
-        let notice_only = cleanup_script(&root, local, &[], false, true, None);
+        let notice_only = cleanup_script(&root, None, local, &[], false, true, None);
         assert!(notice_only.contains("FromBase64String(''))\n$Remove=$false\n$Notify=$true\n"));
         for wanted in [
             "velopack_BeFeast.Okilum.log",
@@ -557,7 +630,7 @@ mod tests {
     fn sync_warning_is_independent_of_drafts() {
         let local = Path::new("Local");
         let warning = "The Sync task may still be registered and syncing.";
-        let script = cleanup_script(local, local, &[], false, false, Some(warning));
+        let script = cleanup_script(local, None, local, &[], false, false, Some(warning));
         assert!(script.contains(&format!("$SyncWarning={}\n", powershell_string(warning))));
         assert!(script.contains("if ($SyncWarning) {"));
         assert!(script.contains("MessageBox]::Show($SyncWarning"));

@@ -1,5 +1,6 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
-# app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
+# app_footprint::uninstall prepends $Root (the install root), $Updater (the process id
+# of the Update.exe running this uninstall, 0 when unknown), $Local (%LOCALAPPDATA%)
 # $Drafts (Okilum's editor drafts folder, one spelling per line, #3307; empty: none),
 # $Remove (remove Okilum's records), $Notify (list the drafts that stay),
 # and $SyncWarning (empty when no Sync warning is needed).
@@ -7,9 +8,13 @@
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
 # is gone. An interactive uninstall waits on its "complete" dialog; give it an hour.
+# The running Update.exe is waited on by its id too (#3330): its path cannot be
+# read when it runs elevated or as another user (a machine-wide install).
 $prefix = $Root.TrimEnd('\') + '\'
 for ($i = 0; $i -lt 3600; $i++) {
-    if (-not (Get-Process Update -EA SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })) { break }
+    $running = ($Updater -and (Get-Process -Id $Updater -EA SilentlyContinue | Where-Object { $_.ProcessName -eq 'Update' })) -or
+        (Get-Process Update -EA SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+    if (-not $running) { break }
     Start-Sleep 1
 }
 Start-Sleep 2
