@@ -259,12 +259,14 @@ remain separate pending evidence, without changing trust or hosts.
 Decision: silent first-launch integration, with no consent dialog. CI/release owns
 `okilum_appimage::desktop::{install,remove,paths}` and its bundled approved SVG.
 The helpers accept an explicit absolute home; install additionally accepts the
-original absolute `APPIMAGE` path. They own only
-`~/.local/share/applications/okilum-appimage.desktop` and
-`~/.local/share/icons/hicolor/scalable/apps/okilum-appimage.svg`. Exec uses desktop
-entry escaping, a quoted original pathname and `%u`, with no shell invocation.
-Install atomically refreshes changed bytes, including after an AppImage move;
-unowned launchers/icons are refused. Distribution `okilum.desktop` is preserved.
+original absolute `APPIMAGE` path. They own only the desktop entry, the SVG icon
+and `okilum-desktop-launch` under `$XDG_DATA_HOME` (or `~/.local/share` when that
+variable is unset, empty or relative). The three `Exec` lines name that stable
+launcher (`%u`, `--vault %f`, `--single-file %f`) with desktop-entry escaping.
+The launcher execs the chosen install, or the managed image when the chosen
+path is no longer executable. Install refreshes the launcher after an AppImage
+move without rewriting those `Exec` lines. Unowned files and symlinks are
+refused. Distribution `okilum.desktop` is preserved.
 No MIME/default-handler change or system integration dependency is introduced.
 
 The launcher uses the installed SVG's absolute file path for `Icon`, so the

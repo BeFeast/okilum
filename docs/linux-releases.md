@@ -465,8 +465,8 @@ non-private directories are never pruned. At most two retained generations plus
 the current transaction coexist until the following preparation.
 
 Ordinary AppImage launch installs the executable at
-`~/.local/share/okilum/Okilum.AppImage` and creates `~/.local/bin/okilum`.
-The owned desktop entry and OpenVault action point at the installed image.
+`$XDG_DATA_HOME/okilum/Okilum.AppImage` (`~/.local/share/okilum/Okilum.AppImage` when `XDG_DATA_HOME` is unset) and creates `~/.local/bin/okilum`.
+The owned desktop entry and OpenVault action invoke the stable launcher, which execs the installed image.
 Launching the legacy `~/Applications/Okilum.AppImage` migrates that exact file.
 Installing a new download also retires that legacy file when the previous owned
 desktop launcher points to it. The image, command, desktop launcher and folder

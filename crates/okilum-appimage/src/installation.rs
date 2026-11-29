@@ -1,9 +1,9 @@
 //! Per-user AppImage location. Never writes system paths or replaces foreign files.
 use anyhow::{ensure, Context, Result};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -13,9 +13,13 @@ const OWNER: &[u8] = b"Okilum managed AppImage v1\n";
 pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(home.is_absolute(), "Installation home must be absolute");
     Ok((
-        home.join(".local/share/okilum/Okilum.AppImage"),
+        crate::xdg::data_home(home).join("okilum/Okilum.AppImage"),
         home.join(".local/bin/okilum"),
     ))
+}
+
+fn default_image(home: &Path) -> PathBuf {
+    crate::xdg::default_data_home(home).join("okilum/Okilum.AppImage")
 }
 fn regular(path: &Path) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path)?;
@@ -96,6 +100,42 @@ fn owned(image: &Path) -> Result<()> {
         "Unowned AppImage installation"
     );
     Ok(())
+}
+
+fn write_owner(image: &Path) -> Result<()> {
+    let mut owner = tempfile::NamedTempFile::new_in(image.parent().context("Missing parent")?)?;
+    owner.write_all(OWNER)?;
+    owner.as_file().sync_all()?;
+    owner.persist(marker(image))?;
+    Ok(())
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+fn stage_copy(
+    source: &Path,
+    image: &Path,
+    metadata: &fs::Metadata,
+    permissions: fs::Permissions,
+) -> Result<tempfile::NamedTempFile> {
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let mut staged = tempfile::NamedTempFile::new_in(image.parent().context("Missing parent")?)?;
+    io::copy(&mut input, staged.as_file_mut())?;
+    staged.as_file().set_permissions(permissions)?;
+    staged.as_file().sync_all()?;
+    let after = regular(source)?;
+    ensure!(
+        same_file(&input.metadata()?, metadata)
+            && same_file(&after, metadata)
+            && identity(&after) == identity(metadata),
+        "AppImage source changed while copying"
+    );
+    Ok(staged)
 }
 
 /// A previous self-install can already have duplicated a manager's image.
@@ -197,16 +237,29 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         .write(true)
         .open(image.with_file_name(".install-lock"))?;
     lock.lock()?;
-    // A foreign command (a hand-written wrapper, another package) is never
-    // replaced. It blocks installing other bytes, but not an ordinary launch
-    // of the managed image itself: that launch still records its owner marker
-    // and build, or a delivered or self-updated build stays unknown (#3248).
-    let foreign_command =
-        command.symlink_metadata().is_ok() && !fs::read_link(&command).is_ok_and(|p| p == image);
+    let old = default_image(home);
+    let linked = fs::read_link(&command).ok();
+    // A dangling legacy link is recoverable when both ownership markers and
+    // the active image survived an interrupted migration. A symlink or other
+    // foreign file at the old image path never proves ownership.
+    let retired = old != image && missing(&old) && regular(&image).is_ok() && owned(&image).is_ok();
+    let previous_command = linked.as_deref() == Some(old.as_path())
+        && owned(&old).is_ok()
+        && (regular(&old).is_ok() || retired);
+    let foreign_command = command.symlink_metadata().is_ok()
+        && linked.as_deref() != Some(image.as_path())
+        && !previous_command;
+    let already_running_managed =
+        source == image || regular(&image).is_ok_and(|current| same_file(&current, &metadata));
     ensure!(
-        !foreign_command || source == image,
+        !foreign_command || already_running_managed,
         "Refusing to replace unowned okilum command"
     );
+    let migrated = migrate_owned_default(&old, &image)?;
+    let running_managed = already_running_managed
+        || migrated
+            .as_ref()
+            .is_some_and(|old_metadata| same_file(old_metadata, &metadata));
     let legacy = home.join("Applications/Okilum.AppImage");
     // A new download can retire a previous install too. Do not infer ownership
     // from the filename alone: require our old launcher or the running image.
@@ -221,7 +274,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         regular(&image)?;
         // Running a manually downloaded image at the final path is an explicit
         // adoption; another source may only replace our marked installation.
-        if source != image || marker(&image).symlink_metadata().is_ok() {
+        if !running_managed || marker(&image).symlink_metadata().is_ok() {
             owned(&image)?;
         }
     }
@@ -230,7 +283,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     } else {
         None
     };
-    let mut replace = source != image && current.is_none_or(|installed| build > installed);
+    let mut replace = !running_managed && current.is_none_or(|installed| build > installed);
     // Exclude the self-updater: from download through the apply helper it
     // holds this lock, and the installed bytes may be newer than the record.
     let _update = if replace && image.symlink_metadata().is_ok() {
@@ -248,45 +301,42 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     // removing the image the user just launched. A noexec home accepts the
     // copy and the mode bits, then exec returns EACCES. Leave every previous
     // entry point in place and keep running `source`.
-    if source != image && handoff_exec_denied(&image, replace)? {
+    if !running_managed && handoff_exec_denied(&image, replace)? {
         anyhow::bail!(
             "Installed AppImage cannot be executed (EACCES); leaving the current image and its launchers unchanged"
         );
     }
     if replace {
-        let mut input = fs::File::open(source)?;
-        let mut staged = tempfile::NamedTempFile::new_in(image.parent().unwrap())?;
-        std::io::copy(&mut input, staged.as_file_mut())?;
-        staged
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        staged.as_file().sync_all()?;
-        let after = regular(source)?;
-        ensure!(
-            after.ino() == metadata.ino()
-                && after.dev() == metadata.dev()
-                && after.len() == metadata.len()
-                && after.mtime() == metadata.mtime()
-                && after.mtime_nsec() == metadata.mtime_nsec(),
-            "AppImage source changed while copying"
-        );
-        staged.persist(&image)?;
+        stage_copy(source, &image, &metadata, fs::Permissions::from_mode(0o755))?
+            .persist(&image)?;
     }
     // Ownership is explicit, independent of the changing update payload hash.
-    let mut owner = tempfile::NamedTempFile::new_in(image.parent().unwrap())?;
-    owner.write_all(OWNER)?;
-    owner.as_file().sync_all()?;
-    owner.persist(marker(&image))?;
-    if replace || source == image {
+    write_owner(&image)?;
+    if replace || running_managed {
         write_build(&image, build, &image)?;
     }
     fs::File::open(image.parent().unwrap())?.sync_all()?;
-    if command.symlink_metadata().is_err() {
+    if missing(&command) {
         std::os::unix::fs::symlink(&image, &command)?;
+    } else if previous_command && linked.as_deref() != Some(image.as_path()) {
+        let staged = tempfile::tempdir_in(command.parent().unwrap())?;
+        let replacement = staged.path().join("okilum");
+        std::os::unix::fs::symlink(&image, &replacement)?;
+        ensure!(
+            fs::read_link(&command)? == old,
+            "The okilum command changed during installation"
+        );
+        fs::rename(replacement, &command)?;
     }
     // Publish both the launcher and folder action before removing their old
     // executable. A failed refresh leaves the legacy installation launchable.
     crate::desktop::install(home, &image)?;
+    if (migrated.is_some() || (retired && previous_command)) && owned(&old).is_ok() {
+        if regular(&build_record(&old)).is_ok() {
+            fs::remove_file(build_record(&old))?;
+        }
+        fs::remove_file(marker(&old))?;
+    }
     if let Some(before) = legacy_metadata {
         let current = regular(&legacy)?;
         ensure!(
@@ -405,6 +455,60 @@ pub fn remove(home: &Path) -> Result<()> {
     Ok(())
 }
 
+fn missing(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Move an owned install when the active data root is elsewhere. The caller
+/// holds the active install lock; the old updater must also be idle.
+fn migrate_owned_default(old: &Path, image: &Path) -> Result<Option<fs::Metadata>> {
+    if !missing(image) || regular(old).is_err() || owned(old).is_err() {
+        return Ok(None);
+    }
+    let _update = crate::update_lock(old)?;
+    let metadata = regular(old)?;
+    owned(old)?;
+    if handoff_exec_denied(image, false)? || metadata.mode() & 0o111 == 0 {
+        anyhow::bail!("Cannot execute the migrated AppImage; leaving the legacy install in place");
+    }
+    if missing(&marker(image)) {
+        write_owner(image)?;
+    } else {
+        owned(image)?;
+    }
+    // Keep the old ownership marker until the new launchers have been
+    // published, so an interrupted move can still repair the old command.
+    relocate_image(old, image, &metadata, |from, to| fs::rename(from, to))?;
+    Ok(Some(metadata))
+}
+
+fn relocate_image(
+    from: &Path,
+    to: &Path,
+    metadata: &fs::Metadata,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
+    let build = recorded_build(from);
+    if let Some(build) = build {
+        write_build(to, build, from)?;
+    }
+    match rename(from, to) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            let staged = stage_copy(from, to, metadata, metadata.permissions())?;
+            if let Some(build) = build {
+                write_build(to, build, staged.path())?;
+            }
+            staged.persist_noclobber(to)?;
+            fs::File::open(to.parent().context("Missing parent")?)?.sync_all()?;
+            fs::remove_file(from)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,7 +608,8 @@ mod tests {
             }
             crate::desktop::install(home.path(), &legacy).unwrap();
             let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
-            assert!(fs::read_to_string(&desktop)
+            let launch = crate::desktop::launcher(home.path()).unwrap();
+            assert!(fs::read_to_string(&launch)
                 .unwrap()
                 .contains("Applications/"));
             let image = install(home.path(), &legacy, 7547).unwrap();
@@ -517,10 +622,13 @@ mod tests {
             let entry = fs::read_to_string(&desktop).unwrap();
             assert!(!entry.contains("Applications/"));
             assert_eq!(
-                entry.matches(&image.to_string_lossy().to_string()).count(),
+                entry.matches(&launch.to_string_lossy().to_string()).count(),
                 3
             );
             assert!(entry.contains("--vault %f"));
+            assert!(fs::read_to_string(&launch)
+                .unwrap()
+                .contains("Okilum.AppImage"));
             assert!(!legacy.exists());
             assert_eq!(legacy.parent().unwrap().exists(), other_file);
             crate::desktop::remove(home.path()).unwrap();
@@ -602,10 +710,14 @@ mod tests {
         let image = install(home.path(), &legacy, 7464).unwrap();
         crate::desktop::install(home.path(), &image).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
+        let launch = crate::desktop::launcher(home.path()).unwrap();
         let entry = fs::read_to_string(&desktop).unwrap();
-        assert!(entry.matches(&image.to_string_lossy().to_string()).count() == 3);
-        assert!(entry.contains("--vault %f"));
+        assert!(entry.matches(&launch.to_string_lossy().to_string()).count() == 3);
+        assert!(entry.contains("--vault %f") && entry.contains("--single-file %f"));
         assert!(!entry.contains("Applications/"));
+        assert!(fs::read_to_string(&launch)
+            .unwrap()
+            .contains(&image.to_string_lossy().to_string()));
         assert!(!legacy.exists());
         assert_eq!(fs::read(&image).unwrap(), b"old");
         let update = home.path().join("new.AppImage");
@@ -780,7 +892,10 @@ mod tests {
         crate::desktop::install(home.path(), &legacy).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
         let desktop_before = fs::read(&desktop).unwrap();
-        assert!(String::from_utf8_lossy(&desktop_before).contains("Applications/"));
+        let launch = crate::desktop::launcher(home.path()).unwrap();
+        assert!(fs::read_to_string(&launch)
+            .unwrap()
+            .contains("Applications/"));
         let (image, command) = paths(home.path()).unwrap();
         let error = install(home.path(), &legacy, 7547).unwrap_err();
         assert!(
@@ -944,5 +1059,132 @@ mod tests {
         prepared.finish().unwrap();
         assert!(!desktop.exists() && !icon.exists() && !command.exists() && !image.exists());
         assert!(download.exists());
+    }
+
+    #[test]
+    fn manager_entry_under_xdg_data_home_does_not_copy_the_image() {
+        const NAME: &str =
+            "installation::tests::manager_entry_under_xdg_data_home_does_not_copy_the_image";
+        if std::env::var_os("OKILUM_XDG_TEST_CASE").is_none() {
+            let sandbox = tempfile::tempdir().unwrap();
+            crate::xdg::in_test_process(
+                NAME,
+                "manager",
+                &sandbox.path().join("home"),
+                &sandbox.path().join("xdg"),
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let data = crate::xdg::data_home(&home);
+        let source = home.join("Gear/Okilum.AppImage");
+        executable(&source, b"manager");
+        let applications = data.join("applications");
+        fs::create_dir_all(&applications).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Okilum\nExec=env '{}' %u\nTryExec={}\nX-AppImage-Name=Okilum\n",
+            source.display(),
+            source.display()
+        );
+        let shortcut = applications.join("gearlever_okilum.desktop");
+        fs::write(&shortcut, &entry).unwrap();
+        let (image, command) = paths(&home).unwrap();
+        assert_eq!(install(&home, &source, 100).unwrap(), source);
+        assert!(!image.exists() && !command.exists());
+        assert_eq!(fs::read_to_string(shortcut).unwrap(), entry);
+    }
+
+    #[test]
+    fn cross_filesystem_migration_preserves_mode_build_and_source_on_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let old = default_image(home.path());
+        let image = home.path().join("xdg/okilum/Okilum.AppImage");
+        executable(&old, b"previous");
+        write_build(&old, 11, &old).unwrap();
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+
+        let cross_device = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(libc::EXDEV));
+        let metadata = regular(&old).unwrap();
+        fs::create_dir(&image).unwrap();
+        assert!(relocate_image(&old, &image, &metadata, cross_device).is_err());
+        assert!(image.is_dir());
+        assert_eq!(fs::read(&old).unwrap(), b"previous");
+        assert_eq!(recorded_build(&old), Some(11));
+
+        fs::remove_dir(&image).unwrap();
+        relocate_image(&old, &image, &metadata, cross_device).unwrap();
+        assert!(!old.exists());
+        assert_eq!(fs::read(&image).unwrap(), b"previous");
+        assert_eq!(regular(&image).unwrap().mode() & 0o777, 0o755);
+        assert_eq!(recorded_build(&image), Some(11));
+    }
+
+    #[test]
+    fn owned_default_install_moves_to_xdg_data_home_and_foreign_bytes_stay() {
+        const NAME: &str = "installation::tests::owned_default_install_moves_to_xdg_data_home_and_foreign_bytes_stay";
+        let Ok(case) = std::env::var("OKILUM_XDG_TEST_CASE") else {
+            for case in [
+                "running-legacy",
+                "older-download",
+                "stale-command",
+                "foreign",
+                "foreign-link",
+            ] {
+                let sandbox = tempfile::tempdir().unwrap();
+                crate::xdg::in_test_process(
+                    NAME,
+                    case,
+                    &sandbox.path().join("home"),
+                    &sandbox.path().join("xdg"),
+                );
+            }
+            return;
+        };
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let old = default_image(&home);
+        let (image, command) = paths(&home).unwrap();
+        assert_ne!(image, old);
+        let download = home.join("download.AppImage");
+        executable(&download, b"download");
+        executable(&old, b"previous");
+
+        if case == "foreign" {
+            assert_eq!(install(&home, &download, 10).unwrap(), image);
+            assert_eq!(fs::read(&old).unwrap(), b"previous");
+            return;
+        }
+
+        fs::write(marker(&old), OWNER).unwrap();
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&old, &command).unwrap();
+        let (source, expected_build) = match case.as_str() {
+            "older-download" => {
+                write_build(&old, 11, &old).unwrap();
+                (&download, 11)
+            }
+            "running-legacy" => (&old, 10), // Installed before build records.
+            "stale-command" => {
+                fs::remove_file(&old).unwrap();
+                executable(&image, b"previous");
+                fs::write(marker(&image), OWNER).unwrap();
+                (&image, 10)
+            }
+            "foreign-link" => {
+                fs::remove_file(&old).unwrap();
+                std::os::unix::fs::symlink(&download, &old).unwrap();
+                assert!(install(&home, &download, 10).is_err());
+                assert!(!image.exists());
+                assert_eq!(fs::read_link(&command).unwrap(), old);
+                assert_eq!(fs::read_link(&old).unwrap(), download);
+                return;
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(install(&home, source, 10).unwrap(), image);
+        assert_eq!(fs::read(&image).unwrap(), b"previous");
+        assert_eq!(recorded_build(&image), Some(expected_build));
+        assert!(!old.exists());
+        assert_eq!(fs::read_link(&command).unwrap(), image);
+        assert!(crate::desktop::paths(&home).unwrap().0.is_file());
     }
 }
