@@ -251,17 +251,13 @@ pub(crate) fn install_kind() -> String {
         if let Some(image) = std::env::var_os("APPIMAGE") {
             return format!("AppImage ({:?})", std::path::PathBuf::from(image));
         }
-        use crate::updater::linux_repo::{current, Source};
-        let exe = std::env::current_exe().ok();
-        if exe.as_deref() != Some(std::path::Path::new("/usr/bin/okilum")) {
-            return "standalone binary".into();
-        }
-        match current() {
-            Source::Beta => "pacman okilum-beta".into(),
-            Source::Stable => "pacman okilum-stable".into(),
-            Source::Both => "pacman okilum-beta and okilum-stable".into(),
-            Source::Unknown => "pacman package".into(),
-        }
+        use crate::updater::linux_repo::{current, run};
+        static KIND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        KIND.get_or_init(|| {
+            let exe = std::env::current_exe().ok();
+            linux_install_kind(exe.as_deref(), &run, current).into_owned()
+        })
+        .clone()
     }
     #[cfg(target_os = "macos")]
     {
@@ -283,6 +279,96 @@ pub(crate) fn install_kind() -> String {
     }
 }
 
+/// Who owns the running executable, asked of the package managers
+/// themselves (#3331) rather than inferred from its path.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+enum Owner {
+    Pacman(String),
+    Deb(String),
+    Rpm(String),
+    /// Every package manager present said it does not own the file.
+    NotOwned,
+    /// A query timed out or could not be read; nothing is established.
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn owner(exe: &std::path::Path, run: crate::updater::linux_repo::Runner) -> Owner {
+    use crate::updater::linux_repo::Run;
+    use std::ffi::OsStr;
+    let exe = exe.as_os_str();
+    let queries: [(&str, Vec<&OsStr>, fn(String) -> Owner); 3] = [
+        ("pacman", vec![OsStr::new("-Qqo"), exe], Owner::Pacman),
+        ("dpkg-query", vec![OsStr::new("-S"), exe], Owner::Deb),
+        (
+            "rpm",
+            vec![
+                OsStr::new("-qf"),
+                OsStr::new("--qf"),
+                OsStr::new("%{NAME}\\n"),
+                exe,
+            ],
+            Owner::Rpm,
+        ),
+    ];
+    let mut unknown = false;
+    for (program, args, owned) in queries {
+        match run(program, &args) {
+            Run::Success(out) => {
+                // dpkg-query -S prints `package: /path`; the others the name.
+                let name = out.lines().next().unwrap_or("");
+                let name = name.split(':').next().unwrap_or("").trim();
+                if name.is_empty() {
+                    unknown = true;
+                } else {
+                    return owned(name.to_owned());
+                }
+            }
+            Run::Failure | Run::Missing => {}
+            Run::NoAnswer => unknown = true,
+        }
+    }
+    if unknown {
+        Owner::Unknown
+    } else {
+        Owner::NotOwned
+    }
+}
+
+/// Linux install kind outside an AppImage: the owning package, with the
+/// pacman repository only when the configuration names one.
+#[cfg(any(target_os = "linux", test))]
+fn linux_install_kind(
+    exe: Option<&std::path::Path>,
+    run: crate::updater::linux_repo::Runner,
+    repo: impl FnOnce() -> crate::updater::linux_repo::Source,
+) -> std::borrow::Cow<'static, str> {
+    use crate::updater::linux_repo::Source;
+    let Some(exe) = exe else {
+        return "binary (package owner not determined)".into();
+    };
+    match owner(exe, run) {
+        Owner::Pacman(name) => {
+            let kind = match repo() {
+                Source::Beta => "pacman okilum-beta",
+                Source::Stable => "pacman okilum-stable",
+                Source::Both => "pacman okilum-beta and okilum-stable",
+                Source::Unknown => "pacman package",
+            };
+            if name == "okilum" {
+                kind.into()
+            } else {
+                format!("{kind} {name}").into()
+            }
+        }
+        Owner::Deb(name) => format!("deb package {name}").into(),
+        Owner::Rpm(name) => format!("rpm package {name}").into(),
+        Owner::NotOwned => "standalone binary".into(),
+        Owner::Unknown => "binary (package owner not determined)".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +384,89 @@ mod tests {
         }
         assert!(line.contains(arch()), "{line}");
         assert!(platform().ends_with(arch()));
+    }
+
+    /// #3331: ownership comes from the package manager, not the path.
+    #[test]
+    fn issue3331_install_kind_from_package_ownership() {
+        use crate::updater::linux_repo::{Run, Source};
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let pacman_owns = |program: &str, args: &[&OsStr]| match program {
+            "pacman" if args.last() == Some(&OsStr::new("/opt/okilum/okilum")) => {
+                Run::Success("okilum\n".into())
+            }
+            "pacman" => Run::Failure,
+            _ => Run::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/opt/okilum/okilum")), &pacman_owns, || {
+                Source::Beta
+            }),
+            "pacman okilum-beta",
+            "a package-owned binary outside /usr/bin is not standalone"
+        );
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/opt/okilum/okilum")), &pacman_owns, || {
+                Source::Unknown
+            }),
+            "pacman package",
+            "no configured repository: only the package is said"
+        );
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/home/u/okilum")), &pacman_owns, || {
+                panic!("an unowned binary does not read the repository")
+            }),
+            "standalone binary",
+            "control: pacman ran and does not own it"
+        );
+        let deb = |program: &str, _: &[&OsStr]| match program {
+            "dpkg-query" => Run::Success("okilum: /usr/bin/okilum\n".into()),
+            _ => Run::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &deb, || Source::Unknown),
+            "deb package okilum"
+        );
+        let rpm = |program: &str, _: &[&OsStr]| match program {
+            "rpm" => Run::Success("okilum\n".into()),
+            "pacman" | "dpkg-query" => Run::Failure,
+            _ => Run::Missing,
+        };
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &rpm, || Source::Unknown),
+            "rpm package okilum"
+        );
+        let git = |_: &str, _: &[&OsStr]| Run::Success("okilum-git\n".into());
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &git, || Source::Stable),
+            "pacman okilum-stable okilum-git"
+        );
+    }
+
+    /// #3331: a timed-out query establishes nothing; /usr/bin/okilum alone is
+    /// not taken as proof of a pacman package, nor of a standalone binary.
+    #[test]
+    fn issue3331_unanswered_ownership_is_not_guessed() {
+        use crate::updater::linux_repo::{Run, Source};
+        use std::ffi::OsStr;
+        use std::path::Path;
+        let stuck = |program: &str, _: &[&OsStr]| match program {
+            "pacman" => Run::NoAnswer,
+            _ => Run::Missing,
+        };
+        let kind = linux_install_kind(Some(Path::new("/usr/bin/okilum")), &stuck, || Source::Beta);
+        assert_eq!(kind, "binary (package owner not determined)");
+        assert_eq!(
+            linux_install_kind(None, &stuck, || Source::Beta),
+            "binary (package owner not determined)"
+        );
+        let none = |_: &str, _: &[&OsStr]| Run::Missing;
+        assert_eq!(
+            linux_install_kind(Some(Path::new("/usr/bin/okilum")), &none, || Source::Beta),
+            "standalone binary",
+            "no package manager on the system owns it"
+        );
     }
 
     #[test]
