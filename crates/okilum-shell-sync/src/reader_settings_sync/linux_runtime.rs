@@ -23,6 +23,7 @@ pub(super) enum Availability {
     Selectable,
     /// Saved `config.xml` path no longer matches this device.
     Moved,
+    Unavailable,
     Unsupported {
         version: String,
     },
@@ -124,16 +125,6 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
     } else {
         None
     };
-    if selected.is_none()
-        && inventory
-            .unavailable
-            .iter()
-            .any(|path| paths_match(path, &managed))
-        && managed_installed(state)?
-    {
-        daemon::managed_identity(managed.parent().unwrap().parent().unwrap())?;
-        anyhow::bail!("Selected Sync connection is unavailable");
-    }
     let mut choices = inventory
         .candidates
         .iter()
@@ -165,6 +156,26 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
             },
         }))
         .collect::<Vec<_>>();
+    if inventory
+        .unavailable
+        .iter()
+        .any(|path| paths_match(path, &managed))
+        && !choices
+            .iter()
+            .any(|choice| paths_match(&choice.identity.config_file, &managed))
+        && managed_installed(state)?
+    {
+        choices.push(Choice {
+            identity: daemon::managed_prepared_identity(
+                managed.parent().unwrap().parent().unwrap(),
+            )?,
+            folders: 0,
+            managed: true,
+            selected: false,
+            network: None,
+            availability: Availability::Unavailable,
+        });
+    }
     let chosen = if let Some(selected) = selected {
         let selectable = choices.iter().position(|choice| {
             choice.identity == selected && choice.availability == Availability::Selectable
@@ -245,6 +256,14 @@ pub(super) fn connection_error(runtime: &Runtime) -> Option<String> {
                 .into(),
         );
     }
+    if !selectable
+        && runtime
+            .choices
+            .iter()
+            .any(|choice| choice.managed && choice.availability == Availability::Unavailable)
+    {
+        return Some(UNREACHABLE_MANAGED.into());
+    }
     if runtime.inventory.candidates.is_empty()
         && runtime.inventory.incompatible.is_empty()
         && runtime.inventory.unavailable.is_empty()
@@ -263,7 +282,26 @@ pub(super) fn select(
     snapshot: &Snapshot,
     controller: &Controller,
 ) -> anyhow::Result<()> {
-    let selected = runtime.inventory.select(path)?;
+    // The locally verified managed runtime may be stopped. Let the user
+    // select another connection, while keeping the full inventory (including
+    // the stopped runtime) for folder overlap and enrollment checks.
+    ensure!(
+        runtime.inventory.unavailable.iter().all(|path| {
+            runtime.choices.iter().any(|choice| {
+                choice.managed
+                    && choice.availability == Availability::Unavailable
+                    && paths_match(path, &choice.identity.config_file)
+            })
+        }),
+        "resolve unavailable Syncthing configurations before enrollment"
+    );
+    let path = path.canonicalize()?;
+    let selected = runtime
+        .inventory
+        .candidates
+        .iter()
+        .find(|candidate| candidate.identity.config_file == path)
+        .context("explicit daemon selection required")?;
     ensure!(
         daemon::compatible_external_version(&selected.version),
         "unsupported Syncthing version"
@@ -714,7 +752,7 @@ mod guided_tests {
             managed: true,
             selected: false,
             network: None,
-            availability: Availability::Moved,
+            availability: Availability::Unavailable,
         };
         assert!(
             offer_managed_update(std::slice::from_ref(&down)),
@@ -828,7 +866,15 @@ mod moved_config_tests {
             fs::write(home.join("cert.pem"), b"synthetic certificate")?;
             let stop = Arc::new(AtomicBool::new(false));
             let stopping = stop.clone();
-            let body = json!({"folders":[{"id":"notes","path":vault}]}).to_string();
+            let body = json!({
+                "folders": [{"id": "notes", "path": vault}],
+                "options": {
+                    "globalAnnounceEnabled": false,
+                    "relaysEnabled": false,
+                    "natEnabled": false,
+                },
+            })
+            .to_string();
             let server = thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while !stopping.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
@@ -866,6 +912,10 @@ mod moved_config_tests {
                             json!({"version": version}).to_string()
                         }
                         "GET /rest/system/status HTTP/1.1" => json!({"myID":DEVICE}).to_string(),
+                        "GET /rest/system/connections HTTP/1.1" => {
+                            json!({"connections": {}}).to_string()
+                        }
+                        "GET /rest/stats/device HTTP/1.1" => "{}".into(),
                         "GET /rest/config HTTP/1.1" => body.clone(),
                         _ => panic!("unexpected REST call: {request}"),
                     };
@@ -1251,12 +1301,22 @@ mod moved_config_tests {
         let fixture = Rest::start_at(home.clone(), base.join("Notes"), "v2.1.6")?;
         let identity = fixture.identity()?;
         let rest_address = fixture.address;
+        let external =
+            Rest::start_at(base.join("external"), base.join("External Notes"), "v2.1.7")?;
         drop(fixture);
+        identity.verify_local()?;
+        let offline = identity
+            .connect()
+            .err()
+            .expect("managed REST must be stopped");
+        assert!(format!("{offline:#}").contains("Syncthing REST unavailable"));
 
         fs::write(home.join("key.pem"), b"synthetic key")?;
         fs::set_permissions(home.join("key.pem"), fs::Permissions::from_mode(0o600))?;
         let runtime_bin = managed.join("syncthing");
         fs::write(&runtime_bin, b"old-runtime")?;
+        // SHA-256 of the fixture executable above, representing the previously enrolled package.
+        let binary_hash = "d8994843c77be961f40bdb98ff3b41c15165405aa0097307f62b1ad806517c9f";
         fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o500))?;
         let request = daemon::Preparation {
             executable: runtime_bin,
@@ -1276,7 +1336,7 @@ mod moved_config_tests {
             serde_json::to_vec(&json!({
                 "request": request,
                 "binary_version": "v2.1.6",
-                "binary_hash": "0".repeat(64),
+                "binary_hash": binary_hash,
                 "identity": identity,
             }))?,
         )?;
@@ -1287,27 +1347,43 @@ mod moved_config_tests {
         assert!(!sync.join("runtime.json").exists());
         assert!(managed_installed(&state)?);
 
-        let err = inspect(&state, &[])
-            .err()
-            .expect("stopped installed managed runtime without runtime.json must trigger repair");
-        assert!(
-            offer_runtime_repair(&state, &err)?,
-            "unexpected error: {err:#}"
-        );
-        let op_err =
-            perform_with_locations(None, Operation::Read, &Epoch::default().ticket(), || {
-                Ok((state.clone(), vec![]))
-            })
-            .err()
-            .expect("Read must surface UnreachableManaged");
-        assert!(
-            op_err.is::<UnreachableManaged>(),
-            "unexpected Read error: {op_err:#}"
-        );
-        assert_eq!(
-            managed_repair(Some(&user_error(&op_err))),
-            Some(ManagedRepair::Reconcile)
-        );
+        let ticket = Epoch::default().ticket();
+        let locations = || Ok((state.clone(), vec![external.config.clone()]));
+        let both = perform_with_locations(None, Operation::Read, &ticket, locations)
+            .context("Read must publish a healthy external runtime beside a stopped managed one")?;
+        assert!(offer_managed_update(&both.runtimes));
+        assert!(both.runtimes.iter().any(|choice| {
+            choice.identity.config_file == external.config
+                && choice.availability == Availability::Selectable
+                && !choice.selected
+                && !choice.managed
+        }));
+
+        let stopped = perform_with_locations(
+            Some(both.controller.clone()),
+            Operation::Read,
+            &ticket,
+            || Ok((state.clone(), vec![])),
+        )?;
+        assert!(offer_managed_update(&stopped.runtimes));
+        assert!(!stopped
+            .runtimes
+            .iter()
+            .any(|choice| choice.availability == Availability::Selectable));
+
+        let selected = perform_with_locations(
+            Some(both.controller),
+            Operation::SelectConnection(external.config.clone()),
+            &ticket,
+            locations,
+        )?;
+        assert_eq!(saved_identity(&state)?, Some(external.identity()?));
+        assert!(selected
+            .runtimes
+            .iter()
+            .any(|choice| choice.selected && choice.identity.config_file == external.config));
+        assert!(offer_managed_update(&selected.runtimes));
+        fs::remove_file(selection_path(&state)?)?;
 
         fs::write(home.join("cert.pem"), b"tampered")?;
         let cert_err = inspect(&state, &[])

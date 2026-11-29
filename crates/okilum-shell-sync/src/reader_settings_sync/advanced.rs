@@ -23,6 +23,7 @@ impl SyncSettings {
                 });
                 let label = match &runtime.availability {
                     linux_runtime::Availability::Moved => "Saved connection moved",
+                    linux_runtime::Availability::Unavailable => "Unavailable",
                     linux_runtime::Availability::Unsupported { version } => {
                         let _ = version;
                         "Unsupported version"
@@ -38,7 +39,8 @@ impl SyncSettings {
                     linux_runtime::Availability::Unsupported { version } => Some(format!(
                         "Syncthing {version} cannot be selected. Check again after v2.1.6 or v2.1.7."
                     )),
-                    linux_runtime::Availability::Selectable => None,
+                    linux_runtime::Availability::Unavailable
+                    | linux_runtime::Availability::Selectable => None,
                 };
                 let selectable = runtime.availability == linux_runtime::Availability::Selectable;
                 content = content.child(

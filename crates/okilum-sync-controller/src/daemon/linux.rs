@@ -165,6 +165,13 @@ pub fn managed_identity(state: &Path) -> Result<DaemonIdentity> {
     Ok(saved.identity)
 }
 
+/// Identify a prepared runtime for display while its REST endpoint is unavailable.
+/// The receipt and local identity are checked, but this does not admit the binary
+/// for use. Reconciliation and live admission verify the executable separately.
+pub fn managed_prepared_identity(state: &Path) -> Result<DaemonIdentity> {
+    Ok(load_prepared(state)?.identity)
+}
+
 fn load_prepared(state: &Path) -> Result<Prepared> {
     let receipt = state.join("prepared.json");
     let saved: Prepared = serde_json::from_slice(&private::read(&receipt).with_context(|| {
