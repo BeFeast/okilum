@@ -190,6 +190,28 @@ read_apply_state_sh() {
     is_uint "$as_pid" && is_uint "$as_start" || return 1
     return 0
 }
+recovery_notice_sh() {
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    if command -v notify-send >/dev/null 2>&1 &&
+        notify-send "Okilum update recovery" "$1"; then
+        return 0
+    fi
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --warning --title="Okilum update recovery" --text="$1"
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "Okilum update recovery" --sorry "$1"
+    fi
+}
+restore_previous_build_record_sh() {
+    test "${2##*/}" = Okilum.AppImage || return 0
+    is_owned_regular_0600 "$1/previous-build-record" || return 0
+    # The verified backup is the original inode, so its saved identity is
+    # valid again as soon as the backup has been renamed to the target.
+    _br_parent=${2%/*}
+    mv -fT -- "$1/previous-build-record" "$_br_parent/.appimage-build" &&
+        sync -- "$_br_parent" ||
+        printf '%s\n' 'Could not restore the previous AppImage build record' >&2
+}
 offer_live_recovery_sh() {
     _ol_target=$1; _ol_stage=$2; _ol_pid=$3
     case $_ol_target in
@@ -292,6 +314,8 @@ pub enum RecoveryOutcome {
         timed_out: bool,
     },
     HelperActive,
+    HelperStarting,
+    Unverified,
 }
 
 pub enum EnterManaged {
@@ -405,7 +429,6 @@ if [ "$restore" = 1 ]; then
         if [ "$_dd" = 0 ] && [ "$arg" = "--" ]; then
             _dd=1
         elif [ "$_dd" = 0 ] && [ "$arg" = "{RESTORE_FLAG}" ]; then
-            restore=2
             continue
         fi
         set -- "$@" "$arg"
@@ -435,84 +458,68 @@ commit_confirmed() {{
     rm -f -- "$state"
     sync -- "$_cc_stage" "$parent"
 }}
+launch_unverified() {{
+    _uv_message="Okilum could not verify the interrupted update ($1). The installed AppImage and any backup were left in place. Starting the installed version."
+    shift
+    printf '%s\n' "$_uv_message" >&2
+    recovery_notice_sh "$_uv_message" </dev/null >/dev/null 2>&1 9>&- &
+    if rm -f -- "$state"; then
+        sync -- "$parent" || :
+    fi
+    exec 9>&-
+    exec "$target" "$@"
+}}
+verify_restore_files() {{
+    verification_error="missing or unsafe AppImage file"
+    is_owned_regular_file "$target" && is_owned_regular_file "$stage/previous.AppImage" || return 1
+    verification_error="installed AppImage changed outside the updater"
+    _cur_sha=$(sha256sum < "$target") && test "${{_cur_sha%% *}}" = "$as_new_sha" || return 1
+    verification_error="previous AppImage checksum mismatch"
+    _prev_sha=$(sha256sum < "$stage/previous.AppImage") && test "${{_prev_sha%% *}}" = "$as_old_sha"
+}}
 if test -e "$state" || test -L "$state"; then
-    if ! read_apply_state_sh "$state"; then
-        printf '%s\n' "Refusing unsafe AppImage apply state: $state" >&2
-        exit 1
-    fi
-    stage="$parent/$as_stage"
-    if ! is_bound_stage "$stage" "$target_name"; then
-        printf '%s\n' "Refusing unsafe AppImage update stage: $stage" >&2
-        exit 1
-    fi
-    if test -f "$stage/started" || test -f "$stage/completed"; then
-        if open_lock "$lock"; then
-            exec 9<"$lock"
-            if flock -x -n 9 2>/dev/null; then
-                commit_confirmed "$stage"
-            fi
-            exec 9>&-
-        fi
-        exec "$target" "$@"
-    fi
-    if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
-        chosen_live_probe=$as_pid:$as_start
-        if test "$restore" = 0; then
-            if ! offer_live_recovery_sh "$target" "$stage" "$as_pid"; then
-                exit 1
-            fi
-        fi
-    fi
-    chosen_stage=$as_stage
     if ! open_lock "$lock"; then
         printf '%s\n' "Refusing unsafe AppImage update lock: $lock" >&2
         exit 1
     fi
     exec 9<"$lock"
-    if ! flock -x -w 15 9; then
-        exec 9>&-
-        printf '%s\n' "Another AppImage update operation is active" >&2
+    if ! flock -x -n 9; then
+        # A healthy helper owns the transaction. Launch only if it is already
+        # confirmed or the original image is still at the target.
+        if ! test -e "$state" && ! test -L "$state"; then
+            exec 9>&-
+            exec "$target" "$@"
+        fi
+        if read_apply_state_sh "$state"; then
+            stage="$parent/$as_stage"
+            if is_bound_stage "$stage" "$target_name" &&
+                {{ test -f "$stage/started" || test -f "$stage/completed" ||
+                   {{ test ! -L "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; }}; }}; then
+                exec 9>&-
+                exec "$target" "$@"
+            fi
+        fi
+        message="The AppImage update is still starting"
+        printf '%s\n' "$message" >&2
+        recovery_notice_sh "$message" </dev/null >/dev/null 2>&1 9>&- &
         exit 1
     fi
-    if test ! -e "$state" && test ! -L "$state"; then
+    if ! test -e "$state" && ! test -L "$state"; then
         exec 9>&-
         exec "$target" "$@"
     fi
     if ! read_apply_state_sh "$state"; then
-        exec 9>&-
         printf '%s\n' "Refusing unsafe AppImage apply state: $state" >&2
-        exit 1
-    fi
-    if test "$as_stage" != "$chosen_stage"; then
-        printf '%s\n' "Another AppImage update replaced this transaction" >&2
         exit 1
     fi
     stage="$parent/$as_stage"
     if ! is_bound_stage "$stage" "$target_name"; then
-        exec 9>&-
-        printf '%s\n' "Refusing unsafe AppImage update stage: $stage" >&2
-        exit 1
+        launch_unverified "missing or unsafe update stage" "$@"
     fi
     if test -f "$stage/started" || test -f "$stage/completed"; then
         commit_confirmed "$stage"
         exec 9>&-
         exec "$target" "$@"
-    fi
-    if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
-        if test "$restore" = 0 && test "${{chosen_live_probe:-}}" != "$as_pid:$as_start"; then
-            printf '%s\n' "The AppImage update is still starting" >&2
-            exit 1
-        fi
-        stop_probe_tree "$as_pid" "$as_start"
-        if child_alive "$as_pid" "$as_start"; then
-            printf '%s\n' "Could not stop the pending AppImage update" >&2
-            exit 1
-        fi
-        if test -f "$stage/started"; then
-            commit_confirmed "$stage"
-            exec 9>&-
-            exec "$target" "$@"
-        fi
     fi
     if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
@@ -522,31 +529,43 @@ if test -e "$state" || test -L "$state"; then
         exec 9>&-
         exec "$target" "$@"
     fi
-    _cur_sha=$(sha256sum < "$target"); _cur_sha=${{_cur_sha%% *}}
-    if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" && test "$_cur_sha" = "$as_old_sha"; then
+    if ! is_owned_regular_file "$target"; then
+        launch_unverified "unsafe installed file" "$@"
+    fi
+    if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" &&
+        _cur_sha=$(sha256sum < "$target") && test "${{_cur_sha%% *}}" = "$as_old_sha"; then
         rm -f -- "$state"
         sync -- "$parent"
         exec 9>&-
         exec "$target" "$@"
     fi
-    if ! is_owned_regular_file "$target" || ! is_owned_regular_file "$stage/previous.AppImage"; then
-        exec 9>&-
-        printf '%s\n' "Refusing AppImage recovery on unsafe or linked file" >&2
-        exit 1
+    if ! verify_restore_files; then
+        launch_unverified "$verification_error" "$@"
     fi
-    if test "$_cur_sha" != "$as_new_sha"; then
-        exec 9>&-
-        printf '%s\n' "AppImage changed outside updater; leaving installed file unchanged" >&2
-        exit 1
-    fi
-    _prev_sha=$(sha256sum < "$stage/previous.AppImage"); _prev_sha=${{_prev_sha%% *}}
-    if test "$_prev_sha" != "$as_old_sha"; then
-        exec 9>&-
-        printf '%s\n' "Previous AppImage backup checksum mismatch; leaving installed file unchanged" >&2
-        exit 1
+    if test "$as_pid" != 0 && child_alive "$as_pid" "$as_start"; then
+        if test "$restore" = 0 && ! offer_live_recovery_sh "$target" "$stage" "$as_pid"; then
+            exit 1
+        fi
+        if ! test -f "$stage/started"; then
+            stop_probe_tree "$as_pid" "$as_start"
+        fi
+        if test -f "$stage/started"; then
+            commit_confirmed "$stage"
+            exec 9>&-
+            exec "$target" "$@"
+        fi
+        if child_alive "$as_pid" "$as_start"; then
+            printf '%s\n' "Could not stop the pending AppImage update" >&2
+            exit 1
+        fi
+        # A user may have changed either file while the dialog was open.
+        if ! verify_restore_files; then
+            launch_unverified "$verification_error" "$@"
+        fi
     fi
     mv -f -- "$stage/previous.AppImage" "$target"
     sync -- "$target" "$parent"
+    restore_previous_build_record_sh "$stage" "$target"
     rm -f -- "$state"
     sync -- "$parent"
     if test ! -L "$stage/apply.log" && test -w "$stage"; then
@@ -873,13 +892,7 @@ fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
     }
 }
 
-fn restore_verified(
-    target: &Path,
-    parent: &Path,
-    stage: &Path,
-    expected_new_sha: Option<&str>,
-    expected_old_sha: Option<&str>,
-) -> Result<()> {
+fn verify_restore(target: &Path, stage: &Path, state: &ApplyState) -> Result<()> {
     let target_meta = fs::symlink_metadata(target)?;
     ensure!(
         target_meta.is_file()
@@ -897,18 +910,19 @@ fn restore_verified(
         "Refusing recovery from linked, symlinked, or foreign backup: {}",
         previous.display()
     );
-    if let Some(new_sha) = expected_new_sha {
-        ensure!(
-            crate::sha(target)? == new_sha,
-            "AppImage changed outside updater; leaving installed file unchanged"
-        );
-    }
-    if let Some(old_sha) = expected_old_sha {
-        ensure!(
-            crate::sha(&previous)? == old_sha,
-            "Previous AppImage backup checksum mismatch; leaving installed file unchanged"
-        );
-    }
+    ensure!(
+        crate::sha(target)? == state.new_sha256,
+        "installed AppImage changed outside the updater"
+    );
+    ensure!(
+        crate::sha(&previous)? == state.old_sha256,
+        "previous AppImage checksum mismatch"
+    );
+    Ok(())
+}
+
+fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
+    let previous = stage.join("previous.AppImage");
     fs::rename(&previous, target)?;
     File::open(target)?.sync_all()?;
     File::open(parent)?.sync_all()?;
@@ -957,6 +971,42 @@ fn recover_pre_rename_link(target: &Path, parent: &Path, stage: &Path) -> Result
     Ok(false)
 }
 
+/// Clear only the validated recovery record. The user may still need the
+/// backup, or may already have put a working image at the target.
+fn discard_unverified(target: &Path, state_path: &Path, error: anyhow::Error) -> RecoveryOutcome {
+    let message = format!(
+        "Okilum could not verify the interrupted update for {} ({error:#}). The installed AppImage and any backup were left in place.",
+        target.display()
+    );
+    eprintln!("{message}");
+    if let Err(error) = fs::remove_file(state_path)
+        .and_then(|_| File::open(state_path.parent().unwrap())?.sync_all())
+    {
+        eprintln!("Could not clear AppImage apply state: {error}");
+    }
+    recovery_notice(&message);
+    RecoveryOutcome::Unverified
+}
+
+fn recovery_notice(message: &str) {
+    if let Ok(mut child) = Command::new("/bin/sh")
+        .args([
+            "-c",
+            concat!(posix_recovery_helpers!(), "\nrecovery_notice_sh \"$1\""),
+            "okilum-recovery",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 pub(crate) fn recover_internal(
     target: &Path,
     kill_live_probe: bool,
@@ -964,90 +1014,91 @@ pub(crate) fn recover_internal(
 ) -> Result<RecoveryOutcome> {
     ensure!(target.is_absolute(), "APPIMAGE path must be absolute");
     let parent = target.parent().context("Missing AppImage parent")?;
-    let target_meta = fs::symlink_metadata(target)?;
-    ensure!(
-        target_meta.is_file() && target_meta.uid() == unsafe { libc::geteuid() },
-        "AppImage must be a regular file owned by you, without links"
-    );
     let state_path = apply_state_path(target)?;
     let initial_state = read_apply_state(&state_path)?;
-    if initial_state.is_none() && target_meta.nlink() == 1 {
+    let target_meta = fs::symlink_metadata(target)?;
+    let owned_target = target_meta.is_file() && target_meta.uid() == unsafe { libc::geteuid() };
+    if initial_state.is_none() && (!owned_target || target_meta.nlink() == 1) {
         return Ok(RecoveryOutcome::Ready);
     }
-    if let Some(ref state) = initial_state {
-        let stage = validate_stage_dir(target, &state.stage)?;
-        if !kill_live_probe
-            && !is_confirmed(&stage)
-            && state.probe_pid != 0
-            && state.probe_pid != std::process::id()
-            && process_alive(state.probe_pid, state.probe_start)
-        {
-            return Ok(RecoveryOutcome::ProbeStillRunning {
-                previous: stage.join("previous.AppImage"),
-                stage,
-                pid: state.probe_pid,
-                timed_out: state.phase == ApplyPhase::TimedOut,
-            });
-        }
-    }
+    ensure!(owned_target, "AppImage must be a regular file owned by you");
     let Some(_lock) = acquire_lock_wait(target, wait_for_lock)? else {
+        // Read again because a helper can publish state after our first read.
+        if let Some(state) = read_apply_state(&state_path)? {
+            if let Ok(stage) = validate_stage_dir(target, &state.stage) {
+                let linked_original = fs::symlink_metadata(stage.join("previous.AppImage"))
+                    .is_ok_and(|m| {
+                        m.is_file() && target_meta.dev() == m.dev() && target_meta.ino() == m.ino()
+                    });
+                if is_confirmed(&stage) || linked_original {
+                    return Ok(RecoveryOutcome::HelperActive);
+                }
+            }
+            return Ok(RecoveryOutcome::HelperStarting);
+        }
         return Ok(RecoveryOutcome::HelperActive);
     };
-    if target_meta.nlink() > 1 {
-        for stage in crate::owned_stages(target)? {
-            let _ = recover_pre_rename_link(target, parent, &stage)?;
-        }
-    }
-    let state = read_apply_state(&state_path)?;
-    if let Some(state) = state {
-        let stage = validate_stage_dir(target, &state.stage)?;
-        if is_confirmed(&stage) {
-            commit_and_clear_state(&stage, target, parent)?;
-            return Ok(RecoveryOutcome::Ready);
-        }
-        if recover_pre_rename_link(target, parent, &stage)? {
-            return Ok(RecoveryOutcome::Ready);
-        }
-        if !stage.join("previous.AppImage").exists() && crate::sha(target)? == state.old_sha256 {
-            remove_apply_state_for_stage(target, &stage)?;
-            return Ok(RecoveryOutcome::Ready);
-        }
-        if kill_live_probe
-            && state.probe_pid != 0
-            && initial_state.as_ref().is_some_and(|initial| {
-                initial.stage == state.stage
-                    && initial.probe_pid == state.probe_pid
-                    && initial.probe_start == state.probe_start
-            })
-        {
-            stop_probe_tree(state.probe_pid, state.probe_start);
-            if is_confirmed(&stage) {
-                commit_and_clear_state(&stage, target, parent)?;
-                return Ok(RecoveryOutcome::Ready);
+    let Some(state) = read_apply_state(&state_path)? else {
+        if target_meta.nlink() > 1 {
+            for stage in crate::owned_stages(target)? {
+                let _ = recover_pre_rename_link(target, parent, &stage)?;
             }
         }
-        if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
-            return Ok(RecoveryOutcome::ProbeStillRunning {
-                previous: stage.join("previous.AppImage"),
-                stage,
-                pid: state.probe_pid,
-                timed_out: state.phase == ApplyPhase::TimedOut,
-            });
-        }
-        restore_verified(
-            target,
-            parent,
-            &stage,
-            Some(&state.new_sha256),
-            Some(&state.old_sha256),
-        )?;
-        return Ok(RecoveryOutcome::RestoredPrevious { stage });
+        return Ok(RecoveryOutcome::Ready);
+    };
+    let stage = match validate_stage_dir(target, &state.stage) {
+        Ok(stage) => stage,
+        Err(error) => return Ok(discard_unverified(target, &state_path, error)),
+    };
+    if is_confirmed(&stage) {
+        commit_and_clear_state(&stage, target, parent)?;
+        return Ok(RecoveryOutcome::Ready);
     }
-    Ok(RecoveryOutcome::Ready)
+    if recover_pre_rename_link(target, parent, &stage)? {
+        return Ok(RecoveryOutcome::Ready);
+    }
+    if fs::symlink_metadata(stage.join("previous.AppImage"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && crate::sha(target).is_ok_and(|sha| sha == state.old_sha256)
+    {
+        remove_apply_state_for_stage(target, &stage)?;
+        return Ok(RecoveryOutcome::Ready);
+    }
+    if let Err(error) = verify_restore(target, &stage, &state) {
+        return Ok(discard_unverified(target, &state_path, error));
+    }
+    if kill_live_probe
+        && state.probe_pid != 0
+        && state.probe_pid != std::process::id()
+        && initial_state.as_ref().is_some_and(|initial| {
+            initial.stage == state.stage
+                && initial.probe_pid == state.probe_pid
+                && initial.probe_start == state.probe_start
+        })
+    {
+        stop_probe_tree(state.probe_pid, state.probe_start);
+        if let Err(error) = verify_restore(target, &stage, &state) {
+            return Ok(discard_unverified(target, &state_path, error));
+        }
+    }
+    if is_confirmed(&stage) {
+        commit_and_clear_state(&stage, target, parent)?;
+        return Ok(RecoveryOutcome::Ready);
+    }
+    if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
+        return Ok(RecoveryOutcome::ProbeStillRunning {
+            previous: stage.join("previous.AppImage"),
+            stage,
+            pid: state.probe_pid,
+            timed_out: state.phase == ApplyPhase::TimedOut,
+        });
+    }
+    restore_verified(target, parent, &stage)?;
+    Ok(RecoveryOutcome::RestoredPrevious { stage })
 }
 
 pub fn recover_startup(target: &Path) -> Result<RecoveryOutcome> {
-    recover_internal(target, false, Duration::from_secs(15))
+    recover_internal(target, false, Duration::ZERO)
 }
 
 pub(crate) fn recover_for_managed_handoff(target: &Path) -> Result<RecoveryOutcome> {
@@ -1057,7 +1108,8 @@ pub(crate) fn recover_for_managed_handoff(target: &Path) -> Result<RecoveryOutco
 pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
     match recover_internal(target, false, Duration::ZERO)? {
         RecoveryOutcome::Ready => Ok(()),
-        RecoveryOutcome::HelperActive => bail!("Another AppImage updater is active"),
+        RecoveryOutcome::Unverified => bail!("The interrupted AppImage update could not be verified"),
+        RecoveryOutcome::HelperActive | RecoveryOutcome::HelperStarting => bail!("Another AppImage updater is active"),
         RecoveryOutcome::RestoredPrevious { .. } => bail!(
             "An interrupted AppImage update did not confirm and the previous version was restored. Quit and reopen Okilum to run the restored version."
         ),
@@ -1077,11 +1129,10 @@ pub(crate) fn has_live_unconfirmed_probe(target: &Path) -> Result<bool> {
     let Some(state) = read_apply_state(&state_path)? else {
         return Ok(false);
     };
-    let stage = validate_stage_dir(target, &state.stage)?;
-    if is_confirmed(&stage) {
+    if state.probe_pid == 0 || !process_alive(state.probe_pid, state.probe_start) {
         return Ok(false);
     }
-    Ok(state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start))
+    Ok(!validate_stage_dir(target, &state.stage).is_ok_and(|stage| is_confirmed(&stage)))
 }
 
 fn live_recovery_message(target: &Path, stage: &Path, pid: u32, timed_out: bool) -> String {
@@ -1200,19 +1251,21 @@ fn prompt_live_recovery(target: &Path, stage: &Path, pid: u32, timed_out: bool) 
     false
 }
 
-pub fn offer_live_recovery(
+fn offer_live_recovery(
     target: &Path,
     stage: &Path,
     pid: u32,
     timed_out: bool,
-) -> Result<Option<PathBuf>> {
+) -> Result<RecoveryOutcome> {
     if !prompt_live_recovery(target, stage, pid, timed_out) {
-        return Ok(None);
+        return Ok(RecoveryOutcome::ProbeStillRunning {
+            stage: stage.to_path_buf(),
+            previous: stage.join("previous.AppImage"),
+            pid,
+            timed_out,
+        });
     }
-    match restore_previous_update(target)? {
-        RecoveryOutcome::RestoredPrevious { stage } => Ok(Some(stage)),
-        _ => Ok(None),
-    }
+    restore_previous_update(target)
 }
 
 fn filtered_args_for_relaunch() -> Vec<OsString> {
@@ -1290,6 +1343,11 @@ pub fn cli_restore_previous_update() -> Option<i32> {
             );
             Some(1)
         }
+        Ok(RecoveryOutcome::Unverified) => {
+            let error = exec_image(&target, &args, None);
+            eprintln!("Cannot launch installed AppImage: {error}");
+            Some(1)
+        }
         Ok(RecoveryOutcome::Ready) => {
             let _ = writeln!(
                 std::io::stderr(),
@@ -1297,7 +1355,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
             );
             Some(1)
         }
-        Ok(RecoveryOutcome::HelperActive) => {
+        Ok(RecoveryOutcome::HelperActive | RecoveryOutcome::HelperStarting) => {
             let _ = writeln!(
                 std::io::stderr(),
                 "Another AppImage update operation is active; try again shortly."
@@ -1322,112 +1380,106 @@ pub fn cli_restore_previous_update() -> Option<i32> {
 /// hand off to the per-user AppImage, and handle `EACCES` cleanly (#3308, #3309).
 pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match recover_startup(source) {
-        Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
-            // `source` was rolled back to the previous image while this process
-            // holds the failed replacement's compiled build; launch the
-            // restored image directly without stamping our broken build over it.
-            let error = exec_image(source, &args, Some(&stage));
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return EnterManaged::Continue(Some(format!(
-                    "Cannot execute restored AppImage {}: {error}; continuing the current image",
-                    source.display()
-                )));
-            }
-            return EnterManaged::Exit {
-                code: 1,
-                message: format!("Cannot launch restored AppImage: {error}"),
-            };
-        }
-        Ok(RecoveryOutcome::ProbeStillRunning {
-            stage,
-            previous,
-            pid,
-            timed_out,
-        }) => match offer_live_recovery(source, &stage, pid, timed_out) {
-            Ok(Some(restored)) => {
-                let error = exec_image(source, &args, Some(&restored));
-                if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    return EnterManaged::Continue(Some(format!(
-                        "Cannot execute restored AppImage {}: {error}; continuing the current image",
-                        source.display()
-                    )));
-                }
-                return EnterManaged::Exit {
-                    code: 1,
-                    message: format!("Cannot launch restored AppImage: {error}"),
-                };
-            }
-            Ok(None) => {
-                return EnterManaged::Exit {
-                    code: 1,
-                    message: live_recovery_message(source, &stage, pid, timed_out),
-                };
-            }
-            Err(error) => {
-                return EnterManaged::Exit {
-                    code: 1,
-                    message: format!(
-                        "AppImage update recovery failed: {error:#} (backup: {})",
-                        previous.display()
-                    ),
-                };
-            }
-        },
-        Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => {}
-        Err(error) => {
-            return EnterManaged::Exit {
-                code: 1,
-                message: format!("AppImage update recovery error: {error:#}"),
-            };
-        }
-    }
-
-    let managed = crate::installation::paths(home)
-        .ok()
-        .map(|(path, _)| path)
-        .filter(|path| path != source && path.symlink_metadata().is_ok());
+    let installed = crate::installation::paths(home).ok().map(|(path, _)| path);
+    let source_owned = source
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.uid() == unsafe { libc::geteuid() });
+    let mut managed = None;
     let mut rolled_back_stage = None;
-    if let Some(ref managed_path) = managed {
-        match recover_startup(managed_path) {
-            Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
-                rolled_back_stage = Some(stage);
-            }
+    for target in [
+        Some(source),
+        installed.as_deref().filter(|path| *path != source),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|_| source_owned)
+    {
+        let running_target = target == source;
+        if !target.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        // A download without its own transaction has nothing to recover.
+        // External self-updates still carry a per-target apply record.
+        if installed.as_deref() != Some(target)
+            && !apply_state_path(target).is_ok_and(|path| path.symlink_metadata().is_ok())
+        {
+            continue;
+        }
+        managed = Some(target);
+        let outcome = match recover_startup(target) {
             Ok(RecoveryOutcome::ProbeStillRunning {
                 stage,
-                previous,
                 pid,
                 timed_out,
-            }) => match offer_live_recovery(managed_path, &stage, pid, timed_out) {
-                Ok(Some(restored)) => rolled_back_stage = Some(restored),
-                Ok(None) => {
-                    return EnterManaged::Exit {
-                        code: 1,
-                        message: live_recovery_message(managed_path, &stage, pid, timed_out),
-                    };
+                ..
+            }) => {
+                match offer_live_recovery(target, &stage, pid, timed_out) {
+                    // A receipt can arrive while the prompt is open. Use the
+                    // now-confirmed image instead of installing over it.
+                    Ok(RecoveryOutcome::Ready) => Ok(RecoveryOutcome::Unverified),
+                    outcome => outcome,
                 }
-                Err(error) => {
-                    return EnterManaged::Exit {
-                        code: 1,
-                        message: format!(
-                            "AppImage update recovery failed: {error:#} (backup: {})",
-                            previous.display()
-                        ),
-                    };
-                }
-            },
-            Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => {}
-            Err(error) => {
+            }
+            outcome => outcome,
+        };
+        let stage = match outcome {
+            Ok(RecoveryOutcome::Ready | RecoveryOutcome::HelperActive) => continue,
+            Ok(RecoveryOutcome::HelperStarting) => {
+                let message = "The AppImage update is still starting";
+                recovery_notice(message);
                 return EnterManaged::Exit {
                     code: 1,
-                    message: format!("AppImage update recovery error: {error:#}"),
+                    message: message.into(),
                 };
             }
+            Ok(RecoveryOutcome::Unverified) => {
+                if running_target {
+                    return EnterManaged::Continue(None);
+                }
+                let error = exec_image(target, &args, None);
+                return EnterManaged::Continue(Some(format!(
+                    "Cannot execute installed AppImage {}: {error}; continuing the current image",
+                    target.display()
+                )));
+            }
+            Ok(RecoveryOutcome::RestoredPrevious { stage }) => stage,
+            Ok(RecoveryOutcome::ProbeStillRunning {
+                stage,
+                pid,
+                timed_out,
+                ..
+            }) => {
+                return EnterManaged::Exit {
+                    code: 1,
+                    message: live_recovery_message(target, &stage, pid, timed_out),
+                };
+            }
+            Err(error) => {
+                return EnterManaged::Continue(Some(format!(
+                    "AppImage update recovery error: {error:#}"
+                )));
+            }
+        };
+        if !running_target {
+            rolled_back_stage = Some(stage);
+            break;
         }
+        // Launch directly so the failed process cannot stamp its build on the
+        // restored image before the previous version has started.
+        let error = exec_image(source, &args, Some(&stage));
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            return EnterManaged::Continue(Some(format!(
+                "Cannot execute restored AppImage {}: {error}; continuing the current image",
+                source.display()
+            )));
+        }
+        return EnterManaged::Exit {
+            code: 1,
+            message: format!("Cannot launch restored AppImage: {error}"),
+        };
     }
     let managed_before = if rolled_back_stage.is_some() {
         managed
-            .as_deref()
             .and_then(|path| fs::symlink_metadata(path).ok())
             .map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
     } else {
@@ -2054,7 +2106,203 @@ mod tests {
     }
 
     #[test]
-    fn recovery_refuses_symlinks_foreign_files_and_external_replacements() {
+    fn foreign_owned_appimage_can_enter_managed_startup_without_apply_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = fs::canonicalize("/bin/true").unwrap();
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            source = dir.path().join("root-test.AppImage");
+            executable(&source, b"#!/bin/sh\nexit 0\n");
+            std::os::unix::fs::chown(&source, Some(65534), None).unwrap();
+        }
+        assert_ne!(fs::metadata(&source).unwrap().uid(), euid);
+        let home = dir.path().join("home");
+        // Prevent this fixture from installing or executing the system binary.
+        fs::write(&home, "").unwrap();
+        assert!(matches!(
+            enter_managed(&home, &source, 1),
+            EnterManaged::Continue(_)
+        ));
+    }
+
+    #[test]
+    fn unverifiable_recovery_preserves_images_and_allows_launch() {
+        for shell in [true, false] {
+            for case in [
+                "external replacement",
+                "copied backup",
+                "missing stage",
+                "missing backup",
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let (target, _) = crate::installation::paths(home.path()).unwrap();
+                executable(&target, b"#!/bin/sh\nprintf 'replacement started'");
+                crate::installation::install(home.path(), &target, 2).unwrap();
+                let stage = crate::stage_directory(&target).unwrap().keep();
+                let backup = stage.join("previous.AppImage");
+                executable(&backup, b"#!/bin/sh\nprintf 'previous started'");
+                let old_sha = crate::sha(&backup).unwrap();
+                let new_sha = crate::sha(&target).unwrap();
+                let state = write_test_state(&target, &stage, &new_sha, &old_sha, "probing", 0, 0);
+                match case {
+                    "external replacement" => {
+                        executable(&target, b"#!/bin/sh\nprintf 'external started'")
+                    }
+                    "copied backup" => {
+                        fs::copy(&backup, &target).unwrap();
+                    }
+                    "missing stage" => fs::remove_dir_all(&stage).unwrap(),
+                    "missing backup" => fs::remove_file(&backup).unwrap(),
+                    _ => unreachable!(),
+                }
+                let installed_before = fs::read(&target).unwrap();
+                let backup_before = fs::read(&backup).ok();
+                if shell {
+                    let output = Command::new(launcher_path(&target))
+                        .env_remove("DISPLAY")
+                        .env_remove("WAYLAND_DISPLAY")
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success() && !output.stdout.is_empty(),
+                        "{case}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    assert!(String::from_utf8_lossy(&output.stderr).contains("could not verify"));
+                } else {
+                    assert!(
+                        matches!(
+                            enter_managed(home.path(), &target, 2),
+                            EnterManaged::Continue(_)
+                        ),
+                        "{case}"
+                    );
+                }
+                assert!(!state.exists(), "{case}");
+                assert_eq!(fs::read(&target).unwrap(), installed_before, "{case}");
+                assert_eq!(fs::read(&backup).ok(), backup_before, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable() {
+        const TEST: &str =
+            "recovery::tests::fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable";
+        if let Some(home) = std::env::var_os("OKILUM_TEST_RECOVERY_HOME") {
+            let home = Path::new(&home);
+            let outcome = enter_managed(home, &home.join("Download.AppImage"), 3);
+            panic!(
+                "expected the installed AppImage to be executed, got continue={}",
+                matches!(outcome, EnterManaged::Continue(_))
+            );
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (target, _) = crate::installation::paths(home.path()).unwrap();
+        executable(&target, b"#!/bin/sh\nprintf 'installed bytes started'");
+        executable(
+            &home.path().join("Download.AppImage"),
+            b"#!/bin/sh\nexit 42\n",
+        );
+        crate::installation::install(home.path(), &target, 2).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        let state = write_test_state(
+            &target,
+            &stage,
+            &"f".repeat(64),
+            &"a".repeat(64),
+            "probing",
+            0,
+            0,
+        );
+        fs::remove_dir_all(&stage).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env("OKILUM_TEST_RECOVERY_HOME", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("installed bytes started"));
+        assert!(!state.exists());
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"#!/bin/sh\nprintf 'installed bytes started'"
+        );
+    }
+
+    #[test]
+    fn active_helper_does_not_stall_pre_rename_startup_or_offer_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        executable(&target, b"#!/bin/sh\nprintf 'original started'");
+        write_launcher(&launcher_path(&target), &target).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        let lock = crate::update_lock(&target).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            recover_startup(&target).unwrap(),
+            RecoveryOutcome::HelperActive
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(stage.join("previous.AppImage").is_file());
+
+        let old_sha = crate::sha(&target).unwrap();
+        let replacement = stage.join("new.AppImage");
+        executable(&replacement, b"#!/bin/sh\nexit 42\n");
+        let new_sha = crate::sha(&replacement).unwrap();
+        fs::rename(replacement, &target).unwrap();
+        let mut probe = ChildGuard(Some(Command::new("sleep").arg("30").spawn().unwrap()));
+        let pid = probe.0.as_ref().unwrap().id();
+        let (_, _, start) = proc_stat_info_in(Path::new("/proc"), pid).unwrap();
+        let state = write_test_state(&target, &stage, &new_sha, &old_sha, "probing", pid, start);
+        assert_eq!(
+            recover_startup(&target).unwrap(),
+            RecoveryOutcome::HelperStarting
+        );
+        let output = Command::new(launcher_path(&target))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("still starting"), "{message}");
+        assert!(!message.contains(RESTORE_FLAG), "{message}");
+        assert!(probe.try_wait().unwrap().is_none());
+        assert!(state.exists());
+        drop(lock);
+    }
+
+    #[test]
+    fn missing_recovery_stage_does_not_block_uninstall() {
+        let home = tempfile::tempdir().unwrap();
+        let (target, _) = crate::installation::paths(home.path()).unwrap();
+        executable(&target, b"#!/bin/sh\nexit 0\n");
+        crate::installation::install(home.path(), &target, 2).unwrap();
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        write_test_state(
+            &target,
+            &stage,
+            &"f".repeat(64),
+            &"a".repeat(64),
+            "probing",
+            0,
+            0,
+        );
+        fs::remove_dir_all(&stage).unwrap();
+        crate::installation::remove(home.path()).unwrap();
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn recovery_refuses_symlinks_and_unsafe_state() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("Okilum.AppImage");
         let outside = dir.path().join("outside-foreign");
@@ -2081,13 +2329,8 @@ mod tests {
         assert!(!Command::new(&launcher).status().unwrap().success());
         assert_eq!(fs::read(&target).unwrap(), b"#!/bin/sh\nexit 1\n");
 
-        // 3. External replacement at target stays untouched.
+        // A symlinked target cannot redirect recovery to another file.
         fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
-        executable(&target, b"external-installer-bytes");
-        assert!(!Command::new(&launcher).status().unwrap().success());
-        assert_eq!(fs::read(&target).unwrap(), b"external-installer-bytes");
-
-        // 4. Symlinked target refuses without overwriting symlink destination.
         fs::remove_file(&target).unwrap();
         symlink(&outside, &target).unwrap();
         assert!(!Command::new(&launcher).status().unwrap().success());
@@ -2161,9 +2404,14 @@ mod tests {
 
         // Simulate post-rename interrupted apply and launch via real libgio desktop parser.
         let stage = crate::stage_directory(&image).unwrap().keep();
-        executable(&stage.join("previous.AppImage"), v1.as_bytes());
-        fs::write(stage.join("previous-build"), b"7600").unwrap();
-        executable(&image, b"#!/bin/sh\nexit 42\n");
+        fs::hard_link(&image, stage.join("previous.AppImage")).unwrap();
+        crate::installation::write_build_record(&stage.join("previous-build-record"), 7600, &image)
+            .unwrap();
+        let replacement = stage.join("new.AppImage");
+        executable(&replacement, b"#!/bin/sh\nexit 42\n");
+        crate::installation::note_incoming(&image, &replacement, 7700).unwrap();
+        fs::rename(&replacement, &image).unwrap();
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7700));
         let new_sha = crate::sha(&image).unwrap();
         let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
         write_test_state(
@@ -2206,6 +2454,8 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             format!("{}\n", stage.display())
         );
         assert_eq!(fs::read(&image).unwrap(), v1.as_bytes());
+
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
 
         // Launching an older external download after an interrupted self-update
         // restores v1 and its build record without downgrading to the older download.

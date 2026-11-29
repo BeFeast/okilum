@@ -692,6 +692,11 @@ impl Staged {
         )?;
         File::open(dir.join("expected.json"))?.sync_all()?;
         if let Some(build) = previous_build {
+            installation::write_build_record(
+                &dir.join("previous-build-record"),
+                build,
+                &dir.join("previous.AppImage"),
+            )?;
             fs::write(dir.join("previous-build"), build.to_string())?;
             File::open(dir.join("previous-build"))?.sync_all()?;
         }
@@ -1096,6 +1101,7 @@ restore_previous_copy() {
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
     sync -- "$target" "$parent" || return 1
+    restore_previous_build_record_sh "$stage" "$target"
     remove_state
 }
 relaunch_previous() {

@@ -59,11 +59,16 @@ fn recorded_build(image: &Path) -> Option<u64> {
 }
 /// `bytes` is the file that is, or is about to be renamed to, `image`.
 fn write_build(image: &Path, build: u64, bytes: &Path) -> Result<()> {
+    write_build_record(&build_record(image), build, bytes)
+}
+
+pub(crate) fn write_build_record(record_path: &Path, build: u64, bytes: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(bytes)?;
-    let mut record = tempfile::NamedTempFile::new_in(image.parent().context("Missing parent")?)?;
+    let mut record =
+        tempfile::NamedTempFile::new_in(record_path.parent().context("Missing parent")?)?;
     record.write_all(format!("{build} {}", identity(&metadata)).as_bytes())?;
     record.as_file().sync_all()?;
-    record.persist(build_record(image))?;
+    record.persist(record_path)?;
     Ok(())
 }
 
@@ -297,6 +302,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     } else {
         None
     };
+    let mut preserve_installed = false;
     if image.symlink_metadata().is_ok() {
         regular(&image)?;
         // Running a manually downloaded image at the final path is an explicit
@@ -305,14 +311,20 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
             owned(&image)?;
         }
         if !running_managed {
-            if let crate::recovery::RecoveryOutcome::ProbeStillRunning { previous, pid, .. } =
-                crate::recovery::recover_for_managed_handoff(&image)?
-            {
-                anyhow::bail!(
-                    "An AppImage update is still starting (PID {pid}) and has not confirmed; restore {} or run with {} first.",
-                    previous.display(),
-                    crate::RESTORE_FLAG
-                );
+            use crate::recovery::RecoveryOutcome;
+            match crate::recovery::recover_for_managed_handoff(&image)? {
+                RecoveryOutcome::ProbeStillRunning { previous, pid, .. } => {
+                    anyhow::bail!(
+                        "An AppImage update is still starting (PID {pid}) and has not confirmed; restore {} or run with {} first.",
+                        previous.display(),
+                        crate::RESTORE_FLAG
+                    );
+                }
+                RecoveryOutcome::HelperStarting => {
+                    anyhow::bail!("The AppImage update is still starting")
+                }
+                RecoveryOutcome::Unverified => preserve_installed = true,
+                _ => {}
             }
         }
     }
@@ -321,7 +333,9 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     } else {
         None
     };
-    let mut replace = !running_managed && current.is_none_or(|installed| build > installed);
+    let mut replace = !preserve_installed
+        && !running_managed
+        && current.is_none_or(|installed| build > installed);
     // Exclude the self-updater: from download through the apply helper it
     // holds this lock, and the installed bytes may be newer than the record.
     let _update = if replace && image.symlink_metadata().is_ok() {
@@ -539,8 +553,10 @@ fn migrate_owned_default(old: &Path, image: &Path) -> Result<Option<fs::Metadata
     }
     match crate::recovery::recover_for_managed_handoff(old)? {
         crate::recovery::RecoveryOutcome::Ready
+        | crate::recovery::RecoveryOutcome::Unverified
         | crate::recovery::RecoveryOutcome::RestoredPrevious { .. } => {}
-        crate::recovery::RecoveryOutcome::HelperActive => {
+        crate::recovery::RecoveryOutcome::HelperActive
+        | crate::recovery::RecoveryOutcome::HelperStarting => {
             anyhow::bail!("Another AppImage updater is active on the previous install");
         }
         crate::recovery::RecoveryOutcome::ProbeStillRunning { previous, pid, .. } => {
