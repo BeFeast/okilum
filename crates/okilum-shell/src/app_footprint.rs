@@ -159,6 +159,9 @@ fn desktop_payload(home: &Path) -> Vec<PathBuf> {
     okilum_appimage::desktop::paths(home)
         .map(|(desktop, icon)| {
             let mut paths = vec![desktop, icon];
+            if let Ok(launcher) = okilum_appimage::desktop::launcher(home) {
+                paths.push(launcher);
+            }
             if let Ok((image, command)) = okilum_appimage::installation::paths(home) {
                 paths.extend([image, command]);
             }
@@ -4428,6 +4431,7 @@ mod tests {
                 .args([NAME, "--exact"])
                 .env("OKILUM_EXEC_DENIED", "1")
                 .env("HOME", home.path())
+                .env("XDG_DATA_HOME", "")
                 .env("APPIMAGE", &legacy)
                 .status()
                 .unwrap();
@@ -4509,6 +4513,7 @@ mod tests {
         let image = okilum_appimage::installation::install(home.path(), &download, 7547).unwrap();
         let (_, command) = okilum_appimage::installation::paths(home.path()).unwrap();
         let (desktop, icon) = okilum_appimage::desktop::paths(home.path()).unwrap();
+        let launcher = okilum_appimage::desktop::launcher(home.path()).unwrap();
         let stage = image.parent().unwrap().join(".okilum-update-completed");
         std::fs::create_dir(&stage).unwrap();
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4518,13 +4523,17 @@ mod tests {
             vec![
                 desktop.clone(),
                 icon.clone(),
+                launcher.clone(),
                 image.clone(),
                 command.clone()
             ]
         );
         let mut report = Report::default();
         remove_appimage_desktop(home.path(), &mut report);
-        assert_eq!(report.removed, vec![desktop, icon, image.clone(), command]);
+        assert_eq!(
+            report.removed,
+            vec![desktop, icon, launcher, image.clone(), command]
+        );
         assert!(report.failed.is_empty());
         assert!(!image.parent().unwrap().exists());
         assert!(download.exists());
@@ -4541,6 +4550,7 @@ mod tests {
         std::fs::write(&image, b"not executed").unwrap();
         std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (desktop, icon) = okilum_appimage::desktop::paths(&home).unwrap();
+        let launcher = okilum_appimage::desktop::launcher(&home).unwrap();
         let peer = desktop.parent().unwrap().join("okilum.desktop");
         std::fs::create_dir_all(peer.parent().unwrap()).unwrap();
         std::fs::write(&peer, b"distribution launcher").unwrap();
@@ -4548,16 +4558,31 @@ mod tests {
         let initial = std::fs::read(&desktop).unwrap();
         okilum_appimage::desktop::install(&home, &image).unwrap();
         assert_eq!(std::fs::read(&desktop).unwrap(), initial);
-        assert_eq!(desktop_payload(&home), vec![desktop.clone(), icon.clone()]);
+        assert_eq!(
+            desktop_payload(&home),
+            vec![desktop.clone(), icon.clone(), launcher.clone()]
+        );
         let moved = sandbox.path().join("updated image.AppImage");
         std::fs::rename(&image, &moved).unwrap();
         okilum_appimage::desktop::install(&home, &moved).unwrap();
         let entry = std::fs::read_to_string(&desktop).unwrap();
-        assert!(entry.contains("updated image.AppImage"));
+        assert!(!entry.contains("updated image.AppImage"));
         assert!(!entry.contains("first image.AppImage"));
+        assert_eq!(
+            entry
+                .matches(&launcher.to_string_lossy().to_string())
+                .count(),
+            3
+        );
+        let script = std::fs::read_to_string(&launcher).unwrap();
+        assert!(script.contains("updated image.AppImage"));
+        assert!(!script.contains("first image.AppImage"));
         let mut report = Report::default();
         remove_appimage_desktop(&home, &mut report);
-        assert_eq!(report.removed, vec![desktop.clone(), icon.clone()]);
+        assert_eq!(
+            report.removed,
+            vec![desktop.clone(), icon.clone(), launcher]
+        );
         assert!(report.failed.is_empty());
         assert_eq!(std::fs::read(&peer).unwrap(), b"distribution launcher");
         let mut repeated = Report::default();
@@ -4572,6 +4597,61 @@ mod tests {
         assert_eq!(refused.failed.len(), 2);
         assert_eq!(std::fs::read(&desktop).unwrap(), b"foreign launcher");
         assert_eq!(std::fs::read(&icon).unwrap(), b"foreign icon");
+    }
+
+    /// #3329: install, detect and remove follow the process data root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_paths_follow_the_process_xdg_data_home() {
+        const CHILD: &str = "OKILUM_XDG_DATA_HOME_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+            let image = PathBuf::from(std::env::var_os("OKILUM_IMAGE").unwrap());
+            okilum_appimage::desktop::install(&home, &image).unwrap();
+            let (desktop, icon) = okilum_appimage::desktop::paths(&home).unwrap();
+            assert_eq!(desktop, data.join("applications/okilum-appimage.desktop"));
+            assert_eq!(
+                icon,
+                data.join("icons/hicolor/scalable/apps/okilum-appimage.svg")
+            );
+            assert!(desktop.is_file() && icon.is_file());
+            assert!(!home
+                .join(".local/share/applications/okilum-appimage.desktop")
+                .exists());
+            let (managed, command) = okilum_appimage::installation::paths(&home).unwrap();
+            assert_eq!(managed, data.join("okilum/Okilum.AppImage"));
+            assert_eq!(command, home.join(".local/bin/okilum"));
+            let removed = desktop_payload(&home);
+            assert!(removed
+                .iter()
+                .all(|path| path.starts_with(&data) || path == &command));
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        let data = sandbox.path().join("data");
+        std::fs::create_dir(&home).unwrap();
+        let image = sandbox.path().join("Okilum.AppImage");
+        std::fs::write(&image, b"not executed").unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "app_footprint::tests::appimage_paths_follow_the_process_xdg_data_home",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &data)
+            .env("OKILUM_IMAGE", &image)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        assert!(data.join("applications/okilum-appimage.desktop").is_file());
+        assert!(!home
+            .join(".local/share/applications/okilum-appimage.desktop")
+            .exists());
     }
 
     #[test]

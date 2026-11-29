@@ -255,19 +255,26 @@ there are no keychain items. LaunchServices forgets the document types and the
 
 Ordinary primary-instance AppImage launches silently refresh the owned launcher
 and icon off the UI thread through `okilum_appimage::desktop::install`. Help,
-build-info and active AppImage acceptance fixtures do not install them. A moved
-or updated image refreshes the quoted original `APPIMAGE` path on next launch.
+build-info and active AppImage acceptance fixtures do not install them. Shortcuts
+exec a stable launcher under the data root. That launcher runs the chosen install
+while it is still executable, then the managed image, so moving the image does
+not leave the old absolute path in the desktop entry.
 
 `--uninstall-data` lists and removes only the helper-owned files after its
-existing running-instance/Sync checks and confirmation, even if the image moved:
+existing running-instance/Sync checks and confirmation, even if the image moved.
+Paths are under `$XDG_DATA_HOME` when that variable is non-empty and absolute,
+otherwise under `~/.local/share`:
 
-- `~/.local/share/applications/okilum-appimage.desktop`
-- `~/.local/share/icons/hicolor/scalable/apps/okilum-appimage.svg`
+- `$XDG_DATA_HOME/applications/okilum-appimage.desktop`
+- `$XDG_DATA_HOME/icons/hicolor/scalable/apps/okilum-appimage.svg`
+- `$XDG_DATA_HOME/okilum/okilum-desktop-launch`
 
 The user desktop database and shared hicolor icon cache are refreshed when the
 tools are available. Shared caches and other applications' icons are retained.
 
-These exact paths follow the existing helper contract rather than XDG_DATA_HOME.
+An empty or relative `XDG_DATA_HOME` uses `~/.local/share`. A previous owned
+desktop entry, icon and launcher left there are removed when the active root
+is elsewhere; foreign files and symlinks are left in place.
 Foreign payloads are refused and reported; distribution launchers are preserved.
 The optional desktop database refresh does not change default handlers.
 
@@ -290,8 +297,9 @@ ordinary Okilum data/registrations are outside that inventory. Vaults opened
 explicitly in Sprint remain the user's canonical files, with ordinary editing
 and save/recovery guards.
 
-Linux managed AppImage (#2100): `~/.local/share/okilum/Okilum.AppImage`, its
-`.appimage-owner` marker, `.appimage-build` record (#2455), installation lock and the owned `~/.local/bin/okilum`
+Linux managed AppImage (#2100): `$XDG_DATA_HOME/okilum/Okilum.AppImage` (or
+`~/.local/share/okilum/Okilum.AppImage` when `XDG_DATA_HOME` is unset, empty or
+relative), its `.appimage-owner` marker, `.appimage-build` record (#2455), installation lock and the owned `~/.local/bin/okilum`
 symlink are removed by `--uninstall-data` after the existing quit/Sync guards.
 The managed directory's private updater stages (including retained rollback
 images) and update lock are removed too. An active updater prevents removal;

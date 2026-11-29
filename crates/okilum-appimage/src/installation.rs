@@ -13,9 +13,13 @@ const OWNER: &[u8] = b"Okilum managed AppImage v1\n";
 pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(home.is_absolute(), "Installation home must be absolute");
     Ok((
-        home.join(".local/share/okilum/Okilum.AppImage"),
+        crate::xdg::data_home(home).join("okilum/Okilum.AppImage"),
         home.join(".local/bin/okilum"),
     ))
+}
+
+fn default_image(home: &Path) -> PathBuf {
+    crate::xdg::default_data_home(home).join("okilum/Okilum.AppImage")
 }
 fn regular(path: &Path) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path)?;
@@ -197,12 +201,19 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         .write(true)
         .open(image.with_file_name(".install-lock"))?;
     lock.lock()?;
+    // Bring a previous owned install forward before deciding whether `~/.local/bin/okilum`
+    // still points at our image. A noexec destination is left untouched.
+    migrate_owned_default(home, &image)?;
     // A foreign command (a hand-written wrapper, another package) is never
     // replaced. It blocks installing other bytes, but not an ordinary launch
     // of the managed image itself: that launch still records its owner marker
     // and build, or a delivered or self-updated build stays unknown (#3248).
-    let foreign_command =
-        command.symlink_metadata().is_ok() && !fs::read_link(&command).is_ok_and(|p| p == image);
+    let linked = fs::read_link(&command).ok();
+    let owns_previous = linked.as_deref() == Some(default_image(home).as_path())
+        && owned(&default_image(home)).is_ok();
+    let foreign_command = command.symlink_metadata().is_ok()
+        && linked.as_deref() != Some(image.as_path())
+        && !owns_previous;
     ensure!(
         !foreign_command || source == image,
         "Refusing to replace unowned okilum command"
@@ -405,6 +416,46 @@ pub fn remove(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move an owned install from `~/.local/share` when the active data root is
+/// elsewhere. Foreign files, symlinks and a noexec destination stay put.
+fn migrate_owned_default(home: &Path, image: &Path) -> Result<()> {
+    let old = default_image(home);
+    if old == *image {
+        return Ok(());
+    }
+    let old_owned = regular(&old).is_ok() && owned(&old).is_ok();
+    if old_owned && image.symlink_metadata().is_err() {
+        let parent = image.parent().context("Missing installation directory")?;
+        if !directory_exec_denied(parent)? {
+            fs::rename(&old, image)?;
+            relocate_regular(&marker(&old), &marker(image))?;
+            relocate_regular(&build_record(&old), &build_record(image))?;
+        }
+    }
+    if image.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let command = home.join(".local/bin/okilum");
+    if fs::symlink_metadata(&command).is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::read_link(&command).ok().as_deref() == Some(old.as_path())
+        && old_owned
+    {
+        fs::remove_file(&command)?;
+        std::os::unix::fs::symlink(image, &command)?;
+    }
+    Ok(())
+}
+
+fn relocate_regular(from: &Path, to: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(from) else {
+        return Ok(());
+    };
+    if meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.nlink() == 1 {
+        fs::rename(from, to)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,7 +555,8 @@ mod tests {
             }
             crate::desktop::install(home.path(), &legacy).unwrap();
             let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
-            assert!(fs::read_to_string(&desktop)
+            let launch = crate::desktop::launcher(home.path()).unwrap();
+            assert!(fs::read_to_string(&launch)
                 .unwrap()
                 .contains("Applications/"));
             let image = install(home.path(), &legacy, 7547).unwrap();
@@ -517,10 +569,13 @@ mod tests {
             let entry = fs::read_to_string(&desktop).unwrap();
             assert!(!entry.contains("Applications/"));
             assert_eq!(
-                entry.matches(&image.to_string_lossy().to_string()).count(),
+                entry.matches(&launch.to_string_lossy().to_string()).count(),
                 3
             );
             assert!(entry.contains("--vault %f"));
+            assert!(fs::read_to_string(&launch)
+                .unwrap()
+                .contains("Okilum.AppImage"));
             assert!(!legacy.exists());
             assert_eq!(legacy.parent().unwrap().exists(), other_file);
             crate::desktop::remove(home.path()).unwrap();
@@ -602,10 +657,14 @@ mod tests {
         let image = install(home.path(), &legacy, 7464).unwrap();
         crate::desktop::install(home.path(), &image).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
+        let launch = crate::desktop::launcher(home.path()).unwrap();
         let entry = fs::read_to_string(&desktop).unwrap();
-        assert!(entry.matches(&image.to_string_lossy().to_string()).count() == 3);
-        assert!(entry.contains("--vault %f"));
+        assert!(entry.matches(&launch.to_string_lossy().to_string()).count() == 3);
+        assert!(entry.contains("--vault %f") && entry.contains("--single-file %f"));
         assert!(!entry.contains("Applications/"));
+        assert!(fs::read_to_string(&launch)
+            .unwrap()
+            .contains(&image.to_string_lossy().to_string()));
         assert!(!legacy.exists());
         assert_eq!(fs::read(&image).unwrap(), b"old");
         let update = home.path().join("new.AppImage");
@@ -780,7 +839,10 @@ mod tests {
         crate::desktop::install(home.path(), &legacy).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
         let desktop_before = fs::read(&desktop).unwrap();
-        assert!(String::from_utf8_lossy(&desktop_before).contains("Applications/"));
+        let launch = crate::desktop::launcher(home.path()).unwrap();
+        assert!(fs::read_to_string(&launch)
+            .unwrap()
+            .contains("Applications/"));
         let (image, command) = paths(home.path()).unwrap();
         let error = install(home.path(), &legacy, 7547).unwrap_err();
         assert!(
@@ -944,5 +1006,74 @@ mod tests {
         prepared.finish().unwrap();
         assert!(!desktop.exists() && !icon.exists() && !command.exists() && !image.exists());
         assert!(download.exists());
+    }
+
+    #[test]
+    fn manager_entry_under_xdg_data_home_does_not_copy_the_image() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        let data = sandbox.path().join("xdg");
+        fs::create_dir_all(&home).unwrap();
+        let source = home.join("Gear/Okilum.AppImage");
+        executable(&source, b"manager");
+        crate::xdg::with_process_dirs(&home, Some(&data), || {
+            let applications = data.join("applications");
+            fs::create_dir_all(&applications).unwrap();
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nName=Okilum\nExec=env '{}' %u\nTryExec={}\nX-AppImage-Name=Okilum\n",
+                source.display(),
+                source.display()
+            );
+            fs::write(applications.join("gearlever_okilum.desktop"), &entry).unwrap();
+            // The same name under the default root is not the desktop's menu.
+            let ignored = home.join(".local/share/applications");
+            fs::create_dir_all(&ignored).unwrap();
+            fs::write(ignored.join("gearlever_okilum.desktop"), b"not consulted").unwrap();
+            assert_eq!(install(&home, &source, 100).unwrap(), source);
+            assert!(!data.join("okilum/Okilum.AppImage").exists());
+            assert!(!home.join(".local/bin/okilum").exists());
+            assert_eq!(
+                fs::read_to_string(applications.join("gearlever_okilum.desktop")).unwrap(),
+                entry
+            );
+        });
+    }
+
+    #[test]
+    fn owned_default_install_moves_to_xdg_data_home_and_foreign_bytes_stay() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let download = home.join("download.AppImage");
+        executable(&download, b"owned");
+        let image = install(&home, &download, 10).unwrap();
+        assert_eq!(image, home.join(".local/share/okilum/Okilum.AppImage"));
+        let command = home.join(".local/bin/okilum");
+        assert_eq!(fs::read_link(&command).unwrap(), image);
+        let foreign_home = tempfile::tempdir().unwrap();
+        let foreign = foreign_home.path().join("home");
+        fs::create_dir_all(foreign.join(".local/share/okilum")).unwrap();
+        let foreign_image = foreign.join(".local/share/okilum/Okilum.AppImage");
+        executable(&foreign_image, b"foreign");
+        let data = sandbox.path().join("xdg");
+        crate::xdg::with_process_dirs(&home, Some(&data), || {
+            let moved = install(&home, &download, 11).unwrap();
+            assert_eq!(moved, data.join("okilum/Okilum.AppImage"));
+            assert_eq!(fs::read(&moved).unwrap(), b"owned");
+            assert!(!image.exists());
+            assert_eq!(fs::read_link(&command).unwrap(), moved);
+            assert!(crate::desktop::paths(&home).unwrap().0.starts_with(&data));
+            assert!(!home
+                .join(".local/share/applications/okilum-appimage.desktop")
+                .exists());
+        });
+        crate::xdg::with_process_dirs(&foreign, Some(&data), || {
+            let candidate = foreign.join("newer.AppImage");
+            executable(&candidate, b"newer");
+            let installed = install(&foreign, &candidate, 12).unwrap();
+            assert_eq!(installed, data.join("okilum/Okilum.AppImage"));
+            assert_eq!(fs::read(&foreign_image).unwrap(), b"foreign");
+            assert_eq!(fs::read(&installed).unwrap(), b"newer");
+        });
     }
 }
