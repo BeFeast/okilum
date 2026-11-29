@@ -71,13 +71,23 @@ pub(crate) fn enter_managed_appimage() {
     if target == source {
         return;
     }
-    let error = std::process::Command::new(target)
+    let error = std::process::Command::new(&target)
         .args(std::env::args_os().skip(1))
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
         .env_remove("LD_LIBRARY_PATH")
         .env("APPIMAGE_EXTRACT_AND_RUN", "1")
         .exec();
+    // #3308: exec denial (noexec mount, mode) must not kill the image that
+    // just launched. Installation already refused to retarget launchers;
+    // this is the backstop when the handoff itself is refused.
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        diagnostic_error!(
+            "Cannot execute installed AppImage {}: {error}; continuing the current image",
+            target.display()
+        );
+        return;
+    }
     diagnostic_error!("Cannot launch installed AppImage: {error}");
     std::process::exit(1);
 }
@@ -4476,6 +4486,95 @@ mod tests {
             production.contains("b dirs::z"),
             "positive control: code after the module stays"
         );
+    }
+
+    /// #3308: exec denial must return to the running image and leave its launcher.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_denial_continues_the_running_image() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "app_footprint::tests::exec_denial_continues_the_running_image";
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join("Applications/Okilum.AppImage");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"legacy image").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        okilum_appimage::desktop::install(home.path(), &legacy).unwrap();
+        let (desktop, _) = okilum_appimage::desktop::paths(home.path()).unwrap();
+        let before = std::fs::read(&desktop).unwrap();
+        if std::env::var_os("OKILUM_EXEC_DENIED").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact"])
+                .env("OKILUM_EXEC_DENIED", "1")
+                .env("HOME", home.path())
+                .env("APPIMAGE", &legacy)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            assert_eq!(std::fs::read(&legacy).unwrap(), b"legacy image");
+            assert_eq!(std::fs::read(&desktop).unwrap(), before);
+            assert!(!okilum_appimage::installation::paths(home.path())
+                .unwrap()
+                .0
+                .exists());
+            return;
+        }
+        deny_execve_in_this_thread();
+        enter_managed_appimage();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deny_execve_in_this_thread() {
+        use libc::{sock_filter, sock_fprog};
+        let mut filter = [
+            sock_filter {
+                code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 2,
+                jf: 0,
+                k: libc::SYS_execve as u32,
+            },
+            sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 1,
+                jf: 0,
+                k: libc::SYS_execveat as u32,
+            },
+            sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff_0000,
+            },
+            sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0x0005_0000 | (libc::EACCES as u32),
+            },
+        ];
+        let prog = sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &prog as *const sock_fprog,
+                    0,
+                    0
+                ),
+                0
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
