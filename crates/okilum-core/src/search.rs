@@ -1273,9 +1273,15 @@ impl Searcher {
                         .iter()
                         .map(|p| tantivy::Term::from_field_text(self.f.path_id, p)),
                 );
+                // Membership only: a zero constant keeps the filter out of the
+                // score, so scoped and unscoped searches rank alike and the
+                // recency factor scales relevance alone (#3350).
                 Box::new(tantivy::query::BooleanQuery::new(vec![
                     (tantivy::query::Occur::Must, query),
-                    (tantivy::query::Occur::Must, Box::new(filter)),
+                    (
+                        tantivy::query::Occur::Must,
+                        Box::new(tantivy::query::ConstScoreQuery::new(Box::new(filter), 0.0)),
+                    ),
                 ]))
             } else {
                 query
@@ -1386,7 +1392,9 @@ const RECENCY_DAYS: f32 = 30.0;
 /// Undated notes, old notes and unreadable dates keep their score.
 fn recency_factor(age_days: Option<f32>) -> f32 {
     match age_days {
-        Some(age) if age.is_finite() => {
+        // A date up to a day ahead is today in another time zone; a date
+        // further ahead is a plan or a typo, not a fresh note.
+        Some(age) if age.is_finite() && age >= -1.0 => {
             1.0 + RECENCY_BOOST * (1.0 - age.max(0.0) / RECENCY_DAYS).clamp(0.0, 1.0)
         }
         _ => 1.0,
@@ -1759,7 +1767,12 @@ mod recency_tests {
         assert_eq!(recency_factor(None), 1.0);
         assert_eq!(recency_factor(Some(f32::NAN)), 1.0);
         assert!((recency_factor(Some(0.0)) - 1.15).abs() < 1e-6);
-        assert!((recency_factor(Some(-3.0)) - 1.15).abs() < 1e-6);
+        assert!((recency_factor(Some(-0.5)) - 1.15).abs() < 1e-6);
+        assert_eq!(
+            recency_factor(Some(-3.0)),
+            1.0,
+            "a date days ahead is no boost"
+        );
         assert!((recency_factor(Some(15.0)) - 1.075).abs() < 1e-6);
         assert_eq!(recency_factor(Some(30.0)), 1.0);
         assert_eq!(recency_factor(Some(400.0)), 1.0);
@@ -1770,21 +1783,19 @@ mod recency_tests {
     /// a clearly better match stays first.
     #[test]
     fn a_fresh_note_rises_above_comparable_older_ones_before_the_cut() -> Result<()> {
-        let day = |days_ago: i64| {
-            (time::OffsetDateTime::now_utc() - time::Duration::days(days_ago))
-                .date()
-                .to_string()
-        };
+        let now = time::OffsetDateTime::now_utc();
+        let day = |days_ago: i64| (now - time::Duration::days(days_ago)).date().to_string();
+        let (recent, old) = (day(1), day(80));
         let note = |date: &str, text: &str| format!("---\ncreated: {date}\n---\n{text}\n");
         let dir = tempfile::tempdir()?;
         let older = "reports/2026-09-09-older.md";
         let fresh = "reports/2026-11-28-fresh.md";
         let best = "reports/best.md";
         let documents = [
-            (older, note(&day(80), "zephyr coverage plan for the month")),
+            (older, note(&old, "zephyr coverage plan for the month")),
             (
                 fresh,
-                note(&day(1), "zephyr coverage plan for the month ahead now"),
+                note(&recent, "zephyr coverage plan for the month ahead now"),
             ),
             (best, "zephyr zephyr zephyr zephyr".to_string()),
         ]
@@ -1799,12 +1810,23 @@ mod recency_tests {
         assert_eq!(order, [best, fresh, older], "{hits:?}");
         // The cut happens after the boost: one row is the fresh note's.
         assert_eq!(engine.search("zephyr", 2)?[1].path, fresh);
+        // Search contents always passes the inventory: the path filter must
+        // not lend the boost a constant to scale, so a clearly better match
+        // (over twice the lexical score) keeps the first row.
+        let all = [older, fresh, best].map(String::from);
+        let scoped: Vec<_> = engine
+            .search_in_paths("zephyr", 3, &all)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(scoped, [best, fresh, older]);
+        assert_eq!(engine.search_in_paths("zephyr", 1, &all)?[0].path, best);
         // Positive control: without the date the shorter note wins.
         let dir = tempfile::tempdir()?;
         let undated = documents
             .iter()
             .map(|document| SearchDocument {
-                text: document.text.replace(&day(1), "x").replace(&day(80), "x"),
+                text: document.text.replace(&recent, "x").replace(&old, "x"),
                 ..document.clone()
             })
             .collect::<Vec<_>>();
