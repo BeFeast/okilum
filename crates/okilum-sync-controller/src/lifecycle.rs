@@ -210,6 +210,39 @@ impl<S: UserServices> Lifecycle<S> {
             None => Ok(Some(CurrentUnit::Absent(name))),
         }
     }
+    /// Stop the owned unit before replacing the managed executable. A missing
+    /// unit is accepted only when systemd agrees it is not running. A unit
+    /// whose bytes no longer match the journal is left running and untouched.
+    pub(crate) fn stop_owned(&self) -> Result<()> {
+        ensure!(
+            self.state.is_absolute() && self.units.is_absolute(),
+            "absolute state paths required"
+        );
+        let _lock = self.lock()?;
+        let journal = self.load()?.context("managed service is not enrolled")?;
+        ensure!(journal.desired_enabled, "managed service is not enabled");
+        self.check_binding(&journal)?;
+        ensure!(
+            certificate_hash(&journal.instance)? == journal.certificate_hash,
+            "managed device identity changed"
+        );
+        let name = unit_name(&journal);
+        let path = self.units.join(&name);
+        if let Some(file) = self.check_unit(&journal)? {
+            self.services.reload()?;
+            self.services.verify_definition(&name, &path)?;
+            unchanged(&path, &file)?;
+            self.services.disable_stop(&name)?;
+            self.services.verify_stopped(&name)?;
+            unchanged(&path, &file)?;
+            self.check_unit(&journal)?
+                .context("service disappeared during stop")?;
+        } else {
+            self.services.reload()?;
+            self.services.verify_stopped(&name)?;
+        }
+        Ok(())
+    }
     /// Retry a durable intent after interruption. Never call before explicit
     /// enrollment, and never infer ownership from a running process or unit name.
     pub fn reconcile(&self) -> Result<()> {
@@ -1033,6 +1066,42 @@ mod tests {
             fs::read_to_string(units.join(name))?,
             "[Service]\nExecStart=/bin/false\n"
         );
+        Ok(())
+    }
+    #[test]
+    fn issue3323_stop_owned_refuses_a_foreign_unit_and_restarts_an_owned_one() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let services = Services::default();
+        let state = root.path().join("state");
+        let units = root.path().join("units");
+        let lifecycle = Lifecycle::new(state.clone(), units.clone(), &services)
+            .with_launcher(PathBuf::from("/bin/true").canonicalize()?);
+        let name = lifecycle.enable(instance(root.path())?)?;
+        let owned = fs::read_to_string(units.join(&name))?;
+        fs::write(units.join(&name), "[Service]\nExecStart=/bin/false\n")?;
+        services.calls.borrow_mut().clear();
+        assert!(lifecycle.stop_owned().is_err());
+        assert!(
+            services.calls.borrow().is_empty(),
+            "a foreign unit must not be stopped"
+        );
+        assert!(services.active.get());
+        assert_eq!(
+            fs::read_to_string(units.join(&name))?,
+            "[Service]\nExecStart=/bin/false\n"
+        );
+        fs::write(units.join(&name), &owned)?;
+        lifecycle.stop_owned()?;
+        assert!(!services.active.get());
+        assert!(services
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("stop:")));
+        assert_eq!(fs::read_to_string(units.join(&name))?, owned);
+        lifecycle.reconcile()?;
+        assert!(services.active.get());
+        assert_eq!(fs::read_to_string(units.join(&name))?, owned);
         Ok(())
     }
     #[test]

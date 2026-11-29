@@ -27,8 +27,11 @@ change its config, migrate files or claim that a pending enrollment completed.
 Uninstall diagnostics preserve their refusal and no longer redirect users to
 the retired Settings removal action. Bundled Help describes direct Sync settings.
 An absent setup or a retired setup (completed old removal) permits the ordinary
-direct flow. Do not delete a saved setup to bypass the warning: migration of
-existing connections is separate work. macOS's former Settings showed native
+direct flow. Settings can retire an active setup only after an explicit
+confirmation. That writes `retired: true` and leaves the notes, the old
+Syncthing configuration, and the enrollment journal in place. Unconfirmed
+operations stay blocked. Do not delete a saved setup to bypass the warning.
+macOS's former Settings showed native
 runtime status, not service enrollment; its managed runtime continues to be
 reused by the shared direct UI.
 

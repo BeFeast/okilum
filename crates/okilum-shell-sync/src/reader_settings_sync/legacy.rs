@@ -1,5 +1,9 @@
 //! Read-only compatibility boundary for the pre-direct Linux desktop setup.
-use std::{io::Read, path::Path};
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
 pub(super) const MESSAGE: &str = "An older Sync connection is saved on this computer. Your files and connection settings have been kept. This version cannot finish or manage that connection. Existing syncing can continue while Syncthing is running. If notes are not arriving, check this connection in Syncthing on both computers before setting up a new connection.";
 
@@ -50,6 +54,74 @@ pub(super) fn check(direct_state: &Path) -> anyhow::Result<()> {
         _ => {}
     }
     Err(PreviousConnection.into())
+}
+
+fn write_and_replace_setup(parent_dir: &Path, target: &Path, encoded: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let temporary = parent_dir.join(format!(".setup-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    let publish = (|| -> anyhow::Result<()> {
+        file.write_all(encoded)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, target)?;
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    std::fs::File::open(parent_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Confirmed migration retires the saved setup so a new connection can be
+/// created. Notes, the old configuration, and the enrollment journal stay.
+/// Unconfirmed calls and unreadable records change nothing.
+pub(super) fn migrate(direct_state: &Path, confirmed: bool) -> anyhow::Result<()> {
+    if !confirmed {
+        return check(direct_state);
+    }
+    let Some(parent) = direct_state.parent() else {
+        anyhow::bail!("Sync state parent unavailable");
+    };
+    let setup = parent.join("setup.json");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&setup)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(PreviousConnection.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(PreviousConnection.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 65536, "oversized setup");
+    let record: SavedSetup = match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        Err(_) => return Err(PreviousConnection.into()),
+    };
+    if record.retired {
+        return Ok(());
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    value["retired"] = serde_json::Value::Bool(true);
+    let parent_dir = setup
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Sync state parent unavailable"))?;
+    let encoded = serde_json::to_vec(&value)?;
+    write_and_replace_setup(parent_dir, &setup, &encoded)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -226,6 +298,115 @@ mod tests {
         std::os::unix::fs::symlink(root.path().join("missing"), &setup)?;
         assert_eq!(user_error(&check(&direct).unwrap_err()), MESSAGE);
         assert!(!direct.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn issue3323_legacy_migration_requires_confirmation() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("sync");
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+        let generation = uuid::Uuid::new_v4();
+        let note = root.path().join("note.md");
+        let config = root.path().join("config.xml");
+        fs::write(&note, b"keep these notes")?;
+        fs::write(&config, b"existing Syncthing configuration")?;
+        let setup_value = serde_json::json!({
+            "setup": Setup {
+                origin: "https://not-contacted.invalid".into(),
+                name: "Old computer".into(),
+                destination: root.path().to_owned(),
+                selection: Selection::Reuse(DaemonIdentity {
+                    config_file: config.clone(),
+                    device_id: ["AAAAAAA"; 8].join("-"),
+                    certificate_hash: "fixture".into(),
+                }),
+            },
+            "generation": generation,
+            "retired": false
+        });
+        let setup = state.join("setup.json");
+        fs::write(&setup, serde_json::to_vec(&setup_value)?)?;
+        let direct = state.join("direct");
+        let before_note = fs::read(&note)?;
+        let before_config = fs::read(&config)?;
+        let before_setup = fs::read(&setup)?;
+        assert_eq!(user_error(&migrate(&direct, false).unwrap_err()), MESSAGE);
+        assert_eq!(fs::read(&setup)?, before_setup);
+        assert_eq!(fs::read(&note)?, before_note);
+        assert_eq!(fs::read(&config)?, before_config);
+        assert!(!direct.exists());
+        migrate(&direct, true)?;
+        let retired: serde_json::Value = serde_json::from_slice(&fs::read(&setup)?)?;
+        assert_eq!(retired["retired"], true);
+        assert_eq!(retired["generation"], setup_value["generation"]);
+        assert_eq!(retired["setup"], setup_value["setup"]);
+        assert_eq!(fs::read(&note)?, before_note);
+        assert_eq!(fs::read(&config)?, before_config);
+        check(&direct)?;
+        let retired_bytes = fs::read(&setup)?;
+        migrate(&direct, true)?;
+        assert_eq!(fs::read(&setup)?, retired_bytes);
+        for bytes in [br#"{"retired":false}"#.as_slice(), b"{broken", b"{}"] {
+            fs::write(&setup, bytes)?;
+            assert_eq!(user_error(&migrate(&direct, true).unwrap_err()), MESSAGE);
+            assert_eq!(fs::read(&setup)?, bytes);
+        }
+        fs::remove_file(&setup)?;
+        std::os::unix::fs::symlink(root.path().join("missing"), &setup)?;
+        let link = fs::read_link(&setup)?;
+        assert_eq!(user_error(&migrate(&direct, true).unwrap_err()), MESSAGE);
+        assert_eq!(fs::read_link(&setup)?, link);
+        assert!(!direct.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn issue3323_legacy_migration_nofollow_and_temp_cleanup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("sync");
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+        let config = root.path().join("config.xml");
+        fs::write(&config, b"existing Syncthing configuration")?;
+        let target_setup = root.path().join("target_setup.json");
+        let setup_bytes = serde_json::to_vec(&serde_json::json!({
+            "setup": Setup {
+                origin: "https://not-contacted.invalid".into(),
+                name: "Old computer".into(),
+                destination: root.path().to_owned(),
+                selection: Selection::Reuse(DaemonIdentity {
+                    config_file: config,
+                    device_id: ["AAAAAAA"; 8].join("-"),
+                    certificate_hash: "fixture".into(),
+                }),
+            },
+            "generation": uuid::Uuid::new_v4(),
+            "retired": false
+        }))?;
+        fs::write(&target_setup, &setup_bytes)?;
+        let setup = state.join("setup.json");
+        std::os::unix::fs::symlink(&target_setup, &setup)?;
+        let direct = state.join("direct");
+        let error = migrate(&direct, true).unwrap_err();
+        assert_eq!(user_error(&error), MESSAGE);
+        assert!(fs::symlink_metadata(&setup)?.file_type().is_symlink());
+        assert_eq!(fs::read(&target_setup)?, setup_bytes);
+
+        let blocked = state.join("blocked");
+        fs::create_dir(&blocked)?;
+        fs::write(blocked.join("keep"), b"non-empty")?;
+        assert!(
+            write_and_replace_setup(&state, &blocked, b"{}").is_err(),
+            "replacing a non-empty directory must fail"
+        );
+        for entry in fs::read_dir(&state)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !(name.starts_with(".setup-") && name.ends_with(".tmp")),
+                "failed write/rename must not leave temp file {name}"
+            );
+        }
         Ok(())
     }
 }

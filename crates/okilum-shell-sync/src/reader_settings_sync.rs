@@ -176,6 +176,12 @@ enum Operation {
     EnterPairing,
     #[cfg(target_os = "linux")]
     SelectConnection(PathBuf),
+    /// Refresh the enrolled launcher and bundled runtime.
+    #[cfg(target_os = "linux")]
+    ReconcileManaged,
+    /// Retire a legacy `setup.json` after an explicit confirmation.
+    #[cfg(target_os = "linux")]
+    MigrateLegacy,
     #[cfg(target_os = "linux")]
     Network(
         DaemonIdentityForNetwork,
@@ -1246,6 +1252,26 @@ mod admission_tests {
         assert!(gate.admit(&actions).is_ok());
     }
 }
+fn refresh_settings_snapshot(
+    controller: &Controller,
+    first_sync_recovery_read: bool,
+    refresh_problem: &mut Option<anyhow::Error>,
+) -> anyhow::Result<Snapshot> {
+    let observed = if first_sync_recovery_read {
+        controller.refresh_pairing()
+    } else {
+        controller.refresh()
+    };
+    match observed {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            let error = with_helper_failure(error);
+            *refresh_problem = Some(error);
+            controller.snapshot()
+        }
+    }
+}
 fn perform_with_locations(
     controller: Option<Controller>,
     operation: Operation,
@@ -1267,12 +1293,37 @@ fn perform_with_locations(
         let (state, configs) = resolve().context("resolve local Sync state and connections")?;
         // The old desktop stored service enrollment alongside `direct`, not
         // inside it. Do not bootstrap a second daemon over that saved setup.
+        // Migration is a separate confirmed action; every other operation stays
+        // blocked while the record is active.
         #[cfg(target_os = "linux")]
-        legacy::check(&state)?;
+        {
+            if matches!(&operation, Operation::MigrateLegacy) {
+                legacy::migrate(&state, true)?;
+            } else {
+                legacy::check(&state)?;
+            }
+            if matches!(&operation, Operation::ReconcileManaged) {
+                let installed = linux_runtime::managed_installed(&state)?;
+                linux_runtime::reconcile_when_installed(installed, None, || {
+                    linux_runtime::reconcile_installed(&state, || Ok(ticket.check()?))
+                })?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let operation = match operation {
+            Operation::ReconcileManaged | Operation::MigrateLegacy => Operation::Read,
+            other => other,
+        };
         #[cfg(target_os = "linux")]
         let complete_configs = configs.clone();
         #[cfg(target_os = "linux")]
-        let mut runtime = linux_runtime::inspect(&state, &configs)?;
+        let mut runtime = match linux_runtime::inspect(&state, &configs) {
+            Ok(runtime) => runtime,
+            Err(error) if linux_runtime::offer_runtime_repair(&state, &error)? => {
+                return Err(linux_runtime::UnreachableManaged.into());
+            }
+            Err(error) => return Err(error),
+        };
         #[cfg(target_os = "linux")]
         let operation = linux_runtime::route_share(operation, &runtime)?;
         #[cfg(target_os = "linux")]
@@ -1448,22 +1499,22 @@ fn perform_with_locations(
             Operation::Retention(path, days) => controller.set_history_retention(&path, days)?,
             #[cfg(target_os = "macos")]
             Operation::Restart => controller.refresh()?,
-            Operation::Read | Operation::EnterPairing => {
-                let observed = if first_sync_recovery_read {
-                    controller.refresh_pairing()
-                } else {
-                    controller.refresh()
-                };
-                match observed {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        #[cfg(target_os = "macos")]
-                        let error = with_helper_failure(error);
-                        refresh_problem = Some(error);
-                        controller.snapshot()?
-                    }
-                }
-            }
+            // Repair already ran. The snapshot is the same read as Settings refresh.
+            #[cfg(target_os = "linux")]
+            Operation::Read
+            | Operation::EnterPairing
+            | Operation::ReconcileManaged
+            | Operation::MigrateLegacy => refresh_settings_snapshot(
+                &controller,
+                first_sync_recovery_read,
+                &mut refresh_problem,
+            )?,
+            #[cfg(not(target_os = "linux"))]
+            Operation::Read | Operation::EnterPairing => refresh_settings_snapshot(
+                &controller,
+                first_sync_recovery_read,
+                &mut refresh_problem,
+            )?,
             #[cfg(target_os = "linux")]
             Operation::SelectConnection(_) | Operation::Network(..) => controller.refresh()?,
             Operation::Share(path) => {
@@ -1614,6 +1665,10 @@ fn user_error(error: &anyhow::Error) -> String {
     if error.is::<legacy::PreviousConnection>() {
         return legacy::MESSAGE.into();
     }
+    #[cfg(target_os = "linux")]
+    if error.is::<linux_runtime::UnreachableManaged>() {
+        return linux_runtime::UNREACHABLE_MANAGED.into();
+    }
     let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
         "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
@@ -1635,6 +1690,10 @@ fn user_error(error: &anyhow::Error) -> String {
         "This vault’s .stignore needs review before sharing. Required exclusions: .okilum-index, .okilum-save-*, /.claude/worktrees and /worktrees. Includes and negated rules need a separately reviewed policy.".into()
     } else if cfg!(target_os = "linux") && text.contains("existing synced vault") {
         "This vault already belongs to Syncthing. Use Choose existing synced vault below.".into()
+    } else if cfg!(target_os = "linux") && text.contains("foreign managed sync runtime") {
+        "The managed Sync runtime was changed outside Okilum and was left untouched. Restore that runtime, or remove the connection and set Sync up again.".into()
+    } else if cfg!(target_os = "linux") && text.contains("existing managed sync runtime refused") {
+        "The managed Sync runtime could not be updated safely and was left untouched.".into()
     } else if cfg!(target_os = "linux") && text.contains("packaged") {
         "This build does not include the verified Sync runtime. Install a Linux beta with Sync and try again.".into()
     } else if cfg!(target_os = "linux") && text.contains("managed") {

@@ -23,6 +23,7 @@ pub(super) enum Availability {
     Selectable,
     /// Saved `config.xml` path no longer matches this device.
     Moved,
+    Unavailable,
     Unsupported {
         version: String,
     },
@@ -116,7 +117,7 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
     let managed_identity = if inventory
         .candidates
         .iter()
-        .any(|c| c.identity.config_file == managed)
+        .any(|c| paths_match(&c.identity.config_file, &managed))
     {
         Some(daemon::managed_identity(
             managed.parent().unwrap().parent().unwrap(),
@@ -147,7 +148,7 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
         .chain(inventory.incompatible.iter().map(|c| Choice {
             identity: c.identity.clone(),
             folders: c.folders.len(),
-            managed: false,
+            managed: paths_match(&c.identity.config_file, &managed),
             selected: false,
             network: None,
             availability: Availability::Unsupported {
@@ -155,6 +156,26 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
             },
         }))
         .collect::<Vec<_>>();
+    if inventory
+        .unavailable
+        .iter()
+        .any(|path| paths_match(path, &managed))
+        && !choices
+            .iter()
+            .any(|choice| paths_match(&choice.identity.config_file, &managed))
+        && managed_installed(state)?
+    {
+        choices.push(Choice {
+            identity: daemon::managed_prepared_identity(
+                managed.parent().unwrap().parent().unwrap(),
+            )?,
+            folders: 0,
+            managed: true,
+            selected: false,
+            network: None,
+            availability: Availability::Unavailable,
+        });
+    }
     let chosen = if let Some(selected) = selected {
         let selectable = choices.iter().position(|choice| {
             choice.identity == selected && choice.availability == Availability::Selectable
@@ -168,12 +189,13 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
                 Err(_) => None,
             }
         } else if !choices.iter().any(|choice| choice.identity == selected) {
+            let managed_saved = paths_match(&selected.config_file, &managed);
             choices.insert(
                 0,
                 Choice {
                     identity: selected,
                     folders: 0,
-                    managed: false,
+                    managed: managed_saved,
                     selected: false,
                     network: None,
                     availability: Availability::Moved,
@@ -187,7 +209,7 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
         && choices[0].availability == Availability::Selectable
         && inventory.unavailable.is_empty()
         && inventory.incompatible.is_empty()
-        && choices[0].identity.config_file == managed
+        && paths_match(&choices[0].identity.config_file, &managed)
     {
         choices[0].selected = true;
         Some(choices[0].identity.config_file.clone())
@@ -234,6 +256,14 @@ pub(super) fn connection_error(runtime: &Runtime) -> Option<String> {
                 .into(),
         );
     }
+    if !selectable
+        && runtime
+            .choices
+            .iter()
+            .any(|choice| choice.managed && choice.availability == Availability::Unavailable)
+    {
+        return Some(UNREACHABLE_MANAGED.into());
+    }
     if runtime.inventory.candidates.is_empty()
         && runtime.inventory.incompatible.is_empty()
         && runtime.inventory.unavailable.is_empty()
@@ -252,7 +282,26 @@ pub(super) fn select(
     snapshot: &Snapshot,
     controller: &Controller,
 ) -> anyhow::Result<()> {
-    let selected = runtime.inventory.select(path)?;
+    // The locally verified managed runtime may be stopped. Let the user
+    // select another connection, while keeping the full inventory (including
+    // the stopped runtime) for folder overlap and enrollment checks.
+    ensure!(
+        runtime.inventory.unavailable.iter().all(|path| {
+            runtime.choices.iter().any(|choice| {
+                choice.managed
+                    && choice.availability == Availability::Unavailable
+                    && paths_match(path, &choice.identity.config_file)
+            })
+        }),
+        "resolve unavailable Syncthing configurations before enrollment"
+    );
+    let path = path.canonicalize()?;
+    let selected = runtime
+        .inventory
+        .candidates
+        .iter()
+        .find(|candidate| candidate.identity.config_file == path)
+        .context("explicit daemon selection required")?;
     ensure!(
         daemon::compatible_external_version(&selected.version),
         "unsupported Syncthing version"
@@ -406,6 +455,118 @@ mod tests {
     }
 }
 
+pub(super) const UNREACHABLE_MANAGED: &str = "The bundled Sync runtime on this computer needs an update before this connection can be repaired.";
+
+#[derive(Debug)]
+pub(super) struct UnreachableManaged;
+impl std::fmt::Display for UnreachableManaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNREACHABLE_MANAGED)
+    }
+}
+impl std::error::Error for UnreachableManaged {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedRepair {
+    Reconcile,
+    MigrateLegacy,
+}
+
+/// Status-line action for an enrolled runtime. Legacy setup stays blocked until
+/// the separate confirmed migration; a selected or unreachable managed runtime
+/// can be reconciled without an empty inventory.
+pub(super) fn managed_repair(error: Option<&str>) -> Option<ManagedRepair> {
+    if error == Some(super::legacy::MESSAGE) {
+        Some(ManagedRepair::MigrateLegacy)
+    } else if error == Some(UNREACHABLE_MANAGED) {
+        Some(ManagedRepair::Reconcile)
+    } else {
+        None
+    }
+}
+
+pub(super) fn repair_label(error: Option<&str>) -> Option<&'static str> {
+    match managed_repair(error) {
+        Some(ManagedRepair::Reconcile) => Some("Update Sync runtime"),
+        Some(ManagedRepair::MigrateLegacy) => Some("Set up a new Sync connection"),
+        None => None,
+    }
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+pub(super) fn offer_managed_update(choices: &[Choice]) -> bool {
+    choices.iter().any(|choice| choice.managed)
+}
+
+fn regular_file(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(metadata) => Ok(metadata.is_file()),
+    }
+}
+
+pub(super) fn managed_installed(state: &Path) -> anyhow::Result<bool> {
+    let root = state
+        .parent()
+        .context("Sync state parent unavailable")?
+        .join("managed");
+    Ok(regular_file(&root.join("connection.json"))?
+        && regular_file(&root.join("prepared/prepared.json"))?)
+}
+
+/// Repair stays available when discovery already sees this runtime, another
+/// config, or an unreachable daemon. First-time preparation keeps the empty
+/// inventory requirement in `prepare_for_pairing`.
+pub(super) fn reconcile_when_installed(
+    installed: bool,
+    _runtime: Option<&Runtime>,
+    reconcile: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Inventory is intentionally unused. A live candidate or an unreachable
+    // config must not block this repair; first-time setup stays in prepare_for_pairing.
+    if !installed {
+        anyhow::bail!("managed Sync runtime is not installed");
+    }
+    reconcile()
+}
+
+pub(super) fn reconcile_installed(
+    state: &Path,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let root = state
+        .parent()
+        .context("Sync state parent unavailable")?
+        .join("managed");
+    ensure!(
+        managed_installed(state)?,
+        "managed Sync runtime is not installed"
+    );
+    let units = managed_service_directory()?;
+    okilum_sync_controller::linux_bootstrap::reconcile(true, &root, &units, check)
+}
+
+pub(super) fn offer_runtime_repair(state: &Path, error: &anyhow::Error) -> anyhow::Result<bool> {
+    if !managed_installed(state)? {
+        return Ok(false);
+    }
+    let text = format!("{error:#}");
+    Ok(text.contains("Selected Sync connection is unavailable")
+        || text.contains("Syncthing REST unavailable")
+        || text.contains("selected managed runtime preparation changed")
+        || text.contains("verify managed Sync executable"))
+}
+
 /// Pairing entry can prepare only after a complete, empty external inventory.
 /// Unavailable, incompatible and unselected external instances cannot imply absence.
 pub(super) fn prepare_for_pairing(
@@ -490,7 +651,7 @@ mod guided_tests {
             "positive control: fresh pairing invokes bundled preparation implicitly"
         );
         called.set(false);
-        let external = daemon::Candidate {
+        let external = || daemon::Candidate {
             identity: DaemonIdentity {
                 config_file: PathBuf::from("/external/config.xml"),
                 device_id: "external".into(),
@@ -499,7 +660,7 @@ mod guided_tests {
             folders: vec![],
             version: "v1.29.5".into(),
         };
-        let existing = prepare_for_pairing(runtime(vec![], vec![external]), || {
+        let existing = prepare_for_pairing(runtime(vec![], vec![external()]), || {
             called.set(true);
             anyhow::bail!("must not prepare")
         })?;
@@ -522,7 +683,85 @@ mod guided_tests {
             },
         )?;
         assert!(!called.get(), "unavailable inventory is not absence");
+        for unreachable in [false, true] {
+            let make = || {
+                if unreachable {
+                    runtime(vec![PathBuf::from("/managed/config.xml")], vec![])
+                } else {
+                    runtime(vec![], vec![external()])
+                }
+            };
+            let existing = make();
+            let mut prepared = false;
+            prepare_for_pairing(make(), || {
+                prepared = true;
+                anyhow::bail!("must not prepare")
+            })?;
+            assert!(
+                !prepared,
+                "occupied or unreachable inventory still blocks first-time preparation"
+            );
+            let mut reconciled = false;
+            reconcile_when_installed(true, Some(&existing), || {
+                reconciled = true;
+                Ok(())
+            })?;
+            assert!(
+                reconciled,
+                "an enrolled runtime is reconciled while inventory is occupied or unreachable"
+            );
+        }
+        let mut reconciled = false;
+        let error = reconcile_when_installed(false, None, || {
+            reconciled = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!reconciled);
+        assert!(format!("{error:#}").contains("not installed"));
         Ok(())
+    }
+
+    #[test]
+    fn issue3323_settings_offers_reconcile_or_confirmed_migration() {
+        assert_eq!(
+            managed_repair(Some(super::legacy::MESSAGE)),
+            Some(ManagedRepair::MigrateLegacy)
+        );
+        assert_eq!(
+            repair_label(Some(super::legacy::MESSAGE)),
+            Some("Set up a new Sync connection")
+        );
+        assert_eq!(
+            managed_repair(Some(UNREACHABLE_MANAGED)),
+            Some(ManagedRepair::Reconcile)
+        );
+        assert_eq!(
+            repair_label(Some(UNREACHABLE_MANAGED)),
+            Some("Update Sync runtime")
+        );
+        assert_eq!(managed_repair(Some("No compatible Syncthing")), None);
+        assert_eq!(managed_repair(None), None);
+        let down = Choice {
+            identity: DaemonIdentity {
+                config_file: PathBuf::from("/managed/config.xml"),
+                device_id: "down".into(),
+                certificate_hash: "down".into(),
+            },
+            folders: 0,
+            managed: true,
+            selected: false,
+            network: None,
+            availability: Availability::Unavailable,
+        };
+        assert!(
+            offer_managed_update(std::slice::from_ref(&down)),
+            "an unreachable managed runtime still offers an update"
+        );
+        let mut external = down.clone();
+        external.managed = false;
+        external.availability = Availability::Selectable;
+        assert!(!offer_managed_update(std::slice::from_ref(&external)));
     }
 }
 
@@ -591,36 +830,51 @@ mod moved_config_tests {
     const KEY: &str = "synthetic-fixture-key";
 
     struct Rest {
-        root: tempfile::TempDir,
+        root: Option<tempfile::TempDir>,
         config: PathBuf,
         vault: PathBuf,
+        address: std::net::SocketAddr,
         stop: Arc<AtomicBool>,
         server: Option<thread::JoinHandle<()>>,
     }
     impl Rest {
         fn start() -> anyhow::Result<Self> {
             let root = tempfile::tempdir()?;
-            let home = root.path().join("moved");
-            fs::create_dir(&home)?;
+            let base = root.path().canonicalize()?;
+            let mut rest = Self::start_at(base.join("moved"), base.join("Notes"), "v2.1.6")?;
+            rest.root = Some(root);
+            Ok(rest)
+        }
+        fn start_at(home: PathBuf, vault: PathBuf, version: &'static str) -> anyhow::Result<Self> {
+            fs::create_dir_all(&home)?;
             fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-            let vault = root.path().join("Notes");
-            fs::create_dir(&vault)?;
+            if !vault.exists() {
+                fs::create_dir_all(&vault)?;
+            }
             let vault = vault.canonicalize()?;
             let config = home.join("config.xml");
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
             listener.set_nonblocking(true)?;
             fs::write(
                 &config,
                 format!(
-                    "<configuration><gui tls=\"false\"><address>{}</address><apikey>{KEY}</apikey></gui></configuration>",
-                    listener.local_addr()?
+                    "<configuration><gui tls=\"false\"><address>{address}</address><apikey>{KEY}</apikey></gui></configuration>",
                 ),
             )?;
             fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
             fs::write(home.join("cert.pem"), b"synthetic certificate")?;
             let stop = Arc::new(AtomicBool::new(false));
             let stopping = stop.clone();
-            let body = json!({"folders":[{"id":"notes","path":vault}]}).to_string();
+            let body = json!({
+                "folders": [{"id": "notes", "path": vault}],
+                "options": {
+                    "globalAnnounceEnabled": false,
+                    "relaysEnabled": false,
+                    "natEnabled": false,
+                },
+            })
+            .to_string();
             let server = thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 while !stopping.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
@@ -655,9 +909,13 @@ mod moved_config_tests {
                     assert!(authenticated, "inspection omitted authentication");
                     let payload = match request.as_str() {
                         "GET /rest/system/version HTTP/1.1" => {
-                            json!({"version":"v2.1.6"}).to_string()
+                            json!({"version": version}).to_string()
                         }
                         "GET /rest/system/status HTTP/1.1" => json!({"myID":DEVICE}).to_string(),
+                        "GET /rest/system/connections HTTP/1.1" => {
+                            json!({"connections": {}}).to_string()
+                        }
+                        "GET /rest/stats/device HTTP/1.1" => "{}".into(),
                         "GET /rest/config HTTP/1.1" => body.clone(),
                         _ => panic!("unexpected REST call: {request}"),
                     };
@@ -665,12 +923,16 @@ mod moved_config_tests {
                 }
             });
             Ok(Self {
+                root: None,
                 config: config.canonicalize()?,
                 vault,
+                address,
                 stop,
                 server: Some(server),
-                root,
             })
+        }
+        fn root_path(&self) -> &Path {
+            self.root.as_ref().expect("owned root tempdir").path()
         }
         fn identity(&self) -> anyhow::Result<DaemonIdentity> {
             Ok(daemon::discover(std::slice::from_ref(&self.config))
@@ -740,8 +1002,8 @@ mod moved_config_tests {
         let fixture = Rest::start()?;
         let mut saved = fixture.identity()?;
         let live = saved.config_file.clone();
-        saved.config_file = fixture.root.path().join("old/config.xml");
-        let state = state_for(fixture.root.path(), &saved)?;
+        saved.config_file = fixture.root_path().join("old/config.xml");
+        let state = state_for(fixture.root_path(), &saved)?;
         let runtime = inspect(&state, std::slice::from_ref(&live))
             .expect("a moved config must still list the saved connection and the live one");
         assert!(
@@ -785,8 +1047,8 @@ mod moved_config_tests {
         let snapshot = snapshot(fixture.vault.clone());
         let mut other = identity.clone();
         other.device_id = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB".into();
-        other.config_file = fixture.root.path().join("old/config.xml");
-        let state = state_for(fixture.root.path(), &other)?;
+        other.config_file = fixture.root_path().join("old/config.xml");
+        let state = state_for(fixture.root_path(), &other)?;
         let controller = Controller::open(state.clone(), vec![])?;
         assert!(
             select(
@@ -923,10 +1185,10 @@ mod moved_config_tests {
             inventory,
         };
         let mut saved = identity.clone();
-        saved.config_file = fixture.root.path().join("old/config.xml");
+        saved.config_file = fixture.root_path().join("old/config.xml");
         let mut other = saved.clone();
         other.device_id = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB".into();
-        let state = state_for(fixture.root.path(), &other)?;
+        let state = state_for(fixture.root_path(), &other)?;
         write_source_journal(&state, &saved, &fixture.vault)?;
         let controller = Controller::open(state.clone(), vec![])?;
         let before = source_config(&state)?;
@@ -958,6 +1220,186 @@ mod moved_config_tests {
             source_config(&state)?,
             identity.config_file.to_str().unwrap()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn issue3323_incompatible_managed_runtime_still_offers_update() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let sync = base.join("profile/sync");
+        let state = sync.join("direct");
+        let managed = sync.join("managed");
+        let prepared = managed.join("prepared");
+        let managed_home = prepared.join("syncthing");
+        for dir in [&sync, &state, &managed, &prepared, &managed_home] {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let _fixture = Rest::start_at(managed_home, base.join("Notes"), "v2.0.0")?;
+        let runtime = inspect(&state, &[])?;
+        assert_eq!(
+            runtime.inventory.incompatible.len(),
+            1,
+            "positive control: incompatible managed daemon landed in incompatible"
+        );
+        assert_eq!(runtime.choices.len(), 1);
+        assert_eq!(
+            runtime.choices[0].availability,
+            Availability::Unsupported {
+                version: "v2.0.0".into()
+            }
+        );
+        assert!(!runtime.choices[0].selected);
+        assert!(
+            runtime.choices[0].managed,
+            "an incompatible managed runtime must stay marked managed"
+        );
+        assert!(
+            offer_managed_update(&runtime.choices),
+            "an incompatible managed runtime must still offer Update Sync runtime"
+        );
+
+        let runtime_file = sync.join("runtime.json");
+        fs::write(
+            &runtime_file,
+            serde_json::to_vec(&runtime.choices[0].identity)?,
+        )?;
+        fs::set_permissions(&runtime_file, fs::Permissions::from_mode(0o600))?;
+        let with_saved = inspect(&state, &[])?;
+        assert_eq!(with_saved.choices.len(), 1);
+        assert!(with_saved.choices[0].managed);
+        assert!(offer_managed_update(&with_saved.choices));
+        let msg = connection_error(&with_saved).expect("unsupported version message expected");
+        assert!(msg.contains("not supported"), "{msg}");
+
+        let ext_root = tempfile::tempdir()?;
+        let ext_base = ext_root.path().canonicalize()?;
+        let ext_state = ext_base.join("other/sync/direct");
+        fs::create_dir_all(&ext_state)?;
+        let external = Rest::start_at(ext_base.join("external"), ext_base.join("Notes"), "v2.0.0")?;
+        let ext_runtime = inspect(&ext_state, std::slice::from_ref(&external.config))?;
+        assert_eq!(ext_runtime.choices.len(), 1);
+        assert!(!ext_runtime.choices[0].managed);
+        assert!(!offer_managed_update(&ext_runtime.choices));
+        Ok(())
+    }
+
+    #[test]
+    fn issue3323_unavailable_managed_without_runtime_json_offers_repair() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let sync = base.join("profile/sync");
+        let state = sync.join("direct");
+        let managed = sync.join("managed");
+        let prepared = managed.join("prepared");
+        let home = prepared.join("syncthing");
+        for dir in [&sync, &state, &managed, &prepared, &home] {
+            fs::create_dir_all(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let fixture = Rest::start_at(home.clone(), base.join("Notes"), "v2.1.6")?;
+        let identity = fixture.identity()?;
+        let rest_address = fixture.address;
+        let external =
+            Rest::start_at(base.join("external"), base.join("External Notes"), "v2.1.7")?;
+        drop(fixture);
+        identity.verify_local()?;
+        let offline = identity
+            .connect()
+            .err()
+            .expect("managed REST must be stopped");
+        assert!(format!("{offline:#}").contains("Syncthing REST unavailable"));
+
+        fs::write(home.join("key.pem"), b"synthetic key")?;
+        fs::set_permissions(home.join("key.pem"), fs::Permissions::from_mode(0o600))?;
+        let runtime_bin = managed.join("syncthing");
+        fs::write(&runtime_bin, b"old-runtime")?;
+        // SHA-256 of the fixture executable above, representing the previously enrolled package.
+        let binary_hash = "d8994843c77be961f40bdb98ff3b41c15165405aa0097307f62b1ad806517c9f";
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o500))?;
+        let request = daemon::Preparation {
+            executable: runtime_bin,
+            rest_address,
+            listen_address: "0.0.0.0:10".parse()?,
+        };
+        fs::write(
+            managed.join("connection.json"),
+            serde_json::to_vec(&request)?,
+        )?;
+        fs::set_permissions(
+            managed.join("connection.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        fs::write(
+            prepared.join("prepared.json"),
+            serde_json::to_vec(&json!({
+                "request": request,
+                "binary_version": "v2.1.6",
+                "binary_hash": binary_hash,
+                "identity": identity,
+            }))?,
+        )?;
+        fs::set_permissions(
+            prepared.join("prepared.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        assert!(!sync.join("runtime.json").exists());
+        assert!(managed_installed(&state)?);
+
+        let ticket = Epoch::default().ticket();
+        let locations = || Ok((state.clone(), vec![external.config.clone()]));
+        let both = perform_with_locations(None, Operation::Read, &ticket, locations)
+            .context("Read must publish a healthy external runtime beside a stopped managed one")?;
+        assert!(offer_managed_update(&both.runtimes));
+        assert!(both.runtimes.iter().any(|choice| {
+            choice.identity.config_file == external.config
+                && choice.availability == Availability::Selectable
+                && !choice.selected
+                && !choice.managed
+        }));
+
+        let stopped = perform_with_locations(
+            Some(both.controller.clone()),
+            Operation::Read,
+            &ticket,
+            || Ok((state.clone(), vec![])),
+        )?;
+        assert!(offer_managed_update(&stopped.runtimes));
+        assert!(!stopped
+            .runtimes
+            .iter()
+            .any(|choice| choice.availability == Availability::Selectable));
+
+        let selected = perform_with_locations(
+            Some(both.controller),
+            Operation::SelectConnection(external.config.clone()),
+            &ticket,
+            locations,
+        )?;
+        assert_eq!(saved_identity(&state)?, Some(external.identity()?));
+        assert!(selected
+            .runtimes
+            .iter()
+            .any(|choice| choice.selected && choice.identity.config_file == external.config));
+        assert!(offer_managed_update(&selected.runtimes));
+        fs::remove_file(selection_path(&state)?)?;
+
+        fs::write(home.join("cert.pem"), b"tampered")?;
+        let cert_err = inspect(&state, &[])
+            .err()
+            .expect("tampered cert must fail closed");
+        assert!(
+            !offer_runtime_repair(&state, &cert_err)?,
+            "tampered cert must not offer repair: {cert_err:#}"
+        );
+        fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+
+        fs::remove_file(managed.join("connection.json"))?;
+        assert!(!managed_installed(&state)?);
+        let uninstalled = inspect(&state, &[])?;
+        assert!(uninstalled.choices.is_empty());
+        assert!(!offer_managed_update(&uninstalled.choices));
         Ok(())
     }
 }

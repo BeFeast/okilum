@@ -20,7 +20,12 @@ pub(crate) use linux::managed_listen_address;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::managed_transport_identity;
 #[cfg(target_os = "linux")]
-pub use linux::{configuration_paths, managed_identity, prepare, prepare_lan, Preparation};
+pub use linux::{
+    configuration_paths, managed_identity, managed_prepared_identity, prepare, prepare_lan,
+    Preparation,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{managed_binary_pin, repin_managed_binary};
 
 #[cfg(target_os = "macos")]
 pub use crate::sidecar::macos::bootstrap::managed_source_identity as managed_identity;
