@@ -336,17 +336,23 @@ pub(crate) fn load_linux_install(cx: &mut App) {
 /// Preserve non-system channel labels, including development and Sprint.
 #[cfg(target_os = "linux")]
 pub(crate) fn display_channel(channel: &str) -> &str {
-    use crate::updater::linux_repo::Source;
-
-    if std::env::var_os("APPIMAGE").is_some()
-        || !matches!(
-            channel,
-            "Beta" | "Stable" | "Beta and Stable" | "System packages"
-        )
-    {
+    if std::env::var_os("APPIMAGE").is_some() {
         return channel;
     }
-    let Some(install) = linux_install() else {
+    map_channel(channel, linux_install())
+}
+
+#[cfg(target_os = "linux")]
+fn map_channel<'a>(channel: &'a str, install: Option<&LinuxInstall>) -> &'a str {
+    use crate::updater::linux_repo::Source;
+
+    if !matches!(
+        channel,
+        "Beta" | "Stable" | "Beta and Stable" | "System packages"
+    ) {
+        return channel;
+    }
+    let Some(install) = install else {
         return channel;
     };
     match install.repo {
@@ -508,12 +514,30 @@ mod tests {
     #[test]
     fn issue3331_uncached_display_preserves_the_channel() {
         // Startup diagnostics and an immediate Copy can run before the probe finishes.
-        assert!(linux_install().is_none());
         for name in ["Beta", "Stable", "Beta and Stable", "System packages"] {
-            assert_eq!(display_channel(name), name);
+            assert_eq!(map_channel(name, None), name);
         }
-        let line = report_with(None, "Beta");
-        assert!(line.contains(", beta channel) — "), "{line}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_cached_display_uses_the_detected_repo_for_system_channels() {
+        use crate::updater::linux_repo::Source;
+
+        for (repo, expected) in [
+            (Some(Source::Beta), "Beta"),
+            (Some(Source::Stable), "Stable"),
+            (Some(Source::Both), "Beta and Stable"),
+            (Some(Source::Unknown), "System packages"),
+            (None, "System packages"),
+        ] {
+            let install = LinuxInstall {
+                kind: "binary".into(),
+                repo,
+            };
+            assert_eq!(map_channel("Beta", Some(&install)), expected);
+            assert_eq!(map_channel("Sprint", Some(&install)), "Sprint");
+        }
     }
 
     /// #3331: ownership comes from the package manager, not the path.
