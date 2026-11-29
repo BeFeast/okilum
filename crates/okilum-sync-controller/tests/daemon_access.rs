@@ -226,6 +226,29 @@ fn external_217_compatibility_does_not_change_bundled_pin() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn issue_3322_unsupported_release_stays_visible_and_unselectable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let fixture = Fixture::new(root.path(), "upgraded", DEVICE, "v2.2.0")?;
+    let found = discover(&[fixture.config.clone()]);
+    assert!(
+        found.candidates.is_empty(),
+        "an unsupported release cannot become a client"
+    );
+    assert!(
+        found.unavailable.is_empty(),
+        "a readable upgraded daemon is diagnostic, not an outage"
+    );
+    assert_eq!(found.incompatible.len(), 1);
+    assert_eq!(found.incompatible[0].version, "v2.2.0");
+    assert!(found.select(&fixture.config).is_err());
+    assert!(
+        found.folders().is_ok(),
+        "known folders stay available for overlap checks"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sync_2710_persisted_attachment_migrates_and_survives_device_renumbering() -> Result<()> {

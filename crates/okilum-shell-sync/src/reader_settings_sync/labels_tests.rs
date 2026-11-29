@@ -191,6 +191,7 @@ fn sync_labels_managed_external_and_paused_wording(cx: &mut TestAppContext) {
                 managed: true,
                 selected: true,
                 network: None,
+                availability: linux_runtime::Availability::Selectable,
             }];
             assert_eq!(view.vault_connection_label(&vault), "Synced by Okilum");
             view.runtimes[0].managed = false;

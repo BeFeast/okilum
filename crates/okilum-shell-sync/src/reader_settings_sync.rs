@@ -1316,7 +1316,13 @@ fn perform_with_locations(
                 })?;
             }
             if let Operation::SelectConnection(path) = &operation {
-                linux_runtime::select(&state, &mut runtime, path, &controller.snapshot()?)?;
+                linux_runtime::select(
+                    &state,
+                    &mut runtime,
+                    path,
+                    &controller.snapshot()?,
+                    &controller,
+                )?;
             }
             if matches!(
                 &operation,
@@ -1643,14 +1649,27 @@ fn user_error(error: &anyhow::Error) -> String {
         "This folder already contains files. Your files have not changed. Return to Choose folder to review a lossless merge preview.".into()
     } else if text.contains("expired") {
         "This pairing URL expired. Create a new one on the other computer.".into()
+    } else if text.contains("unsupported syncthing version")
+        || text.contains("unsupported inventory version")
+    {
+        "This Syncthing version is not supported. Check again after using Syncthing v2.1.6 or v2.1.7."
+            .into()
     } else if text.contains("daemon")
         || text.contains("configuration")
         || text.contains("syncthing")
     {
         "No compatible Syncthing connection is available. Select the existing instance explicitly, or check its connection and refresh.".into()
     } else if text.contains("attached replica identity changed") {
-        "The saved vault identity needs repair. Use Fix to reconnect this computer's existing Sync."
-            .into()
+        #[cfg(target_os = "macos")]
+        {
+            "The saved vault identity needs repair. Use Fix to reconnect this computer's existing Sync."
+                .into()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "The saved vault identity does not match this connection. Choose the existing Sync connection if it is the same computer."
+                .into()
+        }
     } else if text.contains("reject") {
         "The other computer declined pairing. Create a new pairing URL to try again.".into()
     } else {
@@ -1892,6 +1911,7 @@ pub mod test_support {
                         managed: true,
                         selected: true,
                         network: None,
+                        availability: linux_runtime::Availability::Selectable,
                     }],
                     vaults: (0..12)
                         .map(|i| PathBuf::from(format!("/fixture-vault-{i}")))

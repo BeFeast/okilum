@@ -14,7 +14,33 @@ impl SyncSettings {
                 let in_use = self
                     .snapshot
                     .as_ref()
-                    .is_some_and(|s| !s.peers.is_empty() || !s.attached.is_empty() || s.preparing);
+                    .is_some_and(linux_runtime::connection_in_use);
+                let preparing = self.snapshot.as_ref().is_some_and(|s| s.preparing);
+                let same_saved_device = self.runtimes.iter().any(|saved| {
+                    saved.availability == linux_runtime::Availability::Moved
+                        && saved.identity.device_id == runtime.identity.device_id
+                        && saved.identity.certificate_hash == runtime.identity.certificate_hash
+                });
+                let label = match &runtime.availability {
+                    linux_runtime::Availability::Moved => "Saved connection moved",
+                    linux_runtime::Availability::Unsupported { version } => {
+                        let _ = version;
+                        "Unsupported version"
+                    }
+                    linux_runtime::Availability::Selectable if runtime.selected => "Selected",
+                    linux_runtime::Availability::Selectable => "Use connection",
+                };
+                let note = match &runtime.availability {
+                    linux_runtime::Availability::Moved => Some(
+                        "This saved file is gone. Choose the matching connection below."
+                            .to_string(),
+                    ),
+                    linux_runtime::Availability::Unsupported { version } => Some(format!(
+                        "Syncthing {version} cannot be selected. Check again after v2.1.6 or v2.1.7."
+                    )),
+                    linux_runtime::Availability::Selectable => None,
+                };
+                let selectable = runtime.availability == linux_runtime::Availability::Selectable;
                 content = content.child(
                     h_flex()
                         .gap_2()
@@ -38,14 +64,18 @@ impl SyncSettings {
                                 .collect::<String>(),
                             presentation::vault_count(runtime.folders)
                         )))
+                        .when_some(note, |row, note| row.child(div().text_sm().child(note)))
                         .child(
                             Button::new(("sync-select-runtime", index))
-                                .label(if runtime.selected {
-                                    "Selected"
-                                } else {
-                                    "Use connection"
-                                })
-                                .disabled(self.locked() || runtime.selected || in_use)
+                                .label(label)
+                                .disabled(linux_runtime::use_connection_disabled(
+                                    self.locked(),
+                                    selectable,
+                                    runtime.selected,
+                                    preparing,
+                                    in_use,
+                                    same_saved_device,
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run(Operation::SelectConnection(path.clone()), cx)
                                 })),

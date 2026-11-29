@@ -41,6 +41,32 @@ impl Source {
     pub(super) fn owns(&self, folder: &str) -> bool {
         self.active && self.id == folder
     }
+    pub(super) fn daemon(&self) -> &DaemonIdentity {
+        &self.daemon
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(super) fn rebind_daemon(&mut self, previous: &DaemonIdentity, next: &DaemonIdentity) {
+        if self.daemon == *previous {
+            self.daemon = next.clone();
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(id: &str, path: PathBuf, daemon: DaemonIdentity, active: bool) -> Self {
+        Self {
+            history: history::Policy::default(),
+            create_ignores: create_ignores::Policy::default(),
+            id: id.into(),
+            path,
+            root_identity: (0, 0),
+            daemon,
+            ignores: Vec::new(),
+            folder: serde_json::json!({}),
+            witness: None,
+            active,
+        }
+    }
 }
 impl Controller {
     /// User consent to share this ordinary vault with this computer's approved

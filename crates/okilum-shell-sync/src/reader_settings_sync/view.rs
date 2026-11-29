@@ -594,8 +594,13 @@ impl SyncSettings {
                 .is_some_and(|e| e.contains("already belongs to Syncthing"));
             let connection = self.error.as_ref().is_some_and(|e| {
                 e.contains("Choose which existing Sync connection")
+                    || e.contains("Choose the existing Sync connection")
                     || e.contains("Select the existing instance explicitly")
             });
+            let check_again = self
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("Check again"));
             line = line.child(
                 Button::new("sync-retry")
                     .flex_shrink_0()
@@ -605,6 +610,8 @@ impl SyncSettings {
                         "Review existing setup"
                     } else if connection {
                         "Choose connection"
+                    } else if check_again {
+                        "Check again"
                     } else {
                         "Try again"
                     })

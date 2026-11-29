@@ -113,6 +113,9 @@ pub struct Candidate {
 }
 pub struct Discovery {
     pub candidates: Vec<Candidate>,
+    /// Authenticated, but outside the releases Okilum can operate.
+    /// Visible for diagnosis; never selectable and never treated as absence.
+    pub incompatible: Vec<Candidate>,
     /// An inaccessible candidate cannot silently be treated as no existing daemon.
     pub unavailable: Vec<PathBuf>,
 }
@@ -136,6 +139,7 @@ impl Discovery {
         Ok(self
             .candidates
             .iter()
+            .chain(&self.incompatible)
             .flat_map(|c| c.folders.clone())
             .collect())
     }
@@ -146,10 +150,11 @@ pub fn discover(configs: &[PathBuf]) -> Discovery {
     let mut paths = BTreeSet::new();
     let mut result = Discovery {
         candidates: vec![],
+        incompatible: vec![],
         unavailable: vec![],
     };
     for path in configs {
-        let inspected = (|| -> Result<Candidate> {
+        let inspected = (|| -> Result<(Candidate, bool)> {
             let path = path.canonicalize()?;
             ensure!(paths.insert(path.clone()), "duplicate candidate");
             let config = read_config(&path)?;
@@ -158,10 +163,7 @@ pub fn discover(configs: &[PathBuf]) -> Discovery {
                 .as_str()
                 .context("missing version")?
                 .to_owned();
-            ensure!(
-                compatible_external_version(&version) || version == "v1.29.5",
-                "unsupported inventory version"
-            );
+            let supported = compatible_external_version(&version) || version == "v1.29.5";
             let id = api.identity()?["myID"]
                 .as_str()
                 .context("missing device identity")?
@@ -179,23 +181,28 @@ pub fn discover(configs: &[PathBuf]) -> Discovery {
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(Candidate {
-                identity: DaemonIdentity {
-                    device_id: id,
-                    certificate_hash: fingerprint(&path)?,
-                    config_file: path,
+            Ok((
+                Candidate {
+                    identity: DaemonIdentity {
+                        device_id: id,
+                        certificate_hash: fingerprint(&path)?,
+                        config_file: path,
+                    },
+                    folders,
+                    version,
                 },
-                folders,
-                version,
-            })
+                supported,
+            ))
         })();
         match inspected {
-            Ok(candidate) => result.candidates.push(candidate),
+            Ok((candidate, true)) => result.candidates.push(candidate),
+            Ok((candidate, false)) => result.incompatible.push(candidate),
             Err(_)
                 if path.canonicalize().is_ok_and(|p| {
                     result
                         .candidates
                         .iter()
+                        .chain(&result.incompatible)
                         .any(|c| c.identity.config_file == p)
                 }) => {}
             Err(_) => result.unavailable.push(path.clone()),
