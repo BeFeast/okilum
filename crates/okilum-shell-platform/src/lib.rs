@@ -35,6 +35,8 @@ pub mod reader_trash_fs;
 pub mod reader_trash_fs;
 #[cfg(windows)]
 pub mod url_protocol;
+#[cfg(any(windows, test))]
+pub mod windows_uninstall;
 
 #[cfg(test)]
 #[allow(dead_code)]

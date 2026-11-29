@@ -1476,7 +1476,7 @@ pub(crate) fn sweep_stale_search_sessions() {
 pub(crate) fn uninstall() {
     match windows_hook(&windows::Installed) {
         Ok(report) => diagnostic_error!("Okilum uninstall: {report:?}"),
-        Err(error) => diagnostic_error!("Okilum uninstall removed nothing: {error:#}"),
+        Err(error) => diagnostic_error!("Okilum uninstall kept app data: {error:#}"),
     }
 }
 
@@ -1505,37 +1505,37 @@ trait WindowsHost {
     fn show_notice(&self, notice: &str);
 }
 
-/// The Windows hook (#3109). The purge plan that keeps Sync's identity
-/// (`Okilum\Sync`, `Okilum\SyncDirect`; `%LOCALAPPDATA%\okilum` is the same
-/// NTFS folder as their parent) is decided canonically first; then Sync's task
-/// is stopped through the authenticated stop and unregistered; only then are
-/// registrations, state, config and dumps removed. When a path cannot be
-/// resolved or the stop fails, it removes nothing.
+/// Plan the purge before requesting the authenticated stop. Both the Settings
+/// preflight and the hook need the same validation and Sync stop.
+#[cfg(any(windows, test))]
+fn prepare_windows_purge(host: &impl WindowsHost) -> anyhow::Result<Plan> {
+    use anyhow::Context as _;
+    let sync = host.sync_state_directory()?;
+    let direct = sync
+        .parent()
+        .context("Sync state parent unavailable")?
+        .join("SyncDirect");
+    let plan = Plan::keeping(&host.roots(), &[sync, direct])?;
+    if !host.isolated_profile() {
+        host.stop_sync()
+            .context("Okilum could not stop and unregister Sync")?;
+    }
+    Ok(plan)
+}
+
+/// Velopack removes the install root even if this callback fails or times out.
+/// Clear Okilum's shell registrations up front. The purge of app data still
+/// requires a valid retention plan and a verified Sync stop.
 #[cfg(any(windows, test))]
 fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
-    // The drafts notice is launched first, read-only and on its own thread
-    // (#3307), so it never takes time from the Sync stop or the purge: after
-    // Update.exe has exited it lists the journals still in the drafts folder,
-    // whatever happened here.
+    // Arm the read-only drafts notice in parallel with the hook work (#3307).
     let state = host.state_directory();
     let drafts = state.as_deref().map(draft_spellings).unwrap_or_default();
     let notice = host.remove_leftovers(&drafts, false, true);
+    host.remove_registrations();
     let outcome = stop_then_remove(
-        || {
-            use anyhow::Context as _;
-            let sync = host.sync_state_directory()?;
-            let direct = sync
-                .parent()
-                .context("Sync state parent unavailable")?
-                .join("SyncDirect");
-            let plan = Plan::keeping(&host.roots(), &[sync, direct])?;
-            if !host.isolated_profile() {
-                host.stop_sync()?;
-            }
-            Ok(plan)
-        },
+        || prepare_windows_purge(host),
         |plan| {
-            host.remove_registrations();
             purge_planned(
                 &plan,
                 state.as_deref(),
@@ -1556,7 +1556,7 @@ fn windows_hook(host: &impl WindowsHost) -> anyhow::Result<Report> {
                 }
             }
         }
-        // Nothing was removed, yet Velopack still removes the app.
+        // App data was kept, but Velopack still removes the app.
         Err(_) if !notifying => {
             if let Some(text) = drafts_stay_notice(&drafts) {
                 host.show_notice(&text);
@@ -1576,7 +1576,7 @@ pub(crate) enum Launch {
 #[cfg(any(windows, test))]
 impl Launch {
     /// Whether the helper started (waits for a launch still running; each is
-    /// bounded by `HELPER_LAUNCH_LIMIT`).
+    /// bounded by the platform launcher).
     fn started(self) -> bool {
         match self {
             Self::Done(started) => started,
@@ -1585,7 +1585,7 @@ impl Launch {
     }
 }
 
-/// When the hook removed nothing: the journals that stay, read-only.
+/// When the hook kept app data: the journals that stay, read-only.
 #[cfg(any(windows, test))]
 fn drafts_stay_notice(drafts: &[PathBuf]) -> Option<String> {
     let folder = drafts.iter().find(|folder| folder.is_dir())?;
@@ -1600,7 +1600,8 @@ fn drafts_stay_notice(drafts: &[PathBuf]) -> Option<String> {
             report.kept_drafts.push(KeptDraft {
                 source: path,
                 note,
-                reason: "Okilum could not stop Sync and removed none of its data".into(),
+                reason: "Okilum could not finish its uninstall cleanup and kept its app data"
+                    .into(),
             });
         }
     }
@@ -1622,92 +1623,6 @@ fn draft_spellings(state: &Path) -> Vec<PathBuf> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
-}
-
-/// How long the hook waits for one detached-helper launch (#3307).
-#[cfg_attr(not(windows), allow(dead_code))]
-const HELPER_LAUNCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Run `command` to completion within `limit`: true only when it exited
-/// successfully in time; one still running at the deadline is killed.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn run_bounded(command: &mut std::process::Command, limit: std::time::Duration) -> bool {
-    let Ok(mut child) = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            _ => {
-                // Termination is asynchronous on Windows: never wait for it.
-                let _ = child.kill();
-                return false;
-            }
-        }
-    }
-}
-
-/// `windows_uninstall_cleanup.ps1` with its install root, local app data and
-/// the drafts folder whose remaining journals it lists (empty: none).
-// Called by the Windows uninstall hook; tested everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn cleanup_script(local: &Path, drafts: &[PathBuf], remove: bool, notify: bool) -> String {
-    let drafts: Vec<String> = drafts.iter().map(|d| d.display().to_string()).collect();
-    format!(
-        "$Root={}\n$Local={}\n$Drafts={}\n$Remove=${remove}\n$Notify=${notify}\n{}",
-        powershell_string(&local.join("BeFeast.Okilum").display().to_string()),
-        powershell_string(&local.display().to_string()),
-        powershell_string(&drafts.join("\n")),
-        include_str!("windows_uninstall_cleanup.ps1")
-    )
-}
-
-/// A PowerShell expression for `text`, carried as base64 UTF-8: PowerShell
-/// also ends single-quoted strings at typographic quotes (`O’Brien`).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn powershell_string(text: &str) -> String {
-    format!(
-        "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{}'))",
-        base64_encode(text.as_bytes())
-    )
-}
-
-/// PowerShell `-EncodedCommand`: base64 of the UTF-16LE script.
-// Called by the Windows uninstall hook; tested everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn encoded_command(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64_encode(&bytes)
-}
-
-// Called by the Windows uninstall hook; tested everywhere.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                TABLE[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }
 
 /// `okilum --uninstall-data [--yes]`: remove this user's Okilum data after
@@ -2123,8 +2038,108 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
 }
 
 #[cfg(windows)]
+pub(crate) use windows::uninstall_from_settings;
+
+pub(crate) fn settings_uninstall_available() -> bool {
+    #[cfg(windows)]
+    return windows::uninstaller().is_ok();
+    #[cfg(not(windows))]
+    cfg!(target_os = "macos")
+}
+
+#[cfg(windows)]
 mod windows {
     use std::process::Command;
+
+    use okilum_shell_platform::windows_uninstall::{
+        remove_crash_dumps, remove_leftovers_after_exit,
+    };
+
+    pub(super) fn uninstaller() -> anyhow::Result<std::path::PathBuf> {
+        use okilum_core::shell_integration::{read_install_witness, startup_repair, StartupRepair};
+        anyhow::ensure!(
+            crate::reader_history::isolated_state_directory().is_none(),
+            "Uninstall is unavailable in an isolated profile."
+        );
+        let exe = std::env::current_exe()?;
+        anyhow::ensure!(
+            startup_repair(&exe, &read_install_witness(&exe)) == StartupRepair::Restore,
+            "Open the installed Okilum app to uninstall it."
+        );
+        let root = exe
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| anyhow::anyhow!("Could not locate the Okilum installation."))?;
+        anyhow::ensure!(
+            !root.join(".msi-installed").try_exists()?,
+            "Remove the MSI installation from Windows Settings."
+        );
+        Ok(root.join("Update.exe"))
+    }
+
+    pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::App) {
+        use crate::reader_settings_sync::{serial_actions, serve_paired, suspend, ADMISSION};
+        use anyhow::Context as _;
+        let asking = window.window_handle();
+        let confirmed = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Uninstall Okilum?",
+            Some("This removes Okilum and its settings from this computer. Your notes and Sync identity are kept."),
+            &["Uninstall", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |cx| {
+            if confirmed.await != Ok(0) || !ADMISSION.try_close() {
+                return;
+            }
+            cx.update(suspend);
+            let preflight = cx
+                .background_executor()
+                .spawn(async {
+                    let _serial = serial_actions();
+                    let update = uninstaller()?;
+                    super::prepare_windows_purge(&Installed)
+                        .context("Could not verify that Okilum can safely uninstall")?;
+                    Ok::<_, anyhow::Error>(update)
+                })
+                .await;
+            let result = preflight.and_then(|update| {
+                cx.update(|cx| {
+                    // Velopack forcibly stops the app. Protect the latest edits
+                    // immediately before handing off, even if another window is open.
+                    crate::reader_update_restart::protect_editors(cx)?;
+                    Command::new(update)
+                        .arg("--uninstall")
+                        .spawn()
+                        .context("Could not launch the Okilum uninstaller")?;
+                    cx.quit();
+                    Ok(())
+                })
+            });
+            if let Err(error) = result {
+                ADMISSION.reopen();
+                cx.update(serve_paired);
+                let message = format!("{error:#}");
+                let title = "Okilum was not uninstalled";
+                let shown = asking.update(cx, |_, window, cx| {
+                    window.prompt(
+                        gpui::PromptLevel::Critical,
+                        title,
+                        Some(&message),
+                        &["OK"],
+                        cx,
+                    )
+                });
+                match shown {
+                    Ok(answer) => {
+                        let _ = answer.await;
+                    }
+                    Err(_) => show_warning(title, &message),
+                }
+            }
+        })
+        .detach();
+    }
 
     /// Notifications register this AUMID (gpui system_notifications).
     const AUMID_KEY: &str = r"HKCU\Software\Classes\AppUserModelId\com.befeast.okilum";
@@ -2184,21 +2199,22 @@ mod windows {
             }
         }
         fn show_notice(&self, notice: &str) {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
-            let text: Vec<u16> = notice.encode_utf16().chain(Some(0)).collect();
-            let title: Vec<u16> = "Okilum: unsaved drafts were kept"
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            // The buffers remain alive throughout the synchronous Win32 call.
-            unsafe {
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    text.as_ptr(),
-                    title.as_ptr(),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
+            show_warning("Okilum: unsaved drafts were kept", notice);
+        }
+    }
+
+    fn show_warning(title: &str, message: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        // The buffers remain alive throughout the synchronous Win32 call.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
         }
     }
 
@@ -2206,63 +2222,6 @@ mod windows {
         let _ = Command::new("reg.exe")
             .args(["delete", AUMID_KEY, "/f"])
             .status();
-    }
-
-    /// The rest of the uninstall (`windows_uninstall_cleanup.ps1`) has to wait
-    /// until Velopack's Update.exe exits: Velopack appends to its per-app log
-    /// after this hook returns, and Explorer records the shortcuts and
-    /// executables while they are removed. Velopack runs the hook in a job that
-    /// ends with it, which kills ordinary child processes, so the waiting
-    /// cleanup is created through WMI (`Win32_Process.Create`), outside that job.
-    pub(super) fn remove_leftovers_after_exit(
-        drafts: &[std::path::PathBuf],
-        remove: bool,
-        notify: bool,
-    ) -> bool {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Some(local) = dirs::data_local_dir() else {
-            return false;
-        };
-        // Exit status 0 only when WMI answers and reports the process created.
-        let launch = format!(
-            "try {{ $created = Invoke-CimMethod -ErrorAction Stop -OperationTimeoutSec 8 \
-             -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell.exe -NoProfile \
-             -NonInteractive -WindowStyle Hidden -EncodedCommand {}'}} }} catch {{ exit 1 }}; \
-             if ($null -ne $created -and $created.ReturnValue -eq 0) {{ exit 0 }} else {{ exit 1 }}",
-            super::encoded_command(&super::cleanup_script(&local, drafts, remove, notify))
-        );
-        let mut command = Command::new("powershell.exe");
-        command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &launch,
-            ])
-            .creation_flags(CREATE_NO_WINDOW);
-        // A launcher that hangs counts as not started; the hook never waits
-        // on it before the Sync stop and the purge.
-        super::run_bounded(&mut command, super::HELPER_LAUNCH_LIMIT)
-    }
-
-    /// Windows Error Reporting keeps local dumps named after the executable.
-    pub(super) fn remove_crash_dumps() {
-        let Some(folder) = dirs::data_local_dir().map(|d| d.join("CrashDumps")) else {
-            return;
-        };
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .starts_with("okilum.exe.")
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
     }
 }
 
@@ -2274,75 +2233,6 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
-    }
-
-    #[test]
-    fn encoded_command_is_powershell_utf16le_base64() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        // Checked against Python: base64("ls 'a'".encode("utf-16-le")).
-        assert_eq!(encoded_command("ls 'a'"), "bABzACAAJwBhACcA");
-    }
-
-    #[test]
-    fn windows_cleanup_script_quotes_its_paths_and_covers_shell_records() {
-        // A typographic apostrophe ends a single-quoted PowerShell string too.
-        let local = Path::new("C:\\Users\\o’brien\\AppData\\Local");
-        let drafts = [
-            local.join("okilum").join("editor-drafts"),
-            PathBuf::from(r"D:\Okilum’s drafts"),
-        ];
-        let script = cleanup_script(local, &drafts, true, false);
-        let root = local.join("BeFeast.Okilum").display().to_string();
-        let mut lines = script.lines();
-        assert_eq!(
-            lines.next(),
-            Some(format!("$Root={}", powershell_string(&root)).as_str())
-        );
-        assert_eq!(
-            lines.next(),
-            Some(format!("$Local={}", powershell_string(&local.display().to_string())).as_str())
-        );
-        assert_eq!(
-            lines.next(),
-            Some(
-                format!(
-                    "$Drafts={}",
-                    powershell_string(&format!("{}\n{}", drafts[0].display(), drafts[1].display()))
-                )
-                .as_str()
-            )
-        );
-        // Only base64 sits between quotes: no apostrophe of any kind.
-        let head: String = script.lines().take(3).collect();
-        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '"'] {
-            assert!(!head.contains(quote), "{head}");
-        }
-        assert_eq!(head.matches('\'').count(), 6, "{head}");
-        assert_eq!(
-            powershell_string("O’Brien"),
-            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('T+KAmUJyaWVu'))"
-        );
-        assert!(script.contains("Get-ChildItem -LiteralPath $folder"));
-        assert!(script.contains("$Drafts -split"));
-        assert!(script.contains("MessageBox]::Show($text"));
-        assert!(script.contains("\n$Remove=$true\n$Notify=$false\n"));
-        let notice_only = cleanup_script(local, &[], false, true);
-        assert!(notice_only.contains("FromBase64String(''))\n$Remove=$false\n$Notify=$true\n"));
-        for wanted in [
-            "velopack_BeFeast.Okilum.log",
-            r"Shell\MuiCache",
-            r"Compatibility Assistant\Store",
-            "ApplicationAssociationToasts",
-            r"Search\JumplistData",
-            r"Start\TileProperties\W~$id",
-            "UserAssist",
-        ] {
-            assert!(script.contains(wanted), "cleanup misses {wanted}");
-        }
     }
 
     #[test]
@@ -3049,42 +2939,15 @@ mod tests {
             [
                 "state",
                 "notice",
+                "registrations",
                 "roots",
                 "stop",
-                "registrations",
                 "leftovers"
             ]
         );
     }
 
-    /// #3307: a helper launch that never returns cannot hold the Windows
-    /// hook past its budget; it counts as not started and is killed.
-    #[cfg(unix)]
-    #[test]
-    fn a_hanging_helper_launch_is_bounded_and_counts_as_not_started() {
-        let limit = std::time::Duration::from_millis(300);
-        let started = std::time::Instant::now();
-        assert!(!run_bounded(
-            std::process::Command::new("/bin/sh").args(["-c", "sleep 30"]),
-            limit
-        ));
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(!run_bounded(
-            std::process::Command::new("/bin/sh").args(["-c", "exit 1"]),
-            limit
-        ));
-        assert!(!run_bounded(
-            &mut std::process::Command::new("/nonexistent/okilum-launcher"),
-            limit
-        ));
-        // Positive control: a launch that succeeds in time.
-        assert!(run_bounded(
-            std::process::Command::new("/bin/sh").args(["-c", "exit 0"]),
-            std::time::Duration::from_secs(5)
-        ));
-    }
-
-    /// #3307: Sync cannot be stopped, so the hook removes nothing; the drafts
+    /// #3307: Sync cannot be stopped, so the hook keeps app data. The drafts
     /// notice was armed before the stop, and when it could not start the
     /// hook names the journals that stay itself.
     #[test]
@@ -3098,7 +2961,10 @@ mod tests {
         write(&journal, &text);
         host.stop = Err("Sync helper is not answering");
         assert!(windows_hook(&host).is_err());
-        assert_eq!(host.events(), ["state", "notice", "roots", "stop"]);
+        assert_eq!(
+            host.events(),
+            ["state", "notice", "registrations", "roots", "stop"]
+        );
         assert!(host
             .drafts
             .borrow()
@@ -3112,7 +2978,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), text);
         let notice = host.notice.borrow().clone().unwrap();
         assert!(notice.contains(&journal.display().to_string()), "{notice}");
-        assert!(notice.contains("could not stop Sync"), "{notice}");
+        assert!(notice.contains("kept its app data"), "{notice}");
     }
 
     /// #3307: an editor that starts its first draft after the guard looked
@@ -3554,11 +3420,8 @@ mod tests {
         }
     }
 
-    /// #3109, through the production hook `windows_hook`: Sync's task is
-    /// stopped (authenticated stop + unregister) before registrations and
-    /// files go, and the state root `%LOCALAPPDATA%\okilum` keeps
-    /// `Okilum\Sync` and `Okilum\SyncDirect`. The pre-#3109 hook (no stop,
-    /// whole roots removed) fails both the event order and the identity checks.
+    /// The hook verifies the Sync stop before purging app data and keeps both
+    /// Sync identity folders inside the state root.
     #[test]
     fn windows_hook_stops_sync_first_and_keeps_its_identity_in_the_state_root() {
         let fixture = tempfile::tempdir().unwrap();
@@ -3569,9 +3432,9 @@ mod tests {
             [
                 "state",
                 "notice",
+                "registrations",
                 "roots",
                 "stop",
-                "registrations",
                 "leftovers"
             ]
         );
@@ -3589,28 +3452,51 @@ mod tests {
         assert!(report.failed.is_empty(), "{report:?}");
     }
 
-    /// #3109: a failed authenticated stop removes nothing, not even
-    /// registrations.
+    /// #3319: the hook cannot veto Velopack, so it removes shell entries
+    /// when stopping Sync fails, while keeping drafts and app data.
     #[test]
-    fn windows_hook_removes_nothing_when_sync_cannot_be_stopped() {
+    fn windows_hook_removes_registrations_when_sync_cannot_be_stopped() {
         let fixture = tempfile::tempdir().unwrap();
         let mut host = FakeHost::new(fixture.path());
         host.stop = Err("Sync helper is not answering");
+        let draft = host.state.join("editor-drafts/unsaved.json");
+        write(&draft, "unsaved");
         let error = windows_hook(&host).unwrap_err();
         assert!(format!("{error:#}").contains("not answering"), "{error:#}");
-        assert_eq!(host.events(), ["state", "notice", "roots", "stop"]);
+        assert_eq!(
+            host.events(),
+            ["state", "notice", "registrations", "roots", "stop"]
+        );
+        assert!(host.untouched());
+        assert_eq!(std::fs::read_to_string(draft).unwrap(), "unsaved");
+    }
+
+    #[test]
+    fn windows_settings_preflight_refuses_failed_sync_stop() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::new(fixture.path());
+        host.stop = Err("Task Scheduler unavailable");
+        let error = prepare_windows_purge(&host).err().unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("could not stop and unregister Sync"));
+        assert!(message.contains("Task Scheduler unavailable"));
+        assert_eq!(host.events(), ["roots", "stop"]);
+        assert!(host.untouched());
+
+        let host = FakeHost::new(fixture.path());
+        assert!(prepare_windows_purge(&host).is_ok());
+        assert_eq!(host.events(), ["roots", "stop"]);
         assert!(host.untouched());
     }
 
-    /// #3109: an unresolvable kept path or root refuses before Sync is
-    /// touched; nothing is stopped or removed.
+    /// An unresolvable kept path or root leaves Sync and app data alone.
     #[test]
-    fn windows_hook_removes_nothing_when_a_path_cannot_be_resolved() {
+    fn windows_hook_keeps_app_data_when_a_path_cannot_be_resolved() {
         let fixture = tempfile::tempdir().unwrap();
         let mut host = FakeHost::new(fixture.path());
         host.sync = PathBuf::from("Okilum").join("Sync");
         assert!(windows_hook(&host).is_err());
-        assert_eq!(host.events(), ["state", "notice", "roots"]);
+        assert_eq!(host.events(), ["state", "notice", "registrations", "roots"]);
         assert!(host.untouched());
         // A dangling link as the final component of a root (#3112 review).
         #[cfg(unix)]
@@ -3620,7 +3506,7 @@ mod tests {
             std::fs::remove_dir_all(&config).unwrap();
             std::os::unix::fs::symlink(fixture.path().join("gone"), &config).unwrap();
             assert!(windows_hook(&host).is_err());
-            assert_eq!(host.events(), ["state", "notice", "roots"]);
+            assert_eq!(host.events(), ["state", "notice", "registrations", "roots"]);
             assert!(host.state.join("settings.json").exists());
             assert!(std::fs::symlink_metadata(&config).is_ok(), "link kept");
         }
@@ -3636,7 +3522,7 @@ mod tests {
         windows_hook(&host).unwrap();
         assert_eq!(
             host.events(),
-            ["state", "notice", "roots", "registrations", "leftovers"]
+            ["state", "notice", "registrations", "roots", "leftovers"]
         );
         assert!(host.sync.join("config/cert.pem").exists());
         assert!(!host.state.join("settings.json").exists());
@@ -3782,7 +3668,7 @@ mod tests {
 
     /// #3112 review: a dangling junction as the final component of a root
     /// (`%APPDATA%\okilum`) refuses in the production hook before Sync is
-    /// stopped; nothing is removed and the junction stays.
+    /// stopped. App data and the junction stay.
     #[cfg(windows)]
     #[test]
     fn windows_hook_refuses_a_dangling_junction_root() {
@@ -3796,7 +3682,7 @@ mod tests {
         std::fs::remove_dir(&gone).unwrap();
         let error = windows_hook(&host).unwrap_err();
         assert!(format!("{error:#}").contains("cannot resolve"), "{error:#}");
-        assert_eq!(host.events(), ["state", "notice", "roots"]);
+        assert_eq!(host.events(), ["state", "notice", "registrations", "roots"]);
         assert!(host.state.join("settings.json").exists());
         assert!(host.state.join("Sync/config/cert.pem").exists());
         assert!(is_link(&config), "the junction stays");
@@ -4257,11 +4143,13 @@ mod tests {
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/main.rs", 1),
-        // Roots, crash dumps, the Velopack log folder, the Linux sync units,
+        // Roots, the Linux sync units,
         // the drafts export, the macOS home, and the places removed after the
         // purge that exports must avoid (macOS Library, Velopack's install
         // folder; all in the inventory).
-        ("crates/okilum-shell/src/app_footprint.rs", 13),
+        ("crates/okilum-shell/src/app_footprint.rs", 11),
+        // Windows crash dumps and the Velopack log folder.
+        ("crates/okilum-shell-platform/src/windows_uninstall.rs", 2),
         // The macOS terminal command is removed separately as an owned file.
         ("crates/okilum-shell-kit/src/macos_cli/mod.rs", 1),
         // Suggests ~/Downloads in the export dialog: the user picks the target.

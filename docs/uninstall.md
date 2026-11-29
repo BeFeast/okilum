@@ -82,17 +82,24 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
 
 ## Windows (Velopack, per user)
 
-Settings → Apps → Okilum → Uninstall runs Velopack's uninstaller. Its
-before-uninstall hook (`app_footprint::uninstall`) removes everything below that
-Velopack does not.
+For an installed copy, use **Okilum → Settings → About → Uninstall Okilum…**.
+After confirmation, Okilum checks which app data can be removed and stops
+and unregisters the Sync task. If that check or stop fails, Settings shows
+the reason and keeps the app installed. Once the checks pass and the latest
+edits are protected, Okilum starts Velopack's uninstaller.
 
-The hook first plans the purge and then stops Sync if it was set up (#3109).
+**Windows Settings → Apps → Okilum → Uninstall** runs Velopack directly.
+Velopack always proceeds with removing the install root after its
+before-uninstall hook. The hook first removes Okilum's Explorer and
+`okilum:` registrations, then verifies the Sync stop before purging app
+data. Velopack removes its shortcuts.
+
 The kept Sync paths and every root are resolved canonically before anything
 changes: junctions and symlinks on the way (a junctioned `%LOCALAPPDATA%`),
 8.3 short names and case. A root that is itself a junction or symlink is never
 followed or emptied: it is left when Sync's identity is reached through it,
 otherwise only the link goes. A path that cannot be resolved (a dangling
-junction, say) refuses the uninstall before Sync is touched. Then
+junction, say) stops the data cleanup before Sync is touched. Then
 `sidecar::windows::bootstrap::disable_current_app` sends the authenticated
 stop to the `Okilum-Sync-<instance>` task's supervisor, waits for its signed
 reply and captured exit, then unregisters the task. Sync's identity,
@@ -100,8 +107,10 @@ Syncthing configuration and journal in `%LOCALAPPDATA%\Okilum\Sync\` and
 `%LOCALAPPDATA%\Okilum\SyncDirect\` stay, and the hub is not told. NTFS
 compares names without case, so the state root `%LOCALAPPDATA%\okilum\` is
 their parent folder: it is emptied around them, not removed. If Sync cannot be
-stopped, or its folders cannot be resolved, the hook removes **nothing**
-(registrations, state, config, dumps); Velopack still removes the install root.
+stopped, or its folders cannot be resolved, the hook keeps drafts, app and
+Sync state, config and dumps. The separately staged Sync task may remain
+registered. Reinstalling Okilum lets you check or repair Sync in Settings
+before retrying the in-app uninstall.
 
 | Item | Path / key | Removed by |
 |---|---|---|
@@ -109,10 +118,11 @@ stopped, or its folders cannot be resolved, the hook removes **nothing**
 | Uninstall entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BeFeast.Okilum` | Velopack |
 | Shortcuts | Start menu and desktop `Okilum.lnk` | Velopack |
 | Markdown Open With | `HKCU\Software\Classes\BeFeast.Okilum.Markdown`, value `BeFeast.Okilum.Markdown` in `HKCU\Software\Classes\.md\OpenWithProgids` | hook (`markdown_handler::uninstall`) |
+| Explorer context menus | Okilum verbs under `HKCU\Software\Classes` | hook (`folder_registration::uninstall`) |
 | `okilum:` links | `HKCU\Software\Classes\okilum` (installed build only; the portable ZIP registers nothing) | hook (`url_protocol::uninstall`) |
 | Notification identity | `HKCU\Software\Classes\AppUserModelId\com.befeast.okilum` | hook |
 | State and search index | `%LOCALAPPDATA%\okilum\` (state files, `editor-drafts\`, `link-moves\`, `sidebar\`, `reminders\`, `reader\<sha>\` index, `reader-diagnostic.log`, `windows-update-channel`, `windows-update-verified`), except `Sync\` and `SyncDirect\` | hook |
-| Sync task | `Okilum-Sync-<instance>` in Task Scheduler and its `\\.\pipe\Okilum-Sync-…` pipe (only after Sync was set up) | hook, stopped and unregistered before anything else |
+| Sync task | `Okilum-Sync-<instance>` in Task Scheduler and its `\\.\pipe\Okilum-Sync-…` pipe (only after Sync was set up) | Settings preflight and hook, stopped and unregistered before app data is removed |
 | Sync identity | `%LOCALAPPDATA%\Okilum\Sync\`, `%LOCALAPPDATA%\Okilum\SyncDirect\` | kept, so a reinstall pairs as the same device |
 | Config | `%APPDATA%\okilum\` (`reader-layout.json`, `appearance.json`, `reader-runs\`) | hook |
 | Search sessions | `%TEMP%\okilum-search-session-*` | hook; startup sweeps stale ones |
