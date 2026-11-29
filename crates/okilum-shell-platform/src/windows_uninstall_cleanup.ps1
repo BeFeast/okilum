@@ -8,16 +8,54 @@
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
 # is gone. An interactive uninstall waits on its "complete" dialog; give it an hour.
-# The running Update.exe is waited on by its id too (#3330): its path cannot be
-# read when it runs elevated or as another user (a machine-wide install).
+# A successful snapshot is required to tell "updater exited" apart from
+# "query failed". The verified parent PID does not require image-path access.
 $prefix = $Root.TrimEnd('\') + '\'
-for ($i = 0; $i -lt 3600; $i++) {
-    $running = ($Updater -and (Get-Process -Id $Updater -EA SilentlyContinue | Where-Object { $_.ProcessName -eq 'Update' })) -or
-        (Get-Process Update -EA SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
-    if (-not $running) { break }
-    Start-Sleep 1
+function Test-UpdaterRunning {
+    foreach ($process in Get-Process -ErrorAction Stop) {
+        if ($Updater -and $process.Id -eq $Updater) { return $true }
+        if ($process.ProcessName -eq 'Update') {
+            $path = $process.Path
+            if (!$path -or $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    return $false
 }
-Start-Sleep 2
+
+$completed = $false
+$waitFailure = 'timed out waiting for Update.exe'
+try {
+    for ($i = 0; $i -lt 3600; $i++) {
+        if (!(Test-UpdaterRunning)) {
+            # Let the shell finish recording paths, then verify the quiet period.
+            Start-Sleep 2
+            if (!(Test-UpdaterRunning)) {
+                $completed = $true
+                break
+            }
+        }
+        Start-Sleep 1
+    }
+} catch {
+    $waitFailure = "could not establish updater state: $($_.Exception.Message)"
+}
+
+if ($Remove -and (!$Updater -or !$completed)) {
+    $reason = if (!$Updater) { 'could not identify the uninstall hook parent' } else { $waitFailure }
+    $message = "Okilum uninstall cleanup deferred for '$Root': $reason."
+    Write-Warning $message
+    # The helper has no console. Leave diagnostics away from files owned by
+    # Velopack and the installation it is removing.
+    try {
+        $file = Join-Path ([IO.Path]::GetTempPath()) ("Okilum-uninstall-cleanup-{0}.log" -f [guid]::NewGuid())
+        New-Item -Path $file -ItemType File -Value ($message + [Environment]::NewLine) -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Warning "Could not write uninstall cleanup diagnostic: $($_.Exception.Message)"
+    }
+    $Remove = $false
+}
 
 if ($SyncWarning) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -40,9 +78,15 @@ if ($Remove) {
     # nothing that belongs to another program is touched.
     $ids = @('velopack.BeFeast.Okilum', 'com.befeast.okilum')
     function Test-Ours([string]$name) {
-        # Paths may be spelled with a known-folder GUID instead of %LOCALAPPDATA%.
-        $name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or $name -like '*\BeFeast.Okilum\*' -or $ids -contains $name -or
-            $name -like 'BeFeast.Okilum.*' -or $name -like '*_okilum'
+        # UserAssist can spell LocalAppData with its known-folder GUID.
+        $localAppData = '{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}'
+        if ($name.StartsWith($localAppData + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $name = $Local.TrimEnd('\') + $name.Substring($localAppData.Length)
+        }
+        if ($name -match '[\\/]') {
+            return $name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        }
+        $ids -contains $name -or $name -like 'BeFeast.Okilum.*' -or $name -like '*_okilum'
     }
     function Remove-Values([string]$key, [scriptblock]$decode = { param($n) $n }) {
         $item = Get-Item -LiteralPath $key -EA SilentlyContinue

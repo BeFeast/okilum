@@ -274,7 +274,7 @@ pub fn running_updater() -> Option<u32> {
 }
 
 /// `parent` when its executable is Velopack's `Update.exe`: a hook started
-/// some other way has no uninstaller to wait on.
+/// some other way has no verified updater identity for destructive cleanup.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn updater_process(parent: u32, name: Option<&std::ffi::OsStr>) -> Option<u32> {
     name.is_some_and(|name| name.eq_ignore_ascii_case("Update.exe"))
@@ -408,24 +408,75 @@ mod tests {
         assert_eq!(encoded_command("ls 'a'"), "bABzACAAJwBhACcA");
     }
 
-    /// #3330: a moved or machine-wide install. The wait for Update.exe and the
-    /// Explorer records follow the root and process id the hook passes, not
-    /// `%LOCALAPPDATA%\BeFeast.Okilum`, and the id is waited on without reading
-    /// the process path (unreadable for an elevated Update.exe).
     #[test]
-    fn windows_cleanup_waits_on_the_passed_root_and_updater_id() {
-        let shell = include_str!("windows_uninstall_cleanup.ps1");
-        let wait = &shell[shell.find("$prefix = ").unwrap()..shell.find("Start-Sleep 2").unwrap()];
-        assert!(
-            !wait.contains("LOCALAPPDATA") && !wait.contains("BeFeast.Okilum"),
-            "{wait}"
-        );
-        assert!(wait.starts_with("$prefix = $Root.TrimEnd("), "{wait}");
-        assert!(
-            wait.contains("$Updater -and (Get-Process -Id $Updater -EA SilentlyContinue | Where-Object { $_.ProcessName -eq 'Update' })"),
-            "the wait ignores the running Update.exe's id: {wait}"
-        );
-        assert!(shell.contains("$name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)"));
+    #[ignore = "run explicitly on a host with PowerShell"]
+    fn windows_cleanup_powershell_behavior() {
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path();
+        std::fs::create_dir(scratch.join("velopack")).unwrap();
+        let update = scratch.join("Update.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &update).unwrap();
+        let mut updater = Command::new(update)
+            .args([
+                "--ignored",
+                "--exact",
+                "windows_uninstall::tests::windows_cleanup_updater_fixture",
+            ])
+            .env(
+                "OKILUM_TEST_UPDATER_RELEASE",
+                scratch.join("updater-release"),
+            )
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let updater_pid = updater.id();
+        let reap = std::thread::spawn(move || updater.wait());
+        let root = Path::new(r"D:\Moved Okilum");
+        let cleanup = scratch.join("cleanup.ps1");
+        std::fs::write(
+            &cleanup,
+            cleanup_script(root, Some(updater_pid), scratch, &[], true, false, None),
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.join("cleanup.ps1.unknown"),
+            cleanup_script(root, None, scratch, &[], true, false, None),
+        )
+        .unwrap();
+        let harness = scratch.join("harness.ps1");
+        std::fs::write(&harness, include_str!("windows_uninstall/cleanup_test.ps1")).unwrap();
+        let result = Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(harness)
+            .arg(cleanup)
+            .arg(scratch)
+            .arg(updater_pid.to_string())
+            .env("TEMP", scratch)
+            .env("TMP", scratch)
+            .env("TMPDIR", scratch)
+            .output();
+        std::fs::write(scratch.join("updater-release"), []).unwrap();
+        assert!(reap.join().unwrap().unwrap().success());
+
+        let result = result.expect("start PowerShell");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stdout}\n{stderr}");
+        println!("{stdout}");
+    }
+
+    #[test]
+    #[ignore = "process fixture for windows_cleanup_powershell_behavior"]
+    fn windows_cleanup_updater_fixture() {
+        let release = PathBuf::from(std::env::var_os("OKILUM_TEST_UPDATER_RELEASE").unwrap());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !release.exists() {
+            assert!(Instant::now() < deadline, "Update.exe fixture timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

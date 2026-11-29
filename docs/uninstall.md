@@ -134,7 +134,7 @@ retrying the in-app uninstall.
 | Search sessions | `%TEMP%\okilum-search-session-*` | hook; startup sweeps stale ones |
 | Crash dumps | `%LOCALAPPDATA%\CrashDumps\okilum.exe.*.dmp` | detached cleanup after a verified purge |
 | Velopack's per-app log | `%LOCALAPPDATA%\velopack\velopack_BeFeast.Okilum.log` (Velopack writes it after the hook); the `velopack` folder only if then empty | hook, by a detached cleanup that waits for `Update.exe` to exit |
-| What Windows records about the app | values for `%LOCALAPPDATA%\BeFeast.Okilum\…` in `HKCU\Software\Classes\Local Settings\…\Shell\MuiCache` and `HKCU\…\AppCompatFlags\Compatibility Assistant\Store`; `velopack.BeFeast.Okilum` / `com.befeast.okilum` in `HKCU\…\CurrentVersion\Search\JumplistData`, `…\Start\TileProperties\W~<id>` and `…\Explorer\UserAssist\{…}\Count` (names in ROT13); `okilum_okilum` and `BeFeast.Okilum.*` in `HKCU\…\CurrentVersion\ApplicationAssociationToasts` | the same detached cleanup, matched by exact name |
+| What Windows records about the app | values under the actual install root in `HKCU\Software\Classes\Local Settings\…\Shell\MuiCache` and `HKCU\…\AppCompatFlags\Compatibility Assistant\Store`; `velopack.BeFeast.Okilum` / `com.befeast.okilum` in `HKCU\…\CurrentVersion\Search\JumplistData`, `…\Start\TileProperties\W~<id>` and `…\Explorer\UserAssist\{…}\Count` (names in ROT13); `okilum_okilum` and `BeFeast.Okilum.*` in `HKCU\…\CurrentVersion\ApplicationAssociationToasts` | the same detached cleanup, matched by exact name |
 
 There is no Run key, service or Credential Manager entry. The only scheduled
 task and named pipe are Sync's, above.
@@ -149,7 +149,11 @@ recorded in the snapshot, so a QA home whose path says okilum is fine.
 Velopack's uninstaller ends with an "uninstall complete" dialog. It removes
 `Update.exe` and the install folder about 3 seconds after that dialog is
 closed, and the detached cleanup runs then too; until someone clicks OK, both
-are still there. Acceptance therefore closes the dialog like a person would.
+are still there. Acceptance therefore closes the dialog like a person would. If the hook cannot
+identify its updater, the process query fails, or the updater is still running
+when the wait expires, the helper leaves Okilum's detached cleanup records in
+place. It logs the reason to `%TEMP%\Okilum-uninstall-cleanup-*.log` and still
+shows any pending Sync or unsaved-draft notice.
 A build installed from a branch's `Setup.exe` updates itself within a minute
 when its channel (stable unless `windows-update-channel` says `beta`) has a
 newer version, so the uninstall hook that runs is then that build's. Check
