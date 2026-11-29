@@ -5,6 +5,8 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
 };
 const OWNER: &[u8] = b"Okilum managed AppImage v1\n";
 
@@ -105,6 +107,61 @@ pub(crate) fn recorded_install(home: &Path, image: &Path) -> bool {
         && recorded_build(image).is_some()
 }
 
+/// The kernel refuses `exec` of `directory` (a `noexec` mount, or a directory
+/// that cannot be searched). A mode `0755` probe that is not a program returns
+/// `ENOEXEC` when exec is allowed and `EACCES` when it is not. Never exec the
+/// AppImage itself: a real image would start.
+fn directory_exec_denied(directory: &Path) -> Result<bool> {
+    let mut probe = tempfile::NamedTempFile::new_in(directory)?;
+    probe.write_all(b"okilum-exec-probe")?;
+    probe
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    probe.as_file().sync_all()?;
+    let probe = probe.into_temp_path();
+    let started = Instant::now();
+    let denied = loop {
+        match Command::new(&probe).status() {
+            Ok(_) => break false,
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                if started.elapsed() >= Duration::from_secs(1) {
+                    anyhow::bail!(
+                        "Installed AppImage destination stayed busy; not publishing it ({error})"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let errno = error.raw_os_error();
+                let denied = matches!(errno, Some(libc::EACCES | libc::EPERM))
+                    || error.kind() == std::io::ErrorKind::PermissionDenied;
+                if errno == Some(libc::ENOEXEC) {
+                    break false;
+                } else if denied {
+                    break true;
+                }
+                anyhow::bail!("Cannot confirm the installed AppImage can be executed ({error})")
+            }
+        }
+    };
+    drop(probe);
+    Ok(denied)
+}
+
+/// `true` when handing off to `image` would fail with `EACCES`. A replacement
+/// is written mode `0755`, so only the mount matters; an existing file also
+/// has to be executable.
+fn handoff_exec_denied(image: &Path, replacing: bool) -> Result<bool> {
+    if !replacing {
+        if let Ok(metadata) = fs::symlink_metadata(image) {
+            if metadata.is_file() && metadata.permissions().mode() & 0o111 == 0 {
+                return Ok(true);
+            }
+        }
+    }
+    directory_exec_denied(image.parent().context("Missing installation directory")?)
+}
+
 /// Publish bytes before changing the launchers; keep arbitrary downloaded copies.
 /// Only the exact legacy ~/Applications/Okilum.AppImage is removed after success.
 /// `build` is the build of `source` (the running process). An external copy
@@ -187,6 +244,15 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     } else {
         None
     };
+    // #3308: confirm the destination can be executed before publishing it or
+    // removing the image the user just launched. A noexec home accepts the
+    // copy and the mode bits, then exec returns EACCES. Leave every previous
+    // entry point in place and keep running `source`.
+    if source != image && handoff_exec_denied(&image, replace)? {
+        anyhow::bail!(
+            "Installed AppImage cannot be executed (EACCES); leaving the current image and its launchers unchanged"
+        );
+    }
     if replace {
         let mut input = fs::File::open(source)?;
         let mut staged = tempfile::NamedTempFile::new_in(image.parent().unwrap())?;
@@ -382,7 +448,7 @@ mod tests {
             assert!(!entry.contains("Applications/"));
             assert_eq!(
                 entry.matches(&image.to_string_lossy().to_string()).count(),
-                2
+                3
             );
             assert!(entry.contains("--vault %f"));
             assert!(!legacy.exists());
@@ -467,7 +533,7 @@ mod tests {
         crate::desktop::install(home.path(), &image).unwrap();
         let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
         let entry = fs::read_to_string(&desktop).unwrap();
-        assert!(entry.matches(&image.to_string_lossy().to_string()).count() == 2);
+        assert!(entry.matches(&image.to_string_lossy().to_string()).count() == 3);
         assert!(entry.contains("--vault %f"));
         assert!(!entry.contains("Applications/"));
         assert!(!legacy.exists());
@@ -615,6 +681,116 @@ mod tests {
         // Not our managed install: nothing recorded.
         note_incoming(&external, &staged, 9999).unwrap();
         assert!(!build_record(&external).exists());
+    }
+
+    /// #3308: exec denial (the kernel error a noexec mount returns) must not
+    /// publish the managed path or remove the legacy image and launchers.
+    /// The child thread blocks execve; the parent still allows it, and the
+    /// exec-allowed migration is `fresh_install_and_legacy_migration_publish_both_launchers_before_removal`.
+    #[test]
+    fn exec_denial_preserves_legacy_source_and_entry_points() {
+        const NAME: &str =
+            "installation::tests::exec_denial_preserves_legacy_source_and_entry_points";
+        if std::env::var_os("OKILUM_EXEC_DENIED").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture"])
+                .env("OKILUM_EXEC_DENIED", "1")
+                .status()
+                .expect("re-exec");
+            assert!(
+                status.success(),
+                "EACCES destination must keep the legacy image and launchers ({status})"
+            );
+            return;
+        }
+        deny_execve_in_this_thread();
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join("Applications/Okilum.AppImage");
+        executable(&legacy, b"legacy image");
+        crate::desktop::install(home.path(), &legacy).unwrap();
+        let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
+        let desktop_before = fs::read(&desktop).unwrap();
+        assert!(String::from_utf8_lossy(&desktop_before).contains("Applications/"));
+        let (image, command) = paths(home.path()).unwrap();
+        let error = install(home.path(), &legacy, 7547).unwrap_err();
+        assert!(
+            error.to_string().contains("EACCES"),
+            "exec denial must fail closed before publish: {error:#}"
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy image");
+        assert_eq!(fs::read(&desktop).unwrap(), desktop_before);
+        assert!(!command.exists());
+        assert!(!image.exists());
+        // A managed copy that cannot be executed must not steal a later launch.
+        executable(&image, b"stuck");
+        fs::write(marker(&image), OWNER).unwrap();
+        write_build(&image, 8000, &image).unwrap();
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&image, &command).unwrap();
+        let download = home.path().join("Downloads/newer.AppImage");
+        executable(&download, b"newer");
+        let error = install(home.path(), &download, 8001).unwrap_err();
+        assert!(error.to_string().contains("EACCES"), "{error:#}");
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy image");
+        assert_eq!(fs::read(&download).unwrap(), b"newer");
+        assert_eq!(fs::read(&image).unwrap(), b"stuck");
+        assert_eq!(fs::read(&desktop).unwrap(), desktop_before);
+        assert_eq!(fs::read_link(&command).unwrap(), image);
+    }
+
+    fn deny_execve_in_this_thread() {
+        use libc::{sock_filter, sock_fprog};
+        let mut filter = [
+            sock_filter {
+                code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 2,
+                jf: 0,
+                k: libc::SYS_execve as u32,
+            },
+            sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 1,
+                jf: 0,
+                k: libc::SYS_execveat as u32,
+            },
+            sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0x7fff_0000,
+            },
+            sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0x0005_0000 | (libc::EACCES as u32),
+            },
+        ];
+        let prog = sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            assert_eq!(
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &prog as *const sock_fprog,
+                    0,
+                    0
+                ),
+                0,
+                "seccomp: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 
     #[test]
