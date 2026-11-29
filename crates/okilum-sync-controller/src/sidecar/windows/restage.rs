@@ -57,6 +57,8 @@ impl Host for Installed {
 
 /// Nonfatal app-start work. An existing marker is resumed even while Disabled;
 /// an ordinary disabled account never starts a new replacement.
+/// First preparation has no journal. Startup still repairs a missing helper
+/// digest before generation; minting an identity stays on explicit Connect.
 pub fn refresh_current_app() -> Result<bool> {
     ensure!(
         okilum_sync::NetworkAccess::current().allowed(),
@@ -64,7 +66,13 @@ pub fn refresh_current_app() -> Result<bool> {
     );
     let state = bootstrap::active_state_directory()?;
     if !state.join("sidecar.json").try_exists()? {
-        return Ok(false);
+        if !state.join("preparation.json").try_exists()? {
+            return Ok(false);
+        }
+        return preparation::reconcile_pre_generation_helper(
+            &state,
+            &preparation::Sources::installed()?,
+        );
     }
     refresh(state, preparation::Sources::installed()?)
 }
