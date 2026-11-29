@@ -601,10 +601,16 @@ impl SyncSettings {
                 .error
                 .as_ref()
                 .is_some_and(|e| e.contains("Check again"));
+            #[cfg(target_os = "linux")]
+            let repair = super::linux_runtime::repair_label(self.error.as_deref());
+            #[cfg(not(target_os = "linux"))]
+            let repair: Option<&str> = None;
             line = line.child(
                 Button::new("sync-retry")
                     .flex_shrink_0()
-                    .label(if self.presentation.wizard == Some(Step::Expired) {
+                    .label(if let Some(repair) = repair {
+                        repair
+                    } else if self.presentation.wizard == Some(Step::Expired) {
                         "Create new link"
                     } else if existing {
                         "Review existing setup"
@@ -617,6 +623,20 @@ impl SyncSettings {
                     })
                     .disabled(self.locked())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        #[cfg(target_os = "linux")]
+                        if super::linux_runtime::managed_repair(this.error.as_deref())
+                            == Some(super::linux_runtime::ManagedRepair::MigrateLegacy)
+                        {
+                            this.run(Operation::MigrateLegacy, cx);
+                            return;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if super::linux_runtime::managed_repair(this.error.as_deref())
+                            == Some(super::linux_runtime::ManagedRepair::Reconcile)
+                        {
+                            this.run(Operation::ReconcileManaged, cx);
+                            return;
+                        }
                         if existing {
                             this.presentation.advanced = true;
                             this.presentation.wizard = None;
@@ -650,6 +670,21 @@ impl SyncSettings {
                     .label("Check again")
                     .disabled(self.locked())
                     .on_click(cx.listener(|this, _, _, cx| this.run(Operation::Read, cx))),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if super::linux_runtime::offer_managed_update(&self.runtimes)
+            && super::linux_runtime::managed_repair(self.error.as_deref())
+                != Some(super::linux_runtime::ManagedRepair::Reconcile)
+        {
+            line = line.child(
+                Button::new("sync-update-runtime")
+                    .flex_shrink_0()
+                    .label("Update Sync runtime")
+                    .disabled(self.locked())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.run(Operation::ReconcileManaged, cx)),
+                    ),
             );
         }
         result = result.child(line);

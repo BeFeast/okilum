@@ -168,12 +168,13 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
                 Err(_) => None,
             }
         } else if !choices.iter().any(|choice| choice.identity == selected) {
+            let managed_saved = paths_match(&selected.config_file, &managed);
             choices.insert(
                 0,
                 Choice {
                     identity: selected,
                     folders: 0,
-                    managed: false,
+                    managed: managed_saved,
                     selected: false,
                     network: None,
                     availability: Availability::Moved,
@@ -406,6 +407,118 @@ mod tests {
     }
 }
 
+pub(super) const UNREACHABLE_MANAGED: &str = "The bundled Sync runtime on this computer needs an update before this connection can be repaired.";
+
+#[derive(Debug)]
+pub(super) struct UnreachableManaged;
+impl std::fmt::Display for UnreachableManaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNREACHABLE_MANAGED)
+    }
+}
+impl std::error::Error for UnreachableManaged {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManagedRepair {
+    Reconcile,
+    MigrateLegacy,
+}
+
+/// Status-line action for an enrolled runtime. Legacy setup stays blocked until
+/// the separate confirmed migration; a selected or unreachable managed runtime
+/// can be reconciled without an empty inventory.
+pub(super) fn managed_repair(error: Option<&str>) -> Option<ManagedRepair> {
+    if error == Some(super::legacy::MESSAGE) {
+        Some(ManagedRepair::MigrateLegacy)
+    } else if error == Some(UNREACHABLE_MANAGED) {
+        Some(ManagedRepair::Reconcile)
+    } else {
+        None
+    }
+}
+
+pub(super) fn repair_label(error: Option<&str>) -> Option<&'static str> {
+    match managed_repair(error) {
+        Some(ManagedRepair::Reconcile) => Some("Update Sync runtime"),
+        Some(ManagedRepair::MigrateLegacy) => Some("Set up a new Sync connection"),
+        None => None,
+    }
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+pub(super) fn offer_managed_update(choices: &[Choice]) -> bool {
+    choices.iter().any(|choice| choice.managed)
+}
+
+fn regular_file(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(metadata) => Ok(metadata.is_file()),
+    }
+}
+
+pub(super) fn managed_installed(state: &Path) -> anyhow::Result<bool> {
+    let root = state
+        .parent()
+        .context("Sync state parent unavailable")?
+        .join("managed");
+    Ok(regular_file(&root.join("connection.json"))?
+        && regular_file(&root.join("prepared/prepared.json"))?)
+}
+
+/// Repair stays available when discovery already sees this runtime, another
+/// config, or an unreachable daemon. First-time preparation keeps the empty
+/// inventory requirement in `prepare_for_pairing`.
+pub(super) fn reconcile_when_installed(
+    installed: bool,
+    _runtime: Option<&Runtime>,
+    reconcile: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Inventory is intentionally unused. A live candidate or an unreachable
+    // config must not block this repair; first-time setup stays in prepare_for_pairing.
+    if !installed {
+        anyhow::bail!("managed Sync runtime is not installed");
+    }
+    reconcile()
+}
+
+pub(super) fn reconcile_installed(
+    state: &Path,
+    check: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let root = state
+        .parent()
+        .context("Sync state parent unavailable")?
+        .join("managed");
+    ensure!(
+        managed_installed(state)?,
+        "managed Sync runtime is not installed"
+    );
+    let units = managed_service_directory()?;
+    okilum_sync_controller::linux_bootstrap::reconcile(true, &root, &units, check)
+}
+
+pub(super) fn offer_runtime_repair(state: &Path, error: &anyhow::Error) -> anyhow::Result<bool> {
+    if !managed_installed(state)? {
+        return Ok(false);
+    }
+    let text = format!("{error:#}");
+    Ok(text.contains("Selected Sync connection is unavailable")
+        || text.contains("Syncthing REST unavailable")
+        || text.contains("selected managed runtime preparation changed")
+        || text.contains("verify managed Sync executable"))
+}
+
 /// Pairing entry can prepare only after a complete, empty external inventory.
 /// Unavailable, incompatible and unselected external instances cannot imply absence.
 pub(super) fn prepare_for_pairing(
@@ -490,7 +603,7 @@ mod guided_tests {
             "positive control: fresh pairing invokes bundled preparation implicitly"
         );
         called.set(false);
-        let external = daemon::Candidate {
+        let external = || daemon::Candidate {
             identity: DaemonIdentity {
                 config_file: PathBuf::from("/external/config.xml"),
                 device_id: "external".into(),
@@ -499,7 +612,7 @@ mod guided_tests {
             folders: vec![],
             version: "v1.29.5".into(),
         };
-        let existing = prepare_for_pairing(runtime(vec![], vec![external]), || {
+        let existing = prepare_for_pairing(runtime(vec![], vec![external()]), || {
             called.set(true);
             anyhow::bail!("must not prepare")
         })?;
@@ -522,7 +635,85 @@ mod guided_tests {
             },
         )?;
         assert!(!called.get(), "unavailable inventory is not absence");
+        for unreachable in [false, true] {
+            let make = || {
+                if unreachable {
+                    runtime(vec![PathBuf::from("/managed/config.xml")], vec![])
+                } else {
+                    runtime(vec![], vec![external()])
+                }
+            };
+            let existing = make();
+            let mut prepared = false;
+            prepare_for_pairing(make(), || {
+                prepared = true;
+                anyhow::bail!("must not prepare")
+            })?;
+            assert!(
+                !prepared,
+                "occupied or unreachable inventory still blocks first-time preparation"
+            );
+            let mut reconciled = false;
+            reconcile_when_installed(true, Some(&existing), || {
+                reconciled = true;
+                Ok(())
+            })?;
+            assert!(
+                reconciled,
+                "an enrolled runtime is reconciled while inventory is occupied or unreachable"
+            );
+        }
+        let mut reconciled = false;
+        let error = reconcile_when_installed(false, None, || {
+            reconciled = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!reconciled);
+        assert!(format!("{error:#}").contains("not installed"));
         Ok(())
+    }
+
+    #[test]
+    fn issue3323_settings_offers_reconcile_or_confirmed_migration() {
+        assert_eq!(
+            managed_repair(Some(super::legacy::MESSAGE)),
+            Some(ManagedRepair::MigrateLegacy)
+        );
+        assert_eq!(
+            repair_label(Some(super::legacy::MESSAGE)),
+            Some("Set up a new Sync connection")
+        );
+        assert_eq!(
+            managed_repair(Some(UNREACHABLE_MANAGED)),
+            Some(ManagedRepair::Reconcile)
+        );
+        assert_eq!(
+            repair_label(Some(UNREACHABLE_MANAGED)),
+            Some("Update Sync runtime")
+        );
+        assert_eq!(managed_repair(Some("No compatible Syncthing")), None);
+        assert_eq!(managed_repair(None), None);
+        let down = Choice {
+            identity: DaemonIdentity {
+                config_file: PathBuf::from("/managed/config.xml"),
+                device_id: "down".into(),
+                certificate_hash: "down".into(),
+            },
+            folders: 0,
+            managed: true,
+            selected: false,
+            network: None,
+            availability: Availability::Moved,
+        };
+        assert!(
+            offer_managed_update(std::slice::from_ref(&down)),
+            "an unreachable managed runtime still offers an update"
+        );
+        let mut external = down.clone();
+        external.managed = false;
+        external.availability = Availability::Selectable;
+        assert!(!offer_managed_update(std::slice::from_ref(&external)));
     }
 }
 

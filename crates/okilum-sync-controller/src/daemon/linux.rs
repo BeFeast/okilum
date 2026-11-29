@@ -165,7 +165,7 @@ pub fn managed_identity(state: &Path) -> Result<DaemonIdentity> {
     Ok(saved.identity)
 }
 
-fn managed_preparation(state: &Path) -> Result<Prepared> {
+fn load_prepared(state: &Path) -> Result<Prepared> {
     let receipt = state.join("prepared.json");
     let saved: Prepared = serde_json::from_slice(&private::read(&receipt).with_context(|| {
         format!(
@@ -181,13 +181,79 @@ fn managed_preparation(state: &Path) -> Result<Prepared> {
                 .with_context(|| format!(
                     "resolve managed Syncthing configuration {}",
                     state.join("syncthing/config.xml").display()
-                ))?
-            && saved.binary_version == CLIENT_VERSION
-            && saved.binary_hash == crate::linux_bootstrap::BINARY_SHA,
+                ))?,
         "selected managed runtime preparation changed"
     );
     saved.identity.verify_local()?;
     Ok(saved)
+}
+fn managed_preparation(state: &Path) -> Result<Prepared> {
+    let saved = load_prepared(state)?;
+    ensure!(
+        saved.binary_version == CLIENT_VERSION
+            && saved.binary_hash == crate::linux_bootstrap::BINARY_SHA,
+        "selected managed runtime preparation changed"
+    );
+    Ok(saved)
+}
+
+/// Last accepted package pin for an enrolled runtime. The on-disk hash may be
+/// older than the current package; callers decide whether that is an update.
+pub(crate) struct ManagedBinaryPin {
+    pub executable: PathBuf,
+    pub binary_hash: String,
+}
+pub(crate) fn managed_binary_pin(state: &Path) -> Result<ManagedBinaryPin> {
+    let saved = load_prepared(state)?;
+    Ok(ManagedBinaryPin {
+        executable: saved.request.executable,
+        binary_hash: saved.binary_hash,
+    })
+}
+/// Record a verified package hash. Device identity, endpoints, `config.xml`,
+/// and the certificate files stay byte-for-byte.
+pub(crate) fn repin_managed_binary(state: &Path, binary_hash: &str) -> Result<()> {
+    ensure!(
+        binary_hash.len() == 64 && binary_hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "unverified package hash"
+    );
+    let _lock = private::lock(state)?;
+    let saved = load_prepared(state)?;
+    let config_path = saved.identity.config_file.clone();
+    let config = private::read(&config_path)?;
+    let cert_path = state.join("syncthing/cert.pem");
+    let key_path = state.join("syncthing/key.pem");
+    let cert = private::read(&cert_path)?;
+    let key = private::read(&key_path)?;
+    let identity = saved.identity.clone();
+    let request = saved.request.clone();
+    if saved.binary_hash == binary_hash && saved.binary_version == CLIENT_VERSION {
+        return Ok(());
+    }
+    private::write(
+        &state.join("prepared.json"),
+        &serde_json::to_vec(&Prepared {
+            request: request.clone(),
+            binary_version: CLIENT_VERSION.into(),
+            binary_hash: binary_hash.to_owned(),
+            identity: identity.clone(),
+        })?,
+    )?;
+    ensure!(
+        private::read(&config_path)? == config,
+        "managed config.xml changed"
+    );
+    ensure!(
+        private::read(&cert_path)? == cert,
+        "managed certificate changed"
+    );
+    ensure!(private::read(&key_path)? == key, "managed key changed");
+    let written = load_prepared(state)?;
+    ensure!(
+        written.identity == identity && written.request == request,
+        "managed identity changed"
+    );
+    Ok(())
 }
 
 /// Address-only reconciliation of an already selected runtime uses the private
