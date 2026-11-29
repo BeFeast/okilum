@@ -65,8 +65,10 @@ pub fn refresh_current_app() -> Result<bool> {
         "Sync is disabled"
     );
     let state = bootstrap::active_state_directory()?;
-    if !state.join("sidecar.json").try_exists()? {
-        if !state.join("preparation.json").try_exists()? {
+    if !crate::sidecar::windows_preparation::plain_file_present(&state.join("sidecar.json"))? {
+        if !crate::sidecar::windows_preparation::plain_file_present(
+            &state.join("preparation.json"),
+        )? {
             return Ok(false);
         }
         return preparation::reconcile_pre_generation_helper(

@@ -290,10 +290,7 @@ fn identity_published(state: &Path, record: &Record) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
         Ok(metadata) => {
-            ensure!(
-                !metadata.file_type().is_symlink() && metadata.is_file(),
-                "symlinked Sync path refused"
-            );
+            crate::sidecar::windows_preparation::ensure_plain_file(&metadata)?;
             Ok(true)
         }
     }
@@ -323,22 +320,37 @@ fn align_helper_digest(state: &Path, sources: &Sources, record: &mut Record) -> 
     }
 }
 
+fn guard_config_before_helper_digest(state: &Path, record: &Record) -> Result<()> {
+    if crate::sidecar::windows_preparation::digest_edit_requires_empty_config(
+        plan_phase(record.phase),
+        identity_published(state, record)?,
+    ) {
+        crate::sidecar::windows_preparation::require_empty_identity_dir(&state.join("config"))?;
+    }
+    Ok(())
+}
+
 /// Startup path for a setup that has no journal yet. Repairs the helper digest
 /// and stages that helper. Does not generate an identity.
 pub(super) fn reconcile_pre_generation_helper(state: &Path, sources: &Sources) -> Result<bool> {
+    sources.verify()?;
     let file = state.join("preparation.json");
     match fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
-        Ok(metadata) => ensure!(
-            !metadata.file_type().is_symlink() && metadata.is_file(),
-            "symlinked Sync path refused"
-        ),
+        Ok(metadata) => crate::sidecar::windows_preparation::ensure_plain_file(&metadata)?,
     }
     let lock = private::managed_lock(&state.join("prepare.lock"), true)?;
     lock.try_lock()
         .context("another Sync preparation is in progress")?;
     let mut record: Record = serde_json::from_slice(&private::read(&file)?)?;
+    ensure!(
+        record.schema == 1
+            && !record.installation.is_nil()
+            && !record.instance.is_nil()
+            && record.owner == super::security::current_sid()?,
+        "Sync preparation ownership changed"
+    );
     if crate::sidecar::windows_preparation::startup_without_journal(
         true,
         plan_phase(record.phase),
@@ -347,19 +359,20 @@ pub(super) fn reconcile_pre_generation_helper(state: &Path, sources: &Sources) -
     {
         return Ok(false);
     }
+    guard_config_before_helper_digest(state, &record)?;
     let replaced = align_helper_digest(state, sources, &mut record)?;
     let helper_parent = state.join("helper").join(&record.helper_hash);
     private::directory(&state.join("helper"))?;
     private::directory(&helper_parent)?;
     let helper = helper_parent.join("okilum-sync-supervisor.exe");
-    let missing = matches!(
+    let stage_missing = crate::sidecar::windows_preparation::helper_needs_stage(
         crate::sidecar::windows_preparation::observe_helper(&helper)?,
-        crate::sidecar::windows_preparation::HelperObserved::Missing
-    );
-    if missing {
+        &record.helper_hash,
+    )?;
+    if stage_missing {
         stage(&sources.helper, &helper, &record.helper_hash)?;
     }
-    Ok(replaced || missing)
+    Ok(replaced || stage_missing)
 }
 
 pub(super) fn prepare(state: &Path, sources: &Sources, deadline: Instant) -> Result<Prepared> {
@@ -404,6 +417,7 @@ pub(super) fn prepare(state: &Path, sources: &Sources, deadline: Instant) -> Res
             "invalid prepared executable digest"
         );
     }
+    guard_config_before_helper_digest(&state, &record)?;
     align_helper_digest(&state, sources, &mut record)?;
     let runtime_parent = state.join("runtime");
     private::directory(&runtime_parent)?;
