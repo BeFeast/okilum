@@ -1,0 +1,26 @@
+{
+  "decoded_json_sha256": "c7dace80e89937116eafebdaf4eddaf52410fa49446a06b7277e60b135e89eb7",
+  "effect": "4.1.6",
+  "roots": [
+    "assets.createUrl.input",
+    "assets.createUrl.output",
+    "assets.createUrl.registered",
+    "attachments.createUploadUrl.input",
+    "attachments.createUploadUrl.output",
+    "attachments.createUploadUrl.registered",
+    "attachments.delete.input",
+    "attachments.delete.registered",
+    "getTurnItem.input",
+    "getTurnItem.output",
+    "orchestration.dispatchCommand.registered",
+    "orchestration.getTurnItem.registered",
+    "orchestration.subscribeShell.registered",
+    "orchestration.subscribeThread.registered",
+    "server.getConfig.registered"
+  ],
+  "sha256": "dfa880633f8bccc3c9011edfd5241a084bc1aeee23a3dd4d8b1b438836e6cdc2",
+  "snapshot": "manager-rpc-snapshot.json.gz",
+  "source_commit": "e5e6ac0e2c6d464db7280af67f343e10c6b621d7",
+  "tag": "v0.1.14-nightly.20261128.5413",
+  "upstream": "https://github.com/pingdotgg/t3code"
+}

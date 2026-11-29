@@ -20,7 +20,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 FLAGS = ('pair', 'environment_capabilities', 'subscribe_thread', 'resume_thread',
-         'subscribe_shell', 'dispatch_command')
+         'subscribe_shell', 'dispatch_command', 'attachment_transfer')
 CONSUMED_CAPABILITIES = frozenset({'questionAttachments', 'attachmentUploads',
                                    'fileAttachments.maxUploadBytes'})
 MAX_OUTPUT = 1024 * 1024
@@ -200,6 +200,17 @@ def digest(path):
     return checksum.hexdigest()
 
 
+def schema_mismatch(comparison):
+    # Paths come from the exported source schema, not live RPC payloads.
+    # Keep receipts single-line and bounded even for a malformed schema.
+    mismatches = comparison['breaking'] + comparison['errors']
+    if mismatches:
+        first = mismatches[0]
+        return {key: re.sub(r'[^A-Za-z0-9._:/@*\[\] ()=<>-]', '?', first[key])[:240]
+                for key in ('path', 'message')}
+    return None
+
+
 def execute(args):
     receipt = {'status': 'FAIL', **{flag: False for flag in FLAGS}}
     stage = 'preflight'
@@ -229,6 +240,7 @@ def execute(args):
         receipt['schema_breaking_count'] = len(comparison.get('breaking', []))
         receipt['schema_error_count'] = len(comparison.get('errors', []))
         if comparison.get('status') != 'PASS':
+            receipt['schema_mismatch'] = schema_mismatch(comparison)
             raise ProbeFailure(stage, 'incompatible_schema')
         with tempfile.TemporaryDirectory(prefix='okilum-contract-private-') as temporary:
             home = Path(temporary)

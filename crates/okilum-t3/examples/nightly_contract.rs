@@ -1,9 +1,10 @@
-//! Full native-client proof against an explicitly supplied isolated candidate.
+//! Native-client proof against an isolated candidate, or an existing server with --read-only.
 use anyhow::{ensure, Result};
 use okilum_t3::{
+    projection::Projection,
     stream::{
-        shell, CancelSubscription, NativeClient, NativeEnvironmentProfile, NativeToken,
-        StreamError, ThreadSubscription, ThreadUpdate,
+        shell, AttachmentKind, AttachmentMetadata, CancelSubscription, NativeClient,
+        NativeEnvironmentProfile, NativeToken, StreamError, ThreadSubscription, ThreadUpdate,
     },
     Environment,
 };
@@ -183,6 +184,173 @@ fn environment_capabilities(
     }))
 }
 
+#[derive(Deserialize)]
+struct ReadOnlyInput {
+    origin: String,
+    access_token: String,
+    thread_id: Option<String>,
+}
+
+fn bounded_json(response: reqwest::blocking::Response, limit: u64) -> Result<Value> {
+    let mut bytes = Vec::new();
+    response
+        .error_for_status()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "oversized HTTP response");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn read_only(stage: &mut &'static str) -> Result<Value> {
+    let input: ReadOnlyInput = serde_json::from_reader(io::stdin().take(64 * 1024))?;
+    let environment = Environment::new("read-only-contract", &input.origin)?;
+    let origin = environment.origin();
+    let http = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?;
+    *stage = "descriptor";
+    let descriptor = bounded_json(
+        http.get(format!("{origin}/.well-known/t3/environment"))
+            .send()?,
+        64 * 1024,
+    )?;
+    ensure!(
+        descriptor["orchestrationProtocolVersion"] == 2,
+        "protocol version"
+    );
+    let version = descriptor["serverVersion"]
+        .as_str()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".+_-".contains(&c))
+        })
+        .ok_or_else(|| anyhow::anyhow!("invalid server version"))?;
+    *stage = "http_shell";
+    let snapshot = bounded_json(
+        http.get(format!("{origin}/api/orchestration/shell"))
+            .header("x-t3-orchestration-protocol", "2")
+            .bearer_auth(&input.access_token)
+            .timeout(Duration::from_secs(90))
+            .send()?,
+        64 * 1024 * 1024,
+    )?;
+    ensure!(
+        snapshot["schemaVersion"] == 2 && snapshot["threads"].is_array(),
+        "shell snapshot"
+    );
+    drop(snapshot);
+
+    // The caller already holds a bearer. Local metadata only bounds this
+    // probe; the server authenticates it and grants the actual permissions.
+    let token = NativeToken::from_secret(
+        &environment,
+        &serde_json::to_vec(&json!({
+            "origin": origin, "access_token": input.access_token, "scope": "orchestration:read",
+            "expires_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 150,
+        }))?,
+    )?;
+    let client = NativeClient::new(environment, token, Duration::from_secs(10))?;
+    *stage = "environment_profile";
+    let capabilities = environment_capabilities(&client.environment_profile()?, &descriptor)?;
+    ensure!(
+        capabilities["environment_capabilities"] == true,
+        "capability missing"
+    );
+    client.model_catalog_snapshot()?;
+
+    *stage = "shell_subscribe_and_completion";
+    let mut shell = client.subscribe_shell()?;
+    let row = bounded(shell.cancellation()?, || {
+        let mut selected = None;
+        let mut snapshots = 0;
+        for _ in 0..32 {
+            let mut synced = false;
+            shell.receive(|updates| {
+                for update in updates {
+                    match update {
+                        shell::Update::Snapshot(threads) => {
+                            snapshots += 1;
+                            selected = threads
+                                .iter()
+                                .find(|row| {
+                                    input.thread_id.as_ref().map_or_else(
+                                        || {
+                                            row.deleted_at.is_none()
+                                                && row.archived_at.is_none()
+                                                && row.active_run_id.is_none()
+                                        },
+                                        |id| row.id == *id,
+                                    )
+                                })
+                                .cloned();
+                        }
+                        shell::Update::Synchronized => synced = true,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })?;
+            if synced {
+                ensure!(snapshots == 1, "expected one shell snapshot");
+                return selected.ok_or_else(|| anyhow::anyhow!("no matching shell thread"));
+            }
+        }
+        anyhow::bail!("shell synchronization marker missing")
+    })?;
+    shell.cancellation()?.cancel();
+    drop(shell);
+
+    *stage = "initial_subscribe";
+    let mut subscription = client.subscribe(&row.id, None)?;
+    let mut projection = Projection::new(&row.id, &row.project_id);
+    bounded(subscription.cancellation()?, || {
+        let mut snapshots = 0;
+        for _ in 0..32 {
+            let mut synced = false;
+            subscription.receive(|updates| {
+                for update in updates {
+                    match update {
+                        ThreadUpdate::Snapshot { .. } => snapshots += 1,
+                        ThreadUpdate::Synchronized => synced = true,
+                        ThreadUpdate::Event { .. } => {}
+                    }
+                }
+                projection.apply(updates)
+            })?;
+            if synced {
+                ensure!(snapshots == 1, "expected one thread snapshot");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("thread synchronization marker missing")
+    })?;
+    subscription.close();
+    Ok(
+        json!({"status":"PASS","mode":"read-only","serverVersion":version,
+        "http_shell":true,"subscribe_shell":true,"subscribe_thread":true,"environment_capabilities":true}),
+    )
+}
+
+fn attachment_transfer(client: &NativeClient) -> Result<()> {
+    let bytes = b"Okilum contract scratch attachment".to_vec();
+    let metadata = AttachmentMetadata {
+        kind: AttachmentKind::File,
+        name: "okilum-contract.txt".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: bytes.len() as u64,
+    };
+    let attachment = client.upload_attachment(&metadata, bytes.clone())?;
+    let downloaded = client.download_attachment(&attachment);
+    client.delete_attachment(&attachment.id)?;
+    ensure!(downloaded? == bytes, "attachment round trip");
+    Ok(())
+}
+
 fn contract(stage: &mut &'static str) -> Result<Value> {
     // Secret arrives via stdin, never argv, environment or persisted token file.
     let input: Input = serde_json::from_reader(io::stdin().take(64 * 1024))?;
@@ -212,6 +380,9 @@ fn contract(stage: &mut &'static str) -> Result<Value> {
     let client = NativeClient::new(environment, token, Duration::from_secs(5))?;
     *stage = "environment_profile";
     let capabilities = environment_capabilities(&client.environment_profile()?, &descriptor)?;
+    if input.expected_title.is_some() {
+        client.model_catalog_snapshot()?;
+    }
     *stage = "scratch_identity";
     if let Some(title) = &input.expected_title {
         let identifier = title
@@ -282,13 +453,21 @@ fn contract(stage: &mut &'static str) -> Result<Value> {
         );
         final_snapshot.close();
         receipt["dispatch_command"] = true.into();
+        *stage = "scratch_attachment_transfer";
+        attachment_transfer(&client)?;
+        receipt["attachment_transfer"] = true.into();
     }
     Ok(receipt)
 }
 
 fn main() {
     let mut stage = "preflight";
-    match contract(&mut stage) {
+    let result = match std::env::args().nth(1).as_deref() {
+        None => contract(&mut stage),
+        Some("--read-only") => read_only(&mut stage),
+        Some(_) => Err(anyhow::anyhow!("unknown argument")),
+    };
+    match result {
         Ok(receipt) => println!("{receipt}"),
         Err(_) => {
             // Only a fixed label crosses the subprocess boundary. No peer payload,
