@@ -1393,14 +1393,19 @@ const RECENCY_BOOST: f32 = 0.15;
 /// Days over which the boost fades linearly to nothing.
 const RECENCY_DAYS: f32 = 30.0;
 
-/// Field scopes, ranges, quotes, boosts, wildcards and unary/boolean
-/// operators are syntax. Interior hyphens/apostrophes are ordinary text and
+/// Field scopes, ranges, quotes (double or single), boosts, wildcards and
+/// unary/boolean operators are syntax. Interior hyphens/apostrophes are ordinary text and
 /// use the same tokenizer as their indexed source.
 fn query_syntax(query: &str) -> bool {
     query.chars().any(|c| "\"():[]{}^~*\\".contains(c))
-        || query
-            .split_whitespace()
-            .any(|word| word.starts_with(['-', '+']) || matches!(word, "AND" | "OR" | "NOT"))
+        || query.split_whitespace().any(|word| {
+            word.starts_with(['-', '+'])
+                // The parser quotes a phrase with single quotes as well; an
+                // apostrophe inside a word (O'Brien) stays ordinary text.
+                || word.starts_with('\'')
+                || word.ends_with('\'')
+                || matches!(word, "AND" | "OR" | "NOT")
+        })
 }
 
 /// Score multiplier for a note whose frontmatter date is `age_days` old.
@@ -1849,6 +1854,18 @@ mod recency_tests {
             .map(|hit| hit.path)
             .collect();
         assert_eq!(ranged, [older, fresh], "{range}");
+        // A quoted word is syntax in either quote style: no recency, and both
+        // spellings rank alike.
+        let quoted = |q: &str| -> Result<Vec<String>> {
+            Ok(engine
+                .search_in_paths(q, 3, &all)?
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect())
+        };
+        assert_eq!(quoted("'zephyr'")?, quoted("\"zephyr\"")?);
+        assert_eq!(quoted("'zephyr'")?, [best, older, fresh]);
+        assert!(!query_syntax("o'brien zephyr") && query_syntax("'zephyr plan'"));
         // ... and a match-all query keeps a positive score for every note.
         let everything = engine.search_in_paths("*", 3, &all)?;
         assert_eq!(everything.len(), 3);
