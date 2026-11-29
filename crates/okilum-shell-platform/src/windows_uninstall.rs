@@ -1,4 +1,4 @@
-//! Windows uninstall cleanup that must run outside the Velopack hook process.
+//! Windows uninstall handoff and Velopack hook cleanup.
 
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -8,6 +8,22 @@ use std::time::{Duration, Instant};
 mod registrations;
 #[cfg(windows)]
 pub use registrations::remove_owned_registrations;
+
+/// Protect edits before mutating Sync, then again after the background
+/// preflight because Velopack can forcibly close windows with newer edits.
+pub async fn settings_uninstall<C, T>(
+    cx: &mut C,
+    mut protect_editors: impl FnMut(&mut C) -> anyhow::Result<()>,
+    preflight_and_stop_sync: impl AsyncFnOnce(&mut C) -> anyhow::Result<T>,
+    launch: impl FnOnce(&mut C, T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    protect_editors(cx)?;
+    let update = preflight_and_stop_sync(cx).await?;
+    protect_editors(cx).and_then(|()| launch(cx, update)).context(
+        "If Sync was set up on this computer, Sync was turned off. To turn it back on, open a vault and set up sharing in Settings → Sync.",
+    )
+}
 
 /// Refuse an in-app handoff when Velopack's separate removal would consume
 /// data that the application plans to retain.
@@ -298,6 +314,60 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_settings_uninstall_protects_editors_before_stopping_sync() {
+        let mut sync_stopped = false;
+        let error = futures::executor::block_on(settings_uninstall(
+            &mut sync_stopped,
+            |_| anyhow::bail!("Could not save or journal the note"),
+            async |stopped| {
+                *stopped = true;
+                Ok(())
+            },
+            |_, ()| panic!("must not launch after editor protection fails"),
+        ))
+        .unwrap_err();
+        assert!(!sync_stopped, "editor failure must leave Sync running");
+        assert_eq!(error.to_string(), "Could not save or journal the note");
+    }
+
+    #[test]
+    fn windows_settings_uninstall_explains_failures_after_sync_stops() {
+        for editor_changed in [false, true] {
+            let mut events = Vec::new();
+            let error = futures::executor::block_on(settings_uninstall(
+                &mut events,
+                |events| {
+                    events.push("protect");
+                    anyhow::ensure!(
+                        !editor_changed || !events.contains(&"stop"),
+                        "Could not save the latest edit"
+                    );
+                    Ok(())
+                },
+                async |events| {
+                    events.push("stop");
+                    Ok(())
+                },
+                |events, ()| {
+                    events.push("launch");
+                    anyhow::bail!("Update.exe could not start")
+                },
+            ))
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("Sync was turned off"), "{message}");
+            assert!(message.contains("Settings → Sync"), "{message}");
+            if editor_changed {
+                assert_eq!(events, ["protect", "stop", "protect"]);
+                assert!(message.contains("Could not save the latest edit"));
+            } else {
+                assert_eq!(events, ["protect", "stop", "protect", "launch"]);
+                assert!(message.contains("Update.exe could not start"));
+            }
+        }
+    }
 
     #[test]
     fn encoded_command_is_powershell_utf16le_base64() {

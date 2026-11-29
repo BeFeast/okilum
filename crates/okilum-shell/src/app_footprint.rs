@@ -1937,7 +1937,7 @@ mod windows {
     use std::time::{Duration, Instant};
 
     use okilum_shell_platform::windows_uninstall::{
-        hook_step, remove_leftovers_after_exit, remove_owned_registrations,
+        hook_step, remove_leftovers_after_exit, remove_owned_registrations, settings_uninstall,
     };
 
     pub(super) fn install_root() -> anyhow::Result<std::path::PathBuf> {
@@ -1982,30 +1982,31 @@ mod windows {
             if confirmed.await != Ok(0) || !ADMISSION.try_close() {
                 return;
             }
-            cx.update(suspend);
-            let preflight = cx
-                .background_executor()
-                .spawn(async {
-                    let _serial = serial_actions();
-                    let update = uninstaller()?;
-                    super::preflight_windows_uninstall(&Installed, &update)
-                        .context("Could not verify that Okilum can safely uninstall")?;
-                    Ok::<_, anyhow::Error>(update)
-                })
-                .await;
-            let result = preflight.and_then(|update| {
-                cx.update(|cx| {
-                    // Velopack forcibly stops the app. Protect the latest edits
-                    // immediately before handing off, even if another window is open.
-                    crate::reader_update_restart::protect_editors(cx)?;
+            let result = settings_uninstall(
+                cx,
+                |cx| cx.update(crate::reader_update_restart::protect_editors),
+                async |cx| {
+                    cx.update(suspend);
+                    cx.background_executor()
+                        .spawn(async {
+                            let _serial = serial_actions();
+                            let update = uninstaller()?;
+                            super::preflight_windows_uninstall(&Installed, &update)
+                                .context("Could not verify that Okilum can safely uninstall")?;
+                            Ok(update)
+                        })
+                        .await
+                },
+                |cx, update| {
                     Command::new(update)
                         .arg("--uninstall")
                         .spawn()
                         .context("Could not launch the Okilum uninstaller")?;
-                    cx.quit();
+                    cx.update(|cx| cx.quit());
                     Ok(())
-                })
-            });
+                },
+            )
+            .await;
             if let Err(error) = result {
                 ADMISSION.reopen();
                 cx.update(serve_paired);

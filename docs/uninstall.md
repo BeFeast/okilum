@@ -83,13 +83,13 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
 ## Windows (Velopack, per user)
 
 For an installed copy, use **Okilum → Settings → About → Uninstall Okilum…**.
-After confirmation, Okilum resolves the install root that Velopack will
-delete and checks it against the retained Sync folders and unsaved drafts,
-including linked targets. If the install was moved over that data, Okilum
-refuses the handoff before stopping Sync. Otherwise it validates the purge
-plan and stops and unregisters the Sync task. If a check or the stop fails,
-Settings shows the reason and keeps the app installed. Once the checks pass
-and the latest edits are protected, Okilum starts Velopack's uninstaller.
+After confirmation, Okilum saves or journals open edits. It then resolves
+the install root that Velopack will delete and checks it against the
+retained Sync folders and unsaved drafts, including linked targets. If
+these checks pass, Okilum stops Sync and unregisters its task. Okilum
+protects any edits made during the stop before starting Velopack's
+uninstaller. If the handoff fails after the stop, Settings explains that
+Sync was turned off if it was set up and how to turn it back on.
 
 **Windows Settings → Apps → Okilum → Uninstall** runs Velopack directly.
 Velopack proceeds with install-root removal after the callback. Use the
