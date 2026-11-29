@@ -288,7 +288,10 @@ impl NowFeed {
 }
 
 pub fn load_presentation(vault_root: &Path) -> LoadedSnapshot {
-    let outcome = NowFeed::load(vault_root);
+    let mut outcome = NowFeed::load(vault_root);
+    if let LoadOutcome::Ready(feed) = &mut outcome {
+        crate::ai_digest::fold_into_feed(feed, vault_root);
+    }
     let areas = match crate::vault_descriptor::LayoutState::load(vault_root) {
         crate::vault_descriptor::LayoutState::Managed(layout) => layout
             .domains
@@ -333,6 +336,7 @@ pub fn snapshot_changed(changes: &crate::watch::Changes) -> bool {
             .iter()
             .chain(changes.removed.iter())
             .any(|path| path == SNAPSHOT_PATH || path == PEOPLE_PATH)
+        || crate::ai_digest::index_changed(changes)
 }
 
 pub fn area_label(area: &str, names: &BTreeMap<String, String>) -> String {

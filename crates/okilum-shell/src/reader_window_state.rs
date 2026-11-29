@@ -496,6 +496,11 @@ impl Reader {
                 .reconciliation_generation
                 .wrapping_add(1);
         }
+        // The generated AI digest follows its index, which is not a note (#3354).
+        // After the revocation above, so this refresh is the current one.
+        if self.is_generated_ai_digest() && okilum_core::ai_digest::index_changed(&changes) {
+            self.reconcile_document_source(None, window, cx);
+        }
         if self.shared_session.is_some() {
             self.deferred_vault_changes
                 .metadata
