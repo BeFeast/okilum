@@ -708,15 +708,103 @@ def install_locks(image, seconds):
             os.close(fd)
 
 
-def private_stages(parent):
+STAGE_PREFIX = '.okilum-update-'
+STAGE_TARGET_FILE = 'target.json'
+MAX_STAGE_TARGET_BYTES = 4096
+
+
+def stage_target(image):
+    raw = os.fsencode(image.name)
+    return {
+        'schema': 1,
+        'name_b64': base64.b64encode(raw).decode('ascii'),
+        'name_sha256': hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def parse_stage_digest(name):
+    if not name.startswith(STAGE_PREFIX):
+        return None
+    rest = name[len(STAGE_PREFIX):]
+    digest, sep, suffix = rest.partition('-')
+    if not sep or not suffix or len(digest) != 64:
+        return None
+    if any(ch not in '0123456789abcdef' for ch in digest):
+        return None
+    return digest
+
+
+def write_private_atomic(path, text):
+    fd, temporary = tempfile.mkstemp(prefix='.tmp-', dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        fsync_dir(path.parent)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def stage_owned_by(stage, image):
+    expected = stage_target(image)
+    if parse_stage_digest(stage.name) != expected['name_sha256']:
+        return False
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(stage / STAGE_TARGET_FILE, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (not stat_module.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.geteuid() or st.st_mode & 0o077 != 0
+                or st.st_size > MAX_STAGE_TARGET_BYTES):
+            return False
+        raw = os.read(fd, MAX_STAGE_TARGET_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STAGE_TARGET_BYTES:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return (
+        isinstance(parsed, dict)
+        and parsed.get('schema') == 1
+        and parsed.get('name_b64') == expected['name_b64']
+        and parsed.get('name_sha256') == expected['name_sha256']
+    )
+
+
+def owned_stages(image):
+    expected = stage_target(image)['name_sha256']
     stages = []
-    for entry in os.scandir(parent):
-        if not entry.name.startswith('.okilum-update-'):
+    for entry in os.scandir(image.parent):
+        if parse_stage_digest(entry.name) != expected:
             continue
-        st = os.lstat(entry.path)
+        try:
+            st = os.lstat(entry.path)
+        except FileNotFoundError:
+            continue
         if stat_module.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and st.st_mode & 0o777 == 0o700:
-            stages.append(Path(entry.path))
+            stage = Path(entry.path)
+            if stage_owned_by(stage, image):
+                stages.append(stage)
     return stages
+
+
+def create_stage(image):
+    binding = stage_target(image)
+    stage = Path(tempfile.mkdtemp(prefix=f"{STAGE_PREFIX}{binding['name_sha256']}-", dir=image.parent))
+    os.chmod(stage, 0o700)
+    write_private_atomic(stage / STAGE_TARGET_FILE, json.dumps(binding, separators=(',', ':')))
+    return stage
 
 
 def recover_interrupted(image):
@@ -724,7 +812,7 @@ def recover_interrupted(image):
     current = os.lstat(image)
     if current.st_nlink == 1:
         return
-    for stage in private_stages(image.parent):
+    for stage in owned_stages(image):
         previous = stage / 'previous.AppImage'
         with contextlib.suppress(FileNotFoundError):
             old = os.lstat(previous)
@@ -732,10 +820,10 @@ def recover_interrupted(image):
                 previous.unlink()
 
 
-def prune_stages(parent):
-    """lib.rs prune_stages: keep the newest completed and newest interrupted stage."""
+def prune_stages(image):
+    """lib.rs prune_stages: keep the newest completed and newest interrupted stage for this target."""
     completed, interrupted = [], []
-    stages = private_stages(parent)
+    stages = owned_stages(image)
     for stage in stages:
         if (stage / 'completed').is_file() and not (stage / 'completed').is_symlink():
             completed.append((os.lstat(stage / 'completed').st_mtime_ns, str(stage)))
@@ -777,9 +865,8 @@ def apply(settings, release, payload):
         raise Refused(f'{image} has other hard links')
     previous_build = recorded_build(image)
     original = sha256(image)
-    prune_stages(image.parent)
-    stage = Path(tempfile.mkdtemp(prefix='.okilum-update-', dir=image.parent))
-    os.chmod(stage, 0o700)
+    prune_stages(image)
+    stage = create_stage(image)
     new = stage / 'new.AppImage'
     image_file, signature, provenance = payload
     shutil.copyfile(image_file, new)

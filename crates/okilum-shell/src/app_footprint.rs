@@ -4514,28 +4514,24 @@ mod tests {
         let (_, command) = okilum_appimage::installation::paths(home.path()).unwrap();
         let (desktop, icon) = okilum_appimage::desktop::paths(home.path()).unwrap();
         let launcher = okilum_appimage::desktop::launcher(home.path()).unwrap();
-        let stage = image.parent().unwrap().join(".okilum-update-completed");
+        let dir = image.parent().unwrap();
+        let sha = "ab19d21cafb723d7b0b5bdfb35fc84c7674924e85b21fdafad4e98f023da7601";
+        let b64 = "T2tpbHVtLkFwcEltYWdl";
+        let stage = dir.join(format!(".okilum-update-{sha}-x"));
         std::fs::create_dir(&stage).unwrap();
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(stage.join("previous.AppImage"), b"rollback").unwrap();
-        assert_eq!(
-            desktop_payload(home.path()),
-            vec![
-                desktop.clone(),
-                icon.clone(),
-                launcher.clone(),
-                image.clone(),
-                command.clone()
-            ]
-        );
+        let binding = stage.join("target.json");
+        let meta = format!("{{\"schema\":1,\"name_b64\":\"{b64}\",\"name_sha256\":\"{sha}\"}}");
+        std::fs::write(&binding, meta).unwrap();
+        std::fs::set_permissions(&binding, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = vec![desktop, icon, launcher, image.clone(), command];
+        assert_eq!(desktop_payload(home.path()), expected);
         let mut report = Report::default();
         remove_appimage_desktop(home.path(), &mut report);
-        assert_eq!(
-            report.removed,
-            vec![desktop, icon, launcher, image.clone(), command]
-        );
+        assert_eq!(report.removed, expected);
         assert!(report.failed.is_empty());
-        assert!(!image.parent().unwrap().exists());
+        assert!(!dir.exists());
         assert!(download.exists());
     }
 
