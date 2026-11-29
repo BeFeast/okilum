@@ -346,7 +346,10 @@ pub(crate) fn display_channel(channel: &str) -> &str {
     {
         return channel;
     }
-    match linux_install().and_then(|install| install.repo) {
+    let Some(install) = linux_install() else {
+        return channel;
+    };
+    match install.repo {
         Some(Source::Beta) => "Beta",
         Some(Source::Stable) => "Stable",
         Some(Source::Both) => "Beta and Stable",
@@ -499,6 +502,18 @@ mod tests {
         }
         assert!(line.contains(arch()), "{line}");
         assert!(platform().ends_with(arch()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_uncached_display_preserves_the_channel() {
+        // Startup diagnostics and an immediate Copy can run before the probe finishes.
+        assert!(linux_install().is_none());
+        for name in ["Beta", "Stable", "Beta and Stable", "System packages"] {
+            assert_eq!(display_channel(name), name);
+        }
+        let line = report_with(None, "Beta");
+        assert!(line.contains(", beta channel) — "), "{line}");
     }
 
     /// #3331: ownership comes from the package manager, not the path.
@@ -690,6 +705,12 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(package(), None);
             assert_eq!(package_part(), "");
+            let line = report_with(package().as_deref(), "Development");
+            let build = env!("OKILUM_BUILD_VERSION");
+            assert!(
+                line.contains(&format!(" (build {build}, development) — ")),
+                "{line}"
+            );
         }
     }
 
