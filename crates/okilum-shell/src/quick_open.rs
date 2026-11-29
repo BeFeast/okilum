@@ -1850,9 +1850,11 @@ impl Reader {
                     .count();
                 (files, ("file", "files"))
             };
+            // The query cap, not the rows left after Pinned/Recent, says "+".
+            let capped = self.quick_open.rows.len() >= QUERY_LIMIT;
             let count = match count {
                 0 => String::new(),
-                n if n >= QUERY_LIMIT => format!("{QUERY_LIMIT}+ {} · ", noun.1),
+                _ if capped => format!("{QUERY_LIMIT}+ {} · ", noun.1),
                 1 => format!("1 {} · ", noun.0),
                 n => format!("{n} {} · ", noun.1),
             };

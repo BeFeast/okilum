@@ -208,9 +208,14 @@ pub fn search_named_first_by(
             .then(b.1.cmp(&a.1))
             .then(b.2.cmp(&a.2))
             .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
-            // Dated names (`2026-11-28-…`) of equal rank: newest first, so a
-            // fresh report is not listed after every older one (#3350).
-            .then(name_date(&b.0.path).cmp(&name_date(&a.0.path)))
+            // Equal rank: undated names keep their place; dated names
+            // (`2026-11-28-…`) list newest first, so a fresh report is not
+            // listed after every older one (#3350).
+            .then(
+                name_date(&a.0.path)
+                    .map(std::cmp::Reverse)
+                    .cmp(&name_date(&b.0.path).map(std::cmp::Reverse)),
+            )
             .then(a.0.path.cmp(&b.0.path))
     });
     matches
@@ -301,6 +306,7 @@ mod tests {
             "reports/2026-11-28-zephyr-call-prep.md",
             "reports/2026-10-04-zephyr-cash-flow.md",
             "reports/2026-11-26-case-fines-zephyr.md",
+            "reports/zephyr-summary.md",
         ]
         .iter()
         .map(|path| Note {
@@ -325,6 +331,8 @@ mod tests {
         assert_eq!(
             found,
             [
+                // An undated name keeps its place above dated ones.
+                "reports/zephyr-summary.md",
                 "reports/2026-11-28-zephyr-call-prep.md",
                 "reports/2026-10-04-zephyr-cash-flow.md",
                 "reports/2026-09-09-zephyr-rent-coverage.md",
