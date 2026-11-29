@@ -435,14 +435,14 @@ fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
         );
         fs::remove_file(&command)?;
     }
-    for stage in crate::private_stages(image.parent().context("Missing install directory")?)? {
+    for stage in crate::owned_stages(&image)? {
         fs::remove_dir_all(stage)?;
     }
     fs::remove_file(&image)?;
     fs::remove_file(marker(&image))?;
     let _ = fs::remove_file(build_record(&image));
     let _ = fs::remove_file(image.with_file_name(".install-lock"));
-    fs::remove_file(image.with_file_name(".Okilum.AppImage.update-lock"))?;
+    fs::remove_file(crate::update_lock_path(&image)?)?;
     let _ = fs::remove_dir(image.parent().context("Missing install directory")?);
     drop(guard);
     Ok(())
@@ -684,9 +684,7 @@ mod tests {
         executable(&download, b"old");
         let image = install(home.path(), &download, 7547).unwrap();
         let update = crate::update_lock(&image).unwrap();
-        let stage = crate::stage_directory(image.parent().unwrap())
-            .unwrap()
-            .keep();
+        let stage = crate::stage_directory(&image).unwrap().keep();
         fs::write(stage.join("previous.AppImage"), b"rollback").unwrap();
         assert!(remove(home.path()).is_err());
         assert_eq!(fs::read(&image).unwrap(), b"old");
@@ -1186,5 +1184,61 @@ mod tests {
         assert!(!old.exists());
         assert_eq!(fs::read_link(&command).unwrap(), image);
         assert!(crate::desktop::paths(&home).unwrap().0.is_file());
+    }
+
+    #[test]
+    fn uninstall_removes_only_stages_bound_to_managed_image_and_preserves_other_and_legacy_stages()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"old");
+        let image = install(home.path(), &download, 7547).unwrap();
+        let install_dir = image.parent().unwrap();
+
+        let owned_stage = crate::stage_directory(&image).unwrap().keep();
+        fs::write(owned_stage.join("completed"), b"committed").unwrap();
+        fs::write(owned_stage.join("previous.AppImage"), b"owned backup").unwrap();
+
+        let other = image.with_file_name("Other.AppImage");
+        let other_stage = crate::stage_directory(&other).unwrap().keep();
+        fs::write(other_stage.join("new.AppImage"), b"other payload").unwrap();
+
+        let legacy_stage = install_dir.join(".okilum-update-legacy");
+        fs::create_dir(&legacy_stage).unwrap();
+        fs::set_permissions(&legacy_stage, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(legacy_stage.join("previous.AppImage"), b"legacy backup").unwrap();
+
+        let digest = crate::StageTarget::for_target(&image).unwrap().name_sha256;
+        let incomplete_stage =
+            install_dir.join(format!("{}{digest}-incomplete", crate::STAGE_PREFIX));
+        fs::create_dir(&incomplete_stage).unwrap();
+        fs::set_permissions(&incomplete_stage, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            incomplete_stage.join("previous.AppImage"),
+            b"incomplete backup",
+        )
+        .unwrap();
+
+        crate::desktop::remove(home.path()).unwrap();
+        PreparedUninstall::prepare(home.path())
+            .unwrap()
+            .finish()
+            .unwrap();
+
+        assert!(!image.exists());
+        assert!(!owned_stage.exists());
+        assert_eq!(
+            fs::read(other_stage.join("new.AppImage")).unwrap(),
+            b"other payload"
+        );
+        assert_eq!(
+            fs::read(legacy_stage.join("previous.AppImage")).unwrap(),
+            b"legacy backup"
+        );
+        assert_eq!(
+            fs::read(incomplete_stage.join("previous.AppImage")).unwrap(),
+            b"incomplete backup"
+        );
+        assert!(install_dir.is_dir());
     }
 }

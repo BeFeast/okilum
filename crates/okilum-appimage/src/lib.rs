@@ -5,8 +5,13 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::Read,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -84,18 +89,155 @@ fn sha(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+const STAGE_PREFIX: &str = ".okilum-update-";
+const STAGE_TARGET_FILE: &str = "target.json";
+const MAX_STAGE_TARGET_BYTES: u64 = 4096;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct StageTarget {
+    schema: u64,
+    name_b64: String,
+    name_sha256: String,
+}
+
+impl StageTarget {
+    fn for_target(target: &Path) -> Result<Self> {
+        let name = target.file_name().context("Missing AppImage name")?;
+        let bytes = name.as_bytes();
+        ensure!(!bytes.is_empty(), "Missing AppImage name");
+        Ok(Self {
+            schema: 1,
+            name_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            name_sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageBinding {
+    Owned,
+    OtherOrInvalid,
+    Unproven,
+}
+
+fn parse_stage_digest(name: &OsStr) -> Option<&str> {
+    let rest = name.to_str()?.strip_prefix(STAGE_PREFIX)?;
+    let (digest, suffix) = rest.split_once('-')?;
+    (hex(digest, 64) && !suffix.is_empty()).then_some(digest)
+}
+
+/// Publish a complete owner-only file only after its contents are durable.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("Missing parent")?;
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn classify_stage_binding(stage: &Path, target: &Path) -> StageBinding {
+    let Ok(expected) = StageTarget::for_target(target) else {
+        return StageBinding::OtherOrInvalid;
+    };
+    let name_digest = stage.file_name().and_then(parse_stage_digest);
+    if let Some(digest) = name_digest {
+        if digest != expected.name_sha256 {
+            return StageBinding::OtherOrInvalid;
+        }
+    }
+    let binding_path = stage.join(STAGE_TARGET_FILE);
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&binding_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if name_digest.is_none() {
+                StageBinding::Unproven
+            } else {
+                StageBinding::OtherOrInvalid
+            };
+        }
+        Err(_) => return StageBinding::OtherOrInvalid,
+    };
+    let Ok(metadata) = file.metadata() else {
+        return StageBinding::OtherOrInvalid;
+    };
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_STAGE_TARGET_BYTES
+    {
+        return StageBinding::OtherOrInvalid;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_STAGE_TARGET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_STAGE_TARGET_BYTES
+    {
+        return StageBinding::OtherOrInvalid;
+    }
+    let Ok(parsed) = serde_json::from_slice::<StageTarget>(&bytes) else {
+        return StageBinding::OtherOrInvalid;
+    };
+    if parsed.schema == 1
+        && parsed.name_b64 == expected.name_b64
+        && parsed.name_sha256 == expected.name_sha256
+        && name_digest == Some(expected.name_sha256.as_str())
+    {
+        StageBinding::Owned
+    } else {
+        StageBinding::OtherOrInvalid
+    }
+}
+
+fn is_private_stage_dir(path: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(metadata.is_dir()
+        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o777 == 0o700)
+}
+
 // The producer and confirm_startup share the owner-only receipt contract.
 // tempfile directories otherwise default to 0777 masked by the caller's umask.
-fn stage_directory(parent: &Path) -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .prefix(".okilum-update-")
+fn stage_directory(target: &Path) -> Result<tempfile::TempDir> {
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let binding = StageTarget::for_target(target)?;
+    let prefix = format!("{STAGE_PREFIX}{}-", binding.name_sha256);
+    let directory = tempfile::Builder::new()
+        .prefix(&prefix)
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)?)
+        .tempdir_in(parent)?;
+    write_private_atomic(
+        &directory.path().join(STAGE_TARGET_FILE),
+        &serde_json::to_vec(&binding)?,
+    )?;
+    Ok(directory)
+}
+
+pub(crate) fn update_lock_path(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().context("Missing AppImage parent")?;
+    let name = path.file_name().context("Missing AppImage name")?;
+    let mut lock_name = OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".update-lock");
+    Ok(parent.join(lock_name))
 }
 
 fn update_lock(path: &Path) -> Result<File> {
-    let parent = path.parent().context("Missing AppImage parent")?;
-    let name = path.file_name().context("Missing AppImage name")?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -103,7 +245,7 @@ fn update_lock(path: &Path) -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(parent.join(format!(".{}.update-lock", name.to_string_lossy())))?;
+        .open(update_lock_path(path)?)?;
     let metadata = lock.metadata()?;
     ensure!(
         metadata.is_file()
@@ -124,23 +266,40 @@ fn update_lock(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
+#[cfg(test)]
 fn private_stages(parent: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         if !entry
             .file_name()
-            .to_string_lossy()
-            .starts_with(".okilum-update-")
+            .as_bytes()
+            .starts_with(STAGE_PREFIX.as_bytes())
         {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o777 == 0o700
+        let path = entry.path();
+        if is_private_stage_dir(&path)? {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn owned_stages(target: &Path) -> Result<Vec<PathBuf>> {
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let expected = StageTarget::for_target(target)?;
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if parse_stage_digest(&entry.file_name()) != Some(expected.name_sha256.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        if is_private_stage_dir(&path)?
+            && classify_stage_binding(&path, target) == StageBinding::Owned
         {
-            paths.push(entry.path());
+            paths.push(path);
         }
     }
     Ok(paths)
@@ -164,7 +323,7 @@ fn recover_interrupted_at(path: &Path) -> Result<()> {
         return Ok(());
     }
     let _lock = update_lock(path)?;
-    for stage in private_stages(path.parent().context("Missing AppImage parent")?)? {
+    for stage in owned_stages(path)? {
         let previous = stage.join("previous.AppImage");
         let old = match fs::symlink_metadata(&previous) {
             Ok(old) => old,
@@ -186,8 +345,9 @@ fn recover_interrupted_at(path: &Path) -> Result<()> {
 // Called only while holding the update lock, before creating a new stage.
 // Preserve the newest completed transaction and one interrupted replacement's
 // recovery copy: a missing startup receipt does not prove rename never happened.
-fn prune_stages(parent: &Path) -> Result<()> {
-    let stages = private_stages(parent)?;
+fn prune_stages(target: &Path) -> Result<()> {
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let stages = owned_stages(target)?;
     let mut completed = Vec::new();
     let mut interrupted = Vec::new();
     for stage in &stages {
@@ -480,11 +640,10 @@ impl Staged {
         fingerprint: &str,
         fetch: impl Fn(&str, &Path, u64) -> Result<()>,
     ) -> Result<Self> {
-        let parent = target.path.parent().context("Missing AppImage parent")?;
         let lock = update_lock(&target.path)?;
         target.unchanged()?;
-        prune_stages(parent)?;
-        let directory = stage_directory(parent)?;
+        prune_stages(&target.path)?;
+        let directory = stage_directory(&target.path)?;
         let image = directory.path().join("new.AppImage");
         let sig = directory.path().join("payload.sig");
         fetch(&release.key, &image, release.size)?;
@@ -995,8 +1154,15 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
         directory.parent() == target.path.parent()
             && directory
                 .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with(".okilum-update-")),
+                .is_some_and(|n| n.as_bytes().starts_with(STAGE_PREFIX.as_bytes())),
         "Update receipt is not beside the AppImage"
+    );
+    ensure!(
+        matches!(
+            classify_stage_binding(&directory, &target.path),
+            StageBinding::Owned | StageBinding::Unproven
+        ),
+        "Update receipt is bound to a different AppImage"
     );
     let expected: Release = serde_json::from_slice(&fs::read(directory.join("expected.json"))?)?;
     ensure!(
@@ -1011,14 +1177,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
 
 /// Publish a complete receipt only after its contents are durable.
 fn atomic_receipt(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let parent = path.parent().context("Missing receipt parent")?;
-    let mut receipt = tempfile::NamedTempFile::new_in(parent)?;
-    receipt.write_all(bytes)?;
-    receipt.as_file().sync_all()?;
-    receipt.persist_noclobber(path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    write_private_atomic(path, bytes)
 }
 
 /// Compiled callers supply their own immutable identity, never fixture metadata.
@@ -1389,56 +1548,129 @@ mod tests {
 
     #[test]
     fn abandoned_link_recovery_requires_private_stage_and_free_lock() {
-        for (name, mode, previous, busy, recovered) in [
-            (
-                ".okilum-update-valid",
-                0o700,
-                "previous.AppImage",
-                false,
-                true,
-            ),
-            (
-                ".okilum-update-busy",
-                0o700,
-                "previous.AppImage",
-                true,
-                false,
-            ),
-            (
-                ".okilum-update-public",
-                0o755,
-                "previous.AppImage",
-                false,
-                false,
-            ),
-            ("unrelated", 0o700, "previous.AppImage", false, false),
-            (
-                ".okilum-update-wrong",
-                0o700,
-                "other.AppImage",
-                false,
-                false,
-            ),
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Okilum.AppImage");
+        let digest = StageTarget::for_target(&target).unwrap().name_sha256;
+        let other = dir.path().join("Other.AppImage");
+        let other_binding = serde_json::to_vec(&StageTarget::for_target(&other).unwrap()).unwrap();
+        let owned_binding = serde_json::to_vec(&StageTarget::for_target(&target).unwrap()).unwrap();
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Valid,
+            Busy,
+            Public,
+            Unrelated,
+            WrongFile,
+            LegacyUnproven,
+            OtherTarget,
+            MissingBinding,
+            PublicBinding,
+            WrongBinding,
+            SymlinkBinding,
+        }
+
+        for (label, kind, recovered) in [
+            ("valid", Kind::Valid, true),
+            ("busy", Kind::Busy, false),
+            ("public", Kind::Public, false),
+            ("unrelated", Kind::Unrelated, false),
+            ("wrong-file", Kind::WrongFile, false),
+            ("legacy-unproven", Kind::LegacyUnproven, false),
+            ("other-target", Kind::OtherTarget, false),
+            ("missing-binding", Kind::MissingBinding, false),
+            ("public-binding", Kind::PublicBinding, false),
+            ("wrong-binding", Kind::WrongBinding, false),
+            ("symlink-binding", Kind::SymlinkBinding, false),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let target = dir.path().join("Okilum.AppImage");
+            let case_dir = tempfile::tempdir().unwrap();
+            let target = case_dir.path().join("Okilum.AppImage");
             executable(&target, b"original");
-            let stage = dir.path().join(name);
-            fs::create_dir(&stage).unwrap();
-            fs::set_permissions(&stage, fs::Permissions::from_mode(mode)).unwrap();
+            let stage = match kind {
+                Kind::Valid | Kind::Busy | Kind::WrongFile => {
+                    stage_directory(&target).unwrap().keep()
+                }
+                Kind::Public => {
+                    let s = stage_directory(&target).unwrap().keep();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o755)).unwrap();
+                    s
+                }
+                Kind::Unrelated => {
+                    let s = case_dir.path().join("unrelated");
+                    fs::create_dir(&s).unwrap();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).unwrap();
+                    s
+                }
+                Kind::LegacyUnproven => {
+                    let s = case_dir.path().join(".okilum-update-legacy");
+                    fs::create_dir(&s).unwrap();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).unwrap();
+                    s
+                }
+                Kind::OtherTarget => stage_directory(&case_dir.path().join("Other.AppImage"))
+                    .unwrap()
+                    .keep(),
+                Kind::MissingBinding => {
+                    let s = case_dir
+                        .path()
+                        .join(format!("{STAGE_PREFIX}{digest}-nobind"));
+                    fs::create_dir(&s).unwrap();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).unwrap();
+                    s
+                }
+                Kind::PublicBinding => {
+                    let s = stage_directory(&target).unwrap().keep();
+                    fs::set_permissions(
+                        s.join(STAGE_TARGET_FILE),
+                        fs::Permissions::from_mode(0o644),
+                    )
+                    .unwrap();
+                    s
+                }
+                Kind::WrongBinding => {
+                    let s = case_dir
+                        .path()
+                        .join(format!("{STAGE_PREFIX}{digest}-wrong"));
+                    fs::create_dir(&s).unwrap();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).unwrap();
+                    write_private_atomic(&s.join(STAGE_TARGET_FILE), &other_binding).unwrap();
+                    s
+                }
+                Kind::SymlinkBinding => {
+                    let s = case_dir.path().join(format!("{STAGE_PREFIX}{digest}-sym"));
+                    fs::create_dir(&s).unwrap();
+                    fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).unwrap();
+                    let real = case_dir.path().join("real-target.json");
+                    fs::write(&real, &owned_binding).unwrap();
+                    symlink(&real, s.join(STAGE_TARGET_FILE)).unwrap();
+                    s
+                }
+            };
+            let previous = if matches!(kind, Kind::WrongFile) {
+                "other.AppImage"
+            } else {
+                "previous.AppImage"
+            };
             fs::hard_link(&target, stage.join(previous)).unwrap();
             assert_eq!(fs::metadata(&target).unwrap().nlink(), 2);
             assert!(Target::open(&target)
                 .unwrap_err()
                 .to_string()
                 .contains("without links"));
+            let busy = matches!(kind, Kind::Busy);
             let lock = busy.then(|| update_lock(&target).unwrap());
             let result = recover_interrupted_at(&target);
-            assert_eq!(result.is_ok(), !busy);
-            assert_eq!(Target::open(&target).is_ok(), recovered, "{name}");
+            assert_eq!(result.is_ok(), !busy, "{label}");
+            assert_eq!(Target::open(&target).is_ok(), recovered, "{label}");
             assert_eq!(
                 fs::metadata(&target).unwrap().nlink(),
-                if recovered { 1 } else { 2 }
+                if recovered { 1 } else { 2 },
+                "{label}"
+            );
+            assert_eq!(
+                stage.join(previous).exists(),
+                !recovered,
+                "{label}: backup link fate"
             );
             drop(lock);
         }
@@ -1447,18 +1679,25 @@ mod tests {
     #[test]
     fn stage_retention_keeps_only_newest_completed_and_ignores_unsafe_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let first = stage_directory(dir.path()).unwrap().keep();
+        let target = dir.path().join("Okilum.AppImage");
+        let other = dir.path().join("Other.AppImage");
+        let first = stage_directory(&target).unwrap().keep();
         fs::write(first.join("completed"), b"committed").unwrap();
         // Resolve equal timestamps deterministically by the same path tie-breaker.
-        let second = stage_directory(dir.path()).unwrap().keep();
+        let second = stage_directory(&target).unwrap().keep();
         fs::write(second.join("completed"), b"committed").unwrap();
-        let unfinished = stage_directory(dir.path()).unwrap().keep();
+        let unfinished = stage_directory(&target).unwrap().keep();
+        let other_stage = stage_directory(&other).unwrap().keep();
+        let legacy = dir.path().join(".okilum-update-legacy");
+        fs::create_dir(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(legacy.join("previous.AppImage"), b"legacy").unwrap();
         let public = dir.path().join(".okilum-update-public");
         fs::create_dir(&public).unwrap();
         fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
         let alias = dir.path().join(".okilum-update-symlink");
         symlink(&public, &alias).unwrap();
-        assert_eq!(private_stages(dir.path()).unwrap().len(), 3);
+        assert_eq!(owned_stages(&target).unwrap().len(), 3);
         let mut ordered = [first.clone(), second.clone()];
         ordered.sort_by_key(|p| {
             (
@@ -1470,9 +1709,14 @@ mod tests {
             )
         });
         let newest = ordered.last().unwrap();
-        prune_stages(dir.path()).unwrap();
-        assert_eq!(private_stages(dir.path()).unwrap(), vec![newest.clone()]);
+        prune_stages(&target).unwrap();
+        assert_eq!(owned_stages(&target).unwrap(), vec![newest.clone()]);
         assert!(!unfinished.exists());
+        assert!(other_stage.is_dir());
+        assert_eq!(
+            fs::read(legacy.join("previous.AppImage")).unwrap(),
+            b"legacy"
+        );
         assert!(public.is_dir());
         assert!(fs::symlink_metadata(alias)
             .unwrap()
@@ -1483,27 +1727,28 @@ mod tests {
     #[test]
     fn retention_preserves_newest_interrupted_replacement_without_startup_receipt() {
         let dir = tempfile::tempdir().unwrap();
-        let completed = stage_directory(dir.path()).unwrap().keep();
+        let target = dir.path().join("Okilum.AppImage");
+        let completed = stage_directory(&target).unwrap().keep();
         fs::write(completed.join("completed"), b"committed").unwrap();
-        let old = stage_directory(dir.path()).unwrap().keep();
+        let old = stage_directory(&target).unwrap().keep();
         executable(&old.join("previous.AppImage"), b"older recovery");
         fs::write(old.join("apply.log"), b"Applied, no startup receipt").unwrap();
-        let new = stage_directory(dir.path()).unwrap().keep();
+        let new = stage_directory(&target).unwrap().keep();
         executable(&new.join("previous.AppImage"), b"newer recovery");
         fs::write(new.join("apply.log"), b"Applied, no startup receipt").unwrap();
         let mut candidates = [old, new];
         candidates.sort_by_key(|p| (fs::metadata(p).unwrap().modified().unwrap(), p.clone()));
         let newest = candidates.last().unwrap();
         let previous = fs::read(newest.join("previous.AppImage")).unwrap();
-        assert_eq!(private_stages(dir.path()).unwrap().len(), 3);
-        prune_stages(dir.path()).unwrap();
+        assert_eq!(owned_stages(&target).unwrap().len(), 3);
+        prune_stages(&target).unwrap();
         assert!(completed.join("completed").exists());
         assert_eq!(
             fs::read(newest.join("previous.AppImage")).unwrap(),
             previous
         );
         assert!(newest.join("apply.log").exists());
-        assert_eq!(private_stages(dir.path()).unwrap().len(), 2);
+        assert_eq!(owned_stages(&target).unwrap().len(), 2);
         assert!(!candidates[0].exists());
     }
 
@@ -1513,7 +1758,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("Okilum.AppImage");
             executable(&target, b"original");
-            let stage = stage_directory(dir.path()).unwrap();
+            let stage = stage_directory(&target).unwrap();
             fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
             let ready = "trap 'exit 1' HUP INT TERM\n";
             assert!(APPLY.contains(ready));
@@ -1812,7 +2057,7 @@ sync() {
         let image = root.path().join("Okilum.AppImage");
         executable(&image, b"same-version identity fixture");
         // This is the exact directory producer used by Staged::prepare_with.
-        let directory = stage_directory(root.path()).unwrap();
+        let directory = stage_directory(&image).unwrap();
         let metadata = fs::symlink_metadata(directory.path()).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o700);
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
@@ -2477,5 +2722,395 @@ trace_stage shell-start
             .status()
             .unwrap()
             .success());
+    }
+
+    fn disposable_authority() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::new("gpg")
+            .arg("--homedir")
+            .arg(dir.path())
+            .args([
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Disposable 3325 test",
+                "ed25519",
+                "sign",
+                "1d",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let info = Command::new("gpg")
+            .arg("--homedir")
+            .arg(dir.path())
+            .args(["--with-colons", "--list-keys"])
+            .output()
+            .unwrap();
+        assert!(info.status.success());
+        let fpr = String::from_utf8(info.stdout)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("fpr:").and_then(|s| s.split(':').nth(8)))
+            .unwrap()
+            .to_owned();
+        let exported = Command::new("gpg")
+            .arg("--homedir")
+            .arg(dir.path())
+            .args(["--armor", "--export", &fpr])
+            .output()
+            .unwrap();
+        assert!(exported.status.success());
+        (dir, String::from_utf8(exported.stdout).unwrap(), fpr)
+    }
+
+    fn signed_fixture_release(
+        signer: &Path,
+        fixture: &Path,
+        fingerprint: &str,
+        build: u64,
+        payload: &[u8],
+    ) -> Release {
+        let key = format!("okilum/linux/builds/{build}/{IMAGE}");
+        let image = fixture.join(&key);
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::write(&image, payload).unwrap();
+        let sig = Command::new("gpg")
+            .arg("--homedir")
+            .arg(signer)
+            .args(["--batch", "--detach-sign"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(sig.status.success(), "{sig:?}");
+        let digest = sha(&image).unwrap();
+        let source = format!("{build:040x}");
+        let version = format!("0.1.{build}");
+        let provenance_path = image.with_file_name("provenance.json");
+        let provenance = serde_json::json!({
+            "source_sha": source,
+            "build_version": build.to_string(),
+            "release_version": version,
+            "sha256": digest,
+        });
+        fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();
+        Release {
+            schema: 1,
+            platform: "linux-appimage".to_owned(),
+            channel: "beta".to_owned(),
+            build,
+            version,
+            source,
+            filename: IMAGE.to_owned(),
+            sha256: digest,
+            size: payload.len() as u64,
+            key,
+            fingerprint: fingerprint.to_owned(),
+            provenance_sha256: sha(&provenance_path).unwrap(),
+        }
+    }
+
+    #[test]
+    fn side_by_side_images_preserve_each_others_stages_backups_and_unproven_stages() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        fs::create_dir(&apps).unwrap();
+        let app_a = apps.join("Okilum-A.AppImage");
+        let app_b = apps.join("Okilum-B.AppImage");
+        executable(&app_a, b"original A");
+        executable(&app_b, b"original B");
+
+        let legacy = apps.join(".okilum-update-legacy");
+        fs::create_dir(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(legacy.join("previous.AppImage"), b"legacy backup").unwrap();
+
+        let digest_a = StageTarget::for_target(&app_a).unwrap().name_sha256;
+        let incomplete_a = apps.join(format!("{STAGE_PREFIX}{digest_a}-incomplete"));
+        fs::create_dir(&incomplete_a).unwrap();
+        fs::set_permissions(&incomplete_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(incomplete_a.join("previous.AppImage"), b"incomplete backup").unwrap();
+
+        let public_binding_a = stage_directory(&app_a).unwrap().keep();
+        fs::set_permissions(
+            public_binding_a.join(STAGE_TARGET_FILE),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(
+            public_binding_a.join("previous.AppImage"),
+            b"public binding",
+        )
+        .unwrap();
+
+        let symlink_binding_a = apps.join(format!("{STAGE_PREFIX}{digest_a}-symlink"));
+        fs::create_dir(&symlink_binding_a).unwrap();
+        fs::set_permissions(&symlink_binding_a, fs::Permissions::from_mode(0o700)).unwrap();
+        let outside_json = dir.path().join("outside-target.json");
+        fs::write(
+            &outside_json,
+            serde_json::to_vec(&StageTarget::for_target(&app_a).unwrap()).unwrap(),
+        )
+        .unwrap();
+        symlink(&outside_json, symlink_binding_a.join(STAGE_TARGET_FILE)).unwrap();
+        fs::write(
+            symlink_binding_a.join("previous.AppImage"),
+            b"symlink binding",
+        )
+        .unwrap();
+
+        // Older and newer completed stages plus an interrupted stage for A, and older stages for B.
+        let b_completed_old = stage_directory(&app_b).unwrap().keep();
+        fs::write(b_completed_old.join("completed"), b"b-old").unwrap();
+        fs::write(b_completed_old.join("previous.AppImage"), b"B old backup").unwrap();
+        let b_interrupted = stage_directory(&app_b).unwrap().keep();
+        fs::write(b_interrupted.join("previous.AppImage"), b"B recovery").unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        let a_completed_old = stage_directory(&app_a).unwrap().keep();
+        fs::write(a_completed_old.join("completed"), b"a-old").unwrap();
+        fs::write(a_completed_old.join("previous.AppImage"), b"A old backup").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let a_completed_new = stage_directory(&app_a).unwrap().keep();
+        fs::write(a_completed_new.join("completed"), b"a-new").unwrap();
+        fs::write(a_completed_new.join("previous.AppImage"), b"A new backup").unwrap();
+        let a_interrupted = stage_directory(&app_a).unwrap().keep();
+        fs::write(a_interrupted.join("previous.AppImage"), b"A recovery").unwrap();
+
+        let (signer, pubkey, fpr) = disposable_authority();
+        let fixture = dir.path().join("fixture");
+        fs::create_dir(&fixture).unwrap();
+        let rel_a = signed_fixture_release(signer.path(), &fixture, &fpr, 5010, b"payload A");
+        let rel_a2 = signed_fixture_release(signer.path(), &fixture, &fpr, 5012, b"payload A2");
+        let rel_b = signed_fixture_release(signer.path(), &fixture, &fpr, 5011, b"payload B");
+
+        let fetch = |key: &str, output: &Path, limit: u64| -> Result<()> {
+            let src = fixture.join(key);
+            ensure!(fs::metadata(&src)?.len() <= limit);
+            fs::copy(src, output)?;
+            Ok(())
+        };
+
+        let staged_a = Staged::prepare_with(
+            Target::open(&app_a).unwrap(),
+            rel_a,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .unwrap();
+        let stage_a_dir = staged_a.directory.path().to_path_buf();
+        assert_eq!(
+            fs::read(stage_a_dir.join("new.AppImage")).unwrap(),
+            b"payload A"
+        );
+        // Preparing A pruned A's older completed stage, leaving B's older stages untouched.
+        assert!(!a_completed_old.exists());
+        assert!(a_completed_new.exists());
+        assert!(a_interrupted.exists());
+        assert!(b_completed_old.exists());
+        assert!(b_interrupted.exists());
+
+        let staged_b = Staged::prepare_with(
+            Target::open(&app_b).unwrap(),
+            rel_b,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .unwrap();
+
+        assert!(
+            stage_a_dir.join("new.AppImage").is_file(),
+            "preparing B must not delete A's unarmed stage"
+        );
+        assert_eq!(
+            fs::read(stage_a_dir.join("new.AppImage")).unwrap(),
+            b"payload A"
+        );
+        assert_eq!(
+            fs::read(a_completed_new.join("previous.AppImage")).unwrap(),
+            b"A new backup"
+        );
+        assert_eq!(
+            fs::read(a_interrupted.join("previous.AppImage")).unwrap(),
+            b"A recovery"
+        );
+        assert_eq!(
+            fs::read(b_completed_old.join("previous.AppImage")).unwrap(),
+            b"B old backup"
+        );
+        assert_eq!(
+            fs::read(b_interrupted.join("previous.AppImage")).unwrap(),
+            b"B recovery"
+        );
+        assert_eq!(
+            fs::read(legacy.join("previous.AppImage")).unwrap(),
+            b"legacy backup",
+            "unproven legacy stage must stay intact"
+        );
+        assert_eq!(
+            fs::read(incomplete_a.join("previous.AppImage")).unwrap(),
+            b"incomplete backup"
+        );
+        assert_eq!(
+            fs::read(public_binding_a.join("previous.AppImage")).unwrap(),
+            b"public binding"
+        );
+        assert_eq!(
+            fs::read(symlink_binding_a.join("previous.AppImage")).unwrap(),
+            b"symlink binding"
+        );
+
+        // Next preparation for A only drops A's previous unarmed stage and leaves B's stages intact.
+        drop(staged_a);
+        let staged_a2 = Staged::prepare_with(
+            Target::open(&app_a).unwrap(),
+            rel_a2,
+            Path::new("gpgv"),
+            &pubkey,
+            &fpr,
+            fetch,
+        )
+        .unwrap();
+        assert!(!stage_a_dir.exists());
+        assert!(staged_b.directory.path().join("new.AppImage").is_file());
+        assert!(b_completed_old.exists());
+        assert!(b_interrupted.exists());
+        assert!(legacy.join("previous.AppImage").is_file());
+        assert!(incomplete_a.join("previous.AppImage").is_file());
+        assert!(public_binding_a.join("previous.AppImage").is_file());
+        assert!(symlink_binding_a.join("previous.AppImage").is_file());
+        drop(staged_a2);
+        drop(staged_b);
+
+        // Non-UTF-8 filenames differing only in raw bytes get distinct locks and isolated stages.
+        let non_utf8_a = apps.join(OsString::from_vec(b"Okilum-\xff.AppImage".to_vec()));
+        let non_utf8_b = apps.join(OsString::from_vec(b"Okilum-\xfe.AppImage".to_vec()));
+        executable(&non_utf8_a, b"raw a");
+        executable(&non_utf8_b, b"raw b");
+        let lock_a = update_lock(&non_utf8_a).unwrap();
+        let lock_b =
+            update_lock(&non_utf8_b).expect("distinct raw byte names must not collide on lock");
+        let raw_stage_a = stage_directory(&non_utf8_a).unwrap().keep();
+        let raw_stage_b = stage_directory(&non_utf8_b).unwrap().keep();
+        assert_eq!(
+            owned_stages(&non_utf8_a).unwrap(),
+            vec![raw_stage_a.clone()]
+        );
+        assert_eq!(
+            owned_stages(&non_utf8_b).unwrap(),
+            vec![raw_stage_b.clone()]
+        );
+        prune_stages(&non_utf8_a).unwrap();
+        assert!(raw_stage_b.is_dir());
+        drop((lock_a, lock_b));
+    }
+
+    #[test]
+    fn confirm_startup_enforces_stage_binding_and_accepts_legacy_unproven_receipt() {
+        const MODE: &str = "OKILUM_STAGE_BINDING_CONFIRM_TEST";
+        const NAME: &str =
+            "tests::confirm_startup_enforces_stage_binding_and_accepts_legacy_unproven_receipt";
+        let source = "a".repeat(40);
+        if std::env::var_os(MODE).is_some() {
+            match confirm_startup("5010", &source) {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(3),
+                Err(_) => std::process::exit(2),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app_a = dir.path().join("Okilum-A.AppImage");
+        let app_b = dir.path().join("Okilum-B.AppImage");
+        let bytes = b"same payload bytes";
+        executable(&app_a, bytes);
+        executable(&app_b, bytes);
+        let mut expected = release();
+        expected.sha256 = sha(&app_a).unwrap();
+        let expected_json = serde_json::to_vec(&expected).unwrap();
+
+        let run_confirm = |app: &Path, stage: &Path| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, "confirm")
+                .env("APPIMAGE", app)
+                .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", stage)
+                .output()
+                .unwrap()
+        };
+
+        // Bound stage for A confirms A and rejects B.
+        let stage_a = stage_directory(&app_a).unwrap();
+        fs::write(stage_a.path().join("expected.json"), &expected_json).unwrap();
+        let rejected_b = run_confirm(&app_b, stage_a.path());
+        assert_eq!(rejected_b.status.code(), Some(2));
+        assert!(!stage_a.path().join("started").exists());
+        let accepted_a = run_confirm(&app_a, stage_a.path());
+        assert!(accepted_a.status.success());
+        assert_eq!(
+            fs::read(stage_a.path().join("started")).unwrap(),
+            b"startup confirmed\n"
+        );
+
+        // Unproven legacy stage without target.json still confirms A (N -> N+1).
+        let legacy = dir.path().join(".okilum-update-legacy");
+        fs::create_dir(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(legacy.join("expected.json"), &expected_json).unwrap();
+        assert!(run_confirm(&app_a, &legacy).status.success());
+        assert!(legacy.join("started").is_file());
+
+        // Legacy-named directory containing target.json is invalid/rejected.
+        fs::remove_file(legacy.join("started")).unwrap();
+        write_private_atomic(
+            &legacy.join(STAGE_TARGET_FILE),
+            &serde_json::to_vec(&StageTarget::for_target(&app_a).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_confirm(&app_a, &legacy).status.code(), Some(2));
+        assert!(!legacy.join("started").exists());
+
+        // Bound-prefix stage with missing, public, or symlinked target.json is rejected.
+        let digest_a = StageTarget::for_target(&app_a).unwrap().name_sha256;
+        let missing = dir.path().join(format!("{STAGE_PREFIX}{digest_a}-missing"));
+        fs::create_dir(&missing).unwrap();
+        fs::set_permissions(&missing, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(missing.join("expected.json"), &expected_json).unwrap();
+        assert_eq!(run_confirm(&app_a, &missing).status.code(), Some(2));
+        assert!(!missing.join("started").exists());
+
+        let public_meta = stage_directory(&app_a).unwrap();
+        fs::write(public_meta.path().join("expected.json"), &expected_json).unwrap();
+        fs::set_permissions(
+            public_meta.path().join(STAGE_TARGET_FILE),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(
+            run_confirm(&app_a, public_meta.path()).status.code(),
+            Some(2)
+        );
+
+        let sym_meta = dir.path().join(format!("{STAGE_PREFIX}{digest_a}-sym"));
+        fs::create_dir(&sym_meta).unwrap();
+        fs::set_permissions(&sym_meta, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(sym_meta.join("expected.json"), &expected_json).unwrap();
+        let target_copy = dir.path().join("copied-target.json");
+        fs::write(
+            &target_copy,
+            serde_json::to_vec(&StageTarget::for_target(&app_a).unwrap()).unwrap(),
+        )
+        .unwrap();
+        symlink(&target_copy, sym_meta.join(STAGE_TARGET_FILE)).unwrap();
+        assert_eq!(run_confirm(&app_a, &sym_meta).status.code(), Some(2));
     }
 }

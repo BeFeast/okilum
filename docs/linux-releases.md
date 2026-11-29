@@ -449,12 +449,14 @@ rules remain unchanged.
 ### Interrupted AppImage updates and rollback retention
 
 The updater uses private `.okilum-update-*` directories beside the installed
-AppImage. Before replacement, a failed or interrupted helper removes its backup
+AppImage, each bound to a single target filename via its directory tag and an
+owner-only `target.json` descriptor. Before replacement, a failed or interrupted helper removes its backup
 hard link when it still names the installed inode, retaining `apply.log` for
 diagnostics. Before checking for another update, recovery removes abandoned
-`previous.AppImage` links only from user-owned mode-0700 stage directories while
-holding the nonblocking update lock. Unrelated hard-linked installs remain
-unsupported; the regular-file/owner/single-link checks are unchanged.
+`previous.AppImage` links only from user-owned mode-0700 stage directories proven
+to belong to that target while holding the nonblocking update lock. Stages bound
+to another target or existing stages with unproven ownership are left untouched.
+Unrelated hard-linked installs remain unsupported; the regular-file/owner/single-link checks are unchanged.
 
 A completed stage retains `previous.AppImage` as a manual rollback copy. The next
 update preparation preserves the newest completed stage and the newest

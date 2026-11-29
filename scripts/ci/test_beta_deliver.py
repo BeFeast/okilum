@@ -786,13 +786,36 @@ class Delivery(unittest.TestCase):
         parent = self.image.parent
         made = []
         for index, kind in enumerate(['completed', 'completed', 'previous.AppImage', 'previous.AppImage', 'new.AppImage']):
-            stage = Path(tempfile.mkdtemp(prefix='.okilum-update-', dir=parent))
+            stage = D.create_stage(self.image)
             (stage / kind).write_text('x')
             os.utime(stage / kind, ns=(index * 10**9, index * 10**9))
             os.utime(stage, ns=(index * 10**9, index * 10**9))
             made.append(stage)
-        D.prune_stages(parent)
-        self.assertEqual(sorted(self.stages()), sorted([made[1], made[3]]))
+        other_stage = D.create_stage(parent / 'Other.AppImage')
+        (other_stage / 'new.AppImage').write_text('other')
+        legacy_stage = parent / '.okilum-update-legacy'
+        legacy_stage.mkdir(mode=0o700)
+        (legacy_stage / 'previous.AppImage').write_text('legacy')
+        D.prune_stages(self.image)
+        self.assertEqual(sorted(self.stages()), sorted([made[1], made[3], other_stage, legacy_stage]))
+        self.assertEqual((other_stage / 'new.AppImage').read_text(), 'other')
+        self.assertEqual((legacy_stage / 'previous.AppImage').read_text(), 'legacy')
+
+    def test_recover_interrupted_ignores_other_and_unproven_stages(self):
+        parent = self.image.parent
+        owned = D.create_stage(self.image)
+        os.link(self.image, owned / 'previous.AppImage')
+        other = parent / 'Other.AppImage'
+        other.write_bytes(b'other')
+        other_stage = D.create_stage(other)
+        os.link(other, other_stage / 'previous.AppImage')
+        legacy = parent / '.okilum-update-legacy'
+        legacy.mkdir(mode=0o700)
+        os.link(self.image, legacy / 'previous.AppImage')
+        D.recover_interrupted(self.image)
+        self.assertFalse((owned / 'previous.AppImage').exists())
+        self.assertTrue((other_stage / 'previous.AppImage').exists())
+        self.assertTrue((legacy / 'previous.AppImage').exists())
 
 
 class Locks(unittest.TestCase):
