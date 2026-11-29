@@ -270,11 +270,11 @@ fn a_note_created_by_temp_and_rename_while_running_is_found_by_search_and_name()
     };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let folder = root.join("log/finance/reports");
+    let folder = root.join("log/demo/reports");
     fs::create_dir_all(&folder).unwrap();
     fs::write(
-        folder.join("2026-09-09-leumi-rent-coverage.md"),
-        "# Leumi: rent coverage\n\nOlder leumi report.\n",
+        folder.join("2026-09-09-zephyr-rent-coverage.md"),
+        "# Zephyr: rent coverage\n\nOlder zephyr report.\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -303,18 +303,24 @@ fn a_note_created_by_temp_and_rename_while_running_is_found_by_search_and_name()
         })
         .unwrap();
     let mut watcher = VaultWatcher::new(&root).unwrap();
-    let path = "log/finance/reports/2026-11-28-leumi-loan-talk-prep.md".to_string();
+    let path = "log/demo/reports/2026-11-28-zephyr-call-prep.md".to_string();
 
     for (round, body) in ["zebraquartz alphaonly", "zebraquartz betaonly"]
         .iter()
         .enumerate()
     {
-        let staged = folder.join(format!(".syncthing.talk-prep.{round}.tmp"));
-        fs::write(&staged, format!("# Talk with Leumi\n\n{body}\n")).unwrap();
+        let staged = folder.join(format!(".syncthing.call-prep.{round}.tmp"));
+        fs::write(&staged, format!("# Call with Zephyr\n\n{body}\n")).unwrap();
         fs::rename(&staged, root.join(&path)).unwrap();
-        let mut changes = watcher.wait(WAIT).expect("the rename must arrive");
-        // More events of the same rename may still be queued.
-        while let Some(more) = watcher.wait(Duration::from_millis(500)) {
+        // Collect batches until one names the target: the temp file's own
+        // creation may arrive first as a separate batch.
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut changes = okilum_core::Changes::default();
+        while !changes.changed.contains(&path) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let more = watcher
+                .wait(left)
+                .unwrap_or_else(|| panic!("round {round}: no batch names the note: {changes:?}"));
             changes.changed.extend(more.changed);
             changes.removed.extend(more.removed);
             changes.directories.extend(more.directories);
@@ -339,15 +345,15 @@ fn a_note_created_by_temp_and_rename_while_running_is_found_by_search_and_name()
             vec![path.as_str()],
             "round {round}"
         );
-        let leumi: Vec<_> = searcher
-            .search("leumi", 10)
+        let named: Vec<_> = searcher
+            .search("zephyr", 10)
             .unwrap()
             .into_iter()
             .map(|h| h.path)
             .collect();
-        assert!(leumi.contains(&path), "round {round}: {leumi:?}");
+        assert!(named.contains(&path), "round {round}: {named:?}");
         let names = quick_open::inventory(state.vault.notes.iter().cloned(), &state.vault.entries);
-        let found = quick_open::search(&names, "leumi", &[], 10);
+        let found = quick_open::search(&names, "zephyr", &[], 10);
         assert_eq!(found.first().map(|n| n.path.as_str()), Some(path.as_str()));
     }
 }

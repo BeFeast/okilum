@@ -1283,16 +1283,42 @@ impl Searcher {
         };
         let ranked = self.with_phrase_preference(parsed.box_clone(), query);
         let filtered = scoped(ranked);
-        let mut top = searcher.search(&filtered, &TopDocs::with_limit(limit).order_by_score())?;
+        // Collect past the cut, so a newer note of comparable relevance can
+        // move into the first `limit` rows before they are cut (#3350).
+        let pool = limit.saturating_add(limit.min(RECENCY_POOL));
+        let mut top = searcher.search(&filtered, &TopDocs::with_limit(pool).order_by_score())?;
         if top.is_empty() {
             // Nothing exact: allow one typo. The exact query is still what the
             // snippet generator highlights against, so a fuzzy hit shows the
             // word as written in the note rather than nothing at all.
             if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = searcher
-                    .search(&scoped(fuzzy), &TopDocs::with_limit(limit).order_by_score())?;
+                top =
+                    searcher.search(&scoped(fuzzy), &TopDocs::with_limit(pool).order_by_score())?;
             }
         }
+        let mut top = top
+            .into_iter()
+            .map(|(score, addr)| {
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                Ok((score, retrieved))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let path_of = |doc: &TantivyDocument| -> String {
+            doc.get_first(self.f.path_id)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        // Within one band of comparable relevance a dated note's newer version
+        // lists first; otherwise the engine order stands (stable sort).
+        top.sort_by_cached_key(|(score, doc)| {
+            let path = path_of(doc);
+            (
+                std::cmp::Reverse(relevance_band(*score)),
+                std::cmp::Reverse(crate::quick_open::name_date(&path).map(str::to_owned)),
+            )
+        });
+        top.truncate(limit);
         let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
         snippets.set_max_num_chars(180);
         // Lowercased query words, for locating the snippet window. Stemming
@@ -1307,13 +1333,8 @@ impl Searcher {
             .filter(|w| w.len() >= 2 && !w.contains(':'))
             .collect();
         let mut hits = Vec::new();
-        for (score, addr) in top {
-            let retrieved: TantivyDocument = searcher.doc(addr)?;
-            let path = retrieved
-                .get_first(self.f.path_id)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+        for (score, retrieved) in top {
+            let path = path_of(&retrieved);
             let title = retrieved
                 .get_first(self.f.title)
                 .and_then(|v| v.as_str())
@@ -1346,15 +1367,18 @@ impl Searcher {
                 display_snippet,
             });
         }
-        // Equal relevance: a dated note's newer version first (#3350). The
-        // engine's own order is kept for everything else (stable sort).
-        hits.sort_by(|a, b| {
-            b.score.total_cmp(&a.score).then(
-                crate::quick_open::name_date(&b.path).cmp(&crate::quick_open::name_date(&a.path)),
-            )
-        });
         Ok(hits)
     }
+}
+
+/// Extra hits collected beyond a caller's limit for the recency re-rank.
+const RECENCY_POOL: usize = 100;
+
+/// Scores within about 15% of each other share a band (#3350): the engine's
+/// differences there are length normalisation, not what a reader calls more
+/// relevant. Bands are fixed logarithmic steps, so the order is total.
+fn relevance_band(score: f32) -> i64 {
+    (score.max(1e-6).ln() / 1.15f32.ln()).floor() as i64
 }
 
 // Tantivy stops at token boundaries and can omit a closing URL delimiter.
@@ -1677,3 +1701,56 @@ mod date_query_tests {
 #[cfg(test)]
 #[path = "search_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod recency_tests {
+    use super::*;
+
+    fn document(path: &str, text: &str) -> SearchDocument {
+        SearchDocument {
+            path: path.into(),
+            title: "Report".into(),
+            text: text.into(),
+        }
+    }
+
+    /// #3350: of two dated notes with comparable relevance, the newer one is
+    /// listed first, even when the engine scores the older one slightly
+    /// higher and the caller's limit would otherwise cut the newer one.
+    #[test]
+    fn newer_dated_note_of_comparable_relevance_lists_first_before_the_cut() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let older = "reports/2026-09-09-older.md";
+        let newer = "reports/2026-11-28-newer.md";
+        let engine = Searcher::build_documents(
+            &[
+                document(older, "zephyr coverage plan for the month ahead now"),
+                document(
+                    newer,
+                    "zephyr coverage plan for the month ahead now and later",
+                ),
+                document(
+                    "reports/far.md",
+                    &format!("zephyr {}", "filler ".repeat(400)),
+                ),
+            ],
+            dir.path(),
+        )?;
+        // Positive control: the engine itself ranks the older, shorter note
+        // higher, and within one relevance band.
+        let raw = engine.search("zephyr", 3)?;
+        let score = |path: &str| raw.iter().find(|hit| hit.path == path).unwrap().score;
+        assert!(score(older) > score(newer), "{raw:?}");
+        assert_eq!(relevance_band(score(older)), relevance_band(score(newer)));
+        let hits: Vec<_> = engine
+            .search("zephyr", 3)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(hits[..2], [newer, older]);
+        // A much weaker match stays below both.
+        assert_eq!(hits[2], "reports/far.md");
+        assert_eq!(engine.search("zephyr", 1)?[0].path, newer);
+        Ok(())
+    }
+}

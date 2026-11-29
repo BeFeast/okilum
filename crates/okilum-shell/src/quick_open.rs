@@ -1839,11 +1839,22 @@ impl Reader {
             };
             // The list scrolls without a scrollbar: say how many rows it holds,
             // so a match below the fold is not taken for a missing note (#3350).
-            let count = match self.quick_open.rows.len() {
+            // Names mode counts the Files section only; other sections are short.
+            let (count, noun) = if full_text {
+                (self.quick_open.rows.len(), ("match", "matches"))
+            } else {
+                let files = self
+                    .palette_items()
+                    .iter()
+                    .filter(|(section, _)| *section == PaletteSection::Files)
+                    .count();
+                (files, ("file", "files"))
+            };
+            let count = match count {
                 0 => String::new(),
-                n if n >= QUERY_LIMIT => format!("{QUERY_LIMIT}+ matches · "),
-                1 => "1 match · ".to_string(),
-                n => format!("{n} matches · "),
+                n if n >= QUERY_LIMIT => format!("{QUERY_LIMIT}+ {} · ", noun.1),
+                1 => format!("1 {} · ", noun.0),
+                n => format!("{n} {} · ", noun.1),
             };
             if full_text {
                 format!("{count}↑ ↓ Select · Enter Open · {escape}")

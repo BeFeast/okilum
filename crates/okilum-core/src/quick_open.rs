@@ -207,10 +207,10 @@ pub fn search_named_first_by(
         b.3.cmp(&a.3)
             .then(b.1.cmp(&a.1))
             .then(b.2.cmp(&a.2))
+            .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
             // Dated names (`2026-11-28-…`) of equal rank: newest first, so a
             // fresh report is not listed after every older one (#3350).
             .then(name_date(&b.0.path).cmp(&name_date(&a.0.path)))
-            .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
             .then(a.0.path.cmp(&b.0.path))
     });
     matches
@@ -230,7 +230,7 @@ fn score(text: &str, query: &str, name: bool) -> Option<i64> {
         return Some(7000);
     }
     // A leading date is the vault's naming convention for reports and logs,
-    // not part of the name: `2026-11-28-leumi-loan` starts with `leumi` (#3350).
+    // not part of the name: `2026-11-28-call-prep` starts with `call` (#3350).
     if name && strip_date(text).is_some_and(|rest| rest.starts_with(query)) {
         return Some(7000);
     }
@@ -295,12 +295,12 @@ pub fn matched_text(html: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
-    fn dated_names_match_after_the_date_and_list_newest_first_issue_3350() {
+    fn dated_names_match_after_the_date_and_list_newest_first() {
         let notes: Vec<_> = [
-            "reports/2026-09-09-leumi-rent-coverage.md",
-            "reports/2026-11-28-leumi-loan-talk-prep.md",
-            "reports/2026-10-04-leumi-cash-flow.md",
-            "reports/2026-11-26-case-netanya-fines-leumi.md",
+            "reports/2026-09-09-zephyr-rent-coverage.md",
+            "reports/2026-11-28-zephyr-call-prep.md",
+            "reports/2026-10-04-zephyr-cash-flow.md",
+            "reports/2026-11-26-case-fines-zephyr.md",
         ]
         .iter()
         .map(|path| Note {
@@ -315,21 +315,21 @@ mod tests {
         .collect();
         // A title that starts with the word ranks with a dated name that does.
         let titles = HashMap::from([(
-            "reports/2026-09-09-leumi-rent-coverage.md".to_string(),
-            "Leumi: rent coverage".to_string(),
+            "reports/2026-09-09-zephyr-rent-coverage.md".to_string(),
+            "Zephyr: rent coverage".to_string(),
         )]);
-        let found: Vec<_> = search_titled(&notes, &titles, "leumi", &[], 10)
+        let found: Vec<_> = search_titled(&notes, &titles, "zephyr", &[], 10)
             .into_iter()
             .map(|note| note.path)
             .collect();
         assert_eq!(
             found,
             [
-                "reports/2026-11-28-leumi-loan-talk-prep.md",
-                "reports/2026-10-04-leumi-cash-flow.md",
-                "reports/2026-09-09-leumi-rent-coverage.md",
+                "reports/2026-11-28-zephyr-call-prep.md",
+                "reports/2026-10-04-zephyr-cash-flow.md",
+                "reports/2026-09-09-zephyr-rent-coverage.md",
                 // The word inside the name, not after the date: a lower tier.
-                "reports/2026-11-26-case-netanya-fines-leumi.md",
+                "reports/2026-11-26-case-fines-zephyr.md",
             ]
         );
         assert_eq!(name_date("a/2026-11-28-x.md"), Some("2026-11-28"));
