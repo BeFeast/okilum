@@ -188,6 +188,28 @@ impl<S: UserServices> Lifecycle<S> {
         self.save(&journal)?;
         self.reconcile_locked(&journal)
     }
+    /// Unit owned by this journal in `self.units`. A journal stored for another
+    /// unit directory is ignored. A file that is present but not the exact
+    /// owned definition is an error, so uninstall does not stop it.
+    pub(crate) fn current_unit(&self) -> Result<Option<CurrentUnit>> {
+        if !self.state.exists() {
+            return Ok(None);
+        }
+        let Some(journal) = self.load()? else {
+            return Ok(None);
+        };
+        if journal.id.is_nil() {
+            anyhow::bail!("service ownership scope changed");
+        }
+        if journal.unit_directory != self.units {
+            return Ok(None);
+        }
+        let name = unit_name(&journal);
+        match self.check_unit(&journal)? {
+            Some(_) => Ok(Some(CurrentUnit::Confirmed(name))),
+            None => Ok(Some(CurrentUnit::Absent(name))),
+        }
+    }
     /// Retry a durable intent after interruption. Never call before explicit
     /// enrollment, and never infer ownership from a running process or unit name.
     pub fn reconcile(&self) -> Result<()> {
@@ -486,6 +508,13 @@ fn certificate_hash(instance: &ManagedInstance) -> Result<String> {
 }
 fn unit_name(journal: &Journal) -> String {
     format!("okilum-syncthing-{}.service", journal.id)
+}
+/// What `current_unit` found for this lifecycle directory.
+pub(crate) enum CurrentUnit {
+    /// The journal names a unit whose file is already gone.
+    Absent(String),
+    /// The unit file is the exact definition this journal wrote.
+    Confirmed(String),
 }
 fn canonical_instance(instance: ManagedInstance) -> Result<ManagedInstance> {
     ensure!(

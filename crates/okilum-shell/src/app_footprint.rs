@@ -171,10 +171,13 @@ fn desktop_payload(home: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn remove_appimage_desktop(home: &Path, report: &mut Report) {
+fn apply_appimage_uninstall(
+    home: &Path,
+    prepared: anyhow::Result<okilum_appimage::installation::PreparedUninstall>,
+    report: &mut Report,
+) {
     let before = desktop_payload(home);
-    let result = okilum_appimage::desktop::remove(home)
-        .and_then(|()| okilum_appimage::installation::remove(home));
+    let result = prepared.and_then(|prepared| prepared.finish());
     for path in before {
         if path.symlink_metadata().is_err() {
             report.removed.push(path);
@@ -183,6 +186,15 @@ fn remove_appimage_desktop(home: &Path, report: &mut Report) {
         }
     }
     refresh_desktop_database(home);
+}
+
+#[cfg(target_os = "linux")]
+fn remove_appimage_desktop(home: &Path, report: &mut Report) {
+    apply_appimage_uninstall(
+        home,
+        okilum_appimage::installation::PreparedUninstall::prepare(home),
+        report,
+    );
 }
 
 /// What an uninstall removed, kept or could not remove; printed for support.
@@ -1695,47 +1707,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Why the per-user purge must not run now; nothing is removed.
-#[cfg(target_os = "linux")]
-fn blocked(state: Option<&Path>, units: Option<&Path>) -> Option<String> {
-    if let Some(state) = state {
-        // Another Okilum holds the instance lock while it runs.
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(state.join("reader-instance.lock"))
-        {
-            if file.try_lock().is_err() {
-                return Some("Quit Okilum first, then run this again.".into());
-            }
-        }
-        // Preserve the old connection authority and running daemon. The retired
-        // Settings controls cannot safely remove them; never imply they can.
-        let sync = state.join("sync/setup.json");
-        let active = read_json(&sync).is_some_and(|record| record["retired"] != true);
-        if active {
-            return Some(
-                "Sync is still set up on this computer. Automatic cleanup is unavailable \
-                 for this older connection. Your files and saved connection have been kept."
-                    .into(),
-            );
-        }
-    }
-    let unit = units.and_then(|dir| {
-        std::fs::read_dir(dir).ok()?.flatten().find(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("okilum-syncthing-") && name.ends_with(".service")
-        })
-    });
-    unit.map(|unit| {
-        format!(
-            "An existing file sync process ({}) is still installed. Automatic cleanup is \
-             unavailable while it is present. Your files and connection settings have been kept.",
-            unit.file_name().to_string_lossy()
-        )
-    })
-}
-
 /// `okilum --uninstall-data [--yes]`: remove this user's Okilum data after
 /// `pacman -Rns okilum` (or before), keeping vaults. Returns the exit code.
 #[cfg(target_os = "linux")]
@@ -1747,10 +1718,17 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     use std::io::{BufRead, Write};
     let state = crate::reader_history::state_directory().ok();
     let units = crate::reader_settings_sync::managed_service_directory().ok();
-    if let Some(reason) = blocked(state.as_deref(), units.as_deref()) {
-        diagnostic_error!("{reason}\nNothing was removed.");
-        return 2;
-    }
+    // Held until this function returns, which is after the purge.
+    let admission = match okilum_sync_controller::linux_uninstall::begin_data_removal(
+        state.as_deref(),
+        units.as_deref(),
+    ) {
+        Ok(admission) => admission,
+        Err(reason) => {
+            diagnostic_error!("{reason}\nNothing was removed.");
+            return 2;
+        }
+    };
     let temp = std::env::temp_dir();
     let desktop_home = std::env::var_os("HOME").map(PathBuf::from);
     let mut targets: Vec<PathBuf> = roots().into_iter().filter(|p| p.exists()).collect();
@@ -1803,13 +1781,29 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join("Documents"));
     // Okilum or Sync may have started while the question was open.
-    if let Some(reason) = blocked(state.as_deref(), units.as_deref()) {
+    if let Err(reason) = admission.recheck() {
+        diagnostic_error!("{reason}\nNothing was removed.");
+        return 2;
+    }
+    // Locks and the backup-link check precede the first deletion.
+    let prepared = if let Some(home) = &desktop_home {
+        match okilum_appimage::installation::PreparedUninstall::prepare(home) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                diagnostic_error!("{error:#}\nNothing was removed.");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(reason) = admission.retire() {
         diagnostic_error!("{reason}\nNothing was removed.");
         return 2;
     }
     let mut report = purge(&roots(), state.as_deref(), &temp, &documents);
-    if let Some(home) = &desktop_home {
-        remove_appimage_desktop(home, &mut report);
+    if let (Some(home), Some(prepared)) = (desktop_home.as_deref(), prepared) {
+        apply_appimage_uninstall(home, Ok(prepared), &mut report);
     }
     for lock in enrollment.into_iter().filter(|p| p.exists()) {
         match std::fs::remove_file(&lock) {
@@ -3422,79 +3416,6 @@ mod tests {
             "linked draft"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "linked journal");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn uninstall_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let units = fixture.path().join("systemd/user");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&units).unwrap();
-        assert_eq!(
-            blocked(Some(&state), Some(&units)),
-            None,
-            "positive control: idle and no sync"
-        );
-        (fixture, state, units)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn uninstall_data_refuses_while_running() {
-        let (_fixture, state, units) = uninstall_fixture();
-        // A running Okilum holds the instance lock.
-        let lock = std::fs::File::create(state.join("reader-instance.lock")).unwrap();
-        lock.lock().unwrap();
-        let reason = blocked(Some(&state), Some(&units));
-        assert!(
-            reason.as_deref().unwrap().contains("Quit Okilum"),
-            "{reason:?}"
-        );
-        lock.unlock().unwrap();
-        assert_eq!(blocked(Some(&state), Some(&units)), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn uninstall_data_refuses_while_sync_is_set_up() {
-        let (_fixture, state, units) = uninstall_fixture();
-        write(&state.join("sync/setup.json"), r#"{"retired":false}"#);
-        let reason = blocked(Some(&state), Some(&units));
-        assert!(
-            reason.as_deref().unwrap().contains("Sync is still set up"),
-            "{reason:?}"
-        );
-        assert!(!reason.as_deref().unwrap().contains("Settings"));
-        assert!(reason.as_deref().unwrap().contains("have been kept"));
-        write(&state.join("sync/setup.json"), r#"{"retired":true}"#);
-        assert_eq!(
-            blocked(Some(&state), Some(&units)),
-            None,
-            "a removed sync no longer blocks"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn uninstall_data_refuses_while_sync_service_is_installed() {
-        // Use a separate state root from the instance-lock case. A concurrent
-        // fork can inherit a probe's flock until exec/exit, even with CLOEXEC,
-        // and otherwise mask this service refusal with "Quit Okilum first".
-        let (_fixture, state, units) = uninstall_fixture();
-        write(&state.join("sync/setup.json"), r#"{"retired":true}"#);
-        assert_eq!(blocked(Some(&state), Some(&units)), None);
-        write(&units.join("okilum-syncthing-abc.service"), "[Unit]");
-        let reason = blocked(Some(&state), Some(&units));
-        assert!(
-            reason
-                .as_deref()
-                .unwrap()
-                .contains("okilum-syncthing-abc.service"),
-            "{reason:?}"
-        );
-        assert!(!reason.as_deref().unwrap().contains("Settings"));
-        assert!(reason.as_deref().unwrap().contains("have been kept"));
     }
 
     /// Records what `windows_hook` asks of the machine, in order.

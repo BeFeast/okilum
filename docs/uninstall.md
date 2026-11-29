@@ -163,11 +163,17 @@ sudo pacman -Rns okilum     # the package
   - `${XDG_STATE_HOME:-~/.local/state}/okilum/`, `${XDG_CONFIG_HOME:-~/.config}/okilum/`
     (Brain profile and outboxes too), `${XDG_CACHE_HOME:-~/.cache}/okilum/`;
   - `/tmp/okilum-search-session-*` and `/tmp/okilum-sync-enrollment-<uid>`.
-- **Refuses, removing nothing,** while Okilum runs (instance lock held) or while
-  Sync is set up: an active `sync/setup.json` or an `okilum-syncthing-*.service`
-  user unit. Sync must be removed in Okilum → Settings → Sync, so the hub forgets
-  this computer and the service is stopped by the controller, never by deleting
-  files.
+- **Refuses, removing nothing,** while Okilum runs. The instance lock is
+  taken before the first deletion and held until uninstall returns. An active
+  `sync/setup.json` (not retired) also refuses: remove that Sync connection in
+  Okilum → Settings → Sync first, so the hub forgets this computer.
+- **Confirmed sync unit.** A current `okilum-syncthing-<id>.service` whose
+  file matches Okilum's lifecycle journal is stopped and unregistered, whether
+  it is running or already stopped. Any other unit with that name is left in
+  place and uninstall stops.
+- **AppImage update.** A busy update lock or a backup hard link refuses
+  uninstall before app state, the desktop entry, or the `okilum` command is
+  removed.
 - **Managed Sync bootstrap (#2396):** its runtime, preparation identity and
   Syncthing config live under `<state>/sync/managed/`; the retained selection is
   `<state>/sync/runtime.json`. These are covered by the state root above.

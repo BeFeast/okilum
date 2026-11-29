@@ -3,6 +3,8 @@
 mod admission;
 #[cfg(target_os = "linux")]
 pub mod lifecycle;
+#[cfg(target_os = "linux")]
+pub mod linux_uninstall;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod managed_launch;
 pub mod merge_preview;
