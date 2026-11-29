@@ -1,12 +1,13 @@
 //! Native-client proof against an isolated candidate, or an existing server with --read-only.
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use okilum_t3::{
     projection::Projection,
     stream::{
         shell, AttachmentKind, AttachmentMetadata, CancelSubscription, NativeClient,
         NativeEnvironmentProfile, NativeToken, StreamError, ThreadSubscription, ThreadUpdate,
     },
-    Environment,
+    Environment, ManagerGateway, SessionGateway,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -93,10 +94,14 @@ fn synchronized(
     })
 }
 
-fn shell_synchronized(subscription: &mut shell::Subscription, id: &str, title: &str) -> Result<()> {
+fn shell_synchronized(
+    subscription: &mut shell::Subscription,
+    id: &str,
+    title: &str,
+) -> Result<String> {
     bounded(subscription.cancellation()?, || {
         let mut snapshots = 0;
-        let mut fixture = false;
+        let mut project_id = None;
         let mut marker = false;
         for _ in 0..32 {
             subscription.receive(|updates| {
@@ -104,13 +109,16 @@ fn shell_synchronized(subscription: &mut shell::Subscription, id: &str, title: &
                     match update {
                         shell::Update::Snapshot(threads) => {
                             snapshots += 1;
-                            fixture = threads.iter().any(|row| {
-                                row.id == id
-                                    && row.title == title
-                                    && row.active_run_id.is_none()
-                                    && row.archived_at.is_none()
-                                    && row.deleted_at.is_none()
-                            });
+                            project_id = threads
+                                .iter()
+                                .find(|row| {
+                                    row.id == id
+                                        && row.title == title
+                                        && row.active_run_id.is_none()
+                                        && row.archived_at.is_none()
+                                        && row.deleted_at.is_none()
+                                })
+                                .map(|row| row.project_id.clone());
                         }
                         shell::Update::Synchronized => marker = true,
                         // Other users' shell metadata may change; it does not prove
@@ -124,8 +132,8 @@ fn shell_synchronized(subscription: &mut shell::Subscription, id: &str, title: &
                 break;
             }
         }
-        ensure!(snapshots == 1 && fixture && marker, "invalid shell proof");
-        Ok(())
+        ensure!(snapshots == 1 && marker, "invalid shell proof");
+        project_id.ok_or_else(|| anyhow::anyhow!("scratch thread missing from shell"))
     })
 }
 
@@ -230,21 +238,6 @@ fn read_only(stage: &mut &'static str) -> Result<Value> {
                     .all(|c| c.is_ascii_alphanumeric() || b".+_-".contains(&c))
         })
         .ok_or_else(|| anyhow::anyhow!("invalid server version"))?;
-    *stage = "http_shell";
-    let snapshot = bounded_json(
-        http.get(format!("{origin}/api/orchestration/shell"))
-            .header("x-t3-orchestration-protocol", "2")
-            .bearer_auth(&input.access_token)
-            .timeout(Duration::from_secs(90))
-            .send()?,
-        64 * 1024 * 1024,
-    )?;
-    ensure!(
-        snapshot["schemaVersion"] == 2 && snapshot["threads"].is_array(),
-        "shell snapshot"
-    );
-    drop(snapshot);
-
     // The caller already holds a bearer. Local metadata only bounds this
     // probe; the server authenticates it and grants the actual permissions.
     let token = NativeToken::from_secret(
@@ -254,6 +247,7 @@ fn read_only(stage: &mut &'static str) -> Result<Value> {
             "expires_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() + 150,
         }))?,
     )?;
+    let shell_gateway = SessionGateway::native(environment.clone(), Some(token.clone()))?;
     let client = NativeClient::new(environment, token, Duration::from_secs(10))?;
     *stage = "environment_profile";
     let capabilities = environment_capabilities(&client.environment_profile()?, &descriptor)?;
@@ -304,6 +298,15 @@ fn read_only(stage: &mut &'static str) -> Result<Value> {
     })?;
     shell.cancellation()?.cancel();
     drop(shell);
+
+    *stage = "http_shell";
+    ensure!(
+        shell_gateway
+            .list_threads(&row.project_id)?
+            .iter()
+            .any(|summary| summary.thread_id == row.id),
+        "selected thread missing from HTTP shell"
+    );
 
     *stage = "initial_subscribe";
     let mut subscription = client.subscribe(&row.id, None)?;
@@ -377,6 +380,7 @@ fn contract(stage: &mut &'static str) -> Result<Value> {
     );
     *stage = "native_pair";
     let token = NativeToken::pair(&environment, &input.credential, Duration::from_secs(10))?;
+    let shell_gateway = SessionGateway::native(environment.clone(), Some(token.clone()))?;
     let client = NativeClient::new(environment, token, Duration::from_secs(5))?;
     *stage = "environment_profile";
     let capabilities = environment_capabilities(&client.environment_profile()?, &descriptor)?;
@@ -384,7 +388,7 @@ fn contract(stage: &mut &'static str) -> Result<Value> {
         client.model_catalog_snapshot()?;
     }
     *stage = "scratch_identity";
-    if let Some(title) = &input.expected_title {
+    if let Some(title) = input.expected_title.as_deref() {
         let identifier = title
             .strip_prefix("Okilum contract scratch ")
             .ok_or_else(|| anyhow::anyhow!("not a contract scratch title"))?;
@@ -422,19 +426,44 @@ fn contract(stage: &mut &'static str) -> Result<Value> {
     );
     resumed.close();
     let mut receipt = json!({"pair":true,"subscribe_thread":true,"resume_thread":true,
-        "subscribe_shell":false,"dispatch_command":false,
+        "subscribe_shell":false,"http_shell":false,"history":false,"dispatch_command":false,
         "paired":true,"snapshot":true,"resume":true,"resume_without_snapshot":true,
         "cursor":sequence,"client":"okilum_t3::stream::NativeClient"});
     if let (Some(receipt), Value::Object(capabilities)) = (receipt.as_object_mut(), capabilities) {
         receipt.extend(capabilities);
     }
-    if let Some(title) = &input.expected_title {
+    if let Some(title) = input.expected_title.as_deref() {
         *stage = "shell_subscribe_and_completion";
         let mut shell = client.subscribe_shell()?;
-        shell_synchronized(&mut shell, &input.thread_id, title)?;
+        let project_id = shell_synchronized(&mut shell, &input.thread_id, title)?;
         shell.cancellation()?.cancel();
         drop(shell);
         receipt["subscribe_shell"] = true.into();
+        *stage = "http_shell";
+        ensure!(
+            shell_gateway.list_threads(&project_id)?.iter().any(|row| {
+                row.thread_id == input.thread_id
+                    && row.title == title
+                    && row.active_run_id.is_none()
+            }),
+            "scratch thread missing from HTTP shell"
+        );
+        receipt["http_shell"] = true.into();
+
+        *stage = "history";
+        // The idle scratch thread has no server-issued history cursor. Only
+        // this fixture encodes one: position zero asks for an empty older page.
+        // The Manager still treats server-issued cursors as opaque strings.
+        let cursor = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+            "v": 1, "seq": sequence, "st": input.thread_id, "si": "contract-scratch", "p": 0,
+        }))?);
+        let page = client.history(&input.thread_id, &cursor)?;
+        ensure!(
+            page.items.is_empty() && page.next_cursor.is_none() && !page.has_more_history,
+            "expected the empty scratch history page"
+        );
+        receipt["history"] = true.into();
+
         *stage = "scratch_dispatch";
         let renamed = format!("{title} verified");
         let acknowledged = client.rename_thread(

@@ -34,9 +34,10 @@ Current scope:
    proof. Diff and actual schema remain artifacts even on failure.
 
 Both hosted observation and the local updater gate exercise the same real
-`okilum_t3::stream::NativeClient` path. Both require all seven literal proofs:
+`okilum_t3::stream::NativeClient` path. Both require all nine literal proofs:
 `pair`, `environment_capabilities`, `subscribe_thread`, `resume_thread`,
-`subscribe_shell`, `dispatch_command`, and `attachment_transfer`.
+`subscribe_shell`, `http_shell`, `history`, `dispatch_command`, and
+`attachment_transfer`.
 
 `environment_capabilities` reads the paired server's profile through the public
 `NativeClient::environment_profile` (`server.getConfig`) and checks the capability
@@ -62,17 +63,22 @@ least as recent as the command acknowledgement. An RPC acknowledgement alone is
 not proof. Only the native client's public APIs count; fixture MCP setup never
 substitutes for the shell or dispatch proof. In the same disposable server, the
 client reads the model catalog and uploads, downloads and deletes a synthetic
-file. The server starts no provider run.
+file. The Board session gateway must find the scratch thread in
+`GET /api/orchestration/shell`. The native history client must decode an empty
+older page from `GET /api/orchestration/threads/{id}/history`. The idle fixture
+has no server-issued cursor, so the probe supplies a synthetic position-zero
+cursor. The Manager continues to use opaque cursors issued by the server. The server starts no provider run.
 
 The schema check also compares the dispatch union (start, queue, steer,
 interrupt, approval, question answer, question attachments, model selection,
 create, settle and archive), shell streams, and decoded thread projections and
 events (including runtime requests, run status, usage limits, notices and
 handoffs). It checks the actual registered WebSocket method tags and the schemas
-for turn-item detail and attachment RPCs. The client-tag regression test checks
-that the registry coverage still matches the Rust native call sites. The
-`manager-rpc-baseline.json` manifest pins the source and digest for the additional
-RPC roots. A schema mismatch exits with a bounded field or method path in the
+for turn-item detail and attachment RPCs. For the two HTTP routes it compares
+the registered paths and decoded response schemas from the HTTP endpoint
+registry. Regression tests compare this coverage with the Rust client call
+sites. The `manager-rpc-baseline.json` manifest pins the source and digest for
+the additional WebSocket and HTTP roots. A schema mismatch exits with a bounded field or method path in the
 receipt before scratch setup. Command and event schema compatibility is checked
 without running providers or requiring a fixture to produce live approvals or
 usage limits.
@@ -110,12 +116,12 @@ exist. The caller owns disposal of candidate state, including the idle scratch
 fixture and temporary auth records; this harness does not delete server state.
 It inherits no provider credentials, proxy credentials or live T3 configuration.
 
-Exit 0 requires compatible schemas and all seven native proofs.
+Exit 0 requires compatible schemas and all nine native proofs.
 Exit 1 writes FAIL. Compatibility uses the default explicit consumer
-expectations and the digest-validated historical, decoded-consumer and Manager RPC baselines
+expectations and the digest-validated historical, decoded-consumer and Manager protocol baselines
 from `compatibility.load_baseline()`. Removed fields (including optional fields), RPCs or variants, newly required
 fields, narrowing, and unknown constructs fail; safe additions remain informational.
-The atomic mode-0600 JSON receipt includes the seven booleans, sanitized descriptor
+The atomic mode-0600 JSON receipt includes the nine booleans, sanitized descriptor
 version, exact server/client/schema SHA256 digests, canonical merged-baseline
 SHA256, compatibility counts, and the first breaking path and diagnosis on a
 schema failure. It never contains credentials, peer exception
@@ -157,7 +163,7 @@ where `$PROBE_INPUT` is a private file containing that JSON:
 timeout 150 /build/examples/nightly_contract --read-only < "$PROBE_INPUT"
 ```
 
-This checks HTTP shell using the required protocol header, the native WebSocket
+This uses the Board session gateway for HTTP shell and its protocol header, the native WebSocket
 ticket and protocol negotiation, server config and model catalog, the shell
 stream and a thread subscription applied to the Manager projection. The process
 emits a small receipt with the build version and check results. Read-only PASS
@@ -174,6 +180,11 @@ means the patch commit in the candidate manifest. The host update hook should
 require a successful check before the candidate enters the live runtime, retain
 the previous launcher on failure, and send one line to the assistant thread.
 The proposed host diff and rollout are reviewed separately from running this CLI.
+If the fork job rejects a build, it withholds the fork manifest. The updater may
+then consider the clean upstream release and activate it without the fork
+patches only after that exact release independently passes the contract and
+database preflight. A contract failure on the candidate the updater checks keeps
+the running build.
 
 ## Updating the baseline
 
@@ -190,7 +201,7 @@ okilum-slot run --source-dir "$PWD" -- python3 -B -m unittest discover -s script
 ```
 
 Update `snapshot.json` and `baseline.json` together in a reviewed PR.
-For changes to the additional Manager RPCs, regenerate the roots named in
+For changes to the additional Manager HTTP and WebSocket contracts, regenerate the roots named in
 `manager-rpc-baseline.json` and update that manifest and its deterministic gzip
 snapshot together. Metadata is
 separate from schema so a version-only nightly change does not create drift.

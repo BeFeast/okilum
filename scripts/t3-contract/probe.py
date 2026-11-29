@@ -20,7 +20,11 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 FLAGS = ('pair', 'environment_capabilities', 'subscribe_thread', 'resume_thread',
-         'subscribe_shell', 'dispatch_command', 'attachment_transfer')
+         'subscribe_shell', 'http_shell', 'history', 'dispatch_command', 'attachment_transfer')
+HTTP_FAILURE_PATHS = {
+    'http_shell': 'GET /api/orchestration/shell',
+    'history': 'GET /api/orchestration/threads/{id}/history',
+}
 CONSUMED_CAPABILITIES = frozenset({'questionAttachments', 'attachmentUploads',
                                    'fileAttachments.maxUploadBytes'})
 MAX_OUTPUT = 1024 * 1024
@@ -67,7 +71,7 @@ def private_env(home, base):
             'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_CACHE_HOME': str(home / '.cache')}
 
 
-def run_private(argv, *, env, timeout, input_data=None):
+def run_private(argv, *, env, timeout, input_data=None, native_client=False):
     """Use private files, a process group deadline, and reap before returning.
 
     A terminated leader may leave children, so always signal the whole group,
@@ -85,12 +89,19 @@ def run_private(argv, *, env, timeout, input_data=None):
                 code = process.returncode
             except subprocess.TimeoutExpired:
                 raise ProbeFailure('subprocess', 'timeout') from None
-            if code != 0:
-                raise ProbeFailure('subprocess', 'nonzero_exit')
             out.seek(0)
             data = out.read(MAX_OUTPUT + 1)
             if len(data) > MAX_OUTPUT:
                 raise ProbeFailure('subprocess', 'oversized_output')
+            if code != 0:
+                if native_client:
+                    try:
+                        failed_stage = checked_json(data).get('stage')
+                    except ValueError:
+                        failed_stage = None
+                    if isinstance(failed_stage, str) and failed_stage in HTTP_FAILURE_PATHS:
+                        raise ProbeFailure(failed_stage, 'http_contract_failed')
+                raise ProbeFailure('subprocess', 'nonzero_exit')
             return data
         except BaseException as error:
             primary = error
@@ -205,8 +216,8 @@ def schema_mismatch(comparison):
     # Keep receipts single-line and bounded even for a malformed schema.
     mismatches = comparison['breaking'] + comparison['errors']
     if mismatches:
-        first = mismatches[0]
-        return {key: re.sub(r'[^A-Za-z0-9._:/@*\[\] ()=<>-]', '?', first[key])[:240]
+        first = next((item for item in mismatches if item['path'].endswith('.registered')), mismatches[0])
+        return {key: re.sub(r'[^A-Za-z0-9._:/@*\[\]{} ()=<>-]', '?', first[key])[:240]
                 for key in ('path', 'message')}
     return None
 
@@ -266,7 +277,7 @@ def execute(args):
             if not isinstance(credential, str) or not credential.strip():
                 raise ValueError('missing pairing credential')
             stage = 'native_client'
-            native = checked_json(run_private([str(client)], env=env, timeout=150,
+            native = checked_json(run_private([str(client)], env=env, timeout=150, native_client=True,
                                   input_data=json.dumps({'origin': url, 'credential': credential,
                                                          'thread_id': fixture['thread_id'],
                                                          'expected_title': title}).encode()))
@@ -284,6 +295,9 @@ def execute(args):
         receipt['status'] = 'PASS'
     except BaseException as error:
         # No arbitrary exception, child output, URL, token, path or log leaks.
+        if isinstance(error, ProbeFailure) and error.code == 'http_contract_failed':
+            stage = error.stage
+            receipt['route'] = HTTP_FAILURE_PATHS[stage]
         receipt['stage'] = stage
         receipt['code'] = error.code if isinstance(error, ProbeFailure) else 'failed'
     atomic_receipt(args.receipt, receipt)
