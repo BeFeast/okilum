@@ -6,6 +6,7 @@ use super::*;
 use okilum_core::now_feed::{
     self, FeedOpen, LoadOutcome, PresentedGroup, PresentedItem, PresentedRow,
 };
+use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -19,6 +20,7 @@ pub(super) struct Cache {
     stamp: String,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
+    pub(super) ideas: ideas::Panel,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,6 +45,7 @@ impl Cache {
             self.stamp.clear();
             self.targets = Default::default();
             self.actions = Default::default();
+            self.ideas = Default::default();
             self.root = root.to_owned();
         }
         self.inflight = true;
@@ -56,6 +59,7 @@ impl Cache {
         generation: u64,
         loaded: now_feed::LoadedSnapshot,
         targets: okilum_core::now_actions::Targets,
+        ideas: Option<ideas::Loaded>,
     ) -> bool {
         if self.root != root || self.generation != generation {
             return false;
@@ -65,6 +69,7 @@ impl Cache {
         self.role_names = loaded.role_names;
         self.stamp = loaded.stamp;
         self.targets = targets;
+        self.ideas.loaded = ideas;
         if !matches!((&self.phase, &loaded.outcome),
             (Phase::Ready(old), LoadOutcome::Ready(new)) if old == new)
         {
@@ -80,6 +85,54 @@ impl Cache {
 }
 
 impl Reader {
+    pub(super) fn now_ideas_button(&self, cx: &mut Context<Self>) -> Button {
+        let open = self.now_feed.root == self.vault_root && self.now_feed.ideas.open;
+        Button::new("now-ideas-toggle")
+            .ghost()
+            .xsmall()
+            .label(if open { "Back to Now" } else { "Ideas" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.now_feed.root != this.vault_root {
+                    this.refresh_now_feed(cx);
+                }
+                this.now_feed.ideas.open = !open;
+                this.now_feed.ideas.loaded = None;
+                this.refresh_now_feed(cx);
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn render_now_ideas(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = &self.now_feed.ideas;
+        if self.now_feed.root != self.vault_root || !panel.open {
+            return None;
+        }
+        let select = std::rc::Rc::new(cx.listener(|this, id: &Option<String>, _, cx| {
+            this.now_feed.ideas.selected = id.clone();
+            if id.is_some() {
+                this.refresh_now_feed(cx);
+            }
+            cx.notify();
+        }));
+        let reader = cx.weak_entity();
+        let root = self.vault_root.clone();
+        let toolbar = self.now_toolbar("Ideas".into(), false, cx);
+        Some(panel.render(
+            self.now_feed.inflight,
+            &self.now_feed.actions.pending_notes,
+            std::rc::Rc::new(move |id, window, cx| select(&id, window, cx)),
+            std::rc::Rc::new(move |id, proposal, choice, window, cx| {
+                let _ = reader.update(cx, |this, cx| {
+                    if this.vault_root == root {
+                        this.submit_idea_choice(id, proposal, choice, window, cx);
+                    }
+                });
+            }),
+            toolbar,
+            cx,
+        ))
+    }
+
     /// Start a snapshot read when Now is showing and this root has no result yet.
     pub(super) fn ensure_now_feed(&mut self, cx: &mut Context<Self>) {
         self.start_now_feed(false, cx);
@@ -103,19 +156,29 @@ impl Reader {
         }
         let generation = self.now_feed.begin(&self.vault_root);
         let root = self.vault_root.clone();
+        let ideas_selection = self
+            .now_feed
+            .ideas
+            .open
+            .then(|| self.now_feed.ideas.selected.clone());
         cx.spawn(async move |this, cx| {
             let load_root = root.clone();
-            let (loaded, targets) = cx
+            let (loaded, targets, ideas) = cx
                 .background_executor()
                 .spawn(async move {
                     let loaded = now_feed::load_presentation(&load_root);
                     let targets =
                         okilum_core::now_actions::load_targets(&load_root, &loaded.outcome);
-                    (loaded, targets)
+                    let ideas = ideas_selection
+                        .map(|selected| ideas::load(&load_root, selected.as_deref()));
+                    (loaded, targets, ideas)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.now_feed.accept(&root, generation, loaded, targets) {
+                if this
+                    .now_feed
+                    .accept(&root, generation, loaded, targets, ideas)
+                {
                     cx.notify();
                 }
             });
@@ -159,20 +222,18 @@ impl Reader {
         };
         let mut body = v_flex().w_full().min_w_0().pb_2();
         if let Some(banner) = &presented.warnings {
-            body = body.child(self.feed_banner(
+            body = body.child(widgets::warning(
                 "now-feed-warnings",
                 banner.summary.clone(),
                 banner.tooltip.clone(),
-                true,
                 cx,
             ));
         }
         if let Some(banner) = &presented.banner {
-            body = body.child(self.feed_banner(
+            body = body.child(widgets::warning(
                 "now-feed-t3",
                 banner.summary.clone(),
                 banner.tooltip.clone(),
-                true,
                 cx,
             ));
         }
@@ -230,11 +291,10 @@ impl Reader {
     pub(super) fn render_now_feed_warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let error = self.now_feed_warning()?;
         let line = error.chars().take(120).collect::<String>();
-        Some(self.feed_banner(
+        Some(widgets::warning(
             "now-feed-invalid",
             format!("Feed snapshot: {line}"),
             error,
-            true,
             cx,
         ))
     }
@@ -388,11 +448,8 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = brand::palette(cx);
-        let hover = brand::reader_palette(cx).hover;
         let open = item.open.clone();
         let reader = cx.entity().downgrade();
-        let tooltip = item.tooltip.clone();
         let control = match &item.open {
             FeedOpen::Live(id) => self
                 .waiting
@@ -406,84 +463,15 @@ impl Reader {
                 .as_deref()
                 .and_then(|path| self.now_case_form(path, &item.id, window, cx)),
         };
-        let row = v_flex()
-            .id(SharedString::from(format!("now-feed-item-{}", item.id)))
-            .debug_selector(move || selector.into())
-            .w_full()
-            .min_w_0()
-            .px_3()
-            .py_1()
-            .rounded(px(3.))
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-            })
-            .on_click(move |_, window, cx| {
-                let open = open.clone();
+        widgets::item(
+            item,
+            selector,
+            control,
+            move |_, window, cx| {
                 let _ = reader.update(cx, |this, cx| this.open_feed(&open, window, cx));
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(item.title.clone()),
-            )
-            .when(!item.secondary.is_empty(), |row| {
-                let secondary = item.secondary.clone();
-                row.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(10.))
-                        .text_color(tokens.text_muted)
-                        .child(secondary),
-                )
-            });
-        let control_id = SharedString::from(format!("now-feed-control-{}", item.id));
-        v_flex()
-            .child(row)
-            .children(control.map(|form| div().id(control_id).px_3().pb_1().child(form)))
-            .into_any_element()
-    }
-
-    fn feed_banner(
-        &self,
-        selector: &'static str,
-        line: String,
-        tooltip: String,
-        warning: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let color = if warning {
-            brand::palette(cx).warning
-        } else {
-            brand::palette(cx).text_muted
-        };
-        h_flex()
-            .id(SharedString::from(selector))
-            .debug_selector(move || selector.into())
-            .w_full()
-            .px_3()
-            .py_1()
-            .text_size(px(11.))
-            .text_color(color)
-            .overflow_hidden()
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(line),
-            )
-            .into_any_element()
+            },
+            cx,
+        )
     }
 
     fn open_feed(&mut self, open: &FeedOpen, window: &mut Window, cx: &mut Context<Self>) {

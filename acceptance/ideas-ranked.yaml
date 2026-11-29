@@ -1,0 +1,58 @@
+# Open Ideas, expand the highest-scored idea, defer one proposal and read its saved decision.
+vault: tests/fixtures/ideas-ranked
+open: state/lab/intake/ideas/studio.md
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Booking notes
+steps:
+  - id: ideas-entry
+    wait: 1.5
+    region: [0, 45, 279, 680]
+    text: Ideas
+  - id: ranked
+    region: [0, 45, 279, 680]
+    click: [186, 106]
+    wait: 0.7
+    text_order: [Studio booking, Calendar sketch]
+    text_absent: Recurrence
+  - id: score-breakdown
+    region: [0, 45, 279, 680]
+    click: [80, 135]
+    wait: 0.5
+    text_order: [Fit, Market, Effort, Recurrence, Research demand, Later]
+  - id: defer-research
+    region: [0, 45, 279, 680]
+    click: [103, 226]
+    wait: 0.8
+    text: Answer saved
+  - id: saved-in-history
+    region: [300, 90, 800, 540]
+    text_order: [Research demand, later, Earlier observation]
+  - id: unsupported-snapshot
+    region: [0, 45, 279, 680]
+    vault_replace:
+      path: "@views/out/ideas-ranked.json"
+      before: '"version": 1'
+      after: '"version": 2'
+    text: Unsupported
+    text_order: [Invalid Ideas snapshot, Unsupported, version 2]
+  - id: invalid-snapshot
+    region: [0, 45, 279, 680]
+    vault_replace:
+      path: "@views/out/ideas-ranked.json"
+      before: '"version": 2'
+      after: '"version":'
+    text: expected
+    text_order: [Invalid Ideas snapshot, expected, value, line]
+    text_absent: Unsupported
+  - id: missing-snapshot
+    region: [0, 45, 279, 680]
+    vault_remove: "@views/out/ideas-ranked.json"
+    text: Ideas snapshot is missing

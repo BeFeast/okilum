@@ -693,6 +693,7 @@ impl Reader {
                     .text_ellipsis()
                     .child(label),
             )
+            .child(self.now_ideas_button(cx))
             .child(
                 Button::new("now-rescan")
                     .ghost()
@@ -779,6 +780,9 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = brand::palette(cx);
+        if let Some(ideas) = self.render_now_ideas(cx) {
+            return ideas;
+        }
         if self.now_feed_ready() {
             return self.render_now_feed(window, cx);
         }
