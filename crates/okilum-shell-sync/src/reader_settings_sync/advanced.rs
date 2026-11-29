@@ -114,7 +114,13 @@ impl SyncSettings {
                             .child(div().text_sm().text_color(p.text_muted).child(
                                 "Applies to every vault using this connection on this computer. When off, public services help your computers find and reach each other. Files stay encrypted between your computers. Turn on to stop public discovery, relays and router address lookup."))
                             .child(div().text_sm().text_color(p.text_muted).child(
-                                "Pair new computers on the same local network first.")));
+                                "Pair new computers on the same local network first."))
+                            .child(Button::new("sync-update-runtime-advanced")
+                                .label("Update Sync runtime")
+                                .disabled(self.locked())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run(Operation::ReconcileManaged, cx)
+                                }))));
                 } else {
                     content = content.child(div().text_sm().text_color(p.text_muted).child(
                         "Your existing Syncthing controls these settings. Change them in Syncthing; Okilum leaves its network options unchanged."));

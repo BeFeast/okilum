@@ -27,6 +27,10 @@ impl Operation {
             Self::SelectConnection(_) => "select_connection",
             #[cfg(target_os = "linux")]
             Self::Network(..) => "network_policy",
+            #[cfg(target_os = "linux")]
+            Self::ReconcileManaged => "reconcile_runtime",
+            #[cfg(target_os = "linux")]
+            Self::MigrateLegacy => "migrate_legacy",
             Self::Share(_) => "share_vault",
         }
     }
