@@ -1184,11 +1184,7 @@ impl Searcher {
         // Field scopes, ranges, quotes, boosts, wildcards and unary/boolean
         // operators are syntax. Interior hyphens/apostrophes are ordinary text
         // and use the same tokenizer as their indexed source.
-        let syntax = query.chars().any(|c| "\"():[]{}^~*\\".contains(c))
-            || query
-                .split_whitespace()
-                .any(|word| word.starts_with(['-', '+']) || matches!(word, "AND" | "OR" | "NOT"));
-        if syntax {
+        if query_syntax(query) {
             return parsed;
         }
         let mut analyzer = analyzer::analyzer();
@@ -1266,22 +1262,27 @@ impl Searcher {
         // a cached one would need reload plumbing for no measured gain yet.
         let reader = self.committed_reader()?;
         let searcher = reader.searcher();
+        // Recency applies to plain text queries only (#3350): their score is
+        // lexical alone. Syntax (`*`, field scopes, date ranges, a bare date
+        // widened into a range) keeps the engine's scoring unchanged.
+        let plain_text = !query_syntax(query) && widened == query;
         let scoped = |query: Box<dyn Query>| -> Box<dyn Query> {
             if let Some(paths) = paths {
-                let filter = tantivy::query::TermSetQuery::new(
+                let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
                     paths
                         .iter()
                         .map(|p| tantivy::Term::from_field_text(self.f.path_id, p)),
-                );
-                // Membership only: a zero constant keeps the filter out of the
-                // score, so scoped and unscoped searches rank alike and the
-                // recency factor scales relevance alone (#3350).
+                ));
+                // For plain text the path filter is membership only, so the
+                // recency factor scales relevance and never a constant.
+                let filter = if plain_text {
+                    Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
+                } else {
+                    filter
+                };
                 Box::new(tantivy::query::BooleanQuery::new(vec![
                     (tantivy::query::Occur::Must, query),
-                    (
-                        tantivy::query::Occur::Must,
-                        Box::new(tantivy::query::ConstScoreQuery::new(Box::new(filter), 0.0)),
-                    ),
+                    (tantivy::query::Occur::Must, filter),
                 ]))
             } else {
                 query
@@ -1301,7 +1302,11 @@ impl Searcher {
                         .as_ref()
                         .and_then(|column| column.first(doc))
                         .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
-                    score * recency_factor(age_days)
+                    if plain_text {
+                        score * recency_factor(age_days)
+                    } else {
+                        score
+                    }
                 }
             })
         };
@@ -1387,6 +1392,16 @@ impl Searcher {
 const RECENCY_BOOST: f32 = 0.15;
 /// Days over which the boost fades linearly to nothing.
 const RECENCY_DAYS: f32 = 30.0;
+
+/// Field scopes, ranges, quotes, boosts, wildcards and unary/boolean
+/// operators are syntax. Interior hyphens/apostrophes are ordinary text and
+/// use the same tokenizer as their indexed source.
+fn query_syntax(query: &str) -> bool {
+    query.chars().any(|c| "\"():[]{}^~*\\".contains(c))
+        || query
+            .split_whitespace()
+            .any(|word| word.starts_with(['-', '+']) || matches!(word, "AND" | "OR" | "NOT"))
+}
 
 /// Score multiplier for a note whose frontmatter date is `age_days` old.
 /// Undated notes, old notes and unreadable dates keep their score.
@@ -1821,6 +1836,26 @@ mod recency_tests {
             .collect();
         assert_eq!(scoped, [best, fresh, older]);
         assert_eq!(engine.search_in_paths("zephyr", 1, &all)?[0].path, best);
+        // Syntax keeps the engine's scoring: no recency for a text query with
+        // a date range (its constant clause would be scaled too) ...
+        let range = format!(
+            "zephyr date:[{}T00:00:00Z TO {}T00:00:00Z]",
+            day(400),
+            day(-2)
+        );
+        let ranged: Vec<_> = engine
+            .search_in_paths(&range, 3, &all)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(ranged, [older, fresh], "{range}");
+        // ... and a match-all query keeps a positive score for every note.
+        let everything = engine.search_in_paths("*", 3, &all)?;
+        assert_eq!(everything.len(), 3);
+        assert!(
+            everything.iter().all(|hit| hit.score > 0.0),
+            "{everything:?}"
+        );
         // Positive control: without the date the shorter note wins.
         let dir = tempfile::tempdir()?;
         let undated = documents
