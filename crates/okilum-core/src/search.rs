@@ -1346,6 +1346,13 @@ impl Searcher {
                 display_snippet,
             });
         }
+        // Equal relevance: a dated note's newer version first (#3350). The
+        // engine's own order is kept for everything else (stable sort).
+        hits.sort_by(|a, b| {
+            b.score.total_cmp(&a.score).then(
+                crate::quick_open::name_date(&b.path).cmp(&crate::quick_open::name_date(&a.path)),
+            )
+        });
         Ok(hits)
     }
 }

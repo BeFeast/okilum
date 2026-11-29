@@ -30,6 +30,8 @@ const NAMES_PLACEHOLDER: &str = "Go to note, project or file";
 /// Pins and projects past these counts stay in the title bar and the switcher.
 const PINNED_SHOWN: usize = 9;
 const PROJECTS_SHOWN: usize = 5;
+/// Rows one palette query returns, in both modes.
+const QUERY_LIMIT: usize = 100;
 
 pub(super) fn bind_palette_keys(cx: &mut App) {
     cx.bind_keys([
@@ -1086,7 +1088,7 @@ impl Reader {
                             &searcher,
                             eligible_paths(&vault).iter().map(String::as_str),
                             &query,
-                            100,
+                            QUERY_LIMIT,
                         )
                         .map(|rows| (rows, String::new()))
                         .map_err(|error| error.to_string()),
@@ -1141,7 +1143,7 @@ impl Reader {
                         &query,
                         &recent,
                         |path| vault.folders().project_contains(&first, path),
-                        100,
+                        QUERY_LIMIT,
                     )
                 };
                 let rows = found
@@ -1835,10 +1837,18 @@ impl Reader {
             } else {
                 "Esc Clear"
             };
+            // The list scrolls without a scrollbar: say how many rows it holds,
+            // so a match below the fold is not taken for a missing note (#3350).
+            let count = match self.quick_open.rows.len() {
+                0 => String::new(),
+                n if n >= QUERY_LIMIT => format!("{QUERY_LIMIT}+ matches · "),
+                1 => "1 match · ".to_string(),
+                n => format!("{n} matches · "),
+            };
             if full_text {
-                format!("↑ ↓ Select · Enter Open · {escape}")
+                format!("{count}↑ ↓ Select · Enter Open · {escape}")
             } else {
-                format!("↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
+                format!("{count}↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
             }
         };
         div()
