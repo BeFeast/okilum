@@ -1945,22 +1945,12 @@ fn stop_sync_for_uninstall() -> anyhow::Result<Plan> {
 
 /// Uninstall order (#588, #3109): Sync is stopped first, and when that fails
 /// nothing is purged, exported or moved to the Trash.
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn stop_then_remove<K, T>(
     stop: impl FnOnce() -> anyhow::Result<K>,
     remove: impl FnOnce(K) -> T,
 ) -> anyhow::Result<T> {
     Ok(remove(stop()?))
-}
-
-/// The native move must succeed before any app data is purged (#3310).
-#[cfg(any(target_os = "macos", test))]
-fn trash_then_purge<T>(
-    trash: impl FnOnce() -> anyhow::Result<()>,
-    purge: impl FnOnce() -> T,
-) -> anyhow::Result<T> {
-    trash()?;
-    Ok(purge())
 }
 
 #[cfg(target_os = "macos")]
@@ -2092,19 +2082,22 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
             .spawn(async move {
                 // Waits for an in-flight Sync action and blocks new ones.
                 let _serial = crate::reader_settings_sync::serial_actions();
-                let (app, id) = objc2::rc::autoreleasepool(|_| prepare_bundle_trash())?;
-                let plan = stop_sync_for_uninstall().map_err(|error| {
-                    diagnostic_error!(
-                        "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
-                    );
-                    anyhow::anyhow!(SYNC_STOP_FAILED)
-                })?;
-                // Discover the owned launcher while the executable still resides
-                // in its installed location.
-                let command = macos_cli::owned_command();
-                trash_then_purge(
-                    || objc2::rc::autoreleasepool(|_| trash_bundle(&app)),
+                stop_then_remove(
                     || {
+                        let (app, id) = objc2::rc::autoreleasepool(|_| prepare_bundle_trash())?;
+                        let plan = stop_sync_for_uninstall().map_err(|error| {
+                            diagnostic_error!(
+                                "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
+                            );
+                            anyhow::anyhow!(SYNC_STOP_FAILED)
+                        })?;
+                        // Discover the owned launcher while still installed, and
+                        // require a confirmed move before purging anything (#3310).
+                        let command = macos_cli::owned_command();
+                        objc2::rc::autoreleasepool(|_| trash_bundle(&app))?;
+                        Ok((plan, id, command))
+                    },
+                    |(plan, id, command)| {
                         let home = std::env::var_os("HOME")
                             .map(PathBuf::from)
                             .unwrap_or_default();
@@ -3935,10 +3928,10 @@ mod tests {
         let settings = state.join("settings.json");
         write(&app.join("Contents/Info.plist"), "plist");
         write(&settings, "{}");
-        let purge_settings = || std::fs::remove_file(&settings).unwrap();
+        let purge_settings = |()| std::fs::remove_file(&settings).unwrap();
 
         // The bundle passed preflight, but the OS refused the actual move.
-        let result = trash_then_purge(
+        let result = stop_then_remove(
             || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
             purge_settings,
         );
@@ -3947,7 +3940,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
 
         // A successful move allows the same purge to proceed.
-        trash_then_purge(
+        stop_then_remove(
             || {
                 assert!(settings.is_file(), "state is intact until the move");
                 std::fs::rename(&app, &trashed)?;
