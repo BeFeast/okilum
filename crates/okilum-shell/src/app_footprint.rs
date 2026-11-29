@@ -188,7 +188,7 @@ fn apply_appimage_uninstall(
     refresh_desktop_database(home);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn remove_appimage_desktop(home: &Path, report: &mut Report) {
     apply_appimage_uninstall(
         home,

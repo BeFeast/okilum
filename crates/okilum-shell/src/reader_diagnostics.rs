@@ -14,12 +14,19 @@ pub(crate) struct Trace {
     root: Option<PathBuf>,
 }
 
+enum TraceMail {
+    Report(Option<PathBuf>, serde_json::Value),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 struct TraceInner {
     start: std::time::Instant,
     state: Option<PathBuf>,
     launch: String,
-    send: std::sync::mpsc::Sender<(Option<PathBuf>, serde_json::Value)>,
+    send: std::sync::mpsc::Sender<TraceMail>,
     seen: std::sync::Mutex<std::collections::HashSet<(Option<PathBuf>, &'static str)>>,
+    #[cfg(test)]
+    pause_writer: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) struct LaunchTrace(pub Trace);
@@ -64,7 +71,7 @@ impl log::Log for PlatformLogger {
         if self.enabled(record.metadata()) {
             let trace = PLATFORM_TRACE.lock().ok().and_then(|trace| trace.clone());
             if let Some(trace) = trace {
-                trace.event_now(
+                trace.event(
                     "platform_log",
                     serde_json::json!({
                         "level": record.level().as_str(), "target": record.target(),
@@ -88,7 +95,7 @@ impl Trace {
         root: Option<PathBuf>,
         start: std::time::Instant,
     ) -> Self {
-        let (send, receive) = std::sync::mpsc::channel::<(Option<PathBuf>, serde_json::Value)>();
+        let (send, receive) = std::sync::mpsc::channel::<TraceMail>();
         let launch = uuid::Uuid::new_v4().to_string();
         let start_elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
         let start_time = timestamp();
@@ -97,33 +104,43 @@ impl Trace {
         let writer_state = state.clone();
         let writer_root = root.clone();
         let writer_launch = launch.clone();
-        std::thread::spawn(move || {
-            // Query OS version and bundle path on the writer thread so
-            // cold launch does not block the main thread on Foundation/NSProcessInfo.
-            let start_report = serde_json::json!({
-                "time": start_time,
-                "launch": writer_launch,
-                "phase": "process_start",
-                "elapsed_ms": start_elapsed_ms,
-                "vault": writer_root.as_deref().map(okilum_core::vault::display_path),
-                "details": {
-                    "version": env!("OKILUM_RELEASE_VERSION"),
-                    "package": package,
-                    "build": env!("OKILUM_BUILD_VERSION"),
-                    "os": std::env::consts::OS,
-                    "version_info": crate::version_info::report_with(package.as_deref(), channel),
-                },
-            });
-            append_report(
-                writer_root.as_deref(),
-                writer_state.as_deref(),
-                &start_report,
-            );
-            let state = writer_state;
-            while let Ok((root, report)) = receive.recv() {
-                append_report(root.as_deref(), state.as_deref(), &report);
-            }
-        });
+        #[cfg(test)]
+        let pause_writer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(test)]
+        let pause = pause_writer.clone();
+        std::thread::Builder::new()
+            .name("okilum-diagnostics".into())
+            .spawn(move || {
+                let start_report = serde_json::json!({
+                    "time": start_time,
+                    "launch": writer_launch,
+                    "phase": "process_start",
+                    "elapsed_ms": start_elapsed_ms,
+                    "vault": writer_root.as_deref().map(okilum_core::vault::display_path),
+                    "details": {
+                        "version": env!("OKILUM_RELEASE_VERSION"),
+                        "package": package,
+                        "build": env!("OKILUM_BUILD_VERSION"),
+                        "os": std::env::consts::OS,
+                        "version_info": crate::version_info::report_with(package.as_deref(), channel),
+                    },
+                });
+                let emit = |root: Option<&Path>, report: &serde_json::Value| {
+                    #[cfg(test)]
+                    while pause.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    append_report(root, writer_state.as_deref(), report);
+                };
+                emit(writer_root.as_deref(), &start_report);
+                while let Ok(mail) = receive.recv() {
+                    match mail {
+                        TraceMail::Report(root, report) => emit(root.as_deref(), &report),
+                        TraceMail::Flush(done) => drop(done.send(())),
+                    }
+                }
+            })
+            .expect("diagnostic thread");
         Self {
             inner: Arc::new(TraceInner {
                 start,
@@ -131,6 +148,8 @@ impl Trace {
                 launch,
                 send,
                 seen: Default::default(),
+                #[cfg(test)]
+                pause_writer,
             }),
             root,
         }
@@ -157,10 +176,25 @@ impl Trace {
     }
 
     pub(crate) fn event(&self, phase: &'static str, details: serde_json::Value) {
-        let _ = self
-            .inner
-            .send
-            .send((self.root.clone(), self.report(phase, details)));
+        let _ = self.inner.send.send(TraceMail::Report(
+            self.root.clone(),
+            self.report(phase, details),
+        ));
+    }
+
+    fn flush(&self) {
+        if std::thread::current().name() == Some("okilum-diagnostics") {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        if self.inner.send.send(TraceMail::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+
+    fn exit_now(&self, phase: &'static str, details: serde_json::Value) {
+        self.flush();
+        self.event_now(phase, details);
     }
 
     fn report(&self, phase: &'static str, details: serde_json::Value) -> serde_json::Value {
@@ -194,7 +228,7 @@ impl Trace {
         let trace = self.clone();
         cx.on_app_quit(move |cx| {
             let windows = cx.windows().len();
-            trace.event_now(
+            trace.exit_now(
                 "app_quit",
                 serde_json::json!({
                     "windows": windows,
@@ -213,7 +247,7 @@ impl Trace {
                 .map(|s| (*s).to_owned())
                 .or_else(|| info.payload().downcast_ref::<String>().cloned())
                 .unwrap_or_default();
-            trace.event_now(
+            trace.exit_now(
                 "panic",
                 serde_json::json!({
                     "message": message,
@@ -769,7 +803,7 @@ mod tests {
     fn json2787_platform_errors_survive_without_a_console() {
         let state = tempfile::tempdir().unwrap();
         let trace = Trace::new(Some(state.path().to_owned()), None);
-        let previous = PLATFORM_TRACE.lock().unwrap().replace(trace);
+        let previous = PLATFORM_TRACE.lock().unwrap().replace(trace.clone());
         let args = format_args!("synthetic Wayland protocol error");
         let record = log::Record::builder()
             .args(args)
@@ -777,6 +811,7 @@ mod tests {
             .target("gpui::wayland")
             .build();
         log::Log::log(&PlatformLogger, &record);
+        trace.flush();
         *PLATFORM_TRACE.lock().unwrap() = previous;
         let events: Vec<serde_json::Value> = std::fs::read_to_string(state.path().join(LOG_FILE))
             .unwrap()
@@ -792,6 +827,86 @@ mod tests {
             error["details"]["message"],
             "synthetic Wayland protocol error"
         );
+    }
+
+    struct ClearPause(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for ClearPause {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn pause(trace: &Trace) -> ClearPause {
+        trace
+            .inner
+            .pause_writer
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ClearPause(trace.inner.pause_writer.clone())
+    }
+    fn log_text(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+    fn wait_for(path: &std::path::Path, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !log_text(path).contains(needle) {
+            assert!(std::time::Instant::now() < deadline, "log missing {needle}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn issue3333_platform_log_stays_off_the_caller_thread() {
+        let state = tempfile::tempdir().unwrap();
+        let trace = Trace::new(Some(state.path().to_owned()), None);
+        let path = state.path().join(LOG_FILE);
+        wait_for(&path, "process_start");
+        let hold = pause(&trace);
+        let previous = PLATFORM_TRACE.lock().unwrap().replace(trace.clone());
+        let args = format_args!("synthetic platform warning");
+        let record = log::Record::builder()
+            .args(args)
+            .level(log::Level::Warn)
+            .target("gpui::platform")
+            .build();
+        log::Log::log(&PlatformLogger, &record);
+        *PLATFORM_TRACE.lock().unwrap() = previous;
+        let during = log_text(&path);
+        drop(hold);
+        assert!(!during.contains("synthetic platform warning"));
+        trace.flush();
+        let after = log_text(&path);
+        assert!(after.contains("\"phase\":\"platform_log\""));
+        assert!(after.contains("synthetic platform warning") && after.contains("gpui::platform"));
+    }
+
+    #[test]
+    fn issue3333_panic_and_quit_flush_async_events_before_the_sync_line() {
+        let state = tempfile::tempdir().unwrap();
+        let trace = Trace::new(Some(state.path().to_owned()), None);
+        let path = state.path().join(LOG_FILE);
+        wait_for(&path, "process_start");
+        let hold = pause(&trace);
+        trace.event("queued_before_exit", serde_json::json!({ "n": 1 }));
+        let exiting = trace.clone();
+        let handle = std::thread::spawn(move || {
+            exiting.exit_now(
+                "app_quit",
+                serde_json::json!({ "windows": 0, "reason": "quit" }),
+            );
+            exiting.exit_now(
+                "panic",
+                serde_json::json!({ "message": "boom", "location": "here:1" }),
+            );
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!log_text(&path).contains("app_quit"));
+        assert!(!log_text(&path).contains("\"phase\":\"panic\""));
+        drop(hold);
+        handle.join().unwrap();
+        let text = log_text(&path);
+        let queued = text.find("queued_before_exit").expect("async event");
+        let quit = text.find("app_quit").expect("quit");
+        let panic_at = text.find("\"phase\":\"panic\"").expect("panic");
+        assert!(queued < quit && quit < panic_at);
     }
 
     #[test]
