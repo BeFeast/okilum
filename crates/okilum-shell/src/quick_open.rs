@@ -1837,27 +1837,7 @@ impl Reader {
             } else {
                 "Esc Clear"
             };
-            // The list scrolls without a scrollbar: say how many rows it holds,
-            // so a match below the fold is not taken for a missing note (#3350).
-            // Names mode counts file rows only, never commands or projects.
-            let (count, noun) = if full_text {
-                (self.quick_open.rows.len(), ("match", "matches"))
-            } else {
-                let files = self
-                    .palette_items()
-                    .iter()
-                    .filter(|(_, item)| matches!(item, PaletteItem::File(_)))
-                    .count();
-                (files, ("file", "files"))
-            };
-            // The query cap, not the rows left after Pinned/Recent, says "+".
-            let capped = self.quick_open.rows.len() >= QUERY_LIMIT;
-            let count = match count {
-                0 => String::new(),
-                _ if capped => format!("{QUERY_LIMIT}+ {} · ", noun.1),
-                1 => format!("1 {} · ", noun.0),
-                n => format!("{n} {} · ", noun.1),
-            };
+            let count = palette_result_count(full_text, rows.len(), &items);
             if full_text {
                 format!("{count}↑ ↓ Select · Enter Open · {escape}")
             } else {
@@ -1934,11 +1914,66 @@ impl Reader {
     }
 }
 
+fn palette_result_count(
+    full_text: bool,
+    row_count: usize,
+    items: &[(PaletteSection, PaletteItem)],
+) -> String {
+    let (count, noun) = if full_text {
+        (row_count, ("match", "matches"))
+    } else {
+        let files = items
+            .iter()
+            .filter(|(_, item)| matches!(item, PaletteItem::File(_)))
+            .count();
+        (files, ("file", "files"))
+    };
+    // The query cap is reached before Pinned/Recent deduplication.
+    let capped = row_count >= QUERY_LIMIT;
+    match count {
+        0 => String::new(),
+        _ if capped => format!("{QUERY_LIMIT}+ {} · ", noun.1),
+        1 => format!("1 {} · ", noun.0),
+        n => format!("{n} {} · ", noun.1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn query_cap_survives_a_duplicate_in_recent() {
+        let mut items: Vec<_> = (1..QUERY_LIMIT)
+            .map(|row| (PaletteSection::Files, PaletteItem::File(row)))
+            .collect();
+        items.push((
+            PaletteSection::Recent,
+            PaletteItem::Note(reader_title_nav::Entry {
+                path: "recent.md".into(),
+                label: "Recent".into(),
+                location: None,
+                age: None,
+                folder: false,
+                unsaved: false,
+            }),
+        ));
+
+        assert_eq!(
+            palette_result_count(false, QUERY_LIMIT, &items),
+            "100+ files · "
+        );
+        assert_eq!(
+            palette_result_count(false, QUERY_LIMIT - 1, &items),
+            "99 files · "
+        );
+        assert_eq!(
+            palette_result_count(true, QUERY_LIMIT, &items),
+            "100+ matches · "
+        );
+    }
 
     #[gpui::test]
     fn aliases_open_the_canonical_note_from_quick_open_and_body_links(cx: &mut TestAppContext) {

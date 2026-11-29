@@ -1,7 +1,8 @@
 use anyhow::{Context as _, Result};
 use serde::Serialize;
+use std::cmp::Reverse;
 use std::path::Path;
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{Query, QueryParser};
 use tantivy::schema::{
     Field, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions, Value,
@@ -1294,31 +1295,77 @@ impl Searcher {
         // `date` fast field (frontmatter date/created/updated): no document
         // reads, and undated notes keep their engine score (#3350).
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let collector = || {
-            TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
-                let dates = segment.fast_fields().date("date").ok();
-                move |doc: tantivy::DocId, score: tantivy::Score| {
-                    let age_days = dates
-                        .as_ref()
-                        .and_then(|column| column.first(doc))
-                        .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
-                    if plain_text {
-                        score * recency_factor(age_days)
-                    } else {
-                        score
+        let collector = |candidate_limit| {
+            TopDocs::with_limit(candidate_limit).tweak_score(
+                move |segment: &tantivy::SegmentReader| {
+                    let dates = segment.fast_fields().date("date").ok();
+                    move |doc: tantivy::DocId, score: tantivy::Score| {
+                        let age_days = dates
+                            .as_ref()
+                            .and_then(|column| column.first(doc))
+                            .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
+                        if plain_text {
+                            score * recency_factor(age_days)
+                        } else {
+                            score
+                        }
                     }
-                }
-            })
+                },
+            )
         };
-        let mut top = searcher.search(&filtered, &collector())?;
+        if limit == 0 || searcher.num_docs() == 0 {
+            return Ok(Vec::new());
+        }
+        // Read one hit past the cutoff, while counting matches. When the
+        // boundary ties, a second pass can fetch every possible contender
+        // on the same snapshot without repeatedly rescoring the query.
+        let ranked_hits = |query: &dyn Query| -> tantivy::Result<_> {
+            let lookahead = limit
+                .saturating_add(1)
+                .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+            let (top, count) = searcher.search(query, &(collector(lookahead), Count))?;
+            if top.len() > limit
+                && top.len() < count
+                && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+            {
+                return searcher.search(query, &collector(count));
+            }
+            Ok(top)
+        };
+        let mut top = ranked_hits(&*filtered)?;
         if top.is_empty() {
             // Nothing exact: allow one typo. The exact query is still what the
             // snippet generator highlights against, so a fuzzy hit shows the
             // word as written in the note rather than nothing at all.
             if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = searcher.search(&scoped(fuzzy), &collector())?;
+                top = ranked_hits(&*scoped(fuzzy))?;
             }
         }
+        if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+            let cutoff = top[limit - 1].0;
+            let first_tied = top.partition_point(|(score, _)| score.total_cmp(&cutoff).is_gt());
+            let mut tied = Vec::new();
+            for &(score, addr) in &top[first_tied..] {
+                if !score.total_cmp(&cutoff).is_eq() {
+                    break;
+                }
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                let date: Option<Reverse<[u8; 10]>> = retrieved
+                    .get_first(self.f.path_id)
+                    .and_then(|value| value.as_str())
+                    .and_then(crate::quick_open::name_date)
+                    .and_then(|date| date.as_bytes().try_into().ok())
+                    .map(Reverse);
+                tied.push((date, addr));
+            }
+            // Keep the engine's address order when name dates agree. These
+            // are the only extra stored reads; snippets are built after the cut.
+            tied.sort_by_key(|&(date, _)| date);
+            for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                hit.1 = addr;
+            }
+        }
+        top.truncate(limit);
         let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
         snippets.set_max_num_chars(180);
         // Lowercased query words, for locating the snippet window. Stemming
@@ -1378,8 +1425,8 @@ impl Searcher {
         hits.sort_by(|a, b| {
             b.score.total_cmp(&a.score).then_with(|| {
                 crate::quick_open::name_date(&a.path)
-                    .map(std::cmp::Reverse)
-                    .cmp(&crate::quick_open::name_date(&b.path).map(std::cmp::Reverse))
+                    .map(Reverse)
+                    .cmp(&crate::quick_open::name_date(&b.path).map(Reverse))
             })
         });
         Ok(hits)
@@ -1779,6 +1826,51 @@ mod recency_tests {
                 "reports/2026-09-09-older.md"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_ties_consider_dated_names_after_the_candidate_cut() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let newest = "reports/2026-11-28-newest.md";
+        let documents: Vec<_> = (0..250)
+            .map(|i| format!("reports/2026-09-09-older-{i}.md"))
+            .chain([newest.to_string()])
+            .map(|path| SearchDocument {
+                path,
+                title: "Report".into(),
+                text: "zephyr coverage plan".into(),
+            })
+            .collect();
+        // Use a single segment to give the newest note the last DocAddress
+        // regardless of how many index workers this host normally starts.
+        Searcher::build_documents(&[], dir.path())?.finish_build()?;
+        let engine = Searcher::open(dir.path())?;
+        let mut writer = engine.index.writer_with_num_threads(1, 32_000_000)?;
+        for document in &documents {
+            writer.add_document(Searcher::document_from_text(
+                engine.f,
+                &document.path,
+                &document.title,
+                &document.text,
+            ))?;
+        }
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        let all = engine.search("zephyr", documents.len())?;
+        assert_eq!(all.len(), documents.len());
+        assert!(all.iter().all(|hit| hit.score == all[0].score));
+        assert_eq!(all[0].path, newest);
+
+        let paths = documents
+            .into_iter()
+            .map(|doc| doc.path)
+            .collect::<Vec<_>>();
+        for query in ["zephyr", "zephxr"] {
+            let hits = engine.search_in_paths(query, 100, &paths)?;
+            assert_eq!(hits.len(), 100);
+            assert_eq!(hits[0].path, newest, "{query}");
+        }
         Ok(())
     }
 
