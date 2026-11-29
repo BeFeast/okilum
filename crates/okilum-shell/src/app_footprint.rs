@@ -1847,15 +1847,64 @@ fn enrollment_lock() -> Option<PathBuf> {
 /// preferences go through `defaults` (cfprefsd caches them), and AppKit
 /// writes Saved Application State on quit, and Okilum logs its own quit to
 /// the state folder after the purge (#1284). Arguments: bundle path, pid,
-/// state folder, then every resolved path that still holds kept drafts
-/// (#3307).
+/// state folder, then resolved paths that hold kept drafts (#3307) and
+/// `reported:`-prefixed journal paths already covered by the purge notice.
 #[cfg(any(target_os = "macos", test))]
 const MACOS_CLEANUP: &str = r#"
 app=$1; pid=$2; state=$3
-# What follows the state folder: paths that still hold kept drafts (#3307).
 if [ $# -ge 3 ]; then shift 3; else set --; fi
 while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
 sleep 1
+# Editors can publish one last journal on quit. List what was not in the
+# purge report, without opening, exporting or deleting any of those files.
+notice=; late=; omitted=0; unresolved=
+if [ -n "$state" ]; then
+    drafts="$state/editor-drafts"
+    if [ -d "$drafts" ] && ls -a "$drafts" >/dev/null 2>&1; then
+        for journal in "$drafts"/* "$drafts"/.[!.]* "$drafts"/..?*; do
+            [ -e "$journal" ] || [ -L "$journal" ] || continue
+            case "${journal##*/}" in
+                *.[jJ][sS][oO][nN]|.[tT][mM][pP]*) ;;
+                *) continue ;;
+            esac
+            for known do
+                [ "$known" = "reported:$journal" ] && continue 2
+            done
+            # A new symlink's target was not protected by the purge.
+            [ -L "$journal" ] && unresolved=1
+            if [ $((${#late} + ${#journal})) -lt 4000 ]; then
+                late="$late
+$journal"
+            else
+                omitted=$((omitted + 1))
+            fi
+        done
+    elif [ -e "$drafts" ] || [ -L "$drafts" ]; then
+        unresolved=1
+    fi
+    if [ -n "$late" ] || [ "$omitted" -gt 0 ]; then
+        resolved=$(cd -P "$drafts" && pwd -P) || unresolved=1
+        set -- "$@" "$resolved"
+        notice="More recovery journals were found after Okilum quit. They were kept in $drafts:
+$late"
+        [ "$omitted" -eq 0 ] || notice="$notice
+…and $omitted more in the same folder."
+    fi
+fi
+if [ -n "$unresolved" ]; then
+    notice="${notice:+$notice
+
+}Automatic cleanup stopped because recovery journal paths could not be verified in $drafts."
+fi
+if [ -n "$notice" ]; then
+    alert_late_drafts() {
+        osascript -e 'on run argv' \
+            -e 'display alert (item 1 of argv) message (item 2 of argv) as warning' \
+            -e 'end run' 'Some unsaved drafts were kept' "$notice" || :
+    }
+    trap alert_late_drafts EXIT
+fi
+[ -z "$unresolved" ] || exit 0
 # Only a real Okilum bundle names what to clean: no bundle, no guess.
 case "$app" in *.app) ;; *) exit 0 ;; esac
 id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null) || exit 0
@@ -1865,8 +1914,7 @@ defaults delete "$id" >/dev/null 2>&1
 # nothing else is in it.
 if [ -n "$state" ]; then
     rm -f "$state/reader-diagnostic.log" "$state/reader-diagnostic.log.previous"
-    # The drafts folder the purge left for the editors that ran until quit;
-    # a journal one wrote after the purge keeps it (#3307).
+    # Only an empty drafts folder is removed.
     rmdir "$state/editor-drafts" 2>/dev/null
     rmdir "$state" 2>/dev/null
 fi
@@ -1878,9 +1926,14 @@ for target in "$lib/Preferences/$id.plist" "$lib/Saved Application State/$id.sav
     # resolved drafts folder, a linked journal's target; #3307): never remove
     # a folder that contains one. APFS compares names without case.
     held=
+    parent=$(cd -P "${target%/*}" 2>/dev/null && pwd -P)
     for kept in "$state" "$@"; do
         if [ -n "$kept" ] && [ -e "$kept" ]; then
-            case "$(lower "$kept")/" in "$(lower "$target")"/*) held=1 ;; esac
+            kept=$(lower "$kept")
+            case "$kept/" in "$(lower "$target")"/*) held=1 ;; esac
+            if [ -n "$parent" ]; then
+                case "$kept/" in "$(lower "$parent/${target##*/}")"/*) held=1 ;; esac
+            fi
         fi
     done
     [ -n "$held" ] && continue
@@ -2064,6 +2117,11 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                         .arg(std::process::id().to_string())
                         .arg(state.as_deref().unwrap_or(Path::new("")))
                         .args(&report.drafts_left)
+                        .args(report.kept_drafts.iter().map(|draft| {
+                            let mut reported = std::ffi::OsString::from("reported:");
+                            reported.push(&draft.source);
+                            reported
+                        }))
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -3419,6 +3477,96 @@ mod tests {
             "linked draft"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "linked journal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_cleanup_names_journals_written_after_settlement() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::process::{Command, Stdio};
+
+        let fixture = DraftFixture::new();
+        let real_home = fixture.base.join("real home");
+        let home = fixture.base.join("home");
+        let cache = real_home.join("Library/Caches/com.befeast.okilum");
+        let drafts = fixture.state.join("editor-drafts");
+        std::fs::create_dir_all(&cache).unwrap();
+        symlink(&real_home, &home).unwrap();
+        std::fs::rename(&drafts, cache.join("journals")).unwrap();
+        symlink(cache.join("journals"), &drafts).unwrap();
+        let known = drafts.join("already-reported.json");
+        write(&known, "unreadable draft");
+        let plan = Plan::remove_all(std::slice::from_ref(&fixture.state)).leaving_drafts_folder();
+        let report = purge_planned(
+            &plan,
+            Some(&fixture.state),
+            &fixture.base.join("tmp"),
+            &fixture.documents,
+        );
+        assert_eq!(report.kept_drafts.len(), 1, "{report:?}");
+        assert_eq!(report.kept_drafts[0].source, known);
+        assert_eq!(report.exported_drafts.len(), 1, "{report:?}");
+
+        let bin = fixture.base.join("bin");
+        for (name, script) in [
+            (
+                "defaults",
+                "if [ \"$1\" = read ]; then echo com.befeast.okilum; fi",
+            ),
+            ("osascript", "printf '%s\\n' \"$@\" > \"$HOME/alert\""),
+        ] {
+            let command = bin.join(name);
+            write(&command, &format!("#!/bin/sh\n{script}\n"));
+            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let app = fixture.base.join("Applications/Okilum.app");
+        write(&app.join("Contents/Info.plist"), "plist");
+        write(&drafts.join("ignore.lock"), "bookkeeping");
+        let journal = drafts.join("late draft.JSON");
+        let interrupted = drafts.join(".tmpLate");
+        let mut editor = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r start; printf latest > \"$1\"; printf interrupted > \"$2\"",
+                "editor",
+            ])
+            .arg(&journal)
+            .arg(&interrupted)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut cleanup = Command::new("/bin/sh")
+            .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
+            .arg(&app)
+            .arg(editor.id().to_string())
+            .arg(&fixture.state)
+            .args(&report.drafts_left)
+            .arg(format!("reported:{}", known.display()))
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .spawn()
+            .unwrap();
+        assert!(!journal.exists());
+        writeln!(editor.stdin.take().unwrap(), "quit").unwrap();
+        assert!(editor.wait().unwrap().success());
+        assert!(cleanup.wait().unwrap().success());
+        assert!(!app.exists(), "ordinary bundle cleanup still runs");
+        let alert = std::fs::read_to_string(home.join("alert"))
+            .expect("post-quit cleanup must name the journals the purge did not see");
+        assert!(alert.contains(&journal.display().to_string()), "{alert}");
+        assert!(
+            alert.contains(&interrupted.display().to_string()),
+            "{alert}"
+        );
+        assert!(!alert.contains("ignore.lock"), "{alert}");
+        assert!(!alert.contains("already-reported.json"), "{alert}");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "latest");
+        assert_eq!(
+            std::fs::read_to_string(&interrupted).unwrap(),
+            "interrupted"
+        );
+        assert_eq!(std::fs::read_to_string(&known).unwrap(), "unreadable draft");
     }
 
     /// Records what `windows_hook` asks of the machine, in order.
