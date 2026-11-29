@@ -226,6 +226,7 @@ fn installed_runtime(path: &Path) -> Result<()> {
 struct RuntimePlan {
     update: RuntimeUpdate,
     package_hash: String,
+    identity: DaemonIdentity,
     connection: Vec<u8>,
     config: Vec<u8>,
     certificate: Vec<u8>,
@@ -266,6 +267,7 @@ fn plan_runtime_update(
     Ok(RuntimePlan {
         update,
         package_hash,
+        identity: pin.identity,
         connection,
         config,
         certificate,
@@ -331,7 +333,7 @@ fn publish_runtime_update(
 /// `config.xml` are not rewritten.
 #[allow(
     clippy::too_many_arguments,
-    reason = "package, verification and service adapters for isolated native verification"
+    reason = "package, verification, readiness and service adapters for isolated native verification"
 )]
 fn reconcile_with<S: UserServices>(
     state: &Path,
@@ -341,6 +343,7 @@ fn reconcile_with<S: UserServices>(
     verify: impl Fn(&Path) -> Result<()>,
     services: S,
     launcher: Option<PathBuf>,
+    mut ready: impl FnMut(&DaemonIdentity) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         state.is_absolute() && units.is_absolute(),
@@ -371,6 +374,10 @@ fn reconcile_with<S: UserServices>(
     }
     check()?;
     lifecycle.reconcile()?;
+    if enabled {
+        wait_for_rest(&check, || ready(&plan.identity))?;
+        check()?;
+    }
     Ok(())
 }
 
@@ -402,6 +409,10 @@ pub fn reconcile(
         verify_runtime,
         Systemd,
         None,
+        |identity| {
+            identity.connect()?.config()?;
+            Ok(())
+        },
     )
 }
 
@@ -790,6 +801,14 @@ mod tests {
     }
 
     fn enroll(root: &Path, runtime_bytes: &[u8]) -> Result<Enrolled> {
+        enroll_at(root, runtime_bytes, "127.0.0.1:9".parse()?)
+    }
+
+    fn enroll_at(
+        root: &Path,
+        runtime_bytes: &[u8],
+        rest_address: std::net::SocketAddr,
+    ) -> Result<Enrolled> {
         let state = root.join("managed");
         let home = state.join("prepared/syncthing");
         let units = root.join("units");
@@ -799,10 +818,13 @@ mod tests {
         private_dir(&units)?;
         let runtime = state.join("syncthing");
         executable_bytes(&runtime, runtime_bytes)?;
-        let config_bytes = br#"<configuration><gui tls="false"><address>127.0.0.1:9</address><apikey>fixture-key</apikey></gui></configuration>"#;
+        let config_bytes = format!(
+            r#"<configuration><gui tls="false"><address>{rest_address}</address><apikey>fixture-key</apikey></gui></configuration>"#
+        )
+        .into_bytes();
         let certificate = b"cert-material";
         let key = b"key-material";
-        private::write(&home.join("config.xml"), config_bytes)?;
+        private::write(&home.join("config.xml"), &config_bytes)?;
         private::write(&home.join("cert.pem"), certificate)?;
         private::write(&home.join("key.pem"), key)?;
         let config = home.join("config.xml").canonicalize()?;
@@ -810,7 +832,7 @@ mod tests {
         let device_id = ["AAAAAAA"; 8].join("-");
         let request = Preparation {
             executable: runtime.clone(),
-            rest_address: "127.0.0.1:9".parse()?,
+            rest_address,
             listen_address: "127.0.0.1:10".parse()?,
         };
         let connection = serde_json::to_vec(&request)?;
@@ -840,7 +862,7 @@ mod tests {
             state,
             units,
             connection,
-            config: config_bytes.to_vec(),
+            config: config_bytes,
             certificate: certificate.to_vec(),
             key: key.to_vec(),
             device_id,
@@ -901,6 +923,7 @@ mod tests {
             accepts_bytes(b"next-runtime"),
             &services,
             Some(launcher.clone()),
+            |_| Ok(()),
         )?;
         assert_eq!(fs::read(enrolled.state.join("syncthing"))?, b"next-runtime");
         preserved(&enrolled)?;
@@ -937,6 +960,7 @@ mod tests {
             accepts_bytes(b"next-runtime"),
             &services,
             Some(launcher),
+            |_| Ok(()),
         )?;
         assert_eq!(
             stops(&services),
@@ -968,6 +992,7 @@ mod tests {
             accepts_bytes(b"next-runtime"),
             &services,
             Some(launcher.clone()),
+            |_| Ok(()),
         )
         .unwrap_err();
         let link_message = format!("{link_error:#}");
@@ -989,6 +1014,7 @@ mod tests {
             accepts_bytes(b"next-runtime"),
             &services,
             Some(launcher.clone()),
+            |_| Ok(()),
         )
         .unwrap_err();
         let foreign_message = format!("{foreign_error:#}");
@@ -1011,6 +1037,7 @@ mod tests {
             accepts_bytes(b"next-runtime"),
             &services,
             Some(launcher),
+            |_| Ok(()),
         )
         .unwrap_err();
         assert!(
@@ -1020,6 +1047,193 @@ mod tests {
         assert_eq!(fs::read(&runtime)?, b"previous-runtime");
         assert!(services.calls.borrow().is_empty());
         preserved(&enrolled)?;
+        Ok(())
+    }
+
+    struct RestFixture {
+        address: std::net::SocketAddr,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+    impl RestFixture {
+        fn start(device_id: &str, api_key: &str, version: &str) -> Result<Self> {
+            use std::io::{BufRead, BufReader};
+            use std::sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            listener.set_nonblocking(true)?;
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = hits.clone();
+            let stop_bg = stop.clone();
+            let device_id = device_id.to_owned();
+            let api_key = api_key.to_owned();
+            let version = version.to_owned();
+            let server = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("fixture accept failed: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request = line.trim().to_string();
+                    let mut authenticated = false;
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("x-api-key") {
+                                authenticated = value.trim() == api_key;
+                            }
+                        }
+                    }
+                    assert!(authenticated, "REST request omitted authentication");
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let payload = match request.as_str() {
+                        "GET /rest/system/status HTTP/1.1" => {
+                            serde_json::json!({"myID": device_id}).to_string()
+                        }
+                        "GET /rest/system/version HTTP/1.1" => {
+                            serde_json::json!({"version": version}).to_string()
+                        }
+                        "GET /rest/config HTTP/1.1" => {
+                            serde_json::json!({"folders": []}).to_string()
+                        }
+                        _ => panic!("unexpected REST call: {request}"),
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .unwrap();
+                }
+            });
+            Ok(Self {
+                address,
+                hits,
+                stop,
+                server: Some(server),
+            })
+        }
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Drop for RestFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(server) = self.server.take() {
+                let result = server.join();
+                if !std::thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue3323_reconcile_waits_for_rest_when_enabled() -> Result<()> {
+        let _access = okilum_sync::NetworkAccess::new(true).enter();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let rest = RestFixture::start(&["AAAAAAA"; 8].join("-"), "fixture-key", "v2.1.6")?;
+        let enrolled = enroll_at(&root, b"previous-runtime", rest.address)?;
+        let packaged = root.join("packaged-new");
+        executable_bytes(&packaged, b"next-runtime")?;
+        let launcher = PathBuf::from("/bin/false").canonicalize()?;
+        let services = FakeServices::default();
+        let mut attempts = 0usize;
+        reconcile_with(
+            &enrolled.state,
+            &enrolled.units,
+            || Ok(()),
+            || Ok(packaged.clone()),
+            accepts_bytes(b"next-runtime"),
+            &services,
+            Some(launcher.clone()),
+            |identity| {
+                assert!(
+                    services.active.get(),
+                    "REST readiness wait must run after lifecycle.reconcile()"
+                );
+                attempts += 1;
+                if attempts < 3 {
+                    anyhow::bail!("Syncthing REST unavailable");
+                }
+                identity.connect()?.config()?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(attempts, 3, "reconcile must retry transient REST startup");
+        assert!(
+            rest.hits() >= 3,
+            "reconcile must verify authenticated REST readiness when enabled"
+        );
+        preserved(&enrolled)?;
+
+        let mut incompatible_attempts = 0usize;
+        let error = reconcile_with(
+            &enrolled.state,
+            &enrolled.units,
+            || Ok(()),
+            || Ok(packaged.clone()),
+            accepts_bytes(b"next-runtime"),
+            &services,
+            Some(launcher.clone()),
+            |_| {
+                incompatible_attempts += 1;
+                anyhow::bail!("unsupported Syncthing version")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            incompatible_attempts, 1,
+            "incompatible REST version must not retry"
+        );
+        assert!(format!("{error:#}").contains("unsupported Syncthing version"));
+
+        Lifecycle::new(
+            enrolled.state.join("service"),
+            enrolled.units.clone(),
+            &services,
+        )
+        .disable()?;
+        let mut disabled_attempts = 0usize;
+        reconcile_with(
+            &enrolled.state,
+            &enrolled.units,
+            || Ok(()),
+            || Ok(packaged.clone()),
+            accepts_bytes(b"next-runtime"),
+            &services,
+            Some(launcher),
+            |_| {
+                disabled_attempts += 1;
+                anyhow::bail!("must not wait when disabled")
+            },
+        )?;
+        assert_eq!(
+            disabled_attempts, 0,
+            "disabled lifecycle must skip REST wait"
+        );
         Ok(())
     }
 }

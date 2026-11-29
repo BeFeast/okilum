@@ -202,12 +202,14 @@ fn managed_preparation(state: &Path) -> Result<Prepared> {
 pub(crate) struct ManagedBinaryPin {
     pub executable: PathBuf,
     pub binary_hash: String,
+    pub identity: DaemonIdentity,
 }
 pub(crate) fn managed_binary_pin(state: &Path) -> Result<ManagedBinaryPin> {
     let saved = load_prepared(state)?;
     Ok(ManagedBinaryPin {
         executable: saved.request.executable,
         binary_hash: saved.binary_hash,
+        identity: saved.identity,
     })
 }
 /// Record a verified package hash. Device identity, endpoints, `config.xml`,
