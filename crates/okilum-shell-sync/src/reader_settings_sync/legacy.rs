@@ -1,5 +1,9 @@
 //! Read-only compatibility boundary for the pre-direct Linux desktop setup.
-use std::{io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
 pub(super) const MESSAGE: &str = "An older Sync connection is saved on this computer. Your files and connection settings have been kept. This version cannot finish or manage that connection. Existing syncing can continue while Syncthing is running. If notes are not arriving, check this connection in Syncthing on both computers before setting up a new connection.";
 
@@ -52,6 +56,30 @@ pub(super) fn check(direct_state: &Path) -> anyhow::Result<()> {
     Err(PreviousConnection.into())
 }
 
+fn write_and_replace_setup(parent_dir: &Path, target: &Path, encoded: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let temporary = parent_dir.join(format!(".setup-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    let publish = (|| -> anyhow::Result<()> {
+        file.write_all(encoded)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, target)?;
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    std::fs::File::open(parent_dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Confirmed migration retires the saved setup so a new connection can be
 /// created. Notes, the old configuration, and the enrollment journal stay.
 /// Unconfirmed calls and unreadable records change nothing.
@@ -63,15 +91,21 @@ pub(super) fn migrate(direct_state: &Path, confirmed: bool) -> anyhow::Result<()
         anyhow::bail!("Sync state parent unavailable");
     };
     let setup = parent.join("setup.json");
-    let metadata = match std::fs::symlink_metadata(&setup) {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&setup)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
-        _ => return Err(PreviousConnection.into()),
+        Err(_) => return Err(PreviousConnection.into()),
     };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(PreviousConnection.into());
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(&setup)?
-        .take(65537)
-        .read_to_end(&mut bytes)?;
+    file.take(65537).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= 65536, "oversized setup");
     let record: SavedSetup = match serde_json::from_slice(&bytes) {
         Ok(record) => record,
@@ -80,25 +114,13 @@ pub(super) fn migrate(direct_state: &Path, confirmed: bool) -> anyhow::Result<()
     if record.retired {
         return Ok(());
     }
-    let _ = metadata;
     let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
     value["retired"] = serde_json::Value::Bool(true);
     let parent_dir = setup
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Sync state parent unavailable"))?;
-    let temporary = parent_dir.join(format!(".setup-{}.tmp", uuid::Uuid::new_v4()));
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(&value)?)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temporary, &setup)?;
-    std::fs::File::open(parent_dir)?.sync_all()?;
+    let encoded = serde_json::to_vec(&value)?;
+    write_and_replace_setup(parent_dir, &setup, &encoded)?;
     Ok(())
 }
 
@@ -336,6 +358,55 @@ mod tests {
         assert_eq!(user_error(&migrate(&direct, true).unwrap_err()), MESSAGE);
         assert_eq!(fs::read_link(&setup)?, link);
         assert!(!direct.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn issue3323_legacy_migration_nofollow_and_temp_cleanup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("sync");
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
+        let config = root.path().join("config.xml");
+        fs::write(&config, b"existing Syncthing configuration")?;
+        let target_setup = root.path().join("target_setup.json");
+        let setup_bytes = serde_json::to_vec(&serde_json::json!({
+            "setup": Setup {
+                origin: "https://not-contacted.invalid".into(),
+                name: "Old computer".into(),
+                destination: root.path().to_owned(),
+                selection: Selection::Reuse(DaemonIdentity {
+                    config_file: config,
+                    device_id: ["AAAAAAA"; 8].join("-"),
+                    certificate_hash: "fixture".into(),
+                }),
+            },
+            "generation": uuid::Uuid::new_v4(),
+            "retired": false
+        }))?;
+        fs::write(&target_setup, &setup_bytes)?;
+        let setup = state.join("setup.json");
+        std::os::unix::fs::symlink(&target_setup, &setup)?;
+        let direct = state.join("direct");
+        let error = migrate(&direct, true).unwrap_err();
+        assert_eq!(user_error(&error), MESSAGE);
+        assert!(fs::symlink_metadata(&setup)?.file_type().is_symlink());
+        assert_eq!(fs::read(&target_setup)?, setup_bytes);
+
+        let blocked = state.join("blocked");
+        fs::create_dir(&blocked)?;
+        fs::write(blocked.join("keep"), b"non-empty")?;
+        assert!(
+            write_and_replace_setup(&state, &blocked, b"{}").is_err(),
+            "replacing a non-empty directory must fail"
+        );
+        for entry in fs::read_dir(&state)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !(name.starts_with(".setup-") && name.ends_with(".tmp")),
+                "failed write/rename must not leave temp file {name}"
+            );
+        }
         Ok(())
     }
 }
