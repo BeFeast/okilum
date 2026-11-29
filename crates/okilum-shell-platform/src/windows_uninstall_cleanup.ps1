@@ -1,18 +1,29 @@
 # Okilum uninstall, the part that must wait for Velopack's Update.exe to exit (#974).
 # app_footprint::uninstall prepends $Root (the install root), $Local (%LOCALAPPDATA%)
 # $Drafts (Okilum's editor drafts folder, one spelling per line, #3307; empty: none),
-# $Remove (remove Okilum's records) and $Notify (list the drafts that stay).
+# $Remove (remove Okilum's records), $Notify (list the drafts that stay),
+# and $SyncWarning (empty when no Sync warning is needed).
 #
 # Velopack appends to its per-app log after the hook, and Explorer records the
 # shortcuts and executables while they are removed, so this runs once Update.exe
 # is gone. An interactive uninstall waits on its "complete" dialog; give it an hour.
+$prefix = $Root.TrimEnd('\') + '\'
 for ($i = 0; $i -lt 3600; $i++) {
-    if (-not (Get-Process Update -EA SilentlyContinue | Where-Object { $_.Path -like "$Root\*" })) { break }
+    if (-not (Get-Process Update -EA SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })) { break }
     Start-Sleep 1
 }
 Start-Sleep 2
 
+if ($SyncWarning) {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show($SyncWarning, 'Okilum: Sync status unverified', 'OK', 'Warning')
+}
+
 if ($Remove) {
+    $dumps = Join-Path $Local 'CrashDumps'
+    Get-ChildItem -LiteralPath $dumps -Filter 'okilum.exe.*' -File -Force -EA SilentlyContinue |
+        Remove-Item -Force -EA SilentlyContinue
+
     $folder = Join-Path $Local 'velopack'
     Remove-Item -LiteralPath (Join-Path $folder 'velopack_BeFeast.Okilum.log') -Force -EA SilentlyContinue
     if (-not (Get-ChildItem -LiteralPath $folder -Force -EA SilentlyContinue)) {
@@ -25,7 +36,7 @@ if ($Remove) {
     $ids = @('velopack.BeFeast.Okilum', 'com.befeast.okilum')
     function Test-Ours([string]$name) {
         # Paths may be spelled with a known-folder GUID instead of %LOCALAPPDATA%.
-        $name -like "$Root\*" -or $name -like '*\BeFeast.Okilum\*' -or $ids -contains $name -or
+        $name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or $name -like '*\BeFeast.Okilum\*' -or $ids -contains $name -or
             $name -like 'BeFeast.Okilum.*' -or $name -like '*_okilum'
     }
     function Remove-Values([string]$key, [scriptblock]$decode = { param($n) $n }) {
