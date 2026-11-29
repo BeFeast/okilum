@@ -1839,14 +1839,14 @@ impl Reader {
             };
             // The list scrolls without a scrollbar: say how many rows it holds,
             // so a match below the fold is not taken for a missing note (#3350).
-            // Names mode counts the Files section only; other sections are short.
+            // Names mode counts file rows only, never commands or projects.
             let (count, noun) = if full_text {
                 (self.quick_open.rows.len(), ("match", "matches"))
             } else {
                 let files = self
                     .palette_items()
                     .iter()
-                    .filter(|(section, _)| *section == PaletteSection::Files)
+                    .filter(|(_, item)| matches!(item, PaletteItem::File(_)))
                     .count();
                 (files, ("file", "files"))
             };

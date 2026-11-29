@@ -1284,8 +1284,16 @@ impl Searcher {
         let ranked = self.with_phrase_preference(parsed.box_clone(), query);
         let filtered = scoped(ranked);
         // Collect past the cut, so a newer note of comparable relevance can
-        // move into the first `limit` rows before they are cut (#3350).
-        let pool = limit.saturating_add(limit.min(RECENCY_POOL));
+        // move into the first `limit` rows before they are cut (#3350). Only
+        // interactive result lists re-rank; a caller asking for every match
+        // (views pass the whole inventory) keeps the engine order and cost.
+        // Equal scores beyond the extra pool stay in engine order.
+        let rerank = limit <= RERANK_MAX;
+        let pool = if rerank {
+            limit.saturating_add(limit.min(RECENCY_POOL))
+        } else {
+            limit
+        };
         let mut top = searcher.search(&filtered, &TopDocs::with_limit(pool).order_by_score())?;
         if top.is_empty() {
             // Nothing exact: allow one typo. The exact query is still what the
@@ -1296,29 +1304,35 @@ impl Searcher {
                     searcher.search(&scoped(fuzzy), &TopDocs::with_limit(pool).order_by_score())?;
             }
         }
-        let mut top = top
-            .into_iter()
-            .map(|(score, addr)| {
-                let retrieved: TantivyDocument = searcher.doc(addr)?;
-                Ok((score, retrieved))
-            })
-            .collect::<Result<Vec<_>>>()?;
         let path_of = |doc: &TantivyDocument| -> String {
             doc.get_first(self.f.path_id)
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string()
         };
-        // Within one band of comparable relevance a dated note's newer version
-        // lists first; otherwise the engine order stands (stable sort).
-        top.sort_by_cached_key(|(score, doc)| {
-            let path = path_of(doc);
-            (
-                std::cmp::Reverse(relevance_band(*score)),
-                std::cmp::Reverse(crate::quick_open::name_date(&path).map(str::to_owned)),
-            )
-        });
-        top.truncate(limit);
+        if rerank {
+            // Keep only each candidate's date, never its body, while sorting.
+            let mut dated = top
+                .into_iter()
+                .map(|(score, addr)| {
+                    let doc: TantivyDocument = searcher.doc(addr)?;
+                    let date = crate::quick_open::name_date(&path_of(&doc)).map(str::to_owned);
+                    Ok((score, addr, date))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Within one band of comparable relevance a dated note's newer
+            // version lists first; otherwise the engine order stands.
+            dated.sort_by(|a, b| {
+                relevance_band(b.0)
+                    .cmp(&relevance_band(a.0))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+            top = dated
+                .into_iter()
+                .map(|(score, addr, _)| (score, addr))
+                .collect();
+            top.truncate(limit);
+        }
         let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
         snippets.set_max_num_chars(180);
         // Lowercased query words, for locating the snippet window. Stemming
@@ -1333,7 +1347,8 @@ impl Searcher {
             .filter(|w| w.len() >= 2 && !w.contains(':'))
             .collect();
         let mut hits = Vec::new();
-        for (score, retrieved) in top {
+        for (score, addr) in top {
+            let retrieved: TantivyDocument = searcher.doc(addr)?;
             let path = path_of(&retrieved);
             let title = retrieved
                 .get_first(self.f.title)
@@ -1373,6 +1388,9 @@ impl Searcher {
 
 /// Extra hits collected beyond a caller's limit for the recency re-rank.
 const RECENCY_POOL: usize = 100;
+
+/// Largest limit that is re-ranked by recency: result lists people scroll.
+const RERANK_MAX: usize = 500;
 
 /// Scores within about 15% of each other share a band (#3350): the engine's
 /// differences there are length normalisation, not what a reader calls more
