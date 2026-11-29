@@ -255,3 +255,85 @@ fn lock_wait_probe_stops_when_worker_panics() -> Result<()> {
     );
     Ok(())
 }
+
+/// Real, idle scopes as a registration of this build creates them (lock
+/// files, Open state, the retirement marker), whose folders were then deleted.
+/// Written without the registry scan, so filling stays linear.
+fn fill_deleted(account: &Path, folders: &Path, count: usize) -> Result<()> {
+    let parent = identity(folders)?;
+    for index in 0..count {
+        let root = folders.join(format!("deleted-{index}"));
+        fs::create_dir(&root)?;
+        let directory = account.join(key(&root));
+        private_dir(&directory)?;
+        for name in ["admission.lock", "writers.lock", "owner.lock"] {
+            file(&directory.join(name), true)?;
+        }
+        let binding = Binding {
+            schema: BINDING_SCHEMA,
+            root: root.clone(),
+            root_identity: identity(&root)?,
+            epoch: uuid::Uuid::new_v4().to_string(),
+            directory: identity(&directory)?,
+            admission: identity(&directory.join("admission.lock"))?,
+            writers: identity(&directory.join("writers.lock"))?,
+            owner: identity(&directory.join("owner.lock"))?,
+        };
+        let state = Snapshot {
+            epoch: binding.epoch.clone(),
+            revision: 0,
+            operation_id: None,
+            phase: Phase::Open,
+        };
+        fs::write(directory.join("state.json"), serde_json::to_vec(&state)?)?;
+        // Inert before #3272; the marker a registration writes after it.
+        fs::write(
+            directory.join("retirable"),
+            serde_json::to_vec(&serde_json::json!({ "parent": parent }))?,
+        )?;
+        fs::write(
+            account.join(format!("{}.json", key(&root))),
+            serde_json::to_vec(&binding)?,
+        )?;
+        fs::remove_dir(&root)?;
+    }
+    Ok(())
+}
+
+/// First opens of new folders in an account full of scopes whose folders
+/// were deleted: the cost per open and the scanned records left after it.
+#[test]
+#[ignore = "measurement; run explicitly with --ignored --nocapture"]
+fn account_scale_deleted_folders() -> Result<()> {
+    let size: usize = std::env::var("ACCOUNT_SCALE_DELETED")
+        .ok()
+        .map_or(10_000, |size| size.parse().expect("record count"));
+    let temp = tempfile::tempdir()?;
+    let account = temp.path().join("account");
+    let folders = temp.path().join("folders");
+    fs::create_dir(&folders)?;
+    private_dir(&account)?;
+    fill_deleted(&account, &folders, size)?;
+    let records = || -> Result<usize> {
+        Ok(fs::read_dir(&account)?
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json"))
+            })
+            .count())
+    };
+    println!("{size} scopes of deleted folders");
+    println!("open # | first open of a new folder | scanned records after");
+    let report = [1, 2, 5, 10, 20, 40, 60, 80];
+    for open in 1..=*report.last().unwrap() {
+        let root = temp.path().join(format!("new-{open}"));
+        fs::create_dir(&root)?;
+        let start = Instant::now();
+        Authority::open_in(&account, &root)?;
+        let elapsed = start.elapsed();
+        if report.contains(&open) {
+            println!("{open:>6} | {:>10.2} ms | {:>7}", ms(elapsed), records()?);
+        }
+    }
+    Ok(())
+}

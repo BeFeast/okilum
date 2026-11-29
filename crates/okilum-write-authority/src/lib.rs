@@ -48,6 +48,9 @@ mod migration;
 mod registry_reads;
 #[cfg(test)]
 mod registry_reads_tests;
+mod retire;
+#[cfg(test)]
+mod retire_tests;
 #[cfg(any(test, feature = "test-isolation"))]
 pub mod test_isolation;
 pub mod vault_descriptor;
@@ -326,7 +329,7 @@ impl DurableBinding {
             directory: self.account.join(key(&self.binding.root)),
             binding: self.binding.clone(),
         };
-        let mut authority = start.enclosing()?.unwrap_or(start);
+        let mut authority = start.enclosing()?.unwrap_or_else(|| start.clone());
         loop {
             let admission = file(&authority.directory.join("admission.lock"), false)?;
             admission
@@ -338,6 +341,10 @@ impl DurableBinding {
                 continue;
             }
             authority.validate_binding()?;
+            if authority.binding_path != start.binding_path {
+                start.own_record_current()?;
+            }
+            retire::pin(&authority.directory)?;
             let s = authority.state()?;
             ensure!(
                 s.phase == Phase::Open,
@@ -376,6 +383,8 @@ impl DurableBinding {
 impl Authority {
     pub fn durable_binding(&self) -> Result<DurableBinding> {
         let (authority, _lock) = self.locked()?;
+        // A durable reference outlives this process: never retire its scope.
+        retire::pin(&authority.directory)?;
         Ok(DurableBinding {
             account: authority.account,
             binding: authority.binding,
@@ -450,10 +459,25 @@ impl Authority {
         if let Some(a) = Self::existing(&account, &root)? {
             return Ok(a);
         }
-        let _enclosed = match Self::scan_registry(&account, &root, &reads)? {
+        // A retired scope at the root or an ancestor keeps its path's identity
+        // fence; the same folder back registers that outermost path (#3272).
+        let root = retire::revive(&account, &root)?.unwrap_or(root);
+        retire::check_children(&account, &root)?;
+        let mut names = Vec::new();
+        let _enclosed = match Self::scan_registry(&account, &root, &reads, &mut names)? {
             Scan::Existing(a) => return Ok(*a),
             Scan::Enclosed(enclosed) => enclosed,
         };
+        retire::sweep(&account, &names);
+        retire::prepare_mint(&account, &root)?;
+        let authority = Self::mint(&account, root)?;
+        retire::forget(&account, authority.root());
+        Ok(authority)
+    }
+    /// Create the scope for `root` under `registry.lock`, after every registry
+    /// check passed for it.
+    fn mint(account: &Path, root: PathBuf) -> Result<Self> {
+        let account = account.to_owned();
         let directory = account.join(key(&root));
         // No binding was published, so no caller can have acquired this scope.
         // Resume interrupted initialization under registry.lock, preserving any
@@ -473,6 +497,9 @@ impl Authority {
         for name in ["admission.lock", "writers.lock", "owner.lock"] {
             file(&directory.join(name), true)?.sync_all()?;
         }
+        // Before the binding is published: only a scope registered with this
+        // marker can ever be retired (retire.rs).
+        retire::write_marker(&directory, &root)?;
         let binding = Binding {
             schema: BINDING_SCHEMA,
             root: root.clone(),
@@ -511,6 +538,7 @@ impl Authority {
         account: &Path,
         root: &Path,
         reads: &registry_reads::HoldReads,
+        names: &mut Vec<std::ffi::OsString>,
     ) -> Result<Scan> {
         let account = account.to_owned();
         // Promote idle quick-file scopes under the registry lock. Keep their
@@ -520,6 +548,7 @@ impl Authority {
         for entry in fs::read_dir(&account)? {
             let entry = entry?;
             let p = entry.path();
+            names.push(entry.file_name());
             if p.extension().is_some_and(|e| e == "json") {
                 let name = entry.file_name();
                 // Read by the migration scan in this same registry.lock hold,
@@ -660,6 +689,14 @@ impl Authority {
             .lock()
             .context("Cannot serialize vault authority registration")?;
         let binding_path = account.join(format!("{}.json", key(&bound)));
+        if !binding_path.try_exists()? && retire::tombstone(&account, &bound).try_exists()? {
+            // A retired scope (#3272): the user re-attaches the folder now at
+            // its path. Nothing fences it any more; register it fresh.
+            plain_folder(&bound)?;
+            retire::reattach(&account, &bound)?;
+            drop(registry);
+            return Self::open_in(&account, root);
+        }
         let binding: Binding = read(&binding_path)?;
         ensure!(
             binding.root == bound,
@@ -784,6 +821,16 @@ impl Authority {
         );
         Ok(())
     }
+    /// A handle admitted through another scope (an enclosing one, or an
+    /// inherited lease) still names its own registered record: a retired or
+    /// replaced scope's handle never writes through another scope (#3272).
+    fn own_record_current(&self) -> Result<()> {
+        ensure!(
+            read::<Binding>(&self.binding_path).is_ok_and(|current| current == self.binding),
+            "Writer authority replaced; stale authority refused"
+        );
+        Ok(())
+    }
     // Read the outermost published scope without validating each candidate.
     // The selected scope is validated exactly once, under its admission lock.
     fn enclosing(&self) -> Result<Option<Self>> {
@@ -824,6 +871,9 @@ impl Authority {
                 continue;
             }
             authority.validate()?;
+            if authority.binding_path != self.binding_path {
+                self.own_record_current()?;
+            }
             return Ok((authority, f));
         }
     }
@@ -869,6 +919,9 @@ impl Authority {
                 .cloned()
         }) {
             lease.validate()?;
+            if lease.0.authority.binding != self.binding {
+                self.own_record_current()?;
+            }
             return Ok(WriterLease(lease.0, Some(target)));
         }
         let (authority, _l) = self.locked()?;

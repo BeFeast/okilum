@@ -51,7 +51,7 @@ fn decision(account: &Path, root: &Path, reuse: bool) -> String {
     if !reuse {
         reads = HoldReads::default();
     }
-    match Authority::scan_registry(account, root, &reads) {
+    match Authority::scan_registry(account, root, &reads, &mut Vec::new()) {
         Ok(Scan::Existing(a)) => {
             format!("existing {} {:?}", a.binding_path.display(), a.binding)
         }
