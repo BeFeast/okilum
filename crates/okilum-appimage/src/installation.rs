@@ -300,37 +300,107 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     Ok(image)
 }
 
-pub fn remove(home: &Path) -> Result<()> {
+/// Locks and ownership proof taken before uninstall deletes anything else.
+struct UninstallGuard {
+    image: PathBuf,
+    _install: fs::File,
+    _update: fs::File,
+}
+
+/// AppImage uninstall that has already checked the install lock, the update
+/// lock, ownership, and backup hard links. Dropping it releases the locks.
+/// [`PreparedUninstall::finish`] removes the desktop entry and the image.
+pub struct PreparedUninstall {
+    home: PathBuf,
+    guard: Option<UninstallGuard>,
+}
+impl PreparedUninstall {
+    /// Refuse a busy update lock, a backup hard link, or an unowned image
+    /// before any file is removed. A missing image is fine.
+    pub fn prepare(home: &Path) -> Result<Self> {
+        Ok(Self {
+            home: home.to_path_buf(),
+            guard: lock_owned(home)?,
+        })
+    }
+    pub fn finish(self) -> Result<()> {
+        crate::desktop::remove(&self.home)?;
+        if let Some(guard) = self.guard {
+            delete_owned(&self.home, guard)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_owned(image: &Path, command: &Path) -> Result<()> {
+    regular(image)?;
+    owned(image)?;
+    if command.symlink_metadata().is_ok() {
+        ensure!(
+            fs::read_link(command).is_ok_and(|path| path == image),
+            "Refusing to remove unowned okilum command"
+        );
+    }
+    Ok(())
+}
+
+fn open_install_lock(image: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(image.with_file_name(".install-lock"))?)
+}
+
+/// `Ok(None)` when there is no managed image. On `Ok(Some)` the locks are held
+/// and the image is a regular owned file with no backup hard link.
+fn lock_owned(home: &Path) -> Result<Option<UninstallGuard>> {
     let (image, command) = paths(home)?;
-    if image.symlink_metadata().is_ok() {
-        regular(&image)?;
-        owned(&image)?;
-        // Never erase an active update's payload or rollback copy. Use the
-        // same lock order as install (installation, then updater).
-        let install_lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(image.with_file_name(".install-lock"))?;
-        install_lock.lock()?;
-        let _update = crate::update_lock(&image)?;
-        if command.symlink_metadata().is_ok() {
-            ensure!(
-                fs::read_link(&command).is_ok_and(|p| p == image),
-                "Refusing to remove unowned okilum command"
-            );
-            fs::remove_file(&command)?;
-        }
-        for stage in crate::private_stages(image.parent().context("Missing install directory")?)? {
-            fs::remove_dir_all(stage)?;
-        }
-        fs::remove_file(&image)?;
-        fs::remove_file(marker(&image))?;
-        let _ = fs::remove_file(build_record(&image));
-        let _ = fs::remove_file(image.with_file_name(".install-lock"));
-        fs::remove_file(image.with_file_name(".Okilum.AppImage.update-lock"))?;
-        let _ = fs::remove_dir(image.parent().context("Missing install directory")?);
+    if image.symlink_metadata().is_err() {
+        return Ok(None);
+    }
+    validate_owned(&image, &command)?;
+    let install_lock = open_install_lock(&image)?;
+    install_lock.lock()?;
+    let update_lock = crate::update_lock(&image)?;
+    validate_owned(&image, &command)?;
+    Ok(Some(UninstallGuard {
+        image,
+        _install: install_lock,
+        _update: update_lock,
+    }))
+}
+
+fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
+    let (image, command) = paths(home)?;
+    ensure!(
+        image == guard.image,
+        "install path changed during uninstall"
+    );
+    if command.symlink_metadata().is_ok() {
+        ensure!(
+            fs::read_link(&command).is_ok_and(|path| path == image),
+            "Refusing to remove unowned okilum command"
+        );
+        fs::remove_file(&command)?;
+    }
+    for stage in crate::private_stages(image.parent().context("Missing install directory")?)? {
+        fs::remove_dir_all(stage)?;
+    }
+    fs::remove_file(&image)?;
+    fs::remove_file(marker(&image))?;
+    let _ = fs::remove_file(build_record(&image));
+    let _ = fs::remove_file(image.with_file_name(".install-lock"));
+    fs::remove_file(image.with_file_name(".Okilum.AppImage.update-lock"))?;
+    let _ = fs::remove_dir(image.parent().context("Missing install directory")?);
+    drop(guard);
+    Ok(())
+}
+
+pub fn remove(home: &Path) -> Result<()> {
+    if let Some(guard) = lock_owned(home)? {
+        delete_owned(home, guard)?;
     }
     Ok(())
 }
@@ -812,5 +882,68 @@ mod tests {
         // A legacy record without identity is unknown too.
         fs::write(build_record(&image), "7544").unwrap();
         assert_eq!(recorded_build(&image), None);
+    }
+
+    /// #3324: a busy updater or a live backup link must fail before app state,
+    /// the desktop entry, or the command symlink is removed.
+    #[test]
+    fn busy_update_or_backup_link_refuses_before_any_deletion() {
+        for backup_link in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let download = home.path().join("download.AppImage");
+            executable(&download, b"old");
+            let image = install(home.path(), &download, 7547).unwrap();
+            let (desktop, _) = crate::desktop::paths(home.path()).unwrap();
+            let (_, command) = paths(home.path()).unwrap();
+            let marker = home.path().join("app-state");
+            fs::write(&marker, b"state").unwrap();
+            let _lock;
+            if backup_link {
+                let stage = image.parent().unwrap().join(".okilum-update-live");
+                fs::create_dir(&stage).unwrap();
+                fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::hard_link(&image, stage.join("previous.AppImage")).unwrap();
+                _lock = None;
+            } else {
+                _lock = Some(crate::update_lock(&image).unwrap());
+            }
+            let mut purged = false;
+            let outcome = PreparedUninstall::prepare(home.path()).and_then(|prepared| {
+                purged = true;
+                fs::remove_file(&marker)?;
+                prepared.finish()
+            });
+            assert!(outcome.is_err(), "backup_link={backup_link}");
+            assert!(!purged, "purge ran before the refusal");
+            assert!(marker.exists(), "app state deleted");
+            assert!(desktop.exists(), "desktop entry deleted");
+            assert!(command.exists(), "command symlink deleted");
+            assert!(image.exists(), "image deleted");
+            let error = outcome.unwrap_err().to_string();
+            if backup_link {
+                assert!(error.contains("linked"), "{error}");
+            } else {
+                assert!(error.contains("updater"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_holds_the_update_lock_until_finish_removes_the_payload() {
+        let home = tempfile::tempdir().unwrap();
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"old");
+        let image = install(home.path(), &download, 7547).unwrap();
+        let (desktop, icon) = crate::desktop::paths(home.path()).unwrap();
+        let (_, command) = paths(home.path()).unwrap();
+        let prepared = PreparedUninstall::prepare(home.path()).unwrap();
+        assert!(
+            crate::update_lock(&image).is_err(),
+            "uninstall must hold the update lock before deletion"
+        );
+        assert!(desktop.exists() && icon.exists() && command.exists() && image.exists());
+        prepared.finish().unwrap();
+        assert!(!desktop.exists() && !icon.exists() && !command.exists() && !image.exists());
+        assert!(download.exists());
     }
 }
