@@ -16,42 +16,14 @@ fn registry(args: &[&str]) {
 }
 
 pub fn install() {
+    // Same commands as startup repair (#3318). The hook stays the install path.
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let key = format!("HKCU\\Software\\Classes\\{PROG_ID}");
-    registry(&[
-        "add",
-        &key,
-        "/ve",
-        "/t",
-        "REG_SZ",
-        "/d",
-        "Markdown document",
-        "/f",
-    ]);
-    let command = format!("\"{}\" \"%1\"", executable.display());
-    registry(&[
-        "add",
-        &format!("{key}\\shell\\open\\command"),
-        "/ve",
-        "/t",
-        "REG_SZ",
-        "/d",
-        &command,
-        "/f",
-    ]);
-    registry(&[
-        "add",
-        "HKCU\\Software\\Classes\\.md\\OpenWithProgids",
-        "/v",
-        PROG_ID,
-        "/t",
-        "REG_SZ",
-        "/d",
-        "",
-        "/f",
-    ]);
+    for args in okilum_core::markdown_registration::install_commands(&executable) {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        registry(&refs);
+    }
 }
 
 pub fn uninstall() {

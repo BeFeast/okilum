@@ -1057,6 +1057,12 @@ fn main() {
         })
         .on_before_uninstall_fast_callback(|_| app_footprint::uninstall())
         .run();
+    // Hooks above still own install, update and uninstall. A normal start of a
+    // confirmed install rewrites this user's HKCU entries when the tree moved,
+    // a hook only logged a reg.exe failure, or this account never ran the hook.
+    // Portable and uninstalled copies do not get here with any registry writes.
+    #[cfg(windows)]
+    okilum_core::shell_integration::restore_on_startup();
     let process_start = std::time::Instant::now();
     // Before any thread exists (see `init_local_offset`).
     reader_properties::init_local_offset();
