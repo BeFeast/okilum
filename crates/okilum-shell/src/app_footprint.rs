@@ -1945,12 +1945,33 @@ fn stop_sync_for_uninstall() -> anyhow::Result<Plan> {
 
 /// Uninstall order (#588, #3109): Sync is stopped first, and when that fails
 /// nothing is purged, exported or moved to the Trash.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(windows, test))]
 fn stop_then_remove<K, T>(
     stop: impl FnOnce() -> anyhow::Result<K>,
     remove: impl FnOnce(K) -> T,
 ) -> anyhow::Result<T> {
     Ok(remove(stop()?))
+}
+
+/// Keep the installed bundle available to Sync and launcher discovery, then
+/// require a confirmed Trash move before deleting user data (#3310).
+#[cfg(any(target_os = "macos", test))]
+fn macos_uninstall<P, C, T>(
+    preflight: impl FnOnce() -> anyhow::Result<(PathBuf, String)>,
+    stop_sync: impl FnOnce() -> anyhow::Result<P>,
+    discover_cli: impl FnOnce() -> C,
+    trash: impl FnOnce(&Path) -> anyhow::Result<()>,
+    purge: impl FnOnce(P, String, C) -> T,
+) -> anyhow::Result<T> {
+    use anyhow::Context as _;
+
+    let (app, id) = preflight()?;
+    let plan = stop_sync()?;
+    let command = discover_cli();
+    trash(&app).context(
+        "Your data was kept. Sync was stopped on this Mac. If you use Sync, start it again.",
+    )?;
+    Ok(purge(plan, id, command))
 }
 
 #[cfg(target_os = "macos")]
@@ -2082,22 +2103,19 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
             .spawn(async move {
                 // Waits for an in-flight Sync action and blocks new ones.
                 let _serial = crate::reader_settings_sync::serial_actions();
-                stop_then_remove(
+                macos_uninstall(
+                    || objc2::rc::autoreleasepool(|_| prepare_bundle_trash()),
                     || {
-                        let (app, id) = objc2::rc::autoreleasepool(|_| prepare_bundle_trash())?;
-                        let plan = stop_sync_for_uninstall().map_err(|error| {
+                        stop_sync_for_uninstall().map_err(|error| {
                             diagnostic_error!(
                                 "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
                             );
                             anyhow::anyhow!(SYNC_STOP_FAILED)
-                        })?;
-                        // Discover the owned launcher while still installed, and
-                        // require a confirmed move before purging anything (#3310).
-                        let command = macos_cli::owned_command();
-                        objc2::rc::autoreleasepool(|_| trash_bundle(&app))?;
-                        Ok((plan, id, command))
+                        })
                     },
-                    |(plan, id, command)| {
+                    macos_cli::owned_command,
+                    |app| objc2::rc::autoreleasepool(|_| trash_bundle(app)),
+                    |plan, id, command| {
                         let home = std::env::var_os("HOME")
                             .map(PathBuf::from)
                             .unwrap_or_default();
@@ -3921,36 +3939,69 @@ mod tests {
 
     #[test]
     fn macos_uninstall_purges_only_after_confirmed_trash_move() {
-        let fixture = tempfile::tempdir().unwrap();
-        let app = fixture.path().join("Okilum.app");
-        let trashed = fixture.path().join("trashed.app");
-        let state = fixture.path().join("state");
-        let settings = state.join("settings.json");
-        write(&app.join("Contents/Info.plist"), "plist");
-        write(&settings, "{}");
-        let purge_settings = |()| std::fs::remove_file(&settings).unwrap();
-
-        // The bundle passed preflight, but the OS refused the actual move.
-        let result = stop_then_remove(
-            || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
-            purge_settings,
-        );
-        assert!(result.is_err());
-        assert!(app.is_dir());
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
-
-        // A successful move allows the same purge to proceed.
-        stop_then_remove(
-            || {
-                assert!(settings.is_file(), "state is intact until the move");
-                std::fs::rename(&app, &trashed)?;
+        for (refused, expected) in [
+            (
+                Some("trash"),
+                &["preflight", "stop", "discover", "trash"][..],
+            ),
+            (Some("preflight"), &["preflight"][..]),
+            (Some("stop"), &["preflight", "stop"][..]),
+            (
+                None,
+                &["preflight", "stop", "discover", "trash", "purge"][..],
+            ),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let app = fixture.path().join("Okilum.app");
+            let trashed = fixture.path().join("trashed.app");
+            let settings = fixture.path().join("state/settings.json");
+            write(&app.join("Contents/Info.plist"), "plist");
+            write(&settings, "{}");
+            let calls = std::cell::RefCell::new(Vec::new());
+            let effect = |step| -> anyhow::Result<()> {
+                calls.borrow_mut().push(step);
+                anyhow::ensure!(refused != Some(step), "{step} refused");
                 Ok(())
-            },
-            purge_settings,
-        )
-        .unwrap();
-        assert!(!settings.exists());
-        assert!(trashed.is_dir() && !app.exists());
+            };
+            let result = macos_uninstall(
+                || {
+                    effect("preflight")?;
+                    Ok((app.clone(), "com.befeast.okilum".to_owned()))
+                },
+                || effect("stop"),
+                || effect("discover").unwrap(),
+                |path| {
+                    effect("trash")?;
+                    std::fs::rename(path, &trashed)?;
+                    Ok(())
+                },
+                |(), id, ()| {
+                    effect("purge").unwrap();
+                    assert_eq!(id, "com.befeast.okilum");
+                    std::fs::remove_file(&settings).unwrap();
+                },
+            );
+            if refused.is_some() {
+                assert_eq!(
+                    std::fs::read_to_string(&settings).ok().as_deref(),
+                    Some("{}"),
+                    "settings must survive a refused {refused:?}"
+                );
+                assert!(app.is_dir());
+                let error = result.unwrap_err();
+                if refused == Some("trash") {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("Your data was kept."));
+                    assert!(message.contains("Sync was stopped"));
+                    assert!(message.contains("trash refused"));
+                }
+            } else {
+                result.unwrap();
+                assert!(!settings.exists());
+                assert!(trashed.is_dir() && !app.exists());
+            }
+            assert_eq!(*calls.borrow(), expected, "refused stage: {refused:?}");
+        }
     }
 
     #[test]
