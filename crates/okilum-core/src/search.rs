@@ -1283,14 +1283,29 @@ impl Searcher {
         };
         let ranked = self.with_phrase_preference(parsed.box_clone(), query);
         let filtered = scoped(ranked);
-        let mut top = searcher.search(&filtered, &TopDocs::with_limit(limit).order_by_score())?;
+        // Recency is part of the score before the top-N cut, read from the
+        // `date` fast field (frontmatter date/created/updated): no document
+        // reads, and undated notes keep their engine score (#3350).
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let collector = || {
+            TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
+                let dates = segment.fast_fields().date("date").ok();
+                move |doc: tantivy::DocId, score: tantivy::Score| {
+                    let age_days = dates
+                        .as_ref()
+                        .and_then(|column| column.first(doc))
+                        .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
+                    score * recency_factor(age_days)
+                }
+            })
+        };
+        let mut top = searcher.search(&filtered, &collector())?;
         if top.is_empty() {
             // Nothing exact: allow one typo. The exact query is still what the
             // snippet generator highlights against, so a fuzzy hit shows the
             // word as written in the note rather than nothing at all.
             if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = searcher
-                    .search(&scoped(fuzzy), &TopDocs::with_limit(limit).order_by_score())?;
+                top = searcher.search(&scoped(fuzzy), &collector())?;
             }
         }
         let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
@@ -1357,6 +1372,24 @@ impl Searcher {
             })
         });
         Ok(hits)
+    }
+}
+
+/// Largest share a fresh date adds to a note's score (#3350): enough to lift
+/// a note written today above older notes of comparable relevance (a length
+/// normalisation difference), never above a clearly better match.
+const RECENCY_BOOST: f32 = 0.15;
+/// Days over which the boost fades linearly to nothing.
+const RECENCY_DAYS: f32 = 30.0;
+
+/// Score multiplier for a note whose frontmatter date is `age_days` old.
+/// Undated notes, old notes and unreadable dates keep their score.
+fn recency_factor(age_days: Option<f32>) -> f32 {
+    match age_days {
+        Some(age) if age.is_finite() => {
+            1.0 + RECENCY_BOOST * (1.0 - age.max(0.0) / RECENCY_DAYS).clamp(0.0, 1.0)
+        }
+        _ => 1.0,
     }
 }
 
@@ -1718,6 +1751,70 @@ mod recency_tests {
                 "reports/2026-09-09-older.md"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recency_factor_fades_and_never_penalises() {
+        assert_eq!(recency_factor(None), 1.0);
+        assert_eq!(recency_factor(Some(f32::NAN)), 1.0);
+        assert!((recency_factor(Some(0.0)) - 1.15).abs() < 1e-6);
+        assert!((recency_factor(Some(-3.0)) - 1.15).abs() < 1e-6);
+        assert!((recency_factor(Some(15.0)) - 1.075).abs() < 1e-6);
+        assert_eq!(recency_factor(Some(30.0)), 1.0);
+        assert_eq!(recency_factor(Some(400.0)), 1.0);
+    }
+
+    /// #3350: a note dated yesterday lists above an older note of comparable
+    /// relevance that the engine scores slightly higher, before the cut;
+    /// a clearly better match stays first.
+    #[test]
+    fn a_fresh_note_rises_above_comparable_older_ones_before_the_cut() -> Result<()> {
+        let day = |days_ago: i64| {
+            (time::OffsetDateTime::now_utc() - time::Duration::days(days_ago))
+                .date()
+                .to_string()
+        };
+        let note = |date: &str, text: &str| format!("---\ncreated: {date}\n---\n{text}\n");
+        let dir = tempfile::tempdir()?;
+        let older = "reports/2026-09-09-older.md";
+        let fresh = "reports/2026-11-28-fresh.md";
+        let best = "reports/best.md";
+        let documents = [
+            (older, note(&day(80), "zephyr coverage plan for the month")),
+            (
+                fresh,
+                note(&day(1), "zephyr coverage plan for the month ahead now"),
+            ),
+            (best, "zephyr zephyr zephyr zephyr".to_string()),
+        ]
+        .map(|(path, text)| SearchDocument {
+            path: path.into(),
+            title: "Report".into(),
+            text,
+        });
+        let engine = Searcher::build_documents(&documents, dir.path())?;
+        let hits = engine.search("zephyr", 3)?;
+        let order: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(order, [best, fresh, older], "{hits:?}");
+        // The cut happens after the boost: one row is the fresh note's.
+        assert_eq!(engine.search("zephyr", 2)?[1].path, fresh);
+        // Positive control: without the date the shorter note wins.
+        let dir = tempfile::tempdir()?;
+        let undated = documents
+            .iter()
+            .map(|document| SearchDocument {
+                text: document.text.replace(&day(1), "x").replace(&day(80), "x"),
+                ..document.clone()
+            })
+            .collect::<Vec<_>>();
+        let engine = Searcher::build_documents(&undated, dir.path())?;
+        let order: Vec<_> = engine
+            .search("zephyr", 3)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(order, [best, older, fresh]);
         Ok(())
     }
 }
