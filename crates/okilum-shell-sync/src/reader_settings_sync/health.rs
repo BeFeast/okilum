@@ -66,6 +66,27 @@ impl Health {
         }
     }
 }
+pub(super) fn attention_label(message: Option<&str>) -> &'static str {
+    let message = message.unwrap_or("");
+    if message.contains("Choose the existing Sync connection")
+        || message.contains("Choose which existing Sync connection")
+        || message.contains("Select the existing instance explicitly")
+    {
+        return "Choose connection";
+    }
+    if message.contains("Check again") || message.contains("not supported") {
+        return "Check again";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "Fix";
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Check again"
+    }
+}
+
 impl SyncSettings {
     pub(super) fn render_health(&self, cx: &mut Context<Self>) -> AnyElement {
         if !reader_features::enabled(reader_features::Feature::Sync, cx) {
@@ -87,13 +108,17 @@ impl SyncSettings {
             .child(div().flex_1().min_w_0().whitespace_normal().child(message))
             .child(
                 Button::new("sync-fix")
-                    .label("Fix")
+                    .label(attention_label(self.error.as_deref()))
                     .disabled(self.locked())
                     .on_click(cx.listener(|this, _, window, cx| {
+                        let reread = attention_label(this.error.as_deref()) != "Fix";
                         #[cfg(target_os = "macos")]
-                        this.run(Operation::Restart, cx);
-                        #[cfg(not(target_os = "macos"))]
-                        this.run(Operation::Read, cx);
+                        if !reread {
+                            this.run(Operation::Restart, cx);
+                        }
+                        if reread {
+                            this.run(Operation::Read, cx);
+                        }
                         reader_settings::show_sync(window, cx);
                     })),
             )
@@ -508,6 +533,25 @@ fn bounded_request(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    #[test]
+    fn issue_3322_attention_label_names_check_again_or_the_choice() {
+        assert_eq!(
+            attention_label(Some(
+                "This Syncthing version is not supported. Check again after using Syncthing v2.1.6 or v2.1.7."
+            )),
+            "Check again"
+        );
+        assert_eq!(
+            attention_label(Some(
+                "The saved Sync connection moved. Choose the existing Sync connection if it is the same computer."
+            )),
+            "Choose connection"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(attention_label(None), "Check again");
+        #[cfg(target_os = "macos")]
+        assert_eq!(attention_label(None), "Fix");
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn launchctl_style_request_has_success_failure_and_hung_child_controls() -> anyhow::Result<()> {

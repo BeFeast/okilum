@@ -700,6 +700,7 @@ fn guided_worker(
                     managed: true,
                     selected: true,
                     network: None,
+                    availability: linux_runtime::Availability::Selectable,
                 }],
                 vaults: (0..12)
                     .map(|i| PathBuf::from(format!("/fixture-vault-{i}")))
@@ -975,6 +976,7 @@ fn network_choice(managed: bool, local: bool) -> linux_runtime::Choice {
             nat: !local,
             stun: !local,
         }),
+        availability: linux_runtime::Availability::Selectable,
     }
 }
 
@@ -1448,12 +1450,27 @@ fn sync_2419_preparing_shows_setup_and_existing_incompatible_connection_shows_er
         "positive control: incompatible existing Syncthing reports a real error"
     );
     view.read_with(visual, |view, _| {
-        assert!(view
-            .error
-            .as_ref()
-            .unwrap()
-            .starts_with("No compatible Syncthing"))
+        assert!(
+            view.error.as_ref().unwrap().contains("Check again"),
+            "an unsupported Syncthing release names Check again"
+        )
     });
+}
+
+#[test]
+fn issue_3322_replica_and_version_diagnostics_name_the_action() {
+    let replica = user_error(&anyhow::anyhow!("attached replica identity changed"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(!replica.contains("Fix"), "{replica}");
+        assert!(
+            replica.contains("Choose the existing Sync connection"),
+            "{replica}"
+        );
+    }
+    let version = user_error(&anyhow::anyhow!("unsupported Syncthing version"));
+    assert!(version.contains("Check again"), "{version}");
+    assert!(!version.contains("Fix"), "{version}");
 }
 
 #[test]

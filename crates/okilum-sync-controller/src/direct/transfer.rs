@@ -691,6 +691,17 @@ impl Transfer {
     pub(super) fn peer(&self) -> Uuid {
         self.peer
     }
+    pub(super) fn daemon(&self) -> &DaemonIdentity {
+        &self.daemon
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(super) fn rebind_daemon(&mut self, previous: &DaemonIdentity, next: &DaemonIdentity) {
+        if self.daemon == *previous {
+            self.daemon = next.clone();
+        }
+    }
 }
 fn owned_label(transfer: &Transfer) -> Result<String> {
     Ok(format!(
@@ -945,6 +956,21 @@ impl ShareGrant {
             vault: source.folder_id.clone(),
             receiver: receiver.into(),
             source: source.clone(),
+        }
+    }
+    pub(super) fn source_daemon(&self) -> &crate::daemon::DaemonIdentity {
+        &self.source.daemon
+    }
+    pub(super) fn source_path(&self) -> &Path {
+        &self.source.path
+    }
+    pub(super) fn rebind_daemon(
+        &mut self,
+        previous: &crate::daemon::DaemonIdentity,
+        next: &crate::daemon::DaemonIdentity,
+    ) {
+        if self.source.daemon == *previous {
+            self.source.daemon = next.clone();
         }
     }
     pub(super) fn validate(&self, source: &ExistingVault, receiver: &str) -> Result<()> {

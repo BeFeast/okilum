@@ -41,6 +41,17 @@ impl Source {
     pub(super) fn owns(&self, folder: &str) -> bool {
         self.active && self.id == folder
     }
+    pub(super) fn daemon(&self) -> &DaemonIdentity {
+        &self.daemon
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(super) fn rebind_daemon(&mut self, previous: &DaemonIdentity, next: &DaemonIdentity) {
+        if self.daemon == *previous {
+            self.daemon = next.clone();
+        }
+    }
 }
 impl Controller {
     /// User consent to share this ordinary vault with this computer's approved

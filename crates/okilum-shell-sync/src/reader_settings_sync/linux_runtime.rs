@@ -18,6 +18,15 @@ pub fn managed_service_directory() -> anyhow::Result<PathBuf> {
     Ok(config.join("systemd/user"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Availability {
+    Selectable,
+    /// Saved `config.xml` path no longer matches this device.
+    Moved,
+    Unsupported {
+        version: String,
+    },
+}
 #[derive(Clone)]
 pub(super) struct Choice {
     pub identity: DaemonIdentity,
@@ -25,6 +34,7 @@ pub(super) struct Choice {
     pub managed: bool,
     pub selected: bool,
     pub network: Option<okilum_sync_controller::network_policy::State>,
+    pub availability: Availability,
 }
 pub(super) struct Runtime {
     pub inventory: Discovery,
@@ -81,6 +91,17 @@ fn selection_path(state: &Path) -> anyhow::Result<PathBuf> {
         .context("Sync state parent unavailable")?
         .join("runtime.json"))
 }
+fn saved_identity(state: &Path) -> anyhow::Result<Option<DaemonIdentity>> {
+    let saved = selection_path(state)?;
+    if !saved.try_exists()? {
+        return Ok(None);
+    }
+    ensure!(
+        std::fs::symlink_metadata(&saved)?.is_file(),
+        "Sync runtime selection replaced"
+    );
+    Ok(Some(serde_json::from_slice(&std::fs::read(saved)?)?))
+}
 pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runtime> {
     let mut configs = configs.to_vec();
     let managed = state
@@ -91,16 +112,7 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
         configs.push(managed.clone());
     }
     let inventory = daemon::discover(&configs);
-    let saved = selection_path(state)?;
-    let selected: Option<DaemonIdentity> = if saved.try_exists()? {
-        ensure!(
-            std::fs::symlink_metadata(&saved)?.is_file(),
-            "Sync runtime selection replaced"
-        );
-        Some(serde_json::from_slice(&std::fs::read(saved)?)?)
-    } else {
-        None
-    };
+    let selected = saved_identity(state)?;
     let managed_identity = if inventory
         .candidates
         .iter()
@@ -115,27 +127,66 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
     let mut choices = inventory
         .candidates
         .iter()
-        .filter(|c| daemon::compatible_external_version(&c.version))
-        .map(|c| Choice {
+        .map(|c| {
+            let availability = if daemon::compatible_external_version(&c.version) {
+                Availability::Selectable
+            } else {
+                Availability::Unsupported {
+                    version: c.version.clone(),
+                }
+            };
+            Choice {
+                identity: c.identity.clone(),
+                folders: c.folders.len(),
+                managed: managed_identity.as_ref() == Some(&c.identity),
+                selected: false,
+                network: None,
+                availability,
+            }
+        })
+        .chain(inventory.incompatible.iter().map(|c| Choice {
             identity: c.identity.clone(),
             folders: c.folders.len(),
-            managed: managed_identity.as_ref() == Some(&c.identity),
+            managed: false,
             selected: false,
             network: None,
-        })
+            availability: Availability::Unsupported {
+                version: c.version.clone(),
+            },
+        }))
         .collect::<Vec<_>>();
     let chosen = if let Some(selected) = selected {
-        let choice = choices
-            .iter_mut()
-            .find(|c| c.identity == selected)
-            .context(
-                "Selected Sync connection is unavailable or changed; restore it and refresh",
-            )?;
-        choice.identity.connect()?;
-        choice.selected = true;
-        Some(choice.identity.config_file.clone())
+        let selectable = choices.iter().position(|choice| {
+            choice.identity == selected && choice.availability == Availability::Selectable
+        });
+        if let Some(index) = selectable {
+            match choices[index].identity.connect() {
+                Ok(_) => {
+                    choices[index].selected = true;
+                    Some(choices[index].identity.config_file.clone())
+                }
+                Err(_) => None,
+            }
+        } else if !choices.iter().any(|choice| choice.identity == selected) {
+            choices.insert(
+                0,
+                Choice {
+                    identity: selected,
+                    folders: 0,
+                    managed: false,
+                    selected: false,
+                    network: None,
+                    availability: Availability::Moved,
+                },
+            );
+            None
+        } else {
+            None
+        }
     } else if choices.len() == 1
+        && choices[0].availability == Availability::Selectable
         && inventory.unavailable.is_empty()
+        && inventory.incompatible.is_empty()
         && choices[0].identity.config_file == managed
     {
         choices[0].selected = true;
@@ -155,8 +206,37 @@ pub(super) fn inspect(state: &Path, configs: &[PathBuf]) -> anyhow::Result<Runti
     })
 }
 pub(super) fn connection_error(runtime: &Runtime) -> Option<String> {
-    if runtime.choices.iter().any(|choice| choice.selected)
-        || runtime.inventory.candidates.is_empty() && runtime.inventory.unavailable.is_empty()
+    if runtime.choices.iter().any(|choice| choice.selected) {
+        return None;
+    }
+    if runtime
+        .choices
+        .iter()
+        .any(|choice| choice.availability == Availability::Moved)
+    {
+        return Some(
+            "The saved Sync connection moved. Choose the existing Sync connection if it is the same computer."
+                .into(),
+        );
+    }
+    let selectable = runtime
+        .choices
+        .iter()
+        .any(|choice| choice.availability == Availability::Selectable);
+    if !selectable
+        && runtime
+            .choices
+            .iter()
+            .any(|choice| matches!(choice.availability, Availability::Unsupported { .. }))
+    {
+        return Some(
+            "This Syncthing version is not supported. Check again after using Syncthing v2.1.6 or v2.1.7."
+                .into(),
+        );
+    }
+    if runtime.inventory.candidates.is_empty()
+        && runtime.inventory.incompatible.is_empty()
+        && runtime.inventory.unavailable.is_empty()
     {
         None
     } else {
@@ -170,13 +250,47 @@ pub(super) fn select(
     runtime: &mut Runtime,
     path: &Path,
     snapshot: &Snapshot,
+    controller: &Controller,
 ) -> anyhow::Result<()> {
+    let selected = runtime.inventory.select(path)?;
     ensure!(
-        snapshot.peers.is_empty() && snapshot.attached.is_empty() && !snapshot.preparing,
-        "Sync connection is already in use; keep its existing identity"
+        daemon::compatible_external_version(&selected.version),
+        "unsupported Syncthing version"
     );
-    let identity = runtime.inventory.select(path)?.identity.clone();
+    let folders = selected.folders.clone();
+    let identity = selected.identity.clone();
     identity.connect()?;
+    let in_use = !snapshot.peers.is_empty() || !snapshot.attached.is_empty() || snapshot.preparing;
+    if in_use {
+        ensure!(
+            !snapshot.preparing,
+            "Sync connection is already in use; keep its existing identity"
+        );
+        let saved = saved_identity(state)?.context(
+            "Selected Sync connection is unavailable or changed; restore it and refresh",
+        )?;
+        ensure!(
+            saved.device_id == identity.device_id
+                && saved.certificate_hash == identity.certificate_hash
+                && saved.config_file != identity.config_file,
+            "Sync connection is already in use; keep its existing identity"
+        );
+        for vault in &snapshot.attached {
+            ensure!(
+                folders
+                    .iter()
+                    .any(|(id, folder)| id == &vault.folder_id && folder == &vault.path),
+                "existing replica is not on the selected connection"
+            );
+        }
+        for shared in &snapshot.shared {
+            ensure!(
+                folders.iter().any(|(_, folder)| folder == shared),
+                "existing replica is not on the selected connection"
+            );
+        }
+        controller.rebind_moved_configuration(&saved, &identity, &folders)?;
+    }
     let file = selection_path(state)?;
     let mut temporary = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
     use std::io::Write;
@@ -196,7 +310,12 @@ pub(super) fn check_destination(runtime: &Runtime, path: &Path) -> anyhow::Resul
         .first()
         .context("Choose a Sync connection")?;
     runtime.inventory.folders()?;
-    for candidate in &runtime.inventory.candidates {
+    for candidate in runtime
+        .inventory
+        .candidates
+        .iter()
+        .chain(&runtime.inventory.incompatible)
+    {
         if &candidate.identity.config_file == selected {
             continue;
         }
@@ -245,6 +364,7 @@ mod tests {
             choices: vec![],
             inventory: Discovery {
                 unavailable: vec![],
+                incompatible: vec![],
                 candidates: vec![daemon::Candidate {
                     identity: DaemonIdentity {
                         config_file: root.path().join("other.xml"),
@@ -270,7 +390,10 @@ pub(super) fn prepare_for_pairing(
     runtime: Runtime,
     prepare: impl FnOnce() -> anyhow::Result<Runtime>,
 ) -> anyhow::Result<Runtime> {
-    if runtime.inventory.candidates.is_empty() && runtime.inventory.unavailable.is_empty() {
+    if runtime.inventory.candidates.is_empty()
+        && runtime.inventory.unavailable.is_empty()
+        && runtime.inventory.incompatible.is_empty()
+    {
         prepare()
     } else {
         Ok(runtime)
@@ -327,6 +450,7 @@ mod guided_tests {
             choices: vec![],
             inventory: Discovery {
                 unavailable,
+                incompatible: vec![],
                 candidates,
             },
         };
@@ -397,6 +521,7 @@ mod destination_tests {
             choices: vec![],
             inventory: Discovery {
                 unavailable: vec![],
+                incompatible: vec![],
                 candidates: vec![daemon::Candidate {
                     identity: DaemonIdentity {
                         config_file: root.path().join("other.xml"),
@@ -418,6 +543,259 @@ mod destination_tests {
             !free.exists(),
             "preflight does not create the proposed destination"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod moved_config_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_sync_controller::direct::{ExistingVault, Snapshot};
+    use serde_json::json;
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::PermissionsExt,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    const DEVICE: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
+    const KEY: &str = "synthetic-fixture-key";
+
+    struct Rest {
+        root: tempfile::TempDir,
+        config: PathBuf,
+        vault: PathBuf,
+        stop: Arc<AtomicBool>,
+        server: Option<thread::JoinHandle<()>>,
+    }
+    impl Rest {
+        fn start() -> anyhow::Result<Self> {
+            let root = tempfile::tempdir()?;
+            let home = root.path().join("moved");
+            fs::create_dir(&home)?;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+            let vault = root.path().join("Notes");
+            fs::create_dir(&vault)?;
+            let vault = vault.canonicalize()?;
+            let config = home.join("config.xml");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            fs::write(
+                &config,
+                format!(
+                    "<configuration><gui tls=\"false\"><address>{}</address><apikey>{KEY}</apikey></gui></configuration>",
+                    listener.local_addr()?
+                ),
+            )?;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+            fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            let body = json!({"folders":[{"id":"notes","path":vault}]}).to_string();
+            let server = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !stopping.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("fixture accept failed: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request = line.trim().to_string();
+                    let mut authenticated = false;
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("x-api-key") {
+                                authenticated = value.trim() == KEY;
+                            }
+                        }
+                    }
+                    assert!(authenticated, "inspection omitted authentication");
+                    let payload = match request.as_str() {
+                        "GET /rest/system/version HTTP/1.1" => {
+                            json!({"version":"v2.1.6"}).to_string()
+                        }
+                        "GET /rest/system/status HTTP/1.1" => json!({"myID":DEVICE}).to_string(),
+                        "GET /rest/config HTTP/1.1" => body.clone(),
+                        _ => panic!("unexpected REST call: {request}"),
+                    };
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                }
+            });
+            Ok(Self {
+                config: config.canonicalize()?,
+                vault,
+                stop,
+                server: Some(server),
+                root,
+            })
+        }
+        fn identity(&self) -> anyhow::Result<DaemonIdentity> {
+            Ok(daemon::discover(std::slice::from_ref(&self.config))
+                .select(&self.config)?
+                .identity
+                .clone())
+        }
+    }
+    impl Drop for Rest {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(server) = self.server.take() {
+                let result = server.join();
+                if !thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+    fn state_for(root: &Path, saved: &DaemonIdentity) -> anyhow::Result<PathBuf> {
+        let sync = root.join("profile/sync");
+        let state = sync.join("direct");
+        fs::create_dir_all(&state)?;
+        fs::set_permissions(&sync, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+        fs::write(sync.join("runtime.json"), serde_json::to_vec(saved)?)?;
+        Ok(state)
+    }
+    fn attached(path: PathBuf) -> ExistingVault {
+        ExistingVault {
+            daemon: DaemonIdentity {
+                config_file: PathBuf::from("/unused/config.xml"),
+                device_id: DEVICE.into(),
+                certificate_hash: "unused".into(),
+            },
+            version: "v2.1.6".into(),
+            folder_id: "notes".into(),
+            path,
+            label: "Notes".into(),
+            paused: false,
+            folder_type: "sendreceive".into(),
+            peers: vec![],
+            root_identity: None,
+            stable_root_identity: None,
+        }
+    }
+    fn snapshot(vault: PathBuf) -> Snapshot {
+        Snapshot {
+            computers: vec![],
+            pending_removals: 0,
+            policy_warnings: vec![],
+            history_warnings: vec![],
+            history_retention: vec![],
+            offer_url: None,
+            pending: None,
+            peers: vec![],
+            catalog: vec![],
+            attached: vec![attached(vault)],
+            shared: vec![],
+            status: String::new(),
+            preparing: false,
+        }
+    }
+
+    #[test]
+    fn issue_3322_moved_config_lists_the_saved_connection_and_the_live_one() -> anyhow::Result<()> {
+        let fixture = Rest::start()?;
+        let mut saved = fixture.identity()?;
+        let live = saved.config_file.clone();
+        saved.config_file = fixture.root.path().join("old/config.xml");
+        let state = state_for(fixture.root.path(), &saved)?;
+        let runtime = inspect(&state, &[live.clone()])
+            .expect("a moved config must still list the saved connection and the live one");
+        assert!(
+            runtime
+                .choices
+                .iter()
+                .any(|choice| choice.identity.config_file == live),
+            "the live connection has to stay available"
+        );
+        assert!(
+            runtime.choices.iter().any(|choice| !choice.selected),
+            "the old path must not stay selected"
+        );
+        let message = connection_error(&runtime).unwrap();
+        assert!(
+            message.contains("Choose the existing Sync connection"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn issue_3322_rebind_accepts_the_same_device_and_refuses_a_different_one() -> anyhow::Result<()>
+    {
+        let fixture = Rest::start()?;
+        let identity = fixture.identity()?;
+        let inventory = daemon::discover(std::slice::from_ref(&identity.config_file));
+        assert_eq!(inventory.candidates.len(), 1, "positive inventory control");
+        let mut runtime = Runtime {
+            configs: vec![identity.config_file.clone()],
+            choices: vec![Choice {
+                identity: identity.clone(),
+                folders: 1,
+                managed: false,
+                selected: false,
+                network: None,
+                availability: Availability::Selectable,
+            }],
+            inventory,
+        };
+        let snapshot = snapshot(fixture.vault.clone());
+        let mut other = identity.clone();
+        other.device_id = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB".into();
+        other.config_file = fixture.root.path().join("old/config.xml");
+        let state = state_for(fixture.root.path(), &other)?;
+        let controller = Controller::open(state.clone(), vec![])?;
+        assert!(
+            select(
+                &state,
+                &mut runtime,
+                &identity.config_file,
+                &snapshot,
+                &controller
+            )
+            .is_err(),
+            "a different device must stay refused while replicas exist"
+        );
+        let mut saved = identity.clone();
+        saved.config_file = other.config_file.clone();
+        fs::write(
+            state.parent().unwrap().join("runtime.json"),
+            serde_json::to_vec(&saved)?,
+        )?;
+        select(
+            &state,
+            &mut runtime,
+            &identity.config_file,
+            &snapshot,
+            &controller,
+        )
+        .expect("the same certificate and device can rebind when the replica is still there");
+        let stored: DaemonIdentity =
+            serde_json::from_slice(&fs::read(state.parent().unwrap().join("runtime.json"))?)?;
+        assert_eq!(stored.config_file, identity.config_file);
+        assert_eq!(stored.device_id, identity.device_id);
+        assert_eq!(stored.certificate_hash, identity.certificate_hash);
         Ok(())
     }
 }
