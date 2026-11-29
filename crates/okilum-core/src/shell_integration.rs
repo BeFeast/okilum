@@ -53,13 +53,17 @@ impl InstallWitness {
 pub fn startup_restore_allowed<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<std::ffi::OsStr>,
 {
     let Some(first) = args.into_iter().next() else {
         return true;
     };
+    // A non-UTF-8 argument is not a Velopack hook. `args()` would panic here.
+    let Some(text) = first.as_ref().to_str() else {
+        return true;
+    };
     !matches!(
-        first.as_ref().to_ascii_lowercase().as_str(),
+        text.to_ascii_lowercase().as_str(),
         "--veloapp-install" | "--veloapp-updated" | "--veloapp-obsolete" | "--veloapp-uninstall"
     )
 }
@@ -158,8 +162,12 @@ fn xml_text<'a>(manifest: &'a str, tag: &str) -> Option<&'a str> {
 #[cfg(windows)]
 fn registry(args: &[String]) {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     match std::process::Command::new("reg.exe")
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: also runs after every update.
         .status()
     {
@@ -172,7 +180,7 @@ fn registry(args: &[String]) {
 /// so this does not run in the install, update or uninstall hook process.
 #[cfg(windows)]
 pub fn restore_on_startup() {
-    if !startup_restore_allowed(std::env::args().skip(1)) {
+    if !startup_restore_allowed(std::env::args_os().skip(1)) {
         return;
     }
     let Ok(executable) = std::env::current_exe() else {
@@ -271,6 +279,22 @@ mod tests {
                 "{hook} must not rewrite keys on the way back into main"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argv_allows_restore_and_velopack_hooks_still_block_it() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(startup_restore_allowed([non_utf8]));
+        assert!(!startup_restore_allowed([OsString::from(
+            "--veloapp-install"
+        )]));
+        assert!(!startup_restore_allowed([OsString::from(
+            "--VELOAPP-UNINSTALL"
+        )]));
     }
 
     #[test]

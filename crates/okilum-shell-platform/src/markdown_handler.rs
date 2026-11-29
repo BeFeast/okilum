@@ -1,12 +1,15 @@
 //! Per-user Open With registration, owned by the Velopack install lifecycle.
 //! Never set .md's default value or modify Explorer UserChoice.
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 const PROG_ID: &str = "BeFeast.Okilum.Markdown";
 
 fn registry(args: &[&str]) {
     match Command::new("reg.exe")
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: also runs after every update.
         .status()
     {
@@ -20,10 +23,7 @@ pub fn install() {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    for args in okilum_core::markdown_registration::install_commands(&executable) {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        registry(&refs);
-    }
+    okilum_core::markdown_registration::install(&executable);
 }
 
 pub fn uninstall() {

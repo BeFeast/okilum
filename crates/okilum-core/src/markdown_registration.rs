@@ -32,8 +32,12 @@ pub fn install_commands(executable: &Path) -> Vec<Vec<String>> {
 #[cfg(windows)]
 fn registry(args: &[String]) {
     use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
     match std::process::Command::new("reg.exe")
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW: also runs after every update.
         .status()
     {
