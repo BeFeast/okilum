@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -38,14 +38,20 @@ pub fn launcher(home: &Path) -> Result<PathBuf> {
         .join(LAUNCHER_NAME))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    if fs::read(path).is_ok_and(|current| current == bytes) {
+fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    if fs::read(path).is_ok_and(|current| current == bytes)
+        && mode.is_none_or(|mode| fs::metadata(path).is_ok_and(|meta| meta.mode() & 0o7777 == mode))
+    {
         return Ok(());
     }
     let parent = path.parent().context("Missing desktop payload parent")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
+    if let Some(mode) = mode {
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
     file.as_file().sync_all()?;
     file.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
@@ -218,7 +224,6 @@ pub(crate) fn points_to(home: &Path, image: &Path) -> Result<bool> {
 /// Call off the UI thread; report errors without blocking ordinary startup.
 /// Passing an image does not grant update authority or change channel selection.
 pub fn install(home: &Path, image: &Path) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     ensure!(image.is_absolute(), "AppImage path must be absolute");
     let metadata = fs::symlink_metadata(image)?;
     ensure!(
@@ -259,10 +264,9 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
     let entry = format!("[Desktop Entry]\nType=Application\nName=Okilum\nComment=Read and search your Markdown vault\nExec=/usr/bin/env -- {exec} %u\nIcon={icon_value}\nTerminal=false\nCategories=Office;Utility;\nMimeType=text/markdown;x-scheme-handler/okilum;inode/directory;\nActions=OpenVault;OpenSingleFile;\nStartupNotify=true\nStartupWMClass=okilum\n{MARKER}\n[Desktop Action OpenVault]\nName=Open in Okilum as Vault\nExec=/usr/bin/env -- {exec} --vault %f\n\n[Desktop Action OpenSingleFile]\nName=Open in Okilum as Single File\nExec=/usr/bin/env -- {exec} --single-file %f\n");
     let script = launcher_script(home, image)?;
     // Icon and launcher first, so a published entry can always exec its target.
-    atomic_write(&icon, ICON)?;
-    atomic_write(&launch, script.as_bytes())?;
-    fs::set_permissions(&launch, fs::Permissions::from_mode(0o755))?;
-    atomic_write(&desktop, entry.as_bytes())?;
+    atomic_write(&icon, ICON, None)?;
+    atomic_write(&launch, script.as_bytes(), Some(0o755))?;
+    atomic_write(&desktop, entry.as_bytes(), None)?;
     retire_legacy(home)
 }
 
@@ -387,22 +391,35 @@ fn retire_legacy(home: &Path) -> Result<()> {
     if active == legacy {
         return Ok(());
     }
+    let (desktop, icon) = paths(home)?;
     remove_if_verified(
         &legacy.join("applications/okilum-appimage.desktop"),
+        &desktop,
         has_marker,
     )?;
     remove_if_verified(
         &legacy.join("icons/hicolor/scalable/apps/okilum-appimage.svg"),
+        &icon,
         |bytes| bytes == ICON,
     )?;
     remove_if_verified(
         &legacy.join("okilum").join(LAUNCHER_NAME),
+        &launcher(home)?,
         has_launcher_marker,
     )?;
     Ok(())
 }
 
-fn remove_if_verified(path: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
+fn remove_if_verified(path: &Path, active: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
+    // Equal filenames in the same directory may have different paths through
+    // symlinked roots (or through a shared applications or icon directory).
+    let active_parent = active.parent().context("Missing active payload parent")?;
+    let legacy_parent = path.parent().context("Missing legacy payload parent")?;
+    if let (Ok(active), Ok(legacy)) = (fs::metadata(active_parent), fs::metadata(legacy_parent)) {
+        if (active.dev(), active.ino()) == (legacy.dev(), legacy.ino()) {
+            return Ok(());
+        }
+    }
     match read_regular(path)? {
         Some(bytes) if owned(&bytes) => fs::remove_file(path)?,
         _ => {}
@@ -712,57 +729,85 @@ for section, target, expected in cases:
 
     #[test]
     fn xdg_data_home_receives_payload_and_retires_only_owned_defaults() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let home = sandbox.path().join("home");
-        let data = sandbox.path().join("xdg");
-        fs::create_dir_all(&home).unwrap();
-        let image = sandbox.path().join("Okilum.AppImage");
-        fs::write(&image, b"image").unwrap();
-        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        const NAME: &str =
+            "desktop::tests::xdg_data_home_receives_payload_and_retires_only_owned_defaults";
+        let Ok(case) = std::env::var("OKILUM_XDG_TEST_CASE") else {
+            let sandbox = tempfile::tempdir().unwrap();
+            let home = sandbox.path().join("home");
+            let data = sandbox.path().join("xdg");
+            for (case, root) in [
+                ("custom", data.as_path()),
+                ("relative", Path::new("relative/data")),
+                ("empty", Path::new("")),
+            ] {
+                crate::xdg::in_test_process(NAME, case, &home, root);
+            }
+            return;
+        };
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
         let legacy = home.join(".local/share");
         let legacy_desktop = legacy.join("applications/okilum-appimage.desktop");
+        if case != "custom" {
+            assert_eq!(paths(&home).unwrap().0, legacy_desktop);
+            return;
+        }
+        let image = home.join("Okilum.AppImage");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&image, b"image").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
         let legacy_icon = legacy.join("icons/hicolor/scalable/apps/okilum-appimage.svg");
         fs::create_dir_all(legacy_desktop.parent().unwrap()).unwrap();
         fs::create_dir_all(legacy_icon.parent().unwrap()).unwrap();
         fs::write(&legacy_desktop, format!("[Desktop Entry]\n{MARKER}")).unwrap();
-        fs::write(&legacy_icon, ICON).unwrap();
         let foreign = legacy.join("applications/foreign.desktop");
         fs::write(&foreign, b"keep me").unwrap();
-        let linked = legacy.join("applications/linked.desktop");
-        std::os::unix::fs::symlink(&foreign, &linked).unwrap();
-        let foreign_icon = legacy.join("icons/hicolor/scalable/apps/okilum-appimage.svg.foreign");
-        // A symlink occupying our icon name must survive.
-        fs::rename(&legacy_icon, &foreign_icon).unwrap();
+        let foreign_icon = legacy_icon.with_extension("foreign");
+        fs::write(&foreign_icon, ICON).unwrap();
         std::os::unix::fs::symlink(&foreign_icon, &legacy_icon).unwrap();
-        // The owned desktop stays a regular file; the icon name is now a symlink.
-        crate::xdg::with_process_dirs(&home, Some(&data), || {
-            assert_eq!(
-                paths(&home).unwrap().0,
-                data.join("applications/okilum-appimage.desktop")
+
+        let (desktop, icon) = paths(&home).unwrap();
+        assert_eq!(desktop, data.join("applications/okilum-appimage.desktop"));
+        install(&home, &image).unwrap();
+        assert!(desktop.is_file() && icon.is_file() && launcher(&home).unwrap().is_file());
+        assert!(!legacy_desktop.exists());
+        assert!(legacy_icon.is_symlink());
+        assert_eq!(fs::read(&foreign).unwrap(), b"keep me");
+        assert_eq!(fs::read(&foreign_icon).unwrap(), ICON);
+        remove(&home).unwrap();
+        assert!(!desktop.exists());
+    }
+
+    #[test]
+    fn xdg_data_home_alias_preserves_the_active_desktop_payload() {
+        const NAME: &str =
+            "desktop::tests::xdg_data_home_alias_preserves_the_active_desktop_payload";
+        if std::env::var_os("OKILUM_XDG_TEST_CASE").is_none() {
+            let sandbox = tempfile::tempdir().unwrap();
+            crate::xdg::in_test_process(
+                NAME,
+                "alias",
+                &sandbox.path().join("home"),
+                &sandbox.path().join("xdg"),
             );
-            install(&home, &image).unwrap();
-            assert!(paths(&home).unwrap().0.is_file());
-            assert!(launcher(&home).unwrap().is_file());
-            assert!(!legacy_desktop.exists());
-            assert!(legacy_icon
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink());
-            assert_eq!(fs::read(&foreign).unwrap(), b"keep me");
-            assert_eq!(fs::read(&foreign_icon).unwrap(), ICON);
-            remove(&home).unwrap();
-            assert!(!data.join("applications/okilum-appimage.desktop").exists());
-        });
-        crate::xdg::with_process_dirs(&home, Some(Path::new("relative/data")), || {
-            assert_eq!(
-                paths(&home).unwrap().0,
-                home.join(".local/share/applications/okilum-appimage.desktop")
-            );
-        });
-        crate::xdg::with_process_dirs(&home, Some(Path::new("")), || {
-            assert_eq!(crate::xdg::data_home(&home), home.join(".local/share"));
-        });
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let data = crate::xdg::data_home(&home);
+        fs::create_dir_all(home.join(".local")).unwrap();
+        fs::create_dir(&data).unwrap();
+        std::os::unix::fs::symlink(&data, home.join(".local/share")).unwrap();
+        let image = home.join("Okilum.AppImage");
+        fs::write(&image, b"image").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+
+        install(&home, &image).unwrap();
+        let (desktop, icon) = paths(&home).unwrap();
+        let launch = launcher(&home).unwrap();
+        assert!(desktop.is_file() && icon.is_file() && launch.is_file());
+        assert_eq!(fs::metadata(&launch).unwrap().mode() & 0o777, 0o755);
+        remove(&home).unwrap();
+        assert!(!desktop.exists() && !icon.exists() && !launch.exists());
     }
 
     #[test]

@@ -42,44 +42,21 @@ fn process_home_is(home: &Path) -> bool {
     }
 }
 
+// Exercise the real resolver in a child without changing the test process's
+// environment while other tests may be reading it.
 #[cfg(test)]
-pub(crate) fn with_process_dirs<T>(
-    home: &Path,
-    data: Option<&Path>,
-    body: impl FnOnce() -> T,
-) -> T {
-    let previous_home = std::env::var_os("HOME");
-    let previous_data = std::env::var_os("XDG_DATA_HOME");
-    std::env::set_var("HOME", home);
-    match data {
-        Some(path) => std::env::set_var("XDG_DATA_HOME", path),
-        None => std::env::remove_var("XDG_DATA_HOME"),
-    }
-    let _restore = ProcessDirsRestore {
-        home: previous_home,
-        data: previous_data,
-    };
-    body()
-}
-
-#[cfg(test)]
-struct ProcessDirsRestore {
-    home: Option<std::ffi::OsString>,
-    data: Option<std::ffi::OsString>,
-}
-
-#[cfg(test)]
-impl Drop for ProcessDirsRestore {
-    fn drop(&mut self) {
-        restore("HOME", &self.home);
-        restore("XDG_DATA_HOME", &self.data);
-    }
-}
-
-#[cfg(test)]
-fn restore(key: &str, value: &Option<std::ffi::OsString>) {
-    match value {
-        Some(value) => std::env::set_var(key, value),
-        None => std::env::remove_var(key),
-    }
+pub(crate) fn in_test_process(name: &str, case: &str, home: &Path, data: &Path) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", data)
+        .env("OKILUM_XDG_TEST_CASE", case)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{name} ({case}): {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
