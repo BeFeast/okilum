@@ -205,7 +205,8 @@ account uninstall does not discover or remove QA profiles or their vaults.
 Okilum → Settings → About → **Uninstall Okilum…** shows one confirmation with
 what goes and which vaults stay, then:
 
-0. stops Sync on this Mac if it was set up (#588): the signed helper gets an
+0. identifies the running Okilum bundle and checks whether macOS allows deleting
+   it. Then it stops Sync on this Mac if it was set up (#588): the signed helper gets an
    authenticated Stop, its exit is captured, the retirement is recorded and the
    `com.befeast.okilum.sync` login agent is unregistered
    (`sidecar::macos::bootstrap::disable_current_app`, decision in
@@ -224,7 +225,10 @@ what goes and which vaults stay, then:
    post-update helper restart refuse, even when already queued), background
    Sync is suspended and the Sync action lock is held across the stop and
    step 1. A refused uninstall reopens admission;
-1. exports unsaved drafts to `~/Documents/Okilum unsaved drafts/` and removes the
+1. uses the macOS Trash API to move the running bundle to the Trash. If macOS
+   refuses the move, Okilum shows the error, stays open and preserves user data
+   (#3310). After macOS confirms the move, Okilum exports unsaved drafts to
+   `~/Documents/Okilum unsaved drafts/` and removes the
    roots: `~/Library/Application Support/com.befeast.okilum/` (state),
    `~/Library/Application Support/okilum/` (config, except `Sync/` and
    `SyncDirect/`: on the default case-insensitive volume this is the same
@@ -240,11 +244,8 @@ what goes and which vaults stay, then:
    - `~/Library/HTTPStorages/<id>[.binarycookies]`, `~/Library/WebKit/<id>`;
    - `~/Library/Caches/<id>/` (Sparkle's update cache);
    - `~/Library/Logs/DiagnosticReports/okilum*`;
-3. moves `Okilum.app` to the Trash. If the user cannot write to `/Applications`,
-   the app stays there; dragging it to the Trash finishes the job.
 
-The bundle id is read from the app's `Info.plist` (a build that is not inside an
-`.app` bundle cleans nothing after quitting), so the QA build
+The bundle id is read from the app's `Info.plist` before the move, so the QA build
 (`com.befeast.okilum.intel-qa`) cleans its own domain; anything that is not
 `com.befeast.okilum[.*]` is left alone. Moving the app to the Trash alone
 cannot clean these up. The only login agent is Sync's, unregistered in step 0;

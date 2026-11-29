@@ -1846,19 +1846,16 @@ fn enrollment_lock() -> Option<PathBuf> {
 /// What macOS keeps outside the app roots, removed after the app has quit:
 /// preferences go through `defaults` (cfprefsd caches them), and AppKit
 /// writes Saved Application State on quit, and Okilum logs its own quit to
-/// the state folder after the purge (#1284). Arguments: bundle path, pid,
+/// the state folder after the purge (#1284). Arguments: validated bundle ID, pid,
 /// state folder, then every resolved path that still holds kept drafts
 /// (#3307).
 #[cfg(any(target_os = "macos", test))]
 const MACOS_CLEANUP: &str = r#"
-app=$1; pid=$2; state=$3
+id=$1; pid=$2; state=$3
 # What follows the state folder: paths that still hold kept drafts (#3307).
 if [ $# -ge 3 ]; then shift 3; else set --; fi
 while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
 sleep 1
-# Only a real Okilum bundle names what to clean: no bundle, no guess.
-case "$app" in *.app) ;; *) exit 0 ;; esac
-id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null) || exit 0
 case "$id" in com.befeast.okilum|com.befeast.okilum.*) ;; *) exit 0 ;; esac
 defaults delete "$id" >/dev/null 2>&1
 # The quit line written after the purge: only the log, and the folder only if
@@ -1887,9 +1884,7 @@ for target in "$lib/Preferences/$id.plist" "$lib/Saved Application State/$id.sav
     rm -rf "$target"
 done
 find "$lib/Logs/DiagnosticReports" -maxdepth 1 -iname 'okilum*' -exec rm -f {} + 2>/dev/null
-case "$app" in
-    *.app) mkdir -p "$HOME/.Trash" && mv "$app" "$HOME/.Trash/Okilum $(date +%Y-%m-%d\ %H.%M.%S).app" ;;
-esac
+exit 0
 "#;
 
 #[cfg(target_os = "macos")]
@@ -1950,7 +1945,7 @@ fn stop_sync_for_uninstall() -> anyhow::Result<Plan> {
 
 /// Uninstall order (#588, #3109): Sync is stopped first, and when that fails
 /// nothing is purged, exported or moved to the Trash.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(windows, test))]
 fn stop_then_remove<K, T>(
     stop: impl FnOnce() -> anyhow::Result<K>,
     remove: impl FnOnce(K) -> T,
@@ -1958,10 +1953,67 @@ fn stop_then_remove<K, T>(
     Ok(remove(stop()?))
 }
 
-/// Settings → About → Uninstall Okilum…: one confirmation, then remove
-/// everything Okilum created for this user, move the app to the Trash and quit.
+/// The native move must succeed before any app data is purged (#3310).
+#[cfg(any(target_os = "macos", test))]
+fn trash_then_purge<T>(
+    trash: impl FnOnce() -> anyhow::Result<()>,
+    purge: impl FnOnce() -> T,
+) -> anyhow::Result<T> {
+    trash()?;
+    Ok(purge())
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_bundle_trash() -> anyhow::Result<(PathBuf, String)> {
+    use anyhow::{ensure, Context as _};
+    use objc2_foundation::{NSBundle, NSFileManager, NSString};
+
+    let exe = std::env::current_exe()?;
+    let app = exe
+        .ancestors()
+        .nth(3)
+        .filter(|app| app.extension().is_some_and(|extension| extension == "app"))
+        .filter(|app| exe.parent() == Some(app.join("Contents/MacOS").as_path()))
+        .context("The running executable is not inside an Okilum app bundle.")?;
+    let path = NSString::from_str(app.to_str().context("The app path is not valid UTF-8.")?);
+    let id = NSBundle::bundleWithPath(&path)
+        .and_then(|bundle| bundle.bundleIdentifier())
+        .map(|id| id.to_string())
+        .filter(|id| id == "com.befeast.okilum" || id.starts_with("com.befeast.okilum."))
+        .context("Could not identify the Okilum app bundle.")?;
+    ensure!(
+        NSFileManager::defaultManager().isDeletableFileAtPath(&path),
+        "macOS does not allow moving {} to the Trash with your current permissions.",
+        app.display()
+    );
+    Ok((app.to_path_buf(), id))
+}
+
+#[cfg(target_os = "macos")]
+fn trash_bundle(app: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+    let path = NSString::from_str(app.to_str().context("The app path is not valid UTF-8.")?);
+    let url = NSURL::fileURLWithPath(&path);
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "macOS could not move {} to the Trash. {}",
+                app.display(),
+                error.localizedDescription()
+            )
+        })
+}
+
+/// Settings → About → Uninstall Okilum…: confirm, move the app to the Trash,
+/// then remove user state and quit.
 #[cfg(target_os = "macos")]
 pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static UNINSTALLING: AtomicBool = AtomicBool::new(false);
+
     let state = crate::reader_history::state_directory().ok();
     let mut items: Vec<String> = roots()
         .into_iter()
@@ -2004,7 +2056,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
     );
     let asking = window.window_handle();
     cx.spawn(async move |cx| {
-        if answer.recv().await != Ok(true) {
+        if answer.recv().await != Ok(true) || UNINSTALLING.swap(true, Ordering::Relaxed) {
             return;
         }
         // Every open editor saves its note or makes its latest text a durable
@@ -2012,6 +2064,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
         // purge settles what the editors hold (#3307). Otherwise nothing is
         // removed.
         if let Err(error) = cx.update(crate::reader_update_restart::protect_editors) {
+            UNINSTALLING.store(false, Ordering::Relaxed);
             let message = format!("{error:#}");
             let shown = asking.update(cx, |_, window, cx| {
                 window.prompt(
@@ -2039,51 +2092,59 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
             .spawn(async move {
                 // Waits for an in-flight Sync action and blocks new ones.
                 let _serial = crate::reader_settings_sync::serial_actions();
-                stop_then_remove(stop_sync_for_uninstall, |plan| {
-                    let home = std::env::var_os("HOME")
-                        .map(PathBuf::from)
-                        .unwrap_or_default();
-                    let report = purge_planned(
-                        &plan,
-                        state.as_deref(),
-                        &std::env::temp_dir(),
-                        &home.join("Documents"),
+                let (app, id) = objc2::rc::autoreleasepool(|_| prepare_bundle_trash())?;
+                let plan = stop_sync_for_uninstall().map_err(|error| {
+                    diagnostic_error!(
+                        "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
                     );
-                    if let Err(error) = macos_cli::remove() {
-                        diagnostic_error!("Cannot remove the Okilum terminal command: {error}");
-                    }
-                    diagnostic_error!("Okilum uninstall: {report:?}");
-                    let app = std::env::current_exe()
-                        .ok()
-                        .and_then(|exe| exe.ancestors().nth(3).map(Path::to_path_buf))
-                        .unwrap_or_default();
-                    use std::os::unix::process::CommandExt;
-                    let _ = std::process::Command::new("/bin/sh")
-                        .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-                        .arg(&app)
-                        .arg(std::process::id().to_string())
-                        .arg(state.as_deref().unwrap_or(Path::new("")))
-                        .args(&report.drafts_left)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .process_group(0)
-                        .spawn();
-                    kept_drafts_notice(&report, NOTICE_DIALOG)
-                })
+                    anyhow::anyhow!(SYNC_STOP_FAILED)
+                })?;
+                // Discover the owned launcher while the executable still resides
+                // in its installed location.
+                let command = macos_cli::owned_command();
+                trash_then_purge(
+                    || objc2::rc::autoreleasepool(|_| trash_bundle(&app)),
+                    || {
+                        let home = std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .unwrap_or_default();
+                        let report = purge_planned(
+                            &plan,
+                            state.as_deref(),
+                            &std::env::temp_dir(),
+                            &home.join("Documents"),
+                        );
+                        if let Err(error) = command.as_deref().map_or(Ok(()), macos_cli::remove) {
+                            diagnostic_error!("Cannot remove the Okilum terminal command: {error}");
+                        }
+                        diagnostic_error!("Okilum uninstall: {report:?}");
+                        use std::os::unix::process::CommandExt;
+                        let _ = std::process::Command::new("/bin/sh")
+                            .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
+                            .arg(&id)
+                            .arg(std::process::id().to_string())
+                            .arg(state.as_deref().unwrap_or(Path::new("")))
+                            .args(&report.drafts_left)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .process_group(0)
+                            .spawn();
+                        kept_drafts_notice(&report, NOTICE_DIALOG)
+                    },
+                )
             })
             .await;
         let notice = match removed {
             Ok(notice) => notice,
             Err(error) => {
-                diagnostic_error!(
-                    "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
-                );
+                diagnostic_error!("Okilum uninstall cancelled: {error:#}");
+                let message = format!("{error:#}");
                 let shown = asking.update(cx, |_, window, cx| {
                     window.prompt(
                         gpui::PromptLevel::Critical,
                         "Okilum was not uninstalled",
-                        Some(SYNC_STOP_FAILED),
+                        Some(message.as_str()),
                         &["OK"],
                         cx,
                     )
@@ -2091,6 +2152,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                 // Okilum stays: admit Sync actions and serve paired computers again.
                 crate::reader_settings_sync::ADMISSION.reopen();
                 cx.update(crate::reader_settings_sync::serve_paired);
+                UNINSTALLING.store(false, Ordering::Relaxed);
                 if let Ok(answer) = shown {
                     let _ = answer.await;
                 }
@@ -2098,7 +2160,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
             }
         };
         // Drafts whose export failed stay in the state folder (#3307); say
-        // where before the app quits and goes to the Trash.
+        // where before the app quits.
         if let Some(notice) = notice {
             let shown = asking.update(cx, |_, window, cx| {
                 window.prompt(
@@ -3359,14 +3421,9 @@ mod tests {
         let home = fixture.path().join("home");
         let lib = home.join("Library");
         let bin = fixture.path().join("bin");
-        write(
-            &bin.join("defaults"),
-            "#!/bin/sh\n[ \"$1\" = read ] && echo com.befeast.okilum\nexit 0\n",
-        );
+        write(&bin.join("defaults"), "#!/bin/sh\nexit 0\n");
         std::fs::set_permissions(bin.join("defaults"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let app = fixture.path().join("Applications/Okilum.app");
-        write(&app.join("Contents/Info.plist"), "plist");
         write(&lib.join("Preferences/com.befeast.okilum.plist"), "x");
         let state = lib.join("Caches/com.befeast.okilum/state");
         write(&state.join("editor-drafts/k.json"), "draft");
@@ -3376,7 +3433,7 @@ mod tests {
         exited.wait().unwrap();
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-            .arg(&app)
+            .arg("com.befeast.okilum")
             .arg(pid.to_string())
             .arg(&state)
             .env("HOME", &home)
@@ -3394,7 +3451,6 @@ mod tests {
         );
         // A regular state folder whose drafts folder (passed resolved) lies
         // in the Caches folder: that folder stays too.
-        write(&app.join("Contents/Info.plist"), "plist");
         let state = lib.join("Application Support/com.befeast.okilum");
         write(&state.join("settings.json"), "{}");
         let drafts = lib.join("Caches/com.befeast.okilum/linked-drafts");
@@ -3404,7 +3460,7 @@ mod tests {
         write(&target, "linked journal");
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-            .arg(&app)
+            .arg("com.befeast.okilum")
             .arg(pid.to_string())
             .arg(&state)
             .arg(&drafts)
@@ -3871,6 +3927,40 @@ mod tests {
     }
 
     #[test]
+    fn macos_uninstall_purges_only_after_confirmed_trash_move() {
+        let fixture = tempfile::tempdir().unwrap();
+        let app = fixture.path().join("Okilum.app");
+        let trashed = fixture.path().join("trashed.app");
+        let state = fixture.path().join("state");
+        let settings = state.join("settings.json");
+        write(&app.join("Contents/Info.plist"), "plist");
+        write(&settings, "{}");
+        let purge_settings = || std::fs::remove_file(&settings).unwrap();
+
+        // The bundle passed preflight, but the OS refused the actual move.
+        let result = trash_then_purge(
+            || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+            purge_settings,
+        );
+        assert!(result.is_err());
+        assert!(app.is_dir());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
+
+        // A successful move allows the same purge to proceed.
+        trash_then_purge(
+            || {
+                assert!(settings.is_file(), "state is intact until the move");
+                std::fs::rename(&app, &trashed)?;
+                Ok(())
+            },
+            purge_settings,
+        )
+        .unwrap();
+        assert!(!settings.exists());
+        assert!(trashed.is_dir() && !app.exists());
+    }
+
+    #[test]
     fn purge_keeps_sync_identity_inside_a_config_root_that_shares_its_folder() {
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().join("Application Support");
@@ -4096,17 +4186,14 @@ mod tests {
         let lib = home.join("Library");
         let bin = fixture.path().join("bin");
         let calls = fixture.path().join("defaults.log");
-        // A fake `defaults` records calls and answers the bundle id.
+        // A fake `defaults` records calls without touching the user's preferences.
         write(
             &bin.join("defaults"),
-            &format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$1\" = read ] && echo com.befeast.okilum\nexit 0\n",
-                calls.display()
-            ),
+            &format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", calls.display()),
         );
         std::fs::set_permissions(bin.join("defaults"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let app = fixture.path().join("Applications/Okilum.app");
+        let app = home.join(".Trash/Okilum.app");
         write(&app.join("Contents/Info.plist"), "plist");
         for path in [
             "Preferences/com.befeast.okilum.plist",
@@ -4132,7 +4219,7 @@ mod tests {
         );
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-            .arg(&app)
+            .arg("com.befeast.okilum")
             .arg(pid.to_string())
             .arg(&state)
             .env("HOME", &home)
@@ -4161,23 +4248,18 @@ mod tests {
             "positive control"
         );
         assert!(!state.exists(), "the quit log and its now empty folder");
-        assert!(!app.exists(), "the app moved to the Trash");
-        let trash: Vec<_> = std::fs::read_dir(home.join(".Trash"))
-            .unwrap()
-            .flatten()
-            .collect();
-        assert_eq!(trash.len(), 1);
-        assert!(trash[0].path().join("Contents/Info.plist").exists());
+        assert!(
+            app.join("Contents/Info.plist").exists(),
+            "the bundle stays in Trash"
+        );
 
         // A state folder holding anything besides the log keeps it (a vault
         // there is never touched); only the log goes.
-        let app = fixture.path().join("Applications/Okilum.app");
-        write(&app.join("Contents/Info.plist"), "plist");
         write(&state.join("reader-diagnostic.log"), "x");
         write(&state.join("Notes/note.md"), "keep");
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-            .arg(&app)
+            .arg("com.befeast.okilum")
             .arg(pid.to_string())
             .arg(&state)
             .env("HOME", &home)
@@ -4191,14 +4273,11 @@ mod tests {
             "keep"
         );
 
-        // An executable outside an app bundle (a development build) must not
-        // fall back to the production id: nothing is cleaned.
+        // A missing or foreign bundle ID must never clean the production domain.
         write(&lib.join("Preferences/com.befeast.okilum.plist"), "x");
-        let loose = fixture.path().join("target/debug");
-        std::fs::create_dir_all(&loose).unwrap();
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", MACOS_CLEANUP, "okilum-uninstall"])
-            .arg(&loose)
+            .arg("com.other.app")
             .arg(pid.to_string())
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
@@ -4206,7 +4285,6 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert!(lib.join("Preferences/com.befeast.okilum.plist").exists());
-        assert!(loose.exists());
     }
 
     #[test]
