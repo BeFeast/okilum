@@ -742,7 +742,7 @@ mod moved_config_tests {
         let live = saved.config_file.clone();
         saved.config_file = fixture.root.path().join("old/config.xml");
         let state = state_for(fixture.root.path(), &saved)?;
-        let runtime = inspect(&state, &[live.clone()])
+        let runtime = inspect(&state, std::slice::from_ref(&live))
             .expect("a moved config must still list the saved connection and the live one");
         assert!(
             runtime

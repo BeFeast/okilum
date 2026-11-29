@@ -90,9 +90,7 @@ pub fn begin_with<S: UserServices + Clone>(
         Some(state) => hold_instance(state)?,
         None => None,
     };
-    if let Err(error) = assess(state, units, services, false) {
-        return Err(error);
-    }
+    assess(state, units, services, false)?;
     Ok(Admission {
         hold,
         state: state.map(PathBuf::from),
@@ -400,6 +398,7 @@ mod tests {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(reader.join("reader-instance.lock"))
             .unwrap();
         lock.try_lock().unwrap();

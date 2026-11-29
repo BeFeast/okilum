@@ -140,7 +140,7 @@ fn read_manifest(path: &Path) -> Option<String> {
 /// Windows `Path` does. Empty UNC prefixes are dropped.
 fn path_parts(path: &Path) -> Vec<String> {
     path.to_string_lossy()
-        .split(|character| character == '\\' || character == '/')
+        .split(['\\', '/'])
         .filter(|part| !part.is_empty())
         .map(str::to_owned)
         .collect()

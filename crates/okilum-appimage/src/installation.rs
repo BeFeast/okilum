@@ -897,16 +897,15 @@ mod tests {
             let (_, command) = paths(home.path()).unwrap();
             let marker = home.path().join("app-state");
             fs::write(&marker, b"state").unwrap();
-            let _lock;
-            if backup_link {
+            let _lock = if backup_link {
                 let stage = image.parent().unwrap().join(".okilum-update-live");
                 fs::create_dir(&stage).unwrap();
                 fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
                 fs::hard_link(&image, stage.join("previous.AppImage")).unwrap();
-                _lock = None;
+                None
             } else {
-                _lock = Some(crate::update_lock(&image).unwrap());
-            }
+                Some(crate::update_lock(&image).unwrap())
+            };
             let mut purged = false;
             let outcome = PreparedUninstall::prepare(home.path()).and_then(|prepared| {
                 purged = true;

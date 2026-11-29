@@ -230,7 +230,7 @@ fn external_217_compatibility_does_not_change_bundled_pin() -> Result<()> {
 fn issue_3322_unsupported_release_stays_visible_and_unselectable() -> Result<()> {
     let root = tempfile::tempdir()?;
     let fixture = Fixture::new(root.path(), "upgraded", DEVICE, "v2.2.0")?;
-    let found = discover(&[fixture.config.clone()]);
+    let found = discover(std::slice::from_ref(&fixture.config));
     assert!(
         found.candidates.is_empty(),
         "an unsupported release cannot become a client"
