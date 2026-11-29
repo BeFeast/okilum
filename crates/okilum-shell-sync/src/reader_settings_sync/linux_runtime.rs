@@ -260,8 +260,7 @@ pub(super) fn select(
     let folders = selected.folders.clone();
     let identity = selected.identity.clone();
     identity.connect()?;
-    let in_use = !snapshot.peers.is_empty() || !snapshot.attached.is_empty() || snapshot.preparing;
-    if in_use {
+    if connection_in_use(snapshot) {
         ensure!(
             !snapshot.preparing,
             "Sync connection is already in use; keep its existing identity"
@@ -303,6 +302,29 @@ pub(super) fn select(
     }
     Ok(())
 }
+
+/// A saved connection still owns replicas. Active shared folders are
+/// `snapshot.shared`; they are not peers and not attached vaults.
+pub(super) fn connection_in_use(snapshot: &Snapshot) -> bool {
+    !snapshot.peers.is_empty()
+        || !snapshot.attached.is_empty()
+        || snapshot.preparing
+        || !snapshot.shared.is_empty()
+}
+
+/// "Use connection" for one discovered row. An unrelated device stays disabled
+/// while `connection_in_use` is set; the moved same device stays selectable.
+pub(super) fn use_connection_disabled(
+    locked: bool,
+    selectable: bool,
+    selected: bool,
+    preparing: bool,
+    in_use: bool,
+    same_saved_device: bool,
+) -> bool {
+    locked || !selectable || selected || preparing || (in_use && !same_saved_device)
+}
+
 pub(super) fn check_destination(runtime: &Runtime, path: &Path) -> anyhow::Result<()> {
     let path = destination::canonical_path(path)?;
     let selected = runtime
@@ -796,6 +818,146 @@ mod moved_config_tests {
         assert_eq!(stored.config_file, identity.config_file);
         assert_eq!(stored.device_id, identity.device_id);
         assert_eq!(stored.certificate_hash, identity.certificate_hash);
+        Ok(())
+    }
+
+    fn shared_only(vault: PathBuf) -> Snapshot {
+        Snapshot {
+            computers: vec![],
+            pending_removals: 0,
+            policy_warnings: vec![],
+            history_warnings: vec![],
+            history_retention: vec![],
+            offer_url: None,
+            pending: None,
+            peers: vec![],
+            catalog: vec![],
+            attached: vec![],
+            shared: vec![vault],
+            status: String::new(),
+            preparing: false,
+        }
+    }
+
+    fn write_source_journal(
+        state: &Path,
+        saved: &DaemonIdentity,
+        vault: &Path,
+    ) -> anyhow::Result<()> {
+        let journal = serde_json::json!({
+            "seed": ([0u8; 32]),
+            "name": "",
+            "endpoint": null,
+            "invitation": null,
+            "outbound": null,
+            "peers": {},
+            "attached": [],
+            "sources": [{
+                "id": "notes",
+                "path": vault,
+                "root_identity": [0, 0],
+                "daemon": saved,
+                "ignores": [],
+                "folder": {},
+                "witness": null,
+                "active": true
+            }]
+        });
+        let file = state.join("direct.json");
+        fs::write(&file, serde_json::to_vec(&journal)?)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    fn source_config(state: &Path) -> anyhow::Result<String> {
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("direct.json"))?)?;
+        journal["sources"][0]["daemon"]["config_file"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("saved source config missing"))
+    }
+
+    #[test]
+    fn issue_3322_shared_only_snapshot_rejects_another_device_and_rebinds_sources(
+    ) -> anyhow::Result<()> {
+        let fixture = Rest::start()?;
+        let identity = fixture.identity()?;
+        let snapshot = shared_only(fixture.vault.clone());
+        assert!(snapshot.peers.is_empty());
+        assert!(snapshot.attached.is_empty());
+        assert!(!snapshot.preparing);
+        assert!(!snapshot.shared.is_empty());
+        let in_use = connection_in_use(&snapshot);
+        assert!(
+            in_use,
+            "shared folders alone keep the saved connection in use"
+        );
+        assert!(
+            use_connection_disabled(false, true, false, false, in_use, false),
+            "an unrelated device stays disabled"
+        );
+        assert!(
+            !use_connection_disabled(false, true, false, false, in_use, true),
+            "the moved same device stays selectable"
+        );
+        let mut idle = snapshot.clone();
+        idle.shared.clear();
+        assert!(
+            !connection_in_use(&idle),
+            "an empty journal does not disable a connection"
+        );
+
+        let inventory = daemon::discover(std::slice::from_ref(&identity.config_file));
+        assert_eq!(inventory.candidates.len(), 1, "positive inventory control");
+        let mut runtime = Runtime {
+            configs: vec![identity.config_file.clone()],
+            choices: vec![Choice {
+                identity: identity.clone(),
+                folders: 1,
+                managed: false,
+                selected: false,
+                network: None,
+                availability: Availability::Selectable,
+            }],
+            inventory,
+        };
+        let mut saved = identity.clone();
+        saved.config_file = fixture.root.path().join("old/config.xml");
+        let mut other = saved.clone();
+        other.device_id = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB".into();
+        let state = state_for(fixture.root.path(), &other)?;
+        write_source_journal(&state, &saved, &fixture.vault)?;
+        let controller = Controller::open(state.clone(), vec![])?;
+        let before = source_config(&state)?;
+        assert!(
+            select(
+                &state,
+                &mut runtime,
+                &identity.config_file,
+                &snapshot,
+                &controller
+            )
+            .is_err(),
+            "a different device must stay refused while a shared folder exists"
+        );
+        assert_eq!(source_config(&state)?, before);
+        fs::write(
+            state.parent().unwrap().join("runtime.json"),
+            serde_json::to_vec(&saved)?,
+        )?;
+        select(
+            &state,
+            &mut runtime,
+            &identity.config_file,
+            &snapshot,
+            &controller,
+        )
+        .expect("the same certificate and device rebind a shared-only journal");
+        assert_eq!(
+            source_config(&state)?,
+            identity.config_file.to_str().unwrap()
+        );
         Ok(())
     }
 }

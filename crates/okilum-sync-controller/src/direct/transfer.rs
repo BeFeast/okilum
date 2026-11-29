@@ -681,6 +681,9 @@ impl Transfer {
     pub(super) fn preparing(&self) -> bool {
         self.phase != Phase::Bidirectional
     }
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
     pub(super) fn legacy_hold(&self) -> bool {
         self.owner.is_none() || self.destination_identity.is_none() || self.phase == Phase::Legacy
     }
@@ -700,6 +703,30 @@ impl Transfer {
     pub(super) fn rebind_daemon(&mut self, previous: &DaemonIdentity, next: &DaemonIdentity) {
         if self.daemon == *previous {
             self.daemon = next.clone();
+        }
+    }
+    /// Bidirectional row, so the preparing gate does not reject it.
+    #[cfg(test)]
+    pub(super) fn settled_fixture(
+        vault: &str,
+        path: PathBuf,
+        daemon: DaemonIdentity,
+        active: bool,
+    ) -> Self {
+        Self {
+            history: history::Policy::default(),
+            create_ignores: create_ignores::Policy::default(),
+            peer: Uuid::new_v4(),
+            vault: vault.into(),
+            path,
+            daemon,
+            connection: None,
+            active,
+            owner: Some(Uuid::new_v4()),
+            destination_identity: None,
+            phase: Phase::Bidirectional,
+            witness: None,
+            label: None,
         }
     }
 }

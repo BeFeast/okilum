@@ -14,7 +14,7 @@ impl SyncSettings {
                 let in_use = self
                     .snapshot
                     .as_ref()
-                    .is_some_and(|s| !s.peers.is_empty() || !s.attached.is_empty() || s.preparing);
+                    .is_some_and(linux_runtime::connection_in_use);
                 let preparing = self.snapshot.as_ref().is_some_and(|s| s.preparing);
                 let same_saved_device = self.runtimes.iter().any(|saved| {
                     saved.availability == linux_runtime::Availability::Moved
@@ -68,13 +68,14 @@ impl SyncSettings {
                         .child(
                             Button::new(("sync-select-runtime", index))
                                 .label(label)
-                                .disabled(
-                                    self.locked()
-                                        || !selectable
-                                        || runtime.selected
-                                        || preparing
-                                        || (in_use && !same_saved_device),
-                                )
+                                .disabled(linux_runtime::use_connection_disabled(
+                                    self.locked(),
+                                    selectable,
+                                    runtime.selected,
+                                    preparing,
+                                    in_use,
+                                    same_saved_device,
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run(Operation::SelectConnection(path.clone()), cx)
                                 })),

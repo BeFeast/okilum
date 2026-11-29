@@ -52,6 +52,21 @@ impl Source {
             self.daemon = next.clone();
         }
     }
+    #[cfg(test)]
+    pub(super) fn fixture(id: &str, path: PathBuf, daemon: DaemonIdentity, active: bool) -> Self {
+        Self {
+            history: history::Policy::default(),
+            create_ignores: create_ignores::Policy::default(),
+            id: id.into(),
+            path,
+            root_identity: (0, 0),
+            daemon,
+            ignores: Vec::new(),
+            folder: serde_json::json!({}),
+            witness: None,
+            active,
+        }
+    }
 }
 impl Controller {
     /// User consent to share this ordinary vault with this computer's approved

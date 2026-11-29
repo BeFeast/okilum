@@ -544,6 +544,12 @@ impl Controller {
                 source.daemon() == previous,
                 "Sync connection is already in use; keep its existing identity"
             );
+            // Removed vaults stay in the journal with active = false after
+            // Syncthing drops the folder. They keep the saved identity and are
+            // rebound below, but they are no longer a live folder.
+            if !source.active {
+                continue;
+            }
             ensure!(
                 contains(source.vault(), source.path()),
                 "existing replica is not on the selected connection"
@@ -557,11 +563,16 @@ impl Controller {
                 transfer.daemon() == previous,
                 "Sync connection is already in use; keep its existing identity"
             );
+            if !transfer.is_active() {
+                continue;
+            }
             ensure!(
                 contains(transfer.vault(), transfer.path()),
                 "existing replica is not on the selected connection"
             );
         }
+        // Grants have no inactive flag. Revocation removes the grant, so every
+        // remaining grant still has to name a live folder.
         for grant in &db.share_grants {
             if grant.source_daemon() == next
                 || grant.source_daemon().device_id != previous.device_id
@@ -1940,6 +1951,218 @@ mod tests {
                 &[("notes".into(), root.path().join("Notes"))]
             )
             .is_err());
+        Ok(())
+    }
+    fn moved_config(
+        root: &Path,
+    ) -> Result<(crate::daemon::DaemonIdentity, crate::daemon::DaemonIdentity)> {
+        use sha2::{Digest, Sha256};
+        let home = root.join("moved");
+        std::fs::create_dir(&home)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        let config = home.join("config.xml");
+        std::fs::write(&config, b"<configuration><gui tls=\"false\"><address>127.0.0.1:9</address><apikey>synthetic-fixture-key</apikey></gui></configuration>")?;
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+        let next = crate::daemon::DaemonIdentity {
+            config_file: config.canonicalize()?,
+            device_id: "fixture".into(),
+            certificate_hash: format!("{:x}", Sha256::digest(b"synthetic certificate")),
+        };
+        let mut previous = next.clone();
+        previous.config_file = root.join("old/config.xml");
+        Ok((previous, next))
+    }
+    fn vault_row(
+        daemon: crate::daemon::DaemonIdentity,
+        folder: &str,
+        path: PathBuf,
+    ) -> ExistingVault {
+        ExistingVault {
+            daemon,
+            version: "v2.1.6".into(),
+            folder_id: folder.into(),
+            path,
+            label: folder.into(),
+            paused: false,
+            folder_type: "sendreceive".into(),
+            peers: vec![],
+            root_identity: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            stable_root_identity: None,
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn issue_3322_inactive_removed_rows_do_not_block_a_moved_config() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let access = okilum_sync::NetworkAccess::new(true);
+        let _scope = access.enter();
+        let (previous, next) = moved_config(root.path())?;
+        let live = root.path().join("Notes");
+        let removed = root.path().join("removed");
+        let folders = [("notes".into(), live.clone())];
+        let open = |name: &str| Controller::open(root.path().join(name), vec![]);
+
+        let rebound = open("rebind")?;
+        {
+            let mut db = rebound.shared.db.lock().unwrap();
+            db.sources.push(super::source::Source::fixture(
+                "gone-source",
+                removed.clone(),
+                previous.clone(),
+                false,
+            ));
+            db.sources.push(super::source::Source::fixture(
+                "notes",
+                live.clone(),
+                previous.clone(),
+                true,
+            ));
+            let mut unrelated = previous.clone();
+            unrelated.device_id = "other-device".into();
+            unrelated.config_file = root.path().join("other/config.xml");
+            db.sources.push(super::source::Source::fixture(
+                "foreign",
+                root.path().join("foreign"),
+                unrelated,
+                false,
+            ));
+            db.transfers
+                .push(super::transfer::Transfer::settled_fixture(
+                    "gone-transfer",
+                    removed.clone(),
+                    previous.clone(),
+                    false,
+                ));
+            db.share_grants.push(super::transfer::ShareGrant::new(
+                Uuid::new_v4(),
+                &vault_row(previous.clone(), "notes", live.clone()),
+                "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB",
+            ));
+        }
+        rebound.rebind_moved_configuration(&previous, &next, &folders)?;
+        {
+            let db = rebound.shared.db.lock().unwrap();
+            assert_eq!(db.sources[0].daemon().config_file, next.config_file);
+            assert!(!db.sources[0].active, "removed source stays inactive");
+            assert_eq!(db.sources[1].daemon().config_file, next.config_file);
+            assert!(db.sources[1].active);
+            assert_ne!(
+                db.sources[2].daemon().device_id,
+                next.device_id,
+                "another device keeps its own identity"
+            );
+            assert_eq!(db.transfers[0].daemon().config_file, next.config_file);
+            assert!(!db.transfers[0].is_active());
+            assert_eq!(
+                db.share_grants[0].source_daemon().config_file,
+                next.config_file
+            );
+        }
+
+        let blocked_source = open("active-source")?;
+        blocked_source
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .push(super::source::Source::fixture(
+                "gone-source",
+                removed.clone(),
+                previous.clone(),
+                true,
+            ));
+        let missing_source = blocked_source.rebind_moved_configuration(&previous, &next, &folders);
+        assert!(
+            missing_source
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("existing replica")),
+            "an active source missing from Syncthing stays refused: {missing_source:?}"
+        );
+        assert_eq!(
+            blocked_source.shared.db.lock().unwrap().sources[0]
+                .daemon()
+                .config_file,
+            previous.config_file
+        );
+
+        let blocked_transfer = open("active-transfer")?;
+        blocked_transfer.shared.db.lock().unwrap().transfers.push(
+            super::transfer::Transfer::settled_fixture(
+                "gone-transfer",
+                removed.clone(),
+                previous.clone(),
+                true,
+            ),
+        );
+        let missing_transfer =
+            blocked_transfer.rebind_moved_configuration(&previous, &next, &folders);
+        assert!(
+            missing_transfer
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("existing replica")),
+            "an active transfer missing from Syncthing stays refused: {missing_transfer:?}"
+        );
+
+        let blocked_grant = open("active-grant")?;
+        blocked_grant.shared.db.lock().unwrap().share_grants.push(
+            super::transfer::ShareGrant::new(
+                Uuid::new_v4(),
+                &vault_row(previous.clone(), "gone-grant", removed.clone()),
+                "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB",
+            ),
+        );
+        blocked_grant
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .push(super::source::Source::fixture(
+                "gone-source",
+                removed.clone(),
+                previous.clone(),
+                false,
+            ));
+        let missing_grant = blocked_grant.rebind_moved_configuration(&previous, &next, &folders);
+        assert!(
+            missing_grant
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("existing replica")),
+            "a remaining grant stays fail-closed when its folder is gone: {missing_grant:?}"
+        );
+        assert_eq!(
+            blocked_grant.shared.db.lock().unwrap().sources[0]
+                .daemon()
+                .config_file,
+            previous.config_file,
+            "a refused grant does not rebind the inactive source"
+        );
+
+        let mismatched = open("mismatched")?;
+        let mut other_certificate = previous.clone();
+        other_certificate.certificate_hash = "other".into();
+        mismatched
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .push(super::source::Source::fixture(
+                "gone-source",
+                removed,
+                other_certificate,
+                false,
+            ));
+        let wrong_identity = mismatched.rebind_moved_configuration(&previous, &next, &folders);
+        assert!(
+            wrong_identity
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("keep its existing identity")),
+            "an inactive source on another certificate stays refused: {wrong_identity:?}"
+        );
         Ok(())
     }
     #[cfg(target_os = "linux")]
