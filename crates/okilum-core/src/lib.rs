@@ -48,6 +48,7 @@ pub mod link_registration;
 pub mod link_rewrite;
 pub mod log;
 pub mod maestro_observation;
+pub mod markdown_registration;
 #[cfg(any(unix, windows))]
 pub mod note_files;
 #[cfg(unix)]
@@ -77,6 +78,7 @@ pub mod remote_markdown;
 pub mod render;
 pub mod search;
 pub mod search_snippet;
+pub mod shell_integration;
 #[cfg(all(unix, feature = "brain"))]
 pub mod source;
 pub mod source_classifier;

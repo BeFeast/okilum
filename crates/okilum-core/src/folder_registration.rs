@@ -9,7 +9,7 @@ const KEYS: [&str; 2] = [
 const SINGLE_FILE_KEY: &str =
     "HKCU\\Software\\Classes\\SystemFileAssociations\\.md\\shell\\BeFeast.Okilum.OpenSingleFile";
 
-fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>> {
+pub(crate) fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
     let mut push_verb = |key: &str, label: &str, command_line: String| {
         let mut add = |path: String, value: &[&str], data: String| {

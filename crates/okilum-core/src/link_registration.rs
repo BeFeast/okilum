@@ -8,7 +8,7 @@ const KEY: &str = "HKCU\\Software\\Classes\\okilum";
 
 /// `reg.exe` arguments that register the scheme for `executable`. Pure, so
 /// the exact keys are tested on every platform.
-fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>> {
+pub(crate) fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>> {
     let command = format!("\"{}\" \"%1\"", executable.display());
     let add = |key: String, value: &[&str], data: &str| {
         let mut args = vec!["add".to_owned(), key];
