@@ -12,6 +12,8 @@ pub(crate) fn install(cx: &mut App) {
 }
 
 pub(crate) fn copy(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    load_linux_install(cx);
     cx.write_to_clipboard(ClipboardItem::new_string(report()));
 }
 
@@ -51,6 +53,8 @@ pub(crate) fn report() -> String {
 /// details off the main thread without racing updater initialization.
 pub(crate) fn report_with(package: Option<&str>, channel_name: &str) -> String {
     let install = install_kind();
+    #[cfg(target_os = "linux")]
+    let channel_name = display_channel(channel_name);
     format!(
         "Okilum {} ({}) — {} {} — {} — source {}",
         env!("OKILUM_RELEASE_VERSION"),
@@ -211,7 +215,7 @@ fn windows_name(build: Option<&str>, release: Option<&str>) -> String {
 
 #[cfg(windows)]
 fn windows_value(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let value = wide(name);
@@ -251,13 +255,16 @@ pub(crate) fn install_kind() -> String {
         if let Some(image) = std::env::var_os("APPIMAGE") {
             return format!("AppImage ({:?})", std::path::PathBuf::from(image));
         }
-        use crate::updater::linux_repo::{current, run};
-        static KIND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        KIND.get_or_init(|| {
-            let exe = std::env::current_exe().ok();
-            linux_install_kind(exe.as_deref(), &run, current).into_owned()
-        })
-        .clone()
+        linux_install()
+            .map(|install| install.kind.clone().into_owned())
+            .unwrap_or_else(|| {
+                if LINUX_INSTALL_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    "binary (checking package ownership)"
+                } else {
+                    "binary (package owner not determined)"
+                }
+                .into()
+            })
     }
     #[cfg(target_os = "macos")]
     {
@@ -279,10 +286,78 @@ pub(crate) fn install_kind() -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxInstall {
+    pub(crate) kind: std::borrow::Cow<'static, str>,
+    pub(crate) repo: Option<crate::updater::linux_repo::Source>,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_INSTALL: std::sync::OnceLock<LinuxInstall> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_INSTALL_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_install() -> Option<&'static LinuxInstall> {
+    LINUX_INSTALL.get()
+}
+
+/// About and Copy request package metadata on demand. Other readers only
+/// inspect the cache, so startup diagnostics and the UI never wait for it.
+#[cfg(target_os = "linux")]
+pub(crate) fn load_linux_install(cx: &mut App) {
+    use crate::updater::linux_repo::{detect, run};
+    use std::sync::atomic::Ordering;
+
+    if std::env::var_os("APPIMAGE").is_some() || LINUX_INSTALL_STARTED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let query = cx.background_executor().spawn(async {
+        let exe = std::env::current_exe().ok();
+        let mut repo = None;
+        let kind = linux_install_kind(exe.as_deref(), &run, || {
+            let source = detect(std::path::Path::new("/etc/pacman.conf"), &run, &|path| {
+                std::fs::read_to_string(path).ok()
+            });
+            repo = Some(source);
+            source
+        });
+        let _ = LINUX_INSTALL.set(LinuxInstall { kind, repo });
+    });
+    cx.spawn(async move |cx| {
+        query.await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// Preserve non-system channel labels, including development and Sprint.
+#[cfg(target_os = "linux")]
+pub(crate) fn display_channel(channel: &str) -> &str {
+    use crate::updater::linux_repo::Source;
+
+    if std::env::var_os("APPIMAGE").is_some()
+        || !matches!(
+            channel,
+            "Beta" | "Stable" | "Beta and Stable" | "System packages"
+        )
+    {
+        return channel;
+    }
+    match linux_install().and_then(|install| install.repo) {
+        Some(Source::Beta) => "Beta",
+        Some(Source::Stable) => "Stable",
+        Some(Source::Both) => "Beta and Stable",
+        _ => "System packages",
+    }
+}
+
 /// Who owns the running executable, asked of the package managers
 /// themselves (#3331) rather than inferred from its path.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 enum Owner {
     Pacman(String),
     Deb(String),
@@ -293,7 +368,7 @@ enum Owner {
     Unknown,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn owner(exe: &std::path::Path, run: crate::updater::linux_repo::Runner) -> Owner {
     use crate::updater::linux_repo::Run;
     use std::ffi::OsStr;
@@ -312,33 +387,73 @@ fn owner(exe: &std::path::Path, run: crate::updater::linux_repo::Runner) -> Owne
             Owner::Rpm,
         ),
     ];
-    let mut unknown = false;
+    let (mut missed, mut unknown) = (false, false);
     for (program, args, owned) in queries {
         match run(program, &args) {
             Run::Success(out) => {
-                // dpkg-query -S prints `package: /path`; the others the name.
-                let name = out.lines().next().unwrap_or("");
-                let name = name.split(':').next().unwrap_or("").trim();
-                if name.is_empty() {
-                    unknown = true;
+                let name = if program == "dpkg-query" {
+                    dpkg_owner(&out, exe)
                 } else {
+                    let name = out.trim();
+                    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+                };
+                if let Some(name) = name {
                     return owned(name.to_owned());
                 }
+                unknown = true;
             }
-            Run::Failure | Run::Missing => {}
-            Run::NoAnswer => unknown = true,
+            Run::Failure {
+                code: Some(1),
+                stdout,
+                stderr,
+            } if definite_miss(program, exe, &stdout, &stderr) => missed = true,
+            Run::Failure { .. } | Run::NoAnswer => unknown = true,
+            Run::Missing => {}
         }
     }
-    if unknown {
-        Owner::Unknown
-    } else {
+    if missed && !unknown {
         Owner::NotOwned
+    } else {
+        Owner::Unknown
     }
+}
+
+#[cfg(target_os = "linux")]
+fn dpkg_owner<'a>(output: &'a str, exe: &std::ffi::OsStr) -> Option<&'a str> {
+    let path = exe.to_str()?;
+    let mut packages = output.lines().filter_map(|line| {
+        let (package, reported) = line.split_once(": ")?;
+        (reported == path).then_some(package)
+    });
+    let package = packages.next()?;
+    // Diversions and multiple owners are ambiguous. A multiarch suffix is
+    // part of the package identity and is preserved.
+    (!package.is_empty()
+        && !package.contains(|c: char| c.is_whitespace() || c == ',')
+        && packages.next().is_none())
+    .then_some(package)
+}
+
+#[cfg(target_os = "linux")]
+fn definite_miss(program: &str, exe: &std::ffi::OsStr, stdout: &str, stderr: &str) -> bool {
+    let Some(path) = exe.to_str() else {
+        return false;
+    };
+    let expected = match program {
+        "pacman" => format!("error: No package owns {path}"),
+        "dpkg-query" => format!("dpkg-query: no path found matching pattern {path}"),
+        "rpm" => format!("file {path} is not owned by any package"),
+        _ => return false,
+    };
+    // A database error (including one printed alongside a miss) leaves
+    // ownership unresolved.
+    (stdout.is_empty() && stderr.trim_end_matches('\n') == expected)
+        || (program == "rpm" && stderr.is_empty() && stdout.trim_end_matches('\n') == expected)
 }
 
 /// Linux install kind outside an AppImage: the owning package, with the
 /// pacman repository only when the configuration names one.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_install_kind(
     exe: Option<&std::path::Path>,
     run: crate::updater::linux_repo::Runner,
@@ -387,6 +502,7 @@ mod tests {
     }
 
     /// #3331: ownership comes from the package manager, not the path.
+    #[cfg(target_os = "linux")]
     #[test]
     fn issue3331_install_kind_from_package_ownership() {
         use crate::updater::linux_repo::{Run, Source};
@@ -396,7 +512,14 @@ mod tests {
             "pacman" if args.last() == Some(&OsStr::new("/opt/okilum/okilum")) => {
                 Run::Success("okilum\n".into())
             }
-            "pacman" => Run::Failure,
+            "pacman" => Run::Failure {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: format!(
+                    "error: No package owns {}\n",
+                    args.last().unwrap().to_string_lossy()
+                ),
+            },
             _ => Run::Missing,
         };
         assert_eq!(
@@ -430,7 +553,6 @@ mod tests {
         );
         let rpm = |program: &str, _: &[&OsStr]| match program {
             "rpm" => Run::Success("okilum\n".into()),
-            "pacman" | "dpkg-query" => Run::Failure,
             _ => Run::Missing,
         };
         assert_eq!(
@@ -446,6 +568,7 @@ mod tests {
 
     /// #3331: a timed-out query establishes nothing; /usr/bin/okilum alone is
     /// not taken as proof of a pacman package, nor of a standalone binary.
+    #[cfg(target_os = "linux")]
     #[test]
     fn issue3331_unanswered_ownership_is_not_guessed() {
         use crate::updater::linux_repo::{Run, Source};
@@ -464,9 +587,61 @@ mod tests {
         let none = |_: &str, _: &[&OsStr]| Run::Missing;
         assert_eq!(
             linux_install_kind(Some(Path::new("/usr/bin/okilum")), &none, || Source::Beta),
-            "standalone binary",
-            "no package manager on the system owns it"
+            "binary (package owner not determined)",
+            "no package manager answered"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_dpkg_requires_one_exact_undiverted_owner() {
+        use crate::updater::linux_repo::Run;
+        use std::{ffi::OsStr, path::Path};
+
+        let path = Path::new("/opt/okilum-*/okilum");
+        for (output, expected) in [
+            ("other: /opt/okilum-real/okilum\n", Owner::Unknown),
+            (
+                "diversion by other from: /opt/okilum-*/okilum\n",
+                Owner::Unknown,
+            ),
+            (
+                "diversion by other from: /opt/okilum-*/okilum\nokilum: /opt/okilum-*/okilum\n",
+                Owner::Unknown,
+            ),
+            (
+                "other: /opt/okilum-real/okilum\nokilum:amd64: /opt/okilum-*/okilum\n",
+                Owner::Deb("okilum:amd64".into()),
+            ),
+        ] {
+            let run = |program: &str, _: &[&OsStr]| match program {
+                "dpkg-query" => Run::Success(output.into()),
+                _ => Run::Missing,
+            };
+            assert_eq!(owner(path, &run), expected, "{output}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue3331_database_error_is_not_a_definite_miss() {
+        use crate::updater::linux_repo::Run;
+        use std::{ffi::OsStr, path::Path};
+
+        let run = |program: &str, _: &[&OsStr]| match program {
+            "dpkg-query" => Run::Failure {
+                code: Some(2),
+                stdout: String::new(),
+                stderr: "dpkg-query: error: reading package database\n".into(),
+            },
+            "pacman" => Run::Failure {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "error: No package owns /opt/okilum\n".into(),
+            },
+            _ => Run::Missing,
+        };
+        assert_eq!(owner(Path::new("/opt/okilum"), &run), Owner::Unknown);
     }
 
     #[test]
@@ -515,7 +690,6 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(package(), None);
             assert_eq!(package_part(), "");
-            assert!(!report().contains("package"), "{}", report());
         }
     }
 

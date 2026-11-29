@@ -24,7 +24,10 @@ pub(crate) fn show_about(window: &mut Window, cx: &mut App) {
 /// The update channel, named as one; never a bare «Beta» that could read as
 /// the product stage (#995).
 fn about_channel() -> String {
-    match updater::channel() {
+    let channel = updater::channel();
+    #[cfg(target_os = "linux")]
+    let channel = crate::version_info::display_channel(channel);
+    match channel {
         channel @ ("Beta" | "Stable") => format!("{channel} channel"),
         "Not determined" => "Update channel not determined".into(),
         // Linux: a package from an unidentified source says so below.
@@ -42,16 +45,18 @@ fn linux_update_source() -> String {
             std::path::PathBuf::from(image)
         );
     }
-    use updater::linux_repo::{current, Source};
-    match current() {
-        Source::Beta => "Updates come from the okilum-beta pacman repository.",
-        Source::Stable => "Updates come from the okilum-stable pacman repository.",
-        Source::Both => {
-            "Both okilum-beta and okilum-stable are enabled in pacman.conf; enable only one."
+    use updater::linux_repo::Source;
+    let Some(install) = crate::version_info::linux_install() else {
+        return "Checking package ownership…".into();
+    };
+    match install.repo {
+        Some(Source::Beta) => "Updates come from the okilum-beta pacman repository.".into(),
+        Some(Source::Stable) => "Updates come from the okilum-stable pacman repository.".into(),
+        Some(Source::Both) => {
+            "Both okilum-beta and okilum-stable are enabled in pacman.conf; enable only one.".into()
         }
-        Source::Unknown => "Updates come from your package manager.",
+        Some(Source::Unknown) | None => install.kind.clone().into_owned(),
     }
-    .into()
 }
 
 /// The generation whose "Copied" label is showing; 0 when none (#1097).
@@ -97,6 +102,9 @@ fn copy_version_button() -> Button {
 }
 
 pub(crate) fn content(cx: &mut App) -> impl IntoElement {
+    #[cfg(target_os = "linux")]
+    crate::version_info::load_linux_install(cx);
+    let channel = about_channel();
     let palette = brand::palette(cx);
     let mut links = h_flex().flex_wrap().gap_1();
     for (id, label, suffix) in [
@@ -165,10 +173,10 @@ pub(crate) fn content(cx: &mut App) -> impl IntoElement {
                             env!("OKILUM_RELEASE_VERSION"),
                             crate::version_info::package_part(),
                             env!("OKILUM_BUILD_VERSION"),
-                            if about_channel().is_empty() {
+                            if channel.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {}", about_channel())
+                                format!(" · {channel}")
                             },
                             crate::version_info::platform(),
                         )),
