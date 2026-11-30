@@ -2639,12 +2639,19 @@ fn issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary()
         authority.begin_drain("other").is_err(),
         "an unfinished hold refuses a fresh operation"
     );
+    services.crash_runtime()?;
+    services.launch()?;
+    services.remember_pid(home)?;
+    assert!(live_generation(home)?
+        .paused_at_start
+        .contains(&"selected".into()));
     let observed = authority.snapshot()?;
     assert_eq!(observed.phase, Phase::RecoveryPending);
     let mut hold = authority.recover(&observed)?;
     let token = hold.token().clone();
     assert!(hold.try_hold(&token)?);
-    // Recovery re-submits the lost PATCH and waits for its labelled receipt.
+    // The new generation never ran this folder, even though the dead holder's
+    // PATCH did not attach its operation label before the restart.
     let scope = ScopedHold::acquire(identity.clone(), "selected", hold, true)?;
     scope.validate()?;
     assert_eq!(api.folder("selected")?["paused"], true);
@@ -2732,6 +2739,100 @@ fn issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary()
         Ok(second.join("progress.md").exists())
     })?;
     runtime.disable()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires checksum-pinned fixture binary; explicitly selected by gh-check"]
+fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
+    use okilum_sync_controller::managed_launch::ScopedHold;
+
+    let fixture = MissingRootFixture::new(&["selected", "second"], &[])?;
+    let selected = fixture.vault("selected");
+    let mutates = FolderController::new(fixture.state("selected"));
+    let record = fixture
+        .launch_dir()
+        .join("scoped-holds")
+        .join(format!("{:x}.json", sha2::Sha256::digest(b"selected")));
+    let api = fixture.identity.connect()?;
+    let before = api.folder("selected")?;
+    let authority = Authority::for_root(&selected)?;
+    private_json(
+        &fixture.base.join("scoped-daemon.json"),
+        &serde_json::to_value(&fixture.identity)?,
+    )?;
+
+    // Capture the real holder's pause receipt and kill the process. Then
+    // reproduce the durable boundary after authorization and local release.
+    let mut holder = worker("scoped-holder", &fixture.base)?;
+    wait("holder paused the selected folder", || {
+        Ok(fixture.base.join("holder-ready").exists())
+    })?;
+    fixture_process::stop(&mut holder.0)?;
+    let receipt = rewind_receipt(&record, "ResumeAuthorized")?;
+    let operation = receipt["operation"].as_str().context("operation missing")?;
+    clear(&selected)?;
+    assert_eq!(authority.snapshot()?.phase, Phase::Open);
+
+    // Syncthing accepted and saved resume, but the controller lost the reply
+    // or died before committing its receipt. The source has yet to send more.
+    api.patch_folder("selected", &json!({"paused":false,"label":before["label"]}))?;
+    wait("unpaused configuration is on disk", || {
+        let config = xmltree::Element::parse(fs::File::open(&fixture.identity.config_file)?)?;
+        Ok(config
+            .children
+            .iter()
+            .filter_map(xmltree::XMLNode::as_element)
+            .any(|folder| {
+                folder.name == "folder"
+                    && folder
+                        .attributes
+                        .get("id")
+                        .is_some_and(|id| id == "selected")
+                    && folder
+                        .get_child("paused")
+                        .and_then(xmltree::Element::get_text)
+                        .as_deref()
+                        == Some("false")
+            }))
+    })?;
+    fixture.relaunch()?;
+    assert_eq!(
+        api.folder("selected")?["paused"],
+        true,
+        "an unfinished resume must be fenced before spawn even with local admission open"
+    );
+    assert_eq!(api.folder("second")?["paused"], false);
+    let mut controller = worker("resume-selected", &fixture.base)?;
+    assert!(
+        controller.0.wait()?.success(),
+        "ordinary controller must refuse the pending scope"
+    );
+    assert!(
+        mutates.remove().is_err(),
+        "ordinary removal must refuse the pending scope"
+    );
+    fs::write(
+        fixture.origin("selected").join("pending.md"),
+        b"exact competing bytes",
+    )?;
+    fs::write(
+        fixture.origin("second").join("progress.md"),
+        b"other folder still transfers",
+    )?;
+    fixture.transfers("second", "progress.md")?;
+    fixture.withheld("selected", "pending.md")?;
+    assert!(ScopedHold::resume_committed(&fixture.identity, "selected", "other").is_err());
+    ScopedHold::resume_committed(&fixture.identity, "selected", operation)?;
+    fixture.transfers("selected", "pending.md")?;
+    assert_eq!(
+        fs::read(selected.join("pending.md"))?,
+        b"exact competing bytes"
+    );
+    assert_eq!(api.folder("selected")?, before);
+    mutates.pause(true)?;
+    mutates.pause(false)?;
+    fixture.runtime.disable()?;
     Ok(())
 }
 
