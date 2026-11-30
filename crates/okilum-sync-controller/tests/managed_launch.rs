@@ -49,12 +49,15 @@ impl Drop for OwnedChild {
     }
 }
 fn worker(mode: &str, root: &Path) -> Result<OwnedChild> {
-    Ok(OwnedChild(fixture_process::spawn(
-        Command::new(std::env::current_exe()?)
-            .args(["issue2582_child", "--exact", "--ignored", "--nocapture"])
-            .env("OKILUM_ADMISSION_CHILD", mode)
-            .env("OKILUM_ADMISSION_ROOT", root),
-    )?))
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["issue2582_child", "--exact", "--ignored", "--nocapture"])
+        .env("OKILUM_ADMISSION_CHILD", mode)
+        .env("OKILUM_ADMISSION_ROOT", root);
+    if mode == "scoped-resume" {
+        command.env("OKILUM_SCOPED_RESUME_FIXTURE_PAUSE", root);
+    }
+    Ok(OwnedChild(fixture_process::spawn(&mut command)?))
 }
 #[test]
 #[ignore = "only the fixture parent selects child operation"]
@@ -125,6 +128,14 @@ fn issue2582_child() -> Result<()> {
             loop {
                 thread::sleep(Duration::from_millis(50));
             }
+        }
+        #[cfg(feature = "first-sync-fixture")]
+        "scoped-resume" => {
+            let daemon = serde_json::from_slice(&fs::read(root.join("scoped-daemon.json"))?)?;
+            let operation = fs::read_to_string(root.join("resume-operation"))?;
+            okilum_sync_controller::managed_launch::ScopedHold::resume_committed(
+                &daemon, "selected", &operation,
+            )?;
         }
         #[cfg(feature = "first-sync-fixture")]
         "first-sync-crash" => {
@@ -2728,7 +2739,11 @@ fn issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary()
         ScopedHold::resume_committed(&identity, "selected", &operation).is_err(),
         "resume refuses a configuration it did not pause"
     );
-    api.patch_folder("selected", &json!({"paused":false,"label":original_label}))?;
+    let saved: Value = serde_json::from_slice(&fs::read(&record)?)?;
+    api.patch_folder(
+        "selected",
+        &json!({"paused":true,"label":saved["pause_label"]}),
+    )?;
     ScopedHold::resume_committed(&identity, "selected", &operation)?;
 
     // The second folder on the shared runtime was never stopped.
@@ -2742,6 +2757,7 @@ fn issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary()
     Ok(())
 }
 
+#[cfg(feature = "first-sync-fixture")]
 #[test]
 #[ignore = "requires checksum-pinned fixture binary; explicitly selected by gh-check"]
 fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
@@ -2749,7 +2765,7 @@ fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
 
     let fixture = MissingRootFixture::new(&["selected", "second"], &[])?;
     let selected = fixture.vault("selected");
-    let mutates = FolderController::new(fixture.state("selected"));
+    let controller = FolderController::new(fixture.state("selected"));
     let record = fixture
         .launch_dir()
         .join("scoped-holds")
@@ -2762,21 +2778,28 @@ fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
         &serde_json::to_value(&fixture.identity)?,
     )?;
 
-    // Capture the real holder's pause receipt and kill the process. Then
-    // reproduce the durable boundary after authorization and local release.
+    // Kill the holder after its actual pause. A fresh controller authorizes
+    // resume and reaches authenticated readback, then dies before completion.
     let mut holder = worker("scoped-holder", &fixture.base)?;
     wait("holder paused the selected folder", || {
         Ok(fixture.base.join("holder-ready").exists())
     })?;
     fixture_process::stop(&mut holder.0)?;
-    let receipt = rewind_receipt(&record, "ResumeAuthorized")?;
+    let receipt: Value = serde_json::from_slice(&fs::read(&record)?)?;
     let operation = receipt["operation"].as_str().context("operation missing")?;
-    clear(&selected)?;
+    fs::write(fixture.base.join("resume-operation"), operation)?;
+    let mut resume = worker("scoped-resume", &fixture.base)?;
+    wait("real resume readback without completion", || {
+        Ok(fixture.base.join("resume-readback").exists())
+    })?;
+    fixture_process::stop(&mut resume.0)?;
+    let pending: Value = serde_json::from_slice(&fs::read(&record)?)?;
+    assert_eq!(pending["phase"], "ResumeAuthorized");
+    assert_eq!(api.folder("selected")?, before);
     assert_eq!(authority.snapshot()?.phase, Phase::Open);
 
     // Syncthing accepted and saved resume, but the controller lost the reply
     // or died before committing its receipt. The source has yet to send more.
-    api.patch_folder("selected", &json!({"paused":false,"label":before["label"]}))?;
     wait("unpaused configuration is on disk", || {
         let config = xmltree::Element::parse(fs::File::open(&fixture.identity.config_file)?)?;
         Ok(config
@@ -2793,7 +2816,13 @@ fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
                         .get_child("paused")
                         .and_then(xmltree::Element::get_text)
                         .as_deref()
-                        == Some("false")
+                        != Some("true")
+                    && folder
+                        .attributes
+                        .get("label")
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        == before["label"]
             }))
     })?;
     fixture.relaunch()?;
@@ -2803,13 +2832,13 @@ fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
         "an unfinished resume must be fenced before spawn even with local admission open"
     );
     assert_eq!(api.folder("second")?["paused"], false);
-    let mut controller = worker("resume-selected", &fixture.base)?;
+    let mut restarted = worker("resume-selected", &fixture.base)?;
     assert!(
-        controller.0.wait()?.success(),
+        restarted.0.wait()?.success(),
         "ordinary controller must refuse the pending scope"
     );
     assert!(
-        mutates.remove().is_err(),
+        controller.remove().is_err(),
         "ordinary removal must refuse the pending scope"
     );
     fs::write(
@@ -2830,8 +2859,8 @@ fn issue2508_incomplete_resume_fences_restart_and_controller() -> Result<()> {
         b"exact competing bytes"
     );
     assert_eq!(api.folder("selected")?, before);
-    mutates.pause(true)?;
-    mutates.pause(false)?;
+    controller.pause(true)?;
+    controller.pause(false)?;
     fixture.runtime.disable()?;
     Ok(())
 }
