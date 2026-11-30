@@ -11,4 +11,10 @@ steps:
   - id: highlight
     type: sample
     keys_after_type: [Return]
-    pixels: {region: [300, 120, 1000, 450], expression: "r>0.98 && g>0.84 && g<0.88 && b>0.42 && b<0.48 ? 1 : 0", min: 30, max: 25000}
+    pixels: {region: [300, 120, 1000, 450], expression: "r>0.95 && r-g>0.06 && g-b>0.10 && g>0.72 && b>0.25 ? 1 : 0", min: 30, max: 25000}
+  - id: next-match
+    click: [644, 108]
+    text: Okilum sample page 2
+  - id: previous-match
+    click: [583, 108]
+    text: Okilum sample page 1

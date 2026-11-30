@@ -92,9 +92,13 @@ def main(*, shared=False):
     pdf_profiles = set()
     for raw in inventory.stdout.splitlines():
         line = ANSI.sub("", raw).strip()
-        match = re.search(r'\((.+[/\\]deps[/\\](?:okilum|okilum_shell_platform|okilum_shell_viewers)-[^)]+)\)$', line)
+        match = re.search(r'\((.+[/\\](?:okilum|okilum_shell_platform|okilum_shell_viewers)-[^)]+)\)$', line)
         if line.startswith("Running unittests ") and match:
-            pdf_profiles.add(Path(match[1]).parent.parent)
+            directory = Path(match[1]).parent
+            if directory.name == 'deps':
+                pdf_profiles.add(directory.parent)
+            elif directory.name == 'out' and directory.parent.parent.name == 'build':
+                pdf_profiles.add(directory.parents[2])
     pdf_platform = {
         ('Linux', 'x86_64'): 'linux-x64', ('Linux', 'aarch64'): 'linux-arm64',
         ('Darwin', 'arm64'): 'mac-arm64', ('Darwin', 'x86_64'): 'mac-x64',
@@ -104,6 +108,9 @@ def main(*, shared=False):
         subprocess.run([sys.executable, 'scripts/pdfium-setup.py',
                         pdf_platform[(platform.system(), platform.machine())],
                         str(profile), str(profile / 'pdfium-licenses')], check=True)
+    if len(pdf_profiles) == 1:
+        library = {'Darwin': 'libpdfium.dylib', 'Windows': 'pdfium.dll'}.get(platform.system(), 'libpdfium.so')
+        os.environ['OKILUM_PDFIUM_TEST_LIBRARY'] = str((next(iter(pdf_profiles)) / library).resolve())
     assert not any(LOG in name and REVEAL in name for name in names), "resource groups must be disjoint"
     logs = sum(LOG in name for name in names)
     reveals = sum(REVEAL in name for name in names)

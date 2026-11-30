@@ -103,6 +103,13 @@ fn library_paths() -> Vec<PathBuf> {
             if parent.ends_with("deps") {
                 paths.push(parent.join("..").join(&name));
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(path) = std::env::var_os("OKILUM_PDFIUM_TEST_LIBRARY") {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    paths.push(path);
+                }
+            }
         }
     }
     paths

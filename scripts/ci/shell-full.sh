@@ -35,10 +35,15 @@ print(matches[0])
 PY
 )
 # The inventory is a positive control against an empty run.
-profile=$(dirname "$(dirname "$executable")")
+binary_dir=$(dirname "$executable")
+case "$binary_dir" in
+    */build/*/out) profile=$(dirname "$(dirname "$(dirname "$binary_dir")")") ;;
+    *) profile=$(dirname "$binary_dir") ;;
+esac
 pdf_platform=linux-x64
 [[ $(uname -m) != aarch64 ]] || pdf_platform=linux-arm64
 python3 scripts/pdfium-setup.py "$pdf_platform" "$profile" "$profile/pdfium-licenses"
+export OKILUM_PDFIUM_TEST_LIBRARY="$(realpath "$profile/libpdfium.so")"
 # Match cargo test's package working directory for both direct invocations.
 manifest_directory="$PWD/crates/okilum-shell"
 phase shell-binary-list 30 bash -c 'cd "$1" && shift && exec "$@"' \

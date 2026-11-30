@@ -42,6 +42,7 @@ cargo_args=(test --release --locked --target aarch64-apple-darwin)
 if [[ "$mode" != production ]]; then
     profile="$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
     python3 scripts/pdfium-setup.py mac-arm64 "$profile" "$profile/pdfium-licenses"
+    export OKILUM_PDFIUM_TEST_LIBRARY="$profile/libpdfium.dylib"
 fi
 # Keep the workspace selection for filtered core/shell runs too. Selecting only
 # that pair drops features from other members' dev-dependencies (e.g. Brain's
