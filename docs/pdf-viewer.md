@@ -74,5 +74,12 @@ The pinned PDFium binaries live in `Contents/Frameworks` on macOS,
 the executable on Windows. Standalone test binaries load the same library
 from their Cargo profile directory. Stage it using
 `scripts/pdfium-setup.py <platform> <profile-dir> <notices-dir>` before
-running the PDF unit tests. The encrypted matrix is generated at test time
+running the PDF unit tests. If a runner relocates the test binary, set
+`OKILUM_PDFIUM_TEST_LIBRARY` to the absolute path of the staged library
+for the test process. The encrypted matrix is generated at test time
 from a synthetic three-page document with pikepdf.
+
+Okilum wipes its password entry, retained credential, and temporary C string.
+The upstream PDFium parser retains its own password bytes while the native
+document is open and does not guarantee that its allocator wipes them on
+release.

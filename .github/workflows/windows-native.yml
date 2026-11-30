@@ -57,7 +57,11 @@ jobs:
       - run: bash scripts/vendor-setup.sh
       - name: Stage the pinned PDFium test runtime
         if: inputs.package == 'okilum-shell-platform' || inputs.package == 'okilum-shell-viewers' || inputs.package == 'okilum-shell'
-        run: python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses
+        shell: pwsh
+        run: |
+          python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "OKILUM_PDFIUM_TEST_LIBRARY=$((Resolve-Path target/debug/pdfium.dll).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - shell: pwsh
         env: {PKG: '${{ inputs.package }}', FEATURES: '${{ inputs.features }}', FILTER: '${{ inputs.test-filter }}'}
         run: |
