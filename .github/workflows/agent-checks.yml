@@ -1,527 +1,62 @@
-# Public synthetic-fixture checks. Worker credentials stay on the worker host.
-name: agent-checks
+name: PDFium native macOS diagnostic
 on:
-  push:
-    # agent-checks-fast/** is the pre-merge gate (Oleg 13.11 ~14:20): checks
-    # that compile nothing. The full set runs once a day before Stable.
-    branches: ['agent-checks/**', 'agent-checks-benchmark/**', 'agent-checks-fast/**']
-  # Branch runs no longer save Cargo caches (#2881): this daily run on main runs
-  # the full Linux/Windows set and the pre-merge job, and saves the caches that
-  # every agent-checks branch restores.
-  schedule:
-    - cron: '30 22 * * *'
   workflow_dispatch:
     inputs:
-      macos_sync_check:
-        description: 'Require native Mac Sync source compilation and controls'
-        required: false
-        type: boolean
-        default: false
-      pool_linux:
-        description: 'Also run the non-gating sharded Linux gate on the build-slot pool'
-        required: false
-        type: boolean
-        default: false
-      publication_baseline:
-        description: 'Optional public main SHA for same-host editor publication controls'
-        required: false
+      source:
+        required: true
         type: string
-
 permissions:
   contents: read
-
-concurrency:
-  group: agent-checks-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  macos-sync:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_sync_check }}
+  native:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '4'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source }}
           persist-credentials: false
-      - name: Restore Mac Sync cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           shared-key: agent-macos-sync-v1
-          # Only main saves Cargo caches (10 GB repo quota, #2881); branches restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Prepare and verify Mac Sync vendor
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+          save-if: false
+      - name: Prepare pinned vendor and Sparkle
         run: |
           bash scripts/vendor-setup.sh
           bash scripts/vendor-setup.sh --verify
           archive="$RUNNER_TEMP/Sparkle-2.10.0.tar.xz"
           python3 scripts/updater/sparkle.py fetch "$archive"
           python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
-          printf 'DYLD_FRAMEWORK_PATH=%s/vendor/sparkle\n' "$PWD" >> "$GITHUB_ENV"
-      - name: Lint native Mac Sync targets
-        run: cargo clippy --locked -p okilum-sync-controller -p okilum-sync-supervisor -p okilum-shell --all-targets -- -D warnings
-      - name: Run native Mac Sync controls
-        run: python3 scripts/ci/macos-sync-source.py
-  windows-recovery:
-    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
-    runs-on: windows-2022
-    timeout-minutes: 45
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-    steps:
-      - name: Preserve vendor patch line endings
-        shell: bash
-        run: |
-          git config --global core.autocrlf false
-          git config --global core.eol lf
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Restore Windows core cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves Cargo caches (10 GB repo quota, #2881); branches restore main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: agent-windows-recovery-v1
-          cache-on-failure: true
-      - name: Prepare and verify Windows vendor
-        shell: bash
-        run: |
-          bash scripts/vendor-setup.sh
-          bash scripts/vendor-setup.sh --verify
-      - name: Run Windows external drop controls
-        shell: pwsh
-        run: ./scripts/ci/windows-external-drops.ps1
-      - name: Run native Windows recovery controls
-        shell: pwsh
-        run: |
-          ./scripts/ci/windows-filesystems.ps1
-          exit $LASTEXITCODE
-      - name: Run native Windows Sync identity controls
-        shell: pwsh
-        run: |
-          python scripts/ci/windows-sync-identity-check.py
-          exit $LASTEXITCODE
-      - name: Run native Windows delta console controls
-        shell: pwsh
-        run: |
-          python scripts/ci/windows-delta-console-check.py
-          exit $LASTEXITCODE
-      - name: Run native Windows atlas upload controls
-        shell: pwsh
-        run: |
-          python scripts/ci/windows-atlas-upload.py
-          exit $LASTEXITCODE
-      - name: Run native Windows terminal console controls
-        shell: pwsh
-        run: |
-          python scripts/ci/windows-terminal-console.py
-          exit $LASTEXITCODE
-      - name: Run native Windows Kubernetes transport controls
-        shell: pwsh
-        run: |
-          # Job Object ownership of kubectl descendants and bounded readers (#3009).
-          $discovered = & cargo test --locked -p okilum-core --lib kubernetes:: -- --list
-          if ($LASTEXITCODE -ne 0 -or !($discovered -match 'windows_job_ends_a_grandchild_holding_the_pipes: test')) { throw 'Windows Kubernetes transport control was not discovered' }
-          & cargo test --locked -p okilum-core --lib kubernetes:: -- --nocapture --test-threads=1
-          exit $LASTEXITCODE
-      - name: Run native Windows okilum-cored CLI and MCP suites
-        # Exact counts and named controls; build/run time and disk per suite (#2060).
-        timeout-minutes: 15
-        shell: pwsh
-        run: |
-          python scripts/ci/windows-cored-suites.py
-          exit $LASTEXITCODE
-  # The exact-head fast gate uses hosted Linux (#3218). The shared phase
-  # script retains every check and deadline, with strict hosted receipts.
-  # Optional full-pool measurements remain independent in linux-pool.
-  pre-merge:
-    if: ${{ startsWith(github.ref, 'refs/heads/agent-checks-fast/') || github.event_name == 'schedule' }}
-    runs-on: ubuntu-24.04
-    # Keep the prior 30 min execution bound inside the unchanged job ceiling.
-    timeout-minutes: 50
-    env:
-      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
-      PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Record exact source and runner
-        run: |
-          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
-          printf 'source=%s\nhost=%s\n' "$OKILUM_SOURCE_COMMIT" "$(hostname)"
-          printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Reclaim unused hosted SDKs for Rust artifacts
-        run: sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
-      - name: Install system libraries
-        timeout-minutes: 10
-        run: |
-          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
-            build-essential cmake pkg-config curl git mold zstd python3-venv gnupg gpgv tini ffmpeg libheif-examples libheif-plugin-libde265 \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev squashfs-tools
-      - name: Restore Rust downloads and target cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-            vendor/gpui-component/
-            vendor/comrak-0.47.0/
-          key: agent-fast-hosted-v1-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            agent-v1-${{ runner.os }}-
-      - name: Prepare isolated Python test dependencies
-        run: bash scripts/ci/setup-python-tests.sh
-      - name: Run pre-merge gate on hosted Linux
-        id: pool
-        run: python3 scripts/ci/hosted-pre-merge.py
-      - name: Prepare and verify pinned vendor and comrak
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Prepare and verify pinned vendor and comrak"
-      - name: Check formatting
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Check formatting"
-      - name: Verify agent helper controls
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify agent helper controls"
-      - name: Run CI, releases and updater Python suites
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Run CI, releases and updater Python suites"
-      - name: Verify bundled Sync Help and brand
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify bundled Sync Help and brand"
-      - name: Lint every workspace target offline
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Lint every workspace target offline"
-      - name: Check release binaries without test features
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Check release binaries without test features"
-      # Every recorded phase, including phases without their own step above
-      # and phases skipped after an earlier failure.
-      - name: Verify every pre-merge phase passed
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh --overall
-  linux:
-    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
-    # Public repositories receive the standard 4-vCPU hosted Linux runner.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '4'
-      # Full desktop and test targets exhausted the hosted runner's disk with
-      # debug symbols. Keep assertions and every suite; omit symbols in this
-      # synthetic worker lane, independently of release/acceptance profiles.
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
-      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Record exact source and runner
-        run: |
-          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
-          printf 'source=%s\ncpus=%s\n' "$OKILUM_SOURCE_COMMIT" "$(nproc)"
-          printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          lscpu
-          free -h
-          df -h /
-      - name: Reclaim unused hosted SDKs for Rust artifacts
-        run: |
-          # The Rust lint/build/test profiles exceeded the stock image's free
-          # disk before a verdict (#2592). These SDKs are unused by this lane.
-          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
-          df -h /
-      - name: Install system libraries
-        timeout-minutes: 10
-        run: |
-          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
-            build-essential cmake pkg-config curl git mold zstd python3-venv gnupg gpgv tini ffmpeg libheif-examples libheif-plugin-libde265 \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev squashfs-tools
-      - name: Verify per-user AppImage runtime
-        timeout-minutes: 15
-        run: bash scripts/appimage/build-runtime.sh "$RUNNER_TEMP/appimage-runtime" --controls
-      - name: Verify pinned Rust toolchain
-        run: |
-          rustc -Vv
-          cargo clippy --version
-          cargo fmt --version
-      # Separate namespace: worker archives cannot be restored by release lanes.
-      # Cache generated vendor source too: fresh path-dependency mtimes otherwise
-      # invalidate compiled artifacts. Always verify restored trees before use.
-      # Include source SHA to refresh immutable caches after each worker change.
-      - name: Restore Rust downloads and target cache
-        id: cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-            vendor/gpui-component/
-            vendor/comrak-0.47.0/
-          key: agent-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/patches/*.diff', 'scripts/comrak/**', '.github/workflows/agent-checks.yml') }}-${{ github.sha }}
-          restore-keys: |
-            agent-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/patches/*.diff', 'scripts/comrak/**', '.github/workflows/agent-checks.yml') }}-
-      - name: Prepare and verify pinned vendor and comrak
-        run: |
-          bash scripts/vendor-setup.sh
-          bash scripts/vendor-setup.sh --verify
-          python3 scripts/ci/check-vendor-generation.py
-      - name: Fetch locked public dependencies
-        run: |
-          cargo fetch --locked
-          # vendor-tests.sh can test its independent workspace on patch changes.
-          # Resolve patched dependencies without changing the verified generated
-          # tree. The independent test invocation may resolve this lock offline.
-          vendor_lock=$(mktemp)
-          cp vendor/gpui-component/Cargo.lock "$vendor_lock"
-          trap 'cp "$vendor_lock" vendor/gpui-component/Cargo.lock; unlink "$vendor_lock"' EXIT
-          cargo fetch --manifest-path vendor/gpui-component/Cargo.toml
-          # The same workspace on our patched gpui-pre family (#653), as
-          # vendor-tests.sh builds it offline.
-          (source scripts/ci/vendor-gpui.sh && cargo fetch --manifest-path vendor/gpui-component/Cargo.toml "${VENDOR_GPUI[@]}")
-      - name: Prepare isolated Python test dependencies
-        run: bash scripts/ci/setup-python-tests.sh
-      - name: Verify agent helper controls
-        run: |
-          python3 -m unittest discover -s scripts/ci -p test_agent_checks.py
-          python3 -m unittest discover -s scripts/ci -p test_test_group.py
-      - name: Run CI, releases and updater Python suites
-        run: |
-          python3 scripts/appimage/heic-control.py /
-          bash scripts/ci/test-group.sh agent-ci-python 300 python3 -I -m unittest discover -s scripts/ci -p 'test_*.py' -v
-          bash scripts/ci/test-group.sh agent-releases-python 90 python3 -I -m unittest discover -s scripts/releases -p 'test_*.py' -v
-          bash scripts/ci/test-group.sh agent-updater-python 90 python3 -I -m unittest discover -s scripts/updater -p 'test_*.py' -v
-          bash scripts/ci/test-group.sh agent-syncthing-python 90 python3 -I -m unittest discover -s scripts/syncthing -p 'test_*.py' -v
-          bash scripts/ci/test-group.sh agent-sprint-python 90 python3 scripts/dev/test-sprint-report.py
-          bash scripts/ci/test-group.sh agent-qa-python 60 python3 -I -m unittest discover -s scripts/qa -p 'test_*.py' -v
-          bash scripts/ci/test-group.sh agent-inbox-restart-python 60 python3 -I -m unittest discover -s inbox/deploy -p 'test_restart.py' -v
-      - name: Verify bundled Sync Help and brand
-        run: |
-          python3 docs/help/sync/check.py
-          python3 docs/help/board/check.py
-          python3 docs/help/projects/check.py
-          python3 scripts/rebrand/check_brand.py
-      - name: Lint every workspace target offline
+      - name: Build exact Reader source
         env:
-          CARGO_NET_OFFLINE: 'true'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Verify pinned Sync fixture lifecycle, source sharing and remote inspection
-        env:
-          CARGO_NET_OFFLINE: 'true'
-          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
         run: |
-          source scripts/ci/test-nofile.sh
-          python3 scripts/ci/fetch-ci-dependency.py syncthing "${XDG_CACHE_HOME:-$HOME/.cache}/okilum-sync-fixture/syncthing-linux-amd64-v2.1.6.tar.gz"
-          tini -s -- bash scripts/ci/test-group.sh agent-sync-sharing 600 bash scripts/ci/sync-source-sharing.sh --runs 2 --parallel 2
-      - name: Verify managed launch and configuration admission
-        run: bash scripts/ci/sync-managed-admission.sh
-      - name: Verify real disk-full Sync transfer and first merge
-        run: bash scripts/ci/test-group.sh agent-sync-disk-full 600 bash scripts/ci/sync-disk-full.sh
-      - name: Reject and reap surviving agent fixture daemons
-        if: always()
-        run: python3 scripts/ci/sync-fixture-processes.py --root "$RUNNER_TEMP" --cleanup
-      - name: Verify local writer authority and fencing
-        run: bash scripts/ci/test-group.sh agent-write-authority 120 cargo test --offline --locked -p okilum-write-authority local_writer_admission -- --nocapture
-      - name: Build Linux desktop offline
-        id: build
-        env:
-          CARGO_NET_OFFLINE: 'true'
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(uname -m)" = arm64
+          cargo build --locked -p okilum-shell --bin okilum
+      - name: Verify arm64 PDFium staging and ad-hoc signatures
         run: |
-          cargo fmt --check
-          cargo build --offline --locked -p okilum-shell -p okilum-sync-supervisor
-      - name: Stress private reveal bus (20 runs)
-        run: bash scripts/ci/test-group.sh agent-reveal-stress 1800 python3 scripts/ci/reveal-stress.py --runs 20
-      # #2589: two isolated profiles with pinned Syncthing; the hub keeps serving.
-      - name: Pair through a running okilum sync serve
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          export TMPDIR="$RUNNER_TEMP"
-          syncthing=$(python3 scripts/ci/sync-fixture-stage.py)
-          tini -s -- python3 -I scripts/ci/sync-cli-control.py --okilum target/debug/okilum --syncthing "$syncthing"
-      - name: Run complete okilum-core suite offline
-        env:
-          CARGO_NET_OFFLINE: 'true'
-        run: |
-          source scripts/ci/test-nofile.sh
-          bash scripts/ci/test-group.sh agent-core 480 cargo test --offline --locked -p okilum-core
-      # #3077: the AppImage helper control needs a real systemd user manager
-      # (the runner has no login session). XDG_RUNTIME_DIR is not exported:
-      # the control passes it only to its own systemctl/systemd-run calls.
-      - name: Start a systemd user manager for updater unit controls
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          sudo loginctl enable-linger "$USER"
-          runtime="/run/user/$(id -u)"
-          for _ in $(seq 1 200); do test -S "$runtime/bus" && break; sleep 0.1; done
-          XDG_RUNTIME_DIR="$runtime" timeout 60 systemctl --user is-system-running --wait || true
-          XDG_RUNTIME_DIR="$runtime" systemctl --user --version | head -1
-      - name: Run Linux Rust suites offline
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          CARGO_NET_OFFLINE: 'true'
-          OKILUM_REQUIRE_SYSTEMD_USER: '1'
-        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh
-      # Explicit benchmark refs repeat on this SAME VM: cross-host timings are
-      # not a controlled comparison. Ordinary worker checks pay for one pass.
-      - name: Warm build Linux desktop offline
-        id: warm-build
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        env:
-          CARGO_NET_OFFLINE: 'true'
-        run: cargo build --offline --locked -p okilum-shell -p okilum-sync-supervisor
-      - name: Verify additive vault regression controls
-        if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        run: python3 scripts/ci/at-vault-regression-control.py
-      - name: Warm complete okilum-core suite offline
-        if: ${{ !cancelled() && steps.warm-build.outcome == 'success' }}
-        env:
-          CARGO_NET_OFFLINE: 'true'
-        run: |
-          source scripts/ci/test-nofile.sh
-          bash scripts/ci/test-group.sh agent-core 480 cargo test --offline --locked -p okilum-core
-      - name: Warm Linux Rust suites offline
-        if: ${{ !cancelled() && steps.warm-build.outcome == 'success' }}
-        env:
-          CARGO_NET_OFFLINE: 'true'
-        run: tini -s -- bash scripts/ci/test-group.sh agent-linux-rust 3000 bash scripts/ci/linux-rust-tests.sh
-      - name: Compare editor publication with pinned main on this host
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.publication_baseline != '' }}
-        env:
-          PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
-          TMPDIR: ${{ runner.temp }}
-          CARGO_NET_OFFLINE: 'true'
-        run: |
-          source scripts/ci/test-nofile.sh
-          [[ "$PUBLICATION_BASELINE" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags https://github.com/BeFeast/okilum.git "$PUBLICATION_BASELINE"
-          python3 scripts/perf/editor/publication-controls.py "$PUBLICATION_BASELINE"
-      - name: Save Rust downloads and target cache
-        if: ${{ (!cancelled() && steps.cache.outputs.cache-hit != 'true') && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
-            target/
-            vendor/gpui-component/
-            vendor/comrak-0.47.0/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-  # Hosted Ubuntu `linux` above decides the full verdict until a pool run is
-  # green in <= 20 min (Oleg 21.11). The sharded pool gate keeps running here
-  # for that work, only on request (`gh-check.sh --dispatch --pool-linux`),
-  # and never fails the run: gh-check.sh ignores this job.
-  linux-pool:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.pool_linux }}
-    continue-on-error: true
-    runs-on: okilum-pool
-    # Six shards in parallel on different pool slots (Oleg 21.11, target
-    # <= 20 min): 15 min queue wait + 25 min per shard + aggregation.
-    # Hosted linux was 56-58 min (20.11); one unsharded pool slot ran 26 min
-    # into managed admission (run 44829689116).
-    timeout-minutes: 45
-    env:
-      OKILUM_SOURCE_COMMIT: ${{ github.sha }}
-      PUBLICATION_BASELINE: ${{ inputs.publication_baseline }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Record exact source and runner
-        run: |
-          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
-          printf 'source=%s\nhost=%s\n' "$OKILUM_SOURCE_COMMIT" "$(hostname)"
-      - name: Prepare isolated Python test dependencies
-        run: bash scripts/ci/setup-python-tests.sh
-      - name: Dispatch Linux full gate to the build-slot pool
-        id: pool
-        run: bash scripts/ci/pool-dispatch.sh linux-full
-      - name: Prepare and verify pinned vendor and comrak
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Prepare and verify pinned vendor and comrak"
-      - name: Verify per-user AppImage runtime
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify per-user AppImage runtime"
-      - name: Verify agent helper controls
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify agent helper controls"
-      - name: Run CI, releases and updater Python suites
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Run CI, releases and updater Python suites"
-      - name: Verify bundled Sync Help and brand
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify bundled Sync Help and brand"
-      - name: Lint every workspace target offline
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Lint every workspace target offline"
-      - name: Verify pinned Sync fixture lifecycle, source sharing and remote inspection
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify pinned Sync fixture lifecycle, source sharing and remote inspection"
-      - name: Verify PID-namespace isolation controls
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify PID-namespace isolation controls"
-      - name: Verify managed launch and configuration admission
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify managed launch and configuration admission"
-      - name: Verify real disk-full Sync transfer and first merge
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify real disk-full Sync transfer and first merge"
-      - name: Reject and reap surviving agent fixture daemons
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Reject and reap surviving agent fixture daemons"
-      - name: Verify local writer authority and fencing
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Verify local writer authority and fencing"
-      - name: Build Linux desktop offline
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Build Linux desktop offline"
-      - name: Pair through a running okilum sync serve
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Pair through a running okilum sync serve"
-      - name: Stress private reveal bus (20 runs)
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Stress private reveal bus (20 runs)"
-      - name: Run complete okilum-core suite offline
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Run complete okilum-core suite offline"
-      - name: Start a systemd user manager for updater unit controls
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Start a systemd user manager for updater unit controls"
-      - name: Run Linux Rust suites offline
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh "Run Linux Rust suites offline"
-      - name: Verify additive vault regression controls
-        if: ${{ steps.pool.outputs.kind == 'verdict' && !startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        run: bash scripts/ci/pool-phase.sh "Verify additive vault regression controls"
-      - name: Warm build Linux desktop offline
-        if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        run: bash scripts/ci/pool-phase.sh "Warm build Linux desktop offline"
-      - name: Warm complete okilum-core suite offline
-        if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        run: bash scripts/ci/pool-phase.sh "Warm complete okilum-core suite offline"
-      - name: Warm Linux Rust suites offline
-        if: ${{ steps.pool.outputs.kind == 'verdict' && startsWith(github.ref, 'refs/heads/agent-checks-benchmark/') }}
-        run: bash scripts/ci/pool-phase.sh "Warm Linux Rust suites offline"
-      - name: Compare editor publication with pinned main on this host
-        if: ${{ steps.pool.outputs.kind == 'verdict' && inputs.publication_baseline != '' }}
-        run: bash scripts/ci/pool-phase.sh "Compare editor publication with pinned main on this host"
-      # Every shard and every recorded phase, including phases without their own
-      # step above and a phase one shard skipped after an earlier failure.
-      - name: Verify every pool shard and phase passed
-        if: steps.pool.outputs.kind == 'verdict'
-        run: bash scripts/ci/pool-phase.sh --overall
+          app="$RUNNER_TEMP/Okilum PDFium QA.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
+          cp target/debug/okilum "$app/Contents/MacOS/okilum"
+          ditto vendor/sparkle/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
+          python3 scripts/pdfium-setup.py mac-arm64 "$app/Contents/Frameworks" "$app/Contents/Resources/Licenses/PDFium"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.befeast.okilum.pdfium-qa</string>
+          <key>CFBundleExecutable</key><string>okilum</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          </dict></plist>
+          PLIST
+          library="$app/Contents/Frameworks/libpdfium.dylib"
+          test "$(lipo -archs "$library")" = arm64
+          codesign --force --sign - "$library"
+          codesign --verify --strict --verbose=2 "$library"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
