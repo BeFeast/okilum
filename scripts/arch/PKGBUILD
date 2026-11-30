@@ -44,4 +44,5 @@ package() {
             --output "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/okilum.png"
     done
     python3 scripts/third-party-notices.py --stage "$pkgdir/usr/share/licenses/okilum"
+    python3 scripts/pdfium-setup.py linux-x64 "$pkgdir/usr/lib/okilum" "$pkgdir/usr/share/licenses/okilum/PDFium"
 }

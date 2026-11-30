@@ -851,6 +851,8 @@ bundle.stage(Path(sys.argv[1]), "arm64", None)
 PY
 ditto vendor/sparkle/Sparkle.framework "$bundle_stage/Contents/Frameworks/Sparkle.framework"
 python3 scripts/third-party-notices.py --stage "$bundle_stage/Contents/Resources/Licenses"
+python3 scripts/pdfium-setup.py mac-arm64 "$bundle_stage/Contents/Frameworks" "$bundle_stage/Contents/Resources/Licenses/PDFium"
+codesign --force --options runtime --sign "$SPRINT_IDENTITY" "$bundle_stage/Contents/Frameworks/libpdfium.dylib"
 # Reuse the canonical bundle/Info.plist template from build-macos-ci.sh.
 python3 - "$bundle_stage" "$sha" "$build" <<'PY'
 import pathlib, plistlib, sys

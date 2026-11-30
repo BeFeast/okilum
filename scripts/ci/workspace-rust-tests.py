@@ -3,6 +3,7 @@
 import re
 import hashlib
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -86,6 +87,23 @@ def main(*, shared=False):
             if appimage:
                 serial_names.add(name)
     assert names, "workspace test inventory must not be empty"
+    # Cargo's inventory has already resolved any target/profile overrides.
+    # Stage once per profile, then let every shard use the same library.
+    pdf_profiles = set()
+    for raw in inventory.stdout.splitlines():
+        line = ANSI.sub("", raw).strip()
+        match = re.search(r'\((.+[/\\]deps[/\\](?:okilum|okilum_shell_platform|okilum_shell_viewers)-[^)]+)\)$', line)
+        if line.startswith("Running unittests ") and match:
+            pdf_profiles.add(Path(match[1]).parent.parent)
+    pdf_platform = {
+        ('Linux', 'x86_64'): 'linux-x64', ('Linux', 'aarch64'): 'linux-arm64',
+        ('Darwin', 'arm64'): 'mac-arm64', ('Darwin', 'x86_64'): 'mac-x64',
+        ('Windows', 'AMD64'): 'win-x64',
+    }
+    for profile in sorted(pdf_profiles):
+        subprocess.run([sys.executable, 'scripts/pdfium-setup.py',
+                        pdf_platform[(platform.system(), platform.machine())],
+                        str(profile), str(profile / 'pdfium-licenses')], check=True)
     assert not any(LOG in name and REVEAL in name for name in names), "resource groups must be disjoint"
     logs = sum(LOG in name for name in names)
     reveals = sum(REVEAL in name for name in names)

@@ -65,9 +65,6 @@ tree-sitter = { opt-level = 3 }
 gpui-pre-sum-tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 # PDF pages rasterize on the CPU; unoptimised they take seconds each (#477).
-hayro = { opt-level = 3 }
-hayro-interpret = { opt-level = 3 }
-hayro-syntax = { opt-level = 3 }
 vello_cpu = { opt-level = 3 }
 vello_common = { opt-level = 3 }
 

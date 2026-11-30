@@ -10,31 +10,42 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 
 def run_with_pikepdf():
     uv_version = '0.10.12'
     pins = {
-        'x86_64': 'ec72570c9d1f33021aa80b176d7baba390de2cfeb1abcbefca346d563bf17484',
-        'aarch64': '0ed7d20f49f6b9b60d45fdfcac28f3ac01a671a6ef08672401ed2833423fea2a',
+        ('Linux', 'x86_64'): ('x86_64-unknown-linux-gnu', 'ec72570c9d1f33021aa80b176d7baba390de2cfeb1abcbefca346d563bf17484'),
+        ('Linux', 'aarch64'): ('aarch64-unknown-linux-gnu', '0ed7d20f49f6b9b60d45fdfcac28f3ac01a671a6ef08672401ed2833423fea2a'),
+        ('Darwin', 'arm64'): ('aarch64-apple-darwin', 'ae738b5661a900579ec621d3918c0ef17bdec0da2a8a6d8b161137cd15f25414'),
+        ('Darwin', 'x86_64'): ('x86_64-apple-darwin', '17443e293f2ae407bb2d8d34b875ebfe0ae01cf1296de5647e69e7b2e2b428f0'),
+        ('Windows', 'AMD64'): ('x86_64-pc-windows-msvc', '4c1d55501869b3330d4aabf45ad6024ce2367e0f3af83344395702d272c22e88'),
     }
     with tempfile.TemporaryDirectory(prefix='okilum-pdf-fixture-') as scratch:
         uv = shutil.which('uv')
         if uv is None:
-            arch = platform.machine()
-            if platform.system() != 'Linux' or arch not in pins:
+            host = (platform.system(), platform.machine())
+            if host not in pins:
                 raise SystemExit('Install uv or pikepdf 10.18.3 to generate PDF fixtures')
-            package = f'uv-{arch}-unknown-linux-gnu'
-            url = f'https://github.com/astral-sh/uv/releases/download/{uv_version}/{package}.tar.gz'
+            platform_suffix, digest = pins[host]
+            windows = host[0] == 'Windows'
+            package = f'uv-{platform_suffix}'
+            ext = 'zip' if windows else 'tar.gz'
+            url = f'https://github.com/astral-sh/uv/releases/download/{uv_version}/{package}.{ext}'
             with urllib.request.urlopen(url, timeout=60) as response:
                 data = response.read()
-            if hashlib.sha256(data).hexdigest() != pins[arch]:
+            if hashlib.sha256(data).hexdigest() != digest:
                 raise SystemExit('Fixture runner checksum mismatch')
-            uv = Path(scratch) / 'uv'
-            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-                uv.write_bytes(archive.extractfile(f'{package}/uv').read())
-            uv.chmod(0o700)
+            uv = Path(scratch) / ('uv.exe' if windows else 'uv')
+            if windows:
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    uv.write_bytes(archive.read('uv.exe'))
+            else:
+                with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                    uv.write_bytes(archive.extractfile(f'{package}/uv').read())
+                uv.chmod(0o700)
         subprocess.run([uv, 'run', '--no-project', '--with', 'pikepdf==10.18.3',
                         'python', *sys.argv], check=True)
 
