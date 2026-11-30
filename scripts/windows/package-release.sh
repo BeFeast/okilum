@@ -34,6 +34,9 @@ PY
 
 signed_release() {
     local programs=("$payload/okilum.exe" "$payload/okilum-sync-supervisor.exe")
+    if [ -f "$payload/pdfium.dll" ]; then
+        programs+=("$payload/pdfium.dll")
+    fi
     if [ -f "$payload/syncthing.exe" ]; then
         # Pinned ssign refuses existing signatures. Strip only the verified
         # upstream certificate table, never a section or preceding overlay.
@@ -44,7 +47,7 @@ signed_release() {
     { [ ! -f "$payload/syncthing.exe" ] || python3 "$here/../syncthing/windows_bundle.py" seal --payload "$payload"; } &&
     python3 "$here/portable-zip.py" "$payload" "$version" &&
     OKILUM_WINDOWS_SIGN_TEMPLATE="$here/sign.sh {{file...}}" \
-    OKILUM_WINDOWS_SIGN_EXCLUDE='[\\/](okilum|okilum-sync-supervisor|syncthing)\.exe$' \
+    OKILUM_WINDOWS_SIGN_EXCLUDE='[\\/]((okilum|okilum-sync-supervisor|syncthing)\.exe|pdfium\.dll)$' \
         bash "$here/pack.sh" "$tools" "$payload" "$output" &&
     python3 "$here/verify-signatures.py" "$output" "$payload"/okilum-*-x86_64.zip
 }

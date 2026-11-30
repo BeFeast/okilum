@@ -646,6 +646,12 @@ def run(args, scenario, output, result):
             finally:
                 source.write_bytes(original)
         args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
+        if pdfium_setup.is_file() and any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ())):
+            profile = Path(args.binary).parent
+            platform = 'linux-arm64' if os.uname().machine == 'aarch64' else 'linux-x64'
+            command(sys.executable, str(pdfium_setup), platform, str(profile),
+                    str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
     try:
         require_app_binary(binary)

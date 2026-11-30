@@ -55,6 +55,9 @@ jobs:
           $icon = Join-Path $env:RUNNER_TEMP 'windows-native-icon/okilum.ico'
           "OKILUM_WINDOWS_ICON=$icon" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: bash scripts/vendor-setup.sh
+      - name: Stage the pinned PDFium test runtime
+        if: inputs.package == 'okilum-shell-platform' || inputs.package == 'okilum-shell-viewers' || inputs.package == 'okilum-shell'
+        run: python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses
       - shell: pwsh
         env: {PKG: '${{ inputs.package }}', FEATURES: '${{ inputs.features }}', FILTER: '${{ inputs.test-filter }}'}
         run: |
