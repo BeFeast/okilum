@@ -13,8 +13,9 @@ steps:
     keys_after_type: [Return]
     pixels: {region: [300, 120, 1000, 450], expression: "r>0.95 && r-g>0.06 && g-b>0.10 && g>0.72 && b>0.25 ? 1 : 0", min: 30, max: 25000}
   - id: next-match
-    click: [644, 108]
+    keys: [Return]
     text: Okilum sample page 2
   - id: previous-match
-    click: [583, 108]
+    keys: [Return]
+    mods: [shift]
     text: Okilum sample page 1
