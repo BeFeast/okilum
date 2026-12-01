@@ -14,7 +14,7 @@ pub(crate) use okilum_shell_sync::reader_settings_sync::{
 pub(crate) use okilum_shell_sync::reader_settings_sync::{
     capture_helper_before_update, relocate_moved_app, restart_replaced_helper,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) use okilum_shell_sync::reader_settings_sync::{serial_actions, ADMISSION};
 
 #[cfg(unix)]
