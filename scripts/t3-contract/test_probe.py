@@ -156,7 +156,7 @@ class ProbeTests(unittest.TestCase):
                                       server_base_dir=str(base), candidate_schema=str(schema),
                                       client_probe=str(client), receipt=str(receipt))
             calls = []
-            def command(argv, *, env, timeout, input_data=None):
+            def command(argv, *, env, timeout, input_data=None, native_client=False):
                 calls.append((argv, env, timeout))
                 self.assertNotIn('serve', argv)
                 self.assertNotIn('update', argv)
@@ -170,6 +170,9 @@ class ProbeTests(unittest.TestCase):
                     return b'{"thread_id":"scratch-fixture"}'
                 if 'pairing' in argv:
                     return b'{"credential":"SECRET-TOKEN"}'
+                self.assertTrue(native_client)
+                if fail_stage in probe.HTTP_FAILURE_PATHS:
+                    raise probe.ProbeFailure(fail_stage, 'http_contract_failed')
                 data = json.loads(input_data)
                 self.assertEqual(data['credential'], 'SECRET-TOKEN')
                 self.assertRegex(data['expected_title'], r'^Okilum contract scratch ')
@@ -187,7 +190,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
             return result, calls
 
-    def test_full_five_proofs_and_exact_inputs_required_for_pass(self):
+    def test_all_proofs_and_exact_inputs_required_for_pass(self):
         result, calls = self.run_fixture()
         self.assertEqual(result['status'], 'PASS')
         self.assertTrue(all(result[flag] for flag in probe.FLAGS))
@@ -196,6 +199,23 @@ class ProbeTests(unittest.TestCase):
             self.assertRegex(result[key], '^[a-f0-9]{64}$')
         self.assertEqual(result['schema_informational_count'], 1)
         self.assertEqual(len(calls), 4)
+
+    def test_http_runtime_failure_names_the_route(self):
+        for stage, route in probe.HTTP_FAILURE_PATHS.items():
+            with self.subTest(stage=stage):
+                result, _ = self.run_fixture(fail_stage=stage)
+                self.assertEqual(result['status'], 'FAIL')
+                self.assertEqual(result['stage'], stage)
+                self.assertEqual(result['route'], route)
+                self.assertTrue(all(result[flag] is False for flag in probe.FLAGS))
+
+    def test_native_exit_accepts_only_fixed_http_stage_labels(self):
+        for stage, expected in (('history', 'http_contract_failed'), ('secret', 'nonzero_exit')):
+            with self.subTest(stage=stage), self.assertRaises(probe.ProbeFailure) as failure:
+                command = f'import sys; print({json.dumps(json.dumps({"stage": stage}))}); sys.exit(1)'
+                probe.run_private([sys.executable, '-c', command], env={}, timeout=3,
+                                  native_client=True)
+            self.assertEqual(failure.exception.code, expected)
 
     def test_no_full_pass_for_legacy_or_partial_proof(self):
         for flags in ({'paired': True, 'snapshot': True, 'resume': True},
