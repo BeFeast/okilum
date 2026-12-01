@@ -928,9 +928,7 @@ impl PreparedReplacement<'_> {
             ));
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(hook) = AFTER_REPLACE.with(|hook| hook.borrow_mut().take()) {
-            hook(&path);
-        }
+        run_after_replace_hook(&path);
         let (displaced_guard, displaced, displaced_info) =
             read_file(&backup).with_context(|| {
                 format!(
@@ -1008,7 +1006,7 @@ impl PreparedReplacement<'_> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-type AfterReplaceHook = Box<dyn FnOnce(&Path)>;
+type AfterReplaceHook = (OsString, Box<dyn FnOnce(&Path)>);
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -1017,8 +1015,26 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn after_replace_for_test(hook: impl FnOnce(&Path) + 'static) {
-    AFTER_REPLACE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+pub fn after_replace_for_test(name: &OsStr, hook: impl FnOnce(&Path) + 'static) {
+    AFTER_REPLACE.with(|slot| *slot.borrow_mut() = Some((name.to_owned(), Box::new(hook))));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_after_replace_hook(path: &Path) {
+    let hook = AFTER_REPLACE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(name, _)| path.file_name() == Some(name))
+        {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook(path);
+    }
 }
 
 /// Restore a known backup to a vacant public name, using the checked handle
@@ -1514,7 +1530,7 @@ mod tests {
 
     #[test]
     fn windows_restores_original_after_staging_substitution_at_replace() {
-        for late_edit in [false, true] {
+        for (late_edit, keep_published) in [(false, false), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let directory = Directory::open(temp.path()).unwrap();
             let name = OsStr::new("note.md");
@@ -1536,6 +1552,9 @@ mod tests {
                     |note, stage, backup| {
                         if late_edit {
                             replace_files(note, stage, backup)?;
+                            if keep_published {
+                                fs::rename(note, note.with_extension("published"))?;
+                            }
                             let edit = note.with_extension("edit");
                             fs::write(&edit, boundary_bytes)?;
                             fs::rename(edit, note)?;
@@ -1574,7 +1593,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let backup = plan.preimage_path().to_owned();
-        after_replace_for_test(|note| fs::write(note, b"late edit").unwrap());
+        after_replace_for_test(name, |note| fs::write(note, b"late edit").unwrap());
         let outcome = plan.commit();
         assert_eq!(fs::read(&note).unwrap(), b"late edit");
         assert_eq!(fs::read(backup).unwrap(), b"original");
