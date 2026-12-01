@@ -162,9 +162,15 @@ mod tests {
         let kept = folder.undo(root).unwrap_err().to_string();
         assert!(kept.contains("no longer empty"), "{kept}");
 
-        // Same bytes, different file: still kept.
-        std::fs::remove_file(root.join("state/dev/new/b.md")).unwrap();
-        std::fs::write(root.join("state/dev/new/b.md"), "# B\n").unwrap();
+        // Same bytes, different file: still kept. The replacement is renamed
+        // over the original so both exist at once and cannot share an inode
+        // (a remove then write can reuse the freed inode on ext4).
+        std::fs::write(root.join("state/dev/new/b.tmp"), "# B\n").unwrap();
+        std::fs::rename(
+            root.join("state/dev/new/b.tmp"),
+            root.join("state/dev/new/b.md"),
+        )
+        .unwrap();
         assert!(b.undo(root).unwrap_err().to_string().contains("replaced"));
         std::fs::remove_file(root.join("state/dev/new/b.md")).unwrap();
         folder.undo(root).unwrap();
