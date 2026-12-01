@@ -96,6 +96,10 @@ fn identity(path: &Path) -> Result<Identity> {
 pub fn account_directory() -> Result<PathBuf> {
     #[cfg(any(test, feature = "test-isolation"))]
     test_isolation::ensure_linked();
+    #[cfg(all(windows, any(test, feature = "test-isolation")))]
+    if let Some(state) = test_isolation::state_directory() {
+        return Ok(state.join("okilum").join("local-writers-v1"));
+    }
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
         .map(|p| PathBuf::from(p).join("Library/Application Support/com.befeast.okilum"));
