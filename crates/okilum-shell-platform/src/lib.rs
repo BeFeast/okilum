@@ -22,6 +22,7 @@ pub mod open_in;
 #[cfg(any(windows, test, feature = "test-support"))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod own_window_capture;
+pub mod path_resolution;
 pub mod pdf_engine;
 pub mod platform;
 pub mod reader_capture;
@@ -35,6 +36,9 @@ pub mod reader_trash_fs;
 pub mod reader_trash_fs;
 #[cfg(windows)]
 pub mod url_protocol;
+#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod windows_uninstall;
 
 #[cfg(test)]
 #[allow(dead_code)]
