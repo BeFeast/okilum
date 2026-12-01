@@ -288,6 +288,11 @@ impl Engine {
         Ok((id, sizes, encryption))
     }
 
+    #[cfg(test)]
+    pub(crate) fn document_handle(&self, id: u64) -> Option<FPDF_DOCUMENT> {
+        self.documents.get(&id).map(|document| document.handle)
+    }
+
     pub(crate) fn close_document(&mut self, id: u64) {
         if let Some(source) = self.documents.remove(&id) {
             unsafe { self.pdfium.bindings().FPDF_CloseDocument(source.handle) };

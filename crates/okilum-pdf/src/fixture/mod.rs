@@ -1,4 +1,33 @@
 //! Writes small, valid PDFs for tests, so no large binary is committed.
+//!
+//! With the `fixture-matrix` feature (always on in this crate's own tests) it
+//! also generates the form, image and structure fixtures of the PDF tool
+//! design (section 4.2) and the independent-reader check
+//! [`assert_readable_everywhere`].
+
+#[cfg(any(test, feature = "fixture-matrix"))]
+mod forms;
+#[cfg(any(test, feature = "fixture-matrix"))]
+mod images;
+#[cfg(any(test, feature = "fixture-matrix"))]
+mod readers;
+#[cfg(any(test, feature = "fixture-matrix"))]
+mod structure;
+#[cfg(any(test, feature = "fixture-matrix"))]
+mod writer;
+
+#[cfg(any(test, feature = "fixture-matrix"))]
+pub use forms::{forms, FieldKind, FORM_FIELDS};
+#[cfg(any(test, feature = "fixture-matrix"))]
+pub use images::{images, IMAGE_FIXTURE};
+#[cfg(any(test, feature = "fixture-matrix"))]
+pub use readers::{
+    assert_readable_everywhere, hayro_render, readable_everywhere, Readback, RgbaBitmap,
+};
+#[cfg(any(test, feature = "fixture-matrix"))]
+pub use structure::{signed, structure, STRUCTURE_PAGES};
+#[cfg(any(test, feature = "fixture-matrix"))]
+pub use writer::{text_string, zlib_stored, Writer};
 
 /// One page per entry: (width, height, fill RGB). Each page is filled
 /// with its colour and carries a line of Helvetica text, with the standard PDF font.

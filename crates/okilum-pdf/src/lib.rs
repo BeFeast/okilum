@@ -11,6 +11,10 @@ pub mod render;
 pub mod text;
 
 #[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
+mod spikes;
+#[cfg(test)]
 mod tests;
 
 pub use doc::{EncryptionInfo, OpenError, PdfDocument, Permissions};
