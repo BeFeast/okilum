@@ -30,6 +30,8 @@ const NAMES_PLACEHOLDER: &str = "Go to note, project or file";
 /// Pins and projects past these counts stay in the title bar and the switcher.
 const PINNED_SHOWN: usize = 9;
 const PROJECTS_SHOWN: usize = 5;
+/// Rows one palette query returns, in both modes.
+const QUERY_LIMIT: usize = 100;
 
 pub(super) fn bind_palette_keys(cx: &mut App) {
     cx.bind_keys([
@@ -1086,7 +1088,7 @@ impl Reader {
                             &searcher,
                             eligible_paths(&vault).iter().map(String::as_str),
                             &query,
-                            100,
+                            QUERY_LIMIT,
                         )
                         .map(|rows| (rows, String::new()))
                         .map_err(|error| error.to_string()),
@@ -1141,7 +1143,7 @@ impl Reader {
                         &query,
                         &recent,
                         |path| vault.folders().project_contains(&first, path),
-                        100,
+                        QUERY_LIMIT,
                     )
                 };
                 let rows = found
@@ -1835,10 +1837,11 @@ impl Reader {
             } else {
                 "Esc Clear"
             };
+            let count = palette_result_count(full_text, rows.len(), &items);
             if full_text {
-                format!("↑ ↓ Select · Enter Open · {escape}")
+                format!("{count}↑ ↓ Select · Enter Open · {escape}")
             } else {
-                format!("↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
+                format!("{count}↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
             }
         };
         div()
@@ -1911,11 +1914,66 @@ impl Reader {
     }
 }
 
+fn palette_result_count(
+    full_text: bool,
+    row_count: usize,
+    items: &[(PaletteSection, PaletteItem)],
+) -> String {
+    let (count, noun) = if full_text {
+        (row_count, ("match", "matches"))
+    } else {
+        let files = items
+            .iter()
+            .filter(|(_, item)| matches!(item, PaletteItem::File(_)))
+            .count();
+        (files, ("file", "files"))
+    };
+    // The query cap is reached before Pinned/Recent deduplication.
+    let capped = row_count >= QUERY_LIMIT;
+    match count {
+        0 => String::new(),
+        _ if capped => format!("{QUERY_LIMIT}+ {} · ", noun.1),
+        1 => format!("1 {} · ", noun.0),
+        n => format!("{n} {} · ", noun.1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn query_cap_survives_a_duplicate_in_recent() {
+        let mut items: Vec<_> = (1..QUERY_LIMIT)
+            .map(|row| (PaletteSection::Files, PaletteItem::File(row)))
+            .collect();
+        items.push((
+            PaletteSection::Recent,
+            PaletteItem::Note(reader_title_nav::Entry {
+                path: "recent.md".into(),
+                label: "Recent".into(),
+                location: None,
+                age: None,
+                folder: false,
+                unsaved: false,
+            }),
+        ));
+
+        assert_eq!(
+            palette_result_count(false, QUERY_LIMIT, &items),
+            "100+ files · "
+        );
+        assert_eq!(
+            palette_result_count(false, QUERY_LIMIT - 1, &items),
+            "99 files · "
+        );
+        assert_eq!(
+            palette_result_count(true, QUERY_LIMIT, &items),
+            "100+ matches · "
+        );
+    }
 
     #[gpui::test]
     fn aliases_open_the_canonical_note_from_quick_open_and_body_links(cx: &mut TestAppContext) {

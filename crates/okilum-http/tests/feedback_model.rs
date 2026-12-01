@@ -18,6 +18,10 @@ mod ui_zoom_diagnostics;
 #[path = "../../okilum-shell/src/reader_feedback/identity.rs"]
 mod identity;
 
+// Use the production timing parser without linking the GPUI viewer crate.
+#[path = "../../okilum-shell-viewers/src/reader_media/timing.rs"]
+mod reader_media;
+
 #[allow(dead_code)]
 #[path = "../../okilum-shell/src/reader_feedback/video.rs"]
 mod video;
