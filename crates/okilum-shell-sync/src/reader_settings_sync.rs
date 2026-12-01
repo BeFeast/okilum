@@ -1840,6 +1840,31 @@ mod health;
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 pub use health::{capture_helper_before_update, relocate_moved_app, restart_replaced_helper};
 
+#[cfg(all(target_os = "macos", not(test), feature = "test-support"))]
+pub use isolated_helper_lifecycle::{
+    capture_helper_before_update, relocate_moved_app, restart_replaced_helper,
+};
+
+// Cargo can unify dev-dependency features into the regular app binary when
+// building all targets. That binary still imports these entry points, but an
+// isolated test-support build must never touch the account's Sync helper.
+#[cfg(all(target_os = "macos", not(test), feature = "test-support"))]
+mod isolated_helper_lifecycle {
+    use okilum_sync_controller::sidecar::macos::{relocation, replaced};
+
+    pub fn capture_helper_before_update() -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn relocate_moved_app() -> anyhow::Result<Option<relocation::Outcome>> {
+        Ok(None)
+    }
+
+    pub fn restart_replaced_helper() -> anyhow::Result<Option<replaced::Outcome>> {
+        Ok(None)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     pub use super::draw_sync_fixture;

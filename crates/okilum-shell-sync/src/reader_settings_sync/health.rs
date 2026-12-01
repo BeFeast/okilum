@@ -79,7 +79,7 @@ pub(super) fn attention_label(message: Option<&str>) -> &'static str {
     }
     #[cfg(target_os = "macos")]
     {
-        return "Fix";
+        "Fix"
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -381,16 +381,16 @@ pub(super) fn restart_managed() -> anyhow::Result<()> {
 
 /// #2931: the helper identity the old app records right before Sparkle
 /// replaces its bundle, in app-owned state (removed with the state directory).
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 const HELPER_SNAPSHOT: &str = "sync-helper-before-update.json";
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 fn helper_snapshot_path() -> anyhow::Result<PathBuf> {
     Ok(reader_history::state_directory()?.join(HELPER_SNAPSHOT))
 }
 
 /// This bundle's exact helper path.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 fn bundle_helper() -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
     let own = std::env::current_exe()?.canonicalize()?;
