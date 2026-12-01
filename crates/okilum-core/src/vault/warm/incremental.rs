@@ -183,7 +183,7 @@ impl State {
             if !path.is_empty()
                 && known
                     .get(&path)
-                    .is_none_or(|kind| *kind == EntryKind::Attachment)
+                    .is_none_or(|kind| *kind != EntryKind::Directory)
             {
                 match std::fs::symlink_metadata(&absolute) {
                     Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {

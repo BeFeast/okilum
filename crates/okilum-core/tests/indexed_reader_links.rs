@@ -218,7 +218,7 @@ fn single_file_sibling_verification_keeps_the_original_rendered_url_actionable()
     std::fs::write(root.path().join("note.md"), "# Start").unwrap();
     std::fs::write(root.path().join("sibling.md"), "# Sibling").unwrap();
     let mut vault = Vault::from_note_paths(["note.md".to_owned()]);
-    vault.root = root.path().to_owned();
+    vault.root = okilum_core::vault::canonical_root(root.path()).unwrap();
     vault.single_file = true;
     // Complete within the currently browsed quick scope; sibling is not in
     // that snapshot. Live verification may discover it, rendering may not.
