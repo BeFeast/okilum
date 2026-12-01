@@ -1646,7 +1646,17 @@ impl FileEditor {
             }
         }
         match committed? {
-            crate::windows_files::Replacement::Conflict => return Ok(Save::Conflict),
+            crate::windows_files::Replacement::Conflict
+            | crate::windows_files::Replacement::ConflictWithBackup { .. }
+            | crate::windows_files::Replacement::ConflictAfterRestore { .. } => {
+                return Ok(Save::Conflict);
+            }
+            crate::windows_files::Replacement::StagingSubstitution { recovery } => {
+                anyhow::bail!(
+                    "The save installed a different file and restored the previous note. The displaced file is at {}",
+                    recovery.display()
+                );
+            }
             crate::windows_files::Replacement::Saved { .. } => {}
         }
         if self.raw_transaction.is_some() {

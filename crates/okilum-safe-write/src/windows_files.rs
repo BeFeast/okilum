@@ -915,8 +915,7 @@ impl PreparedReplacement<'_> {
         );
         // ReplaceFileW opens the replacement without sharing reads (CI,
         // 2026-12-01: ERROR_SHARING_VIOLATION while this lock was held), so
-        // the lock ends here. The published bytes are checked again below
-        // and a change in this gap is reversed.
+        // the lock ends here. Check the result before acknowledging the save.
         drop(staging);
         if let Err(error) = publish(&path, &prepared, &backup) {
             return Err(recover_partial_replace(
@@ -939,13 +938,7 @@ impl PreparedReplacement<'_> {
                 )
             })?;
         let displaced_identity = identity(&displaced_info);
-        if displaced != expected || displaced_identity != identity(&info) {
-            drop(displaced_guard);
-            reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
-            return Ok(Replacement::Conflict);
-        }
-        let source_security = Descriptor::from_file(&displaced_guard)?;
-        drop(displaced_guard);
+        let displaced_matches = displaced == expected && displaced_identity == identity(&info);
         drop(guard);
         // REPLACEFILE_WRITE_THROUGH is unsupported by Windows. Flush the file
         // before and after replacement instead of claiming that flag works.
@@ -959,43 +952,65 @@ impl PreparedReplacement<'_> {
                     .open(&path)
             })?;
             let committed_info = information(&committed)?;
-            if identity(&committed_info) != prepared_identity {
-                return Ok(None);
-            }
-            plain(&committed_info, false, &committed)?;
-            let actual = read_from_start(&committed)?;
-            Ok(Some((committed, actual)))
+            Ok((committed, committed_info))
         })();
-        let (committed, actual) = match checked {
-            Ok(Some(checked)) => checked,
-            Ok(None) => {
-                // A different file can be installed in the release-to-replace
-                // gap or arrive after publication. In either case retain it
-                // separately when bringing the checked original back.
-                reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
-                return Ok(Replacement::Conflict);
+        let (committed, committed_info) = match checked {
+            Ok(checked) => checked,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(Replacement::ConflictWithBackup { preimage: backup });
             }
             Err(error) => {
-                reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
-                return Err(error.context(
-                    "The published file could not be verified; the original was put back",
-                ));
+                return Err(error.context(format!(
+                    "The published file could not be verified; inspect the original at {}",
+                    backup.display()
+                )));
             }
         };
-        if actual != proposed {
-            drop(committed);
-            let recovery = reverse_replacement(
+        if identity(&committed_info) != prepared_identity {
+            // A later rename-over can remove the prepared file. Only a
+            // surviving, linked staging file is evidence of substitution.
+            if !directory.staging_survives(prepared_identity) {
+                return Ok(Replacement::ConflictWithBackup { preimage: backup });
+            }
+            return reverse_replacement(
                 &path,
-                &backup,
+                backup,
                 displaced_identity,
-                &directory.path,
-                "changed",
-            )?;
-            bail!(StagingChanged(format!(
-                "The prepared file changed after verification; the original was put back. Inspect {}",
-                recovery.display()
-            )));
+                displaced_guard,
+                committed,
+                prepared_identity,
+            );
         }
+        let verify = || -> Result<_> {
+            plain(&committed_info, false, &committed)?;
+            read_from_start(&committed)
+        };
+        if verify().with_context(|| {
+            format!(
+                "The published file could not be verified; inspect the original at {}",
+                backup.display()
+            )
+        })? != proposed
+        {
+            // This can be a later in-place edit. Its identity alone cannot
+            // establish when the bytes changed, so leave it at the note name.
+            return Ok(Replacement::ConflictWithBackup { preimage: backup });
+        }
+        if !displaced_matches {
+            return reverse_replacement(
+                &path,
+                backup,
+                displaced_identity,
+                displaced_guard,
+                committed,
+                prepared_identity,
+            );
+        }
+        let source_security = Descriptor::from_file(&displaced_guard)?;
         // ReplaceFileW can add an explicit grant for the displaced owner when
         // fallback ownership differs. Restore only the DACL, through a handle
         // checked against this publication; never change owner or group here.
@@ -1004,6 +1019,61 @@ impl PreparedReplacement<'_> {
         )?;
         committed.sync_all().context("The replacement completed but durability could not be confirmed; retain draft and recovery files")?;
         Ok(Replacement::Saved { preimage: backup })
+    }
+}
+
+impl Directory {
+    fn staging_survives(&self, identity: Identity) -> bool {
+        let Identity::Full { file, .. } = identity else {
+            return false;
+        };
+        let mut descriptor = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            ..Default::default()
+        };
+        if self.refs {
+            descriptor.Type = ExtendedFileIdType;
+            descriptor.Anonymous.ExtendedFileId = FILE_ID_128 { Identifier: file };
+        } else {
+            let (low, high) = file.split_at(8);
+            if high != [0; 8] {
+                return false;
+            }
+            descriptor.Type = FileIdType;
+            descriptor.Anonymous.FileId = i64::from_le_bytes(low.try_into().unwrap());
+        }
+        let directory = self._ancestors.last().unwrap();
+        // The retained directory identifies the volume. The descriptor lives
+        // through the call and a successful handle is transferred to File.
+        let handle = unsafe {
+            OpenFileById(
+                directory.as_raw_handle(),
+                &descriptor,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        let mut standard = FILE_STANDARD_INFO::default();
+        // A delete-pending file can still have an open handle held by an
+        // outside reader after its name was replaced.
+        let read_standard = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStandardInfo,
+                (&mut standard as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        read_standard != 0
+            && !standard.DeletePending
+            && standard.NumberOfLinks > 0
+            && file_identity(&file).is_ok_and(|actual| actual == identity)
     }
 }
 
@@ -1078,31 +1148,62 @@ fn recover_partial_replace(
 
 fn reverse_replacement(
     path: &Path,
-    backup: &Path,
+    backup: PathBuf,
     original: Identity,
-    folder: &Path,
-    suffix: &str,
-) -> Result<PathBuf> {
-    let recovery = folder.join(format!(".okilum-save-{}.{suffix}", uuid::Uuid::new_v4()));
-    let reverse = || -> Result<()> {
-        if restore_backup_no_replace(backup, path, original)? {
-            return Ok(());
-        }
-        if let Err(error) = replace_files(path, backup, &recovery) {
-            // A partial reversal displaced the raced file to recovery but
-            // left the original in backup. Fill the gap without clobbering.
-            if is_partial_replace(&error) && restore_backup_no_replace(backup, path, original)? {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        Ok(())
+    displaced_guard: File,
+    committed: File,
+    proposed: Identity,
+) -> Result<Replacement> {
+    let actual = file_identity(&committed)?;
+    let recovery = backup.with_file_name(format!(".okilum-save-{}.raced", uuid::Uuid::new_v4()));
+    ensure!(
+        !recovery.try_exists()?,
+        "A recovery destination already exists; inspect the original at {}",
+        backup.display()
+    );
+    drop(displaced_guard);
+    drop(committed);
+    let confirm = || -> Result<Identity> {
+        let current = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        file_identity(&current)
     };
-    reverse().with_context(|| format!(
-        "The replacement could not be reversed; inspect the original at {}, the backup at {}, and the raced file at {}",
-        path.display(), backup.display(), recovery.display()
-    ))?;
-    Ok(recovery)
+
+    // The path is occupied by the checked publication. A create-only restore
+    // is relevant only if ReplaceFileW subsequently reports a partial move.
+    let note_text = wide(path)?;
+    let backup_text = wide(&backup)?;
+    let recovery_text = wide(&recovery)?;
+    match retry(|| {
+        // Recheck the identity on every retry after releasing the read guard.
+        if !confirm().is_ok_and(|id| id == actual) {
+            return Ok(false);
+        }
+        replace_files_raw(&note_text, &backup_text, &recovery_text)?;
+        Ok(true)
+    }) {
+        Ok(false) => return Ok(Replacement::ConflictWithBackup { preimage: backup }),
+        Ok(true) => {}
+        Err(error) => {
+            let error = anyhow::Error::from(error);
+            let restored = is_partial_replace(&error)
+                && matches!(restore_backup_no_replace(&backup, path, original), Ok(true));
+            if !restored {
+                return Err(error.context(format!(
+                "The replacement could not be reversed; inspect {}, the preimage at {}, and the recovery path {}",
+                path.display(), backup.display(), recovery.display()
+                )));
+            }
+        }
+    }
+    if proposed == actual {
+        Ok(Replacement::ConflictAfterRestore { recovery })
+    } else {
+        Ok(Replacement::StagingSubstitution { recovery })
+    }
 }
 
 fn with_retained(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
@@ -1433,30 +1534,47 @@ fn replace_files(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
     let note = wide(note)?;
     let proposed = wide(proposed)?;
     let backup = wide(backup)?;
-    retry(|| {
-        if unsafe {
-            ReplaceFileW(
-                note.as_ptr(),
-                proposed.as_ptr(),
-                backup.as_ptr(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    })?;
+    retry(|| replace_files_raw(&note, &proposed, &backup))?;
     Ok(())
+}
+
+fn replace_files_raw(note: &[u16], proposed: &[u16], backup: &[u16]) -> std::io::Result<()> {
+    if unsafe {
+        ReplaceFileW(
+            note.as_ptr(),
+            proposed.as_ptr(),
+            backup.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[derive(Debug)]
 pub enum Replacement {
-    Saved { preimage: PathBuf },
+    Saved {
+        preimage: PathBuf,
+    },
     Conflict,
+    ConflictWithBackup {
+        preimage: PathBuf,
+    },
+    /// The conflicting revision is back at the note name and this path
+    /// contains the verified proposal already recorded in Markdown history.
+    ConflictAfterRestore {
+        recovery: PathBuf,
+    },
+    /// The source was restored after a staging-name substitution. The file
+    /// displaced by the reversal is outside the caller's draft history.
+    StagingSubstitution {
+        recovery: PathBuf,
+    },
 }
 
 /// Whether the current user could replace `path` in place, decided by the
@@ -1524,6 +1642,7 @@ mod tests {
                 .prepare_replace(name, b"original", b"verified")
                 .unwrap()
                 .unwrap();
+            let preimage = plan.preimage_path().to_owned();
             assert_eq!(plan.read_staged().unwrap(), b"verified");
             let boundary_bytes = if late_edit {
                 b"late edit"
@@ -1548,16 +1667,19 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert!(matches!(outcome, Replacement::Conflict));
             if late_edit {
                 assert_eq!(fs::read(&note).unwrap(), boundary_bytes);
+                let Replacement::ConflictWithBackup { preimage: backup } = outcome else {
+                    panic!("expected a conflict with the retained original");
+                };
+                assert_eq!(backup, preimage);
+                assert_eq!(fs::read(backup).unwrap(), b"original");
             } else {
                 assert_eq!(fs::read(&note).unwrap(), b"original");
-                assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
-                    let path = entry.unwrap().path();
-                    path.extension().is_some_and(|ext| ext == "raced")
-                        && fs::read(path).unwrap() == boundary_bytes
-                }));
+                let Replacement::StagingSubstitution { recovery } = outcome else {
+                    panic!("expected the path of the displaced substitution");
+                };
+                assert_eq!(fs::read(recovery).unwrap(), boundary_bytes);
             }
         }
     }
@@ -1578,7 +1700,10 @@ mod tests {
         let outcome = plan.commit();
         assert_eq!(fs::read(&note).unwrap(), b"late edit");
         assert_eq!(fs::read(backup).unwrap(), b"original");
-        assert!(matches!(outcome.unwrap(), Replacement::Conflict));
+        assert!(matches!(
+            outcome.unwrap(),
+            Replacement::ConflictWithBackup { .. }
+        ));
     }
 
     #[test]

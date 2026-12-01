@@ -161,6 +161,7 @@ pub enum OutputError {
     InvalidFileName(String),
     SymlinkOrHardLink(String),
     RevisionConflict,
+    RevisionConflictWithRecovery { path: PathBuf },
     VerificationFailed(String),
     Io(anyhow::Error),
 }
@@ -173,6 +174,11 @@ impl std::fmt::Display for OutputError {
             Self::RevisionConflict => {
                 f.write_str("the source PDF changed; refresh and retry before replacing it")
             }
+            Self::RevisionConflictWithRecovery { path } => write!(
+                f,
+                "the source PDF changed; refresh before retrying. A recovery copy is at {}",
+                path.display()
+            ),
             Self::VerificationFailed(reason) => {
                 write!(f, "output PDF verification failed: {reason}")
             }
@@ -607,6 +613,14 @@ fn write_output_inner(
                 .map_err(classify_fs_error)?;
             match outcome {
                 safe_fs::Replacement::Conflict => Err(OutputError::RevisionConflict),
+                safe_fs::Replacement::ConflictWithBackup { preimage } => {
+                    Err(OutputError::RevisionConflictWithRecovery { path: preimage })
+                }
+                #[cfg(windows)]
+                safe_fs::Replacement::ConflictAfterRestore { recovery }
+                | safe_fs::Replacement::StagingSubstitution { recovery } => {
+                    Err(OutputError::RevisionConflictWithRecovery { path: recovery })
+                }
                 safe_fs::Replacement::Saved { preimage } => {
                     #[cfg(unix)]
                     let backup_relative = preimage.strip_prefix(&parent).map_err(|err| {
@@ -1105,10 +1119,15 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(
-            matches!(raced, OutputError::RevisionConflict),
-            "expected RevisionConflict on exchange race, got {raced:?}"
-        );
+        #[cfg(unix)]
+        assert!(matches!(raced, OutputError::RevisionConflict), "{raced:?}");
+        #[cfg(windows)]
+        {
+            let OutputError::RevisionConflictWithRecovery { path } = raced else {
+                panic!("expected a revision conflict with recovery, got {raced:?}");
+            };
+            assert_eq!(fs::read(path).unwrap(), proposed);
+        }
         assert_eq!(
             fs::read(&source).unwrap(),
             external,

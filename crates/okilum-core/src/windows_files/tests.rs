@@ -84,7 +84,10 @@ fn windows_save_external_change_and_replacement_race_are_conflicts() {
             fs::write(&path, [0xff, 0xfe]).unwrap();
         })
         .unwrap();
-    assert!(matches!(result, Replacement::Conflict));
+    let Replacement::ConflictAfterRestore { recovery } = result else {
+        panic!("expected restored conflicting note and its proposal recovery path");
+    };
+    assert_eq!(fs::read(recovery).unwrap(), b"mine");
     assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
     assert!(
         fs::read_dir(temp.path())

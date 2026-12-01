@@ -19,6 +19,7 @@ use std::{
 pub enum Replacement {
     Saved { preimage: PathBuf },
     Conflict,
+    ConflictWithBackup { preimage: PathBuf },
 }
 
 pub enum PublishCreateError<'a> {
@@ -495,8 +496,8 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
 
-    /// Exchange the private publication with the source. Check both sides
-    /// and reverse a conflict before syncing either directory.
+    /// Check both sides of the exchange before syncing either directory.
+    /// Reverse a displaced-source conflict only while our proposal is intact.
     pub fn commit_before(self, before_exchange: impl FnOnce()) -> Result<Replacement> {
         self.directory.validate(&self.parent)?;
         before_exchange();
@@ -554,7 +555,7 @@ impl PreparedReplacement<'_> {
             Err(error) => {
                 publication.keep = true;
                 return Err(anyhow::Error::from(error).context(format!(
-                    "The drive did not confirm the replacement; inspect the original and any backup at {}",
+                    "The drive did not confirm the replacement; inspect the original name and the retained file at {}",
                     backup.display()
                 )));
             }
@@ -578,9 +579,21 @@ impl PreparedReplacement<'_> {
             &self.proposed,
         )
         .unwrap_or(false);
-        if !displaced_matches || !published_matches {
+        if !published_matches {
+            // The public name may already reflect a subsequent write or
+            // rename. Leave that revision in place with the preimage retained.
+            publication.keep = true;
+            publication.sync().with_context(|| {
+                format!(
+                    "The public file changed and folder sync failed; inspect the preimage at {}",
+                    backup.display()
+                )
+            })?;
+            return Ok(Replacement::ConflictWithBackup { preimage: backup });
+        }
+        if !displaced_matches {
             let reversal = exchange();
-            publication.keep = reversal.is_err() || !published_matches;
+            publication.keep = reversal.is_err();
             reversal.with_context(|| format!(
                 "The PDF replacement raced and could not be reversed; inspect the original and the backup at {}",
                 backup.display()
@@ -588,14 +601,9 @@ impl PreparedReplacement<'_> {
             publication
                 .sync()
                 .context("The original was put back but its folder could not be synced")?;
-            if !published_matches {
-                return Err(StagingChanged(format!(
-                    "The prepared file changed after verification; the original was put back. Inspect {}",
-                    backup.display()
-                )).into());
-            }
             return Ok(Replacement::Conflict);
         }
+        publication.keep = true;
         publication.sync().with_context(|| {
             format!(
             "The verified replacement is visible but could not be synced; the original is at {}",
@@ -902,10 +910,13 @@ mod tests {
             });
             let outcome = plan.commit();
             assert_eq!(fs::read(&note).unwrap(), b"late edit");
-            assert!(outcome.is_ok(), "{outcome:?}");
+            let Replacement::ConflictWithBackup { preimage } = outcome.unwrap() else {
+                panic!("expected a conflict with the preimage path");
+            };
             let backups = service_files(&parent, ".okilum-save-");
             assert_eq!(backups.len(), 1);
-            assert_eq!(fs::read(backups[0].join("file")).unwrap(), b"original");
+            assert_eq!(preimage, backups[0].join("file"));
+            assert_eq!(fs::read(preimage).unwrap(), b"original");
         }
     }
 
