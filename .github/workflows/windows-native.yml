@@ -62,7 +62,7 @@ jobs:
           python scripts/ci/windows-sync-identity-check.py --stage (Join-Path $env:RUNNER_TEMP 'okilum-signed-fixture')
           exit $LASTEXITCODE
       - name: Stage the pinned PDFium test runtime
-        if: inputs.package == 'okilum-shell-platform' || inputs.package == 'okilum-shell-viewers' || inputs.package == 'okilum-shell'
+        if: inputs.package == 'okilum-pdf' || inputs.package == 'okilum-shell-platform' || inputs.package == 'okilum-shell-viewers' || inputs.package == 'okilum-shell'
         shell: pwsh
         run: |
           python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses

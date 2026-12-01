@@ -6126,6 +6126,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "okilum-pdf"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libloading",
+ "pdfium-render",
+ "secrecy",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "okilum-shell"
 version = "0.1.0"
 dependencies = [
@@ -6323,7 +6335,6 @@ dependencies = [
  "gpui-pre-wgpu",
  "image",
  "libc",
- "libloading",
  "log",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
@@ -6332,14 +6343,13 @@ dependencies = [
  "okilum-gpui",
  "okilum-http",
  "okilum-paste",
+ "okilum-pdf",
  "okilum-shell-kit",
  "okilum-write-authority",
- "pdfium-render",
  "percent-encoding",
  "raw-window-handle",
  "reqwest",
  "rustix",
- "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6359,7 +6369,6 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "zbus",
- "zeroize",
 ]
 
 [[package]]
@@ -6499,8 +6508,8 @@ dependencies = [
  "url",
  "uuid",
  "webp",
- "zip 9.5.1",
  "zeroize",
+ "zip 9.5.1",
 ]
 
 [[package]]
@@ -6902,6 +6911,7 @@ dependencies = [
  "chrono",
  "console_error_panic_hook",
  "console_log",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "libloading",

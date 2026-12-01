@@ -1,0 +1,22 @@
+[package]
+name = "okilum-pdf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Synchronous, GPUI-free PDF core over a single process-wide PDFium thread (#3370, epic #3369).
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libloading = "0.8"
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025"] }
+secrecy = "0.10"
+zeroize = "1.9"
+
+[dev-dependencies]
+tempfile = "3"
