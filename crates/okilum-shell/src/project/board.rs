@@ -4,7 +4,7 @@ use super::*;
 use okilum_shell_kit::clock::now;
 pub(crate) use okilum_shell_project::project::board::Action;
 pub(crate) use okilum_shell_project::project::board::*;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use okilum_t3::ServerIdentity;
 
 #[cfg(test)]
