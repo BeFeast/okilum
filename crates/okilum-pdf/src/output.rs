@@ -4,7 +4,12 @@
 
 use crate::images::{ExtractedImage, ImageFormat, ImageSink};
 use crate::PdfDocument;
+#[cfg(unix)]
+use okilum_safe_write::unix_files as safe_fs;
+#[cfg(windows)]
+use okilum_safe_write::windows_files as safe_fs;
 use secrecy::SecretString;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Where a PDF operation publishes its verified output bytes.
@@ -17,9 +22,9 @@ pub enum OutputTarget {
     /// Atomically replace `source_path` in place following the reader save
     /// contract: same-directory fsynced staging file, post-write PDFium
     /// verification before publish, revision check, symlink and hard-link
-    /// refusal, atomic exchange (with compatible link fallback on Unix and
-    /// `ReplaceFileW` fallback on Windows), and retained `.okilum-save-*`
-    /// displaced backup.
+    /// refusal, atomic exchange (`ReplaceFileW` on Windows; a Unix volume
+    /// without atomic exchange is refused before the source moves), and
+    /// retained `.okilum-save-*` displaced backup.
     Replace,
 }
 
@@ -40,16 +45,14 @@ impl OutputTarget {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| OutputError::InvalidFileName("source has no UTF-8 filename".into()))?;
-        let stem =
-            if raw_name.len() > 4 && raw_name[raw_name.len() - 4..].eq_ignore_ascii_case(".pdf") {
-                &raw_name[..raw_name.len() - 4]
-            } else {
-                source
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(raw_name)
-            };
+        let stem = match split_ascii_suffix(raw_name, ".pdf") {
+            Some((stem, _)) if !stem.is_empty() => stem,
+            _ => source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_name),
+        };
         let desired = format!("{stem} ({tag}).pdf");
         let _ = normalize_pdf_name(&desired)?;
         Ok(Self::NextTo(desired))
@@ -60,17 +63,17 @@ impl OutputTarget {
         match self {
             Self::NextTo(raw_name) => {
                 let (stem, ext) = normalize_pdf_name(raw_name)?;
-                let (_, chosen_parent) = resolve_source_and_parent(source)?;
-                let return_parent = source_parent_for_return(source, &chosen_parent);
+                let (_, parent) = resolve_source_and_parent(source)?;
+                let directory = open_directory(&parent)?;
+                let return_parent = source_parent_for_return(source, &parent);
                 for index in 1u32.. {
                     let candidate = candidate_name(&stem, &ext, index);
                     validate_single_name_chars(&candidate)?;
-                    match std::fs::symlink_metadata(chosen_parent.join(&candidate)) {
-                        Ok(_) => continue,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            return Ok(return_parent.join(candidate));
-                        }
-                        Err(err) => return Err(OutputError::Io(err.into())),
+                    if !directory
+                        .entry_exists(OsStr::new(&candidate))
+                        .map_err(OutputError::Io)?
+                    {
+                        return Ok(return_parent.join(candidate));
                     }
                 }
                 Err(OutputError::InvalidFileName(
@@ -78,7 +81,8 @@ impl OutputTarget {
                 ))
             }
             Self::Replace => {
-                let _ = resolve_source_and_parent(source)?;
+                let (_, parent) = resolve_source_and_parent(source)?;
+                open_directory(&parent)?;
                 Ok(source.to_path_buf())
             }
         }
@@ -186,6 +190,8 @@ const VERIFY_INK_LEVEL: u8 = 240;
 type StageHook<'a> = Box<dyn FnOnce(&Path) + 'a>;
 #[cfg(test)]
 type PublishHook<'a> = Box<dyn FnOnce() + 'a>;
+#[cfg(test)]
+type CandidateHook<'a> = Box<dyn FnMut(&str) + 'a>;
 
 #[derive(Default)]
 struct WriteHooks<'a> {
@@ -193,8 +199,21 @@ struct WriteHooks<'a> {
     after_stage: Option<StageHook<'a>>,
     #[cfg(test)]
     before_publish: Option<PublishHook<'a>>,
+    /// Runs after a candidate name was seen free, just before publishing.
+    #[cfg(test)]
+    before_candidate: Option<CandidateHook<'a>>,
     #[cfg(not(test))]
     _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl WriteHooks<'_> {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn candidate(&mut self, name: &str) {
+        #[cfg(test)]
+        if let Some(hook) = self.before_candidate.as_mut() {
+            hook(name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,13 +289,20 @@ fn validate_single_name_chars(text: &str) -> Result<(), OutputError> {
     Ok(())
 }
 
+/// Split a case-insensitive ASCII suffix such as `.pdf` off `raw`. Compares
+/// bytes, so a name ending inside a multi-byte character never slices it.
+fn split_ascii_suffix<'s>(raw: &'s str, suffix: &str) -> Option<(&'s str, &'s str)> {
+    let at = raw.len().checked_sub(suffix.len())?;
+    if !raw.as_bytes()[at..].eq_ignore_ascii_case(suffix.as_bytes()) {
+        return None;
+    }
+    // A matched ASCII suffix starts on a character boundary.
+    Some((raw.get(..at)?, raw.get(at..)?))
+}
+
 fn normalize_pdf_name(raw: &str) -> Result<(String, String), OutputError> {
     validate_single_name_chars(raw)?;
-    let (stem, ext) = if raw.len() >= 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".pdf") {
-        (&raw[..raw.len() - 4], &raw[raw.len() - 4..])
-    } else {
-        (raw, ".pdf")
-    };
+    let (stem, ext) = split_ascii_suffix(raw, ".pdf").unwrap_or((raw, ".pdf"));
     if stem.is_empty() || stem.ends_with([' ', '.']) {
         return Err(OutputError::InvalidFileName(format!(
             "empty or invalid PDF filename stem in {raw:?}"
@@ -301,6 +327,9 @@ fn source_parent_for_return(source_path: &Path, chosen_parent: &Path) -> PathBuf
         .map_or_else(|| chosen_parent.to_path_buf(), Path::to_path_buf)
 }
 
+/// The absolute source path and its parent exactly as supplied. Nothing is
+/// resolved here: [`safe_fs::Directory::open`] walks that chain component by
+/// component without following a link and pins what it opened (#3372 r1).
 fn resolve_source_and_parent(source_path: &Path) -> Result<(PathBuf, PathBuf), OutputError> {
     let abs = if source_path.is_absolute() {
         source_path.to_path_buf()
@@ -314,24 +343,17 @@ fn resolve_source_and_parent(source_path: &Path) -> Result<(PathBuf, PathBuf), O
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| OutputError::Io(anyhow::anyhow!("source path has no parent directory")))?
         .to_path_buf();
-    let parent_meta = std::fs::symlink_metadata(&parent).map_err(|e| OutputError::Io(e.into()))?;
-    if parent_meta.file_type().is_symlink() {
-        return Err(OutputError::SymlinkOrHardLink(format!(
-            "parent directory is a symbolic link: {}",
-            parent.display()
-        )));
-    }
-    if !parent_meta.is_dir() {
-        return Err(OutputError::Io(anyhow::anyhow!(
-            "parent path is not a directory: {}",
-            parent.display()
-        )));
-    }
     Ok((abs, parent))
 }
 
 fn classify_fs_error(error: anyhow::Error) -> OutputError {
     let text = format!("{error:#}");
+    if error
+        .chain()
+        .any(|cause| cause.is::<okilum_safe_write::StagingChanged>())
+    {
+        return OutputError::VerificationFailed(text);
+    }
     if text.contains("symlinks or hard links")
         || text.contains("reparse")
         || text.contains("Hard-linked")
@@ -339,38 +361,62 @@ fn classify_fs_error(error: anyhow::Error) -> OutputError {
         return OutputError::SymlinkOrHardLink(text);
     }
     #[cfg(unix)]
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.raw_os_error() == Some(libc_eloop()))
-    }) {
+    if safe_fs::is_symlink_refusal(&error) {
         return OutputError::SymlinkOrHardLink(text);
     }
     OutputError::Io(error)
 }
 
-#[cfg(unix)]
-const fn libc_eloop() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        62
+/// Open and pin `path` without following a link anywhere in it. Linux
+/// reports a refused link as `ENOTDIR` here, like a file in the chain, so a
+/// refusal is classified by looking for the link afterwards (diagnosis only;
+/// the refusal itself already happened).
+fn open_directory(path: &Path) -> Result<safe_fs::Directory, OutputError> {
+    safe_fs::Directory::open(path).map_err(|error| {
+        let linked = path.ancestors().any(|ancestor| {
+            std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink())
+        });
+        if linked {
+            OutputError::SymlinkOrHardLink(format!(
+                "the folder path contains a symbolic link: {error:#}"
+            ))
+        } else {
+            classify_fs_error(error)
+        }
+    })
+}
+
+/// Publish a verified staged file under the first free collision name,
+/// create-only. A creator racing between the check and the publication only
+/// moves the output to the next suffix.
+fn publish_create<'d>(
+    directory: &'d safe_fs::Directory,
+    mut prepared: safe_fs::PreparedCreation<'d>,
+    stem: &str,
+    ext: &str,
+    mut before_candidate: impl FnMut(&str),
+) -> Result<String, OutputError> {
+    for index in 1u32.. {
+        let candidate = candidate_name(stem, ext, index);
+        validate_single_name_chars(&candidate)?;
+        if directory
+            .entry_exists(OsStr::new(&candidate))
+            .map_err(OutputError::Io)?
+        {
+            continue;
+        }
+        before_candidate(&candidate);
+        match prepared.publish_no_replace(OsStr::new(&candidate)) {
+            Ok(()) => return Ok(candidate),
+            Err(safe_fs::PublishCreateError::AlreadyExists(still_prepared)) => {
+                prepared = still_prepared;
+            }
+            Err(safe_fs::PublishCreateError::Other(err)) => return Err(classify_fs_error(err)),
+        }
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        40
-    }
+    Err(OutputError::InvalidFileName(
+        "exhausted collision suffixes".into(),
+    ))
 }
 
 fn verify_staged_pdf(
@@ -458,30 +504,28 @@ fn verify_staged_pdf(
     Ok(pages)
 }
 
-#[cfg(unix)]
 fn write_output_inner(
     source_path: &Path,
     target: &OutputTarget,
     expected_source: Option<&[u8]>,
     proposed: &[u8],
     check: OutputCheck<'_>,
-    #[cfg_attr(not(test), allow(unused_mut, unused_variables))] mut hooks: WriteHooks<'_>,
+    #[cfg_attr(not(test), allow(unused_mut))] mut hooks: WriteHooks<'_>,
 ) -> Result<PublishedOutput, OutputError> {
-    use okilum_safe_write::unix_files::{Directory, PublishCreateError, Replacement};
-    use std::ffi::OsStr;
-    use std::os::unix::fs::MetadataExt;
+    let (abs_source, parent) = resolve_source_and_parent(source_path)?;
+    let return_parent = source_parent_for_return(source_path, &parent);
+    // Every later step, including the final publication, revalidates this
+    // pinned chain against the supplied path.
+    let directory = open_directory(&parent)?;
 
     match target {
         OutputTarget::NextTo(raw_name) => {
             let (stem, ext) = normalize_pdf_name(raw_name)?;
-            let (_, chosen_parent) = resolve_source_and_parent(source_path)?;
-            let canonical_parent = chosen_parent
-                .canonicalize()
-                .map_err(|e| OutputError::Io(e.into()))?;
-            let directory = Directory::open(&canonical_parent).map_err(classify_fs_error)?;
-            let mut prepared = directory
-                .prepare_create(&canonical_parent, proposed)
-                .map_err(OutputError::Io)?;
+            #[cfg(unix)]
+            let prepared = directory.prepare_create(&parent, proposed);
+            #[cfg(windows)]
+            let prepared = directory.prepare_create(proposed);
+            let prepared = prepared.map_err(classify_fs_error)?;
             #[cfg(test)]
             if let Some(after_stage) = hooks.after_stage.take() {
                 after_stage(prepared.staged_path());
@@ -494,81 +538,43 @@ fn write_output_inner(
             if let Some(before_publish) = hooks.before_publish.take() {
                 before_publish();
             }
-            if chosen_parent
-                .canonicalize()
-                .map_err(|e| OutputError::Io(e.into()))?
-                != canonical_parent
-            {
-                return Err(OutputError::SymlinkOrHardLink(
-                    "destination directory changed before publish".into(),
-                ));
-            }
-            let return_parent = source_parent_for_return(source_path, &chosen_parent);
-            for index in 1u32.. {
-                let candidate = candidate_name(&stem, &ext, index);
-                validate_single_name_chars(&candidate)?;
-                if directory
-                    .entry_exists(OsStr::new(&candidate))
-                    .map_err(OutputError::Io)?
-                {
-                    continue;
-                }
-                match prepared.publish_no_replace(OsStr::new(&candidate)) {
-                    Ok(()) => {
-                        return Ok(PublishedOutput {
-                            path: return_parent.join(candidate),
-                            displaced_backup: None,
-                            pages,
-                        });
-                    }
-                    Err(PublishCreateError::AlreadyExists(still_prepared)) => {
-                        prepared = still_prepared;
-                    }
-                    Err(PublishCreateError::Other(err)) => return Err(classify_fs_error(err)),
-                }
-            }
-            Err(OutputError::InvalidFileName(
-                "exhausted collision suffixes".into(),
-            ))
+            let name = publish_create(&directory, prepared, &stem, &ext, |candidate| {
+                hooks.candidate(candidate)
+            })?;
+            Ok(PublishedOutput {
+                path: return_parent.join(name),
+                displaced_backup: None,
+                pages,
+            })
         }
         OutputTarget::Replace => {
             let Some(expected) = expected_source else {
                 return Err(OutputError::RevisionConflict);
             };
-            let (abs_source, chosen_parent) = resolve_source_and_parent(source_path)?;
-            let source_meta =
-                std::fs::symlink_metadata(&abs_source).map_err(|e| OutputError::Io(e.into()))?;
-            if source_meta.file_type().is_symlink() || !source_meta.is_file() {
-                return Err(OutputError::SymlinkOrHardLink(format!(
-                    "target is not a regular file: {}",
-                    abs_source.display()
-                )));
-            }
-            if source_meta.nlink() != 1 {
-                return Err(OutputError::SymlinkOrHardLink(format!(
-                    "target has {} hard links: {}",
-                    source_meta.nlink(),
-                    abs_source.display()
-                )));
-            }
             let file_name = abs_source
                 .file_name()
                 .ok_or_else(|| OutputError::InvalidFileName("missing target filename".into()))?;
-            let canonical_parent = chosen_parent
-                .canonicalize()
-                .map_err(|e| OutputError::Io(e.into()))?;
-            let directory = Directory::open(&canonical_parent).map_err(classify_fs_error)?;
-            let expected_identity = (source_meta.dev(), source_meta.ino());
-            let Some(plan) = directory
-                .prepare_replace(
-                    &canonical_parent,
-                    file_name,
-                    expected_identity,
-                    expected,
-                    proposed,
-                )
-                .map_err(classify_fs_error)?
-            else {
+            #[cfg(unix)]
+            let plan = {
+                // Identity through the pinned folder, never following a link.
+                let identity = directory
+                    .regular_file_identity(file_name)
+                    .map_err(classify_fs_error)?;
+                directory.prepare_replace(&parent, file_name, identity, expected, proposed)
+            };
+            #[cfg(windows)]
+            let plan = {
+                let source_meta = std::fs::symlink_metadata(&abs_source)
+                    .map_err(|e| OutputError::Io(e.into()))?;
+                if source_meta.file_type().is_symlink() || !source_meta.is_file() {
+                    return Err(OutputError::SymlinkOrHardLink(format!(
+                        "target is not a regular file: {}",
+                        abs_source.display()
+                    )));
+                }
+                directory.prepare_replace(file_name, expected, proposed)
+            };
+            let Some(plan) = plan.map_err(classify_fs_error)? else {
                 return Err(OutputError::RevisionConflict);
             };
             #[cfg(test)]
@@ -600,141 +606,11 @@ fn write_output_inner(
                 })
                 .map_err(classify_fs_error)?;
             match outcome {
-                Replacement::Conflict => Err(OutputError::RevisionConflict),
-                Replacement::Saved { preimage } => {
+                safe_fs::Replacement::Conflict => Err(OutputError::RevisionConflict),
+                safe_fs::Replacement::Saved { preimage } => {
                     let backup_name = preimage
                         .file_name()
                         .ok_or_else(|| OutputError::Io(anyhow::anyhow!("missing backup name")))?;
-                    let return_parent = source_parent_for_return(source_path, &chosen_parent);
-                    Ok(PublishedOutput {
-                        path: source_path.to_path_buf(),
-                        displaced_backup: Some(return_parent.join(backup_name)),
-                        pages,
-                    })
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn write_output_inner(
-    source_path: &Path,
-    target: &OutputTarget,
-    expected_source: Option<&[u8]>,
-    proposed: &[u8],
-    check: OutputCheck<'_>,
-    #[cfg_attr(not(test), allow(unused_mut, unused_variables))] mut hooks: WriteHooks<'_>,
-) -> Result<PublishedOutput, OutputError> {
-    use okilum_safe_write::windows_files::{Directory, PublishCreateError, Replacement};
-    use std::ffi::OsStr;
-
-    match target {
-        OutputTarget::NextTo(raw_name) => {
-            let (stem, ext) = normalize_pdf_name(raw_name)?;
-            let (_, chosen_parent) = resolve_source_and_parent(source_path)?;
-            let directory = Directory::open(&chosen_parent).map_err(classify_fs_error)?;
-            let mut prepared = directory
-                .prepare_create(proposed)
-                .map_err(OutputError::Io)?;
-            #[cfg(test)]
-            if let Some(after_stage) = hooks.after_stage.take() {
-                after_stage(prepared.staged_path());
-            }
-            let staged_bytes = prepared.read_staged().map_err(|err| {
-                OutputError::VerificationFailed(format!("could not reopen staged file: {err:#}"))
-            })?;
-            let pages = verify_staged_pdf(staged_bytes, proposed, check)?;
-            #[cfg(test)]
-            if let Some(before_publish) = hooks.before_publish.take() {
-                before_publish();
-            }
-            let return_parent = source_parent_for_return(source_path, &chosen_parent);
-            for index in 1u32.. {
-                let candidate = candidate_name(&stem, &ext, index);
-                validate_single_name_chars(&candidate)?;
-                if directory
-                    .entry_exists(OsStr::new(&candidate))
-                    .map_err(OutputError::Io)?
-                {
-                    continue;
-                }
-                match prepared.publish_no_replace(OsStr::new(&candidate)) {
-                    Ok(()) => {
-                        return Ok(PublishedOutput {
-                            path: return_parent.join(candidate),
-                            displaced_backup: None,
-                            pages,
-                        });
-                    }
-                    Err(PublishCreateError::AlreadyExists(still_prepared)) => {
-                        prepared = still_prepared;
-                    }
-                    Err(PublishCreateError::Other(err)) => return Err(classify_fs_error(err)),
-                }
-            }
-            Err(OutputError::InvalidFileName(
-                "exhausted collision suffixes".into(),
-            ))
-        }
-        OutputTarget::Replace => {
-            let Some(expected) = expected_source else {
-                return Err(OutputError::RevisionConflict);
-            };
-            let (abs_source, chosen_parent) = resolve_source_and_parent(source_path)?;
-            let source_meta =
-                std::fs::symlink_metadata(&abs_source).map_err(|e| OutputError::Io(e.into()))?;
-            if source_meta.file_type().is_symlink() || !source_meta.is_file() {
-                return Err(OutputError::SymlinkOrHardLink(format!(
-                    "target is not a regular file: {}",
-                    abs_source.display()
-                )));
-            }
-            let file_name = abs_source
-                .file_name()
-                .ok_or_else(|| OutputError::InvalidFileName("missing target filename".into()))?;
-            let directory = Directory::open(&chosen_parent).map_err(classify_fs_error)?;
-            let Some(plan) = directory
-                .prepare_replace(file_name, expected, proposed)
-                .map_err(classify_fs_error)?
-            else {
-                return Err(OutputError::RevisionConflict);
-            };
-            #[cfg(test)]
-            if let Some(after_stage) = hooks.after_stage.take() {
-                after_stage(plan.prepared_path());
-            }
-            let staged_bytes = match plan.read_staged() {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = plan.discard();
-                    return Err(OutputError::VerificationFailed(format!(
-                        "could not reopen staged file: {err:#}"
-                    )));
-                }
-            };
-            let pages = match verify_staged_pdf(staged_bytes, proposed, check) {
-                Ok(pages) => pages,
-                Err(err) => {
-                    let _ = plan.discard();
-                    return Err(err);
-                }
-            };
-            let outcome = plan
-                .commit_before(|| {
-                    #[cfg(test)]
-                    if let Some(before_publish) = hooks.before_publish.take() {
-                        before_publish();
-                    }
-                })
-                .map_err(classify_fs_error)?;
-            match outcome {
-                Replacement::Conflict => Err(OutputError::RevisionConflict),
-                Replacement::Saved { preimage } => {
-                    let backup_name = preimage
-                        .file_name()
-                        .ok_or_else(|| OutputError::Io(anyhow::anyhow!("missing backup name")))?;
-                    let return_parent = source_parent_for_return(source_path, &chosen_parent);
                     Ok(PublishedOutput {
                         path: source_path.to_path_buf(),
                         displaced_backup: Some(return_parent.join(backup_name)),
@@ -748,11 +624,23 @@ fn write_output_inner(
 
 /// Safe directory sink implementing [`ImageSink`] (#3376) with create-only
 /// publication, staged disk verification, and `" 2"` collision suffixes.
+/// The folder is opened and pinned at construction; every write is bound to
+/// that folder and refused if the supplied path stops naming it.
 pub struct ImageFolderSink {
     return_folder: PathBuf,
+    /// Revalidated against the pinned ancestors on every Unix write; Windows
+    /// pins them without delete sharing, so they cannot move meanwhile.
+    #[cfg(unix)]
     abs_folder: PathBuf,
+    directory: safe_fs::Directory,
     written: Vec<PathBuf>,
+    #[cfg(test)]
+    after_verify: Option<ImageHook>,
 }
+
+/// Runs on the staged image after its read-back verification passed.
+#[cfg(test)]
+type ImageHook = Box<dyn FnMut(&Path)>;
 
 impl ImageFolderSink {
     pub fn new(folder: &Path) -> Result<Self, OutputError> {
@@ -763,28 +651,15 @@ impl ImageFolderSink {
                 .map_err(|e| OutputError::Io(e.into()))?
                 .join(folder)
         };
-        let meta = std::fs::symlink_metadata(&abs_folder).map_err(|e| OutputError::Io(e.into()))?;
-        if meta.file_type().is_symlink() {
-            return Err(OutputError::SymlinkOrHardLink(format!(
-                "destination directory is a symbolic link: {}",
-                abs_folder.display()
-            )));
-        }
-        if !meta.is_dir() {
-            return Err(OutputError::Io(anyhow::anyhow!(
-                "destination path is not a directory: {}",
-                abs_folder.display()
-            )));
-        }
-        #[cfg(windows)]
-        {
-            let _ = okilum_safe_write::windows_files::Directory::open(&abs_folder)
-                .map_err(classify_fs_error)?;
-        }
+        let directory = open_directory(&abs_folder)?;
         Ok(Self {
             return_folder: folder.to_path_buf(),
+            #[cfg(unix)]
             abs_folder,
+            directory,
             written: Vec::new(),
+            #[cfg(test)]
+            after_verify: None,
         })
     }
 
@@ -800,16 +675,9 @@ impl ImageFolderSink {
 fn normalize_image_name(raw: &str, format: ImageFormat) -> Result<(String, String), OutputError> {
     validate_single_name_chars(raw)?;
     let expected_dot_ext = format!(".{}", format.extension());
-    let (stem, ext) = if raw.len() > expected_dot_ext.len()
-        && raw[raw.len() - expected_dot_ext.len()..].eq_ignore_ascii_case(&expected_dot_ext)
-    {
-        (
-            &raw[..raw.len() - expected_dot_ext.len()],
-            &raw[raw.len() - expected_dot_ext.len()..],
-        )
-    } else {
-        (raw, expected_dot_ext.as_str())
-    };
+    let (stem, ext) = split_ascii_suffix(raw, &expected_dot_ext)
+        .filter(|(stem, _)| !stem.is_empty())
+        .unwrap_or((raw, expected_dot_ext.as_str()));
     if stem.is_empty() || stem.ends_with([' ', '.']) {
         return Err(OutputError::InvalidFileName(format!(
             "empty or invalid image filename stem in {raw:?}"
@@ -848,105 +716,25 @@ impl ImageSink for ImageFolderSink {
     type Error = OutputError;
 
     fn write_image(&mut self, image: &ExtractedImage) -> Result<(), Self::Error> {
-        use std::ffi::OsStr;
-
         let (stem, ext) = normalize_image_name(&image.name, image.format)?;
-        let meta =
-            std::fs::symlink_metadata(&self.abs_folder).map_err(|e| OutputError::Io(e.into()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(OutputError::SymlinkOrHardLink(format!(
-                "destination directory changed or became a link: {}",
-                self.abs_folder.display()
-            )));
-        }
-
         #[cfg(unix)]
-        {
-            use okilum_safe_write::unix_files::{Directory, PublishCreateError};
-
-            let canonical = self
-                .abs_folder
-                .canonicalize()
-                .map_err(|e| OutputError::Io(e.into()))?;
-            let directory = Directory::open(&canonical).map_err(classify_fs_error)?;
-            let mut prepared = directory
-                .prepare_create(&canonical, &image.bytes)
-                .map_err(OutputError::Io)?;
-            let staged_bytes = prepared.read_staged().map_err(|err| {
-                OutputError::VerificationFailed(format!("could not reopen staged image: {err:#}"))
-            })?;
-            verify_staged_image(staged_bytes, image)?;
-            if self
-                .abs_folder
-                .canonicalize()
-                .map_err(|e| OutputError::Io(e.into()))?
-                != canonical
-            {
-                return Err(OutputError::SymlinkOrHardLink(
-                    "destination directory changed before publish".into(),
-                ));
-            }
-            for index in 1u32.. {
-                let candidate = candidate_name(&stem, &ext, index);
-                validate_single_name_chars(&candidate)?;
-                if directory
-                    .entry_exists(OsStr::new(&candidate))
-                    .map_err(OutputError::Io)?
-                {
-                    continue;
-                }
-                match prepared.publish_no_replace(OsStr::new(&candidate)) {
-                    Ok(()) => {
-                        self.written.push(self.return_folder.join(candidate));
-                        return Ok(());
-                    }
-                    Err(PublishCreateError::AlreadyExists(still_prepared)) => {
-                        prepared = still_prepared;
-                    }
-                    Err(PublishCreateError::Other(err)) => return Err(classify_fs_error(err)),
-                }
-            }
-            Err(OutputError::InvalidFileName(
-                "exhausted collision suffixes".into(),
-            ))
-        }
-
+        let prepared = self
+            .directory
+            .prepare_create(&self.abs_folder, &image.bytes);
         #[cfg(windows)]
-        {
-            use okilum_safe_write::windows_files::{Directory, PublishCreateError};
-
-            let directory = Directory::open(&self.abs_folder).map_err(classify_fs_error)?;
-            let mut prepared = directory
-                .prepare_create(&image.bytes)
-                .map_err(OutputError::Io)?;
-            let staged_bytes = prepared.read_staged().map_err(|err| {
-                OutputError::VerificationFailed(format!("could not reopen staged image: {err:#}"))
-            })?;
-            verify_staged_image(staged_bytes, image)?;
-            for index in 1u32.. {
-                let candidate = candidate_name(&stem, &ext, index);
-                validate_single_name_chars(&candidate)?;
-                if directory
-                    .entry_exists(OsStr::new(&candidate))
-                    .map_err(OutputError::Io)?
-                {
-                    continue;
-                }
-                match prepared.publish_no_replace(OsStr::new(&candidate)) {
-                    Ok(()) => {
-                        self.written.push(self.return_folder.join(candidate));
-                        return Ok(());
-                    }
-                    Err(PublishCreateError::AlreadyExists(still_prepared)) => {
-                        prepared = still_prepared;
-                    }
-                    Err(PublishCreateError::Other(err)) => return Err(classify_fs_error(err)),
-                }
-            }
-            Err(OutputError::InvalidFileName(
-                "exhausted collision suffixes".into(),
-            ))
+        let prepared = self.directory.prepare_create(&image.bytes);
+        let prepared = prepared.map_err(classify_fs_error)?;
+        let staged_bytes = prepared.read_staged().map_err(|err| {
+            OutputError::VerificationFailed(format!("could not reopen staged image: {err:#}"))
+        })?;
+        verify_staged_image(staged_bytes, image)?;
+        #[cfg(test)]
+        if let Some(after_verify) = self.after_verify.as_mut() {
+            after_verify(prepared.staged_path());
         }
+        let name = publish_create(&self.directory, prepared, &stem, &ext, |_| {})?;
+        self.written.push(self.return_folder.join(name));
+        Ok(())
     }
 }
 
@@ -1140,7 +928,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn replace_platform_fallback_retains_displaced_backup_and_single_links() {
+    fn replace_platform_fallback_is_refused_and_next_to_still_publishes() {
         use rustix::io::Errno;
         use std::os::unix::fs::MetadataExt;
 
@@ -1164,22 +952,34 @@ mod tests {
                 assert_eq!(fs::read(&first.path).unwrap(), original);
                 assert_eq!(fs::read(&second.path).unwrap(), updated);
 
-                // Replace under unsupported EXCHANGE (uses compatible capture + linkat).
-                let replaced = write_output(
+                // r1 finding 4: Replace under unsupported EXCHANGE is refused
+                // before the source moves. The link fallback would leave the
+                // canonical name empty, without a recovery record, across a crash.
+                let refused = write_output(
                     &source,
                     &OutputTarget::Replace,
                     Some(&original),
                     &updated,
                     OutputCheck::new().expected_pages(2),
                 )
-                .unwrap();
-                let backup = replaced.displaced_backup.expect("displaced backup");
-                assert_eq!(fs::read(&source).unwrap(), updated);
-                assert_eq!(fs::read(&backup).unwrap(), original);
-                assert_eq!(fs::symlink_metadata(&backup).unwrap().ino(), original_ino);
-                assert_eq!(fs::symlink_metadata(&source).unwrap().nlink(), 1);
-                assert_eq!(fs::symlink_metadata(&backup).unwrap().nlink(), 1);
-                assert_eq!(service_entries(dir.path()).len(), 1);
+                .unwrap_err();
+                assert!(
+                    matches!(&refused, OutputError::Io(error) if format!("{error:#}").contains("atomically")),
+                    "{error:?}: expected the atomic-replace refusal, got {refused:?}"
+                );
+                assert_eq!(fs::read(&source).unwrap(), original);
+                let source_meta = fs::symlink_metadata(&source).unwrap();
+                assert_eq!(
+                    source_meta.ino(),
+                    original_ino,
+                    "{error:?}: source never moved"
+                );
+                assert_eq!(source_meta.nlink(), 1);
+                assert!(
+                    service_entries(dir.path()).is_empty(),
+                    "{error:?}: {:?}",
+                    service_entries(dir.path())
+                );
             });
         }
     }
@@ -1285,13 +1085,13 @@ mod tests {
             &proposed,
             OutputCheck::new().expected_pages(2),
             TestHooks {
-                after_stage: None,
                 before_publish: Some(Box::new(move || {
                     let moved = race_dir.join("external-old.pdf");
                     fs::rename(&race_source, &moved).unwrap();
                     fs::write(&race_source, &race_external).unwrap();
                     fs::remove_file(&moved).unwrap();
                 })),
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -1442,6 +1242,9 @@ mod tests {
         let original = fixture::structure();
         let valid_two_page = two_page_green_red();
         let locked = include_bytes!("../../okilum-shell/tests/fixtures/pdf/locked.pdf");
+        // README beside the fixture: user password `okilum`. With it the file
+        // opens, so only the explicit unencrypted policy can refuse it.
+        let locked_password = SecretString::from("okilum");
         fs::write(&source, &original).unwrap();
 
         #[cfg(unix)]
@@ -1466,7 +1269,10 @@ mod tests {
             (
                 "encrypted-when-unencrypted-required",
                 locked,
-                OutputCheck::new().require_unencrypted(),
+                OutputCheck::new()
+                    .with_password(&locked_password)
+                    .expected_pages(2)
+                    .require_unencrypted(),
             ),
             (
                 "failed-post-condition",
@@ -1536,31 +1342,41 @@ mod tests {
 
         // Even when `proposed` in memory is valid, truncating the staged file on
         // disk before verification must fail verification and leave `source` untouched.
+        // Windows NextTo locks the staged file before verification; the refused
+        // write is the stronger outcome, and then only the proposed bytes publish.
         for target in [
             OutputTarget::Replace,
             OutputTarget::NextTo("staged (copy).pdf".into()),
         ] {
-            let err = write_output_with_hooks(
+            let truncated = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag = truncated.clone();
+            let result = write_output_with_hooks(
                 &source,
                 &target,
                 Some(&original),
                 &valid_proposed,
                 OutputCheck::new().expected_pages(2),
                 TestHooks {
-                    after_stage: Some(Box::new(|staged_path| {
+                    after_stage: Some(Box::new(move |staged_path| {
                         let bytes = fs::read(staged_path).unwrap();
-                        fs::write(staged_path, &bytes[..bytes.len() / 2]).unwrap();
+                        flag.set(fs::write(staged_path, &bytes[..bytes.len() / 2]).is_ok());
                     })),
-                    before_publish: None,
+                    ..Default::default()
                 },
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, OutputError::VerificationFailed(_)),
-                "expected VerificationFailed for {target:?}, got {err:?}"
             );
-            assert_eq!(fs::read(&source).unwrap(), original);
-            assert!(!dir.path().join("staged (copy).pdf").exists());
+            if cfg!(unix) || truncated.get() {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, OutputError::VerificationFailed(_)),
+                    "expected VerificationFailed for {target:?}, got {err:?}"
+                );
+                assert_eq!(fs::read(&source).unwrap(), original);
+                assert!(!dir.path().join("staged (copy).pdf").exists());
+            } else {
+                let published = result.unwrap();
+                assert_eq!(fs::read(&published.path).unwrap(), valid_proposed);
+                fs::remove_file(&published.path).unwrap();
+            }
             assert!(service_entries(dir.path()).is_empty());
         }
     }
@@ -1631,5 +1447,420 @@ mod tests {
         ));
         assert!(!out_dir.join("broken.png").exists());
         assert!(service_entries(&out_dir).is_empty());
+    }
+
+    /// Every entry in `dir` a reader could open as output (not a service file).
+    fn public_entries(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with(".okilum-"))
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// r1 finding 1: bytes changed after the PDFium readback (inside a passing
+    /// post-condition or just before publication), or a staging entry swapped
+    /// for another valid PDF, are never published. Unix cannot lock the staged
+    /// file, so it must refuse; Windows refuses the change itself.
+    #[test]
+    fn staging_changed_after_verification_is_never_published() {
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            InPostCondition,
+            BeforePublish,
+            SwapEntry,
+        }
+
+        let original = one_page_blue();
+        let proposed = two_page_green_red();
+        let impostor =
+            fixture::pdf(&[(300., 300., [0.9, 0.1, 0.9]), (300., 300., [0.1, 0.9, 0.9])]);
+        for change in [
+            Change::InPostCondition,
+            Change::BeforePublish,
+            Change::SwapEntry,
+        ] {
+            for replace in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("doc.pdf");
+                fs::write(&source, &original).unwrap();
+                let target = if replace {
+                    OutputTarget::Replace
+                } else {
+                    OutputTarget::NextTo("doc (copy).pdf".into())
+                };
+                let label = format!("{change:?}/{target:?}");
+                let staged: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+                let changed = Rc::new(std::cell::Cell::new(false));
+                let mutate = {
+                    let staged = staged.clone();
+                    let changed = changed.clone();
+                    let impostor = impostor.clone();
+                    move |swap: bool| {
+                        let path = staged.borrow().clone().expect("staged path");
+                        let done = if swap {
+                            let aside = path.with_extension("aside");
+                            fs::rename(&path, &aside).is_ok() && fs::write(&path, &impostor).is_ok()
+                        } else {
+                            fs::write(&path, &impostor).is_ok()
+                        };
+                        changed.set(changed.get() || done);
+                    }
+                };
+                let mut check = OutputCheck::new().expected_pages(2);
+                let mut hooks = TestHooks {
+                    after_stage: Some(Box::new({
+                        let staged = staged.clone();
+                        move |path| *staged.borrow_mut() = Some(path.to_path_buf())
+                    })),
+                    ..Default::default()
+                };
+                match change {
+                    Change::InPostCondition => {
+                        let mutate = mutate.clone();
+                        check = check.with_post_condition(move |verified| {
+                            assert_eq!(verified.page_ink.len(), 2);
+                            mutate(false);
+                            Ok(())
+                        });
+                    }
+                    Change::BeforePublish => {
+                        let mutate = mutate.clone();
+                        hooks.before_publish = Some(Box::new(move || mutate(false)));
+                    }
+                    Change::SwapEntry => {
+                        hooks.before_publish = Some(Box::new(move || mutate(true)));
+                    }
+                }
+                let result = write_output_with_hooks(
+                    &source,
+                    &target,
+                    Some(&original),
+                    &proposed,
+                    check,
+                    hooks,
+                );
+                for (name, bytes) in public_entries(dir.path()) {
+                    assert_ne!(
+                        bytes, impostor,
+                        "{label}: unverified bytes published as {name}"
+                    );
+                }
+                #[cfg(unix)]
+                assert!(
+                    changed.get(),
+                    "{label}: the probe must change the staging file"
+                );
+                if changed.get() {
+                    let err = result.expect_err(&label);
+                    assert!(
+                        matches!(err, OutputError::VerificationFailed(_)),
+                        "{label}: expected VerificationFailed, got {err:?}"
+                    );
+                    assert_eq!(fs::read(&source).unwrap(), original, "{label}");
+                    assert!(!dir.path().join("doc (copy).pdf").exists(), "{label}");
+                } else {
+                    let published = result.expect(&label);
+                    assert_eq!(fs::read(&published.path).unwrap(), proposed, "{label}");
+                }
+            }
+        }
+    }
+
+    fn symlink_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+
+    /// The temp root without links of its own (macOS `/var` is one); the
+    /// writer refuses every link in the supplied chain.
+    fn link_free_root(dir: &tempfile::TempDir) -> PathBuf {
+        #[cfg(unix)]
+        {
+            dir.path().canonicalize().unwrap()
+        }
+        #[cfg(windows)]
+        {
+            dir.path().to_path_buf()
+        }
+    }
+
+    /// r1 finding 2: a symlink anywhere in the supplied folder chain is refused
+    /// (it used to be resolved away by canonicalize before the no-follow walk),
+    /// and the image sink stays bound to the folder it opened.
+    #[test]
+    fn linked_ancestor_is_refused_and_image_sink_stays_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = link_free_root(&dir);
+        let real = root.join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let original = one_page_blue();
+        let proposed = two_page_green_red();
+        fs::write(real.join("sub/source.pdf"), &original).unwrap();
+        let link = root.join("link");
+        symlink_dir(&real, &link);
+        let via_link = link.join("sub/source.pdf");
+
+        for target in [
+            OutputTarget::Replace,
+            OutputTarget::NextTo("copy.pdf".into()),
+        ] {
+            let preview = target.preview_path(&via_link).unwrap_err();
+            assert!(
+                matches!(preview, OutputError::SymlinkOrHardLink(_)),
+                "preview {target:?}: {preview:?}"
+            );
+            let err = write_output(
+                &via_link,
+                &target,
+                Some(&original),
+                &proposed,
+                OutputCheck::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, OutputError::SymlinkOrHardLink(_)),
+                "{target:?}: expected SymlinkOrHardLink, got {err:?}"
+            );
+        }
+        assert_eq!(fs::read(real.join("sub/source.pdf")).unwrap(), original);
+        assert_eq!(fs::read_dir(real.join("sub")).unwrap().count(), 1);
+        assert!(matches!(
+            ImageFolderSink::new(&link.join("sub")),
+            Err(OutputError::SymlinkOrHardLink(_))
+        ));
+
+        let document = PdfDocument::open(fixture::images(), None).unwrap();
+        let image = document.extract_images().unwrap().images.remove(0);
+        let mut sink = ImageFolderSink::new(&real.join("sub")).unwrap();
+        sink.write_image(&image).unwrap();
+        assert_eq!(sink.written().len(), 1);
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        let moved = root.join("real-moved");
+        // Windows pins the sink's folders without delete sharing: the move
+        // itself is refused. Unix cannot refuse it, so the next write must.
+        if fs::rename(&real, &moved).is_ok() {
+            symlink_dir(&outside, &real);
+            let err = sink.write_image(&image).unwrap_err();
+            assert!(
+                matches!(err, OutputError::Io(_) | OutputError::SymlinkOrHardLink(_)),
+                "{err:?}"
+            );
+            assert_eq!(fs::read_dir(outside.join("sub")).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(moved.join("sub")).unwrap().count(), 2);
+        } else {
+            #[cfg(unix)]
+            panic!("Unix allows the folder move");
+        }
+    }
+
+    /// r1 finding 3: a source swapped during verification for another inode
+    /// with identical bytes and stricter permissions is not replaced; and a
+    /// permission change on the checked inode is carried to the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn replace_binds_the_checked_source_identity_and_keeps_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("mode.pdf");
+        let original = one_page_blue();
+        let proposed = two_page_green_red();
+        fs::write(&source, &original).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let racer = dir.path().join("racer.pdf");
+        let (race_source, race_racer, race_bytes) =
+            (source.clone(), racer.clone(), original.clone());
+        let raced = write_output_with_hooks(
+            &source,
+            &OutputTarget::Replace,
+            Some(&original),
+            &proposed,
+            OutputCheck::new().expected_pages(2),
+            TestHooks {
+                before_publish: Some(Box::new(move || {
+                    fs::write(&race_racer, &race_bytes).unwrap();
+                    fs::set_permissions(&race_racer, fs::Permissions::from_mode(0o600)).unwrap();
+                    fs::rename(&race_racer, &race_source).unwrap();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(raced, OutputError::RevisionConflict), "{raced:?}");
+        let meta = fs::metadata(&source).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "stricter mode kept"
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        let chmod_source = source.clone();
+        let saved = write_output_with_hooks(
+            &source,
+            &OutputTarget::Replace,
+            Some(&original),
+            &proposed,
+            OutputCheck::new().expected_pages(2),
+            TestHooks {
+                before_publish: Some(Box::new(move || {
+                    fs::set_permissions(&chmod_source, fs::Permissions::from_mode(0o640)).unwrap();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let meta = fs::metadata(&source).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), proposed);
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o640,
+            "late chmod carried"
+        );
+        assert_eq!(meta.nlink(), 1);
+        assert!(saved.displaced_backup.is_some());
+    }
+
+    /// r1 non-blocking: a creator racing between the free-name check and the
+    /// publication keeps its file; the output moves to the next suffix, with
+    /// native NOREPLACE and with the link fallback.
+    #[test]
+    fn racing_creator_keeps_its_file_and_output_takes_the_next_suffix() {
+        fn race() {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("doc.pdf");
+            let proposed = two_page_green_red();
+            fs::write(&source, one_page_blue()).unwrap();
+            let racer_dir = dir.path().to_path_buf();
+            let mut raced = false;
+            let published = write_output_with_hooks(
+                &source,
+                &OutputTarget::NextTo("doc (copy).pdf".into()),
+                None,
+                &proposed,
+                OutputCheck::new().expected_pages(2),
+                TestHooks {
+                    before_candidate: Some(Box::new(move |candidate| {
+                        if !raced {
+                            raced = true;
+                            fs::write(racer_dir.join(candidate), b"racer").unwrap();
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(published.path, dir.path().join("doc (copy) 2.pdf"));
+            assert_eq!(
+                fs::read(dir.path().join("doc (copy).pdf")).unwrap(),
+                b"racer"
+            );
+            assert_eq!(fs::read(&published.path).unwrap(), proposed);
+            assert!(service_entries(dir.path()).is_empty());
+        }
+        race();
+        #[cfg(unix)]
+        okilum_safe_write::unix_publish::inject(rustix::io::Errno::NOTSUP, race);
+    }
+
+    /// r1 finding 1, image sink: a staged image changed or swapped after its
+    /// read-back verification is never published.
+    #[test]
+    fn image_sink_never_publishes_an_image_changed_after_verification() {
+        let document = PdfDocument::open(fixture::images(), None).unwrap();
+        let image = document.extract_images().unwrap().images.remove(0);
+        for swap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut sink = ImageFolderSink::new(dir.path()).unwrap();
+            let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag = changed.clone();
+            sink.after_verify = Some(Box::new(move |staged| {
+                let done = if swap {
+                    let aside = staged.with_extension("aside");
+                    fs::rename(staged, &aside).is_ok() && fs::write(staged, b"impostor").is_ok()
+                } else {
+                    fs::write(staged, b"impostor").is_ok()
+                };
+                flag.set(done);
+            }));
+            let result = sink.write_image(&image);
+            for (name, bytes) in public_entries(dir.path()) {
+                assert_ne!(bytes, b"impostor", "swap={swap}: published as {name}");
+            }
+            #[cfg(unix)]
+            assert!(
+                changed.get(),
+                "swap={swap}: the probe must change the staging file"
+            );
+            if changed.get() {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, OutputError::VerificationFailed(_)),
+                    "swap={swap}: {err:?}"
+                );
+                assert!(sink.written().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&sink.written()[0]).unwrap(), image.bytes);
+            }
+        }
+    }
+
+    /// r1 finding 6: extension detection never slices inside a UTF-8
+    /// character (`NextTo("文档").preview_path` used to panic).
+    #[test]
+    fn extensionless_unicode_names_get_extensions_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("文档");
+        let pdf = two_page_green_red();
+        fs::write(&source, one_page_blue()).unwrap();
+
+        let target = OutputTarget::NextTo("文档".into());
+        assert_eq!(
+            target.preview_path(&source).unwrap(),
+            dir.path().join("文档.pdf")
+        );
+        let written = write_output(&source, &target, None, &pdf, OutputCheck::new()).unwrap();
+        assert_eq!(written.path, dir.path().join("文档.pdf"));
+        assert_eq!(
+            OutputTarget::tagged_next_to(&source, "副本").unwrap(),
+            OutputTarget::NextTo("文档 (副本).pdf".into())
+        );
+        assert_eq!(
+            OutputTarget::tagged_next_to(&dir.path().join("报告.PDF"), "copy").unwrap(),
+            OutputTarget::NextTo("报告 (copy).pdf".into())
+        );
+        let accented = OutputTarget::NextTo("é".into());
+        assert_eq!(
+            accented.preview_path(&source).unwrap(),
+            dir.path().join("é.pdf")
+        );
+
+        let document = PdfDocument::open(fixture::images(), None).unwrap();
+        let mut image = document.extract_images().unwrap().images.remove(0);
+        image.name = "图像".into();
+        let extension = image.format.extension();
+        let mut sink = ImageFolderSink::new(dir.path()).unwrap();
+        sink.write_image(&image).unwrap();
+        assert_eq!(
+            sink.written(),
+            [dir.path().join(format!("图像.{extension}"))]
+        );
     }
 }

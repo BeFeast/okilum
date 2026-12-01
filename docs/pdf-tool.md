@@ -203,29 +203,53 @@ the GPUI-free, vault-free reader save primitives from `okilum-core` into
 implementation:
 
 - **`OutputTarget::NextTo(name)` (default):** validates a portable single
-  filename, normalizes a missing `.pdf` suffix while preserving `.PDF`, stages
-  and `fsync`s the bytes in the pinned destination directory, verifies the
-  staged file, and publishes create-only (`RENAME_NOREPLACE` / `renameatx_np`
-  with `linkat` fallback on Unix; `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` on
-  Windows). Occupied names — including symlinks and dangling symlinks — advance
-  to `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
+  filename, normalizes a missing `.pdf` suffix while preserving `.PDF`
+  (byte-wise, so names such as `文档` never split a character), stages and
+  `fsync`s the bytes in the pinned destination directory, verifies the staged
+  file, and publishes create-only (`RENAME_NOREPLACE` / `renameatx_np` with
+  `linkat` fallback on Unix; a create-only rename of the staging handle itself,
+  `SetFileInformationByHandle(FileRenameInfo)`, then a flush, on Windows).
+  Occupied names — including symlinks and dangling symlinks, and a name a
+  racing creator takes between the check and the publication — advance to
+  `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
 - **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
-  reuses the reader save contract: refuses symlinks, dangling symlinks,
-  symlinked/reparse parent directories and hard links (`nlink != 1`), pins
-  directory ancestry, stages and `fsync`s `.okilum-save-*` in the same folder
+  reuses the reader save contract: refuses symlinks, dangling symlinks and hard
+  links (`nlink != 1`), stages and `fsync`s `.okilum-save-*` in the same folder
   preserving permissions/DACL, verifies the staged file on disk, and publishes
-  via atomic exchange (`RENAME_EXCHANGE` / `renameatx_np` with the compatible
-  `linkat` capture fallback on Unix; `ReplaceFileW` on Windows). Displaced bytes
-  are checked against `expected_source` (reversing a raced exchange) and kept on
-  disk as the hidden `.okilum-save-*` backup returned in
-  `PublishedOutput::displaced_backup`.
-- **Pre-publish verification:** `write_output` re-reads the flushed staging file
-  from disk, checks exact byte equality, `%PDF-` header and `%%EOF` trailer,
-  re-opens the bytes in PDFium, verifies page count and renders every page to
-  count ink, then runs `OutputCheck` post-conditions (`expected_pages`,
-  `require_ink_every_page`, `require_unencrypted`, and custom closures). A
-  failed check removes only the owned staging file and leaves the original PDF
-  byte-identical.
-- **`ImageFolderSink` (`ImageSink`):** publishes extracted images (`#3376`) into
-  a real, non-symlink directory through the same create-only staging + read-back
-  byte verification + `" 2"` collision suffix path.
+  via atomic exchange (`RENAME_EXCHANGE` / `renameatx_np` on Unix;
+  `ReplaceFileW` on Windows). The displaced file must be the revision checked
+  at preparation: on Unix the same inode as well as the same bytes, so a
+  same-bytes replacement with other permissions is not replaced; a mode change
+  on that inode is copied to the published file. A mismatch reverses the
+  exchange. Displaced bytes are kept on disk as the hidden `.okilum-save-*`
+  backup returned in `PublishedOutput::displaced_backup`. A Unix volume without
+  an atomic exchange (`EXCHANGE` unsupported, e.g. many network mounts) is
+  refused before the source moves: the link fallback empties the canonical name
+  for a moment and has no recovery record, so a crash there would lose the PDF.
+  `NextTo` still works on such volumes.
+- **Folder chain:** the supplied parent path is never canonicalized. It is
+  opened component by component without following links (Unix `O_NOFOLLOW`,
+  Windows reparse-point refusal), pinned, and revalidated against the supplied
+  path at publication; a symlink anywhere in the chain is refused.
+- **Pre-publish verification:** `write_output` reads the flushed staging file
+  back through the descriptor/handle that publication uses, checks exact byte
+  equality, `%PDF-` header and `%%EOF` trailer, re-opens the bytes in PDFium,
+  verifies page count and renders every page to count ink, then runs
+  `OutputCheck` post-conditions (`expected_pages`, `require_ink_every_page`,
+  `require_unencrypted`, and custom closures). A failed check removes only the
+  owned staging file and leaves the original PDF byte-identical.
+- **Verified bytes are the published bytes:** on Windows the staging file is
+  held open without write sharing from verification through publication, so it
+  cannot change, and `NextTo` renames that handle. On Unix nothing can lock a
+  named file against the same user, so the staging inode is re-read through
+  the held descriptor (identity, single link, exact bytes) right before the
+  rename and again on the published inode right after it. A change before the
+  rename publishes nothing; a change in the rename window is withdrawn from the
+  public name (`NextTo`: moved back to a hidden `.okilum-create-*` name;
+  `Replace`: exchanged back). The changed file is retained for inspection and
+  the error is `OutputError::VerificationFailed`.
+- **`ImageFolderSink` (`ImageSink`):** opens and pins its folder at
+  construction and publishes every extracted image (`#3376`) into that same
+  folder through the create-only staging + read-back byte verification + `" 2"`
+  collision suffix path. A write after the supplied path stops naming the
+  pinned folder is refused.

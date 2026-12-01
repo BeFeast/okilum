@@ -3,6 +3,7 @@
 //! Callers must persist their revision-aware draft (or verify staged output) before
 //! replacement. Prepared/displaced files survive an error unless explicitly
 //! discarded before commit through a checked handle; cleanup never runs on Drop.
+pub use crate::StagingChanged;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::{OsStr, OsString},
@@ -250,7 +251,10 @@ pub enum PublishCreateError<'a> {
 pub struct PreparedCreation<'a> {
     directory: &'a Directory,
     prepared: PathBuf,
-    prepared_identity: Identity,
+    /// Opened right after staging, before verification, sharing only reads:
+    /// no other handle can write, rename or delete the staged file until it
+    /// is published by renaming this same handle (#3372).
+    guard: File,
     published: bool,
 }
 
@@ -260,12 +264,7 @@ impl<'a> PreparedCreation<'a> {
     }
 
     pub fn read_staged(&self) -> Result<Vec<u8>> {
-        let (_, bytes, info) = read_file(&self.prepared)?;
-        ensure!(
-            identity(&info) == self.prepared_identity,
-            "Prepared file changed before verification"
-        );
-        Ok(bytes)
+        read_from_start(&self.guard)
     }
 
     pub fn publish_no_replace(
@@ -276,10 +275,16 @@ impl<'a> PreparedCreation<'a> {
             Ok(destination) => destination,
             Err(error) => return Err(PublishCreateError::Other(error)),
         };
-        match move_no_replace_raw(&self.prepared, &destination) {
+        match rename_handle_no_replace(&self.guard, &destination) {
             Ok(()) => {
                 self.published = true;
-                Ok(())
+                self.guard.sync_all().map_err(|error| {
+                    PublishCreateError::Other(
+                        anyhow::Error::from(error).context(
+                            "The new file exists, but its durability could not be confirmed",
+                        ),
+                    )
+                })
             }
             Err(error)
                 if matches!(
@@ -297,9 +302,96 @@ impl<'a> PreparedCreation<'a> {
 impl Drop for PreparedCreation<'_> {
     fn drop(&mut self) {
         if !self.published {
-            let _ = delete_checked_file(&self.prepared, self.prepared_identity);
+            // The guard itself is the staged file: no path can redirect this.
+            let _ = mark_deleted(&self.guard);
         }
     }
+}
+
+/// Read a held handle from its start.
+fn read_from_start(file: &File) -> Result<Vec<u8>> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Open our staging file and check it is the file we created. Without
+/// FILE_SHARE_WRITE the open fails while any writer exists and excludes
+/// every later writer while it stays open.
+fn staging_guard(path: &Path, expected: Identity, access: u32, share: u32) -> Result<File> {
+    let guard = retry(|| {
+        OpenOptions::new()
+            .access_mode(access)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    })
+    .context("Lock the prepared file before verification")?;
+    let info = information(&guard)?;
+    plain(&info, false, &guard)?;
+    ensure!(
+        identity(&info) == expected,
+        StagingChanged("The prepared file was replaced before verification".into())
+    );
+    Ok(guard)
+}
+
+/// Create-only rename of the open file itself (no path lookup of the
+/// source), so the published file is exactly the verified one.
+fn rename_handle_no_replace(file: &File, destination: &Path) -> std::io::Result<()> {
+    let text = destination.as_os_str().to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "A filename is not Unicode",
+        )
+    })?;
+    // Like std::fs::rename on Windows, pass a verbatim path; Directory paths
+    // are absolute and normalized component by component.
+    let verbatim = if text.starts_with(r"\\?\") {
+        text.to_owned()
+    } else {
+        format!(r"\\?\{text}")
+    };
+    let name: Vec<u16> = verbatim.encode_utf16().collect();
+    if name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "A file path contains a NUL",
+        ));
+    }
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let size = (offset + (name.len() + 1) * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+    // Zeroed u64 storage: aligned, Flags/ReplaceIfExists = 0 (create-only),
+    // RootDirectory = null and a NUL terminator after the name.
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // The buffer holds the header plus the name and outlives the call.
+    unsafe {
+        std::ptr::addr_of_mut!((*info).FileNameLength).write((name.len() * 2) as u32);
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+    }
+    retry(|| {
+        // file owns the handle for the call; info describes size bytes.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfo,
+                info.cast_const().cast(),
+                size as u32,
+            )
+        } != 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
 }
 
 /// Keeps every ancestor open without DELETE sharing: neither a parent nor the
@@ -448,8 +540,12 @@ impl Directory {
         validate_file_name(name)?;
         Ok(self.path.join(name))
     }
-    #[doc(hidden)]
+    /// Raw staging without a plan, for the owner/DACL regression suite.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn prepared(&self, bytes: &[u8], security_source: Option<&File>) -> Result<PathBuf> {
+        self.prepared_untracked(bytes, security_source)
+    }
+    fn prepared_untracked(&self, bytes: &[u8], security_source: Option<&File>) -> Result<PathBuf> {
         self.prepared_tracked(bytes, security_source, |_, _| Ok(()))
     }
     pub fn prepared_tracked(
@@ -464,7 +560,7 @@ impl Directory {
         let descriptor = security_source.map(Descriptor::from_file).transpose()?;
         let mut attrs = descriptor.as_ref().map(|descriptor| SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
+            lpSecurityDescriptor: descriptor.as_ptr(),
             bInheritHandle: 0,
         });
         let encrypted = security_source
@@ -558,10 +654,24 @@ impl Directory {
             Ok(())
         })?;
         let prepared_identity = recorded_identity.context("Missing prepared file identity")?;
+        let guard = match staging_guard(
+            &prepared,
+            prepared_identity,
+            GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ,
+        ) {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(with_retained(
+                    error,
+                    delete_checked_file(&prepared, prepared_identity),
+                ))
+            }
+        };
         Ok(PreparedCreation {
             directory: self,
             prepared,
-            prepared_identity,
+            guard,
             published: false,
         })
     }
@@ -580,7 +690,7 @@ impl Directory {
     ) -> Result<()> {
         let destination = self.child(name)?;
         let source = original.map(|name| self.open_file(name)).transpose()?;
-        let prepared = self.prepared(bytes, source.as_ref())?;
+        let prepared = self.prepared_untracked(bytes, source.as_ref())?;
         move_no_replace(&prepared, &destination).context("Publish new file without overwrite")?;
         Ok(())
     }
@@ -683,17 +793,18 @@ impl Directory {
             guard,
             prepared,
             prepared_identity,
+            staging: std::cell::OnceCell::new(),
             backup,
             expected: expected.to_vec(),
             proposed: proposed.to_vec(),
             info,
         }))
     }
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace(&self, name: &OsStr, expected: &[u8], proposed: &[u8]) -> Result<Replacement> {
         self.replace_before(name, expected, proposed, || {})
     }
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace_before(
         &self,
         name: &OsStr,
@@ -714,6 +825,9 @@ pub struct PreparedReplacement<'a> {
     guard: File,
     prepared: PathBuf,
     prepared_identity: Identity,
+    /// Read handle on the recorded staging file without write sharing, taken
+    /// for verification or at commit and held through ReplaceFileW (#3372).
+    staging: std::cell::OnceCell<File>,
     backup: PathBuf,
     expected: Vec<u8>,
     proposed: Vec<u8>,
@@ -732,15 +846,26 @@ impl PreparedReplacement<'_> {
     pub fn preimage_identity(&self) -> Identity {
         identity(&self.info)
     }
+    /// Verification reads the guarded staging handle that commit publishes.
     pub fn read_staged(&self) -> Result<Vec<u8>> {
-        let (_, bytes, info) = read_file(&self.prepared)?;
-        ensure!(
-            identity(&info) == self.prepared_identity,
-            "Prepared save file changed before verification"
-        );
-        Ok(bytes)
+        read_from_start(self.staging_guard()?)
+    }
+    fn staging_guard(&self) -> Result<&File> {
+        if let Some(guard) = self.staging.get() {
+            return Ok(guard);
+        }
+        // ReplaceFileW needs DELETE access to the replacement: share it, but
+        // never writes.
+        let guard = staging_guard(
+            &self.prepared,
+            self.prepared_identity,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+        )?;
+        Ok(self.staging.get_or_init(|| guard))
     }
     pub fn discard(self) -> Result<()> {
+        drop(self.staging);
         delete_checked_file(&self.prepared, self.prepared_identity)
     }
     /// The caller must have completed durable draft/history persistence first.
@@ -748,40 +873,58 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
     pub fn commit_before(self, before: impl FnOnce()) -> Result<Replacement> {
+        self.staging_guard()?;
         let Self {
             directory,
             path,
             guard,
             prepared,
-            prepared_identity: _,
+            prepared_identity,
+            staging,
             backup,
             expected,
             proposed,
             info,
         } = self;
+        let staging = staging.into_inner().context("Missing prepared file lock")?;
         ensure!(
             !backup.try_exists()?,
             "A recovery destination already exists"
         );
-        // The published permission repair must never target a concurrent
-        // replacement, even one with exactly the same proposed text.
-        let prepared_identity = identity(&open_regular(&prepared)?.1);
         before();
-        replace(&path, &prepared, &backup)?;
+        // Publish only the recorded staging file, checked through a handle
+        // that has excluded writers since verification (or since now, for
+        // callers without a verification step). The published permission
+        // repair below must also never target a concurrent replacement.
+        ensure!(
+            read_from_start(&staging)? == proposed
+                && identity(&open_regular(&prepared)?.1) == prepared_identity,
+            StagingChanged(format!(
+                "The prepared file changed after verification; the original was not replaced and {} was kept",
+                prepared.display()
+            ))
+        );
+        replace_files(&path, &prepared, &backup)?;
         let (displaced_guard, displaced, displaced_info) = read_file(&backup)?;
         if displaced != expected || identity(&displaced_info) != identity(&info) {
             drop(displaced_guard);
+            // The reversal replaces our published file: ReplaceFileW needs
+            // write access to it, which the staging lock does not share.
+            drop(staging);
             // Reversal also keeps the displaced proposed/late-racing source.
             // Never delete either version, including a writer racing reversal.
             let recovery = directory
                 .path
                 .join(format!(".okilum-save-{}.raced", uuid::Uuid::new_v4()));
-            replace(&path, &backup, &recovery).context("Save raced with another replacement; all surviving recovery files have been retained")?;
+            replace_files(&path, &backup, &recovery).context("Save raced with another replacement; all surviving recovery files have been retained")?;
             return Ok(Replacement::Conflict);
         }
         let source_security = Descriptor::from_file(&displaced_guard)?;
         drop(displaced_guard);
         drop(guard);
+        // The staging lock is released only after publication; later bytes
+        // at the canonical name are edits of the published file.
+        drop(staging);
         // REPLACEFILE_WRITE_THROUGH is unsupported by Windows. Flush the file
         // before and after replacement instead of claiming that flag works.
         let mut committed = retry(|| {
@@ -806,11 +949,18 @@ impl PreparedReplacement<'_> {
         // ReplaceFileW can add an explicit grant for the displaced owner when
         // fallback ownership differs. Restore only the DACL, through a handle
         // checked against this publication; never change owner or group here.
-        source_security.restore_dacl(&path, &committed).context(
+        source_security.restore_dacl_checked(&path, &committed).context(
             "The replacement completed but exact source permissions could not be confirmed; retain draft and recovery files",
         )?;
         committed.sync_all().context("The replacement completed but durability could not be confirmed; retain draft and recovery files")?;
         Ok(Replacement::Saved { preimage: backup })
+    }
+}
+
+fn with_retained(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("Staging cleanup needs attention: {cleanup:#}")),
     }
 }
 
@@ -829,6 +979,11 @@ fn delete_checked_file(path: &Path, expected: Identity) -> Result<()> {
         identity(&info) == expected,
         "Staging file was replaced; retained for inspection"
     );
+    mark_deleted(&guard)
+}
+
+/// Delete the file behind a handle opened with DELETE access.
+fn mark_deleted(guard: &File) -> Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
         SetFileInformationByHandle(
@@ -901,8 +1056,15 @@ fn copy_integrity(source: &File, prepared: &File) -> Result<()> {
     set_integrity(prepared, policy.ChecksumAlgorithm, policy.Flags)
 }
 
-#[doc(hidden)]
-pub struct Descriptor(pub PSECURITY_DESCRIPTOR);
+/// An owned security descriptor allocated by the system (`LocalFree` on drop).
+/// The pointer stays private: safe code can only obtain one from
+/// [`Descriptor::from_file`] or the explicitly unsafe test constructor.
+///
+/// ```compile_fail
+/// // The raw pointer is not constructible from safe code (#3372 r1).
+/// let _ = okilum_safe_write::windows_files::Descriptor(std::ptr::null_mut());
+/// ```
+pub struct Descriptor(PSECURITY_DESCRIPTOR);
 #[derive(PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Dacl {
@@ -952,8 +1114,26 @@ impl Descriptor {
             aces,
         })
     }
-    #[doc(hidden)]
+    /// Take ownership of a descriptor for test fixtures.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid security descriptor allocated with `LocalAlloc`
+    /// (as returned by `ConvertStringSecurityDescriptorToSecurityDescriptorW`)
+    /// that nothing else owns or frees.
+    #[cfg(any(test, feature = "test-support"))]
+    pub unsafe fn from_raw(raw: PSECURITY_DESCRIPTOR) -> Self {
+        Self(raw)
+    }
+    /// Borrow the descriptor for a Win32 call; ownership stays here.
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn restore_dacl(&self, path: &Path, committed: &File) -> Result<()> {
+        self.restore_dacl_checked(path, committed)
+    }
+    fn restore_dacl_checked(&self, path: &Path, committed: &File) -> Result<()> {
         let expected = self.dacl()?;
         if Descriptor::from_file(committed)?.dacl()? == expected {
             return Ok(());
@@ -1095,8 +1275,13 @@ pub fn move_no_replace(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[doc(hidden)]
+/// Raw ReplaceFileW, for the owner/DACL regression suite's positive control.
+#[cfg(any(test, feature = "test-support"))]
 pub fn replace(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
+    replace_files(note, proposed, backup)
+}
+
+fn replace_files(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
     let note = wide(note)?;
     let proposed = wide(proposed)?;
     let backup = wide(backup)?;

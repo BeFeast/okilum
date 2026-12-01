@@ -399,14 +399,15 @@ fn windows_save_preserves_custom_dacl_in_source_and_recovery() {
         },
         0
     );
-    let descriptor = Descriptor(raw);
+    // The converter allocated raw with LocalAlloc; the Descriptor owns it now.
+    let descriptor = unsafe { Descriptor::from_raw(raw) };
     let name = wide(&path).unwrap();
     assert_ne!(
         unsafe {
             SetFileSecurityW(
                 name.as_ptr(),
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                descriptor.as_ptr(),
             )
         },
         0
@@ -604,13 +605,14 @@ fn windows_sync_create_preserving_keeps_captured_bytes_dacl_and_a_racing_destina
         },
         0
     );
-    let descriptor = Descriptor(raw);
+    // The converter allocated raw with LocalAlloc; the Descriptor owns it now.
+    let descriptor = unsafe { Descriptor::from_raw(raw) };
     assert_ne!(
         unsafe {
             SetFileSecurityW(
                 wide(&retained).unwrap().as_ptr(),
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                descriptor.as_ptr(),
             )
         },
         0
@@ -763,14 +765,15 @@ fn windows_can_replace_follows_the_dacl_not_only_the_attribute() {
         },
         0
     );
-    let descriptor = Descriptor(raw);
+    // The converter allocated raw with LocalAlloc; the Descriptor owns it now.
+    let descriptor = unsafe { Descriptor::from_raw(raw) };
     let name = wide(&path).unwrap();
     assert_ne!(
         unsafe {
             SetFileSecurityW(
                 name.as_ptr(),
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                descriptor.as_ptr(),
             )
         },
         0
