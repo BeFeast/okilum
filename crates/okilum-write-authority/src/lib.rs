@@ -1265,25 +1265,78 @@ impl WriterLease {
         }
     }
 }
+/// Folders that a create step itself made, as reported by the call that made
+/// each one. Record a folder only after a non-recursive create returned
+/// success; a folder found already present is never recorded.
+#[derive(Default)]
+pub struct CreatedFolders(Vec<PathBuf>);
+impl CreatedFolders {
+    /// Record `path` as made by this create step. Call it only after the
+    /// create of that exact folder succeeded.
+    pub fn record(&mut self, path: &Path) {
+        self.0.push(path.to_owned());
+    }
+    /// Create one missing level with `fs::create_dir` and record it when that
+    /// call succeeded. Returns false when the folder already existed.
+    pub fn create_dir(&mut self, path: &Path) -> std::io::Result<bool> {
+        match fs::create_dir(path) {
+            Ok(()) => {
+                self.record(path);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Create every missing level of `path`, one non-recursive create each.
+    pub fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
+        let missing: Vec<&Path> = path
+            .ancestors()
+            .take_while(|level| !level.as_os_str().is_empty() && !level.is_dir())
+            .collect();
+        for level in missing.into_iter().rev() {
+            if !self.create_dir(level)? && !level.is_dir() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        Ok(())
+    }
+    fn made(&self, root: &Path) -> bool {
+        self.0.iter().any(|path| {
+            path == root
+                || match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) => parent
+                        .canonicalize()
+                        .is_ok_and(|parent| parent.join(name) == root),
+                    _ => false,
+                }
+        })
+    }
+}
+
 /// Run `create` for the entered operation and re-register each deleted
-/// registered child folder that `create` itself brought back, as the user's
-/// Retry would, so a folder the app made is not reported as replaced.
+/// registered child folder that `create` itself made, as the user's Retry
+/// would, so a folder the app made is not reported as replaced.
 ///
-/// Only folders that an entered lease on this thread admitted as absent, and
-/// that were still absent when `create` started, are re-registered. A folder
-/// that appeared outside the app, before this call or without an entered
-/// operation, keeps its old record and the next request reports
-/// `RootReplaced`. Retry's checks still apply; when one refuses, the record
-/// stays unchanged and Retry stays available.
-pub fn create_folders_in_operation<T>(create: impl FnOnce() -> Result<T>) -> Result<T> {
+/// The decision follows the result of the app's own create call: `create`
+/// records each folder whose non-recursive create succeeded in
+/// [`CreatedFolders`], and only a scope that an entered lease on this thread
+/// admitted as absent and whose folder was recorded is re-registered. A folder
+/// that already existed when the create ran (`AlreadyExists`), including one
+/// another program made between an earlier check and the create, keeps its old
+/// record and the next request reports `RootReplaced`. Retry's checks still
+/// apply; when one refuses, the record stays unchanged and Retry stays
+/// available. The result of `create` is returned unchanged.
+pub fn create_folders_in_operation<T>(
+    create: impl FnOnce(&mut CreatedFolders) -> Result<T>,
+) -> Result<T> {
     let absent: Vec<Authority> = ACTIVE.with(|active| {
         let mut absent = Vec::<Authority>::new();
         for lease in active.borrow().iter() {
             for scope in lease.1.iter().flat_map(|target| &target.absent) {
-                if scope.root_absent().unwrap_or(false)
-                    && !absent
-                        .iter()
-                        .any(|seen| seen.binding_path == scope.binding_path)
+                if !absent
+                    .iter()
+                    .any(|seen| seen.binding_path == scope.binding_path)
                 {
                     absent.push(scope.clone());
                 }
@@ -1291,9 +1344,10 @@ pub fn create_folders_in_operation<T>(create: impl FnOnce() -> Result<T>) -> Res
         }
         absent
     });
-    let created = create()?;
+    let mut made = CreatedFolders::default();
+    let created = create(&mut made)?;
     for scope in absent {
-        if scope.root_absent().unwrap_or(true) {
+        if !made.made(scope.root()) {
             continue;
         }
         if let Err(error) = Authority::rebind_in(&scope.account, scope.root()) {
@@ -1985,7 +2039,7 @@ mod promoted_scope_tests {
                 .unwrap()
                 .enter()
                 .unwrap();
-            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root().join("new"))?))
+            create_folders_in_operation(|made| Ok(made.create_dir_all(&quick.root().join("new"))?))
                 .unwrap();
             fs::write(quick.root().join("new/note.md"), "created").unwrap();
         }
@@ -2062,10 +2116,40 @@ mod promoted_scope_tests {
             // The folder reappears outside the app before the create step,
             // which then finds it already present.
             fs::create_dir(quick.root()).unwrap();
-            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+            create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
         }
         drop(lease);
         assert_replaced(&quick);
+    }
+
+    #[test]
+    fn folder_made_between_the_check_and_the_create_is_not_adopted() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|made| {
+                // The folder is still absent when the create step starts;
+                // another program makes it just before the app's own create,
+                // which then finds it present. The note is still created.
+                assert!(quick.root_absent().unwrap());
+                fs::create_dir(quick.root()).unwrap();
+                assert!(!made.create_dir(quick.root())?);
+                fs::write(quick.root().join("note.md"), "created")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(lease);
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
     }
 
     #[test]
@@ -2074,7 +2158,7 @@ mod promoted_scope_tests {
         Authority::open_in(&quick.account, &root).unwrap();
         fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
         let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
-        create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+        create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
         drop(lease);
         assert_replaced(&quick);
     }
@@ -2090,7 +2174,7 @@ mod promoted_scope_tests {
         busy.try_lock_shared().unwrap();
         {
             let _operation = lease.enter().unwrap();
-            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+            create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
         }
         drop((lease, busy));
         assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);

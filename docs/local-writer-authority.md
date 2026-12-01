@@ -107,8 +107,11 @@ restoring or pasting into that path is admitted through the parent, as before
 the child fence. The folder is created through
 `create_folders_in_operation` inside the entered operation; when that create
 brings the folder back, the child record is rebound to it through the same
-checks as Retry (a refusal leaves the record unchanged). Only a folder that was
-still absent when the create started is rebound. A folder that reappears any
+checks as Retry (a refusal leaves the record unchanged). The decision follows
+the app's own create call, not an earlier existence check: each missing level
+is created non-recursively, and only a folder whose create call succeeded is
+rebound. A folder that another program makes between the check and the create
+(`AlreadyExists`) keeps its record, though the note is still created in it. A folder that reappears any
 other way, including while an admitted lease waits or is dropped without
 entering, still reports `RootReplaced` and needs the user's Retry. A deleted legacy folder inside a requested one keeps its schema-1
 record and migrates when it returns.

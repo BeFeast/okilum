@@ -248,12 +248,19 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     let _admission = okilum_write_authority::operation_for_directory(&root.join(relative))?;
     // A deleted registered folder this create brings back is re-registered;
     // one that reappeared outside the app still asks for Retry (#3272).
-    okilum_write_authority::create_folders_in_operation(|| {
-        make_folders(root, relative, exclusive_last)
+    okilum_write_authority::create_folders_in_operation(|made| {
+        make_folders(root, relative, exclusive_last, made)
     })
 }
 
-fn make_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Result<()> {
+/// Each level is created non-recursively; only a level whose own create call
+/// succeeded is recorded in `made` (#3272).
+fn make_folders(
+    root: &Path,
+    relative: &Path,
+    exclusive_last: bool,
+    made: &mut okilum_write_authority::CreatedFolders,
+) -> Result<()> {
     #[cfg(windows)]
     {
         let mut folder = crate::windows_files::Directory::open(root)?;
@@ -266,7 +273,8 @@ fn make_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Result<()
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    folder.create_directory(part.as_os_str())?
+                    folder.create_directory(part.as_os_str())?;
+                    made.record(&path);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -282,10 +290,13 @@ fn make_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Result<()
             Mode::empty(),
         )?;
         let parts: Vec<_> = relative.components().collect();
+        let mut path = root.to_path_buf();
         for (index, part) in parts.iter().enumerate() {
+            path.push(part.as_os_str());
             match rustix::fs::mkdirat(&folder, part.as_os_str(), Mode::from_bits_truncate(0o755)) {
                 Ok(()) => {
                     rustix::fs::fsync(&folder)?;
+                    made.record(&path);
                 }
                 Err(rustix::io::Errno::EXIST) if !exclusive_last || index + 1 != parts.len() => {}
                 Err(error) => {
