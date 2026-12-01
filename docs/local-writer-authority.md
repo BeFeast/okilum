@@ -98,6 +98,25 @@ published enclosing scope on their next admission, including nested rollback.
 A live lease or unfinished child hold prevents promotion until it finishes or is
 explicitly released/recovered; discovery surfaces that refusal. Publishing the
 parent binding is the atomic promotion point; old bindings remain durable.
+The parent controls admission, while any registered child still binds the
+physical identity of its path. A child publication holds a shared lock on that
+child as well as the controlling scope. Delayed and inherited publications
+preserve these fences until their leases are released.
+A registered child whose folder is gone does not block its parent: creating,
+restoring or pasting into that path is admitted through the parent, as before
+the child fence. When such an admitted operation ends and the folder exists
+again, the child record is rebound to it through the same checks as Retry. A
+folder that reappears any other way still reports `RootReplaced` and needs the
+user's Retry. A deleted legacy folder inside a requested one keeps its schema-1
+record and migrates when it returns.
+
+Registration keeps account records and their lock directories even while a
+root is absent (#3272). Schema-2 clients can issue durable references without
+writing an eligibility marker, so a registration cannot infer that an absent
+scope is unreferenced. Keeping the live record also preserves the path binding
+for older versions. The registration scan reads the bounded record contents
+on every new root, with no persisted cache.
+
 Interrupted initialization without a published binding can resume under the
 registry lock, but an unfinished durable hold is never reset.
 Root registration serializes a short metadata transaction on the opening worker.
