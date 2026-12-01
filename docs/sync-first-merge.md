@@ -13,6 +13,14 @@ canonical ignore policy, selected managed runtime and both byte revisions.
 that exact plan. The existing warning requires acknowledgement for little path
 overlap. Unsafe/incomplete inventories refuse instead of truncating a preview.
 
+The first-Sync portability policy compares the complete union, including
+ancestor folders, using Unicode canonical caseless matching with the
+characters ignored by HFS+ FastUnicodeCompare removed. A collision reports
+each spelling and its origin. Keep one spelling per group and preview again.
+The same key reserves conflict-copy suffixes. The policy also applies when both
+vaults use case-sensitive filesystems, and filesystem lookup rules can vary by
+volume.
+
 Read-only remote inventory capabilities keep their existing 120-second lifetime.
 Ordinary page, content and validation requests do not extend it. Confirmation
 explicitly reopens the authenticated inventory and compares every reviewed fact:
@@ -55,7 +63,10 @@ and a recognized first-Sync conflict marker. Existing conflict inventory, note
 banners and explicit resolution can discover both versions. A captured unexpected version
 stops publication and remains retained; it is never silently overwritten.
 Per-file publication gaps recover only against the exact saved original/target
-bytes and root authority. Third versions require review.
+bytes and root authority. Existing schema-1 journals verify their saved union
+against the original planning rules. When that union contains spellings the
+current portability policy groups together, recovery checks the destination's
+actual lookup before using those spellings. Third versions require review.
 
 Both exact union readbacks are durably acknowledged before transport/local writer
 admission opens. A completed merge receipt is the only entrance that can enroll

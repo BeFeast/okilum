@@ -6678,6 +6678,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "caseless",
  "cc",
  "core-foundation-sys",
  "getrandom 0.3.4",
@@ -6696,6 +6697,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "unicode-normalization",
  "url",
  "uuid",
  "windows 0.61.3",

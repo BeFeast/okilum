@@ -24,7 +24,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
 #[test]
 fn case_updates_plain_scalars_and_prepends_history_preserving_other_bytes() {
     let before = CASE;
-    let after = Action::DecideCase
+    let after = NoteAction::Standard(Action::DecideCase)
         .plan(before, "Proceed", "Coordinator", clock())
         .unwrap();
     assert_eq!(
@@ -41,7 +41,7 @@ fn case_updates_plain_scalars_and_prepends_history_preserving_other_bytes() {
 
 #[test]
 fn intention_inserts_before_next_peer_or_parent_and_handles_eof() {
-    let after = Action::AddIntention
+    let after = NoteAction::Standard(Action::AddIntention)
         .plan(INTENT, "Review drawings", "", clock())
         .unwrap();
     assert_eq!(
@@ -71,7 +71,7 @@ fn intention_inserts_before_next_peer_or_parent_and_handles_eof() {
         ),
     ] {
         assert_eq!(
-            Action::AddIntention
+            NoteAction::Standard(Action::AddIntention)
                 .plan(before, "New", "", clock())
                 .unwrap(),
             after
@@ -89,14 +89,14 @@ fn ignores_fake_headings_and_refuses_missing_ambiguous_or_unsafe_section_endings
     ];
     for decoy in decoys {
         assert!(
-            Action::AddIntention
+            NoteAction::Standard(Action::AddIntention)
                 .plan(decoy, "New", "", clock())
                 .is_err(),
             "{decoy}"
         );
         let source = format!("{decoy}\n## Intentions\n\n- Earlier\n");
         assert!(
-            Action::AddIntention
+            NoteAction::Standard(Action::AddIntention)
                 .plan(&source, "New", "", clock())
                 .is_ok(),
             "{source}"
@@ -110,7 +110,7 @@ fn ignores_fake_headings_and_refuses_missing_ambiguous_or_unsafe_section_endings
         "## Intentions\n\n<!--\nUnclosed\n",
     ] {
         assert!(
-            Action::AddIntention
+            NoteAction::Standard(Action::AddIntention)
                 .plan(source, "New", "", clock())
                 .is_err(),
             "{source}"
@@ -123,7 +123,7 @@ fn ignores_fake_headings_and_refuses_missing_ambiguous_or_unsafe_section_endings
     ] {
         let source = format!("---\ntype: case\n---\n\n{decoy}");
         assert!(
-            Action::DecideCase
+            NoteAction::Standard(Action::DecideCase)
                 .plan(&source, "New", "owner", clock())
                 .is_err(),
             "{source}"
@@ -149,7 +149,7 @@ fn refuses_editing_malformed_or_non_case_frontmatter() {
     ] {
         let source = format!("---\n{yaml}\n---\n\n## History\n");
         assert!(
-            Action::DecideCase
+            NoteAction::Standard(Action::DecideCase)
                 .plan(&source, "New", "owner", clock())
                 .is_err(),
             "{yaml}"

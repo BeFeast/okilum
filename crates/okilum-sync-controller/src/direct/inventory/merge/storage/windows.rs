@@ -61,9 +61,9 @@ impl Store {
         );
         validate()?;
         self.compatible(self.binding.phase != Phase::Prepared)?;
+        let (plan, aliases) = self.publication_plan()?;
         self.binding.phase = Phase::Publishing;
         self.save()?;
-        let plan = self.plan()?;
         let root = tree::open_root(&self.binding.source.path)?;
         let originals = if self.binding.remote_side {
             &plan.originals().1.files
@@ -73,6 +73,7 @@ impl Store {
         for (path, bytes) in plan.merged_files() {
             validate()?;
             tree::verify_root(&root, &self.binding.source.path)?;
+            verify_legacy_lookup(&self.binding.source.path, path, &aliases)?;
             let (directory, name) = parent(&root, path, true)?;
             let retained = self.retained(path);
             let source = match directory.open_file(OsStr::new(&name)) {
