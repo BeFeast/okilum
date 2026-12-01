@@ -206,7 +206,7 @@ output order. Rotation adds the requested turn to the selected pages.
 The new catalog omits source bookmarks, named destinations, AcroForm, embedded
 files, signatures and other catalog data. Imported form widgets can retain
 their appearance. The report (`dropped`) flags omitted outlines, forms,
-attachments, layers, tagging (structure tree), page labels and document
+attachments, tagging (structure tree), page labels and document
 information (title, author, subject, keywords), and flags signatures that
 PDFium enumerates. Its signature enumeration does not cover every form
 hierarchy or catalog usage right. XMP metadata, output intents and viewer
@@ -214,19 +214,20 @@ preferences are omitted without a flag; none of them changes what a page
 shows.
 
 Optional content (layers) is the one catalog entry whose loss changes what
-a page shows: without `/OCProperties` every layer is drawn. PDFium has no
-API to write that entry into the new catalog, so every operation refuses a
-source whose layer configuration can hide content
-(`PageOpError::HiddenLayers`), before any page is imported. PDFium hides a
-layer only through an OFF state (`/BaseState /OFF`, an `/OFF` array, or a
-`/ViewState /OFF` usage applied by `/AS`, in the default or an alternate
-configuration), so the check is: the source has `/OCProperties` and any
-`/OFF` name. It reads PDFium's own non-incremental save of the source, in
-which objects packed in object streams are written out plain. A stray
-`/OFF` elsewhere in the file refuses it too. A source whose layers are all
-visible draws the same in the copy, which loses only the layer list; the
-report sets `dropped.layers`. A merge refuses if any source can hide a
-layer and names that source.
+a page shows: without `/OCProperties` every layer is drawn. Content can be
+hidden without any `/OFF` state, too: an optional-content membership
+dictionary (`/OCMD` with `/P /AllOff`, or a visibility expression
+`/VE [/Not …]`) hides content while every group is ON, and PDFium's page
+import does not always carry the page `/Properties` entry that ties marked
+content to it. PDFium has no API to write `/OCProperties` into the new
+catalog, so every operation refuses a source whose catalog has
+`/OCProperties` at all (`PageOpError::OptionalContent`), once per source and
+before any page is imported. A merge refuses if any source has layers and
+names that source. The check reads PDFium's own non-incremental save of
+the source, in which objects packed in object streams are written out plain
+and name escapes are decoded. A stray `/OCProperties` name elsewhere in the
+file refuses it too. Keeping layers (copying the configuration, remapping
+groups, membership dictionaries and page `/Properties`) is follow-up #3411.
 
 An explicit internal link is kept when PDFium can remap it to a page in
 the same 32-page import call. Link targets are imported first within that

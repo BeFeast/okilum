@@ -1062,10 +1062,7 @@ fn a_hidden_layer_never_becomes_visible_in_a_published_copy() {
         let source = hidden_layer(big);
         std::fs::write(&path, &source).unwrap();
         match extract(source.clone(), &[0], &mut none()) {
-            Err(error) => assert!(
-                error.to_string().contains("layers that are hidden"),
-                "{error}"
-            ),
+            Err(error) => assert!(error.to_string().contains("layers"), "{error}"),
             Ok(output) => {
                 let same = exact_render(&source, 0) == exact_render(&output.bytes, 0);
                 let written = output.write(&path, "layers (copy).pdf");
@@ -1084,11 +1081,88 @@ fn a_hidden_layer_never_becomes_visible_in_a_published_copy() {
     }
 }
 
+/// One page of text plus a 6 × 6 pt red stamp in marked content `/OC /First`,
+/// where the page `/Properties` maps `/First` to an indirect optional content
+/// membership dictionary over one group. `rule` is the `/OCMD`'s visibility
+/// policy. The group is ON in the default configuration (no `/OFF` name
+/// anywhere). From the r5 review of #3406: PDFium's page import does not
+/// remap a resource named `First`, so the rule is lost in the copy.
+fn membership(rule: &str) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let page = w.reserve();
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let ocg = w.add("<< /Type /OCG /Name (Draft stamp) >>");
+    let rule = rule.replace("{ocg}", &ocg.to_string());
+    let ocmd = w.add(format!("<< /Type /OCMD /OCGs [{ocg} 0 R] {rule} >>"));
+    let c = w.stream(
+        "",
+        b"BT /F1 24 Tf 0 0 0 rg 36 150 Td (Visible text line) Tj ET BT /F1 24 Tf 0 0 0 rg 36 110 Td (Second visible line) Tj ET /OC /First BDC 0.8 0.2 0.2 rg 270 10 6 6 re f EMC",
+    );
+    w.set(
+        page,
+        format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
+             /Resources << /Font << /F1 {helv} 0 R >> /Properties << /First {ocmd} 0 R >> >> \
+             /Contents {c} 0 R >>"
+        ),
+    );
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Version /1.7 /Pages {pages} 0 R \
+             /OCProperties << /OCGs [{ocg} 0 R] /D << /Order [{ocg} 0 R] >> >> >>"
+        ),
+    );
+    w.finish(catalog)
+}
+
+/// Fails on 9b3b407bf (r5 blocking finding): a membership dictionary hides
+/// the stamp with its group ON, so the `/OFF` scan accepted the source, and
+/// the extracted copy showed the stamp and was published. Written against
+/// the error text so the same test compiles there.
 #[test]
-fn every_page_op_refuses_a_source_whose_layers_can_be_hidden() {
+fn content_hidden_by_a_membership_dictionary_never_becomes_visible() {
+    // Control: with `/P /AnyOn` the stamp is drawn, so the fixture's ink
+    // tells hidden from visible.
+    let visible = pdfium_ink(&membership("/P /AnyOn"), 0);
+    for rule in ["/P /AllOff", "/VE [/Not {ocg} 0 R]"] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("layers.pdf");
+        let source = membership(rule);
+        assert!(pdfium_ink(&source, 0) < visible, "{rule}: stamp not hidden");
+        std::fs::write(&path, &source).unwrap();
+        match extract(source.clone(), &[0], &mut none()) {
+            Err(error) => assert!(error.to_string().contains("layers"), "{rule}: {error}"),
+            Ok(output) => {
+                let same = exact_render(&source, 0) == exact_render(&output.bytes, 0);
+                let written = output.write(&path, "layers (copy).pdf");
+                assert!(
+                    same || written.is_err(),
+                    "{rule}: hidden content became visible (ink {} -> {}), dropped={:?}, \
+                     and the copy was published",
+                    pdfium_ink(&source, 0),
+                    pdfium_ink(&output.bytes, 0),
+                    output.dropped,
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
+        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
+    }
+}
+
+#[test]
+fn every_page_op_refuses_a_source_with_optional_content() {
     let hidden = hidden_layer(false);
-    let refused = PageOpError::HiddenLayers { source: 0 };
+    let refused = PageOpError::OptionalContent { source: 0 };
     assert_eq!(extract(hidden.clone(), &[0], &mut none()), Err(refused));
+    assert_eq!(delete(hidden.clone(), &[0], &mut none()), Err(refused));
     assert_eq!(reorder(hidden.clone(), &[0], &mut none()), Err(refused));
     assert_eq!(
         rotate(hidden.clone(), &[0], Rotation::Clockwise90, &mut none()),
@@ -1110,9 +1184,16 @@ fn every_page_op_refuses_a_source_whose_layers_can_be_hidden() {
             vec![plain(1, 0.1), hidden.clone(), plain(1, 0.5)],
             &mut none()
         ),
-        Err(PageOpError::HiddenLayers { source: 1 })
+        Err(PageOpError::OptionalContent { source: 1 })
     );
-    // Every way PDFium can hide a group spells an OFF state.
+    // Every OFF state, and membership dictionaries with every group ON.
+    for source in [
+        membership("/P /AllOff"),
+        membership("/VE [/Not {ocg} 0 R]"),
+        membership("/P /AnyOn"),
+    ] {
+        assert_eq!(extract(source, &[0], &mut none()), Err(refused));
+    }
     for config in [
         "/BaseState /OFF",
         "/BaseState /OFF /ON []",
@@ -1147,30 +1228,25 @@ fn with_view_usage_off(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Layers that all draw by default are refused too: the copy would lose the
+/// configuration and the page `/Properties` mapping (r5 review of #3406).
 #[test]
-fn layers_that_are_all_visible_keep_their_look_and_are_reported() {
+fn layers_that_are_all_visible_are_refused_too() {
     for config in ["", "/ON [{ocg} 0 R]", "/BaseState /Unchanged"] {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("layers.pdf");
         let source = layered(config, false, "");
         std::fs::write(&path, &source).unwrap();
-        let output = extract(source.clone(), &[0], &mut none()).unwrap();
         assert_eq!(
-            exact_render(&source, 0),
-            exact_render(&output.bytes, 0),
+            extract(source.clone(), &[0], &mut none()),
+            Err(PageOpError::OptionalContent { source: 0 }),
             "{config}"
         );
-        assert_eq!(
-            output.dropped,
-            Dropped {
-                layers: true,
-                ..Dropped::default()
-            }
-        );
-        output.write(&path, "layers (copy).pdf").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
+        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
     }
-    // Control: the same page without /OCProperties has nothing to report,
-    // and an unrelated /Off (a checkbox state) is not an OFF state.
+    // Control: the same page without /OCProperties is processed and has
+    // nothing to report, even with an /Off name (a checkbox state).
     let mut w = fixture::Writer::new();
     let catalog = w.reserve();
     let pages = w.reserve();
@@ -1184,8 +1260,6 @@ fn layers_that_are_all_visible_keep_their_look_and_are_reported() {
     w.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
     let unlayered = extract(w.finish(catalog), &[0], &mut none()).unwrap();
     assert!(unlayered.dropped.is_empty(), "{:?}", unlayered.dropped);
-    let off_checkbox = layered("", false, "/Extra /Off");
-    assert!(extract(off_checkbox, &[0], &mut none()).is_ok());
 }
 
 /// [`hidden_layer`] with `/OCProperties` packed in an ASCIIHex-encoded object
@@ -1275,7 +1349,7 @@ fn a_hidden_layer_packed_in_an_object_stream_is_refused() {
     assert_eq!(document.page_text(0).unwrap().trim(), "Visible text line");
     assert_eq!(
         extract(source, &[0], &mut none()),
-        Err(PageOpError::HiddenLayers { source: 0 })
+        Err(PageOpError::OptionalContent { source: 0 })
     );
 }
 
