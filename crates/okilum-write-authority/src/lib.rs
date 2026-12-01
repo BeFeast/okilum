@@ -610,8 +610,10 @@ impl Authority {
                     // A removed inactive vault's inode may be reused for an
                     // unrelated new folder. An unfinished hold still fences a
                     // moved physical root even after its old path disappears.
-                    ensure!(a.state()?.phase == Phase::Open,
-                        "Physical vault identity has an unfinished hold at another root; explicit recovery required");
+                    ensure!(
+                        a.state()?.phase == Phase::Open,
+                        "Physical vault identity has an unfinished hold at another root; explicit recovery required"
+                    );
                 }
                 if b.root.starts_with(root) && b.root != root {
                     let child = Self {
@@ -631,8 +633,10 @@ impl Authority {
                     } else {
                         child.validate_binding()?;
                     }
-                    ensure!(child.state()?.phase == Phase::Open,
-                        "Enclosed folder has an unfinished writer hold; release or recover it before opening the enclosing vault");
+                    ensure!(
+                        child.state()?.phase == Phase::Open,
+                        "Enclosed folder has an unfinished writer hold; release or recover it before opening the enclosing vault"
+                    );
                     let writers = file(&child.directory.join("writers.lock"), false)?;
                     writers.try_lock().context("Enclosed folder is publishing; retry opening the enclosing vault after it finishes")?;
                     enclosed.push(Enclosed {
@@ -784,8 +788,10 @@ impl Authority {
                     binding_path: p,
                     binding: b,
                 };
-                ensure!(other.state()?.phase == Phase::Open,
-                    "Physical vault identity has an unfinished hold at another root; explicit recovery required");
+                ensure!(
+                    other.state()?.phase == Phase::Open,
+                    "Physical vault identity has an unfinished hold at another root; explicit recovery required"
+                );
             }
         }
         #[cfg(test)]
@@ -948,7 +954,12 @@ impl Authority {
         }
         let (authority, _l) = self.locked()?;
         let s = authority.state()?;
-        ensure!(s.phase == Phase::Open, "Canonical publication deferred by local writer hold {:?} (operation {:?}); draft and recovery must be retained", s.phase, s.operation_id);
+        ensure!(
+            s.phase == Phase::Open,
+            "Canonical publication deferred by local writer hold {:?} (operation {:?}); draft and recovery must be retained",
+            s.phase,
+            s.operation_id
+        );
         let writers = file(&authority.directory.join("writers.lock"), false)?;
         writers
             .try_lock_shared()
@@ -1106,7 +1117,7 @@ struct WriteTarget {
     canonical: PathBuf,
     scopes: Vec<(Authority, File)>,
     /// Registered child scopes whose folder was absent at admission. This
-    /// operation may create them; see the Drop impl.
+    /// operation may create them; see `create_folders_in_operation`.
     absent: Vec<Authority>,
     inherited: Option<Arc<WriteTarget>>,
 }
@@ -1187,22 +1198,6 @@ impl WriteTarget {
     }
 }
 
-impl Drop for WriteTarget {
-    fn drop(&mut self) {
-        // An admitted operation re-created a deleted registered folder. Bind
-        // the child record to it, as the user's Retry would, so the folder the
-        // app made is not reported as replaced. Retry's checks still apply;
-        // when one refuses, the next request reports RootReplaced and Retry
-        // stays available.
-        for scope in &self.absent {
-            if scope.root_absent().unwrap_or(true) {
-                continue;
-            }
-            let _ = Authority::rebind_in(&scope.account, scope.root());
-        }
-    }
-}
-
 thread_local! { static ACTIVE: RefCell<Vec<WriterLease>> = const { RefCell::new(Vec::new()) }; }
 impl WriterLease {
     pub fn validate(&self) -> Result<()> {
@@ -1269,6 +1264,45 @@ impl WriterLease {
             _thread: std::marker::PhantomData,
         }
     }
+}
+/// Run `create` for the entered operation and re-register each deleted
+/// registered child folder that `create` itself brought back, as the user's
+/// Retry would, so a folder the app made is not reported as replaced.
+///
+/// Only folders that an entered lease on this thread admitted as absent, and
+/// that were still absent when `create` started, are re-registered. A folder
+/// that appeared outside the app, before this call or without an entered
+/// operation, keeps its old record and the next request reports
+/// `RootReplaced`. Retry's checks still apply; when one refuses, the record
+/// stays unchanged and Retry stays available.
+pub fn create_folders_in_operation<T>(create: impl FnOnce() -> Result<T>) -> Result<T> {
+    let absent: Vec<Authority> = ACTIVE.with(|active| {
+        let mut absent = Vec::<Authority>::new();
+        for lease in active.borrow().iter() {
+            for scope in lease.1.iter().flat_map(|target| &target.absent) {
+                if scope.root_absent().unwrap_or(false)
+                    && !absent
+                        .iter()
+                        .any(|seen| seen.binding_path == scope.binding_path)
+                {
+                    absent.push(scope.clone());
+                }
+            }
+        }
+        absent
+    });
+    let created = create()?;
+    for scope in absent {
+        if scope.root_absent().unwrap_or(true) {
+            continue;
+        }
+        if let Err(error) = Authority::rebind_in(&scope.account, scope.root()) {
+            eprintln!(
+                "okilum: re-created folder keeps its earlier writer record; Retry required: {error:#}"
+            );
+        }
+    }
+    Ok(created)
 }
 pub fn operation(root: &Path) -> Result<OperationGuard> {
     Authority::for_root(root)?.operation()
@@ -1951,7 +1985,8 @@ mod promoted_scope_tests {
                 .unwrap()
                 .enter()
                 .unwrap();
-            fs::create_dir_all(quick.root().join("new")).unwrap();
+            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root().join("new"))?))
+                .unwrap();
             fs::write(quick.root().join("new/note.md"), "created").unwrap();
         }
         delayed.enter().unwrap();
@@ -1990,6 +2025,77 @@ mod promoted_scope_tests {
             .unwrap()
             .enter()
             .unwrap();
+    }
+
+    fn assert_replaced(quick: &Authority) {
+        let error = admit_directory_in(&quick.account, quick.root()).unwrap_err();
+        assert_eq!(replaced_root(&error).as_deref(), Some(quick.root()));
+    }
+
+    #[test]
+    fn lease_dropped_without_enter_does_not_adopt_an_outside_folder() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        // Another program puts a folder at the deleted child's path while the
+        // admitted operation still waits; the operation never writes.
+        fs::create_dir(quick.root()).unwrap();
+        fs::write(quick.root().join("note.md"), "same base").unwrap();
+        drop(lease);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    #[test]
+    fn entered_operation_does_not_adopt_a_folder_it_did_not_create() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            // The folder reappears outside the app before the create step,
+            // which then finds it already present.
+            fs::create_dir(quick.root()).unwrap();
+            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+        }
+        drop(lease);
+        assert_replaced(&quick);
+    }
+
+    #[test]
+    fn create_step_without_an_entered_operation_adopts_nothing() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+        drop(lease);
+        assert_replaced(&quick);
+    }
+
+    #[test]
+    fn refused_adoption_leaves_the_record_for_retry() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        // A second admitted lease on the child's writers makes Retry refuse.
+        let busy = file(&quick.directory.join("writers.lock"), false).unwrap();
+        busy.try_lock_shared().unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|| Ok(fs::create_dir_all(quick.root())?)).unwrap();
+        }
+        drop((lease, busy));
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
     }
 
     #[test]

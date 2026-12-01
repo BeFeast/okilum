@@ -104,10 +104,13 @@ child as well as the controlling scope. Delayed and inherited publications
 preserve these fences until their leases are released.
 A registered child whose folder is gone does not block its parent: creating,
 restoring or pasting into that path is admitted through the parent, as before
-the child fence. When such an admitted operation ends and the folder exists
-again, the child record is rebound to it through the same checks as Retry. A
-folder that reappears any other way still reports `RootReplaced` and needs the
-user's Retry. A deleted legacy folder inside a requested one keeps its schema-1
+the child fence. The folder is created through
+`create_folders_in_operation` inside the entered operation; when that create
+brings the folder back, the child record is rebound to it through the same
+checks as Retry (a refusal leaves the record unchanged). Only a folder that was
+still absent when the create started is rebound. A folder that reappears any
+other way, including while an admitted lease waits or is dropped without
+entering, still reports `RootReplaced` and needs the user's Retry. A deleted legacy folder inside a requested one keeps its schema-1
 record and migrates when it returns.
 
 Registration keeps account records and their lock directories even while a
