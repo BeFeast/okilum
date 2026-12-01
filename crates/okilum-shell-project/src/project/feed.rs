@@ -59,6 +59,7 @@ fn activity_preview(text: &str) -> SharedString {
 
 pub struct Feed {
     parent: WeakEntity<ProjectView>,
+    assistant_label: &'static str,
     pub(super) actions: Option<Entity<super::native::actions::Actions>>,
     request_cards: HashMap<u64, Entity<super::native::actions::RequestCard>>,
     messages: BTreeMap<u64, Message>,
@@ -103,8 +104,10 @@ impl Feed {
         self.scroller.read(cx).is_following_tail()
     }
 
-    pub fn read_only(cx: &mut Context<Self>) -> Self {
-        Self::new(WeakEntity::new_invalid(), cx)
+    pub fn read_only(assistant_label: &'static str, cx: &mut Context<Self>) -> Self {
+        let mut feed = Self::new(WeakEntity::new_invalid(), cx);
+        feed.assistant_label = assistant_label;
+        feed
     }
 
     pub(super) fn new(parent: WeakEntity<ProjectView>, cx: &mut Context<Self>) -> Self {
@@ -115,6 +118,7 @@ impl Feed {
         });
         Self {
             parent,
+            assistant_label: "Manager",
             actions: None,
             request_cards: HashMap::new(),
             messages: BTreeMap::new(),
@@ -719,7 +723,11 @@ impl Feed {
                             .line_height(px(design::LINE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.text_muted)
-                            .child(if message.user { "You" } else { "Manager" }),
+                            .child(if message.user {
+                                "You"
+                            } else {
+                                self.assistant_label
+                            }),
                     )
                     .child(self.typed_chip(&message.source_id, cx))
                     .when(self.copy_text(position).is_some(), |row| {

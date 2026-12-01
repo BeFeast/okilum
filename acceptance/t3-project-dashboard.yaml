@@ -101,7 +101,7 @@ steps:
     click: [124, 282]
     wait: 1
     region: [0, 38, 785, 710]
-    text_order: [Dashboard, Build Worker, Cedar build complete.]
+    text_order: [Dashboard, Build Worker, Assistant, Cedar build complete.]
     text_absent: Message your manager
   - id: back-to-dashboard
     click: [55, 65]

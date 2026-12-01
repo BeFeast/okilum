@@ -45,7 +45,7 @@ impl Chat {
             thread_id: thread.id,
             title: thread.title,
             manager,
-            feed: cx.new(Feed::read_only),
+            feed: cx.new(|cx| Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx)),
             reader,
             origin: directory.origin.clone(),
             client: directory.client.clone(),
