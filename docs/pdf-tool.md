@@ -198,25 +198,39 @@ covers them, and few viewers open `.jp2`.
 
 `okilum_pdf::pages` (`crates/okilum-pdf/src/pages.rs`) adds `merge`,
 `extract`, `split` (`Split::Ranges` or `Split::Every(n)`), `reorder`, `rotate`
-and `delete`. Each takes source bytes and returns a `PageOpOutput` in memory;
-none of them writes a file. Page indices are zero-based.
+and `delete`. Each takes source bytes (the in-place three also take a
+`SourceFile`, see «Replace») and returns a `PageOpOutput` in memory; none of
+them writes a file. Page indices are zero-based.
 
 What each operation keeps:
 
 | Operation | How | Kept | Not kept |
 |---|---|---|---|
-| `merge`, `extract`, `split` | New document, `FPDF_ImportPagesByIndex` | Page content, inherited `/Resources`, page boxes and `/Rotate`, annotations, and links. An internal link (a `/Dest` or GoTo to another page) keeps its target when that page is in the same 32-page import call: link targets are imported first, then the chunk is moved into order | Outlines and the `/AcroForm` (S1 spike 1). Imported widgets keep their appearance but are no longer fillable fields. Internal links whose target is not in the output, lies in another import call, or forms a cycle with the linking page lose their destination: PDFium maps pages per call and drops references to pages it has not mapped yet, and its public API cannot set a link destination afterwards. `PageOpOutput::dropped` reports outlines, forms, signatures and the number of such links |
+| `merge`, `extract`, `split` | New document, `FPDF_ImportPagesByIndex` | Page content, inherited `/Resources`, page boxes and `/Rotate`, annotations, and links. An internal link (a `/Dest` or GoTo to another page) keeps its target when that page is in the same 32-page import call: link targets are imported first, then the chunk is moved into order | Outlines and the `/AcroForm` (S1 spike 1). Imported widgets keep their appearance but are no longer fillable fields. Internal links whose target is not in the output, lies in another import call, or forms a cycle with the linking page lose their destination: PDFium maps pages per call and drops references to pages it has not mapped yet, and its public API cannot set a link destination afterwards. Named destinations (`/Names /Dests`, `/Dests`) are catalog entries and are not kept, so a link to a named destination loses its target even when the page is imported. Embedded files (`/EmbeddedFiles`) and every other catalog entry are not kept either. `PageOpOutput::dropped` reports outlines, forms, signatures, attachments and the number of lost explicit links. Never replaces a file |
 | `reorder`, `rotate`, `delete` | The source document edited and saved in full (`FPDF_MovePages`, `FPDFPage_SetRotation`, `FPDFPage_Delete`) | The whole catalog: outlines, forms, metadata. Internal links | After `delete`, outline entries, fields and links that pointed at removed pages stay and lead nowhere (`dropped.internal_links` counts the links). A full rewrite invalidates digital signatures (`dropped.signatures`) |
 
 `reorder` and inherited attributes: `FPDF_MovePages` re-parents every moved
 page in the page tree, so a page would lose the `/Rotate`, `/MediaBox`,
 `/CropBox` or `/Resources` it inherits from an intermediate `/Pages` node,
-or pick up another node's. Before the move, every page gets its effective
-`/Rotate`, `/MediaBox` and `/CropBox` as its own entries. PDFium has no API
-to copy an inherited `/Resources`; the saved result is therefore reopened and
-every page's ink compared with its source page, and on a mismatch the reorder
-is rebuilt as an assembled output (import copies all four inherited
-attributes). That fallback reports what it drops, like `merge`.
+or pick up another node's. PDFium can read a page's own `/MediaBox` but not
+an inherited one, and cannot copy an inherited `/Resources` at all. So:
+
+1. The pages are moved in place only when every page has its own
+   `/MediaBox`. Each page first gets its effective `/Rotate` and crop box as
+   its own entries.
+2. The saved result is reopened and every page compared with its source
+   page: own `/MediaBox` and effective crop box (within 0.01 pt), `/Rotate`,
+   a hash of its page objects (type, bounds, path segments, image size,
+   descending into Form XObjects), an exact-pixel render 400 px wide, text and
+   ink. Matching ink alone is not enough: a page that picked up another
+   node's Form XObject of the same size has the same ink.
+3. An inherited `/MediaBox`, or any mismatch, rebuilds the reorder by import,
+   which copies all four inherited attributes. That result is a new document:
+   it reports what it drops, like `merge`, and never replaces the original.
+
+The in-place edits of `rotate` and `delete` get the same comparison (turned
+pages are compared on everything but pixels); a mismatch there is
+`PageOpError::ContentChanged`.
 
 Rules:
 
@@ -242,16 +256,36 @@ Rules:
   `output_check()`: the staged file must have that page count, and every page
   that text, rotation and ink (within 2%), before it appears. A page that
   turns blank fails even when its text and rotation match.
-- **Replace is bound to the source revision.** `PageOpOutput::write` takes
-  no expected bytes: `OutputTarget::Replace` uses the bytes the operation
-  read (the first source of a merge). A file that changed since, or another
-  file, is `OutputError::RevisionConflict` and nothing is written.
-- **Signed sources are not replaced.** A source with a digital signature
-  (`FPDF_GetSignatureCount`) sets `dropped.signatures`, so the loss is known
-  before an output is chosen. `OutputTarget::Replace` of such an output is
-  `OutputError::SignedSource`; a new file is still written. Incremental
-  signing-safe edits are a later slice (design 4.1). Suggested names: `OutputTarget::tagged_next_to(source, "merged")`
-  gives `<name> (merged).pdf`, `"pages 1-3"` gives `<name> (pages 1-3).pdf`.
+- **Replace only when nothing can be lost.** A new file is the default and
+  always allowed. Suggested names: `OutputTarget::tagged_next_to(source,
+  "merged")` gives `<name> (merged).pdf`, `"pages 1-3"` gives
+  `<name> (pages 1-3).pdf`. `OutputTarget::Replace` is refused with
+  `OutputError::ReplaceNotAllowed(ReplaceRefusal)`, and nothing is written,
+  unless all of these hold (`PageOpOutput::replace_refusal()` says which
+  one fails before a target is chosen):
+  - the output is an in-place edit (`reorder`, `rotate`, `delete`), not
+    `merge`, `extract`, `split` or a reorder rebuilt by import
+    (`NewDocument`);
+  - the operation was given a `SourceFile` (`NotReadFromFile`), and the path
+    passed to `write` is the one it was read from (`OtherFile`);
+  - the source has no form and no signature (`MayBeSigned`): PDFium 8125's
+    `FPDF_GetSignatureCount` only walks the top level of `/AcroForm /Fields`,
+    missing `/Kids`-nested signature fields and `/Perms /DocMDP`, so any
+    `/AcroForm` or XFA form fails closed, and a raw scan for `/Sig`,
+    `/ByteRange`, `/Perms` or `/DocMDP` adds signature hints outside a form.
+    A full rewrite would invalidate a signature; incremental signing-safe
+    edits are a later slice (design 4.1);
+  - `dropped` is empty (`LosesStructure`), so a `delete` that strands an
+    internal link is a new file too.
+- **Replace is bound to the file the operation read.** `SourceFile::read`
+  reads through the writer's pinned, no-follow folder walk and records the
+  absolute path, the file's identity (device and inode on Unix; Windows
+  binds path and bytes) and its bytes. Replace succeeds only while that path
+  holds that same file with those same bytes; a newer revision or another
+  file moved onto the path is `OutputError::RevisionConflict`.
+- **Signatures are disclosed.** `dropped.signatures` is set when PDFium
+  counts a signature or the raw scan finds one, for every output, so the loss
+  is known before a new file is chosen.
 
 Tests (`crates/okilum-pdf/src/page_tests.rs`) run on the S1 fixtures. They
 read the per-page text with PDFium and `/Rotate` with lopdf, and pass every
@@ -267,6 +301,13 @@ page that inherits `/Rotate -90`, a media box and (in a second case) its
 `/Resources` from an intermediate node; `Replace` of a rotated signed
 fixture; `Replace` after a newer revision appeared, or of an unrelated file;
 a merge, and a swapped extract, of the structure fixture's page 1 → 2 link.
+
+Review regressions (#3406 r2), each failing on `d994b22f2`: a reorder whose
+moved page would pick up the root's same-ink Form XObject, and one whose page
+inherits `/MediaBox [0 0 400 250]` and `/CropBox [0 0 350 220]`; `Replace`
+after the reorder fallback of a file with `report.csv` attached; `Replace` of
+a nested signature field, of `/Perms /DocMDP`, and of an unsigned form;
+`Replace` of the second of two byte-identical merged files.
 
 Observed on Linux, 2026-12-01: merging two 150-page files took 18 ms in a
 debug build, with 11 progress events. The output was 97,770 bytes from
