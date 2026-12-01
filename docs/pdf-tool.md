@@ -193,3 +193,39 @@ orange image and the 8×8 inline image are found.
 
 JPX images are converted to PNG, not passed through as `.jp2`. No fixture
 covers them, and few viewers open `.jp2`.
+
+## Safe output writer (S2, #3372)
+
+Slice S2 adds `okilum_pdf::output` (`OutputTarget`, `OutputCheck`, `VerifiedPdf`,
+`PublishedOutput`, `OutputError`, `ImageFolderSink`, `write_output`) and extracts
+the GPUI-free, vault-free reader save primitives from `okilum-core` into
+`crates/okilum-safe-write` so `okilum-core` and `okilum-pdf` share one
+implementation:
+
+- **`OutputTarget::NextTo(name)` (default):** validates a portable single
+  filename, normalizes a missing `.pdf` suffix while preserving `.PDF`, stages
+  and `fsync`s the bytes in the pinned destination directory, verifies the
+  staged file, and publishes create-only (`RENAME_NOREPLACE` / `renameatx_np`
+  with `linkat` fallback on Unix; `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` on
+  Windows). Occupied names — including symlinks and dangling symlinks — advance
+  to `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
+- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
+  reuses the reader save contract: refuses symlinks, dangling symlinks,
+  symlinked/reparse parent directories and hard links (`nlink != 1`), pins
+  directory ancestry, stages and `fsync`s `.okilum-save-*` in the same folder
+  preserving permissions/DACL, verifies the staged file on disk, and publishes
+  via atomic exchange (`RENAME_EXCHANGE` / `renameatx_np` with the compatible
+  `linkat` capture fallback on Unix; `ReplaceFileW` on Windows). Displaced bytes
+  are checked against `expected_source` (reversing a raced exchange) and kept on
+  disk as the hidden `.okilum-save-*` backup returned in
+  `PublishedOutput::displaced_backup`.
+- **Pre-publish verification:** `write_output` re-reads the flushed staging file
+  from disk, checks exact byte equality, `%PDF-` header and `%%EOF` trailer,
+  re-opens the bytes in PDFium, verifies page count and renders every page to
+  count ink, then runs `OutputCheck` post-conditions (`expected_pages`,
+  `require_ink_every_page`, `require_unencrypted`, and custom closures). A
+  failed check removes only the owned staging file and leaves the original PDF
+  byte-identical.
+- **`ImageFolderSink` (`ImageSink`):** publishes extracted images (`#3376`) into
+  a real, non-symlink directory through the same create-only staging + read-back
+  byte verification + `" 2"` collision suffix path.

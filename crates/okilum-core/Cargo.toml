@@ -8,9 +8,10 @@ license = "MIT"
 default = ["brain"]
 brain = []
 # Synthetic loopback fixtures for dependent crates, including release-profile tests.
-test-support = []
+test-support = ["okilum-safe-write/test-support"]
 
 [dependencies]
+okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 anyhow.workspace = true
 serde.workspace = true
@@ -82,6 +83,7 @@ async-channel = "2"
 zeroize = "1.9"
 
 [dev-dependencies]
+okilum-safe-write = { path = "../okilum-safe-write", features = ["test-support"] }
 # Private writer state and temp directory per test process (#3271).
 okilum-write-authority = { path = "../okilum-write-authority", features = ["test-isolation"] }
 # The default reader parses Markdown with markdown-rs inside gpui-component
