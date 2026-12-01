@@ -1,10 +1,15 @@
 # Read-only media viewers
 
 Video files (`mp4`, `webm`, `mov`, `m4v`, `mkv`, `avi`) and local Markdown
-embeds show their filename, size and **Open in system player**. Selection and
-rendering never launch an external application. The explicit button uses the
-existing vault-checked file action and the OS default file association; codecs
-and playback remain the system player's responsibility.
+embeds show their filename, size, duration when available, and **Open with default
+app**. A background probe reads bounded container metadata for MP4, MOV, M4V,
+WebM and MKV, using the same timing parser as Feedback. The player action
+remains available for files with missing or unsupported timing. It uses the
+vault-checked file action and the OS default file association. Selection and
+rendering never launch an external application or decode the video.
+
+The video acceptance fixtures are synthetic solid-color clips. They exercise
+MP4 and MOV embeds and a WebM file opened through Quick Open.
 
 HEIC/HEIF files and local embeds decode in a bounded child process with the
 platform's codec: libheif in the Linux AppImage or from PATH (#2984), macOS

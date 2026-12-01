@@ -256,3 +256,104 @@ fn an_attachment_created_or_deleted_reports_its_folder() {
     );
     assert!(removed.changed.is_empty() && removed.removed.is_empty() && !removed.rescan);
 }
+
+/// #3350: a note created while the reader runs, by an external
+/// write-to-temp + rename into an existing private (0700) folder, reaches the
+/// incremental baseline, content search and Quick open within one batch; a
+/// second atomic replacement of the same path keeps it there.
+#[test]
+fn a_note_created_by_temp_and_rename_while_running_is_found_by_search_and_name() {
+    use okilum_core::{
+        quick_open,
+        search::SearchDocument,
+        vault::warm::{self, incremental::State},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folder = root.join("log/demo/reports");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("2026-09-09-zephyr-rent-coverage.md"),
+        "# Zephyr: rent coverage\n\nOlder zephyr report.\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (vault, snapshot, _) = warm::reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+    let documents = |state: &State, paths: &[String]| -> Vec<SearchDocument> {
+        paths
+            .iter()
+            .filter_map(|path| {
+                Some(SearchDocument {
+                    path: path.clone(),
+                    title: state.vault.note_title(path),
+                    text: state.snapshot.source(path)?,
+                })
+            })
+            .collect()
+    };
+    let mut state = State::new(vault, snapshot);
+    let all: Vec<String> = state.vault.notes.iter().map(|n| n.path.clone()).collect();
+    let searcher =
+        Searcher::build_snapshot_in_memory(&state.vault, &documents(&state, &all), &mut |_, _| {
+            Ok(())
+        })
+        .unwrap();
+    let mut watcher = VaultWatcher::new(&root).unwrap();
+    let path = "log/demo/reports/2026-11-28-zephyr-call-prep.md".to_string();
+
+    for (round, body) in ["zebraquartz alphaonly", "zebraquartz betaonly"]
+        .iter()
+        .enumerate()
+    {
+        let staged = folder.join(format!(".syncthing.call-prep.{round}.tmp"));
+        fs::write(&staged, format!("# Call with Zephyr\n\n{body}\n")).unwrap();
+        fs::rename(&staged, root.join(&path)).unwrap();
+        // Collect batches until one names the target: the temp file's own
+        // creation may arrive first as a separate batch.
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut changes = okilum_core::Changes::default();
+        while !changes.changed.contains(&path) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let more = watcher
+                .wait(left)
+                .unwrap_or_else(|| panic!("round {round}: no batch names the note: {changes:?}"));
+            changes.changed.extend(more.changed);
+            changes.removed.extend(more.removed);
+            changes.directories.extend(more.directories);
+            changes.rescan |= more.rescan;
+        }
+        assert!(!changes.rescan, "round {round}: {changes:?}");
+        let batch = state.apply(&changes, &mut |_, _| Ok(())).unwrap();
+        assert!(
+            state.vault.notes.iter().any(|n| n.path == path),
+            "round {round}: the note is in the inventory after {changes:?}"
+        );
+        let affected: Vec<String> = batch.affected.iter().cloned().collect();
+        let removed: Vec<String> = batch.removed.iter().cloned().collect();
+        searcher
+            .update_snapshot_batch(&state.vault, &documents(&state, &affected), &removed)
+            .unwrap();
+        let hits = searcher
+            .search(body.split(' ').nth(1).unwrap(), 10)
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            vec![path.as_str()],
+            "round {round}"
+        );
+        let named: Vec<_> = searcher
+            .search("zephyr", 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        assert!(named.contains(&path), "round {round}: {named:?}");
+        let names = quick_open::inventory(state.vault.notes.iter().cloned(), &state.vault.entries);
+        let found = quick_open::search(&names, "zephyr", &[], 10);
+        assert_eq!(found.first().map(|n| n.path.as_str()), Some(path.as_str()));
+    }
+}

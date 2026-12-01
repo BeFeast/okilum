@@ -261,7 +261,7 @@ fn markdown_plugins_at(
                     reader_audio::inline(root, path, data.offset + index, window, cx)
                 }
                 Some(MarkdownImage::Video(root, path)) => {
-                    reader_media::video_card(&root, &path, cx)
+                    reader_media::video_card(&root, &path, window, cx)
                 }
                 Some(MarkdownImage::Drawing(root, path)) => reader_drawing::render(
                     &root,

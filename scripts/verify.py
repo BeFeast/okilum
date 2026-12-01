@@ -250,9 +250,17 @@ def generate_markdown(spec):
 
 
 def generate_json(spec):
-    """Exactly N ASCII bytes of one JSON array, one record per line. `valid: false`
-    puts a trailing comma (error_at: end) or a bare word (error_at: middle) in it."""
+    """Exactly N ASCII bytes of a JSON array. The default uses one record per
+    line. `numeric_line` makes a valid, space-free row. For record fixtures,
+    `valid: false` inserts a trailing comma or a bare word (`error_at: middle`)."""
     size = fixture_size(spec)
+    if spec.get('numeric_line'):
+        # A long row with no whitespace boundaries for incremental shaping.
+        opener = b'["latencyprobe",'
+        remaining = size - len(opener) - len(b']\n')
+        require(remaining > 0, f'Fixture {spec["path"]} too small')
+        pairs, odd = divmod(remaining - 1, 2)
+        return opener + b'1,' * pairs + (b'10' if odd else b'1') + b']\n'
     valid = spec.get('valid', True)
     if spec.get('single_line'):
         sep, opener = ',', '['
@@ -871,12 +879,15 @@ def run(args, scenario, output, result):
                                 box = {k: v - earlier[k] for k, v in box.items()}
                                 check['window_delta'] = box
                             require(all(abs(box.get(k, float('nan')) - v) <= 1 for k, v in rule.items()), check)
-                        if 'ui_scale' in step:
-                            scales = [e['details']['scale']['ui_zoom'] for e in trace_events(root)
-                                      if e.get('phase') == 'ui_scale']
-                            check['ui_scale'] = scales[-1] if scales else None
-                            require(check['ui_scale'] is not None
-                                    and abs(check['ui_scale'] - step['ui_scale']) < 1e-6, check)
+                        scale_fields = {'ui_scale': 'ui_zoom', 'render_scale': 'render_scale'}
+                        if step.keys() & scale_fields.keys():
+                            scale = next((e['details']['scale'] for e in reversed(trace_events(root))
+                                          if e.get('phase') == 'ui_scale'), {})
+                            for field, diagnostic in scale_fields.items():
+                                if field in step:
+                                    check[field] = scale.get(diagnostic)
+                                    require(check[field] is not None
+                                            and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
             if proc is not None:

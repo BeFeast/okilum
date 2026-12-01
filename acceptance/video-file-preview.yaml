@@ -1,0 +1,33 @@
+# A note embeds local clips. Reading it shows their durations and a player
+# action. Opening a clip from Quick Open shows the same video details.
+vault: crates/okilum-core/tests/fixtures/viewers/video
+note: |
+  # Test videos
+
+  ![[Lagoon.mp4]]
+
+  ![Maple](Maple.mov)
+appearance: light
+preferences:
+  note_open_mode: read
+region: [260, 50, 1106, 680]
+ready_text: Test videos
+wait_for_vault: 20
+steps:
+  - id: baseline-video-card
+    text: Open with default app
+  - id: inline-mp4-duration
+    text: "0:07"
+  - id: inline-mov-duration
+    text: "0:12"
+  - id: find-webm
+    keys: [k]
+    mods: [ctrl]
+  - id: search-webm
+    type: Meadow.webm
+  - id: standalone-webm-duration
+    keys: [Return]
+    wait: 1
+    text: "0:19"
+  - id: standalone-player-action
+    text: Open with default app
