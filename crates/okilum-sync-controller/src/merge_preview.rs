@@ -1,7 +1,8 @@
 //! Lossless first-sync planning. No daemon discovery, file IO or implicit consent.
-use caseless::default_case_fold_str;
+use caseless::Caseless;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use unicode_normalization::UnicodeNormalization;
 
 /// Complete, authenticated inventory of regular canonical files. Adapters must
 /// reject symlinks, unreadable entries, incomplete pagination and unknown kinds.
@@ -38,6 +39,10 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidInventory,
+    /// Merged paths that name the same file or folder on a case-insensitive or
+    /// normalization-insensitive volume (NTFS, default APFS). Each group lists
+    /// the distinct spellings, sorted; a folder carries a trailing `/`.
+    PathCollision(Vec<Vec<String>>),
     SameScope,
     Stale,
     UnrelatedConsentRequired,
@@ -74,12 +79,10 @@ impl Plan {
                 return Err(Error::InvalidInventory);
             }
         }
-        // Either peer may use a case-insensitive vault. Fold reservation keys
-        // on every platform while keeping the original spelling in the plan.
-        let mut reserved: BTreeSet<_> = paths
-            .iter()
-            .map(|path| default_case_fold_str(path))
-            .collect();
+        // Either peer may use a case- or normalization-insensitive vault. Fold
+        // reservation keys on every platform while keeping the original
+        // spelling in the plan.
+        let mut reserved: BTreeSet<_> = paths.iter().map(|path| alias_key(path)).collect();
         let mut merged = here.files.clone();
         let mut entries = Vec::new();
         for path in paths {
@@ -87,16 +90,10 @@ impl Plan {
             let kind = match (here.files.get(&path), there.files.get(&path)) {
                 (Some(a), Some(b)) if a == b => Kind::Equal,
                 (Some(_), Some(b)) => {
-                    if ancestors(&default_case_fold_str(&path))
-                        .any(|parent| reserved.contains(parent))
-                    {
-                        // Changing the suffix cannot unblock a parent that aliases a file.
-                        return Err(Error::InvalidInventory);
-                    }
                     let mut n = 1u64;
                     let target = loop {
                         let candidate = conflict_copy_path(&path, n);
-                        let key = default_case_fold_str(&candidate);
+                        let key = alias_key(&candidate);
                         let subtree = format!("{key}/");
                         let has_descendants = reserved
                             .range(subtree.clone()..)
@@ -124,6 +121,10 @@ impl Plan {
                 conflict_path,
             });
         }
+        // One check over the whole union, before consent and any write: a
+        // writer on a case- or normalization-insensitive peer would otherwise
+        // open the wrong file after earlier files were already published.
+        reject_aliases(merged.keys())?;
         let fingerprint = plan_fingerprint(&here, &there);
         Ok(Self {
             here,
@@ -268,6 +269,51 @@ impl<S: ExclusiveSession> Backend for GuardedBackend<S> {
     }
 }
 
+/// Canonical caseless key (Unicode `NFD(toCasefold(NFD(X)))`): two names with
+/// the same key are one entry on NTFS or default APFS. No component of a valid
+/// key changes `/`, so the key of an ancestor is the matching key prefix.
+fn alias_key(path: &str) -> String {
+    path.chars().nfd().default_case_fold().nfd().collect()
+}
+/// Group every file and ancestor folder of `paths` by `alias_key` and name all
+/// groups with more than one spelling, including a file against a folder.
+fn reject_aliases<'a>(paths: impl Iterator<Item = &'a String>) -> Result<(), Error> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in paths {
+        let key = alias_key(path);
+        for (folder, folder_key) in ancestors(path).zip(ancestors(&key)) {
+            names
+                .entry(folder_key.to_owned())
+                .or_default()
+                .insert(format!("{folder}/"));
+        }
+        names.entry(key).or_default().insert(path.clone());
+    }
+    let collisions: Vec<Vec<String>> = names
+        .into_values()
+        .filter(|spellings| spellings.len() > 1)
+        .map(|spellings| spellings.into_iter().collect())
+        .collect();
+    if collisions.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::PathCollision(collisions))
+    }
+}
+/// User-facing list of `PathCollision` groups, e.g. `"README.md" = "Readme.md"`.
+pub fn describe_collisions(groups: &[Vec<String>]) -> String {
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|path| format!("{path:?}"))
+                .collect::<Vec<_>>()
+                .join(" = ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(index, _)| &path[..index])
 }

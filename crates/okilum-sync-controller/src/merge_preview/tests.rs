@@ -455,6 +455,51 @@ mod filesystem_regressions {
         fs::create_dir(sandbox.base.join("here")).unwrap();
         assert_eq!(session.snapshots(), Err(Error::Stale));
     }
+    /// #3386 on a real (case-sensitive) Linux tree: preview stops before
+    /// originals are preserved or either root is written, and names the paths.
+    #[test]
+    fn colliding_merged_paths_stop_filesystem_preview_before_any_write() {
+        use filesystem::PreparedSession;
+        type Files<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: [(Files, Files, Error); 3] = [
+            (
+                &[("Readme.md", b"linux")],
+                &[("README.md", b"windows")],
+                collision(&[&["README.md", "Readme.md"]]),
+            ),
+            (
+                &[("caf\u{e9}.md", b"composed")],
+                &[("cafe\u{301}.md", b"decomposed")],
+                collision(&[&["cafe\u{301}.md", "caf\u{e9}.md"]]),
+            ),
+            (
+                &[("Notes", b"n"), ("notes/a.md", b"local")],
+                &[("Notes", b"n"), ("notes/a.md", b"remote")],
+                collision(&[&["Notes", "notes/"]]),
+            ),
+        ];
+        for (here, there, expected) in cases {
+            let sandbox = Sandbox::new();
+            for (side, files) in [("here", here), ("there", there)] {
+                for (path, bytes) in files {
+                    let path = sandbox.base.join(side).join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
+                }
+            }
+            let before = sandbox.open().snapshots().unwrap();
+            assert_eq!(
+                PreparedSession::inspect(sandbox.open()).err(),
+                Some(expected)
+            );
+            assert_eq!(sandbox.open().snapshots().unwrap(), before);
+            assert!(!sandbox.base.join("operation/originals.v1").exists());
+            assert!(!sandbox
+                .base
+                .join("here/conflict.okilum-first-sync-conflict-1")
+                .exists());
+        }
+    }
     #[test]
     fn reject_state_inside_vault_or_index_before_creating_it() {
         let sandbox = Sandbox::new();
@@ -1063,12 +1108,12 @@ fn conflict_copies_skip_case_aliases_on_both_sides() {
         (
             "folder/note.md",
             "folder/NOTE.okilum-first-sync-conflict-1.md",
-            "FOLDER/note.okilum-first-sync-conflict-2.md/child",
+            "folder/NOTE.okilum-first-sync-conflict-2.md/child",
             "folder/note.okilum-first-sync-conflict-3.md",
         ),
         (
             "café/Σ.md",
-            "CAFÉ/ς.okilum-first-sync-conflict-1.md",
+            "café/ς.okilum-first-sync-conflict-1.md",
             "café/σ.okilum-first-sync-conflict-2.MD/child",
             "café/Σ.okilum-first-sync-conflict-3.md",
         ),
@@ -1101,7 +1146,107 @@ fn conflict_copy_parent_cannot_alias_a_file() {
                 &[("folder/note.md", b"remote"), ("FOLDER", b"file")],
             ),
         ),
-        Err(Error::InvalidInventory),
+        Err(collision(&[&["FOLDER", "folder/"]])),
+    );
+}
+
+fn collision(groups: &[&[&str]]) -> Error {
+    Error::PathCollision(
+        groups
+            .iter()
+            .map(|group| group.iter().map(|path| path.to_string()).collect())
+            .collect(),
+    )
+}
+
+/// #3386 case 1: `OnlyHere` + `OnlyThere` names that differ only in case. The
+/// union held both, and an NTFS/APFS writer stopped after earlier publishes.
+#[test]
+fn merged_case_aliases_across_peers_stop_preview_naming_every_spelling() {
+    assert_eq!(
+        Plan::preview(
+            snapshot("linux", &[("same.md", b"s"), ("Readme.md", b"linux")]),
+            snapshot("windows", &[("same.md", b"s"), ("README.md", b"windows")]),
+        ),
+        Err(collision(&[&["README.md", "Readme.md"]])),
+    );
+    // A folder spelled differently on each peer is one folder on NTFS, and a
+    // case alias inside one inventory is also reported; all groups are named.
+    assert_eq!(
+        Plan::preview(
+            snapshot(
+                "linux",
+                &[("Docs/a.md", b"a"), ("x.md", b"1"), ("X.MD", b"2")]
+            ),
+            snapshot("windows", &[("docs/b.md", b"b"), ("x.md", b"1")]),
+        ),
+        Err(collision(&[&["Docs/", "docs/"], &["X.MD", "x.md"]])),
+    );
+}
+
+/// #3386 case 2: default APFS treats NFC and NFD spellings as one name.
+#[test]
+fn nfc_and_nfd_spellings_stop_preview_and_normalize_conflict_reservations() {
+    let nfc = "caf\u{e9}.md";
+    let nfd = "cafe\u{301}.md";
+    assert_eq!(
+        Plan::preview(
+            snapshot("linux", &[("same.md", b"s"), (nfc, b"composed")]),
+            snapshot("mac", &[("same.md", b"s"), (nfd, b"decomposed")]),
+        ),
+        Err(collision(&[&[nfd, nfc]])),
+    );
+    // Case and normalization together: `É` (NFC) folds onto `e` + U+0301.
+    assert_eq!(
+        Plan::preview(
+            snapshot("linux", &[("\u{c9}t\u{e9}/a.md", b"a")]),
+            snapshot("mac", &[("e\u{301}te\u{301}/b.md", b"b")]),
+        ),
+        Err(collision(&[&["e\u{301}te\u{301}/", "\u{c9}t\u{e9}/"]])),
+    );
+    // Review r2 finding 3: a hand-made NFD copy name reserves the NFC suffix.
+    let path = "\u{e9}.md";
+    let reserved = "e\u{301}.okilum-first-sync-conflict-1.md";
+    let plan = Plan::preview(
+        snapshot("linux", &[(path, b"local")]),
+        snapshot("mac", &[(path, b"remote"), (reserved, b"hand-made")]),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .conflict_path
+            .as_deref(),
+        Some("\u{e9}.okilum-first-sync-conflict-2.md")
+    );
+}
+
+/// #3386 case 3: Linux-only tree with a file `Notes` and a folder `notes/`.
+/// It used to fail with a generic `InvalidInventory` only when `notes/` held a
+/// conflict, and to plan and publish when it did not. Both now name the pair.
+#[test]
+fn file_and_case_aliased_folder_stop_preview_with_or_without_a_conflict() {
+    for there_note in [&b"remote"[..], &b"local"[..]] {
+        assert_eq!(
+            Plan::preview(
+                snapshot("linux-a", &[("Notes", b"n"), ("notes/a.md", b"local")]),
+                snapshot("linux-b", &[("Notes", b"n"), ("notes/a.md", there_note)]),
+            ),
+            Err(collision(&[&["Notes", "notes/"]])),
+        );
+    }
+}
+
+#[test]
+fn collision_description_names_each_group() {
+    assert_eq!(
+        describe_collisions(&[
+            vec!["README.md".into(), "Readme.md".into()],
+            vec!["Notes".into(), "notes/".into()],
+        ]),
+        r#""README.md" = "Readme.md"; "Notes" = "notes/""#
     );
 }
 

@@ -475,7 +475,15 @@ impl Controller {
                 files,
             },
         )
-        .map_err(|e| anyhow::anyhow!("cannot preview inventory: {e:?}"))?;
+        .map_err(|e| match e {
+            merge_preview::Error::PathCollision(groups) => anyhow::anyhow!(
+                "cannot preview inventory: these paths name the same file or folder on a \
+                 case-insensitive or normalization-insensitive volume; rename one of each \
+                 group before first Sync: {}",
+                merge_preview::describe_collisions(&groups)
+            ),
+            e => anyhow::anyhow!("cannot preview inventory: {e:?}"),
+        })?;
         Ok(Preview {
             plan,
             local: here,

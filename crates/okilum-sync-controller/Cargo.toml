@@ -18,6 +18,8 @@ rustix = { version = "=1.1.6", features = ["process", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+# Already in the lockfile through caseless; NFD for canonical caseless path keys.
+unicode-normalization = "0.1.26"
 
 okilum-sync = { path = "../okilum-sync" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
