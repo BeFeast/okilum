@@ -93,7 +93,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # One portable pure-Rust streaming decoder/output engine (MP3/WAV/M4A/FLAC/OGG); no FFmpeg.
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4", "symphonia-alac"] }
 # Inline PDF pages (#477). Exact pin: 0.x breaks often; an upgrade is a reviewed change.
-hayro = "=0.8.0"
 # Public release notes and explicit feedback use bounded HTTPS clients.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart", "stream"] }
 serde_json = "1"

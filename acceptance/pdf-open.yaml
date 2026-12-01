@@ -1,0 +1,8 @@
+open: Plain.pdf
+generate:
+  - {path: Plain.pdf, kind: pdf, variant: plain}
+region: [300, 90, 1020, 580]
+ready_text: Okilum sample page 1
+steps:
+  - id: first-page
+    text: Okilum sample page 1

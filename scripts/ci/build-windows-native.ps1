@@ -33,6 +33,7 @@ Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum-sync-superviso
 # GUI subsystem, or a login task would flash a console window.
 Checked { python scripts/windows/pe.py gui (Join-Path $payload 'okilum-sync-supervisor.exe') }
 Checked { python scripts/third-party-notices.py --stage $payload }
+Checked { python scripts/pdfium-setup.py win-x64 $payload (Join-Path $payload "licenses/PDFium") }
 Copy-Item docs/windows-delivery.md "$payload/README.md"
 Checked { python scripts/ci/stage-windows-shaders.py $payload }
 $tools = Join-Path $env:RUNNER_TEMP 'okilum-vpk'
@@ -57,5 +58,8 @@ $zip = [System.IO.Compression.ZipFile]::OpenRead($full.FullName)
 try {
     if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/okilum-sync-supervisor.exe' })) {
         throw 'okilum-sync-supervisor.exe is not in the package'
+    }
+    if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/pdfium.dll' })) {
+        throw 'pdfium.dll is not in the package'
     }
 } finally { $zip.Dispose() }
