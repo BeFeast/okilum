@@ -172,7 +172,7 @@ fn create<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
         return;
     };
     let Some((_, gateway)) = directory.gateway.clone() else {
-        reader_toast::error("Connect to T3 first; nothing was created", window, cx);
+        reader_toast::error("Connect to T3 to set up a project folder", window, cx);
         return;
     };
     let listing: Vec<_> = directory.projects.values().cloned().collect();
@@ -181,23 +181,15 @@ fn create<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
     cx.notify();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     cx.spawn_in(window, async move |this, cx| {
-        let result = cx
-            .background_executor()
-            .spawn({
-                let (root, gateway) = (root.clone(), gateway.clone());
-                async move {
-                    vault_folder::apply(
-                        &*gateway,
-                        &root,
-                        &project,
-                        &offer,
-                        &listing,
-                        &today,
-                        &move_to_trash,
-                    )
-                }
-            })
-            .await;
+        let result =
+            cx.background_executor()
+                .spawn({
+                    let (root, gateway) = (root.clone(), gateway.clone());
+                    async move {
+                        vault_folder::apply(&*gateway, &root, &project, &offer, &listing, &today)
+                    }
+                })
+                .await;
         let _ = this.update_in_own_window(cx, |host, window, cx| {
             if host.vault_root() != root {
                 return;
@@ -248,7 +240,7 @@ fn show_result<H: Host>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    let message = if done.created.is_some() {
+    let message = if done.created {
         format!("Created {}", done.relative)
     } else {
         format!("Linked {}", done.relative)
@@ -292,12 +284,6 @@ fn show_result<H: Host>(
     .detach();
 }
 
-/// Undo's only way out of the vault: the system Trash (the vault's `.trash`
-/// where a drive has none), with the original path recorded. Never deletes.
-fn move_to_trash(root: &std::path::Path, relative: &std::path::Path) -> anyhow::Result<()> {
-    okilum_shell_platform::reader_trash_fs::move_to_trash(root, relative).map(drop)
-}
-
 fn undo<H: Host>(
     _host: &mut H,
     done: Done,
@@ -310,30 +296,16 @@ fn undo<H: Host>(
     cx.spawn_in(window, async move |this, cx| {
         let result = cx
             .background_executor()
-            .spawn({
-                let root = root.clone();
-                async move { vault_folder::undo(&*gateway, &root, &done, &move_to_trash) }
-            })
+            .spawn(async move { vault_folder::undo(&*gateway, &done) })
             .await;
         let _ = this.update_in_own_window(cx, |host, window, cx| {
             match result {
-                Ok(undone) => {
+                Ok(project) => {
                     if host.vault_root() == root {
-                        adopt_project(host, &undone.project, cx);
+                        adopt_project(host, &project, cx);
                         sync_folder(host, true, cx);
                     }
-                    match undone.kept {
-                        None => reader_toast::transient(
-                            format!("Moved {relative} to Trash; T3 no longer tracks it"),
-                            window,
-                            cx,
-                        ),
-                        Some(kept) => reader_toast::error(
-                            format!("T3 no longer tracks {relative}. Kept: {kept}"),
-                            window,
-                            cx,
-                        ),
-                    }
+                    reader_toast::transient(format!("T3 no longer tracks {relative}"), window, cx);
                 }
                 Err(error) => {
                     reader_toast::error(format!("Undo: {error:#}"), window, cx);

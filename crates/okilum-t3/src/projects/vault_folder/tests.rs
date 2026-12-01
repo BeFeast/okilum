@@ -19,30 +19,6 @@ fn vault() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-/// A Trash for the tests: one rename into `bin`, like the system Trash.
-fn trash_in(bin: &Path) -> impl Fn(&Path, &Path) -> Result<()> + Sync + '_ {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    move |root, relative| {
-        let name = format!(
-            "{}-{}",
-            NEXT.fetch_add(1, Ordering::Relaxed),
-            relative.to_string_lossy().replace('/', "_")
-        );
-        std::fs::rename(root.join(relative), bin.join(name))?;
-        Ok(())
-    }
-}
-
-/// What is in the test Trash, by name.
-fn in_bin(bin: &Path) -> Vec<String> {
-    let mut names: Vec<_> = std::fs::read_dir(bin)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
 fn project() -> Project {
     Project {
         id: "harbor".into(),
@@ -58,6 +34,10 @@ struct FakeT3 {
     tracked: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
     refuse: bool,
+    reads: AtomicUsize,
+    read_unavailable: bool,
+    before_untrack: Option<Box<dyn Fn() + Send + Sync>>,
+    lose_track_reply: bool,
 }
 
 impl FakeT3 {
@@ -86,6 +66,16 @@ impl ManagerGateway for FakeT3 {
     fn list_projects(&self) -> GatewayResult<Vec<Project>> {
         Ok(vec![self.project()])
     }
+    fn read_project(&self, id: &str) -> GatewayResult<Project> {
+        assert_eq!(id, project().id);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.read_unavailable {
+            return Err(GatewayError::Unreachable(
+                "project snapshot unavailable".into(),
+            ));
+        }
+        Ok(self.project())
+    }
     fn track_folder(&self, id: &str, path: &str, name: &str) -> GatewayResult<Project> {
         self.calls
             .lock()
@@ -93,6 +83,10 @@ impl ManagerGateway for FakeT3 {
             .push(format!("track {id} {path} {name}"));
         if self.refuse {
             return Err(GatewayError::Protocol("refused".into()));
+        }
+        if self.lose_track_reply {
+            self.tracked.lock().unwrap().push(path.replace('/', "\\"));
+            return Err(GatewayError::Unreachable("reply lost after commit".into()));
         }
         self.tracked.lock().unwrap().push(path.into());
         Ok(self.project())
@@ -104,6 +98,9 @@ impl ManagerGateway for FakeT3 {
             .push(format!("untrack {id} {path}"));
         if self.refuse {
             return Err(GatewayError::Protocol("refused".into()));
+        }
+        if let Some(hook) = &self.before_untrack {
+            hook();
         }
         self.tracked.lock().unwrap().retain(|known| known != path);
         Ok(self.project())
@@ -128,6 +125,73 @@ impl ManagerGateway for FakeT3 {
     }
     fn configure_model(&self, _: &str, _: &ModelSelection) -> GatewayResult<ThreadConfiguration> {
         unimplemented!()
+    }
+}
+
+#[test]
+fn review_r3_undo_and_refusal_leave_late_edits_at_the_live_path() {
+    let (_dir, root) = vault();
+    let dev = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    let folder = root.join(&dev.relative);
+    let index = folder.join("@index.md");
+    let target = folder.clone();
+    let t3 = FakeT3 {
+        before_untrack: Some(Box::new(move || {
+            // The old Undo allowed this edit during the network request,
+            // after the first check and before a second check affecting Trash.
+            std::fs::write(target.join("edit.tmp"), b"late edit").unwrap();
+            std::fs::rename(target.join("edit.tmp"), target.join("@index.md")).unwrap();
+        })),
+        ..Default::default()
+    };
+    let done = apply(&t3, &root, &project(), &dev, &[], "2026-12-01").unwrap();
+    let original = std::fs::read(&index).unwrap();
+    let error = undo(&t3, &done).unwrap_err();
+    assert!(format!("{error:#}").contains("Folder and T3 tracking kept"));
+    assert_eq!(std::fs::read(index).unwrap(), original);
+    assert!(crate::session::tracks(&t3.project(), &done.tracked));
+    assert_eq!(t3.calls.lock().unwrap().len(), 1, "Undo must never untrack");
+
+    let refusing = FakeT3 {
+        refuse: true,
+        ..Default::default()
+    };
+    let music = offer(&root, "Harbor Tools", Kind::Code, Some("music")).unwrap();
+    let error = apply(&refusing, &root, &project(), &music, &[], "2026-12-01").unwrap_err();
+    assert!(format!("{error:#}").contains("Folder kept"));
+    assert!(root.join(&music.relative).join("@index.md").is_file());
+}
+
+#[test]
+fn review_r3_lost_reply_reconciles_the_windows_path_after_commit() {
+    for read_unavailable in [false, true] {
+        let (_dir, root) = vault();
+        std::fs::create_dir_all(root.join("state/ai/brain")).unwrap();
+        let listing = [Project {
+            workspace_root: r"C:\Vault\state\ai\brain".into(),
+            ..project()
+        }];
+        let t3 = FakeT3 {
+            lose_track_reply: true,
+            read_unavailable,
+            ..Default::default()
+        };
+        let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+        let result = apply(&t3, &root, &project(), &offer, &listing, "2026-12-01");
+        assert!(
+            root.join(&offer.relative).join("@index.md").is_file(),
+            "lost reply removed a registered folder"
+        );
+        assert_eq!(t3.reads.load(Ordering::Relaxed), 1, "one fresh read");
+        assert_eq!(t3.calls.lock().unwrap().len(), 1, "one mutation");
+        if read_unavailable {
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").contains("Could not reread the project"));
+        } else {
+            let done = result.expect("reread should confirm the committed update");
+            assert_eq!(done.tracked, "C:/Vault/state/dev/harbor-tools");
+            assert!(crate::session::tracks(&done.project, &done.tracked));
+        }
     }
 }
 
@@ -167,19 +231,9 @@ fn a_vault_without_a_usable_layout_gets_no_offer() {
 #[test]
 fn create_writes_a_schema_index_and_t3_tracks_only_that_folder() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     let t3 = FakeT3::default();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(
-        &t3,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
     let folder = root.join("state/dev/harbor-tools");
     let index = std::fs::read_to_string(folder.join("@index.md")).unwrap();
     assert!(index.starts_with("---\ntype: area-inventory\ncreated: 2026-12-01\nupdated: 2026-12-01\ntags: [dev, harbor-tools]\narea: Dev\nstatus: active\nlayer: state\ncontext: harbor-tools\n---\n\n# Harbor Tools\n"), "{index}");
@@ -199,16 +253,13 @@ fn create_writes_a_schema_index_and_t3_tracks_only_that_folder() {
         crate::projects::catalog::vault_folder(&root, &done.project),
         Some(folder)
     );
-    assert_eq!(
-        done.created.as_ref().unwrap().relative(),
-        "state/dev/harbor-tools"
-    );
+    assert!(done.created);
+    assert_eq!(done.relative, "state/dev/harbor-tools");
 }
 
 #[test]
 fn a_domain_template_adds_agents_md() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.join("@Schema/Templates/project/dev")).unwrap();
     std::fs::write(
         root.join("@Schema/Templates/project/dev/AGENTS.md"),
@@ -223,7 +274,6 @@ fn a_domain_template_adds_agents_md() {
         &offer,
         &[],
         "2026-12-01",
-        &trash_in(bin.path()),
     )
     .unwrap();
     assert_eq!(
@@ -235,7 +285,6 @@ fn a_domain_template_adds_agents_md() {
 #[test]
 fn an_existing_folder_is_linked_and_never_written() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     let folder = root.join("state/dev/harbor-tools");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("@index.md"), "mine").unwrap();
@@ -247,16 +296,7 @@ fn an_existing_folder_is_linked_and_never_written() {
         ..offer.clone()
     };
     let t3 = FakeT3::default();
-    let error = apply(
-        &t3,
-        &root,
-        &project(),
-        &stale,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap_err();
+    let error = apply(&t3, &root, &project(), &stale, &[], "2026-12-01").unwrap_err();
     assert!(error.to_string().contains("already exists"), "{error:#}");
     assert!(t3.calls.lock().unwrap().is_empty());
     assert_eq!(
@@ -265,35 +305,24 @@ fn an_existing_folder_is_linked_and_never_written() {
     );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 
-    let done = apply(
-        &t3,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
-    assert_eq!(done.created, None);
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    assert!(!done.created);
     assert_eq!(
         std::fs::read_to_string(folder.join("@index.md")).unwrap(),
         "mine"
     );
-    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
-    assert!(undone.kept.is_none());
+    let undone = undo(&t3, &done).unwrap();
+    assert!(!crate::session::tracks(&undone, &done.tracked));
     assert!(
         folder.join("@index.md").exists(),
         "Undo of a link moves nothing"
     );
-    assert!(in_bin(bin.path()).is_empty());
     assert!(t3.tracked.lock().unwrap().is_empty());
 }
 
 #[test]
 fn a_file_at_the_place_blocks_the_offer() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.join("state/dev")).unwrap();
     std::fs::write(root.join("state/dev/harbor-tools"), "file").unwrap();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
@@ -305,7 +334,6 @@ fn a_file_at_the_place_blocks_the_offer() {
         &offer,
         &[],
         "2026-12-01",
-        &trash_in(bin.path()),
     )
     .is_err());
     assert_eq!(
@@ -314,104 +342,105 @@ fn a_file_at_the_place_blocks_the_offer() {
     );
 }
 
+// The r1/r2 Undo cases now exercise the production action at the T3
+// boundary. File contents and the current tracking state must both survive.
 #[test]
-fn undo_takes_back_only_an_unchanged_folder_and_never_deletes() {
+fn a_save_through_a_handle_open_before_undo_is_kept() {
+    use std::io::Write as _;
+
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.join("state/dev")).unwrap();
-    std::fs::write(root.join("state/dev/keep.md"), "keep").unwrap();
     let t3 = FakeT3::default();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(
-        &t3,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
-    let folder = root.join("state/dev/harbor-tools");
-    let path = okilum_core::vault::note_path(&folder);
-
-    // Edited since: Undo does nothing at all, and T3 keeps tracking it.
-    std::fs::write(folder.join("@index.md"), "# Harbor Tools\nEdited by hand\n").unwrap();
-    let error = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap_err();
-    assert!(format!("{error:#}").contains("changed"), "{error:#}");
-    assert_eq!(
-        std::fs::read_to_string(folder.join("@index.md")).unwrap(),
-        "# Harbor Tools\nEdited by hand\n"
-    );
-    assert_eq!(*t3.tracked.lock().unwrap(), std::slice::from_ref(&path));
-    assert!(in_bin(bin.path()).is_empty());
-
-    // Unchanged: T3 stops tracking it and the folder goes to Trash whole.
-    std::fs::remove_dir_all(&folder).unwrap();
-    t3.tracked.lock().unwrap().clear();
-    let offer = super::offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(
-        &t3,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
-    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
-    assert!(undone.kept.is_none(), "{:?}", undone.kept);
-    assert!(!folder.exists());
-    assert!(
-        t3.tracked.lock().unwrap().is_empty(),
-        "T3 no longer tracks it"
-    );
-    let moved = in_bin(bin.path());
-    assert_eq!(moved.len(), 1, "{moved:?}");
-    assert!(bin.path().join(&moved[0]).join("@index.md").is_file());
-    assert!(root.join("state/dev/keep.md").exists());
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let index = root.join(&offer.relative).join("@index.md");
+    let mut editor = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&index)
+        .unwrap();
+    assert!(undo(&t3, &done).is_err());
+    editor.write_all(b"Written after Undo\n").unwrap();
+    drop(editor);
+    assert!(std::fs::read(&index)
+        .unwrap()
+        .ends_with(b"Written after Undo\n"));
+    assert!(crate::session::tracks(&t3.project(), &done.tracked));
 }
 
 #[test]
-fn t3_refusing_the_folder_leaves_the_vault_as_it_was() {
+fn an_interrupted_undo_leaves_nothing_under_a_hidden_name() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     let t3 = FakeT3 {
-        refuse: true,
+        before_untrack: Some(Box::new(|| panic!("interrupt at the start of Undo"))),
         ..Default::default()
     };
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let folder = root.join(&offer.relative);
+    let index = folder.join("@index.md");
+    std::fs::write(folder.join("edit.tmp"), b"editor copy").unwrap();
+    std::fs::rename(folder.join("edit.tmp"), &index).unwrap();
+
+    // Undo of a creation must never start a transition that can be interrupted.
+    assert!(undo(&t3, &done).is_err());
+    assert_eq!(std::fs::read(index).unwrap(), b"editor copy");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(root.join("state/dev")).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn undo_never_puts_a_folder_back_over_another_writer() {
+    let (_dir, root) = vault();
+    let t3 = FakeT3::default();
+    let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let folder = root.join(&offer.relative);
+    let moved = folder.with_file_name("moved-aside");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Plan.md"), b"other writer").unwrap();
+
+    assert!(undo(&t3, &done).is_err());
+    assert_eq!(
+        std::fs::read(folder.join("Plan.md")).unwrap(),
+        b"other writer"
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert!(moved.join("@index.md").is_file());
+    assert!(crate::session::tracks(&t3.project(), &done.tracked));
+}
+
+#[test]
+fn t3_refusing_the_folder_keeps_it_available_to_link() {
+    let (_dir, root) = vault();
+    let refusing = FakeT3 {
+        refuse: true,
+        ..Default::default()
+    };
+    let destination = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
     let error = apply(
-        &t3,
+        &refusing,
         &root,
         &project(),
-        &offer,
+        &destination,
         &[],
         "2026-12-01",
-        &trash_in(bin.path()),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("T3 did not track"), "{error:#}");
     assert!(
-        !root.join("state/dev/harbor-tools").exists(),
-        "the created folder went to Trash"
+        format!("{error:#}").contains("T3 could not confirm tracking"),
+        "{error:#}"
     );
-    assert_eq!(in_bin(bin.path()).len(), 1);
-    // Undo that T3 refuses touches nothing in the vault.
-    let ok = FakeT3::default();
-    let done = apply(
-        &ok,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
-    assert!(undo(&t3, &root, &done, &trash_in(bin.path())).is_err());
-    assert!(root.join("state/dev/harbor-tools/@index.md").exists());
+    let index = root.join(&destination.relative).join("@index.md");
+    let source = std::fs::read(&index).unwrap();
+    let existing = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    assert_eq!(existing.target, Target::Existing);
+    let t3 = FakeT3::default();
+    let done = apply(&t3, &root, &project(), &existing, &[], "2026-12-01").unwrap();
+    assert!(!done.created);
+    assert_eq!(std::fs::read(index).unwrap(), source);
 }
 
 #[test]
@@ -433,26 +462,15 @@ fn t3_on_another_host_tracks_its_own_copy_of_the_vault() {
 #[test]
 fn parents_stay_after_undo_and_after_a_t3_refusal() {
     let (_dir, root) = vault();
-    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.join("state")).unwrap();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
     assert_eq!(offer.target, Target::New);
     // Sync makes `state/dev` after the offer was shown.
     std::fs::create_dir(root.join("state/dev")).unwrap();
     let t3 = FakeT3::default();
-    let done = apply(
-        &t3,
-        &root,
-        &project(),
-        &offer,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path()),
-    )
-    .unwrap();
-    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
-    assert!(undone.kept.is_none(), "{:?}", undone.kept);
-    assert!(!root.join("state/dev/harbor-tools").exists());
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    assert!(undo(&t3, &done).is_err());
+    assert!(root.join("state/dev/harbor-tools/@index.md").exists());
     assert!(root.join("state/dev").is_dir(), "Sync's folder stays");
 
     let music = super::offer(&root, "Harbor Tools", Kind::Code, Some("music")).unwrap();
@@ -460,16 +478,7 @@ fn parents_stay_after_undo_and_after_a_t3_refusal() {
         refuse: true,
         ..Default::default()
     };
-    assert!(apply(
-        &refusing,
-        &root,
-        &project(),
-        &music,
-        &[],
-        "2026-12-01",
-        &trash_in(bin.path())
-    )
-    .is_err());
-    assert!(!root.join("state/music/harbor-tools").exists());
+    assert!(apply(&refusing, &root, &project(), &music, &[], "2026-12-01").is_err());
+    assert!(root.join("state/music/harbor-tools/@index.md").exists());
     assert!(root.join("state/music").is_dir(), "an empty parent stays");
 }

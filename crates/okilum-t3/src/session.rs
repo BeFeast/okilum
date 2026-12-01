@@ -591,15 +591,26 @@ pub(crate) fn tracked_folders_command(
     command
 }
 
-/// T3 compares tracked folders as resolved paths; a trailing separator is
-/// the one difference that can appear between what was sent and read back.
+/// Compare the path spelling T3 returns with the slash-separated request.
+/// Recognize Windows paths even when Okilum is running on a different OS.
 pub(crate) fn tracks(project: &Project, path: &str) -> bool {
-    let trim = |path: &str| path.trim_end_matches(['/', '\\']).to_owned();
     project
         .tracked_folders
         .iter()
         .flatten()
-        .any(|folder| trim(&folder.path) == trim(path))
+        .any(|folder| same_tracked_path(&folder.path, path))
+}
+
+fn same_tracked_path(left: &str, right: &str) -> bool {
+    let windows = |path: &str| {
+        path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+    };
+    if windows(left) || windows(right) {
+        return left.replace('\\', "/").trim_end_matches('/')
+            == right.replace('\\', "/").trim_end_matches('/');
+    }
+    left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
 /// The gateway the Projects page and the icon dialog use for one saved T3

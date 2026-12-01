@@ -504,24 +504,6 @@ impl Directory {
     pub fn create(&self, name: &OsStr, bytes: &[u8]) -> Result<()> {
         self.create_preserving(name, bytes, None)
     }
-    /// Like [`Self::create`], and return the identity of the file this call
-    /// published (#3400), read from the handle that created the prepared file
-    /// (`CREATE_NEW`), never from a path opened again later. A rename keeps
-    /// the file ID and creation time. `None` when it cannot be read.
-    pub(crate) fn create_identified(
-        &self,
-        name: &OsStr,
-        bytes: &[u8],
-    ) -> Result<Option<okilum_write_authority::FolderIdentity>> {
-        let destination = self.child(name)?;
-        let mut receipt = None;
-        let prepared = self.prepared_tracked(bytes, None, |_, file| {
-            receipt = okilum_write_authority::FolderIdentity::from_file(file).ok();
-            Ok(())
-        })?;
-        move_no_replace(&prepared, &destination).context("Publish new file without overwrite")?;
-        Ok(receipt)
-    }
     /// First Sync can retain a displaced inode under an ignored recovery name
     /// and publish into the now-absent canonical name with that original DACL
     /// and encryption. A racing creator is never replaced.

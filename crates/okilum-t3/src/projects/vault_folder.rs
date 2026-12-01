@@ -6,16 +6,15 @@
 //!
 //! Every vault write is create-only through `okilum_core::note_files`
 //! (writer authority, descriptor walk, NOREPLACE): an existing folder is
-//! never written into. It is offered for linking instead. Undo runs only
-//! while the created folder is exactly as created; T3 then stops tracking it
-//! and the folder goes to Trash, never deleted, so nothing anyone wrote into
-//! it meanwhile can be lost.
+//! never written into. It is offered for linking instead. Once published,
+//! a created folder stays in the vault, including on a T3 refusal. Undo can
+//! remove a registration for an existing folder without touching its files.
 use std::path::{Component, Path};
 
 use anyhow::{bail, ensure, Context, Result};
-use okilum_core::note_files::{self, CreatedFolder};
+use okilum_core::note_files;
 
-use crate::gateway::ManagerGateway;
+use crate::gateway::{GatewayResult, ManagerGateway};
 use crate::projects::Kind;
 use crate::Project;
 
@@ -232,10 +231,6 @@ fn agents_source(vault: &Path, offer: &Offer, title: &str, today: &str) -> Resul
     ))
 }
 
-/// A recoverable move of a vault item, `(vault, vault-relative path)`: the
-/// system Trash in the app (`move_to_trash`). Undo never deletes.
-pub type Trash<'a> = &'a (dyn Fn(&Path, &Path) -> Result<()> + Sync);
-
 /// Create the planned folder with its `@index.md` (and `AGENTS.md` when the
 /// domain has a template). The folder appears at its name already holding
 /// them. Fails, touching nothing there, when something exists there by now.
@@ -245,7 +240,7 @@ pub fn create_folder(
     title: &str,
     workspace_root: &str,
     today: &str,
-) -> Result<CreatedFolder> {
+) -> Result<()> {
     ensure!(
         offer.target == Target::New,
         "{} already exists",
@@ -265,15 +260,6 @@ pub fn create_folder(
         .with_context(|| format!("{} already exists or cannot be created", offer.relative))
 }
 
-/// Move the created folder to Trash if it is unchanged. Returns why it was
-/// kept, when it was.
-fn discard(created: &CreatedFolder, vault: &Path, trash: Trash<'_>) -> Option<String> {
-    created
-        .discard(vault, trash)
-        .err()
-        .map(|error| format!("{error:#}"))
-}
-
 /// The folder's path as T3 should track it: on the T3 host's copy of the
 /// vault when T3 projects show where that is, else this machine's path.
 pub fn tracked_path(vault: &Path, relative: &str, listing: &[Project]) -> String {
@@ -289,14 +275,13 @@ pub struct Done {
     pub project_id: String,
     pub relative: String,
     pub tracked: String,
-    /// `None` when an existing folder was linked.
-    pub created: Option<CreatedFolder>,
+    pub created: bool,
     pub project: Project,
 }
 
 /// Create (or, for an existing folder, only link) the project folder and
-/// have T3 track it. When T3 refuses, the folder just created goes to Trash
-/// if it is unchanged. Blocks; run it off the UI thread.
+/// have T3 track it. Registration errors leave the folder in place. Blocks;
+/// run it off the UI thread.
 pub fn apply(
     gateway: &dyn ManagerGateway,
     vault: &Path,
@@ -304,16 +289,12 @@ pub fn apply(
     offer: &Offer,
     listing: &[Project],
     today: &str,
-    trash: Trash<'_>,
 ) -> Result<Done> {
     let created = match offer.target {
-        Target::New => Some(create_folder(
-            vault,
-            offer,
-            &project.title,
-            &project.workspace_root,
-            today,
-        )?),
+        Target::New => {
+            create_folder(vault, offer, &project.title, &project.workspace_root, today)?;
+            true
+        }
         Target::Existing => {
             ensure!(
                 std::fs::symlink_metadata(vault.join(&offer.relative)).is_ok_and(|m| m.is_dir())
@@ -321,59 +302,65 @@ pub fn apply(
                 "{} is no longer a folder in the vault",
                 offer.relative
             );
-            None
+            false
         }
         Target::Blocked => bail!("{} exists and is not a folder", offer.relative),
     };
     let tracked = tracked_path(vault, &offer.relative, listing);
-    match gateway.track_folder(&project.id, &tracked, TRACKED_NAME) {
-        Ok(updated) => Ok(Done {
-            project_id: project.id.clone(),
-            relative: offer.relative.clone(),
-            tracked,
-            created,
-            project: updated,
-        }),
-        Err(error) => {
-            let kept = created.and_then(|created| discard(&created, vault, trash));
-            let mut message = format!("T3 did not track the folder: {error}");
-            if let Some(kept) = kept {
-                message.push_str(&format!(". Kept: {kept}"));
-            }
-            bail!(message)
-        }
-    }
+    let updated = confirm_tracking(gateway, &project.id, &tracked, true, || {
+        gateway.track_folder(&project.id, &tracked, TRACKED_NAME)
+    })
+    .with_context(|| {
+        format!(
+            "Folder kept at {}. T3 could not confirm tracking",
+            offer.relative
+        )
+    })?;
+    Ok(Done {
+        project_id: project.id.clone(),
+        relative: offer.relative.clone(),
+        tracked,
+        created,
+        project: updated,
+    })
 }
 
-/// What Undo did.
-#[derive(Clone, Debug)]
-pub struct Undone {
-    pub project: Project,
-    /// Why the created folder stayed in the vault, when it did.
-    pub kept: Option<String>,
+/// The filesystem cannot guarantee that removing a created folder would
+/// touch only the original files. Keep both the folder and its T3 tracking.
+/// Undo of a link only changes T3 tracking.
+pub fn undo(gateway: &dyn ManagerGateway, done: &Done) -> Result<Project> {
+    ensure!(
+        !done.created,
+        "Folder and T3 tracking kept. A new folder may contain edits"
+    );
+    confirm_tracking(gateway, &done.project_id, &done.tracked, false, || {
+        gateway.untrack_folder(&done.project_id, &done.tracked)
+    })
+    .context("T3 could not confirm that tracking was removed")
 }
 
-/// Undo only what is still exactly as created: when the created folder
-/// changed, nothing is undone and T3 keeps tracking it. Otherwise T3 stops
-/// tracking it, then it goes to Trash (never deleted). When T3 refuses,
-/// nothing in the vault is touched.
-pub fn undo(
+/// A transport or response error can arrive after T3 has committed the
+/// mutation. Verify its current state without repeating the write.
+fn confirm_tracking(
     gateway: &dyn ManagerGateway,
-    vault: &Path,
-    done: &Done,
-    trash: Trash<'_>,
-) -> Result<Undone> {
-    if let Some(created) = &done.created {
-        created.unchanged(vault)?;
+    project_id: &str,
+    path: &str,
+    expected: bool,
+    update: impl FnOnce() -> GatewayResult<Project>,
+) -> Result<Project> {
+    let matches_update = |project: &Project| {
+        project.id == project_id && crate::session::tracks(project, path) == expected
+    };
+    let failure = match update() {
+        Ok(project) if matches_update(&project) => return Ok(project),
+        Ok(_) => "T3 returned a project without the requested tracking change".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    match gateway.read_project(project_id) {
+        Ok(project) if matches_update(&project) => Ok(project),
+        Ok(_) => bail!("{failure}. T3 still shows a different tracking state"),
+        Err(error) => bail!("{failure}. Could not reread the project: {error}"),
     }
-    let project = gateway
-        .untrack_folder(&done.project_id, &done.tracked)
-        .map_err(|error| anyhow::anyhow!("T3 still tracks the folder: {error}"))?;
-    let kept = done
-        .created
-        .as_ref()
-        .and_then(|created| discard(created, vault, trash));
-    Ok(Undone { project, kept })
 }
 
 #[cfg(all(test, unix))]

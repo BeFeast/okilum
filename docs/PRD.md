@@ -192,6 +192,14 @@ opens its dashboard. **Files** reveals its folder in the vault tree. This
 replaces Board, Decisions, Reports and Handovers tabs. Existing Board files
 and record folders remain in the vault without migration.
 
+**Create project folder (#3400):** A project without a vault folder can create
+one from the vault layout or link an existing folder. New notes appear together
+with the project folder on filesystems that support exclusive publication.
+The created folder stays at its path if T3 refuses registration or its reply is
+lost. Okilum reads the project again when the registration result is uncertain.
+Undo leaves a created folder and its T3 tracking in place. Undo of a link
+removes only its T3 tracking.
+
 **Project app views (#1892, variant A, Oleg 2026-11-06):**
 [Project records](project-records.md) adds Decisions, Reports and Handovers beside
 Board, with Manager on the right. Existing Markdown records remain read-only;
