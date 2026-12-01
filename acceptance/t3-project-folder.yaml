@@ -1,0 +1,97 @@
+# A T3 project without a folder in the vault gets one with one click (#3400):
+# the folder goes where @Schema/layout.yaml puts project state, T3 tracks it
+# (and only that changes), «No vault» goes and the vault blocks appear. Undo
+# takes both back. A folder that already exists is linked, never written.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 785, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: '@Schema/layout.yaml'
+    kind: text
+    text: |
+      version: 1
+      layers:
+        state: "state/{domain}/{context}/{rest}"
+      domains:
+        - { area: AI, dir: ai }
+        - { area: Dev, dir: dev }
+        - { area: Music, dir: music }
+  - path: state/dev/research/@index.md
+    kind: text
+    text: |
+      # Research
+
+      Reading list.
+t3_projects:
+  projects:
+    - id: harbor
+      title: Harbor Tools
+      workspaceRoot: /fixture/harbor
+      pinnedAt: '2026-01-01T00:00:00Z'
+      trackedFolders: [{path: /fixture/harbor-docs, name: docs}]
+    - id: research
+      title: Research Desk
+      workspaceRoot: /fixture/research
+      trackedFolders: [{path: '{vault}/state/dev/research', name: vault}]
+steps:
+  - id: choose-harbor
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Research Desk
+  - id: offer
+    keys: [Up, Return]
+    wait: 1
+    text_order: [Harbor Tools, No vault, Create project folder, Dev, state/dev/harbor-tools]
+    vault_files:
+      absent: [state/dev/harbor-tools]
+  - id: create
+    click: [320, 108]
+    wait: 2
+    region: [0, 38, 1366, 740]
+    text_order: [Harbor Tools, Files, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
+    text_absent: No vault
+    t3_tracked:
+      project: harbor
+      paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
+    vault_files:
+      present: [state/dev/harbor-tools/@index.md]
+      contains:
+        state/dev/harbor-tools/@index.md: "type: area-inventory"
+  - id: undo
+    click: [1298, 705]
+    wait: 2
+    text_order: [Harbor Tools, No vault, Create project folder]
+    t3_tracked:
+      project: harbor
+      paths: [/fixture/harbor-docs]
+    vault_files:
+      absent: [state/dev/harbor-tools]
+      present: [state/dev/research/@index.md]
+  - id: existing-folder-is-offered-for-linking
+    vault_create:
+      path: state/dev/harbor-tools/Plan.md
+      source: "# Plan\n"
+    wait: 2
+    text_order: [Harbor Tools, No vault, Link existing folder, state/dev/harbor-tools]
+  - id: link-keeps-the-folder-as-it-is
+    click: [320, 108]
+    wait: 2
+    text_order: [Harbor Tools, Files]
+    text_absent: No vault
+    t3_tracked:
+      project: harbor
+      paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
+    vault_files:
+      present: [state/dev/harbor-tools/Plan.md]
+      absent: [state/dev/harbor-tools/@index.md]

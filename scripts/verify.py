@@ -886,6 +886,28 @@ def run(args, scenario, output, result):
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
                             require(len(check['t3_commands']) == step['t3_commands'], check)
+                        if 't3_tracked' in step:
+                            # What T3 itself now tracks, and that Okilum changed nothing else.
+                            require(t3 is not None, 't3_tracked needs a t3_projects fixture')
+                            rule = t3.expand(step['t3_tracked'])
+                            deadline = time.monotonic() + 10
+                            while (t3.tracked(rule['project']) != rule['paths']
+                                   and time.monotonic() < deadline):
+                                time.sleep(.2)
+                            check['t3_tracked'] = t3.tracked(rule['project'])
+                            check['t3_mutations'] = list(t3.mutations)
+                            require(not t3.violations and check['t3_tracked'] == rule['paths'], check)
+                        if 'vault_files' in step:
+                            rule = step['vault_files']
+                            check['vault_files'] = {
+                                path: (vault / path).exists()
+                                for path in rule.get('present', []) + rule.get('absent', [])}
+                            require(all(check['vault_files'][p] for p in rule.get('present', []))
+                                    and not any(check['vault_files'][p] for p in rule.get('absent', [])),
+                                    check)
+                            for path, needle in rule.get('contains', {}).items():
+                                require(needle in (vault / path).read_text(encoding='utf-8'),
+                                        {**check, 'missing_text': {path: needle}})
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)

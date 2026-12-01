@@ -7,6 +7,7 @@ use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
 mod chat;
+mod folder;
 mod replies;
 use chat::Chat;
 
@@ -22,6 +23,7 @@ pub(super) struct Dashboard {
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
+    folder: folder::Folder,
 }
 
 fn new_chat<H: Host>(
@@ -102,6 +104,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     changes: Option<&okilum_core::Changes>,
     cx: &mut Context<H>,
 ) {
+    folder::sync_folder(host, changes.is_some(), cx);
     let root = host.vault_root().to_path_buf();
     let directory = &mut host.navigation_mut().t3;
     let sources = directory
@@ -439,6 +442,9 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
                     )
                 }),
         )
+        .when(folder.is_none(), |view| {
+            view.children(folder::render_folder_offer(host, cx))
+        })
         .child(
             h_flex()
                 .gap_1()

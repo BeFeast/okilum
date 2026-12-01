@@ -4,6 +4,7 @@ import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import socket
 import struct
 import threading
@@ -34,6 +35,10 @@ class Fixture:
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.offline = False
+        # project.update commands Okilum sent, and any that changed more than
+        # the tracked folders (#3400).
+        self.mutations = []
+        self.violations = []
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -50,7 +55,10 @@ class Fixture:
                 self.wfile.write(payload)
 
             def do_POST(self):
-                if self.path == "/api/auth/websocket-ticket":
+                if self.path == "/api/projects/mutate":
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    self.json_response(*fixture.mutate(body))
+                elif self.path == "/api/auth/websocket-ticket":
                     self.json_response({"ticket": "verify-ticket"}, 503 if fixture.offline else 200)
                 elif self.path == "/mcp":
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -205,6 +213,34 @@ class Fixture:
     def observed_commands(self):
         with self.lock:
             return self.commands.copy()
+    def mutate(self, body):
+        """T3's `project.update`, limited to what Okilum may send here."""
+        with self.lock:
+            self.mutations.append(body)
+            allowed = {"type", "commandId", "projectId", "trackFolders", "untrackFolders"}
+            project = next((p for p in self.snapshot["projects"]
+                            if p["id"] == body.get("projectId")), None)
+            if body.get("type") != "project.update" or set(body) - allowed or project is None:
+                self.violations.append(body)
+                return {"_tag": "EnvironmentRequestInvalidError", "code": "invalid_request"}, 400
+            norm = os.path.normpath
+            gone = {norm(path) for path in body.get("untrackFolders", [])}
+            tracked = [f for f in project.get("trackedFolders", []) if norm(f["path"]) not in gone]
+            for folder in body.get("trackFolders", []):
+                if all(norm(known["path"]) != norm(folder["path"]) for known in tracked):
+                    tracked.append({"path": folder["path"], "name": folder["name"]})
+            project["trackedFolders"] = tracked
+            seq = self.snapshot["snapshotSequence"] + 1
+            self.snapshot["snapshotSequence"] = seq
+            event = {"kind": "project.updated", "sequence": seq, "project": project}
+            for subscriber in self.subscriptions:
+                subscriber.send_frame({"_tag": "Chunk", "requestId": "1", "values": [event]})
+            return project, 200
+
+    def tracked(self, project_id):
+        with self.lock:
+            project = next(p for p in self.snapshot["projects"] if p["id"] == project_id)
+            return [folder["path"] for folder in project.get("trackedFolders", [])]
 
     def publish(self, events):
         if not self.ready.wait(5):
