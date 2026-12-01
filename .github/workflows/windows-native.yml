@@ -83,8 +83,8 @@ jobs:
         with:
           name: windows-filesystem-tests-${{ github.sha }}
           path: |
-            target/debug/deps/okilum_core-*.exe
-            target/debug/deps/okilum_write_authority-*.exe
+            target/debug/build/okilum-core/*/out/okilum_core-*.exe
+            target/debug/build/okilum-write-authority/*/out/okilum_write_authority-*.exe
           retention-days: 3
           if-no-files-found: error
       - name: Build the Windows network regression companion

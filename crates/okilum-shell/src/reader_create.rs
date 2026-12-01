@@ -336,10 +336,13 @@ impl Reader {
         // In a single-file window a new file belongs beside the file it was
         // created from (#1528), even when browsing moved the tree selection.
         // Explicit destinations and New Folder keep their tree semantics.
-        // Vault mode: next to the tree selection (a selected note: its
-        // folder); with nothing selected, in the tree's root: the vault root,
-        // or the project's folder (#1512). Never a folder nobody selected.
-        let root = self.tree.scope().to_owned();
+        // A project workspace defaults to its folder (#1512). The hidden
+        // vault tree keeps its selection for when Files is restored.
+        // In Files, use the selected row's folder or the tree root.
+        let project_folder = self.active_project_folder_in_vault();
+        let root = project_folder
+            .clone()
+            .unwrap_or_else(|| self.tree.scope().to_owned());
         let source_folder = (self.single_file && !directory)
             .then(|| {
                 Path::new(self.selected_file())
@@ -350,6 +353,7 @@ impl Reader {
         let mut folder = folder
             .map(str::to_owned)
             .or(source_folder)
+            .or(project_folder)
             .or_else(|| self.tree.selected_creation_folder())
             .unwrap_or_else(|| root.clone());
         let templates = self.creation_templates();
@@ -366,9 +370,8 @@ impl Reader {
         let templates = templates.ok();
         let selected_template = templates.as_ref().and_then(|c| c.default_file());
         if self.project_navigation.active.is_some() {
-            // Project has no folder browser (#2222). Keep the destination from
-            // its scope, but show the input in Files and let Cancel restore that
-            // browser's selection rather than an invisible scoped cursor.
+            // Project has no folder browser (#2222). Show the destination in
+            // Files and let Cancel restore the vault browser's selection.
             self.show_vault_files(window, cx);
             previous_cursor = self.tree.cursor.clone();
         }
@@ -2370,9 +2373,10 @@ mod tests {
             r.cancel_creation(window, cx);
         });
 
-        // #2222: Project owns Board/Manager, and Files restores the vault tree.
-        // Exercise that real transition rather than drawing an obsolete scoped Tree.
+        // #2222: Project hides the vault tree. Keep an unrelated selection in
+        // Files to verify that creation still defaults to the project folder.
         reader.update_in(visual, |r, window, cx| {
+            r.reveal_in_tree("AI/Prompt.md", window, cx);
             let project = okilum_t3::projects::Project::read(&root.join("Work")).unwrap();
             r.enter_vault_project(project, window, cx);
         });
@@ -2384,8 +2388,7 @@ mod tests {
             );
         });
         assert!(visual.debug_bounds("sidebar-tree-body").is_none());
-        // New note must not focus an invisible row behind Board. Its scoped
-        // destination survives the real keyboard transition back to Files.
+        // New Note opens Files and shows the project destination there.
         reader.update_in(visual, |r, window, cx| r.focus_handle.focus(window, cx));
         visual.simulate_keystrokes("secondary-n");
         visual.run_until_parked();
@@ -2412,6 +2415,7 @@ mod tests {
         reader.update_in(visual, |r, window, cx| {
             assert_eq!(r.creation.as_ref().unwrap().folder, "Work/Projects");
             r.cancel_creation(window, cx);
+            assert_eq!(r.tree.cursor.as_deref(), Some("AI/Prompt.md"));
             let project = okilum_t3::projects::Project::read(&root.join("Work")).unwrap();
             r.enter_vault_project(project, window, cx);
         });

@@ -220,15 +220,18 @@ impl Reader {
         panels
     }
 
-    pub(super) fn show_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self
-            .project_navigation
+    pub(super) fn active_project_folder_in_vault(&self) -> Option<String> {
+        self.project_navigation
             .active
             .as_ref()
             .and_then(|project| project.folder.strip_prefix(&self.vault_root).ok())
-            .filter(|path| !path.as_os_str().is_empty())
-            .map(okilum_core::vault::note_path);
-        self.open_project_files(folder.as_deref(), window, cx);
+            .map(okilum_core::vault::note_path)
+    }
+
+    pub(super) fn show_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.active_project_folder_in_vault();
+        let folder = folder.as_deref().filter(|path| !path.is_empty());
+        self.open_project_files(folder, window, cx);
     }
 
     /// An explicit Files request leaves Project and opens the original tree,

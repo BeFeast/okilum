@@ -560,13 +560,13 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
         );
         assert!(!view.title_nav.switcher_open);
         assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
-        assert!(view
-            .tree
-            .rows
-            .iter()
-            .all(|r| r.path.starts_with("Dev/Areas/App/")));
+        assert!(view.viewing_t3_dashboard());
+        assert_eq!(view.tree.scope(), "");
+        assert!(view.tree.rows.iter().map(|r| &r.path).eq(&tree_before));
     });
     assert!(visual.debug_bounds("projects-picker").is_none());
+    assert!(visual.debug_bounds("reader-files").is_some());
+    assert!(visual.debug_bounds("sidebar-tree-body").is_none());
     assert_eq!(label(visual), "App", "inside a project: its name");
 
     // Switch straight to another project from the same menu.
@@ -588,6 +588,8 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
             vault.join("Music/Areas/Studio")
         );
         assert_eq!(view.sidebar.recent_t3_projects, ["Studio", "App"]);
+        assert!(view.viewing_t3_dashboard());
+        assert!(view.tree.rows.iter().map(|r| &r.path).eq(&tree_before));
     });
 
     // Leave project sits at the foot of the same menu.
