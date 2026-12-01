@@ -69,28 +69,14 @@ suite issue2572 120 cargo test --locked -p okilum-shell --bin okilum issue2572_ 
 suite issue1587 120 cargo test --locked -p okilum-shell --bin okilum issue1587_ -- --nocapture
 suite issue1622 120 cargo test --locked -p okilum-shell --bin okilum issue1622_ -- --nocapture
 # Keep an explicit non-empty Settings dismissal verdict ahead of the full shell.
-# Keep Board filter interaction and model verdicts explicit and non-empty.
-suite issue2532 120 cargo test --locked -p okilum-shell --bin okilum issue2532_ -- --nocapture
-suite list-2530 120 cargo test --locked -p okilum-shell --bin okilum list_2530_ -- --nocapture
 suite settings-2487 120 cargo test --locked -p okilum-shell --bin okilum settings_2487_ -- --nocapture
-# #2534: an explicit native compact-card group must execute before the full shell.
-suite kanban-2534 120 cargo test --locked -p okilum-shell --bin okilum kanban_2534_ -- --nocapture
-suite list-2548 120 cargo test --locked -p okilum-shell --bin okilum list_2548_ -- --nocapture
 suite board-order 120 cargo test --locked -p okilum-t3 board::order:: -- --nocapture
 # Keep the inline agent-document regression verdict non-empty and independent.
 suite issue1588 120 cargo test --locked -p okilum-shell --bin okilum issue1588_ -- --nocapture --test-threads=1
-# #2533: explicit non-empty waiting verdicts before shared package tests.
-suite issue2533 120 cargo test --locked -p okilum-shell --bin okilum issue2533_ -- --nocapture
-suite waiting-2533 120 cargo test --locked -p okilum-shell --bin okilum waiting_2533_ -- --nocapture
 suite board-waiting 120 cargo test --locked -p okilum-t3 board::waiting::tests:: -- --nocapture
 # #2497: explicit non-empty performance/cache and picker verdicts.
-suite board-performance 120 cargo test --locked -p okilum-shell --bin okilum project::performance::tests:: -- --nocapture
-suite board-cached-live 120 cargo test --locked -p okilum-shell --bin okilum cached_live_ -- --nocapture
-suite board-cached-kanban 120 cargo test --locked -p okilum-shell --bin okilum cached_kanban_membership_ -- --nocapture
-suite board-filtered-list 120 cargo test --locked -p okilum-shell --bin okilum filtered_list_reuses_projection_ -- --nocapture
+suite manager-performance 120 cargo test --locked -p okilum-shell --bin okilum project::performance::tests:: -- --nocapture
 suite board-model-interactions 120 cargo test --locked -p okilum-shell --bin okilum project::models::interaction_tests:: -- --nocapture
-# Keep issue-peek interactions visible even if a later full-shell test aborts.
-suite board-peek 120 cargo test --locked -p okilum-shell --bin okilum peek_2531_ -- --nocapture
 suite board-peek-model 120 cargo test --locked -p okilum-t3 peek_2531_ -- --nocapture
 # Run the source/input acceptance groups independently, so an unrelated native
 # task abort cannot hide their verdict behind an unfinished full shell binary.

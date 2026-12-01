@@ -310,7 +310,7 @@ impl Reader {
                                     cx,
                                 ))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_vault_files(window, cx)
+                                    this.show_project_files(window, cx)
                                 })),
                         )
                     })
@@ -1174,13 +1174,11 @@ impl Render for Reader {
             .viewport_changed(f32::from(self.body_bounds.size.width), available);
         let workspace_panels = self.workspace_panels();
         let panel_widths = workspace_panels.widths(&self.panel_widths, available);
-        self.sync_project_board_visibility(window, cx);
         #[cfg(native_manager)]
         if let Some(project) = &self.project {
             let visible = self.project_open
                 && self.project_navigation.active.is_some()
-                && workspace_panels.visible(reader_layout::Panel::Backlinks, available)
-                && !self.project_issue_peek_visible(cx);
+                && workspace_panels.visible(reader_layout::Panel::Backlinks, available);
             project.update(cx, |project, cx| {
                 project.manager_surface_visible(visible, cx)
             });
@@ -1233,7 +1231,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         #[cfg(target_os = "linux")]
-        if self.board_manager_header_cache(available)
+        if self.project_manager_header_cache(available)
             || (self.pane.editing.is_some() && reader_side_panel::cache_panels())
         {
             let viewport_width = f32::from(window.viewport_size().width);
@@ -1285,7 +1283,7 @@ impl Reader {
                         view.opacity(0.)
                     })
                     .when(
-                        self.agent_document.is_some() && !self.project_navigation.board_visible,
+                        self.agent_document.is_some() && !self.project_navigation.dashboard_visible,
                         |view| view.flex_1().min_h_0(),
                     )
                     .child(center),
@@ -1330,7 +1328,7 @@ impl Reader {
                     if panel == reader_layout::Panel::Backlinks
                         && self.project_navigation.active.is_some()
                     {
-                        self.render_manager_panel(cx)
+                        self.render_manager_panel()
                     } else {
                         self.side_panel(panel == reader_layout::Panel::Notes)
                     }
@@ -2018,7 +2016,7 @@ impl Reader {
                                             );
                                             this.set_panel_width(panel, width);
                                             #[cfg(target_os = "linux")]
-                                            if this.board_manager_header_cache(f32::from(
+                                            if this.project_manager_header_cache(f32::from(
                                                 this.body_bounds.size.width,
                                             )) {
                                                 // Geometry changed; Reader source observers and

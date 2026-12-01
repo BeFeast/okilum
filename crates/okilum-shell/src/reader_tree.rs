@@ -435,6 +435,7 @@ impl Tree {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn scope_to(&mut self, path: &str) {
         if self.scope != path {
             self.clear_selection();

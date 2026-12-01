@@ -19,7 +19,7 @@ pub use dashboard::{
 struct Snapshot {
     entries: Vec<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
-    local_views: BTreeSet<String>,
+    local_managers: BTreeSet<String>,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
 }
 
@@ -28,9 +28,8 @@ pub struct Directory {
     pub entries: Vec<T3Entry>,
     pub error: Option<String>,
     pub active_id: Option<String>,
-    pub show_dashboard: bool,
     projects: BTreeMap<String, okilum_t3::Project>,
-    local_views: BTreeSet<String>,
+    local_managers: BTreeSet<String>,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
@@ -48,10 +47,10 @@ pub struct Directory {
 }
 
 impl Directory {
-    pub fn permits_local_views(&self) -> bool {
+    pub fn uses_local_manager(&self) -> bool {
         self.active_id
             .as_ref()
-            .is_none_or(|id| self.local_views.contains(id))
+            .is_none_or(|id| self.local_managers.contains(id))
     }
 
     pub fn gateway_for(&self, project: &Project) -> Option<Arc<dyn okilum_t3::ManagerGateway>> {
@@ -146,7 +145,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         directory.origin = Some(environment.origin());
                         directory.entries.clear();
                         directory.projects.clear();
-                        directory.local_views.clear();
+                        directory.local_managers.clear();
                         directory.threads.clear();
                         true
                     } else {
@@ -390,7 +389,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
         .collect();
     let t3 = &mut host.navigation_mut().t3;
     t3.entries = entries;
-    t3.local_views = projects.iter().map(|(name, _)| (*name).into()).collect();
+    t3.local_managers = projects.iter().map(|(name, _)| (*name).into()).collect();
     t3.worker = Some(Task::ready(()));
     sync_projects_picker(host, cx);
 }
@@ -407,7 +406,6 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
         let project = entry.project.clone();
         nav.generation = nav.generation.wrapping_add(1);
         nav.t3.active_id = Some(id.to_owned());
-        nav.t3.show_dashboard = true;
         nav.t3.dashboard = Default::default();
         project
     };
@@ -431,7 +429,7 @@ fn publish_t3_picker<H: Host>(
         if let Some(snapshot) = snapshot {
             directory.entries = snapshot.entries;
             directory.projects = snapshot.projects;
-            directory.local_views = snapshot.local_views;
+            directory.local_managers = snapshot.local_managers;
             directory.threads = snapshot.threads;
         } else if error.is_some() {
             directory.clear_activity();
@@ -542,21 +540,20 @@ async fn make_snapshot(
     let mut counts = catalog.activity();
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
-    let (entries, local_views) = executor
+    let (entries, local_managers) = executor
         .spawn(async move {
-            let mut local_views = BTreeSet::new();
+            let mut local_managers = BTreeSet::new();
             let entries = projects
                 .into_iter()
                 .map(|row| {
                     let folder = catalog::vault_folder(&vault, &row);
                     if let Some(folder) = folder.as_ref().filter(|_| peer.is_none()) {
-                        // Plain folders need only the T3 dashboard and Files.
-                        // Preserve legacy views for registered vault projects.
+                        // Registered vault projects keep their bound Manager.
                         if !matches!(
                             okilum_t3::area_files::preferred_path(folder, "project"),
                             Ok(None)
                         ) {
-                            local_views.insert(row.id.clone());
+                            local_managers.insert(row.id.clone());
                         }
                     }
                     let group = catalog::group(&vault, &row);
@@ -610,11 +607,11 @@ async fn make_snapshot(
                     }
                 })
                 .collect();
-            (entries, local_views)
+            (entries, local_managers)
         })
         .await;
     Snapshot {
-        local_views,
+        local_managers,
         entries,
         projects: project_map,
         threads,

@@ -1,5 +1,7 @@
 # Project views (#1892)
 
+The Projects dashboard and Files replaced these tabs in #3398. The record folders and Markdown files remain available through Files.
+
 Oleg selected variant A on 2026-11-06: **Board, Decisions, Reports, Handovers**
 are tabs in the project center. The existing Manager stays on the right. Files
 restores the ordinary vault browser; Open in Notes uses the existing guarded note

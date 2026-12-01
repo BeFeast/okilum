@@ -187,6 +187,11 @@ to the existing Reader window through `ManagerGateway`. Managers remain in T3;
 credentials use OS storage and sends retain durable request identities. Executor
 controls, scheduled-task model following and live-server acceptance remain separate.
 
+**Projects dashboard (2026-12-01, #3393 / #3398):** Selecting a T3 project
+opens its dashboard. **Files** reveals its folder in the vault tree. This
+replaces Board, Decisions, Reports and Handovers tabs. Existing Board files
+and record folders remain in the vault without migration.
+
 **Project app views (#1892, variant A, Oleg 2026-11-06):**
 [Project records](project-records.md) adds Decisions, Reports and Handovers beside
 Board, with Manager on the right. Existing Markdown records remain read-only;

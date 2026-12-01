@@ -15,7 +15,6 @@ pub mod agent_rules;
 pub mod agent_skills;
 #[cfg(native_manager)]
 pub mod attachments;
-pub mod board;
 mod chat_ui;
 #[cfg(native_manager)]
 pub mod chrome;
@@ -25,8 +24,8 @@ pub mod connections;
 pub mod credentials;
 pub mod design;
 pub mod desktop;
-#[cfg(native_manager)]
-pub mod discuss_handoff;
+#[cfg(all(test, native_manager))]
+mod draft_fixture;
 #[cfg(native_manager)]
 mod drafts;
 mod executors;
@@ -45,7 +44,6 @@ pub mod native;
     any(test, feature = "test-support", feature = "project-ui-harness")
 ))]
 pub mod performance;
-pub mod records;
 #[cfg(native_manager)]
 pub mod rotation;
 pub mod rules_reread;
@@ -175,8 +173,6 @@ pub struct ProjectView {
     pub composer: Entity<composer::Composer>,
     #[cfg(native_manager)]
     pub typed: message_types::State,
-    #[cfg(native_manager)]
-    pub discuss: discuss_handoff::DiscussHandoff,
     #[cfg(native_manager)]
     pub native: native::Native,
     #[cfg(native_manager)]
@@ -526,8 +522,6 @@ impl ProjectView {
             #[cfg(native_manager)]
             typed: Default::default(),
             #[cfg(native_manager)]
-            discuss: Default::default(),
-            #[cfg(native_manager)]
             native,
             #[cfg(native_manager)]
             threads: threads::Directory::default(),
@@ -735,8 +729,6 @@ impl ProjectView {
         #[cfg(native_manager)]
         self.draft_handoff_connection_changing();
         self.section = section;
-        #[cfg(native_manager)]
-        self.draft_handoff_connection_ready(cx);
         self.sync_resource_lifecycle(cx);
         cx.notify();
     }
@@ -937,52 +929,6 @@ impl ProjectView {
     pub fn suspend_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_active(false, window, cx);
         self.clear_connection(cx);
-    }
-
-    /// Append only through the exact supported visible composer. This never
-    /// selects a thread, prepares a send intent or falls back to a hidden view.
-    pub fn append_board_context(
-        &mut self,
-        area: &Path,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), okilum_t3::draft_handoff::Refusal> {
-        #[cfg(not(native_manager))]
-        {
-            let _ = (area, text, window, cx);
-            Err(okilum_t3::draft_handoff::Refusal::Unavailable)
-        }
-        #[cfg(native_manager)]
-        {
-            use okilum_t3::draft_handoff::{ComposerPort, Refusal};
-            if self.area.as_deref() != Some(area) {
-                return Err(Refusal::WrongTarget);
-            }
-            if text.trim().is_empty() {
-                return Err(Refusal::Empty);
-            }
-            let target = self.draft_handoff_target(cx).ok_or(Refusal::Unavailable)?;
-            let mut discuss = std::mem::take(&mut self.discuss);
-            // One persistent sender owns IDs across clicks and A → B → A.
-            // Restore it on refusal too: the receiver outlives each action.
-            let result = (|| {
-                discuss.set_visible(Some(target.clone()));
-                let request = discuss.begin(&target.project, format!("---\n{text}"))?;
-                match self.draft_handoff_port(window, cx).append(&request) {
-                    Ok(ack) => {
-                        discuss.set_visible(self.draft_handoff_target(cx));
-                        discuss.acknowledge(ack)
-                    }
-                    Err(error) => {
-                        discuss.cancel(&request);
-                        Err(error)
-                    }
-                }
-            })();
-            self.discuss = discuss;
-            result
-        }
     }
 
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {

@@ -60,7 +60,7 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         // A project without a vault can still show its named Manager as chat.
         directory
             .active_entry()
-            .filter(|_| !directory.permits_local_views())
+            .filter(|_| !directory.uses_local_manager())
             .and_then(|entry| {
                 let threads: Vec<_> = directory.threads_for(entry).collect();
                 let manager = named_manager(entry, &threads)?;
@@ -146,10 +146,7 @@ pub fn has_t3_dashboard_manager<H: Host>(host: &H) -> bool {
 
 pub fn viewing_t3_dashboard<H: Host>(host: &H) -> bool {
     let nav = host.navigation();
-    nav.section == Section::Reader
-        && nav.board_visible
-        && nav.t3.active_id.is_some()
-        && nav.t3.show_dashboard
+    nav.section == Section::Reader && nav.dashboard_visible && nav.t3.active_id.is_some()
 }
 
 pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
@@ -159,11 +156,6 @@ pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement
         return div().into_any_element();
     }
     let entry = directory.active_entry();
-    let tabs = directory.permits_local_views()
-        && nav
-            .active
-            .as_ref()
-            .is_some_and(|project| nav.boards.contains_key(&project.folder));
     let content = if let Some(chat) = &directory.dashboard.chat {
         chat.clone().into_any_element()
     } else if let Some(entry) = entry {
@@ -175,7 +167,6 @@ pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement
         .size_full()
         .min_w_0()
         .min_h_0()
-        .when(tabs, |view| view.child(host.render_project_tabs(cx)))
         .child(div().flex_1().min_h_0().child(content))
         .into_any_element()
 }

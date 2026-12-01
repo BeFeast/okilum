@@ -95,7 +95,7 @@ pub fn restore_gateway(
     project::credentials::Store::default().gateway(env, mcp, access, cx)
 }
 
-/// Board, Projects, icons and read-only summaries use the native bearer on
+/// Projects, icons and read-only summaries use the native bearer on
 /// Linux and macOS. MCP remains available when no native credential exists.
 #[cfg(any(test, feature = "test-support"))]
 pub fn manager_gateway(
@@ -192,7 +192,7 @@ pub mod t3_probe {
         pub sweeps: AtomicUsize,
         /// The (alias, origin) of every T3 connection a sweep opened.
         pub connects: Mutex<Vec<(String, String)>>,
-        /// Board and Manager transports built through `manager_gateway`.
+        /// Manager transports built through `manager_gateway`.
         pub manager_gateways: AtomicUsize,
         /// What every probed connection gets instead of a real transport;
         /// without one, the real transports are built.
@@ -292,9 +292,7 @@ pub struct State<S> {
     pub discovered: bool,
     pub generation: u64,
     pub active: Option<Project>,
-    pub boards: std::collections::BTreeMap<PathBuf, Entity<project::board::Board>>,
-    pub records: std::collections::BTreeMap<PathBuf, Entity<project::records::RecordsView>>,
-    pub board_visible: bool,
+    pub dashboard_visible: bool,
     pub saved: Option<S>,
     /// Shared Project presentation for this vault, persisted independently of Tree.
     pub layout: Option<reader_layout::ViewLayout>,
@@ -320,9 +318,7 @@ impl<S> Default for State<S> {
             discovered: false,
             generation: 0,
             active: None,
-            boards: Default::default(),
-            records: Default::default(),
-            board_visible: false,
+            dashboard_visible: false,
             saved: None,
             layout: None,
             picker: None,
@@ -371,7 +367,6 @@ pub trait Host: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
-    fn render_project_tabs(&self, cx: &mut Context<Self>) -> AnyElement;
     fn set_backlinks_panel_open(&mut self, open: bool);
     fn set_link_notice(&mut self, notice: String);
 }

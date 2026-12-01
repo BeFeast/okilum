@@ -323,7 +323,7 @@ impl Reader {
     }
 
     pub(super) fn render_agent_document(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.project_navigation.board_visible
+        if self.project_navigation.dashboard_visible
             || self.project_navigation.section != reader_project_navigation::Section::Reader
             || (self.project_open && self.project_navigation.active.is_none())
         {

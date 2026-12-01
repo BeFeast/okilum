@@ -1,0 +1,55 @@
+# Open a registered T3 project. The dashboard replaces the old project tabs.
+# Files opens the project folder, and a legacy record is still an ordinary note.
+vault: tests/fixtures/project-record-views
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 170]
+ready_text: Workspace entry
+vault_read_only: true
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: '{vault}/Cedar Studio'
+steps:
+  - id: projects
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text_order: [Projects, Cedar Studio]
+    region: [285, 53, 390, 165]
+  - id: dashboard-without-board
+    keys: [Return]
+    wait: 1
+    text: Files
+    text_absent: Board
+  - id: dashboard-without-decisions
+    text_absent: Decisions
+  - id: dashboard-without-reports
+    text_absent: Reports
+  - id: dashboard-without-handovers
+    text_absent: Handovers
+  - id: project-folder
+    click: [41, 109]
+    wait: 1
+    region: [0, 105, 250, 595]
+    text_order: [Cedar Studio, handovers, ops]
+  - id: expand-legacy-records
+    click: [29, 166]
+    hover: [400, 240]
+    region: [0, 130, 250, 155]
+    text: '2026-11-02'
+  - id: read-legacy-record
+    click: [95, 194]
+    hover: [400, 240]
+    region: [300, 105, 760, 430]
+    text: Continuation notes

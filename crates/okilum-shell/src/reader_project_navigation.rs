@@ -154,10 +154,6 @@ impl Host for Reader {
         self.open_note(path, None, window, cx);
     }
 
-    fn render_project_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        Reader::render_project_tabs(self, cx)
-    }
-
     fn set_backlinks_panel_open(&mut self, open: bool) {
         if open {
             self.panels.open(reader_layout::Panel::Backlinks);
@@ -179,9 +175,6 @@ impl Reader {
         }
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         let generation = self.project_navigation.generation;
-        for board in self.project_navigation.boards.values() {
-            board.update(cx, |board, cx| board.service_metadata_changed(window, cx));
-        }
         if let Some(project) = self.project.clone() {
             project.update(cx, |project, cx| {
                 project.service_metadata_changed(window, cx)
@@ -201,6 +194,17 @@ impl Reader {
             }
         }
         panels
+    }
+
+    pub(super) fn show_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self
+            .project_navigation
+            .active
+            .as_ref()
+            .and_then(|project| project.folder.strip_prefix(&self.vault_root).ok())
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(okilum_core::vault::note_path);
+        self.open_project_files(folder.as_deref(), window, cx);
     }
 
     /// An explicit Files request leaves Project and opens the original tree,
@@ -355,8 +359,17 @@ impl Reader {
         t3_picker::viewing_t3_dashboard(self)
     }
 
-    pub(crate) fn render_t3_dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
-        t3_picker::render_t3_dashboard(self, cx)
+    #[inline(never)]
+    pub(super) fn render_project_center(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.viewing_t3_dashboard() {
+            t3_picker::render_t3_dashboard(self, cx)
+        } else {
+            self.render_document_surface(window, cx)
+        }
     }
 
     pub(super) fn enter_vault_project(
@@ -477,26 +490,23 @@ impl Reader {
                 tree_offset: self.tree_scroll.0.borrow().base_handle.offset(),
             });
         }
-        // The retained document will not lay out behind Board. A previous
-        // landing must not keep polling its now-hidden TextView.
-        if !self.pane.current_rel.is_empty() {
-            let position = self.retained_document_position(cx);
-            self.pane.navigation.places.insert(
-                (self.vault_root.clone(), self.pane.current_rel.clone()),
-                position,
-            );
+        self.project_navigation.dashboard_visible = self.project_navigation.t3.active_id.is_some();
+        if self.project_navigation.dashboard_visible {
+            // The retained document will not lay out behind the dashboard. A previous
+            // landing must not keep polling its now-hidden TextView.
+            if !self.pane.current_rel.is_empty() {
+                let position = self.retained_document_position(cx);
+                self.pane.navigation.places.insert(
+                    (self.vault_root.clone(), self.pane.current_rel.clone()),
+                    position,
+                );
+            }
+            self.cancel_pending_landing();
+            // A note requested before this explicit project selection cannot
+            // replace the dashboard when its asynchronous preparation finishes later.
+            self.pane.navigation.preparation_generation =
+                self.pane.navigation.preparation_generation.wrapping_add(1);
         }
-        self.cancel_pending_landing();
-        // A note requested before this explicit project selection cannot
-        // replace its Board when its asynchronous preparation finishes later.
-        self.pane.navigation.preparation_generation =
-            self.pane.navigation.preparation_generation.wrapping_add(1);
-        if let Some(relative) = &relative {
-            self.tree.scope_to(relative);
-        } else if let Some(saved) = &self.project_navigation.saved {
-            self.tree = saved.tree.clone();
-        }
-        self.tree_revealed = self.selected_file().to_owned();
         if let Some(layout) = &self.project_navigation.layout {
             (self.panels, self.panel_widths) = layout.restore();
         } else {
@@ -523,13 +533,11 @@ impl Reader {
         self.sync_projects_picker(cx);
         self.release_picker_focus(window, cx);
         self.focus_handle.focus(window, cx);
-        if relative.is_some() && self.project_navigation.t3.permits_local_views() {
-            self.ensure_project_board(project.folder.clone(), window, cx);
+        if relative.is_some() && self.project_navigation.t3.uses_local_manager() {
             self.open_project_area(project.folder, window, cx);
         } else {
             self.close_project(window, cx);
             self.panels.close(reader_layout::Panel::Backlinks);
-            self.project_navigation.board_visible = true;
         }
         cx.notify();
     }
@@ -545,6 +553,7 @@ impl Reader {
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         self.close_project(window, cx);
         self.project_navigation.active = None;
+        self.project_navigation.dashboard_visible = false;
         self.project_navigation.t3.active_id = None;
         self.reset_t3_dashboard();
         self.project_navigation.section = Section::Reader;
@@ -1301,7 +1310,7 @@ pid_t fork(void) {
 ///   process only, sees every socket connect, name lookup and process
 ///   spawn of the same flows with the real T3 transports, so no path
 ///   elsewhere in the shell (MCP client, T3 session HTTP, T3 streams,
-///   Board/native clients, Kibana, link fetches, helper processes) can
+///   native clients, Kibana, link fetches, helper processes) can
 ///   reach out unnoticed.
 #[cfg(test)]
 mod local_reader_without_t3_tests {
@@ -1484,7 +1493,7 @@ mod local_reader_without_t3_tests {
         let navigation = &reader.project_navigation;
         assert!(navigation.t3_gateways.is_empty(), "{after}");
         assert!(navigation.statuses.is_empty(), "{after}: no T3 status");
-        assert!(navigation.boards.is_empty(), "{after}");
+        assert!(!navigation.dashboard_visible, "{after}");
         assert!(navigation.active.is_none(), "{after}");
     }
 

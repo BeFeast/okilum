@@ -53,7 +53,6 @@ pool_phase "Run CI, releases and updater Python suites" bash -c '
 '
 pool_phase "Verify bundled Sync Help and brand" bash -c '
     python3 docs/help/sync/check.py &&
-    python3 docs/help/board/check.py &&
     python3 docs/help/projects/check.py &&
     python3 scripts/rebrand/check_brand.py &&
     python3 scripts/ci/shell-crate-budget.py
