@@ -143,6 +143,7 @@ pub(crate) fn open_vaults(cx: &App) -> Vec<OpenVault> {
     Vec::new()
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn any_dirty_reader(root: &Path, cx: &App) -> bool {
     if let Some(hooks) = cx.try_global::<SyncHooks>() {
         let f = hooks.any_dirty_reader;
@@ -158,6 +159,7 @@ pub(crate) fn show_sync_settings(window: &mut Window, cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn code_font(cx: &App) -> SharedString {
     if let Some(hooks) = cx.try_global::<SyncHooks>() {
         let f = hooks.code_font;
@@ -166,6 +168,7 @@ pub(crate) fn code_font(cx: &App) -> SharedString {
     SharedString::from("monospace")
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn toast_error(message: impl Into<String>, window: &mut Window, cx: &mut App) {
     if let Some(hooks) = cx.try_global::<SyncHooks>() {
         let f = hooks.toast_error;
