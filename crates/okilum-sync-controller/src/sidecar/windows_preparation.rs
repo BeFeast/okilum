@@ -104,10 +104,20 @@ fn valid_digest(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// `syncthing generate` writes `config.xml` via `osutil.CreateAtomic`, whose
+/// background `cfg.Serve` `defer w.serveSave()` races process exit and leaves
+/// `.syncthing.tmp.<9 ASCII digits>` in `--home`.
+fn is_syncthing_generate_temp(name: &str) -> bool {
+    name.strip_prefix(".syncthing.tmp.")
+        .is_some_and(|suffix| suffix.len() == 9 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_partial_name(name: &str) -> bool {
+    name.starts_with(".identity-partial-") || is_syncthing_generate_temp(name)
+}
+
 fn allowed_name(name: &str) -> bool {
-    IDENTITY_FILES.contains(&name)
-        || name == IDENTITY_MARKER
-        || name.starts_with(".identity-partial-")
+    IDENTITY_FILES.contains(&name) || name == IDENTITY_MARKER || is_partial_name(name)
 }
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`. Junctions and other NTFS reparse points are
@@ -431,7 +441,7 @@ fn remove_partials(directory: &Path, found: &Snapshot) -> Result<()> {
         found
             .entries
             .keys()
-            .filter(|name| name.starts_with(".identity-partial-"))
+            .filter(|name| is_partial_name(name))
             .cloned(),
     )
 }
@@ -468,14 +478,14 @@ pub(crate) fn resume_identity_set(
     let target_state = snapshot(target)?;
     refuse_hostile(&stage_state)?;
     refuse_hostile(&target_state)?;
-    refuse_corrupt(&stage_state)?;
-    refuse_corrupt(&target_state)?;
     let target_complete = identity_bytes(&target_state).is_some();
     if identity_published && !target_complete {
         anyhow::bail!(
             "interrupted identity generation requires recovery; no identity was regenerated"
         );
     }
+    refuse_corrupt(&stage_state)?;
+    refuse_corrupt(&target_state)?;
     if target_complete {
         ensure!(
             !stage_conflicts(&stage_state, &target_state),
@@ -1133,5 +1143,133 @@ mod tests {
             true
         ));
         assert!(!digest_edit_requires_empty_config(SetupPhase::Staged, true));
+    }
+
+    #[test]
+    fn issue3390_syncthing_generate_atomic_temp_is_accepted_and_cleaned_while_foreign_files_fail_closed(
+    ) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stage = root.path().join("identity-staging");
+        let target = root.path().join("config");
+
+        // Interrupted `syncthing generate`: partial key/cert plus empty `.syncthing.tmp.<9 digits>`.
+        fs::create_dir_all(&stage)?;
+        fs::write(stage.join("cert.pem"), CERT)?;
+        fs::write(stage.join(".syncthing.tmp.031258409"), b"")?;
+        assert_eq!(
+            resume_identity_set(&stage, &target, false)?,
+            IdentityResume::Generate
+        );
+        assert!(names(&stage).is_empty());
+        assert!(!target.exists());
+
+        // Completed `syncthing generate`: `cfg.Serve` `defer w.serveSave()` leaves `.syncthing.tmp.<9 digits>`.
+        write_set(&stage, CONFIG, CERT, KEY);
+        fs::write(stage.join(".syncthing.tmp.402209494"), b"")?;
+        assert_eq!(
+            resume_identity_set(&stage, &target, false)?,
+            IdentityResume::Published
+        );
+        assert_eq!(
+            names(&target),
+            vec![
+                "cert.pem".to_owned(),
+                "config.xml".to_owned(),
+                IDENTITY_MARKER.to_owned(),
+                "key.pem".to_owned(),
+            ]
+        );
+        assert!(names(&stage).is_empty());
+
+        // Pre-marker target from an earlier `syncthing generate` also drops `.syncthing.tmp.<9 digits>`.
+        let legacy_target = root.path().join("legacy-config");
+        write_set(&legacy_target, CONFIG, CERT, KEY);
+        fs::write(legacy_target.join(".syncthing.tmp.738996158"), CONFIG)?;
+        assert_eq!(
+            resume_identity_set(&stage, &legacy_target, false)?,
+            IdentityResume::Published
+        );
+        assert_eq!(
+            names(&legacy_target),
+            vec![
+                "cert.pem".to_owned(),
+                "config.xml".to_owned(),
+                IDENTITY_MARKER.to_owned(),
+                "key.pem".to_owned(),
+            ]
+        );
+
+        // Negative controls: truly foreign files and near-miss Syncthing temp names fail closed.
+        for foreign_name in [
+            "extra.txt",
+            "syncthing.log",
+            "https-cert.pem",
+            "https-key.pem",
+            "~syncthing~config.xml.tmp",
+            ".syncthing.tmp.",
+            ".syncthing.tmp.12345678",
+            ".syncthing.tmp.1234567890",
+            ".syncthing.tmp.12345678a",
+            ".syncthing.tmp.config.xml",
+        ] {
+            let bad_stage = root.path().join("bad-stage");
+            let fresh_target = root.path().join("fresh-target");
+            write_set(&bad_stage, CONFIG, CERT, KEY);
+            fs::write(bad_stage.join(foreign_name), b"foreign")?;
+            let err = resume_identity_set(&bad_stage, &fresh_target, false).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("foreign Sync preparation file refused"),
+                "{foreign_name}: {err:#}"
+            );
+            assert_eq!(fs::read(bad_stage.join(foreign_name))?, b"foreign");
+            assert!(!fresh_target.exists());
+            fs::remove_dir_all(&bad_stage)?;
+        }
+
+        // Symlinked or directory `.syncthing.tmp.<9 digits>` still fails closed.
+        let sym_stage = root.path().join("sym-stage");
+        let fresh_target = root.path().join("sym-target");
+        write_set(&sym_stage, CONFIG, CERT, KEY);
+        let elsewhere = root.path().join("elsewhere");
+        fs::write(&elsewhere, b"linked")?;
+        link_file(&elsewhere, &sym_stage.join(".syncthing.tmp.031258409"))?;
+        let sym_err = resume_identity_set(&sym_stage, &fresh_target, false).unwrap_err();
+        assert!(
+            format!("{sym_err:#}").contains("symlinked Sync path refused"),
+            "{sym_err:#}"
+        );
+        fs::remove_file(sym_stage.join(".syncthing.tmp.031258409"))?;
+        fs::create_dir(sym_stage.join(".syncthing.tmp.031258409"))?;
+        let dir_err = resume_identity_set(&sym_stage, &fresh_target, false).unwrap_err();
+        assert!(
+            format!("{dir_err:#}").contains("foreign Sync preparation file refused"),
+            "{dir_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn issue3390_published_identity_with_configured_xml_and_missing_key_refuses_regeneration(
+    ) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let stage = root.path().join("identity-staging");
+        let target = root.path().join("config");
+        write_set(&stage, CONFIG, CERT, KEY);
+        assert_eq!(
+            resume_identity_set(&stage, &target, false)?,
+            IdentityResume::Published
+        );
+        let configured_xml = b"<configuration><gui tls=\"false\"/></configuration>";
+        fs::write(target.join("config.xml"), configured_xml)?;
+        fs::remove_file(target.join("key.pem"))?;
+        let err = resume_identity_set(&stage, &target, true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no identity was regenerated"),
+            "{err:#}"
+        );
+        assert!(!target.join("key.pem").exists());
+        assert_eq!(fs::read(target.join("config.xml"))?, configured_xml);
+        assert_eq!(fs::read(target.join("cert.pem"))?, CERT);
+        Ok(())
     }
 }
