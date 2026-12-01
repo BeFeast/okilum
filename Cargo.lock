@@ -6297,6 +6297,7 @@ dependencies = [
  "memmap2",
  "notify",
  "okilum-http",
+ "okilum-safe-write",
  "okilum-write-authority",
  "palette",
  "rayon",
@@ -6414,16 +6415,32 @@ dependencies = [
 name = "okilum-pdf"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arboard",
  "hayro",
  "image",
  "jpeg-encoder",
  "libloading",
  "lopdf",
+ "okilum-safe-write",
  "pdfium-render",
+ "rustix",
  "secrecy",
  "tempfile",
+ "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "okilum-safe-write"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "okilum-write-authority",
+ "rustix",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

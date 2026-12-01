@@ -9,6 +9,7 @@ pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
 pub mod images;
+pub mod output;
 pub mod render;
 pub mod text;
 
@@ -30,6 +31,10 @@ pub use image;
 pub use images::{
     ExtractError, ExtractedImage, ExtractedImages, ImageFormat, ImageSink, SkipReason,
     SkippedImage, MAX_IMAGE_PIXELS,
+};
+pub use output::{
+    write_output, ImageFolderSink, OutputCheck, OutputError, OutputTarget, PublishedOutput,
+    VerifiedPdf,
 };
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};
