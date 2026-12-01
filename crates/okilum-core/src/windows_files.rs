@@ -272,6 +272,12 @@ impl Directory {
             self._ancestors.last().context("Missing pinned directory")?,
         )
     }
+    /// The writer-authority identity of this pinned folder, from its handle.
+    pub fn folder_identity(&self) -> Result<okilum_write_authority::FolderIdentity> {
+        okilum_write_authority::FolderIdentity::from_file(
+            self._ancestors.last().context("Missing pinned directory")?,
+        )
+    }
     pub(crate) fn read(&self, name: &OsStr) -> Result<(File, Vec<u8>, Information)> {
         read_file(&self.child(name)?)
     }
@@ -495,6 +501,27 @@ impl Directory {
     /// Publishes a complete new file without replacing a concurrent creator.
     pub fn create(&self, name: &OsStr, bytes: &[u8]) -> Result<()> {
         self.create_preserving(name, bytes, None)
+    }
+    /// Like [`Self::create`], and return the identity of the file this call
+    /// published, read from the prepared file before its no-replace
+    /// publication (a rename keeps the file ID and creation time). `None`
+    /// when it cannot be read; the file is still published.
+    pub fn create_identified(
+        &self,
+        name: &OsStr,
+        bytes: &[u8],
+    ) -> Result<Option<okilum_write_authority::FolderIdentity>> {
+        let destination = self.child(name)?;
+        let prepared = self.prepared(bytes, None)?;
+        let identity = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&prepared)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| okilum_write_authority::FolderIdentity::from_file(&file))
+            .ok();
+        move_no_replace(&prepared, &destination).context("Publish new file without overwrite")?;
+        Ok(identity)
     }
     /// First Sync can retain a displaced inode under an ignored recovery name
     /// and publish into the now-absent canonical name with that original DACL
@@ -1044,6 +1071,40 @@ pub fn checked_identity(path: &Path) -> Result<Identity> {
 /// Undo only an untouched creation, through the checked DELETE handle itself.
 /// No path-based unlink can delete a racing replacement. A nonempty folder is refused.
 pub fn undo_created(path: &Path, expected: Identity, source: Option<&[u8]>) -> Result<()> {
+    undo_created_checked(path, source, |_, info| {
+        ensure!(
+            identity(info) == expected,
+            "This item was replaced; it was kept"
+        );
+        Ok(())
+    })
+}
+
+/// [`undo_created`] for a creation receipt (#3400): the writer-authority
+/// identity (volume, full file ID, creation time) read from the DELETE handle
+/// must equal the one recorded from the prepared object.
+pub fn undo_created_receipt(
+    path: &Path,
+    expected: &okilum_write_authority::FolderIdentity,
+    source: Option<&[u8]>,
+) -> Result<()> {
+    undo_created_checked(path, source, |guard, _| {
+        ensure!(
+            okilum_write_authority::FolderIdentity::from_file(guard)
+                .ok()
+                .as_ref()
+                == Some(expected),
+            "This item was replaced; it was kept"
+        );
+        Ok(())
+    })
+}
+
+fn undo_created_checked(
+    path: &Path,
+    source: Option<&[u8]>,
+    same: impl FnOnce(&File, &Information) -> Result<()>,
+) -> Result<()> {
     // Fence the primitive itself: both creation Undo and startup history cleanup
     // reach this native unlink. Nested save cleanup inherits its writer lease.
     let _admission = okilum_write_authority::operation_for_path(path)?;
@@ -1071,10 +1132,7 @@ pub fn undo_created(path: &Path, expected: Identity, source: Option<&[u8]>) -> R
     })?;
     let info = information(&guard)?;
     plain(&info, directory, &guard)?;
-    ensure!(
-        identity(&info) == expected,
-        "This item was replaced; it was kept"
-    );
+    same(&guard, &info)?;
     if let Some(source) = source {
         let mut bytes = Vec::new();
         guard.read_to_end(&mut bytes)?;

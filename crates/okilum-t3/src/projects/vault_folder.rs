@@ -9,7 +9,7 @@
 //! never written into. It is offered for linking instead. Undo removes the
 //! tracked folder from T3 and only those created files and folders that are
 //! still unchanged.
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use anyhow::{bail, ensure, Context, Result};
 use okilum_core::note_files::{self, CreatedItem};
@@ -232,7 +232,9 @@ fn agents_source(vault: &Path, offer: &Offer, title: &str, today: &str) -> Resul
 }
 
 /// The files and folders one «Create project folder» wrote, in creation
-/// order: the folders that did not exist, then the notes.
+/// order: the folders it made itself, then the notes. Each carries the
+/// receipt of that creation; a folder another writer made meanwhile is not
+/// in the list, so neither Undo nor a T3 refusal removes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Created {
     pub items: Vec<CreatedItem>,
@@ -271,30 +273,29 @@ pub fn create_folder(
         "Choose a folder inside the vault"
     );
     let agents = agents_source(vault, offer, title, today)?;
-    // Which folders on the way are new, so Undo can take them back if empty.
-    let mut missing = Vec::new();
-    let mut walked = PathBuf::new();
-    for part in Path::new(&offer.relative).components() {
-        walked.push(part);
-        if std::fs::symlink_metadata(vault.join(&walked)).is_err() {
-            missing.push(okilum_core::vault::note_path(&walked));
-        }
-    }
-    ensure!(
-        missing.last().map(String::as_str) == Some(offer.relative.as_str()),
-        "{} already exists",
-        offer.relative
-    );
+    #[cfg(test)]
+    hooks::run(&hooks::BEFORE_FOLDERS);
     // The last folder is exclusive: one that appeared meanwhile is refused.
-    note_files::create_folders(vault, Path::new(&offer.relative), true)
+    // Only the folders this call made come back with receipts.
+    let folders = note_files::create_folders_receipted(vault, Path::new(&offer.relative), true)
         .with_context(|| format!("{} already exists or cannot be created", offer.relative))?;
-    let mut created = Created { items: Vec::new() };
+    let mut created = Created { items: folders };
+    #[cfg(test)]
+    hooks::run(&hooks::AFTER_FOLDERS);
     let result = (|| -> Result<()> {
-        for folder in &missing {
-            if let Ok(item) = CreatedItem::capture(vault, folder, None) {
-                created.items.push(item);
-            }
-        }
+        // The notes go only into the folder this call made, checked against
+        // its receipt when each is published.
+        let leaf = created
+            .items
+            .last()
+            .filter(|item| item.relative == offer.relative)
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "{} was created but could not be identified; nothing was written into it",
+                    offer.relative
+                )
+            })?;
         let mut notes = vec![(
             "@index.md",
             index_source(offer, title, workspace_root, today),
@@ -304,20 +305,43 @@ pub fn create_folder(
         }
         for (name, source) in notes {
             let relative = format!("{}/{name}", offer.relative);
-            note_files::create_with_source(vault, Path::new(&relative), source.as_bytes())?;
-            created.items.push(CreatedItem::capture(
+            created.items.push(note_files::create_with_source_receipted(
                 vault,
-                &relative,
-                Some(source.into_bytes()),
+                Path::new(&relative),
+                source.as_bytes(),
+                &leaf,
             )?);
         }
         Ok(())
     })();
     if let Err(error) = result {
-        created.remove(vault);
-        return Err(error);
+        let kept = created.remove(vault);
+        if kept.is_empty() {
+            return Err(error);
+        }
+        return Err(error.context(format!("Kept: {}", kept.join("; "))));
     }
     Ok(created)
+}
+
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::Cell;
+    type Hook = Cell<Option<Box<dyn FnOnce()>>>;
+    thread_local! {
+        /// Another writer acting before the folders are made.
+        pub static BEFORE_FOLDERS: Hook = const { Cell::new(None) };
+        /// Another writer acting after the folders are made, before the notes.
+        pub static AFTER_FOLDERS: Hook = const { Cell::new(None) };
+    }
+    pub fn set(slot: &'static std::thread::LocalKey<Hook>, hook: impl FnOnce() + 'static) {
+        slot.with(|cell| cell.set(Some(Box::new(hook))));
+    }
+    pub(super) fn run(slot: &'static std::thread::LocalKey<Hook>) {
+        if let Some(hook) = slot.with(Cell::take) {
+            hook();
+        }
+    }
 }
 
 /// The folder's path as T3 should track it: on the T3 host's copy of the

@@ -28,14 +28,52 @@ pub fn create_with_source(root: &Path, relative: &Path, source: &[u8]) -> Result
     {
         bail!("Use a Markdown (.md) filename");
     }
-    publish_created(root, relative, source, &parts)
+    publish_created(root, relative, source, &parts, None).map(drop)
+}
+
+/// Like [`create_with_source`] into `folder`, a folder this process created,
+/// and return the receipt of the file this call published (#3400). Nothing is
+/// written when the folder at that path is no longer the one in `folder`'s
+/// receipt (another writer replaced it). The receipt's identity is read from
+/// the prepared file's handle before its no-replace publication, never from
+/// the published name; `None` when it cannot be read, so Undo keeps the file.
+pub fn create_with_source_receipted(
+    root: &Path,
+    relative: &Path,
+    source: &[u8],
+    folder: &CreatedItem,
+) -> Result<CreatedItem> {
+    let parts = creation_parts(relative)?;
+    if !relative
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        bail!("Use a Markdown (.md) filename");
+    }
+    let parent = relative.parent().context("Missing destination folder")?;
+    let expected = (folder.source.is_none()
+        && Path::new(&folder.relative) == parent)
+        .then(|| folder.identity())
+        .flatten()
+        .with_context(|| {
+            format!(
+                "{} could not be identified as the folder just created; nothing was written into it",
+                crate::vault::note_path(parent)
+            )
+        })?;
+    let identity = publish_created(root, relative, source, &parts, Some(expected))?;
+    Ok(CreatedItem::made(
+        crate::vault::note_path(relative),
+        Some(source.to_vec()),
+        identity,
+    ))
 }
 
 /// Publish exact attachment bytes through the same guarded NOREPLACE writer.
 /// No directory creation, overwrite, note-template expansion or protocol entry.
 pub fn create_attachment_with_source(root: &Path, relative: &Path, source: &[u8]) -> Result<()> {
     let parts = creation_parts(relative)?;
-    publish_created(root, relative, source, &parts)
+    publish_created(root, relative, source, &parts, None).map(drop)
 }
 
 fn creation_parts(relative: &Path) -> Result<Vec<Component<'_>>> {
@@ -49,6 +87,9 @@ fn creation_parts(relative: &Path) -> Result<Vec<Component<'_>>> {
     Ok(parts)
 }
 
+/// Returns the identity of the published file, read from its prepared handle,
+/// when it can be read. With `expected_folder`, refuses before writing when
+/// the destination folder is not that object.
 // Each platform uses its validated path representation.
 #[allow(unused_variables)]
 fn publish_created(
@@ -56,7 +97,8 @@ fn publish_created(
     relative: &Path,
     source: &[u8],
     parts: &[Component<'_>],
-) -> Result<()> {
+    expected_folder: Option<&okilum_write_authority::FolderIdentity>,
+) -> Result<Option<okilum_write_authority::FolderIdentity>> {
     let parent = relative.parent().context("Missing destination folder")?;
     crate::vault_mutation::validate_directories(root, parent, false)?;
     let _scope = okilum_write_authority::operation(root)?;
@@ -68,7 +110,13 @@ fn publish_created(
         let folder = crate::windows_files::Directory::open(
             &root.join(relative.parent().context("Missing destination folder")?),
         )?;
-        return folder.create(
+        if let Some(expected) = expected_folder {
+            anyhow::ensure!(
+                folder.folder_identity().ok().as_ref() == Some(expected),
+                "The folder was replaced after it was created; nothing was written into it"
+            );
+        }
+        return folder.create_identified(
             relative
                 .file_name()
                 .context("Missing destination filename")?,
@@ -92,6 +140,17 @@ fn publish_created(
             )
             .context("Choose an existing real folder, not a symbolic link")?;
         }
+        if let Some(expected) = expected_folder {
+            let opened = File::from(folder);
+            anyhow::ensure!(
+                okilum_write_authority::FolderIdentity::from_file(&opened)
+                    .ok()
+                    .as_ref()
+                    == Some(expected),
+                "The folder was replaced after it was created; nothing was written into it"
+            );
+            folder = opened.into();
+        }
         let temporary = format!(".okilum-create-{}", uuid::Uuid::new_v4());
         let file = openat(
             &folder,
@@ -100,11 +159,13 @@ fn publish_created(
             Mode::from_bits_truncate(0o644),
         )
         .context("Cannot create note: the name may already exist or the folder is not writable")?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Option<okilum_write_authority::FolderIdentity>> {
             use std::io::Write;
             let mut file = File::from(file);
             file.write_all(source)?;
             file.sync_all()?;
+            // The receipt: this file object, before anyone can see its name.
+            let identity = okilum_write_authority::FolderIdentity::from_file(&file).ok();
             crate::unix_publish::no_replace(
                 &folder,
                 std::ffi::OsStr::new(&temporary),
@@ -112,16 +173,16 @@ fn publish_created(
                 parts.last().unwrap().as_os_str(),
             )
             .context("Cannot create note: destination already exists or cannot be written")?;
-            Ok(())
+            Ok(identity)
         })();
         if result.is_err() {
             let _ = rustix::fs::unlinkat(&folder, temporary.as_str(), rustix::fs::AtFlags::empty());
         }
-        result?;
+        let identity = result?;
         File::from(folder)
             .sync_all()
             .context("The new file exists, but its folder could not be synced")?;
-        Ok(())
+        Ok(identity)
     }
 }
 
@@ -239,6 +300,20 @@ pub fn typed_path(parent: &Path, name: &str, directory: bool) -> Result<std::pat
 /// Create intermediate real directories via descriptors. Existing final folders
 /// are an error for New Folder; intermediate existing folders are allowed.
 pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Result<()> {
+    create_folders_receipted(root, relative, exclusive_last).map(drop)
+}
+
+/// Like [`create_folders`], and return a receipt for each folder this call
+/// itself made, outermost first (#3400). A folder found already present,
+/// including one another writer made a moment ago, gets none. The receipt's
+/// identity is the one read from the made folder's own handle before its
+/// no-replace publication; a folder made without a readable identity gets
+/// none either, so Undo never takes a folder it cannot prove it made.
+pub fn create_folders_receipted(
+    root: &Path,
+    relative: &Path,
+    exclusive_last: bool,
+) -> Result<Vec<CreatedItem>> {
     if relative
         .components()
         .any(|p| !matches!(p, Component::Normal(_)))
@@ -250,15 +325,23 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     let _admission = okilum_write_authority::operation_for_directory(&root.join(relative))?;
     // A deleted registered folder this create brings back is re-registered;
     // one that reappeared outside the app still asks for Retry (#3272).
+    let parts: Vec<_> = relative.components().collect();
     okilum_write_authority::create_folders_in_operation(|made| {
-        make_folders(root, relative, exclusive_last, made)?;
+        let mut receipts = Vec::new();
+        make_folders(root, relative, exclusive_last, made, &mut receipts)?;
         #[cfg(test)]
         AFTER_MAKE_FOLDERS.with(|hook| {
             if let Some(hook) = hook.take() {
                 hook();
             }
         });
-        Ok(())
+        Ok(receipts
+            .into_iter()
+            .map(|(level, identity)| {
+                let path: std::path::PathBuf = parts[..=level].iter().collect();
+                CreatedItem::made(crate::vault::note_path(&path), None, Some(identity))
+            })
+            .collect())
     })
 }
 
@@ -283,6 +366,7 @@ fn make_folders(
     relative: &Path,
     exclusive_last: bool,
     made: &mut okilum_write_authority::CreatedFolders,
+    receipts: &mut Vec<(usize, okilum_write_authority::FolderIdentity)>,
 ) -> Result<()> {
     #[cfg(windows)]
     {
@@ -297,6 +381,7 @@ fn make_folders(
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Some(identity) = folder.create_directory_identified(part.as_os_str())? {
+                        receipts.push((index, identity.clone()));
                         made.record(&path, identity);
                     }
                 }
@@ -310,9 +395,9 @@ fn make_folders(
     {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut folder = open(root, flags, Mode::empty())?;
-        let mut parts = relative.components().peekable();
+        let mut parts = relative.components().enumerate().peekable();
         let mut path = root.to_path_buf();
-        while let Some(part) = parts.next() {
+        while let Some((index, part)) = parts.next() {
             let name = part.as_os_str();
             path.push(name);
             let exclusive = exclusive_last && parts.peek().is_none();
@@ -321,7 +406,10 @@ fn make_folders(
                 Ok(_) if exclusive => bail!("The destination already exists"),
                 Err(rustix::io::Errno::NOENT) => {
                     match create_unix_directory(&folder, name, flags) {
-                        Ok(Some(identity)) => made.record(&path, identity),
+                        Ok(Some(identity)) => {
+                            receipts.push((index, identity.clone()));
+                            made.record(&path, identity);
+                        }
                         Ok(None) => {}
                         Err(rustix::io::Errno::EXIST) if !exclusive => {}
                         Err(error) => {

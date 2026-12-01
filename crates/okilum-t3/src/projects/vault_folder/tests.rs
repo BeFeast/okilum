@@ -4,6 +4,7 @@ use crate::types::{
     Capabilities, ModelSelection, OutgoingMessage, SendReceipt, ThreadConfiguration, ThreadPage,
     ThreadQuery, ThreadSummary, TrackedFolder,
 };
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 const GROVE: &str = "version: 1\nlayers:\n  state: \"state/{domain}/{context}/{rest}\"\n\
@@ -322,5 +323,76 @@ fn t3_on_another_host_tracks_its_own_copy_of_the_vault() {
     assert_eq!(
         tracked_path(&root, "state/dev/harbor-tools", &listing),
         "/home/t3/vaults/grove/state/dev/harbor-tools"
+    );
+}
+
+/// Finding 1 of the #3402 review: a folder Sync makes on the way while the
+/// project folder is created belongs to Sync. Neither a T3 refusal nor Undo
+/// removes it.
+#[test]
+fn a_parent_another_writer_made_meanwhile_is_not_taken_back() {
+    let (_dir, root) = vault();
+    std::fs::create_dir(root.join("state")).unwrap();
+    let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    assert_eq!(offer.target, Target::New);
+
+    let sync = root.join("state/dev");
+    hooks::set(&hooks::BEFORE_FOLDERS, move || {
+        std::fs::create_dir(sync).unwrap()
+    });
+    let t3 = FakeT3::default();
+    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let made: Vec<_> = done
+        .created
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.relative.clone())
+        .collect();
+    assert_eq!(
+        made,
+        ["state/dev/harbor-tools", "state/dev/harbor-tools/@index.md"]
+    );
+    let undone = undo(&t3, &root, &done).unwrap();
+    assert!(undone.kept.is_empty(), "{:?}", undone.kept);
+    assert!(!root.join("state/dev/harbor-tools").exists());
+    assert!(root.join("state/dev").is_dir(), "Sync's folder stays");
+
+    // The same on a T3 refusal.
+    let sync = root.join("state/music");
+    hooks::set(&hooks::BEFORE_FOLDERS, move || {
+        std::fs::create_dir(sync).unwrap()
+    });
+    let music = super::offer(&root, "Harbor Tools", Kind::Code, Some("music")).unwrap();
+    let refusing = FakeT3 {
+        refuse: true,
+        ..Default::default()
+    };
+    assert!(apply(&refusing, &root, &project(), &music, &[], "2026-12-01").is_err());
+    assert!(!root.join("state/music/harbor-tools").exists());
+    assert!(root.join("state/music").is_dir(), "Sync's folder stays");
+}
+
+/// Finding 1, second half: a folder swapped in for the new project folder
+/// after its exclusive create receives no notes and is not removed.
+#[test]
+fn a_folder_swapped_in_after_the_create_gets_no_notes() {
+    let (_dir, root) = vault();
+    let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    let dev = root.join("state/dev");
+    hooks::set(&hooks::AFTER_FOLDERS, move || {
+        std::fs::rename(dev.join("harbor-tools"), dev.join("ours")).unwrap();
+        std::fs::create_dir(dev.join("harbor-tools")).unwrap();
+    });
+    let t3 = FakeT3::default();
+    let error = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap_err();
+    assert!(t3.calls.lock().unwrap().is_empty(), "T3 was not asked");
+    let swapped = root.join("state/dev/harbor-tools");
+    assert!(swapped.is_dir(), "{error:#}");
+    assert_eq!(
+        std::fs::read_dir(&swapped).unwrap().count(),
+        0,
+        "nothing was written into the other writer's folder: {error:#}"
     );
 }
