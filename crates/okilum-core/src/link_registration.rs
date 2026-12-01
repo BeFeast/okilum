@@ -4,7 +4,7 @@
 //! registry round trip runs in the `native-core` Windows lane.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-const KEY: &str = "HKCU\\Software\\Classes\\okilum";
+pub const KEY: &str = "HKCU\\Software\\Classes\\okilum";
 
 /// `reg.exe` arguments that register the scheme for `executable`. Pure, so
 /// the exact keys are tested on every platform.
