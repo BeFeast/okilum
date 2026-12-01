@@ -542,13 +542,11 @@ mod folder_creation_tests {
 
     fn assert_retry_required(root: &Path, child: &Path) {
         let error = create(root, Path::new("child/new.md")).unwrap_err();
-        assert_eq!(
-            okilum_write_authority::replaced_root(&error),
-            Some(child.canonicalize().unwrap()),
-            "{error:#}"
-        );
+        let replaced =
+            okilum_write_authority::replaced_root(&error).unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(replaced, child.canonicalize().unwrap());
         assert!(!child.join("new.md").exists());
-        okilum_write_authority::Authority::rebind_replaced_root(child).unwrap();
+        okilum_write_authority::Authority::rebind_replaced_root(&replaced).unwrap();
         create(root, Path::new("child/new.md")).unwrap();
         assert!(child.join("new.md").is_file());
     }
