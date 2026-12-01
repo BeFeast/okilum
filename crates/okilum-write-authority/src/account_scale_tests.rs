@@ -255,3 +255,89 @@ fn lock_wait_probe_stops_when_worker_panics() -> Result<()> {
     );
     Ok(())
 }
+
+thread_local! {
+    pub(super) static RESERVE_RECORD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(true) };
+}
+
+/// Compare the old and reserved read buffers against identical contents in
+/// the same slot, alternating order to reduce page-cache and timing bias.
+#[test]
+#[ignore = "measurement; run explicitly with --ignored --nocapture"]
+fn account_scale_registration_by_registry_composition() -> Result<()> {
+    let size = std::env::var("ACCOUNT_SCALE_COMPOSITION_SIZE")
+        .ok()
+        .map_or(10_000, |size| size.parse().expect("record count"));
+    let temp = tempfile::tempdir()?;
+    let sample = identity(temp.path())?;
+    println!("registry | records | baseline median (min..max) | reserved median (min..max)");
+    for composition in ["legacy", "live", "mixed", "deleted"] {
+        let dir = temp.path().join(composition);
+        let account = dir.join("account");
+        private_dir(&account)?;
+        for index in 0..size {
+            let root = dir.join(format!("registered-{index}"));
+            fs::create_dir(&root)?;
+            // Legacy records use the offline/incomplete-scope path: their
+            // missing lock files keep migration from rewriting the fixture.
+            let binding = Binding {
+                schema: if composition == "legacy" && BINDING_SCHEMA == 2 {
+                    1
+                } else {
+                    BINDING_SCHEMA
+                },
+                root_identity: identity(&root)?,
+                root: root.clone(),
+                epoch: uuid::Uuid::new_v4().to_string(),
+                directory: sample.clone(),
+                admission: sample.clone(),
+                writers: sample.clone(),
+                owner: sample.clone(),
+            };
+            fs::write(
+                account.join(format!("{}.json", key(&root))),
+                serde_json::to_vec(&binding)?,
+            )?;
+            if composition == "deleted" || (composition == "mixed" && index % 2 == 0) {
+                fs::remove_dir(&root)?;
+            }
+        }
+        let register = |round, reserve| -> Result<Duration> {
+            let root = dir.join(format!("new-{round}-{reserve}"));
+            fs::create_dir(&root)?;
+            let start = Instant::now();
+            RESERVE_RECORD.with(|flag| flag.set(reserve));
+            let result = Authority::open_in(&account, &root);
+            RESERVE_RECORD.with(|flag| flag.set(true));
+            let elapsed = start.elapsed();
+            let registered = result?;
+            // Restore the exact fixture before measuring the other mode.
+            fs::remove_file(registered.binding_path)?;
+            fs::remove_dir_all(registered.directory)?;
+            fs::remove_dir(&root)?;
+            Ok(elapsed)
+        };
+        register(0, false)?;
+        register(0, true)?;
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 1..=10 {
+            for reserve in [round % 2 == 0, round % 2 != 0] {
+                samples[usize::from(reserve)].push(register(round, reserve)?);
+            }
+        }
+        let [baseline, reserved] = samples.map(|mut times| {
+            times.sort_unstable();
+            let midpoint = times.len() / 2;
+            let median = (times[midpoint - 1] + times[midpoint]) / 2;
+            format!(
+                "{:>7.2} ({:>7.2}..{:>7.2}) ms",
+                ms(median),
+                ms(times[0]),
+                ms(times[times.len() - 1])
+            )
+        });
+        println!("{composition:>8} | {size:>7} | {baseline} | {reserved}");
+    }
+    Ok(())
+}
