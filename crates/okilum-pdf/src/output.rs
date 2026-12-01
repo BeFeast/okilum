@@ -161,7 +161,12 @@ pub enum OutputError {
     InvalidFileName(String),
     SymlinkOrHardLink(String),
     RevisionConflict,
-    RevisionConflictWithRecovery { path: PathBuf },
+    RevisionConflictWithRecovery {
+        path: PathBuf,
+    },
+    /// The source is digitally signed; replacing it with a full rewrite
+    /// would invalidate its signatures. Write a new file instead.
+    SignedSource,
     VerificationFailed(String),
     Io(anyhow::Error),
 }
@@ -179,6 +184,10 @@ impl std::fmt::Display for OutputError {
                 "the source PDF changed; refresh before retrying. A recovery copy is at {}",
                 path.display()
             ),
+            Self::SignedSource => f.write_str(
+                "the PDF is digitally signed; replacing it would invalidate its signatures, \
+                 so save the result as a new file",
+            ),
             Self::VerificationFailed(reason) => {
                 write!(f, "output PDF verification failed: {reason}")
             }
@@ -189,8 +198,17 @@ impl std::fmt::Display for OutputError {
 
 impl std::error::Error for OutputError {}
 
-const VERIFY_RENDER_WIDTH: u32 = 200;
+pub(crate) const VERIFY_RENDER_WIDTH: u32 = 200;
 const VERIFY_INK_LEVEL: u8 = 240;
+
+/// Non-white pixels of a BGRA render, as counted for [`VerifiedPdf::page_ink`].
+pub(crate) fn ink_pixels(bgra: &[u8]) -> usize {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[..3].iter().any(|&c| c < VERIFY_INK_LEVEL))
+        .count()
+}
 
 #[cfg(test)]
 type StageHook<'a> = Box<dyn FnOnce(&Path) + 'a>;
@@ -476,13 +494,7 @@ fn verify_staged_pdf(
                 index + 1
             )));
         }
-        let ink = bitmap
-            .bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[..3].iter().any(|&c| c < VERIFY_INK_LEVEL))
-            .count();
+        let ink = ink_pixels(&bitmap.bgra);
         if check.require_ink_every_page && ink == 0 {
             return Err(OutputError::VerificationFailed(format!(
                 "page {} rendered with zero ink pixels",

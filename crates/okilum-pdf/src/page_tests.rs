@@ -104,7 +104,8 @@ fn merge_keeps_page_order_rotation_and_reports_dropped_structure() {
         merged.dropped,
         Dropped {
             outlines: true,
-            form: true
+            form: true,
+            ..Dropped::default()
         }
     );
     assert!(!catalog_has(&merged.bytes, b"Outlines"));
@@ -384,7 +385,7 @@ fn merging_300_pages_reports_progress_and_can_be_cancelled() {
         })
     );
 
-    // A flag set before the start stops before any engine work or progress.
+    // A flag set before the start stops before any progress is reported.
     let cancelled = AtomicBool::new(true);
     let mut reported = 0;
     let result = rotate(
@@ -414,12 +415,12 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
     )
     .unwrap();
     let target = OutputTarget::tagged_next_to(&source_path, "merged").unwrap();
-    let published = merged.write(&source_path, &target, None).unwrap();
+    let published = merged.write(&source_path, &target).unwrap();
     assert_eq!(published.path, folder.path().join("report (merged).pdf"));
     assert_eq!(published.pages, 6);
     assert_eq!(std::fs::read(&published.path).unwrap(), merged.bytes);
     // The new-file default never overwrites: the next one gets a suffix.
-    let again = merged.write(&source_path, &target, None).unwrap();
+    let again = merged.write(&source_path, &target).unwrap();
     assert_eq!(again.path, folder.path().join("report (merged) 2.pdf"));
     assert_eq!(
         std::fs::read(&source_path).unwrap(),
@@ -429,7 +430,7 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
 
     let first = extract(source.clone(), &[0, 1, 2], &mut none()).unwrap();
     let target = OutputTarget::tagged_next_to(&source_path, "pages 1-3").unwrap();
-    let published = first.write(&source_path, &target, None).unwrap();
+    let published = first.write(&source_path, &target).unwrap();
     assert_eq!(published.path, folder.path().join("report (pages 1-3).pdf"));
 
     // Negative control: the rotate expectation applied to the unrotated
@@ -468,9 +469,7 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
 
     // Replace in place: the verified rotation replaces the original and the
     // displaced original is kept as a backup.
-    let published = turned
-        .write(&source_path, &OutputTarget::Replace, Some(&source))
-        .unwrap();
+    let published = turned.write(&source_path, &OutputTarget::Replace).unwrap();
     assert_eq!(published.path, source_path);
     assert_eq!(
         lopdf_rotations(&std::fs::read(&source_path).unwrap()),
@@ -491,8 +490,302 @@ fn unrotated(output: &PageOpOutput) -> PageOpOutput {
             .map(|page| ExpectedPage {
                 text: page.text.clone(),
                 rotation: 0,
+                ink: page.ink,
             })
             .collect(),
         dropped: Dropped::default(),
+        source: output.source.clone(),
     }
+}
+
+// ---- r1 review regressions (#3406) ----
+
+/// Two pages under two intermediate `/Pages` nodes, plus `/Outlines`.
+/// Node B carries `/Rotate -90` and `/MediaBox [0 0 400 250]` for page 2,
+/// which has neither; with `inherit_resources`, B also carries page 2's
+/// `/Resources` (its font and a Form XObject that fills a blue rectangle).
+fn inherited(inherit_resources: bool) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let root = w.reserve();
+    let (a, b) = (w.reserve(), w.reserve());
+    let (p1, p2) = (w.reserve(), w.reserve());
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let form = w.stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 400 250]",
+        b"0.2 0.4 0.8 rg 20 60 200 120 re f",
+    );
+    let resources = format!("<< /Font << /F1 {helv} 0 R >> /XObject << /Fm1 {form} 0 R >> >>");
+    let c1 = w.stream("", b"BT /F1 24 Tf 0 0 0 rg 36 36 Td (Page 1) Tj ET");
+    let c2 = w.stream(
+        "",
+        b"q /Fm1 Do Q BT /F1 24 Tf 0 0 0 rg 36 200 Td (Page 2) Tj ET",
+    );
+    w.set(
+        p1,
+        format!("<< /Type /Page /Parent {a} 0 R /Resources {resources} /Contents {c1} 0 R >>"),
+    );
+    let own = if inherit_resources {
+        String::new()
+    } else {
+        format!("/Resources {resources}")
+    };
+    w.set(
+        p2,
+        format!("<< /Type /Page /Parent {b} 0 R {own} /Contents {c2} 0 R >>"),
+    );
+    w.set(
+        a,
+        format!("<< /Type /Pages /Parent {root} 0 R /Kids [{p1} 0 R] /Count 1 >>"),
+    );
+    let inherited_resources = if inherit_resources {
+        format!("/Resources {resources}")
+    } else {
+        String::new()
+    };
+    w.set(
+        b,
+        format!(
+            "<< /Type /Pages /Parent {root} 0 R /Kids [{p2} 0 R] /Count 1 /Rotate -90 \
+             /MediaBox [0 0 400 250] {inherited_resources} >>"
+        ),
+    );
+    w.set(
+        root,
+        format!("<< /Type /Pages /Kids [{a} 0 R {b} 0 R] /Count 2 /MediaBox [0 0 300 200] >>"),
+    );
+    let outlines = w.reserve();
+    let entry = w.add(format!(
+        "<< /Title (Start) /Parent {outlines} 0 R /Dest [{p1} 0 R /Fit] >>"
+    ));
+    w.set(
+        outlines,
+        format!("<< /Type /Outlines /First {entry} 0 R /Last {entry} 0 R /Count 1 >>"),
+    );
+    w.set(
+        catalog,
+        format!("<< /Type /Catalog /Pages {root} 0 R /Outlines {outlines} 0 R >>"),
+    );
+    w.finish(catalog)
+}
+
+fn pdfium_ink(bytes: &[u8], index: usize) -> usize {
+    let document = PdfDocument::open(bytes.to_vec(), None).unwrap();
+    let bitmap = document.render(index, 200).unwrap();
+    bitmap
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[..3].iter().any(|&c| c < 240))
+        .count()
+}
+
+fn page_size(bytes: &[u8], index: usize) -> PageSize {
+    PdfDocument::open(bytes.to_vec(), None).unwrap().sizes()[index]
+}
+
+/// Finding 1: a reorder keeps inherited `/Rotate`, page boxes and
+/// `/Resources`; it never publishes a blank or unrotated page.
+#[test]
+fn reorder_keeps_inherited_rotation_boxes_and_resources() {
+    for inherit_resources in [false, true] {
+        let source = inherited(inherit_resources);
+        assert_eq!(lopdf_rotations(&source), [0, 270]);
+        let source_ink = pdfium_ink(&source, 1);
+        assert!(source_ink > 1000, "fixture page 2 is inked: {source_ink}");
+
+        let reordered = reorder(source.clone(), &[1, 0], &mut none()).unwrap();
+        let case = format!("inherit_resources={inherit_resources}");
+        let read = pdfium_pages(&reordered.bytes);
+        assert_eq!(read[0], ("Page 2".to_string(), 270), "{case}");
+        assert_eq!(read[1], ("Page 1".to_string(), 0), "{case}");
+        assert_eq!(lopdf_rotations(&reordered.bytes), [270, 0], "{case}");
+        assert_eq!(
+            page_size(&reordered.bytes, 0),
+            page_size(&source, 1),
+            "{case}"
+        );
+        let ink = pdfium_ink(&reordered.bytes, 0);
+        assert!(
+            ink.abs_diff(source_ink) <= source_ink / 50,
+            "{case}: moved page ink {ink}, source {source_ink}"
+        );
+        fixture::assert_readable_everywhere(&reordered.bytes);
+        if inherit_resources {
+            // PDFium cannot copy inherited /Resources onto a moved page, so
+            // the reorder is assembled instead and says what that drops.
+            assert!(reordered.dropped.outlines, "{case}");
+        } else {
+            // In place: the catalog stays.
+            assert_eq!(reordered.dropped, Dropped::default(), "{case}");
+            assert!(catalog_has(&reordered.bytes, b"Outlines"), "{case}");
+        }
+        // The safe writer accepts it.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("inherited.pdf");
+        std::fs::write(&path, &source).unwrap();
+        let target = OutputTarget::tagged_next_to(&path, "reordered").unwrap();
+        reordered.write(&path, &target).unwrap();
+    }
+}
+
+/// Finding 1, verification side: a page that turned blank fails the S3
+/// check even when its text and rotation match.
+#[test]
+fn a_blank_page_fails_verification_against_an_inked_source() {
+    let source = inherited(false);
+    let reordered = reorder(source, &[1, 0], &mut none()).unwrap();
+    // Same text and rotation, but no Form XObject drawing.
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let root = w.reserve();
+    let (p1, p2) = (w.reserve(), w.reserve());
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let c1 = w.stream("", b"BT /F1 24 Tf 0 0 0 rg 36 200 Td (Page 2) Tj ET");
+    let c2 = w.stream("", b"BT /F1 24 Tf 0 0 0 rg 36 36 Td (Page 1) Tj ET");
+    for (page, content, extra) in [
+        (p1, c1, "/MediaBox [0 0 400 250] /Rotate 270"),
+        (p2, c2, "/MediaBox [0 0 300 200]"),
+    ] {
+        w.set(
+            page,
+            format!(
+                "<< /Type /Page /Parent {root} 0 R {extra} /Resources << /Font << /F1 {helv} 0 R >> >> \
+                 /Contents {content} 0 R >>"
+            ),
+        );
+    }
+    w.set(
+        root,
+        format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+    );
+    w.set(catalog, format!("<< /Type /Catalog /Pages {root} 0 R >>"));
+    let undrawn = w.finish(catalog);
+    let document = PdfDocument::open(undrawn, None).unwrap();
+    let error = verify_pages(&document, &reordered.pages).unwrap_err();
+    assert!(error.contains("page 1 renders"), "{error}");
+    // Control: the real output passes.
+    let document = PdfDocument::open(reordered.bytes.clone(), None).unwrap();
+    verify_pages(&document, &reordered.pages).unwrap();
+}
+
+/// Finding 2: a signed original is never replaced by a full rewrite; the
+/// loss is reported up front and a new file is still allowed.
+#[test]
+fn replacing_a_signed_original_is_refused_and_a_new_file_is_allowed() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("signed.pdf");
+    let signed = fixture::signed();
+    std::fs::write(&path, &signed).unwrap();
+    let turned = rotate(signed.clone(), &[0], Rotation::Clockwise90, &mut none()).unwrap();
+    assert!(turned.dropped.signatures);
+    let error = turned.write(&path, &OutputTarget::Replace).unwrap_err();
+    assert!(matches!(error, OutputError::SignedSource), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), signed, "original untouched");
+    let names: Vec<_> = std::fs::read_dir(folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["signed.pdf"], "nothing else written");
+    let target = OutputTarget::tagged_next_to(&path, "rotated").unwrap();
+    let copy = turned.write(&path, &target).unwrap();
+    assert_eq!(copy.path, folder.path().join("signed (rotated).pdf"));
+    // Assembled outputs report it too.
+    let merged = merge(vec![plain(1, 0.1), signed], &mut none()).unwrap();
+    assert!(merged.dropped.signatures);
+    // Control: an unsigned source reports nothing.
+    let plain_turn = rotate(plain(1, 0.1), &[0], Rotation::Clockwise90, &mut none()).unwrap();
+    assert!(!plain_turn.dropped.signatures);
+}
+
+/// Finding 3: a replacement is bound to the revision the operation read.
+#[test]
+fn replace_is_bound_to_the_source_revision_the_operation_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("doc.pdf");
+    let v1 = plain(1, 0.1);
+    std::fs::write(&path, &v1).unwrap();
+    let stale = rotate(v1, &[0], Rotation::Clockwise90, &mut none()).unwrap();
+    // A newer revision appears at the same path.
+    let v2 = plain(2, 0.6);
+    std::fs::write(&path, &v2).unwrap();
+    let error = stale.write(&path, &OutputTarget::Replace).unwrap_err();
+    assert!(matches!(error, OutputError::RevisionConflict), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), v2, "newer revision kept");
+    let names: Vec<_> = std::fs::read_dir(folder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["doc.pdf"], "no backup or staging left");
+    // An unrelated file is not a valid target either.
+    let other = folder.path().join("other.pdf");
+    let other_bytes = plain(3, 0.9);
+    std::fs::write(&other, &other_bytes).unwrap();
+    let error = stale.write(&other, &OutputTarget::Replace).unwrap_err();
+    assert!(matches!(error, OutputError::RevisionConflict), "{error}");
+    assert_eq!(std::fs::read(&other).unwrap(), other_bytes);
+    // Control: an operation on the current revision replaces it.
+    let fresh = rotate(v2, &[1], Rotation::Clockwise90, &mut none()).unwrap();
+    fresh.write(&path, &OutputTarget::Replace).unwrap();
+    assert_eq!(lopdf_rotations(&std::fs::read(&path).unwrap()), [0, 90]);
+}
+
+/// Page numbers (1-based) that the link annotations on 1-based page
+/// `page` point to, as lopdf reads their `/Dest`.
+fn link_targets(bytes: &[u8], page: u32) -> Vec<u32> {
+    let document = Document::load_mem(bytes).unwrap();
+    let pages = document.get_pages();
+    let number_of = |id| pages.iter().find(|(_, &p)| p == id).map(|(&n, _)| n);
+    let dict = document.get_dictionary(pages[&page]).unwrap();
+    let Ok(annots) = dict.get(b"Annots") else {
+        return Vec::new();
+    };
+    let annots = match annots {
+        Object::Reference(id) => document.get_object(*id).unwrap().as_array().unwrap(),
+        other => other.as_array().unwrap(),
+    };
+    annots
+        .iter()
+        .filter_map(|annot| {
+            let annot = match annot {
+                Object::Reference(id) => document.get_dictionary(*id).ok()?,
+                other => other.as_dict().ok()?,
+            };
+            if annot.get(b"Subtype").and_then(Object::as_name).ok() != Some(&b"Link"[..]) {
+                return None;
+            }
+            let dest = annot.get(b"Dest").ok()?.as_array().ok()?;
+            number_of(dest.first()?.as_reference().ok()?)
+        })
+        .collect()
+}
+
+/// Finding 4: merge and extract keep an internal link whose target page is
+/// in the output, remapped to the new page, and report any they lose.
+#[test]
+fn internal_links_follow_their_pages_or_are_reported() {
+    let source = fixture::structure();
+    assert_eq!(link_targets(&source, 1), [2]);
+
+    let merged = merge(vec![source.clone(), plain(2, 0.2)], &mut none()).unwrap();
+    assert_eq!(link_targets(&merged.bytes, 1), [2]);
+    assert_eq!(merged.dropped.internal_links, 0);
+
+    // Order swapped: the link on (output) page 2 leads to (output) page 1.
+    let swapped = extract(source.clone(), &[1, 0], &mut none()).unwrap();
+    assert_eq!(link_targets(&swapped.bytes, 2), [1]);
+    assert_eq!(swapped.dropped.internal_links, 0);
+
+    // The target page is not in the output: the loss is reported.
+    let alone = extract(source.clone(), &[0], &mut none()).unwrap();
+    assert_eq!(link_targets(&alone.bytes, 1), Vec::<u32>::new());
+    assert_eq!(alone.dropped.internal_links, 1);
+    let deleted = delete(source.clone(), &[1], &mut none()).unwrap();
+    assert_eq!(deleted.dropped.internal_links, 1);
+
+    // In place, links keep their targets.
+    let reordered = reorder(source, &[1, 0, 2, 3], &mut none()).unwrap();
+    assert_eq!(link_targets(&reordered.bytes, 2), [1]);
+    assert_eq!(reordered.dropped.internal_links, 0);
 }

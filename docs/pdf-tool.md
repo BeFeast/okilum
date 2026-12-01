@@ -205,8 +205,18 @@ What each operation keeps:
 
 | Operation | How | Kept | Not kept |
 |---|---|---|---|
-| `merge`, `extract`, `split` | New document, `FPDF_ImportPagesByIndex` | Page content, `/Rotate`, annotations and links | Outlines and the `/AcroForm` (S1 spike 1). Imported widgets keep their appearance but are no longer fillable fields. `PageOpOutput::dropped` reports which of the two a source had |
-| `reorder`, `rotate`, `delete` | The source document edited and saved in full (`FPDF_MovePages`, `FPDFPage_SetRotation`, `FPDFPage_Delete`) | The whole catalog: outlines, forms, metadata | After `delete`, outline entries and fields that pointed at removed pages stay and lead nowhere |
+| `merge`, `extract`, `split` | New document, `FPDF_ImportPagesByIndex` | Page content, inherited `/Resources`, page boxes and `/Rotate`, annotations, and links. An internal link (a `/Dest` or GoTo to another page) keeps its target when that page is in the same 32-page import call: link targets are imported first, then the chunk is moved into order | Outlines and the `/AcroForm` (S1 spike 1). Imported widgets keep their appearance but are no longer fillable fields. Internal links whose target is not in the output, lies in another import call, or forms a cycle with the linking page lose their destination: PDFium maps pages per call and drops references to pages it has not mapped yet, and its public API cannot set a link destination afterwards. `PageOpOutput::dropped` reports outlines, forms, signatures and the number of such links |
+| `reorder`, `rotate`, `delete` | The source document edited and saved in full (`FPDF_MovePages`, `FPDFPage_SetRotation`, `FPDFPage_Delete`) | The whole catalog: outlines, forms, metadata. Internal links | After `delete`, outline entries, fields and links that pointed at removed pages stay and lead nowhere (`dropped.internal_links` counts the links). A full rewrite invalidates digital signatures (`dropped.signatures`) |
+
+`reorder` and inherited attributes: `FPDF_MovePages` re-parents every moved
+page in the page tree, so a page would lose the `/Rotate`, `/MediaBox`,
+`/CropBox` or `/Resources` it inherits from an intermediate `/Pages` node,
+or pick up another node's. Before the move, every page gets its effective
+`/Rotate`, `/MediaBox` and `/CropBox` as its own entries. PDFium has no API
+to copy an inherited `/Resources`; the saved result is therefore reopened and
+every page's ink compared with its source page, and on a mismatch the reorder
+is rebuilt as an assembled output (import copies all four inherited
+attributes). That fallback reports what it drops, like `merge`.
 
 Rules:
 
@@ -221,13 +231,26 @@ Rules:
 - **Progress and cancel.** `OpControl` carries an optional progress callback
   (pages done of the total, on the calling thread) and a cancel flag. Both
   are checked between engine jobs of at most `IMPORT_CHUNK_PAGES` (32)
-  pages, so viewer renders interleave on the PDFium thread. A cancelled
-  operation returns `Cancelled` and produces nothing.
-- **Verified publish.** `PageOpOutput::pages` records the text and `/Rotate`
-  of every output page, read from its source page. `PageOpOutput::write`
-  publishes through `write_output` (S2) with `output_check()`: the staged file
-  must have that page count, and every page that text and rotation, before it
-  appears. Suggested names: `OutputTarget::tagged_next_to(source, "merged")`
+  pages, so viewer renders interleave on the PDFium thread, and once more
+  after serialization. A cancelled operation returns `Cancelled` and produces
+  nothing.
+- **Verified publish.** `PageOpOutput::pages` records the text, `/Rotate`
+  and ink of every output page, read from its source page; the ink is
+  rendered from a second, read-only copy of the source as the output will show
+  it (rotation included), so rendering never changes what is saved.
+  `PageOpOutput::write` publishes through `write_output` (S2) with
+  `output_check()`: the staged file must have that page count, and every page
+  that text, rotation and ink (within 2%), before it appears. A page that
+  turns blank fails even when its text and rotation match.
+- **Replace is bound to the source revision.** `PageOpOutput::write` takes
+  no expected bytes: `OutputTarget::Replace` uses the bytes the operation
+  read (the first source of a merge). A file that changed since, or another
+  file, is `OutputError::RevisionConflict` and nothing is written.
+- **Signed sources are not replaced.** A source with a digital signature
+  (`FPDF_GetSignatureCount`) sets `dropped.signatures`, so the loss is known
+  before an output is chosen. `OutputTarget::Replace` of such an output is
+  `OutputError::SignedSource`; a new file is still written. Incremental
+  signing-safe edits are a later slice (design 4.1). Suggested names: `OutputTarget::tagged_next_to(source, "merged")`
   gives `<name> (merged).pdf`, `"pages 1-3"` gives `<name> (pages 1-3).pdf`.
 
 Tests (`crates/okilum-pdf/src/page_tests.rs`) run on the S1 fixtures. They
@@ -236,7 +259,14 @@ output through the independent-reader check. Negative controls:
 
 - a rotate expectation applied to the unrotated file fails verification;
 - a swapped page order fails on the text;
-- neither publishes a file.
+- a page without its drawing fails on the ink;
+- none of them publishes a file.
+
+Review regressions (#3406 r1), each failing on `f8f95181b`: a reorder of a
+page that inherits `/Rotate -90`, a media box and (in a second case) its
+`/Resources` from an intermediate node; `Replace` of a rotated signed
+fixture; `Replace` after a newer revision appeared, or of an unrelated file;
+a merge, and a swapped extract, of the structure fixture's page 1 → 2 link.
 
 Observed on Linux, 2026-12-01: merging two 150-page files took 18 ms in a
 debug build, with 11 progress events. The output was 97,770 bytes from
@@ -262,7 +292,8 @@ implementation:
   Occupied names — including symlinks and dangling symlinks, and a name a
   racing creator takes between the check and the publication — advance to
   `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
-- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
+- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` (page
+  operations pass the bytes they read, see S3) and
   reuses the reader save contract: refuses symlinks, dangling symlinks and hard
   links (`nlink != 1`), stages and `fsync`s `.okilum-save-*` in the same folder
   preserving permissions/DACL, verifies the staged file on disk, and publishes
