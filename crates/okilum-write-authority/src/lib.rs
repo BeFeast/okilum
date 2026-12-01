@@ -710,6 +710,12 @@ impl Authority {
         Self::rebind_in(&account_directory()?, root)
     }
     fn rebind_in(account: &Path, root: &Path) -> Result<Self> {
+        Self::rebind_checked(account, root, None)
+    }
+    /// With `created`, re-register only the folder whose identity the create
+    /// step read from its own handle; any other folder at the path (a
+    /// replacement made after the create) is refused as [`RootReplaced`].
+    fn rebind_checked(account: &Path, root: &Path, created: Option<&Identity>) -> Result<Self> {
         // Check before open_in: a symlinked path must not even register its target.
         plain_folder(root)?;
         let bound = match Self::open_in(account, root) {
@@ -761,6 +767,9 @@ impl Authority {
             .ancestors()
             .map(identity)
             .collect::<Result<Vec<_>>>()?;
+        if created.is_some_and(|created| *created != ancestors[0]) {
+            return Err(RootReplaced { root: bound }.into());
+        }
         for entry in fs::read_dir(&old.account)? {
             let p = entry?.path();
             if p == old.binding_path || p.extension().is_none_or(|e| e != "json") {
@@ -1265,23 +1274,83 @@ impl WriterLease {
         }
     }
 }
-/// Folders that a create step itself made, as reported by the call that made
-/// each one. Record a folder only after a non-recursive create returned
-/// success; a folder found already present is never recorded.
+/// Identity of a folder read from an open handle of that folder, so it names
+/// the folder object itself rather than whatever is at its path later.
+#[derive(Clone, Debug)]
+pub struct FolderIdentity(Identity);
+impl FolderIdentity {
+    /// Read from `folder`, a handle opened on the folder without following
+    /// links (Unix: `O_DIRECTORY | O_NOFOLLOW`; Windows: backup semantics and
+    /// open-reparse-point).
+    pub fn from_file(folder: &File) -> Result<Self> {
+        identity_from_file(folder).map(Self)
+    }
+}
+fn identity_from_file(file: &File) -> Result<Identity> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        filesystem_identity::from_file(file)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Identity(
+            meta.dev(),
+            meta.ino(),
+            meta.created()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|time| u64::try_from(time.as_nanos()).ok()),
+        ))
+    }
+}
+fn open_folder(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Folders that a create step itself made, each with the identity read from
+/// a handle of the folder that create made. Record a folder only after a
+/// non-recursive create returned success; a folder found already present is
+/// never recorded. The identity, not the path, decides re-registration: a
+/// folder put at the same path after the create is not the one recorded.
 #[derive(Default)]
-pub struct CreatedFolders(Vec<PathBuf>);
+pub struct CreatedFolders(Vec<(PathBuf, Identity)>);
 impl CreatedFolders {
-    /// Record `path` as made by this create step. Call it only after the
-    /// create of that exact folder succeeded.
-    pub fn record(&mut self, path: &Path) {
-        self.0.push(path.to_owned());
+    /// Record `path` as made by this create step, with `identity` read from
+    /// a handle of that folder. Call it only after the create of that exact
+    /// folder succeeded.
+    pub fn record(&mut self, path: &Path, identity: FolderIdentity) {
+        self.0.push((path.to_owned(), identity.0));
     }
     /// Create one missing level with `fs::create_dir` and record it when that
-    /// call succeeded. Returns false when the folder already existed.
+    /// call succeeded. Returns false when the folder already existed. The
+    /// identity is read right after the create; when it cannot be read the
+    /// folder is not recorded, so it is never re-registered automatically.
     pub fn create_dir(&mut self, path: &Path) -> std::io::Result<bool> {
         match fs::create_dir(path) {
             Ok(()) => {
-                self.record(path);
+                if let Ok(identity) = open_folder(path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|folder| FolderIdentity::from_file(&folder))
+                {
+                    self.record(path, identity);
+                }
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -1301,15 +1370,17 @@ impl CreatedFolders {
         }
         Ok(())
     }
-    fn made(&self, root: &Path) -> bool {
-        self.0.iter().any(|path| {
-            path == root
+    /// The identity this step recorded for the folder at `root`, if it made one.
+    fn made(&self, root: &Path) -> Option<&Identity> {
+        self.0.iter().find_map(|(path, identity)| {
+            let same = path == root
                 || match (path.parent(), path.file_name()) {
                     (Some(parent), Some(name)) => parent
                         .canonicalize()
                         .is_ok_and(|parent| parent.join(name) == root),
                     _ => false,
-                }
+                };
+            same.then_some(identity)
         })
     }
 }
@@ -1320,8 +1391,11 @@ impl CreatedFolders {
 ///
 /// The decision follows the result of the app's own create call: `create`
 /// records each folder whose non-recursive create succeeded in
-/// [`CreatedFolders`], and only a scope that an entered lease on this thread
-/// admitted as absent and whose folder was recorded is re-registered. A folder
+/// [`CreatedFolders`] with the identity read from that folder's own handle,
+/// and only a scope that an entered lease on this thread admitted as absent,
+/// whose folder was recorded and is still at its path, is re-registered. A
+/// folder that replaced the created one at the same path, even before the
+/// first identity read here, keeps the old record and asks for Retry. A folder
 /// that already existed when the create ran (`AlreadyExists`), including one
 /// another program made between an earlier check and the create, keeps its old
 /// record and the next request reports `RootReplaced`. Retry's checks still
@@ -1347,10 +1421,10 @@ pub fn create_folders_in_operation<T>(
     let mut made = CreatedFolders::default();
     let created = create(&mut made)?;
     for scope in absent {
-        if !made.made(scope.root()) {
+        let Some(created) = made.made(scope.root()) else {
             continue;
-        }
-        if let Err(error) = Authority::rebind_in(&scope.account, scope.root()) {
+        };
+        if let Err(error) = Authority::rebind_checked(&scope.account, scope.root(), Some(created)) {
             eprintln!(
                 "okilum: re-created folder keeps its earlier writer record; Retry required: {error:#}"
             );
@@ -2138,6 +2212,36 @@ mod promoted_scope_tests {
                 fs::create_dir(quick.root()).unwrap();
                 assert!(!made.create_dir(quick.root())?);
                 fs::write(quick.root().join("note.md"), "created")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(lease);
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    #[test]
+    fn folder_replaced_after_the_create_is_not_adopted() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|made| {
+                // The app's own create succeeds. Sync then replaces that
+                // folder at the same path before the re-register step reads
+                // anything; the create handles are already closed.
+                assert!(made.create_dir(quick.root())?);
+                fs::rename(quick.root(), temp.path().join("created-child"))?;
+                fs::create_dir(quick.root())?;
+                fs::write(quick.root().join("note.md"), "same base")?;
                 Ok(())
             })
             .unwrap();

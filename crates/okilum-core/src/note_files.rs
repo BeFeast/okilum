@@ -249,12 +249,31 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     // A deleted registered folder this create brings back is re-registered;
     // one that reappeared outside the app still asks for Retry (#3272).
     okilum_write_authority::create_folders_in_operation(|made| {
-        make_folders(root, relative, exclusive_last, made)
+        make_folders(root, relative, exclusive_last, made)?;
+        #[cfg(test)]
+        AFTER_MAKE_FOLDERS.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        Ok(())
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs after the create step made its folders and closed their handles,
+    /// before any re-register step reads them (#3272).
+    static AFTER_MAKE_FOLDERS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Each level is created non-recursively; only a level whose own create call
-/// succeeded is recorded in `made` (#3272).
+/// succeeded is recorded in `made`, with the identity read from a handle of
+/// the folder that call made (#3272). Windows reads it from the prepared
+/// folder before its no-replace publication; Unix from the descriptor opened
+/// on the parent descriptor right after `mkdirat`. When the identity cannot be
+/// read the folder is not recorded, so it is never re-registered on its own.
 fn make_folders(
     root: &Path,
     relative: &Path,
@@ -273,8 +292,9 @@ fn make_folders(
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    folder.create_directory(part.as_os_str())?;
-                    made.record(&path);
+                    if let Some(identity) = folder.create_directory_identified(part.as_os_str())? {
+                        made.record(&path, identity);
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -284,32 +304,45 @@ fn make_folders(
     }
     #[cfg(unix)]
     {
-        let mut folder = open(
+        let mut folder = std::fs::File::from(open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )?;
+        )?);
         let parts: Vec<_> = relative.components().collect();
         let mut path = root.to_path_buf();
         for (index, part) in parts.iter().enumerate() {
             path.push(part.as_os_str());
-            match rustix::fs::mkdirat(&folder, part.as_os_str(), Mode::from_bits_truncate(0o755)) {
+            let created = match rustix::fs::mkdirat(
+                &folder,
+                part.as_os_str(),
+                Mode::from_bits_truncate(0o755),
+            ) {
                 Ok(()) => {
                     rustix::fs::fsync(&folder)?;
-                    made.record(&path);
+                    true
                 }
-                Err(rustix::io::Errno::EXIST) if !exclusive_last || index + 1 != parts.len() => {}
+                Err(rustix::io::Errno::EXIST) if !exclusive_last || index + 1 != parts.len() => {
+                    false
+                }
                 Err(error) => {
                     return Err(error).context("Cannot create folder: the name may already exist")
                 }
+            };
+            folder = std::fs::File::from(
+                openat(
+                    &folder,
+                    part.as_os_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .context("Choose a real folder, not a symbolic link")?,
+            );
+            if created {
+                if let Ok(identity) = okilum_write_authority::FolderIdentity::from_file(&folder) {
+                    made.record(&path, identity);
+                }
             }
-            folder = openat(
-                &folder,
-                part.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .context("Choose a real folder, not a symbolic link")?;
         }
         Ok(())
     }
@@ -397,6 +430,52 @@ mod tests {
     fn nested_archive(root: &Path) {
         std::fs::create_dir_all(root.join("Archive vault/Notes")).unwrap();
         std::fs::write(root.join("Archive vault/.brain-read-only"), "").unwrap();
+    }
+
+    #[test]
+    fn new_folder_replaced_after_its_create_still_requires_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&root).unwrap();
+        std::fs::rename(&child, temp.path().join("deleted-child")).unwrap();
+        let (swapped, replaced) = (child.clone(), temp.path().join("created-child"));
+        AFTER_MAKE_FOLDERS.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                // Sync replaces the folder New Folder just made.
+                std::fs::rename(&swapped, &replaced).unwrap();
+                std::fs::create_dir(&swapped).unwrap();
+            })))
+        });
+        create_folders(&root, Path::new("child"), true).unwrap();
+        assert!(temp.path().join("created-child").is_dir());
+        let error = create(&root, Path::new("child/new.md")).unwrap_err();
+        assert_eq!(
+            okilum_write_authority::replaced_root(&error),
+            Some(child.canonicalize().unwrap()),
+            "{error:#}"
+        );
+        assert!(!child.join("new.md").exists());
+        okilum_write_authority::Authority::rebind_replaced_root(&child).unwrap();
+        create(&root, Path::new("child/new.md")).unwrap();
+        assert!(child.join("new.md").is_file());
+    }
+
+    #[test]
+    fn new_folder_made_by_the_app_is_still_re_registered() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&root).unwrap();
+        std::fs::rename(&child, temp.path().join("deleted-child")).unwrap();
+        create_folders(&root, Path::new("child/inner"), false).unwrap();
+        create(&root, Path::new("child/inner/new.md")).unwrap();
+        create(&root, Path::new("child/new.md")).unwrap();
+        assert!(child.join("new.md").is_file());
     }
 
     #[test]
