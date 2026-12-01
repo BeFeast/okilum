@@ -1186,7 +1186,7 @@ fn merged_case_aliases_across_peers_stop_preview_naming_every_spelling() {
 
 /// #3386 case 2: default APFS treats NFC and NFD spellings as one name.
 #[test]
-fn nfc_and_nfd_spellings_stop_preview_and_normalize_conflict_reservations() {
+fn nfc_and_nfd_spellings_stop_preview() {
     let nfc = "caf\u{e9}.md";
     let nfd = "cafe\u{301}.md";
     assert_eq!(
@@ -1204,7 +1204,10 @@ fn nfc_and_nfd_spellings_stop_preview_and_normalize_conflict_reservations() {
         ),
         Err(collision(&[&["e\u{301}te\u{301}/", "\u{c9}t\u{e9}/"]])),
     );
-    // Review r2 finding 3: a hand-made NFD copy name reserves the NFC suffix.
+}
+
+#[test]
+fn nfd_conflict_copy_name_reserves_nfc_suffix() {
     let path = "\u{e9}.md";
     let reserved = "e\u{301}.okilum-first-sync-conflict-1.md";
     let plan = Plan::preview(
@@ -1284,5 +1287,19 @@ fn conflict_copy_paths_are_slash_keys_with_the_platform_stem_split() {
                 .unwrap_or_default()
         );
         assert!(actual.ends_with(&expected), "{actual} vs {expected}");
+    }
+}
+
+#[test]
+fn hfs_ignorable_spellings_stop_preview() {
+    for ignored in ['\u{200d}', '\u{202e}', '\u{206a}', '\u{feff}'] {
+        let spelling = format!("za{ignored}b.md");
+        assert_eq!(
+            Plan::preview(
+                snapshot("linux", &[("00-first.md", b"new"), (&spelling, b"local")]),
+                snapshot("hfs", &[("zab.md", b"remote")]),
+            ),
+            Err(collision(&[&["zab.md", &spelling]])),
+        );
     }
 }

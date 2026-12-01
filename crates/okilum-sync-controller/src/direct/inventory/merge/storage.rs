@@ -701,3 +701,134 @@ fn read_retained(root: &tree::Root, path: &str, retained: &str) -> Result<Vec<u8
 fn read_retained(root: &tree::Root, path: &str, retained: &str) -> Result<Vec<u8>> {
     windows::read_retained(root, path, retained)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture_header(peer: Uuid) -> Result<Header> {
+        Ok(serde_json::from_value(json!({
+            "auth":"fixture", "id":Uuid::new_v4(), "revision":"fixture", "manifest":"fixture", "files":3, "bytes":20,
+            "binding": {"pair":peer,"owner":"source","reader":"destination","vault":"fixture","remote":true,
+                "root_binding":"fixture","device":"fixture","certificate":"fixture","config":"fixture",
+                "generation":Uuid::new_v4(),"started":"fixture","policy":"fixture"}
+        }))?)
+    }
+    fn interrupted_legacy_merge(root: &Path) -> Result<(Store, BTreeMap<String, Vec<u8>>)> {
+        let here = merge_preview::Snapshot {
+            scope: "here".into(),
+            revision: "here-revision".into(),
+            files: BTreeMap::from([("Docs/a.md".into(), b"destination".to_vec())]),
+        };
+        let there = merge_preview::Snapshot {
+            scope: "there".into(),
+            revision: "there-revision".into(),
+            files: BTreeMap::from([
+                ("00-first.md".into(), b"already published".to_vec()),
+                ("docs/b.md".into(), b"source".to_vec()),
+            ]),
+        };
+        let vault = root.join("vault");
+        std::fs::create_dir_all(vault.join("Docs"))?;
+        for (name, bytes) in &here.files {
+            std::fs::write(vault.join(name), bytes)?;
+        }
+        let vault = vault.canonicalize()?;
+        let state = root.join("operations");
+        private::directory(&state)?;
+        let peer = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let header = fixture_header(peer)?;
+        let authority = okilum_write_authority::Authority::for_root(&vault)?;
+        let observed = Tree::collect(&tree::open_root(&vault)?, &vault, true)?;
+        assert_eq!(observed.files, here.files);
+        let revision = digest(&(&observed.stamps, manifest(&observed)))?;
+        let mut here = here;
+        here.revision = revision.clone();
+        // The pre-portability planner took the union of these disjoint spellings.
+        let merged: BTreeMap<_, _> = here
+            .files
+            .iter()
+            .chain(&there.files)
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        let metadata = Metadata {
+            operation,
+            peer,
+            remote: header.clone(),
+            created: 1,
+            here: Image::from_snapshot(&here),
+            there: Image::from_snapshot(&there),
+            merged: Image::from_snapshot(&merge_preview::Snapshot {
+                scope: "merged".into(),
+                revision: "merged".into(),
+                files: merged.clone(),
+            })
+            .files,
+        };
+        let bytes = metadata.encoded()?;
+        let root_identity = crate::direct::existing::VaultRoot::open(&vault)?;
+        let source = ExistingVault {
+            daemon: crate::daemon::DaemonIdentity {
+                config_file: root.join("unused-config.xml"),
+                device_id: "fixture".into(),
+                certificate_hash: "fixture".into(),
+            },
+            version: crate::daemon::CLIENT_VERSION.into(),
+            folder_id: "fixture".into(),
+            path: vault,
+            label: "Fixture".into(),
+            paused: false,
+            folder_type: "sendreceive".into(),
+            peers: vec![],
+            root_identity: Some(root_identity.identity()?),
+            stable_root_identity: Some(root_identity.stable_identity()?),
+        };
+        let mut store = Store::create(
+            &state,
+            Binding {
+                schema: 1,
+                operation,
+                peer,
+                source,
+                authority: authority.durable_binding()?,
+                remote_side: false,
+                revision,
+                metadata_hash: wire::fingerprint(&bytes),
+                metadata_size: bytes.len(),
+                preview: header.clone(),
+                own_inventory: header,
+                phase: Phase::Staging,
+            },
+        )?;
+        store.put(None, &bytes)?;
+        for bytes in here.files.values().chain(there.files.values()) {
+            store.put(Some(&wire::fingerprint(bytes)), bytes)?;
+        }
+        std::fs::write(
+            store.binding.source.path.join("00-first.md"),
+            &merged["00-first.md"],
+        )?;
+        store.binding.phase = Phase::Publishing;
+        store.save()?;
+        Ok((Store::open(&state, operation)?, merged))
+    }
+
+    #[test]
+    fn interrupted_legacy_alias_merge_recovers_exact_union() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut store, merged) = interrupted_legacy_merge(root.path())?;
+        let vault = store.binding.source.path.clone();
+        assert_eq!(store.binding.phase, Phase::Publishing);
+        assert!(vault.join("00-first.md").is_file());
+        assert!(!vault.join("docs").exists());
+        store.publish(|| Ok(()))?;
+        assert_eq!(store.binding.phase, Phase::Published);
+        assert_eq!(
+            Tree::collect(&tree::open_root(&vault)?, &vault, true)?.files,
+            merged
+        );
+        store.verify_published()
+    }
+}
