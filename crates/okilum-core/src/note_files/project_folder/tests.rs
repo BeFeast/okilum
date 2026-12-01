@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::Cell;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 const INDEX: &[u8] = b"# Index\n";
