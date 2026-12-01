@@ -1,7 +1,7 @@
 # A T3 project without a folder in the vault gets one with one click (#3400):
 # the folder goes where @Schema/layout.yaml puts project state, T3 tracks it
 # (and only that changes), «No vault» goes and the vault blocks appear. Undo
-# takes both back. A folder that already exists is linked, never written.
+# takes both back; the folder goes to Trash, never deleted. A folder that already exists is linked, never written.
 note: '# Workspace entry'
 appearance: light
 features:
@@ -71,7 +71,8 @@ steps:
   - id: undo
     click: [1298, 705]
     wait: 2
-    text_order: [Harbor Tools, No vault, Create project folder]
+    region: [0, 38, 1366, 740]
+    text_order: [Harbor Tools, No vault, Create project folder, Moved state/dev/harbor-tools to Trash]
     t3_tracked:
       project: harbor
       paths: [/fixture/harbor-docs]
