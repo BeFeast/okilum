@@ -361,6 +361,12 @@ impl VaultWatcher {
             if matches!(ev.kind, EventKind::Access(_)) {
                 continue;
             }
+            // A typed removal (including a polling diff) can describe the
+            // retired spelling of a case-only rename. An untyped Windows
+            // removal can also be a notification for a replaced file.
+            let removing = matches!(ev.kind, EventKind::Remove(_))
+                && !(cfg!(windows)
+                    && matches!(ev.kind, EventKind::Remove(notify::event::RemoveKind::Any)));
             for p in &ev.paths {
                 let Some(relative) = p.strip_prefix(&self.root).ok() else {
                     continue;
@@ -487,10 +493,7 @@ impl VaultWatcher {
                     continue;
                 };
                 relevant = true;
-                // Existence on disk is the truth, not the event kind: a
-                // rename delivers Remove for the old name and Create for the
-                // new, and an editor's atomic save can look like either.
-                if !p.is_file() {
+                if removing || !p.is_file() {
                     self.pending.changed.remove(&rel);
                     self.pending.removed.insert(rel);
                 } else {
