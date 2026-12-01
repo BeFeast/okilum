@@ -74,9 +74,10 @@ slot probes it again first (no verdict without it). The namespace controls
 phase `Verify PID-namespace isolation controls`; pre-merge and `base` exclude
 that module from their discovery by name (`OKILUM_UNITTEST_EXCLUDE`), and any
 other discovery skips it. Outside the pool the test runs as before. Managed admission keeps its unchanged 600 s deadline
-per process set: `crash`, `remaining-0` and `remaining-1` each check the full
-compiled inventory and run on their own shard, so no part waits behind
-another (`OKILUM_ADMISSION_PART`; default `all`). The two Rust shards use the
+per process set: `crash`, `remaining-1` and `remaining-0` each check the full
+compiled inventory and run as three required steps in hosted `linux` (#3391)
+and on three shards in `linux-pool`, so no part waits behind
+the full set (`OKILUM_ADMISSION_PART`; default `all`). The two Rust shards use the
 same `linux-rust-tests.sh` parts as the daily hosted matrix (#3198): `rust-a`
 runs `checks`, `rust-b` runs `workspace` (`OKILUM_LINUX_RUST_PART`). `pool-dispatch.sh
 linux-single` runs every phase in one slot. Windows and

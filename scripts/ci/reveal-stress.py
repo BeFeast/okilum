@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeat the actual shell reveal test, with an independent process deadline."""
+"""Repeat the Linux reveal test, with an independent process deadline."""
 import argparse
 import json
 from pathlib import Path
@@ -16,8 +16,8 @@ def main():
     parser.add_argument('--runs', type=int, default=20)
     args = parser.parse_args()
     assert args.runs >= 20
-    build = subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell',
-                            '--bin', 'okilum', '--no-run', '--message-format=json'],
+    build = subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell-platform',
+                            '--lib', '--no-run', '--message-format=json'],
                            check=True, stdout=subprocess.PIPE, text=True)
     binaries = [message['executable'] for line in build.stdout.splitlines()
                 if (message := json.loads(line)).get('reason') == 'compiler-artifact'
