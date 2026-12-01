@@ -102,7 +102,9 @@ def verdict(info, sha, benchmark=False, publication_controls=False, macos_sync=F
                 "Verify agent helper controls", "Stress private reveal bus (20 runs)",
                 "Run CI, releases and updater Python suites", "Verify per-user AppImage runtime",
                 "Verify pinned Sync fixture lifecycle, source sharing and remote inspection",
-                "Verify managed launch and configuration admission",
+                "Verify managed launch and configuration admission (crash)",
+                "Verify managed launch and configuration admission (remaining-1)",
+                "Verify managed launch and configuration admission (remaining-0)",
                 "Verify real disk-full Sync transfer and first merge",
                 "Reject and reap surviving agent fixture daemons"}
     if not benchmark:
