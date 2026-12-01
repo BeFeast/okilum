@@ -246,6 +246,42 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     crate::vault_mutation::validate_directories(root, relative, true)?;
     let _scope = okilum_write_authority::operation(root)?;
     let _admission = okilum_write_authority::operation_for_directory(&root.join(relative))?;
+    // A deleted registered folder this create brings back is re-registered;
+    // one that reappeared outside the app still asks for Retry (#3272).
+    okilum_write_authority::create_folders_in_operation(|made| {
+        make_folders(root, relative, exclusive_last, made)?;
+        #[cfg(test)]
+        AFTER_MAKE_FOLDERS.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after the create step made its folders and closed their handles,
+    /// before any re-register step reads them (#3272).
+    static AFTER_MAKE_FOLDERS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_FOLDER_IDENTITY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Each level is created non-recursively; only a level whose own create call
+/// succeeded is recorded in `made`, with the identity read from a handle of
+/// the folder that call made (#3272). Read the identity from the prepared
+/// folder before no-replace publication. If the identity cannot be read or
+/// exclusive rename is unsupported, keep the old binding for Retry.
+fn make_folders(
+    root: &Path,
+    relative: &Path,
+    exclusive_last: bool,
+    made: &mut okilum_write_authority::CreatedFolders,
+) -> Result<()> {
     #[cfg(windows)]
     {
         let mut folder = crate::windows_files::Directory::open(root)?;
@@ -258,7 +294,9 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    folder.create_directory(part.as_os_str())?
+                    if let Some(identity) = folder.create_directory_identified(part.as_os_str())? {
+                        made.record(&path, identity);
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -268,32 +306,84 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     }
     #[cfg(unix)]
     {
-        let mut folder = open(
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let parts: Vec<_> = relative.components().collect();
-        for (index, part) in parts.iter().enumerate() {
-            match rustix::fs::mkdirat(&folder, part.as_os_str(), Mode::from_bits_truncate(0o755)) {
-                Ok(()) => {
-                    rustix::fs::fsync(&folder)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut folder = open(root, flags, Mode::empty())?;
+        let mut parts = relative.components().peekable();
+        let mut path = root.to_path_buf();
+        while let Some(part) = parts.next() {
+            let name = part.as_os_str();
+            path.push(name);
+            let exclusive = exclusive_last && parts.peek().is_none();
+            let open_child = || openat(&folder, name, flags, Mode::empty());
+            folder = match open_child() {
+                Ok(_) if exclusive => bail!("The destination already exists"),
+                Err(rustix::io::Errno::NOENT) => {
+                    match create_unix_directory(&folder, name, flags) {
+                        Ok(Some(identity)) => made.record(&path, identity),
+                        Ok(None) => {}
+                        Err(rustix::io::Errno::EXIST) if !exclusive => {}
+                        Err(error) => {
+                            return Err(error)
+                                .context("Cannot create folder: the name may already exist");
+                        }
+                    }
+                    open_child()
                 }
-                Err(rustix::io::Errno::EXIST) if !exclusive_last || index + 1 != parts.len() => {}
-                Err(error) => {
-                    return Err(error).context("Cannot create folder: the name may already exist")
-                }
+                existing => existing,
             }
-            folder = openat(
-                &folder,
-                part.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
             .context("Choose a real folder, not a symbolic link")?;
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn create_unix_directory(
+    parent: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    flags: OFlags,
+) -> rustix::io::Result<Option<okilum_write_authority::FolderIdentity>> {
+    use rustix::fs::{fsync, mkdirat, unlinkat, AtFlags, RenameFlags};
+
+    let staging = format!(".okilum-create-{}", uuid::Uuid::new_v4());
+    let staging = std::ffi::OsStr::new(&staging);
+    let mode = Mode::from_bits_truncate(0o755);
+    mkdirat(parent, staging, mode)?;
+    #[cfg(test)]
+    BEFORE_FOLDER_IDENTITY.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+    let staged = openat(parent, staging, flags, Mode::empty())
+        .ok()
+        .map(File::from);
+    let identity = staged
+        .as_ref()
+        .and_then(|folder| okilum_write_authority::FolderIdentity::from_file(folder).ok());
+    // Never derive a creation identity from the published name. A sync client
+    // can replace it with another real directory as soon as it appears.
+    let identity = match crate::unix_publish::flagged_rename(
+        parent,
+        staging,
+        parent,
+        name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => identity,
+        Err(error) => {
+            unlinkat(parent, staging, AtFlags::REMOVEDIR)?;
+            if !crate::unix_publish::unsupported(error) {
+                return Err(error);
+            }
+            // mkdirat itself is exclusive. Without exclusive rename there is
+            // no reliable identity to record, so leave rebind to Retry.
+            mkdirat(parent, name, mode)?;
+            None
+        }
+    };
+    fsync(parent)?;
+    Ok(identity)
 }
 
 /// Create-only publication with an explicit vault template and draft protection.
@@ -369,6 +459,106 @@ pub fn body_start(source: &str) -> usize {
         skip_blank(&mut lines, &mut at);
     }
     at.min(source.len())
+}
+
+#[cfg(test)]
+mod folder_creation_tests {
+    use super::*;
+
+    #[test]
+    fn new_folder_replaced_after_its_create_still_requires_retry() {
+        let (temp, root, child) = deleted_promoted_child();
+        let (swapped, replaced) = (child.clone(), temp.path().join("created-child"));
+        AFTER_MAKE_FOLDERS.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                // Sync replaces the folder New Folder just made.
+                std::fs::rename(&swapped, &replaced).unwrap();
+                std::fs::create_dir(&swapped).unwrap();
+            })))
+        });
+        create_folders(&root, Path::new("child"), true).unwrap();
+        assert!(temp.path().join("created-child").is_dir());
+        assert_retry_required(&root, &child);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_folder_replaced_before_identity_capture_still_requires_retry() {
+        let (temp, root, child) = deleted_promoted_child();
+
+        let replacement = temp.path().join("sync-replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        let destination = child.clone();
+        let displaced = temp.path().join("displaced");
+        BEFORE_FOLDER_IDENTITY.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                if destination.exists() {
+                    std::fs::rename(&destination, displaced).unwrap();
+                }
+                std::fs::rename(replacement, destination).unwrap();
+            })));
+        });
+        create_folders(&root, Path::new("child"), false).unwrap();
+        assert!(child.is_dir());
+        assert_retry_required(&root, &child);
+        assert_no_staging(&root);
+    }
+
+    #[test]
+    fn new_folder_made_by_the_app_is_still_re_registered() {
+        let (_temp, root, child) = deleted_promoted_child();
+        create_folders(&root, Path::new("child/inner"), false).unwrap();
+        create(&root, Path::new("child/inner/new.md")).unwrap();
+        create(&root, Path::new("child/new.md")).unwrap();
+        assert!(child.join("new.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_folder_without_exclusive_rename_still_requires_retry() {
+        use rustix::io::Errno;
+
+        for unsupported in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP] {
+            let (_temp, root, child) = deleted_promoted_child();
+            crate::unix_publish::inject(unsupported, || {
+                create_folders(&root, Path::new("child"), true).unwrap();
+            });
+            assert!(child.is_dir());
+            assert_no_staging(&root);
+            assert_retry_required(&root, &child);
+        }
+    }
+
+    fn deleted_promoted_child() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&child).unwrap();
+        okilum_write_authority::Authority::for_root(&root).unwrap();
+        std::fs::rename(&child, temp.path().join("deleted-child")).unwrap();
+        (temp, root, child)
+    }
+
+    fn assert_retry_required(root: &Path, child: &Path) {
+        let error = create(root, Path::new("child/new.md")).unwrap_err();
+        let replaced =
+            okilum_write_authority::replaced_root(&error).unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(replaced, child.canonicalize().unwrap());
+        assert!(!child.join("new.md").exists());
+        okilum_write_authority::Authority::rebind_replaced_root(&replaced).unwrap();
+        create(root, Path::new("child/new.md")).unwrap();
+        assert!(child.join("new.md").is_file());
+    }
+
+    #[cfg(unix)]
+    fn assert_no_staging(root: &Path) {
+        assert!(!std::fs::read_dir(root).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".okilum-create-")));
+    }
 }
 
 #[cfg(all(test, unix))]

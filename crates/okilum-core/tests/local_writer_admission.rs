@@ -400,3 +400,60 @@ fn writer_admission_tests_use_a_private_writer_state() {
         .unwrap()
         .starts_with(root));
 }
+
+#[test]
+fn local_writer_admission_keeps_same_base_draft_with_original_promoted_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    let child = root.join("child");
+    let note = child.join("note.md");
+    let drafts = temp.path().join("drafts");
+    let original = temp.path().join("original-child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(&note, "same base").unwrap();
+    let mut editor = FileEditor::open(&note, &drafts).unwrap();
+    editor.set_text("retained draft".into()).unwrap();
+    drop(editor);
+    assert!(FileEditor::has_unsaved_draft(&note, &drafts).unwrap());
+
+    fs::rename(&child, &original).unwrap();
+    Authority::for_root(&root).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(&note, "same base").unwrap();
+
+    let refused = FileEditor::open(&note, &drafts).err();
+    assert_eq!(fs::read_to_string(&note).unwrap(), "same base");
+    assert_eq!(
+        refused
+            .as_ref()
+            .and_then(okilum_write_authority::replaced_root),
+        Some(child.canonicalize().unwrap()),
+    );
+
+    fs::rename(&child, temp.path().join("replacement-child")).unwrap();
+    fs::rename(&original, &child).unwrap();
+    let mut editor = FileEditor::open(&note, &drafts).unwrap();
+    assert_eq!(editor.text(), "retained draft");
+    assert_eq!(editor.save().unwrap(), Save::Saved);
+    assert_eq!(fs::read_to_string(&note).unwrap(), "retained draft");
+}
+
+#[test]
+fn local_writer_admission_new_folder_recreates_deleted_promoted_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    let child = root.join("child");
+    fs::create_dir_all(&child).unwrap();
+    Authority::for_root(&child).unwrap();
+    Authority::for_root(&root).unwrap();
+    fs::rename(&child, temp.path().join("deleted-child")).unwrap();
+
+    // New Folder with the deleted folder's name, then a note inside it.
+    note_files::create_folders(&root, std::path::Path::new("child"), true).unwrap();
+    note_files::create(&root, std::path::Path::new("child/new.md")).unwrap();
+    assert!(child.join("new.md").is_file());
+    // The folder the app re-created is not reported as replaced.
+    Authority::for_root(&child).unwrap().operation().unwrap();
+    note_files::create(&root, std::path::Path::new("child/second.md")).unwrap();
+    assert!(child.join("second.md").is_file());
+}
