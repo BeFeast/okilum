@@ -13,6 +13,13 @@
 //! of the source catalog's entries, including its bookmarks and forms.
 //! [`PageOpOutput::dropped`] reports these and other known losses.
 //!
+//! Optional content (layers) is the one catalog entry whose loss can change
+//! what a page shows: without `/OCProperties` PDFium, like other readers,
+//! draws every layer. PDFium has no API to write that entry into the new
+//! catalog, so a source whose layer configuration can hide anything is
+//! refused with [`PageOpError::HiddenLayers`]. A source whose layers are all
+//! visible keeps its look and is reported in [`Dropped::layers`].
+//!
 //! Encrypted sources, including owner-password-only files that open without
 //! a password, are refused with [`PageOpError::Encrypted`]: a new document
 //! would silently drop their protection. Saving an unlocked copy first is a
@@ -29,7 +36,7 @@ use crate::output::{
     VERIFY_RENDER_WIDTH,
 };
 use crate::render::{bitmap_size, PageSize};
-use crate::save::{save_as_copy, FPDF_NO_INCREMENTAL};
+use crate::save::{save_as_copy, save_with, FPDF_NO_INCREMENTAL};
 use pdfium_render::prelude::{
     PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_TEXTPAGE,
 };
@@ -128,6 +135,11 @@ pub enum PageOpError {
     Encrypted {
         source: usize,
     },
+    /// Source `source` has optional content (layers) that its configuration
+    /// can hide. A new file would show the hidden layers.
+    HiddenLayers {
+        source: usize,
+    },
     /// A zero-based page index outside `0..pages`.
     PageOutOfRange {
         source: usize,
@@ -161,6 +173,11 @@ impl std::fmt::Display for PageOpError {
             Self::Encrypted { source } => write!(
                 f,
                 "file {} is password-protected or restricted; save an unlocked copy first",
+                source + 1
+            ),
+            Self::HiddenLayers { source } => write!(
+                f,
+                "file {} has layers that are hidden by default; a new file cannot keep them hidden",
                 source + 1
             ),
             Self::PageOutOfRange {
@@ -201,6 +218,16 @@ pub struct Dropped {
     pub signatures: bool,
     /// A source had embedded files.
     pub attachments: bool,
+    /// A source had optional content (layers), every one visible by default.
+    /// The output shows the same content but has no layer list.
+    pub layers: bool,
+    /// A source was a tagged PDF (structure tree for accessibility).
+    pub tagged: bool,
+    /// A source had page labels (custom page numbering).
+    pub page_labels: bool,
+    /// A source had a title, author, subject or keywords in its document
+    /// information.
+    pub metadata: bool,
     /// Links to a page of the same document that lead nowhere in the output:
     /// their target page is not in it, or PDFium's import could not remap
     /// them (see `docs/pdf-tool.md`).
@@ -553,6 +580,8 @@ impl<'c, 'a> Counter<'c, 'a> {
 struct Source {
     document: PdfDocument,
     probe: PdfDocument,
+    /// What the new catalog drops from this source; `internal_links` is 0.
+    structure: Dropped,
 }
 
 impl Source {
@@ -578,7 +607,127 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
     let document = open_document(index, bytes)?;
-    Ok(Source { document, probe })
+    let probe_id = probe.id();
+    let (structure, layers) = with_engine(move |engine| {
+        let api = engine.bindings();
+        let handle = engine.document_handle(probe_id)?;
+        // Serialize the probe copy (never imported from) and read its names.
+        // A non-incremental PDFium save writes every object uncompressed,
+        // outside object streams, so catalog and layer dictionaries are
+        // plain text there even when the source packs them.
+        let mut names = NameScan::default();
+        if !save_with(api, handle, FPDF_NO_INCREMENTAL, &mut |data| {
+            names.feed(data)
+        }) {
+            return None;
+        }
+        names.finish();
+        let meta = |tag: &str| unsafe { api.FPDF_GetMetaText(handle, tag, null_mut(), 0) > 2 };
+        let structure = unsafe {
+            Dropped {
+                outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),
+                form: api.FPDF_GetFormType(handle) != 0,
+                attachments: api.FPDFDoc_GetAttachmentCount(handle) > 0,
+                signatures: api.FPDF_GetSignatureCount(handle) > 0,
+                layers: names.oc_properties,
+                tagged: api.FPDFCatalog_IsTagged(handle) != 0,
+                page_labels: api.FPDF_GetPageLabel(handle, 0, null_mut(), 0) > 0,
+                metadata: ["Title", "Author", "Subject", "Keywords"]
+                    .into_iter()
+                    .any(meta),
+                internal_links: 0,
+            }
+        };
+        Some((structure, names))
+    })
+    .ok()
+    .flatten()
+    .ok_or(PageOpError::Engine)?;
+    if layers.may_hide() {
+        return Err(PageOpError::HiddenLayers { source: index });
+    }
+    Ok(Source {
+        document,
+        probe,
+        structure,
+    })
+}
+
+/// PDF names seen in a serialized document, for the optional-content check.
+///
+/// Without `/OCProperties` every optional content group is drawn, which is
+/// what the new document does. With it, PDFium (`CPDF_OCContext`) hides a
+/// group only through an OFF state: a `/BaseState /OFF` or `/OFF` array in
+/// the default or an alternate configuration, or a `/ViewState /OFF` usage
+/// that an `/AS` entry applies. Membership dictionaries combine group states
+/// (`/AllOff` and the like are other names), so with every group on they
+/// evaluate the same in source and output. A source with `/OCProperties` and
+/// no `/OFF` name anywhere therefore draws all its groups, as the output
+/// does. Any `/OFF`, even one elsewhere in the file, counts as a possible
+/// hidden layer: a false positive refuses a file, a false negative would
+/// change what it shows.
+#[derive(Default)]
+struct NameScan {
+    /// Length and first bytes of the name being read, after its `/`.
+    name: Option<(usize, [u8; Self::LONGEST])>,
+    oc_properties: bool,
+    off: bool,
+}
+
+impl NameScan {
+    const LONGEST: usize = b"OCProperties".len();
+
+    fn may_hide(&self) -> bool {
+        self.oc_properties && self.off
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        for &byte in data {
+            let delimiter = matches!(
+                byte,
+                b'\0'
+                    | b'\t'
+                    | b'\n'
+                    | 0x0c
+                    | b'\r'
+                    | b' '
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'/'
+                    | b'%'
+            );
+            if !delimiter {
+                if let Some((len, bytes)) = self.name.as_mut() {
+                    if let Some(slot) = bytes.get_mut(*len) {
+                        *slot = byte;
+                    }
+                    *len += 1;
+                }
+                continue;
+            }
+            self.finish();
+            if byte == b'/' {
+                self.name = Some((0, [0; Self::LONGEST]));
+            }
+        }
+    }
+
+    /// End the name being read, if any (a delimiter or the end of the file).
+    fn finish(&mut self) {
+        if let Some((len, bytes)) = self.name.take() {
+            match bytes.get(..len) {
+                Some(b"OCProperties") => self.oc_properties = true,
+                Some(b"OFF") => self.off = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
@@ -646,26 +795,15 @@ fn assemble(
     for (source, indices) in parts {
         let source_id = source.document.id();
         let probe_id = source.probe.id();
-        let structure = with_engine(move |engine| {
-            let api = engine.bindings();
-            let handle = engine.document_handle(source_id)?;
-            Some(unsafe {
-                Dropped {
-                    outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),
-                    form: api.FPDF_GetFormType(handle) != 0,
-                    attachments: api.FPDFDoc_GetAttachmentCount(handle) > 0,
-                    signatures: api.FPDF_GetSignatureCount(handle) > 0,
-                    ..Dropped::default()
-                }
-            })
-        })
-        .ok()
-        .flatten()
-        .ok_or(PageOpError::Engine)?;
+        let structure = source.structure;
         dropped.outlines |= structure.outlines;
         dropped.form |= structure.form;
         dropped.attachments |= structure.attachments;
         dropped.signatures |= structure.signatures;
+        dropped.layers |= structure.layers;
+        dropped.tagged |= structure.tagged;
+        dropped.page_labels |= structure.page_labels;
+        dropped.metadata |= structure.metadata;
         for chunk in indices.chunks(IMPORT_CHUNK_PAGES) {
             progress.check()?;
             let chunk = chunk.to_vec();

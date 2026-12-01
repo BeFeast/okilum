@@ -1006,3 +1006,316 @@ fn r3_subsets_drop_bookmarks_and_links_to_omitted_pages() {
         assert_eq!(output.dropped.internal_links, 1);
     }
 }
+
+/// One page of text plus a red mark in an optional content group (layer).
+/// `/OCProperties` uses `config` as the default configuration `/D`; `big`
+/// makes the mark large enough for the ink check to see it. From the r4
+/// review of #3406.
+fn layered(config: &str, big: bool, catalog_extra: &str) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let page = w.reserve();
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let ocg = w.add("<< /Type /OCG /Name (Draft stamp) >>");
+    let content: &[u8] = if big {
+        b"BT /F1 24 Tf 0 0 0 rg 36 150 Td (Visible text line) Tj ET /OC /L1 BDC 0.8 0.2 0.2 rg 20 20 260 100 re f EMC"
+    } else {
+        b"BT /F1 24 Tf 0 0 0 rg 36 150 Td (Visible text line) Tj ET BT /F1 24 Tf 0 0 0 rg 36 110 Td (Second visible line) Tj ET /OC /L1 BDC 0.8 0.2 0.2 rg 270 10 6 6 re f EMC"
+    };
+    let c = w.stream("", content);
+    w.set(
+        page,
+        format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
+             /Resources << /Font << /F1 {helv} 0 R >> /Properties << /L1 {ocg} 0 R >> >> \
+             /Contents {c} 0 R >>"
+        ),
+    );
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    let config = config.replace("{ocg}", &ocg.to_string());
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R {catalog_extra} \
+             /OCProperties << /OCGs [{ocg} 0 R] /D << /Order [{ocg} 0 R] {config} >> >> >>"
+        ),
+    );
+    w.finish(catalog)
+}
+
+fn hidden_layer(big: bool) -> Vec<u8> {
+    layered("/OFF [{ocg} 0 R]", big, "")
+}
+
+/// Fails on 9861add5a (r4 blocking finding): a layer the source keeps OFF
+/// became visible in the extracted copy, `dropped` was empty and the copy was
+/// published. Written against the error text so the same test compiles there.
+#[test]
+fn a_hidden_layer_never_becomes_visible_in_a_published_copy() {
+    for big in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("layers.pdf");
+        let source = hidden_layer(big);
+        std::fs::write(&path, &source).unwrap();
+        match extract(source.clone(), &[0], &mut none()) {
+            Err(error) => assert!(
+                error.to_string().contains("layers that are hidden"),
+                "{error}"
+            ),
+            Ok(output) => {
+                let same = exact_render(&source, 0) == exact_render(&output.bytes, 0);
+                let written = output.write(&path, "layers (copy).pdf");
+                assert!(
+                    same || written.is_err(),
+                    "big={big}: hidden layer became visible (ink {} -> {}), dropped={:?}, \
+                     and the copy was published",
+                    pdfium_ink(&source, 0),
+                    pdfium_ink(&output.bytes, 0),
+                    output.dropped,
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
+        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
+    }
+}
+
+#[test]
+fn every_page_op_refuses_a_source_whose_layers_can_be_hidden() {
+    let hidden = hidden_layer(false);
+    let refused = PageOpError::HiddenLayers { source: 0 };
+    assert_eq!(extract(hidden.clone(), &[0], &mut none()), Err(refused));
+    assert_eq!(reorder(hidden.clone(), &[0], &mut none()), Err(refused));
+    assert_eq!(
+        rotate(hidden.clone(), &[0], Rotation::Clockwise90, &mut none()),
+        Err(refused)
+    );
+    assert_eq!(
+        split(
+            hidden.clone(),
+            &Split::Every(NonZeroUsize::MIN),
+            &mut none()
+        ),
+        Err(refused)
+    );
+    let two = merge(vec![hidden.clone(), hidden.clone()], &mut none()).unwrap_err();
+    assert_eq!(two, refused);
+    // The second of three sources: the error names it.
+    assert_eq!(
+        merge(
+            vec![plain(1, 0.1), hidden.clone(), plain(1, 0.5)],
+            &mut none()
+        ),
+        Err(PageOpError::HiddenLayers { source: 1 })
+    );
+    // Every way PDFium can hide a group spells an OFF state.
+    for config in [
+        "/BaseState /OFF",
+        "/BaseState /OFF /ON []",
+        "/AS [<< /Event /View /OCGs [{ocg} 0 R] /Category [/View] >>]",
+    ] {
+        let mut source = layered(config, false, "");
+        if config.starts_with("/AS") {
+            // The usage the /AS entry applies.
+            source = with_view_usage_off(&source);
+        }
+        assert_eq!(extract(source, &[0], &mut none()), Err(refused), "{config}");
+    }
+}
+
+/// `bytes` with every optional content group given a `/Usage` whose view
+/// state is OFF.
+fn with_view_usage_off(bytes: &[u8]) -> Vec<u8> {
+    let mut document = Document::load_mem(bytes).unwrap();
+    for object in document.objects.values_mut() {
+        if let Ok(dict) = object.as_dict_mut() {
+            if dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"OCG".as_slice()) {
+                let mut view = lopdf::Dictionary::new();
+                view.set("ViewState", Object::Name(b"OFF".to_vec()));
+                let mut usage = lopdf::Dictionary::new();
+                usage.set("View", view);
+                dict.set("Usage", usage);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    document.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn layers_that_are_all_visible_keep_their_look_and_are_reported() {
+    for config in ["", "/ON [{ocg} 0 R]", "/BaseState /Unchanged"] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("layers.pdf");
+        let source = layered(config, false, "");
+        std::fs::write(&path, &source).unwrap();
+        let output = extract(source.clone(), &[0], &mut none()).unwrap();
+        assert_eq!(
+            exact_render(&source, 0),
+            exact_render(&output.bytes, 0),
+            "{config}"
+        );
+        assert_eq!(
+            output.dropped,
+            Dropped {
+                layers: true,
+                ..Dropped::default()
+            }
+        );
+        output.write(&path, "layers (copy).pdf").unwrap();
+    }
+    // Control: the same page without /OCProperties has nothing to report,
+    // and an unrelated /Off (a checkbox state) is not an OFF state.
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let page = w.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] /AS /Off >>"
+    ));
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    w.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    let unlayered = extract(w.finish(catalog), &[0], &mut none()).unwrap();
+    assert!(unlayered.dropped.is_empty(), "{:?}", unlayered.dropped);
+    let off_checkbox = layered("", false, "/Extra /Off");
+    assert!(extract(off_checkbox, &[0], &mut none()).is_ok());
+}
+
+/// [`hidden_layer`] with `/OCProperties` packed in an ASCIIHex-encoded object
+/// stream, with the catalog, behind an xref stream: neither name appears in
+/// the raw bytes.
+fn hidden_layer_in_object_stream() -> Vec<u8> {
+    let content = b"BT /F1 24 Tf 0 0 0 rg 36 150 Td (Visible text line) Tj ET /OC /L1 BDC 0.8 0.2 0.2 rg 270 10 6 6 re f EMC";
+    let packed = b"<< /OCGs [5 0 R] /D << /Order [5 0 R] /OFF [5 0 R] >> >>";
+    let catalog = b"<< /Type /Catalog /Pages 2 0 R /OCProperties 7 0 R >> ";
+    let header = format!("1 0 7 {} ", catalog.len()).into_bytes();
+    let mut plain_stream = header.clone();
+    plain_stream.extend_from_slice(catalog);
+    plain_stream.extend_from_slice(packed);
+    let hex: String = plain_stream
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<String>()
+        + ">";
+    let objects: Vec<(usize, Vec<u8>)> = vec![
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> /Properties << /L1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        ),
+        (4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()),
+        (5, b"<< /Type /OCG /Name (Draft stamp) >>".to_vec()),
+        (6, {
+            let mut s = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+            s.extend_from_slice(content);
+            s.extend_from_slice(b"\nendstream");
+            s
+        }),
+        (8, {
+            let mut s = format!(
+                "<< /Type /ObjStm /N 2 /First {} /Filter /ASCIIHexDecode /Length {} >>\nstream\n",
+                header.len(),
+                hex.len()
+            )
+            .into_bytes();
+            s.extend_from_slice(hex.as_bytes());
+            s.extend_from_slice(b"\nendstream");
+            s
+        }),
+    ];
+    let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = [0usize; 10];
+    for (id, body) in &objects {
+        offsets[*id] = out.len();
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    offsets[9] = out.len();
+    let mut entries = Vec::new();
+    for (id, &offset) in offsets.iter().enumerate() {
+        let (kind, field, gen): (u8, u32, u16) = match id {
+            0 => (0, 0, 65535),
+            1 => (2, 8, 0),
+            7 => (2, 8, 1),
+            _ => (1, offset as u32, 0),
+        };
+        entries.push(kind);
+        entries.extend_from_slice(&field.to_be_bytes());
+        entries.extend_from_slice(&gen.to_be_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Type /XRef /Size 10 /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&entries);
+    out.extend_from_slice(
+        format!("\nendstream\nendobj\nstartxref\n{}\n%%EOF\n", offsets[9]).as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_hidden_layer_packed_in_an_object_stream_is_refused() {
+    let source = hidden_layer_in_object_stream();
+    let has = |needle: &[u8]| source.windows(needle.len()).any(|w| w == needle);
+    assert!(!has(b"/OCProperties") && !has(b"/OFF"));
+    // The fixture opens and PDFium resolves the packed objects.
+    let document = PdfDocument::open(source.clone(), None).unwrap();
+    assert_eq!(document.page_text(0).unwrap().trim(), "Visible text line");
+    assert_eq!(
+        extract(source, &[0], &mut none()),
+        Err(PageOpError::HiddenLayers { source: 0 })
+    );
+}
+
+#[test]
+fn tagging_page_labels_and_document_info_are_reported_when_dropped() {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let page = w.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] >>"
+    ));
+    let tree = w.add("<< /Type /StructTreeRoot >>");
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R /MarkInfo << /Marked true >> \
+             /StructTreeRoot {tree} 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>"
+        ),
+    );
+    let mut source = w.finish(catalog);
+    // Add document information through lopdf.
+    let mut document = Document::load_mem(&source).unwrap();
+    let mut info = lopdf::Dictionary::new();
+    info.set("Title", Object::string_literal("Quarterly report"));
+    let info = document.add_object(info);
+    document.trailer.set("Info", info);
+    source.clear();
+    document.save_to(&mut source).unwrap();
+    let output = extract(source, &[0], &mut none()).unwrap();
+    assert_eq!(
+        output.dropped,
+        Dropped {
+            tagged: true,
+            page_labels: true,
+            metadata: true,
+            ..Dropped::default()
+        }
+    );
+}
