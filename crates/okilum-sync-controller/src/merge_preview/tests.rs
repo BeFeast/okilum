@@ -1056,3 +1056,40 @@ fn conflict_copies_keep_extensions_and_avoid_both_sides_reserved_paths() {
         Some(std::path::PathBuf::from("folder/note.md"))
     );
 }
+
+#[test]
+fn conflict_copy_paths_are_slash_keys_with_the_platform_stem_split() {
+    // The reservation set holds slash-delimited inventory keys on every OS, so
+    // the copy must never contain the platform separator.
+    for (path, copy) in [
+        ("note.md", "note.okilum-first-sync-conflict-7.md"),
+        (
+            "a/b/archive.tar.gz",
+            "a/b/archive.tar.okilum-first-sync-conflict-7.gz",
+        ),
+        ("dir/.hidden", "dir/.hidden.okilum-first-sync-conflict-7"),
+        (
+            "dir/.hidden.md",
+            "dir/.hidden.okilum-first-sync-conflict-7.md",
+        ),
+        ("dir/README", "dir/README.okilum-first-sync-conflict-7"),
+        (
+            "dir.d/trailing.",
+            "dir.d/trailing.okilum-first-sync-conflict-7.",
+        ),
+    ] {
+        let actual = conflict_copy_path(path, 7);
+        assert_eq!(actual, copy, "{path}");
+        assert!(!actual.contains('\\'), "{actual}");
+        // Same stem/extension split as std on the slash-free file name.
+        let name = std::path::Path::new(path.rsplit('/').next().unwrap());
+        let expected = format!(
+            "{}.okilum-first-sync-conflict-7{}",
+            name.file_stem().unwrap().to_str().unwrap(),
+            name.extension()
+                .map(|value| format!(".{}", value.to_str().unwrap()))
+                .unwrap_or_default()
+        );
+        assert!(actual.ends_with(&expected), "{actual} vs {expected}");
+    }
+}

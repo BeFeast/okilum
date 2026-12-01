@@ -153,19 +153,25 @@ impl Plan {
 }
 /// Insert the visible marker before the extension so Markdown and binary
 /// copies retain their file type. The number is chosen against both inventories.
+/// Inventory paths are validated slash-delimited relative keys, so the copy is
+/// built on the same string form: `Path::with_file_name` would join with `\`
+/// on Windows and miss the reservation lookup.
 fn conflict_copy_path(path: &str, number: u64) -> String {
-    let path = std::path::Path::new(path);
-    let stem = path.file_stem().unwrap().to_str().unwrap();
-    let extension = path.extension().and_then(|value| value.to_str());
-    let extension = extension
-        .map(|value| format!(".{value}"))
-        .unwrap_or_default();
-    path.with_file_name(format!(
-        "{stem}.okilum-first-sync-conflict-{number}{extension}"
-    ))
-    .to_str()
-    .unwrap()
-    .to_owned()
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, path),
+    };
+    // Same split as `Path::file_stem`/`Path::extension`: a leading dot alone
+    // is part of the stem, not an extension.
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let name = format!("{stem}.okilum-first-sync-conflict-{number}{extension}");
+    match parent {
+        Some(parent) => format!("{parent}/{name}"),
+        None => name,
+    }
 }
 fn plan_fingerprint(here: &Snapshot, there: &Snapshot) -> [u8; 32] {
     let mut hash = Sha256::new();
