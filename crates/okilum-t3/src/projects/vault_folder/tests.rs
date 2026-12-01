@@ -342,6 +342,10 @@ fn a_parent_another_writer_made_meanwhile_is_not_taken_back() {
     });
     let t3 = FakeT3::default();
     let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let undone = undo(&t3, &root, &done).unwrap();
+    assert!(undone.kept.is_empty(), "{:?}", undone.kept);
+    assert!(!root.join("state/dev/harbor-tools").exists());
+    assert!(root.join("state/dev").is_dir(), "Sync's folder stays");
     let made: Vec<_> = done
         .created
         .as_ref()
@@ -354,10 +358,6 @@ fn a_parent_another_writer_made_meanwhile_is_not_taken_back() {
         made,
         ["state/dev/harbor-tools", "state/dev/harbor-tools/@index.md"]
     );
-    let undone = undo(&t3, &root, &done).unwrap();
-    assert!(undone.kept.is_empty(), "{:?}", undone.kept);
-    assert!(!root.join("state/dev/harbor-tools").exists());
-    assert!(root.join("state/dev").is_dir(), "Sync's folder stays");
 
     // The same on a T3 refusal.
     let sync = root.join("state/music");
