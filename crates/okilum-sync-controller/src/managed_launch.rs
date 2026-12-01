@@ -625,6 +625,11 @@ pub(crate) fn configuration(
     }
     let r = existing(home)?;
     let gate = r.gate()?;
+    #[cfg(target_os = "linux")]
+    ensure!(
+        !quiescence::unfinished(&r.directory, folder)?,
+        "unfinished scoped transport hold; explicit recovery required"
+    );
     ensure!(
         crate::daemon::managed_transport_identity(home.parent().context("preparation missing")?)?
             == *daemon,
@@ -725,6 +730,11 @@ pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeCo
         .context("folder inventory missing")?
     {
         let id = folder["id"].as_str().context("folder ID missing")?;
+        #[cfg(target_os = "linux")]
+        ensure!(
+            !quiescence::unfinished(&reference.directory, id)?,
+            "unfinished scoped transport hold; explicit recovery required"
+        );
         let root = Path::new(folder["path"].as_str().context("folder path missing")?);
         let saved = b
             .folders
@@ -894,6 +904,7 @@ fn fence_folders(r: &Reference, b: &Binding) -> Result<FencedFolders> {
     {
         let id = e.attributes.get("id").context("folder ID missing")?.clone();
         let root = Path::new(e.attributes.get("path").context("folder root missing")?);
+        let scoped = cfg!(target_os = "linux") && quiescence::unfinished(&r.directory, &id)?;
         if missing_root(root)? {
             // Moved, deleted or unmounted (#2582). Pausing cannot fence it:
             // pinned v2.1.6 recreates the root of every PAUSED folder at
@@ -911,7 +922,7 @@ fn fence_folders(r: &Reference, b: &Binding) -> Result<FencedFolders> {
                 .get(&id)
                 .filter(|saved| same_missing_root(root, &saved.root));
             let lease = match saved {
-                Some(saved) if !paused && indexed.iter().any(|known| known == &id) => {
+                Some(saved) if !scoped && !paused && indexed.iter().any(|known| known == &id) => {
                     saved.authority.admit_without_root().ok()
                 }
                 _ => None,
@@ -965,19 +976,27 @@ fn fence_folders(r: &Reference, b: &Binding) -> Result<FencedFolders> {
         let fence = fenced.get(&id).cloned();
         // A scoped transport hold compares this folder's whole configuration on
         // resume: give it back exactly the marker it had, never a new one.
-        let scoped = cfg!(target_os = "linux") && quiescence::unfinished(&r.directory, &id)?;
         if scoped && still_fenced {
             if let Some(fence) = &fence {
                 set_marker(e, &fence.marker);
             }
         }
         let a = saved.authority.open()?;
+        if scoped {
+            // Local release precedes transport commit. Even with Open writer
+            // admission, a crashed resume must never start a folder runner.
+            a.snapshot()?;
+            set_paused(e);
+            closed.push(id.clone());
+            paused_at_start.push(id);
+            continue;
+        }
         // An admission refusal can be a hold OR uncertainty. Never infer Open
         // from a failed read. The actual admission closes check/effect races.
         match a.admit() {
             Ok(lease) => {
                 #[cfg(target_os = "linux")]
-                if !scoped {
+                {
                     // The verified root runs behind its own marker, never `.stfolder`.
                     let candidate = if still_fenced {
                         fence.as_ref().map(|f| f.marker.clone())
@@ -994,7 +1013,7 @@ fn fence_folders(r: &Reference, b: &Binding) -> Result<FencedFolders> {
             }
             Err(_) => {
                 #[cfg(target_os = "linux")]
-                if still_fenced && !scoped {
+                if still_fenced {
                     if let Some(fence) = &fence {
                         held_fenced.insert(id.clone(), fence.clone());
                     }

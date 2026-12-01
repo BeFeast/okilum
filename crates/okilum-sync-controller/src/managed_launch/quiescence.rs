@@ -25,6 +25,9 @@ struct Record {
     pause_label: String,
     before: Value,
     phase: Phase,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_generation: Option<Uuid>,
 }
 
 /// Whether `folder` has a scoped transport hold that has not completed. Such a
@@ -73,6 +76,26 @@ fn paused(record: &Record) -> Value {
     result["label"] = json!(record.pause_label);
     result
 }
+#[cfg(target_os = "linux")]
+fn startup_paused(record: &Record, generation: &Generation) -> Option<Value> {
+    if record.generation == *generation
+        || record.generation.binding != generation.binding
+        || !generation.paused_at_start.contains(&record.folder)
+    {
+        return None;
+    }
+    // The pause PATCH and its disk save are independent. On restart the
+    // launcher fences the exact folder even if its old label was still on disk.
+    let mut original = record.before.clone();
+    original["paused"] = json!(true);
+    Some(original)
+}
+fn record_path(reference: &Reference, folder: &str) -> PathBuf {
+    reference
+        .directory
+        .join("scoped-holds")
+        .join(format!("{:x}.json", Sha256::digest(folder.as_bytes())))
+}
 fn same_generation(expected: &Generation, actual: &Generation) -> Result<()> {
     ensure!(
         actual == expected,
@@ -100,24 +123,28 @@ impl ScopedHold {
             registered.root == hold.root(),
             "unpublished cancellation root changed"
         );
-        let path = reference
-            .directory
-            .join("scoped-holds")
-            .join(format!("{:x}.json", Sha256::digest(folder.as_bytes())));
+        let path = record_path(&reference, folder);
         let has_record = path.try_exists()?;
         if has_record {
-            let mut record: Record = serde_json::from_slice(&private::read(&path)?)?;
+            let record: Record = serde_json::from_slice(&private::read(&path)?)?;
             ensure!(
                 record.operation == hold.token().operation_id
                     && record.epoch == hold.token().epoch
+                    && record.folder == folder
                     && matches!(
                         record.phase,
                         Phase::Pausing | Phase::Quiescent | Phase::ResumeAuthorized
                     ),
                 "unpublished cancellation transport identity differs"
             );
-            record.phase = Phase::ResumeAuthorized;
-            private::write(&path, &serde_json::to_vec(&record)?)?;
+            #[cfg(target_os = "linux")]
+            return Self::finish_resume(daemon, &reference, &path, record, Some(hold));
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut record = record;
+                record.phase = Phase::ResumeAuthorized;
+                private::write(&path, &serde_json::to_vec(&record)?)?;
+            }
         } else {
             ensure!(
                 daemon.connect()?.folder(folder)?["paused"] == false,
@@ -130,6 +157,40 @@ impl ScopedHold {
         drop(gate);
         if has_record {
             Self::resume_committed(daemon, folder, &operation)?;
+        }
+        Ok(())
+    }
+    /// Cancellation can die after reopening local admission but before the
+    /// selected transport is restored. A staging-only operation has no record.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retry_unpublished_cancel(
+        daemon: &DaemonIdentity,
+        folder: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let reference = existing(
+            daemon
+                .config_file
+                .parent()
+                .context("managed home missing")?,
+        )?;
+        let _gate = reference.gate()?;
+        let path = record_path(&reference, folder);
+        if path.try_exists()? {
+            let record: Record = serde_json::from_slice(&private::read(&path)?)?;
+            if record.operation == operation {
+                ensure!(
+                    record.folder == folder,
+                    "unpublished cancellation folder differs"
+                );
+                if record.phase != Phase::Complete {
+                    ensure!(
+                        record.phase == Phase::ResumeAuthorized,
+                        "unpublished cancellation was not authorized"
+                    );
+                    Self::finish_resume(daemon, &reference, &path, record, None)?;
+                }
+            }
         }
         Ok(())
     }
@@ -158,10 +219,8 @@ impl ScopedHold {
             .context("managed home missing")?;
         let reference = existing(home)?;
         let gate = lock_file(&reference.directory.join("gate.lock"), false, false)?;
-        let binding = reference.load()?;
-        let directory = reference.directory.join("scoped-holds");
-        let path = directory.join(format!("{:x}.json", Sha256::digest(folder.as_bytes())));
-        let mut record: Record = serde_json::from_slice(&private::read(&path)?)?;
+        let path = record_path(&reference, folder);
+        let record: Record = serde_json::from_slice(&private::read(&path)?)?;
         ensure!(
             record.operation == operation
                 && record.folder == folder
@@ -174,54 +233,218 @@ impl ScopedHold {
         if record.phase == Phase::Complete {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        {
+            let _gate = gate;
+            Self::finish_resume(daemon, &reference, &path, record, None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let binding = reference.load()?;
+            let mut record = record;
+            let registered = binding
+                .folders
+                .get(folder)
+                .context("managed folder binding missing")?;
+            ensure!(
+                registered.root == record.root,
+                "committed first Sync root changed"
+            );
+            live_generation(home)?;
+            let api = daemon.connect()?;
+            let current = api.folder(folder)?;
+            ensure!(
+                current == paused(&record) || current == record.before,
+                "committed resume configuration changed"
+            );
+            record.phase = Phase::ResumeAuthorized;
+            private::write(&path, &serde_json::to_vec(&record)?)?;
+            let authority = registered.authority.open()?;
+            let observed = authority.snapshot()?;
+            if observed.phase != okilum_write_authority::Phase::Open {
+                ensure!(
+                    observed.operation_id.as_deref() == Some(operation)
+                        && observed.epoch == record.epoch,
+                    "another operation owns the committed first Sync root"
+                );
+                let mut hold = authority.recover(&observed)?;
+                let token = hold.token().clone();
+                ensure!(
+                    hold.try_hold(&token)?,
+                    "committed first Sync still drains writers"
+                );
+                let token = hold.token().clone();
+                hold.release(&token)?;
+            }
+            drop(gate);
+            let _admission = crate::admission::configuration(daemon, folder, &record.root)?;
+            if current != record.before {
+                ensure!(
+                    api.folder(folder)? == current,
+                    "first Sync resume changed before admission"
+                );
+                api.patch_folder(
+                    folder,
+                    &json!({"paused":false,"label":record.before["label"]}),
+                )?;
+            }
+            record.phase = Phase::Complete;
+            private::write(&path, &serde_json::to_vec(&record)?)
+        }
+    }
+
+    /// Only the exact journal owner can resume through an unfinished record.
+    /// The caller retains the runtime gate through authorization and readback.
+    #[cfg(target_os = "linux")]
+    fn finish_resume(
+        daemon: &DaemonIdentity,
+        reference: &Reference,
+        path: &Path,
+        mut record: Record,
+        hold: Option<Hold>,
+    ) -> Result<()> {
+        let binding = reference.load()?;
+        let home = &binding.home;
+        ensure!(
+            record.schema == 1
+                && crate::daemon::managed_transport_identity(
+                    home.parent().context("preparation missing")?
+                )? == *daemon,
+            "committed transport identity changed"
+        );
         let registered = binding
             .folders
-            .get(folder)
+            .get(&record.folder)
             .context("managed folder binding missing")?;
         ensure!(
-            registered.root == record.root,
+            registered.root == record.root && identity(&record.root)? == registered.identity,
             "committed first Sync root changed"
         );
-        live_generation(home)?;
-        let api = daemon.connect()?;
-        let current = api.folder(folder)?;
-        ensure!(
-            current == paused(&record) || current == record.before,
-            "committed resume configuration changed"
-        );
-        record.phase = Phase::ResumeAuthorized;
-        private::write(&path, &serde_json::to_vec(&record)?)?;
         let authority = registered.authority.open()?;
         let observed = authority.snapshot()?;
-        if observed.phase != okilum_write_authority::Phase::Open {
-            ensure!(
-                observed.operation_id.as_deref() == Some(operation)
-                    && observed.epoch == record.epoch,
-                "another operation owns the committed first Sync root"
-            );
-            let mut hold = authority.recover(&observed)?;
+        ensure!(
+            observed.epoch == record.epoch,
+            "committed first Sync authority changed"
+        );
+        let generation = live_generation(home)?;
+        let api = daemon.connect()?;
+        let current = api.folder(&record.folder)?;
+        let original_at_start = startup_paused(&record, &generation);
+        let resuming_here = record.phase == Phase::ResumeAuthorized
+            && record.resume_generation.unwrap_or(record.generation.id) == generation.id;
+        ensure!(
+            (record.generation == generation || original_at_start.is_some())
+                && (current == paused(&record)
+                    || original_at_start.as_ref() == Some(&current)
+                    || (current == record.before
+                        && (resuming_here
+                            || (record.generation == generation
+                                && record.phase == Phase::Pausing)))),
+            "committed resume configuration changed"
+        );
+        let hold = match hold {
+            Some(hold) => Some(hold),
+            None if observed.phase != okilum_write_authority::Phase::Open => {
+                ensure!(
+                    observed.operation_id.as_deref() == Some(record.operation.as_str()),
+                    "another operation owns the committed first Sync root"
+                );
+                Some(authority.recover(&observed)?)
+            }
+            None => None,
+        };
+        let hold = if let Some(mut hold) = hold {
             let token = hold.token().clone();
             ensure!(
                 hold.try_hold(&token)?,
                 "committed first Sync still drains writers"
             );
+            Some(hold)
+        } else {
+            None
+        };
+        if !resuming_here || record.resume_generation.is_none() {
+            record.phase = Phase::ResumeAuthorized;
+            record.resume_generation = Some(generation.id);
+            private::write(path, &serde_json::to_vec(&record)?)?;
+        }
+        if let Some(hold) = hold {
             let token = hold.token().clone();
             hold.release(&token)?;
         }
-        drop(gate);
-        let _admission = crate::admission::configuration(daemon, folder, &record.root)?;
+        let _admission = authority.operation()?;
+        same_generation(&generation, &live_generation(home)?)?;
+        ensure!(
+            api.folder(&record.folder)? == current,
+            "first Sync resume changed before admission"
+        );
         if current != record.before {
             ensure!(
-                api.folder(folder)? == current,
-                "first Sync resume changed before admission"
+                api.patch_folder(
+                    &record.folder,
+                    &json!({"paused":false,"label":record.before["label"]})
+                )? == record.before,
+                "committed resume did not restore the selected configuration"
             );
-            api.patch_folder(
-                folder,
-                &json!({"paused":false,"label":record.before["label"]}),
-            )?;
         }
+        #[cfg(feature = "first-sync-fixture")]
+        if let Some(directory) = std::env::var_os("OKILUM_SCOPED_RESUME_FIXTURE_PAUSE") {
+            fs::write(
+                PathBuf::from(directory).join("resume-readback"),
+                b"runtime resumed; receipt not complete",
+            )?;
+            loop {
+                std::thread::park();
+            }
+        }
+        // The pinned runtime coalesces config saves. A live REST readback can
+        // precede the saved XML; completing the receipt now could strand a
+        // paused folder after a crash, with no unfinished record to recover.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let label = record.before["label"]
+            .as_str()
+            .context("folder label missing")?;
+        loop {
+            // Release the gate promptly if the daemon dies while its save is
+            // pending, so systemd can restart it before hitting its start limit.
+            ensure!(
+                process_start(generation.pid).is_ok_and(|started| started == generation.start_time),
+                "runtime exited before saving resume; recovery required"
+            );
+            let xml = Element::parse(read_configuration(&daemon.config_file)?.as_slice())?;
+            let saved = xml
+                .children
+                .iter()
+                .filter_map(XMLNode::as_element)
+                .find(|e| e.name == "folder" && e.attributes.get("id") == Some(&record.folder))
+                .context("saved resume folder missing")?;
+            if saved
+                .attributes
+                .get("label")
+                .map(String::as_str)
+                .unwrap_or_default()
+                == label
+                && saved
+                    .get_child("paused")
+                    .and_then(Element::get_text)
+                    .as_deref()
+                    != Some("true")
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "resumed configuration not saved; recovery required"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        same_generation(&generation, &live_generation(home)?)?;
+        ensure!(
+            api.folder(&record.folder)? == record.before,
+            "committed resume configuration changed before completion"
+        );
         record.phase = Phase::Complete;
-        private::write(&path, &serde_json::to_vec(&record)?)
+        private::write(path, &serde_json::to_vec(&record)?)
     }
     /// Caller drains local writers first. Recovery is explicit and requires a
     /// Hold adopted through the authority's exact observed-state recovery API.
@@ -269,7 +492,7 @@ impl ScopedHold {
         );
         let directory = reference.directory.join("scoped-holds");
         private::directory(&directory)?;
-        let path = directory.join(format!("{:x}.json", Sha256::digest(folder.as_bytes())));
+        let path = record_path(&reference, folder);
         let before = api.folder(folder)?;
         ensure!(
             before["id"] == folder
@@ -289,12 +512,19 @@ impl ScopedHold {
                     && matches!(record.phase, Phase::Pausing | Phase::Quiescent),
                 "stale or completed transport recovery refused"
             );
+            #[cfg(target_os = "linux")]
+            let startup = startup_paused(&record, &generation);
+            #[cfg(not(target_os = "linux"))]
+            let startup: Option<Value> = None;
             ensure!(
                 before == paused(&record)
-                    || (record.phase == Phase::Pausing && before == record.before),
+                    || startup.as_ref() == Some(&before)
+                    || (record.phase == Phase::Pausing
+                        && before == record.before
+                        && (!cfg!(target_os = "linux") || generation == record.generation)),
                 "held folder configuration changed"
             );
-            if before == record.before {
+            if before == record.before || startup.as_ref() == Some(&before) {
                 // The prior process may have died after persisting its cursor
                 // but before submitting PATCH. Never infer acknowledgement.
                 api.patch_folder(folder, &json!({"paused":true,"label":record.pause_label}))?;
@@ -331,6 +561,8 @@ impl ScopedHold {
                 pause_label: format!("Okilum first Sync {}", Uuid::new_v4()),
                 before,
                 phase: Phase::Pausing,
+                #[cfg(target_os = "linux")]
+                resume_generation: None,
             };
             // The cursor and intent must survive a lost PATCH reply or holder.
             private::write(&path, &serde_json::to_vec(&record)?)?;
@@ -341,7 +573,9 @@ impl ScopedHold {
             // Only the owned launcher proves an already-paused startup. A
             // historical event from another process generation is never reused.
             ensure!(
-                recovery && generation.paused_at_start.iter().any(|id| id == folder),
+                recovery
+                    && generation.binding == record.generation.binding
+                    && generation.paused_at_start.iter().any(|id| id == folder),
                 "new generation has no startup fence for held folder"
             );
             record.generation = generation.clone();
@@ -411,26 +645,44 @@ impl ScopedHold {
     }
     /// The distributed owner calls this ONLY after both durable completions.
     /// Local/transport admission never opens automatically on timeout or Drop.
-    pub fn release_and_resume(mut self) -> Result<()> {
+    pub fn release_and_resume(self) -> Result<()> {
         self.validate()?;
-        self.record.phase = Phase::ResumeAuthorized;
-        private::write(&self.path, &serde_json::to_vec(&self.record)?)?;
-        let token = self.hold.token().clone();
-        self.hold.release(&token)?;
-        drop(self.gate);
-        let _admission =
-            crate::admission::configuration(&self.daemon, &self.record.folder, &self.record.root)?;
-        let api = self.daemon.connect()?;
-        ensure!(
-            api.folder(&self.record.folder)? == paused(&self.record),
-            "resume configuration changed"
-        );
-        api.patch_folder(
-            &self.record.folder,
-            &json!({"paused":false,"label":self.record.before["label"]}),
-        )?;
-        self.record.phase = Phase::Complete;
-        private::write(&self.path, &serde_json::to_vec(&self.record)?)
+        #[cfg(target_os = "linux")]
+        {
+            let _gate = self.gate;
+            Self::finish_resume(
+                &self.daemon,
+                &self.reference,
+                &self.path,
+                self.record,
+                Some(self.hold),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut this = self;
+            this.record.phase = Phase::ResumeAuthorized;
+            private::write(&this.path, &serde_json::to_vec(&this.record)?)?;
+            let token = this.hold.token().clone();
+            this.hold.release(&token)?;
+            drop(this.gate);
+            let _admission = crate::admission::configuration(
+                &this.daemon,
+                &this.record.folder,
+                &this.record.root,
+            )?;
+            let api = this.daemon.connect()?;
+            ensure!(
+                api.folder(&this.record.folder)? == paused(&this.record),
+                "resume configuration changed"
+            );
+            api.patch_folder(
+                &this.record.folder,
+                &json!({"paused":false,"label":this.record.before["label"]}),
+            )?;
+            this.record.phase = Phase::Complete;
+            private::write(&this.path, &serde_json::to_vec(&this.record)?)
+        }
     }
 }
 

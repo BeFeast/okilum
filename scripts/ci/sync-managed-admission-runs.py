@@ -49,12 +49,14 @@ TESTS = {
     'issue2043_scoped_hold_blocks_real_transfer_and_recovers_across_restart',
     'issue2504_reader_writers_and_pinned_transport_share_one_restart_safe_hold',
     'issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary',
+    'issue2508_incomplete_resume_fences_restart_and_controller',
     CRASH_TEST,
     'issue2043_two_managed_instances_preview_union_preservation_and_bidirectional_handoff',
     'issue3079_removed_computer_rejoins_and_a_stale_removal_cannot_remove_it_again',
     'issue3079_rejoin_through_another_computer_reuses_the_kept_copy',
     'issue3079_offline_removal_then_rejoin_through_another_computer',
     'issue3105_receiver_shares_onward_then_refreshes_and_removes_that_computer',
+    'writer_admission_tests_use_a_private_writer_state',
 }
 # linux_bootstrap::connect_with repeats complete host discovery
 # (direct::configuration_paths) before taking lifecycle authority.

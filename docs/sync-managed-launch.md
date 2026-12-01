@@ -160,6 +160,24 @@ another operation ID, restores the original label, and is idempotent. A fresh
 operation cannot start while an unfinished hold is pending. The second folder on
 the shared runtime is never paused.
 
+An unfinished scoped record fences its folder before Linux starts Syncthing,
+including after local writer admission has reopened during an authorized resume.
+Ordinary enrollment, reconciliation and runtime-wide configuration refuse that
+record. Exact-operation recovery accepts the original folder label with a pause
+only when the verified new generation started with the folder paused. This
+covers a lost pause request or a config save that had not reached disk before
+the crash. A pause in a running generation still needs its labelled drain event.
+
+Resume validates the full configuration, root identity, authority epoch and live
+generation under the launch gate. Linux records the generation authorized to
+resume before releasing the local hold. It completes the receipt after REST
+readback and after Syncthing has saved the restored pause state and label to
+`config.xml`. A controller killed between readback and completion leaves a
+pending receipt that the next launch fences again. A two-runtime control kills
+the actual controller at that boundary, crashes the managed runtime, verifies
+that the sibling folder transfers, and releases the same withheld bytes through
+exact-operation recovery.
+
 ### A missing folder root (#2582, Linux)
 
 A configured root that no longer exists (moved, deleted or on an unmounted disk)
