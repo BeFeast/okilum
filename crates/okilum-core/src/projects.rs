@@ -2,6 +2,9 @@
 use crate::{vault::warm::Snapshot, vault_conventions::Folders};
 use std::collections::BTreeMap;
 
+#[cfg(any(unix, windows))]
+pub mod dashboard;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Active,

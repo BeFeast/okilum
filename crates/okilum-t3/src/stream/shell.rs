@@ -20,6 +20,8 @@ pub struct Thread {
     #[serde(default)]
     pub deleted_at: Option<String>,
     pub activity_run_status: Option<String>,
+    #[serde(default)]
+    pub has_pending_user_input: bool,
     pub activity_run_started_at: Option<String>,
     pub latest_run_started_at: Option<String>,
     pub created_at: Option<String>,

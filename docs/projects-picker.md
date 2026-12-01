@@ -29,3 +29,18 @@ is absent from T3 does not appear in the picker.
 
 Run `scripts/verify t3-projects-picker` for the isolated loopback T3 scenario.
 It exercises the real project and WebSocket transports with synthetic records.
+
+## Dashboard vault blocks (#3396)
+
+The stage goal comes from the goal heading or goal line in the tracked
+folder's `@index.md`. The first prose line is the fallback. A tracked
+`state/<domain>/<context>` folder pairs with `log/<domain>/<context>`.
+Beta build numbers come from the newest `YYYY-MM-DD.md` or
+`YYYY-MM-DD-daily.md` in that log folder's `daily/`.
+
+Waiting for you combines the Open list in `ops/oleg-questions.md`, waiting
+T3 threads with pending user input, and project entries from the Now feed's
+Ready to review section. Notes shows the three most recently modified
+Markdown files in the project folders. All notes opens Files at the tracked
+folder. The dashboard reads its vault sources on a background worker and
+updates in response to the vault watcher.

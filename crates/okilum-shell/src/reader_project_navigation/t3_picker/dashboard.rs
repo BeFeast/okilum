@@ -2,6 +2,7 @@
 use super::*;
 use gpui::Hsla;
 use gpui_component::StyledExt as _;
+use okilum_core::projects::dashboard::{Blocks, Sources};
 use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
@@ -15,6 +16,9 @@ pub(super) struct Dashboard {
     expanded: bool,
     chat: Option<Entity<Chat>>,
     manager: Option<Entity<Chat>>,
+    vault_sources: Option<Sources>,
+    vault_blocks: Blocks,
+    vault_load: Option<Task<()>>,
 }
 
 impl Reader {
@@ -27,6 +31,7 @@ impl Reader {
     }
 
     pub(super) fn sync_t3_dashboard_manager(&mut self, cx: &mut Context<Self>) {
+        self.sync_t3_dashboard_vault(None, cx);
         let directory = &mut self.project_navigation.t3;
         // A vault Manager keeps its existing binding, credentials and draft.
         // A project without a vault can still show its named Manager as chat.
@@ -60,6 +65,46 @@ impl Reader {
         } else if directory.dashboard.manager.take().is_some() {
             self.panels.close(reader_layout::Panel::Backlinks);
         }
+    }
+
+    pub(crate) fn sync_t3_dashboard_vault(
+        &mut self,
+        changes: Option<&okilum_core::Changes>,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = &mut self.project_navigation.t3;
+        let sources = directory
+            .entries
+            .iter()
+            .find(|entry| Some(&entry.id) == directory.active_id.as_ref())
+            .and_then(|entry| entry.vault_folder.as_deref())
+            .and_then(|folder| Sources::new(&self.vault_root, folder));
+        let dashboard = &mut directory.dashboard;
+        if dashboard.vault_sources != sources {
+            dashboard.vault_sources = sources.clone();
+            dashboard.vault_load.take();
+            dashboard.vault_blocks = Blocks::default();
+        } else if !changes.is_some_and(|changes| {
+            sources
+                .as_ref()
+                .is_some_and(|sources| sources.changed(changes))
+        }) {
+            return;
+        }
+        let Some(sources) = sources else {
+            return;
+        };
+        let root = self.vault_root.clone();
+        dashboard.vault_load = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sources.load(&root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.project_navigation.t3.dashboard.vault_blocks = result;
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn render_t3_dashboard_manager(&self) -> Option<AnyElement> {
@@ -112,6 +157,7 @@ impl Reader {
 
     fn render_t3_overview(&self, entry: &T3Entry, cx: &mut Context<Self>) -> AnyElement {
         let directory = &self.project_navigation.t3;
+        let blocks = &directory.dashboard.vault_blocks;
         let threads: Vec<_> = directory
             .threads
             .values()
@@ -125,7 +171,12 @@ impl Reader {
         });
         let manager = bound_manager.or_else(|| named_manager(entry, &threads));
         let now = chrono::Local::now();
-        let running = running_threads(&threads, manager);
+        let (waiting, active): (Vec<_>, Vec<_>) = threads.iter().copied().partition(|thread| {
+            !thread.is_settled()
+                && thread.effective_status() == "waiting"
+                && thread.has_pending_user_input
+        });
+        let running = running_threads(&active, manager);
         let mut done: Vec<_> = threads
             .into_iter()
             .filter(|thread| {
@@ -158,6 +209,53 @@ impl Reader {
                     .py_5()
                     .gap_6()
                     .child(self.t3_project_header(entry, cx))
+                    .when_some(blocks.goal.as_ref(), |view, goal| {
+                        view.child(
+                            section("Stage goal").child(div().text_ellipsis().child(goal.clone())),
+                        )
+                    })
+                    .when(!blocks.builds.is_empty(), |view| {
+                        view.child(section("Beta builds").child(
+                            h_flex().gap_4().flex_wrap().children(
+                                blocks.builds.iter().map(|build| div().child(build.clone())),
+                            ),
+                        ))
+                    })
+                    .when(
+                        blocks.questions.is_some()
+                            || !waiting.is_empty()
+                            || !blocks.reviews.is_empty(),
+                        |view| {
+                            view.child(
+                                section("Waiting for you")
+                                    .when_some(blocks.questions.as_ref(), |section, questions| {
+                                        section.children(questions.items.iter().enumerate().map(
+                                            |(index, title)| {
+                                                self.t3_dashboard_note_row(
+                                                    format!("t3-question-{index}"),
+                                                    title,
+                                                    &questions.path,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                    })
+                                    .children(waiting.into_iter().map(|thread| {
+                                        self.t3_thread_row(thread, false, false, now, cx)
+                                    }))
+                                    .children(blocks.reviews.iter().enumerate().map(
+                                        |(index, note)| {
+                                            self.t3_dashboard_note_row(
+                                                format!("t3-review-{index}"),
+                                                &note.title,
+                                                &note.path,
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                            )
+                        },
+                    )
                     .when(!running.is_empty(), |view| {
                         view.child(section("Running now").children(running.into_iter().map(
                             |(thread, child)| self.t3_thread_row(thread, child, false, now, cx),
@@ -190,9 +288,77 @@ impl Reader {
                                     )
                                 }),
                         )
+                    })
+                    .when(!blocks.notes.is_empty(), |view| {
+                        view.child(
+                            section("Notes")
+                                .children(blocks.notes.iter().enumerate().map(|(index, note)| {
+                                    self.t3_dashboard_note_row(
+                                        format!("t3-recent-{index}"),
+                                        &note.title,
+                                        &note.path,
+                                        cx,
+                                    )
+                                }))
+                                .when_some(entry.vault_folder.as_deref(), |section, folder| {
+                                    section.child(h_flex().child(self.t3_dashboard_files(
+                                        "t3-project-all-notes",
+                                        "All notes",
+                                        folder,
+                                        cx,
+                                    )))
+                                }),
+                        )
                     }),
             )
             .into_any_element()
+    }
+
+    fn t3_dashboard_note_row(
+        &self,
+        id: String,
+        title: &str,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let path = path.to_owned();
+        let palette = okilum_shell_kit::brand::palette(cx);
+        div()
+            .id(SharedString::from(id))
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|row| row.bg(palette.surface_raised))
+            .child(div().min_w_0().text_ellipsis().child(title.to_owned()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.leave_vault_project(window, cx);
+                this.open_note(&path, None, window, cx);
+            }))
+    }
+
+    fn t3_dashboard_files(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let folder = folder
+            .strip_prefix(&self.vault_root)
+            .ok()
+            .map(okilum_core::vault::note_path);
+        Button::new(id)
+            .ghost()
+            .small()
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_vault_files(window, cx);
+                if let Some(folder) = folder.as_deref().filter(|folder| !folder.is_empty()) {
+                    this.reveal_in_tree(folder, window, cx);
+                }
+            }))
     }
 
     fn t3_project_header(&self, entry: &T3Entry, cx: &mut Context<Self>) -> impl IntoElement {
@@ -204,8 +370,7 @@ impl Reader {
         let folder = entry
             .vault_folder
             .as_deref()
-            .and_then(|path| path.strip_prefix(&self.vault_root).ok())
-            .map(okilum_core::vault::note_path);
+            .filter(|path| path.starts_with(&self.vault_root));
         let project_url = directory
             .identity
             .as_ref()
@@ -261,18 +426,7 @@ impl Reader {
                         },
                     )
                     .when_some(folder, |bar, folder| {
-                        bar.child(
-                            Button::new("t3-project-files")
-                                .ghost()
-                                .small()
-                                .label("Files")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.show_vault_files(window, cx);
-                                    if !folder.is_empty() {
-                                        this.reveal_in_tree(&folder, window, cx);
-                                    }
-                                })),
-                        )
+                        bar.child(self.t3_dashboard_files("t3-project-files", "Files", folder, cx))
                     })
                     .when_some(project_url, |bar, url| {
                         bar.child(web_link("t3-project-open", "Open in T3", url))

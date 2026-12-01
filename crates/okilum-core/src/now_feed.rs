@@ -21,10 +21,11 @@ const GROUP_TITLES: [&str; 5] = [
     "Available",
     "Waiting on others",
 ];
+const REVIEW_SUBGROUP: &str = "review";
 const SUBGROUPS: [(&str, &str); 4] = [
     ("intent", "Intentions"),
     ("soon", "Due soon"),
-    ("review", "Ready to review"),
+    (REVIEW_SUBGROUP, "Ready to review"),
     ("profile", "Profile checks"),
 ];
 
@@ -259,6 +260,13 @@ impl NowFeed {
 
     pub fn group(&self, id: &str) -> Option<&FeedGroup> {
         self.groups.iter().find(|group| group.id == id)
+    }
+
+    pub fn ready_to_review(&self) -> impl Iterator<Item = &FeedItem> {
+        self.group("available")
+            .into_iter()
+            .flat_map(|group| group.items.iter().chain(&group.hidden_items))
+            .filter(|item| item.subgroup.as_deref() == Some(REVIEW_SUBGROUP))
     }
 
     /// Presentation-only overlay until the generator publishes its next snapshot.
