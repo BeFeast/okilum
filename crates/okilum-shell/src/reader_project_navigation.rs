@@ -1308,8 +1308,9 @@ impl Reader {
             self.vault.folders().clone(),
         );
         model.refresh_t3(
-            self.project_navigation.t3.entries.clone(),
+            self.project_navigation.t3.picker_entries(),
             self.sidebar.recent_t3_projects.clone(),
+            self.project_navigation.t3.linked_groups(),
             self.project_navigation.t3.error.clone(),
         );
         model
@@ -1320,8 +1321,9 @@ impl Reader {
         for picker in self.pickers() {
             picker.update(cx, |picker, cx| {
                 picker.update_t3(
-                    t3.entries.clone(),
+                    t3.picker_entries(),
                     self.sidebar.recent_t3_projects.clone(),
+                    t3.linked_groups(),
                     t3.error.clone(),
                     t3.loading,
                     cx,

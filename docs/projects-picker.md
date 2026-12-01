@@ -44,3 +44,18 @@ Ready to review section. Notes shows the three most recently modified
 Markdown files in the project folders. All notes opens Files at the tracked
 folder. The dashboard reads its vault sources on a background worker and
 updates in response to the vault watcher.
+
+## Linked T3 environments
+
+The picker appends one section per linked machine after the connected T3's
+Pinned, Brain and Code sections. Okilum uses its existing MCP sign-in for
+`t3_environment_links` and the environment-scoped `t3_project_list`. Project and
+thread IDs are scoped to their machine. A failed peer read leaves a muted
+section line with T3's reason.
+
+The installed T3 protocol streams the local directory and can relay individual
+linked conversations. It exposes linked catalogs through listing tools. Okilum
+refreshes those lists while Projects, the project switcher, the command palette
+or a linked dashboard is visible. Selecting a linked project opens its T3
+dashboard. Files and vault blocks appear when the tracked folder exists in the
+open vault.

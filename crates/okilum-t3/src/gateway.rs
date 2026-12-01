@@ -115,6 +115,30 @@ pub trait ManagerGateway: Send + Sync {
         self.list_projects()
     }
 
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        Err(GatewayError::Unsupported {
+            tool: "t3_environment_links".into(),
+        })
+    }
+
+    fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {
+        let _ = environment_id;
+        Err(GatewayError::Unsupported {
+            tool: "t3_project_list".into(),
+        })
+    }
+
+    fn linked_project_threads(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+    ) -> GatewayResult<Vec<ThreadSummary>> {
+        let _ = (environment_id, project_id);
+        Err(GatewayError::Unsupported {
+            tool: "t3_thread_list".into(),
+        })
+    }
+
     /// The native shell stream uses a separate, explicitly paired credential.
     fn project_stream_client(
         &self,

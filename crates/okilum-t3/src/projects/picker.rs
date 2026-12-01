@@ -103,6 +103,7 @@ pub struct ManagerObservation {
 pub enum GroupKey {
     Recent,
     Domain(String),
+    Linked(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowKey {
@@ -153,17 +154,33 @@ pub struct Group {
     pub collapsed: bool,
     pub rows: Vec<Row>,
     pub problems: Vec<Problem>,
+    pub unavailable: Option<String>,
 }
 
 /// A picker entry projected from the T3 catalog in the context of this vault.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct T3Entry {
     pub id: String,
+    pub peer: Option<crate::ServerIdentity>,
     pub group: catalog::Group,
     pub vault_folder: Option<PathBuf>,
     pub repository: Option<String>,
     pub project: Project,
     pub activity: catalog::Activity,
+}
+
+impl T3Entry {
+    pub fn group_label(&self) -> &str {
+        self.peer
+            .as_ref()
+            .map_or(self.group.label(), |peer| &peer.label)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedGroup {
+    pub identity: crate::ServerIdentity,
+    pub error: Option<String>,
 }
 
 pub struct PickerModel {
@@ -178,6 +195,7 @@ pub struct PickerModel {
     observations: BTreeMap<PathBuf, ManagerObservation>,
     t3: Option<Vec<T3Entry>>,
     recent_t3: Vec<String>,
+    linked: Vec<LinkedGroup>,
     connection_error: Option<String>,
 }
 impl PickerModel {
@@ -206,6 +224,7 @@ impl PickerModel {
             observations: BTreeMap::new(),
             t3: None,
             recent_t3: Vec::new(),
+            linked: Vec::new(),
             connection_error: None,
         };
         model.refresh(discovery);
@@ -234,11 +253,19 @@ impl PickerModel {
         &mut self,
         mut entries: Vec<T3Entry>,
         recent: Vec<String>,
+        mut linked: Vec<LinkedGroup>,
         error: Option<String>,
     ) {
         entries.sort_by_cached_key(|entry| (entry.project.name.to_lowercase(), entry.id.clone()));
         self.t3 = Some(entries);
         self.recent_t3 = recent;
+        linked.sort_by_cached_key(|group| {
+            (
+                group.identity.label.to_lowercase(),
+                group.identity.environment_id.clone(),
+            )
+        });
+        self.linked = linked;
         self.connection_error = error;
     }
 
@@ -264,7 +291,7 @@ impl PickerModel {
                 entry.project.name,
                 location,
                 entry.repository.as_deref().unwrap_or_default(),
-                entry.group.label()
+                entry.group_label()
             )
             .to_lowercase();
             self.filter.matches(entry.project.kind)
@@ -281,7 +308,7 @@ impl PickerModel {
             },
             project: entry.project.clone(),
             t3: Some(entry.clone()),
-            domain: entry.group.label().into(),
+            domain: entry.group_label().into(),
             location: entry
                 .vault_folder
                 .as_deref()
@@ -304,13 +331,13 @@ impl PickerModel {
             .filter_map(|id| entries.iter().find(|entry| &entry.id == id))
             .chain(self.recent.iter().filter_map(|folder| {
                 // Existing history is folder-based. Only migrate an unambiguous match.
-                let mut matching = entries
-                    .iter()
-                    .filter(|entry| entry.vault_folder.as_ref() == Some(folder));
+                let mut matching = entries.iter().filter(|entry| {
+                    entry.peer.is_none() && entry.vault_folder.as_ref() == Some(folder)
+                });
                 let entry = matching.next()?;
                 matching.next().is_none().then_some(entry)
             }))
-            .filter(|entry| seen.insert(&entry.id) && matches(entry))
+            .filter(|entry| entry.peer.is_none() && seen.insert(&entry.id) && matches(entry))
             .take(RECENT_LIMIT)
             .map(|entry| row(entry, GroupKey::Recent))
             .collect();
@@ -323,6 +350,7 @@ impl PickerModel {
                 collapsed: false,
                 rows: recent,
                 problems: Vec::new(),
+                unavailable: None,
             });
         }
         for group in catalog::Group::ALL {
@@ -331,7 +359,7 @@ impl PickerModel {
             let collapsed = self.query.trim().is_empty() && self.collapsed.contains(label);
             let matching = entries
                 .iter()
-                .filter(|entry| entry.group == group && matches(entry));
+                .filter(|entry| entry.peer.is_none() && entry.group == group && matches(entry));
             let count = matching.clone().count();
             if count > 0 {
                 groups.push(Group {
@@ -345,6 +373,33 @@ impl PickerModel {
                         matching.map(|entry| row(entry, key.clone())).collect()
                     },
                     problems: Vec::new(),
+                    unavailable: None,
+                });
+            }
+        }
+        for linked in &self.linked {
+            let identity = &linked.identity;
+            let key = GroupKey::Linked(identity.environment_id.clone());
+            let rows: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.peer.as_ref() == Some(identity) && matches(entry))
+                .map(|entry| row(entry, key.clone()))
+                .collect();
+            let unreachable_matches = linked.error.is_some()
+                && self
+                    .query
+                    .split_whitespace()
+                    .all(|word| identity.label.to_lowercase().contains(&word.to_lowercase()));
+            let unfiltered = self.query.trim().is_empty() && self.filter == KindFilter::All;
+            if !rows.is_empty() || unreachable_matches || unfiltered {
+                groups.push(Group {
+                    key,
+                    label: identity.label.clone(),
+                    count: rows.len(),
+                    collapsed: false,
+                    rows,
+                    problems: Vec::new(),
+                    unavailable: linked.error.clone(),
                 });
             }
         }
@@ -544,6 +599,7 @@ impl PickerModel {
                 collapsed: false,
                 rows: recent,
                 problems: Vec::new(),
+                unavailable: None,
             });
         }
         let mut domains = BTreeMap::<String, Vec<&Project>>::new();
@@ -569,6 +625,7 @@ impl PickerModel {
                 key: key.clone(),
                 count: projects.len() + problems.len(),
                 problems: if collapsed { Vec::new() } else { problems },
+                unavailable: None,
                 collapsed,
                 rows: if collapsed {
                     Vec::new()

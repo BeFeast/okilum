@@ -36,18 +36,12 @@ impl Reader {
         // A vault Manager keeps its existing binding, credentials and draft.
         // A project without a vault can still show its named Manager as chat.
         let candidate = directory
-            .entries
-            .iter()
-            .find(|entry| {
-                Some(&entry.id) == directory.active_id.as_ref() && !directory.permits_local_views()
-            })
+            .active_entry()
+            .filter(|_| !directory.permits_local_views())
             .and_then(|entry| {
-                let threads: Vec<_> = directory
-                    .threads
-                    .values()
-                    .filter(|thread| thread.project_id == entry.id)
-                    .collect();
-                directory.threads.get(named_manager(entry, &threads)?)
+                let threads: Vec<_> = directory.threads_for(entry).collect();
+                let manager = named_manager(entry, &threads)?;
+                threads.into_iter().find(|thread| thread.id == manager)
             });
         if let Some(thread) = candidate {
             if directory
@@ -74,9 +68,7 @@ impl Reader {
     ) {
         let directory = &mut self.project_navigation.t3;
         let sources = directory
-            .entries
-            .iter()
-            .find(|entry| Some(&entry.id) == directory.active_id.as_ref())
+            .active_entry()
             .and_then(|entry| entry.vault_folder.as_deref())
             .and_then(|folder| Sources::new(&self.vault_root, folder));
         let dashboard = &mut directory.dashboard;
@@ -130,15 +122,18 @@ impl Reader {
 
     pub(crate) fn render_t3_dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
         let directory = &self.project_navigation.t3;
-        let Some(id) = &directory.active_id else {
+        if directory.active_id.is_none() {
             return div().into_any_element();
-        };
-        let entry = directory.entries.iter().find(|entry| &entry.id == id);
-        let tabs = self
-            .project_navigation
-            .active
-            .as_ref()
-            .is_some_and(|project| self.project_navigation.boards.contains_key(&project.folder));
+        }
+        let entry = directory.active_entry();
+        let tabs = directory.permits_local_views()
+            && self
+                .project_navigation
+                .active
+                .as_ref()
+                .is_some_and(|project| {
+                    self.project_navigation.boards.contains_key(&project.folder)
+                });
         let content = if let Some(chat) = &directory.dashboard.chat {
             chat.clone().into_any_element()
         } else if let Some(entry) = entry {
@@ -158,11 +153,7 @@ impl Reader {
     fn render_t3_overview(&self, entry: &T3Entry, cx: &mut Context<Self>) -> AnyElement {
         let directory = &self.project_navigation.t3;
         let blocks = &directory.dashboard.vault_blocks;
-        let threads: Vec<_> = directory
-            .threads
-            .values()
-            .filter(|thread| thread.project_id == entry.id)
-            .collect();
+        let threads: Vec<_> = directory.threads_for(entry).collect();
         let bound_manager = self.project.as_ref().and_then(|view| {
             let binding = view.read(cx).binding.as_ref()?;
             (binding.manager.project_id.as_deref() == Some(entry.id.as_str()))
@@ -209,6 +200,14 @@ impl Reader {
                     .py_5()
                     .gap_6()
                     .child(self.t3_project_header(entry, cx))
+                    .when_some(directory.thread_error(entry), |view, error| {
+                        view.child(
+                            div()
+                                .text_sm()
+                                .text_color(okilum_shell_kit::brand::palette(cx).text_muted)
+                                .child(format!("Threads unavailable · {error}")),
+                        )
+                    })
                     .when_some(blocks.goal.as_ref(), |view, goal| {
                         view.child(
                             section("Stage goal").child(div().text_ellipsis().child(goal.clone())),
@@ -364,23 +363,27 @@ impl Reader {
     fn t3_project_header(&self, entry: &T3Entry, cx: &mut Context<Self>) -> impl IntoElement {
         let directory = &self.project_navigation.t3;
         let repo = directory
-            .projects
-            .get(&entry.id)
+            .project_for(entry)
             .and_then(|project| project.repository_identity.as_ref());
         let folder = entry
             .vault_folder
             .as_deref()
             .filter(|path| path.starts_with(&self.vault_root));
-        let project_url = directory
-            .identity
+        let project_url = entry
+            .peer
             .as_ref()
+            .or(directory.identity.as_ref())
             .zip(directory.origin.as_deref())
             .and_then(|(identity, origin)| {
                 let mut url = url::Url::parse(origin).ok()?;
                 url.path_segments_mut()
                     .ok()?
                     .push("projects")
-                    .push(&format!("{}:{}", identity.environment_id, entry.id));
+                    .push(&format!(
+                        "{}:{}",
+                        identity.environment_id,
+                        linked::raw_project_id(entry)
+                    ));
                 Some(url.to_string())
             });
         v_flex()
@@ -546,9 +549,8 @@ impl Reader {
     fn open_dashboard_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         let directory = &mut self.project_navigation.t3;
         let Some(thread) = directory
-            .threads
-            .get(id)
-            .filter(|thread| Some(&thread.project_id) == directory.active_id.as_ref())
+            .active_entry()
+            .and_then(|entry| directory.threads_for(entry).find(|thread| thread.id == id))
         else {
             return;
         };

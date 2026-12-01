@@ -8,8 +8,9 @@ use std::{
 };
 
 mod dashboard;
+mod linked;
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Snapshot {
     entries: Vec<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
@@ -29,6 +30,8 @@ pub(crate) struct Directory {
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
+    linked: BTreeMap<String, linked::Machine>,
+    linked_worker: Option<Task<()>>,
     pub(super) loading: bool,
     epoch: u64,
     worker: Option<Task<()>>,
@@ -63,6 +66,8 @@ impl Directory {
             cancel.cancel();
         }
         self.worker.take();
+        self.linked_worker.take();
+        self.linked.clear();
         self.gateway = None;
         self.client = None;
         self.identity = None;
@@ -166,10 +171,11 @@ impl Reader {
                         picker_gateway(environment, fixture, access.clone(), cx)
                     })?
                     .await?;
-                this.update(cx, |reader, _| {
+                this.update(cx, |reader, cx| {
                     let directory = &mut reader.project_navigation.t3;
                     if directory.epoch == epoch {
                         directory.gateway = Some((alias.clone(), gateway.clone()));
+                        reader.start_linked_picker(epoch, gateway.clone(), access.clone(), cx);
                     }
                 })?;
                 let source = gateway.clone();
@@ -194,8 +200,14 @@ impl Reader {
                 let mut catalog = catalog::Catalog::default();
                 if let Ok(projects) = projects.as_ref() {
                     catalog.replace_projects(projects.clone());
-                    let rows =
-                        make_snapshot(cx.background_executor(), &alias, &vault, &catalog).await;
+                    let rows = make_snapshot(
+                        cx.background_executor(),
+                        Some(&alias),
+                        &vault,
+                        &catalog,
+                        None,
+                    )
+                    .await;
                     this.update(cx, |reader, cx| {
                         reader.publish_t3_picker(epoch, Some(rows), None, cx)
                     })?;
@@ -213,41 +225,21 @@ impl Reader {
                                     break;
                                 }
                                 for row in gateway.list_threads(&project.id).unwrap_or_default() {
-                                    threads.insert(
-                                        row.thread_id.clone(),
-                                        okilum_t3::stream::shell::Thread {
-                                            id: row.thread_id,
-                                            project_id: project.id.clone(),
-                                            title: row.title,
-                                            status: row.status,
-                                            active_run_id: row.active_run_id,
-                                            latest_run_id: row.latest_run_id,
-                                            settled: row.settled,
-                                            settled_at: row.settled_at,
-                                            parent_thread_id: row.parent_thread_id,
-                                            created_at: row.created_at,
-                                            updated_at: Some(row.updated_at),
-                                            model: Some(row.model),
-                                            pull_requests: row.pull_requests.map(|prs| {
-                                                prs.into_iter()
-                                                    .filter_map(|pr| {
-                                                        serde_json::from_value(pr).ok()
-                                                    })
-                                                    .collect()
-                                            }),
-                                            linked_pull_request: row
-                                                .linked_pull_request
-                                                .and_then(|pr| serde_json::from_value(pr).ok()),
-                                            ..Default::default()
-                                        },
-                                    );
+                                    let thread = summary_thread(row, &project.id);
+                                    threads.insert(thread.id.clone(), thread);
                                 }
                             }
                             threads
                         })
                         .await;
-                    let rows =
-                        make_snapshot(cx.background_executor(), &alias, &vault, &catalog).await;
+                    let rows = make_snapshot(
+                        cx.background_executor(),
+                        Some(&alias),
+                        &vault,
+                        &catalog,
+                        None,
+                    )
+                    .await;
                     this.update(cx, |reader, cx| {
                         reader.publish_t3_picker(
                             epoch,
@@ -306,9 +298,10 @@ impl Reader {
                                 if catalog.apply(updates) {
                                     let rows = make_snapshot(
                                         cx.background_executor(),
-                                        &alias,
+                                        Some(&alias),
                                         &vault,
                                         &catalog,
+                                        None,
                                     )
                                     .await;
                                     this.update(cx, |reader, cx| {
@@ -368,6 +361,7 @@ impl Reader {
                 let folder = self.vault_root.join(relative);
                 T3Entry {
                     id: name.to_string(),
+                    peer: None,
                     group: catalog::Group::Brain,
                     vault_folder: Some(folder.clone()),
                     repository: None,
@@ -400,7 +394,7 @@ impl Reader {
             return;
         }
         let directory = &mut self.project_navigation.t3;
-        let Some(entry) = directory.entries.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = directory.entry(id) else {
             return;
         };
         let project = entry.project.clone();
@@ -434,10 +428,15 @@ impl Reader {
             directory.clear_activity();
         }
         directory.error = error;
+        self.refresh_t3_picker(cx);
+    }
+
+    fn refresh_t3_picker(&mut self, cx: &mut Context<Self>) {
+        let directory = &self.project_navigation.t3;
         let active_entry = directory
-            .entries
-            .iter()
-            .find(|entry| Some(&entry.id) == directory.active_id.as_ref());
+            .active_id
+            .as_deref()
+            .and_then(|id| directory.entry(id));
         if let (Some(active), Some(entry)) = (&mut self.project_navigation.active, active_entry) {
             active.name.clone_from(&entry.project.name);
             active
@@ -492,9 +491,22 @@ fn picker_gateway(
                 "expires_at": 4_000_000_000u64, "scope": "orchestration:read",
             }))?;
             let token = okilum_t3::stream::NativeToken::from_secret(&environment, &secret)?;
-            let gateway =
-                okilum_t3::SessionGateway::native(environment, Some(token))?.with_access(access);
-            Ok(Arc::new(gateway) as Arc<dyn okilum_t3::ManagerGateway>)
+            let gateway = okilum_t3::SessionGateway::native(environment.clone(), Some(token))?
+                .with_access(access.clone());
+            let mcp = okilum_t3::McpGateway::new(
+                environment,
+                Some(okilum_t3::StoredToken {
+                    access_token: "verify-fixture".into(),
+                    expires_at: 4_000_000_000,
+                    scope: "orchestration:read".into(),
+                    client_id: "fixture".into(),
+                }),
+            )?
+            .with_access(access);
+            Ok(
+                Arc::new(okilum_t3::PairedGateway::new(gateway, Arc::new(mcp)))
+                    as Arc<dyn okilum_t3::ManagerGateway>,
+            )
         });
     }
     if reader_t3_settings::signed_out(&environment.origin(), cx) {
@@ -506,9 +518,10 @@ fn picker_gateway(
 
 async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
-    alias: &str,
+    alias: Option<&str>,
     vault: &Path,
     catalog: &catalog::Catalog,
+    peer: Option<okilum_t3::ServerIdentity>,
 ) -> Snapshot {
     let threads = catalog.threads.clone();
     let project_map = catalog.projects.clone();
@@ -520,7 +533,7 @@ async fn make_snapshot(
         .collect::<Vec<_>>();
     let mut counts = catalog.activity();
     let vault = vault.to_owned();
-    let alias = alias.to_owned();
+    let alias = alias.map(str::to_owned);
     let (entries, local_views) = executor
         .spawn(async move {
             let mut local_views = BTreeSet::new();
@@ -528,7 +541,7 @@ async fn make_snapshot(
                 .into_iter()
                 .map(|row| {
                     let folder = catalog::vault_folder(&vault, &row);
-                    if let Some(folder) = &folder {
+                    if let Some(folder) = folder.as_ref().filter(|_| peer.is_none()) {
                         // Plain folders need only the T3 dashboard and Files.
                         // Preserve legacy views for registered vault projects.
                         if !matches!(
@@ -549,7 +562,7 @@ async fn make_snapshot(
                         .and_then(|folder| folder.strip_prefix(&vault).ok())
                         .map(okilum_core::vault::note_path)
                         .unwrap_or_default();
-                    let logo = if row.project_icon.is_none() {
+                    let logo = if peer.is_none() && row.project_icon.is_none() {
                         okilum_t3::projects::icon::t3_logo(
                             folder.as_deref().unwrap_or(Path::new(&row.workspace_root)),
                             &relative,
@@ -563,21 +576,27 @@ async fn make_snapshot(
                         repository: row
                             .repository_identity
                             .and_then(|identity| identity.display_name),
-                        id: row.id.clone(),
+                        id: match &peer {
+                            Some(identity) => {
+                                linked::project_key(&identity.environment_id, &row.id)
+                            }
+                            None => row.id.clone(),
+                        },
+                        peer: peer.clone(),
                         group,
                         vault_folder: folder.clone(),
                         project: Project {
                             folder: folder.unwrap_or_default(),
                             name: row.title,
                             kind,
-                            environment: Some(alias.clone()),
+                            environment: alias.clone(),
                             manager_project: None,
                             manager: okilum_t3::projects::Manager::NotStarted,
                             appearance: okilum_t3::projects::Appearance {
                                 icon: row.project_icon,
                                 logo,
                                 executor_project: Some(row.id),
-                                source_checkout: Some(row.workspace_root),
+                                source_checkout: peer.is_none().then_some(row.workspace_root),
                             },
                         },
                     }
@@ -591,5 +610,34 @@ async fn make_snapshot(
         entries,
         projects: project_map,
         threads,
+    }
+}
+
+fn summary_thread(
+    row: okilum_t3::ThreadSummary,
+    project_id: &str,
+) -> okilum_t3::stream::shell::Thread {
+    okilum_t3::stream::shell::Thread {
+        id: row.thread_id,
+        project_id: project_id.to_owned(),
+        title: row.title,
+        status: row.status,
+        active_run_id: row.active_run_id,
+        latest_run_id: row.latest_run_id,
+        settled: row.settled,
+        settled_at: row.settled_at,
+        parent_thread_id: row.parent_thread_id,
+        created_at: row.created_at,
+        updated_at: Some(row.updated_at),
+        model: Some(row.model),
+        pull_requests: row.pull_requests.map(|prs| {
+            prs.into_iter()
+                .filter_map(|pr| serde_json::from_value(pr).ok())
+                .collect()
+        }),
+        linked_pull_request: row
+            .linked_pull_request
+            .and_then(|pr| serde_json::from_value(pr).ok()),
+        ..Default::default()
     }
 }

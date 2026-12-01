@@ -25,6 +25,7 @@ class Fixture:
         self.expand = expand
         self.snapshot = dict(snapshotSequence=1, projects=expand(spec["projects"]),
                              threads=expand(spec.get("threads", [])))
+        self.linked = expand(spec.get("linked", []))
         self.conversations = expand(spec.get("conversations", {}))
         self.subscriptions = set()
         self.lock = threading.Lock()
@@ -48,6 +49,47 @@ class Fixture:
             def do_POST(self):
                 if self.path == "/api/auth/websocket-ticket":
                     self.json_response({"ticket": "verify-ticket"}, 503 if fixture.offline else 200)
+                elif self.path == "/mcp":
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    method = body["method"]
+                    if method == "notifications/initialized":
+                        self.json_response({}, 202)
+                        return
+                    if method == "initialize":
+                        result = {"protocolVersion": "2025-06-18"}
+                    elif method == "tools/list":
+                        result = {"tools": [{"name": name} for name in (
+                            "t3_environment_read", "t3_thread_read", "t3_thread_send",
+                            "t3_environment_links", "t3_project_list", "t3_thread_list",
+                        )]}
+                    elif method == "tools/call":
+                        params = body["params"]
+                        name = params["name"]
+                        args = params["arguments"]
+                        if name == "t3_environment_links":
+                            value = {"environmentId": "fixture", "links": [
+                                {"environmentId": peer["id"], "label": peer["label"],
+                                 "status": "unreachable" if peer.get("error") else "reachable",
+                                 "lastError": peer.get("error")}
+                                for peer in fixture.linked
+                            ]}
+                        elif name == "t3_project_list" and "environmentId" not in args:
+                            value = {"projects": fixture.snapshot["projects"], "nextCursor": None}
+                        else:
+                            peer = next(peer for peer in fixture.linked
+                                        if peer["id"] == args["environmentId"])
+                            if name == "t3_project_list":
+                                value = {"projects": peer["projects"], "nextCursor": None}
+                            elif name == "t3_thread_list":
+                                value = {"threads": [thread for thread in peer.get("threads", [])
+                                                     if thread["projectId"] == args["projectId"]],
+                                         "nextCursor": None}
+                            else:
+                                raise AssertionError(f"Unexpected tool: {name}")
+                        result = {"structuredContent": value}
+                    else:
+                        raise AssertionError(f"Unexpected MCP method: {method}")
+                    self.json_response({"jsonrpc": "2.0", "id": body["id"], "result": result})
                 else:
                     self.send_error(404)
 
@@ -78,13 +120,22 @@ class Fixture:
                                 ]})
                                 fixture.subscriptions.add(self)
                                 fixture.ready.set()
-                            elif message["_tag"] == "Request" and message["tag"] == "orchestration.subscribeThread":
-                                thread_id = message["payload"]["threadId"]
-                                if thread_id not in fixture.conversations:
+                            elif message["_tag"] == "Request" and message["tag"] in (
+                                "orchestration.subscribeThread", "peerLinks.subscribeThread",
+                            ):
+                                payload = message["payload"]
+                                thread_id = payload["threadId"]
+                                if message["tag"] == "peerLinks.subscribeThread":
+                                    peer = next(peer for peer in fixture.linked
+                                                if peer["id"] == payload["environmentId"])
+                                    conversations = peer.get("conversations", {})
+                                else:
+                                    conversations = fixture.conversations
+                                if thread_id not in conversations:
                                     return
                                 self.send_frame({"_tag": "Chunk", "requestId": message["id"], "values": [
                                     {"kind": "snapshot", "snapshotSequence": 1,
-                                     "projection": fixture.conversations[thread_id]},
+                                     "projection": conversations[thread_id]},
                                     {"kind": "synchronized"},
                                 ]})
                             elif message["_tag"] == "Ping":

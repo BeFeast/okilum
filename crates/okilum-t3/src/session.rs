@@ -642,6 +642,22 @@ impl ManagerGateway for PairedGateway {
         self.list_projects()
     }
 
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        self.mcp.linked_environments()
+    }
+
+    fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {
+        self.mcp.linked_projects(environment_id)
+    }
+
+    fn linked_project_threads(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+    ) -> GatewayResult<Vec<ThreadSummary>> {
+        self.mcp.linked_project_threads(environment_id, project_id)
+    }
+
     fn project_stream_client(
         &self,
     ) -> crate::stream::StreamResult<Option<crate::stream::NativeClient>> {

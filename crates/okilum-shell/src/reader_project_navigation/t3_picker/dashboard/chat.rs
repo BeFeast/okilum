@@ -12,6 +12,7 @@ pub(super) struct Chat {
     feed: Entity<Feed>,
     reader: WeakEntity<Reader>,
     identity: Option<okilum_t3::ServerIdentity>,
+    linked_environment: Option<String>,
     origin: Option<String>,
     client: Option<Arc<NativeClient>>,
     projection: Arc<Mutex<Projection>>,
@@ -39,8 +40,12 @@ impl Chat {
         reader: WeakEntity<Reader>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let peer = directory
+            .active_entry()
+            .and_then(|entry| entry.peer.clone());
         let mut chat = Self {
-            identity: directory.identity.clone(),
+            linked_environment: peer.as_ref().map(|peer| peer.environment_id.clone()),
+            identity: peer.or_else(|| directory.identity.clone()),
             projection: Arc::new(Mutex::new(Projection::new(&thread.id, &thread.project_id))),
             thread_id: thread.id,
             title: thread.title,
@@ -69,11 +74,19 @@ impl Chat {
         self.loading = true;
         let thread_id = self.thread_id.clone();
         let projection = self.projection.clone();
+        let linked_environment = self.linked_environment.clone();
         self._stream = Some(cx.spawn(async move |this, cx| {
             let result: anyhow::Result<()> = async {
                 let mut stream = cx
                     .background_executor()
-                    .spawn(async move { client.subscribe(&thread_id, None) })
+                    .spawn(async move {
+                        match linked_environment {
+                            Some(environment) => {
+                                client.subscribe_linked_thread(&environment, &thread_id)
+                            }
+                            None => client.subscribe(&thread_id, None),
+                        }
+                    })
                     .await?;
                 let cancel = stream.cancellation()?;
                 this.update(cx, |chat, _| chat.cancel = Some(cancel))?;
@@ -124,11 +137,17 @@ impl Chat {
         self.history_error = None;
         let thread = self.thread_id.clone();
         let projection = self.projection.clone();
+        let linked_environment = self.linked_environment.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let page = client.history(&thread, request.cursor())?;
+                    let page = match linked_environment {
+                        Some(environment) => {
+                            client.linked_history(&environment, &thread, request.cursor())?
+                        }
+                        None => client.history(&thread, request.cursor())?,
+                    };
                     projection.lock().unwrap().apply_history(&request, page)
                 })
                 .await;

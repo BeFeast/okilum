@@ -804,6 +804,9 @@ def run(args, scenario, output, result):
                             if 't3_events' in step:
                                 require(t3 is not None, 't3_events needs a t3_projects fixture')
                                 t3.publish(step['t3_events'])
+                            if 't3_linked' in step:
+                                require(t3 is not None, 't3_linked needs a t3_projects fixture')
+                                t3.linked = t3.expand(step['t3_linked'])
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
