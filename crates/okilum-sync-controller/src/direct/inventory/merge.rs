@@ -497,9 +497,15 @@ impl Controller {
                     "first Sync has no completed publication"
                 );
                 if session.store.binding.phase != Phase::Complete {
-                    session.store.verify_published()?;
-                    session.store.binding.phase = Phase::PeerComplete;
-                    session.store.save()?;
+                    // Once verified and durably authorized, transport may
+                    // already have resumed even if Finish lost its reply.
+                    if !cfg!(target_os = "linux")
+                        || session.store.binding.phase != Phase::PeerComplete
+                    {
+                        session.store.verify_published()?;
+                        session.store.binding.phase = Phase::PeerComplete;
+                        session.store.save()?;
+                    }
                     if let Some(scope) = session.scope.take() {
                         scope.release_and_resume()?;
                     } else {
@@ -547,6 +553,13 @@ impl Controller {
                             &authorized.daemon,
                             &authorized.folder_id,
                             hold,
+                        )?;
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        ScopedHold::retry_unpublished_cancel(
+                            &authorized.daemon,
+                            &authorized.folder_id,
+                            &operation.to_string(),
                         )?;
                     }
                 }

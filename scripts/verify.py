@@ -250,9 +250,17 @@ def generate_markdown(spec):
 
 
 def generate_json(spec):
-    """Exactly N ASCII bytes of one JSON array, one record per line. `valid: false`
-    puts a trailing comma (error_at: end) or a bare word (error_at: middle) in it."""
+    """Exactly N ASCII bytes of a JSON array. The default uses one record per
+    line. `numeric_line` makes a valid, space-free row. For record fixtures,
+    `valid: false` inserts a trailing comma or a bare word (`error_at: middle`)."""
     size = fixture_size(spec)
+    if spec.get('numeric_line'):
+        # A long row with no whitespace boundaries for incremental shaping.
+        opener = b'["latencyprobe",'
+        remaining = size - len(opener) - len(b']\n')
+        require(remaining > 0, f'Fixture {spec["path"]} too small')
+        pairs, odd = divmod(remaining - 1, 2)
+        return opener + b'1,' * pairs + (b'10' if odd else b'1') + b']\n'
     valid = spec.get('valid', True)
     if spec.get('single_line'):
         sep, opener = ',', '['

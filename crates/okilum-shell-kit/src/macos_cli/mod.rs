@@ -92,8 +92,9 @@ fn is_owned(path: &Path) -> bool {
     file.read_exact(&mut header).is_ok() && header == OWNED_HEADER
 }
 
-pub fn remove() -> io::Result<()> {
-    if let Some(path) = owned_command() {
+/// Remove the launcher discovered before moving the installed app to Trash.
+pub fn remove(path: &Path) -> io::Result<()> {
+    if is_owned(path) {
         fs::remove_file(path)?;
     }
     Ok(())

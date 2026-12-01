@@ -1,0 +1,33 @@
+# #2803: enter Edit, put the caret inside the first string, then type one key.
+# Float the editor to keep the headless software compositor's fill cost bounded.
+generate:
+  - path: long.json
+    kind: json
+    mib: 4
+    numeric_line: true
+open: long.json
+region: [303, 164, 720, 400]
+ready_text: long.json
+rig:
+  persistent_pointer: true
+  floating: [760, 440]
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl]
+    text: latencyprobe
+    max_ms: 2000
+  - id: position-caret
+    keys: [Home, Right, Right]
+  - id: insert-one-letter
+    keys: [x]
+    # The shifted tall letter appears outside the caret's blink region.
+    pixels:
+      region: [363, 272, 3, 4]
+      expression: "max(r,max(g,b))<0.65?1:0"
+      min: 4
+      max: 12
+    max_ms: 50
+  - id: verify-edited-text
+    keys: [Home]
+    text: xlatencyprobe
