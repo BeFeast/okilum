@@ -93,11 +93,11 @@ impl Catalog {
 
     pub fn activity(&self) -> BTreeMap<String, Activity> {
         let mut counts: BTreeMap<String, Activity> = BTreeMap::new();
-        for thread in self.threads.values() {
+        for thread in self.threads.values().filter(|thread| !thread.is_settled()) {
             counts
                 .entry(thread.project_id.clone())
                 .or_default()
-                .record(&thread.status);
+                .record(thread.effective_status());
         }
         counts
     }

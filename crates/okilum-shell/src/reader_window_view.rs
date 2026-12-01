@@ -1338,7 +1338,8 @@ impl Reader {
             });
         // A mounted native conversation supplies its own identity/status/actions.
         // Do not stack the Reader's generic Manager title above that header.
-        let manager_headerless = self.project_navigation.active.is_some() && self.project.is_some();
+        let manager_headerless = self.project_navigation.active.is_some()
+            && (self.project.is_some() || self.has_t3_dashboard_manager());
         let panels: Vec<_> = [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks]
             .into_iter()
             .filter(|panel| workspace_panels.visible(*panel, available))

@@ -172,6 +172,7 @@ impl Reader {
         for (area, board) in &self.project_navigation.boards {
             let visible = active == Some(area)
                 && self.project_navigation.board_visible
+                && !self.viewing_t3_dashboard()
                 && self.project_navigation.section == reader_project_navigation::Section::Reader;
             let records = self.project_navigation.records.get(area);
             let record_tab = records.is_some_and(|records| records.read(cx).kind.is_some());
@@ -193,23 +194,8 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(active) = self.project_navigation.active.as_ref().filter(|active| {
-            self.project_navigation.t3.active_id.is_some()
-                && self.project_navigation.board_visible
-                && active.folder.as_os_str().is_empty()
-        }) {
-            return v_flex()
-                .size_full()
-                .p_6()
-                .gap_2()
-                .child(div().text_lg().child(active.name.clone()))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This T3 project has no folder in this vault."),
-                )
-                .into_any_element();
+        if self.viewing_t3_dashboard() {
+            return self.render_t3_dashboard(cx);
         }
         let board = self
             .project_navigation

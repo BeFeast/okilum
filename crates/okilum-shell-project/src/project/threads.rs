@@ -301,7 +301,7 @@ mod tests {
             active_run_id: None,
             latest_run_id: None,
             archived_at: None,
-            deleted_at: None,
+            ..Default::default()
         }
     }
 

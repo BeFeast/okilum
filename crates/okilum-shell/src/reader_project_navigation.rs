@@ -1045,6 +1045,7 @@ impl Reader {
                 match fresh {
                     Ok(project) => {
                         this.project_navigation.t3.active_id = None;
+                        this.reset_t3_dashboard();
                         this.finish_enter_vault_project(project, window, cx);
                     }
                     Err(error) => {
@@ -1155,7 +1156,7 @@ impl Reader {
         self.sync_projects_picker(cx);
         self.release_picker_focus(window, cx);
         self.focus_handle.focus(window, cx);
-        if relative.is_some() {
+        if relative.is_some() && self.project_navigation.t3.permits_local_views() {
             self.ensure_project_board(project.folder.clone(), window, cx);
             self.open_project_area(project.folder, window, cx);
         } else {
@@ -1178,6 +1179,7 @@ impl Reader {
         self.close_project(window, cx);
         self.project_navigation.active = None;
         self.project_navigation.t3.active_id = None;
+        self.reset_t3_dashboard();
         self.project_navigation.section = Section::Reader;
         for picker in self.pickers() {
             picker.update(cx, |picker, cx| {

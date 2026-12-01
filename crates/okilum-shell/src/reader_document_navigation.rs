@@ -302,6 +302,7 @@ impl Reader {
             self.reminders_view = false;
         }
         self.project_navigation.board_visible = false; // Accepted note; all existing save/navigation guards have passed.
+        self.close_t3_dashboard_chat();
         self.pane.current_rel = rel.to_string();
         self.pane.file_preview = if okilum_core::excalidraw::is_drawing(rel) {
             reader_files::FilePreview::load(&self.vault_root, rel)

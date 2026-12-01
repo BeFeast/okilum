@@ -207,6 +207,8 @@ pub struct ThreadSummary {
     pub pull_requests: Option<Vec<Value>>,
     #[serde(default)]
     pub settled: bool,
+    pub settled_at: Option<String>,
+    pub created_at: Option<String>,
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub item_count: u64,

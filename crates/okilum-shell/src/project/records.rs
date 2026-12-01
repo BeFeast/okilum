@@ -88,16 +88,33 @@ impl Reader {
                     .ghost()
                     .small()
                     .label(label)
-                    .selected(selected == kind)
+                    .selected(!self.viewing_t3_dashboard() && selected == kind)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.project_navigation.active.as_ref().map(|p| &p.folder)
                             != Some(&owner)
                         {
                             return;
                         }
+                        this.project_navigation.t3.show_dashboard = false;
+                        this.reset_t3_dashboard();
                         if let Some(records) = this.project_navigation.records.get(&owner) {
                             records.update(cx, |records, cx| records.select(kind, window, cx));
                         }
+                        this.sync_project_board_visibility(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.project_navigation.t3.active_id.is_some() {
+            tabs = tabs.child(
+                Button::new("project-tab-dashboard")
+                    .ghost()
+                    .small()
+                    .label("Dashboard")
+                    .selected(self.viewing_t3_dashboard())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.project_navigation.t3.show_dashboard = true;
+                        this.reset_t3_dashboard();
                         this.sync_project_board_visibility(window, cx);
                         cx.notify();
                     })),

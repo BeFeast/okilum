@@ -1,4 +1,5 @@
 """Loopback T3 directory for Projects picker acceptance scenarios."""
+from datetime import datetime, timezone
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,9 +11,11 @@ import threading
 
 class Fixture:
     def __init__(self, spec, vault, state):
+        now = datetime.now(timezone.utc).isoformat()
+
         def expand(value):
             if isinstance(value, str):
-                return value.replace("{vault}", str(vault))
+                return value.replace("{vault}", str(vault)).replace("{now}", now)
             if isinstance(value, list):
                 return [expand(item) for item in value]
             if isinstance(value, dict):
@@ -22,6 +25,7 @@ class Fixture:
         self.expand = expand
         self.snapshot = dict(snapshotSequence=1, projects=expand(spec["projects"]),
                              threads=expand(spec.get("threads", [])))
+        self.conversations = expand(spec.get("conversations", {}))
         self.subscriptions = set()
         self.lock = threading.Lock()
         self.ready = threading.Event()
@@ -48,6 +52,9 @@ class Fixture:
                     self.send_error(404)
 
             def do_GET(self):
+                if self.path == "/.well-known/t3/environment":
+                    self.json_response({"environmentId": "fixture", "label": "T3 fixture"})
+                    return
                 if self.path == "/api/projects":
                     self.json_response({"projects": fixture.snapshot["projects"]})
                     return
@@ -71,6 +78,15 @@ class Fixture:
                                 ]})
                                 fixture.subscriptions.add(self)
                                 fixture.ready.set()
+                            elif message["_tag"] == "Request" and message["tag"] == "orchestration.subscribeThread":
+                                thread_id = message["payload"]["threadId"]
+                                if thread_id not in fixture.conversations:
+                                    return
+                                self.send_frame({"_tag": "Chunk", "requestId": message["id"], "values": [
+                                    {"kind": "snapshot", "snapshotSequence": 1,
+                                     "projection": fixture.conversations[thread_id]},
+                                    {"kind": "synchronized"},
+                                ]})
                             elif message["_tag"] == "Ping":
                                 self.send_frame({"_tag": "Pong"})
                 except (ConnectionError, OSError):

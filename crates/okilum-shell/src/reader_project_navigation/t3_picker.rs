@@ -2,13 +2,33 @@
 use super::*;
 use okilum_t3::projects::{catalog, picker::T3Entry};
 use okilum_t3::stream::{CancelSubscription, StreamError};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+mod dashboard;
+
+#[derive(Default)]
+struct Snapshot {
+    entries: Vec<T3Entry>,
+    projects: BTreeMap<String, okilum_t3::Project>,
+    local_views: BTreeSet<String>,
+    threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
+}
 
 #[derive(Default)]
 pub(crate) struct Directory {
     pub(crate) entries: Vec<T3Entry>,
     pub(crate) error: Option<String>,
     pub(crate) active_id: Option<String>,
+    pub(crate) show_dashboard: bool,
+    projects: BTreeMap<String, okilum_t3::Project>,
+    local_views: BTreeSet<String>,
+    threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
+    client: Option<Arc<okilum_t3::stream::NativeClient>>,
+    identity: Option<okilum_t3::ServerIdentity>,
+    dashboard: dashboard::Dashboard,
     pub(super) loading: bool,
     epoch: u64,
     worker: Option<Task<()>>,
@@ -20,6 +40,12 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
+    pub(super) fn permits_local_views(&self) -> bool {
+        self.active_id
+            .as_ref()
+            .is_none_or(|id| self.local_views.contains(id))
+    }
+
     pub(super) fn gateway_for(
         &self,
         project: &Project,
@@ -38,6 +64,9 @@ impl Directory {
         }
         self.worker.take();
         self.gateway = None;
+        self.client = None;
+        self.identity = None;
+        self.dashboard = Default::default();
         self.clear_activity();
         self.loading = false;
     }
@@ -106,6 +135,9 @@ impl Reader {
                     {
                         directory.origin = Some(environment.origin());
                         directory.entries.clear();
+                        directory.projects.clear();
+                        directory.local_views.clear();
+                        directory.threads.clear();
                         reader.sync_projects_picker(cx);
                         reader.refresh_palette_sections(cx);
                     }
@@ -141,17 +173,29 @@ impl Reader {
                     }
                 })?;
                 let source = gateway.clone();
-                let (projects, client) = cx
+                let (projects, client, identity) = cx
                     .background_executor()
-                    .spawn(
-                        async move { (source.picker_projects(), source.project_stream_client()) },
-                    )
+                    .spawn(async move {
+                        (
+                            source.picker_projects(),
+                            source.project_stream_client(),
+                            source.server_identity().ok(),
+                        )
+                    })
                     .await;
+                let client = client.map(|client| client.map(Arc::new));
+                this.update(cx, |reader, _| {
+                    let directory = &mut reader.project_navigation.t3;
+                    if directory.epoch == epoch {
+                        directory.identity = identity;
+                        directory.client = client.as_ref().ok().and_then(Clone::clone);
+                    }
+                })?;
                 let mut catalog = catalog::Catalog::default();
                 if let Ok(projects) = projects.as_ref() {
                     catalog.replace_projects(projects.clone());
                     let rows =
-                        make_entries(cx.background_executor(), &alias, &vault, &catalog).await;
+                        make_snapshot(cx.background_executor(), &alias, &vault, &catalog).await;
                     this.update(cx, |reader, cx| {
                         reader.publish_t3_picker(epoch, Some(rows), None, cx)
                     })?;
@@ -169,9 +213,6 @@ impl Reader {
                                     break;
                                 }
                                 for row in gateway.list_threads(&project.id).unwrap_or_default() {
-                                    if row.settled {
-                                        continue;
-                                    }
                                     threads.insert(
                                         row.thread_id.clone(),
                                         okilum_t3::stream::shell::Thread {
@@ -181,8 +222,23 @@ impl Reader {
                                             status: row.status,
                                             active_run_id: row.active_run_id,
                                             latest_run_id: row.latest_run_id,
-                                            archived_at: None,
-                                            deleted_at: None,
+                                            settled: row.settled,
+                                            settled_at: row.settled_at,
+                                            parent_thread_id: row.parent_thread_id,
+                                            created_at: row.created_at,
+                                            updated_at: Some(row.updated_at),
+                                            model: Some(row.model),
+                                            pull_requests: row.pull_requests.map(|prs| {
+                                                prs.into_iter()
+                                                    .filter_map(|pr| {
+                                                        serde_json::from_value(pr).ok()
+                                                    })
+                                                    .collect()
+                                            }),
+                                            linked_pull_request: row
+                                                .linked_pull_request
+                                                .and_then(|pr| serde_json::from_value(pr).ok()),
+                                            ..Default::default()
                                         },
                                     );
                                 }
@@ -191,7 +247,7 @@ impl Reader {
                         })
                         .await;
                     let rows =
-                        make_entries(cx.background_executor(), &alias, &vault, &catalog).await;
+                        make_snapshot(cx.background_executor(), &alias, &vault, &catalog).await;
                     this.update(cx, |reader, cx| {
                         reader.publish_t3_picker(
                             epoch,
@@ -202,7 +258,6 @@ impl Reader {
                     })?;
                     return Ok(());
                 };
-                let client = Arc::new(client);
                 // If the initial list failed transiently, the authoritative
                 // shell snapshot can still populate the directory.
                 if let Err(error) = projects {
@@ -249,7 +304,7 @@ impl Reader {
                                 stream = returned;
                                 failures = 0;
                                 if catalog.apply(updates) {
-                                    let rows = make_entries(
+                                    let rows = make_snapshot(
                                         cx.background_executor(),
                                         &alias,
                                         &vault,
@@ -329,6 +384,8 @@ impl Reader {
                 }
             })
             .collect();
+        self.project_navigation.t3.local_views =
+            projects.iter().map(|(name, _)| (*name).into()).collect();
         self.project_navigation.t3.worker = Some(Task::ready(()));
         self.sync_projects_picker(cx);
     }
@@ -349,14 +406,17 @@ impl Reader {
         let project = entry.project.clone();
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         directory.active_id = Some(id.to_owned());
+        directory.show_dashboard = true;
+        directory.dashboard = Default::default();
         self.cancel_workspace_restore();
         self.finish_enter_vault_project(project, window, cx);
+        self.sync_t3_dashboard_manager(cx);
     }
 
     fn publish_t3_picker(
         &mut self,
         epoch: u64,
-        entries: Option<Vec<T3Entry>>,
+        snapshot: Option<Snapshot>,
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -365,8 +425,11 @@ impl Reader {
             return;
         }
         directory.loading = false;
-        if let Some(entries) = entries {
-            directory.entries = entries;
+        if let Some(snapshot) = snapshot {
+            directory.entries = snapshot.entries;
+            directory.projects = snapshot.projects;
+            directory.local_views = snapshot.local_views;
+            directory.threads = snapshot.threads;
         } else if error.is_some() {
             directory.clear_activity();
         }
@@ -388,6 +451,7 @@ impl Reader {
         }
         self.sync_projects_picker(cx);
         self.refresh_palette_sections(cx);
+        self.sync_t3_dashboard_manager(cx);
         cx.notify();
     }
 }
@@ -440,12 +504,14 @@ fn picker_gateway(
     restore_gateway(environment, mcp, access, cx)
 }
 
-async fn make_entries(
+async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: &str,
     vault: &Path,
     catalog: &catalog::Catalog,
-) -> Vec<T3Entry> {
+) -> Snapshot {
+    let threads = catalog.threads.clone();
+    let project_map = catalog.projects.clone();
     let projects = catalog
         .projects
         .values()
@@ -455,12 +521,23 @@ async fn make_entries(
     let mut counts = catalog.activity();
     let vault = vault.to_owned();
     let alias = alias.to_owned();
-    executor
+    let (entries, local_views) = executor
         .spawn(async move {
-            projects
+            let mut local_views = BTreeSet::new();
+            let entries = projects
                 .into_iter()
                 .map(|row| {
                     let folder = catalog::vault_folder(&vault, &row);
+                    if let Some(folder) = &folder {
+                        // Plain folders need only the T3 dashboard and Files.
+                        // Preserve legacy views for registered vault projects.
+                        if !matches!(
+                            okilum_t3::area_files::preferred_path(folder, "project"),
+                            Ok(None)
+                        ) {
+                            local_views.insert(row.id.clone());
+                        }
+                    }
                     let group = catalog::group(&vault, &row);
                     let kind = if catalog::is_brain(&vault, &row) {
                         okilum_t3::projects::Kind::Knowledge
@@ -505,7 +582,14 @@ async fn make_entries(
                         },
                     }
                 })
-                .collect()
+                .collect();
+            (entries, local_views)
         })
-        .await
+        .await;
+    Snapshot {
+        local_views,
+        entries,
+        projects: project_map,
+        threads,
+    }
 }

@@ -103,6 +103,10 @@ impl Feed {
         self.scroller.read(cx).is_following_tail()
     }
 
+    pub fn read_only(cx: &mut Context<Self>) -> Self {
+        Self::new(WeakEntity::new_invalid(), cx)
+    }
+
     pub(super) fn new(parent: WeakEntity<ProjectView>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let scroll = cx.observe(&scroller, |this, _, cx| {
