@@ -1056,3 +1056,88 @@ fn conflict_copies_keep_extensions_and_avoid_both_sides_reserved_paths() {
         Some(std::path::PathBuf::from("folder/note.md"))
     );
 }
+
+#[test]
+fn conflict_copies_skip_case_aliases_on_both_sides() {
+    for (path, reserved_file, reserved_child, expected_copy) in [
+        (
+            "folder/note.md",
+            "folder/NOTE.okilum-first-sync-conflict-1.md",
+            "FOLDER/note.okilum-first-sync-conflict-2.md/child",
+            "folder/note.okilum-first-sync-conflict-3.md",
+        ),
+        (
+            "café/Σ.md",
+            "CAFÉ/ς.okilum-first-sync-conflict-1.md",
+            "café/σ.okilum-first-sync-conflict-2.MD/child",
+            "café/Σ.okilum-first-sync-conflict-3.md",
+        ),
+    ] {
+        let plan = Plan::preview(
+            snapshot("here", &[(path, b"local"), (reserved_child, b"child")]),
+            snapshot("there", &[(path, b"remote"), (reserved_file, b"file")]),
+        )
+        .unwrap();
+        let entry = plan
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap();
+        assert_eq!(entry.conflict_path.as_deref(), Some(expected_copy));
+        assert_eq!(plan.merged_files()[path], b"local");
+        assert_eq!(plan.merged_files()[expected_copy], b"remote");
+        assert_eq!(plan.merged_files()[reserved_file], b"file");
+        assert_eq!(plan.merged_files()[reserved_child], b"child");
+    }
+}
+
+#[test]
+fn conflict_copy_parent_cannot_alias_a_file() {
+    assert_eq!(
+        Plan::preview(
+            snapshot("here", &[("folder/note.md", b"local")]),
+            snapshot(
+                "there",
+                &[("folder/note.md", b"remote"), ("FOLDER", b"file")],
+            ),
+        ),
+        Err(Error::InvalidInventory),
+    );
+}
+
+#[test]
+fn conflict_copy_paths_are_slash_keys_with_the_platform_stem_split() {
+    // The reservation set holds slash-delimited inventory keys on every OS, so
+    // the copy must never contain the platform separator.
+    for (path, copy) in [
+        ("note.md", "note.okilum-first-sync-conflict-7.md"),
+        (
+            "a/b/archive.tar.gz",
+            "a/b/archive.tar.okilum-first-sync-conflict-7.gz",
+        ),
+        ("dir/.hidden", "dir/.hidden.okilum-first-sync-conflict-7"),
+        (
+            "dir/.hidden.md",
+            "dir/.hidden.okilum-first-sync-conflict-7.md",
+        ),
+        ("dir/README", "dir/README.okilum-first-sync-conflict-7"),
+        (
+            "dir.d/trailing.",
+            "dir.d/trailing.okilum-first-sync-conflict-7.",
+        ),
+    ] {
+        let actual = conflict_copy_path(path, 7);
+        assert_eq!(actual, copy, "{path}");
+        assert!(!actual.contains('\\'), "{actual}");
+        // Same stem/extension split as std on the slash-free file name.
+        let name = std::path::Path::new(path.rsplit('/').next().unwrap());
+        let expected = format!(
+            "{}.okilum-first-sync-conflict-7{}",
+            name.file_stem().unwrap().to_str().unwrap(),
+            name.extension()
+                .map(|value| format!(".{}", value.to_str().unwrap()))
+                .unwrap_or_default()
+        );
+        assert!(actual.ends_with(&expected), "{actual} vs {expected}");
+    }
+}
