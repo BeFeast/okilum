@@ -1,0 +1,31 @@
+//! Synchronous, GPUI-free PDF core over one process-wide PDFium engine thread.
+//!
+//! Native PDFium handles never leave the engine thread. Callers interact
+//! through [`PdfDocument`] or queue synchronous work via [`with_engine`].
+
+pub mod doc;
+pub mod engine;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
+pub mod render;
+pub mod text;
+
+#[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
+mod spikes;
+#[cfg(test)]
+mod tests;
+
+pub use doc::{EncryptionInfo, OpenError, PdfDocument, Permissions};
+pub use engine::{
+    configure_library_location, library_location, with_engine, Engine, LibraryLocation,
+};
+pub use image;
+pub use pdfium_render;
+pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};
+pub use secrecy::SecretString;
+pub use text::{Glyph, SearchHit, TextBox};
+
+/// Whether this crate was built with its `test-support` feature.
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");

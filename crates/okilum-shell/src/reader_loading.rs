@@ -2200,7 +2200,7 @@ impl Reader {
             .pending_landing
             .or_else(|| {
                 self.project_navigation
-                    .board_visible
+                    .dashboard_visible
                     .then(|| {
                         self.pane
                             .navigation
@@ -2358,12 +2358,12 @@ impl Reader {
                         restore_position: Some(position),
                     };
                     // A watcher refresh updates the retained document, not the
-                    // user's project surface. Explicit note navigation still leaves Board.
-                    let board_visible = this.project_navigation.board_visible;
+                    // user's project surface. Explicit note navigation still leaves the dashboard.
+                    let dashboard_visible = this.project_navigation.dashboard_visible;
                     this.accept_prepared_document(request, result, window, cx);
-                    this.project_navigation.board_visible = board_visible;
-                    if board_visible {
-                        // Its TextView is unmounted behind Board. Keep the reading
+                    this.project_navigation.dashboard_visible = dashboard_visible;
+                    if dashboard_visible {
+                        // Its TextView is unmounted behind the dashboard. Keep the reading
                         // place for an explicit return without polling an invisible layout.
                         this.pane.navigation.places.insert(
                             (this.vault_root.clone(), this.pane.current_rel.clone()),

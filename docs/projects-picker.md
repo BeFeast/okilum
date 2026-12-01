@@ -29,3 +29,33 @@ is absent from T3 does not appear in the picker.
 
 Run `scripts/verify t3-projects-picker` for the isolated loopback T3 scenario.
 It exercises the real project and WebSocket transports with synthetic records.
+
+## Dashboard vault blocks (#3396)
+
+The stage goal comes from the goal heading or goal line in the tracked
+folder's `@index.md`. The first prose line is the fallback. A tracked
+`state/<domain>/<context>` folder pairs with `log/<domain>/<context>`.
+Beta build numbers come from the newest `YYYY-MM-DD.md` or
+`YYYY-MM-DD-daily.md` in that log folder's `daily/`.
+
+Waiting for you combines the Open list in `ops/oleg-questions.md`, waiting
+T3 threads with pending user input, and project entries from the Now feed's
+Ready to review section. Notes shows the three most recently modified
+Markdown files in the project folders. All notes opens Files at the tracked
+folder. The dashboard reads its vault sources on a background worker and
+updates in response to the vault watcher.
+
+## Linked T3 environments
+
+The picker appends one section per linked machine after the connected T3's
+Pinned, Brain and Code sections. Okilum uses its existing MCP sign-in for
+`t3_environment_links` and the environment-scoped `t3_project_list`. Project and
+thread IDs are scoped to their machine. A failed peer read leaves a muted
+section line with T3's reason.
+
+The installed T3 protocol streams the local directory and can relay individual
+linked conversations. It exposes linked catalogs through listing tools. Okilum
+refreshes those lists while Projects, the project switcher, the command palette
+or a linked dashboard is visible. Selecting a linked project opens its T3
+dashboard. Files and vault blocks appear when the tracked folder exists in the
+open vault.

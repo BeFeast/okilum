@@ -1,4 +1,4 @@
-//! Project Manager, Board, Records, T3 settings, Manager start, and external
+//! Project Manager, T3 settings, Manager start, and external
 //! terminal launcher below the okilum app crate (#3237, epic #3241). Nothing
 //! here knows `Reader`; the app crate (`okilum-shell`, binary `okilum`) builds
 //! on it.
@@ -15,7 +15,29 @@ pub mod hooks;
 pub mod project;
 pub mod project_terminal;
 pub mod reader_manager_start;
+pub mod reader_project_create;
+pub mod reader_project_navigation;
 pub mod reader_t3_settings;
+
+/// `WeakEntity::update_in` for a task spawned with `cx.spawn_in(window, ..)`, in
+/// that window (#1314).
+pub(crate) trait UpdateInOwnWindow<T: 'static> {
+    fn update_in_own_window<R>(
+        &self,
+        cx: &mut gpui::AsyncWindowContext,
+        update: impl FnOnce(&mut T, &mut gpui::Window, &mut gpui::Context<T>) -> R,
+    ) -> anyhow::Result<R>;
+}
+
+impl<T: 'static> UpdateInOwnWindow<T> for gpui::WeakEntity<T> {
+    fn update_in_own_window<R>(
+        &self,
+        cx: &mut gpui::AsyncWindowContext,
+        update: impl FnOnce(&mut T, &mut gpui::Window, &mut gpui::Context<T>) -> R,
+    ) -> anyhow::Result<R> {
+        cx.update(|window, app| self.update(app, |entity, cx| update(entity, window, cx)))?
+    }
+}
 
 /// Whether this build has the project crate's `test-support` feature: true
 /// only in test builds. `okilum --build-info` reports it (#1043, #3237).
@@ -23,9 +45,7 @@ pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
 
 pub(crate) use okilum_shell_kit::actions::{Dismiss, DismissManagerModel, OPEN_IN_TERMINAL_KEY};
 pub(crate) use okilum_shell_kit::clock::now;
-pub(crate) use okilum_shell_kit::{
-    brand, contextual_help, reader_history, reader_layout, reader_ui_state,
-};
+pub(crate) use okilum_shell_kit::{brand, reader_history, reader_layout, reader_ui_state};
 pub(crate) use okilum_shell_platform::{note_paste, platform};
 pub(crate) use okilum_shell_text::markdown_style::{markdown_plugins, reader_text_style};
 pub(crate) use okilum_shell_text::{reader_code, source_presentation};
@@ -145,7 +165,7 @@ pub(crate) mod reader_features {
         crate::hooks::set_agents_enabled(enabled, cx);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn enable_test_modules(cx: &mut App) {
         crate::hooks::set_agents_enabled(true, cx);
     }
@@ -172,11 +192,12 @@ pub(crate) mod prelude {
     #[cfg(test)]
     pub(crate) use crate::{bind_keys, test_init};
     pub(crate) use crate::{
-        brand, contextual_help, markdown_plugins, note_paste, now, platform, project,
-        project_terminal, reader_code, reader_diagnostics, reader_features, reader_fonts,
-        reader_history, reader_layout, reader_manager_links, reader_manager_start, reader_settings,
-        reader_t3_settings, reader_text_style, reader_toast, reader_ui_state, source_presentation,
-        Dismiss, DismissManagerModel, OPEN_IN_TERMINAL_KEY,
+        brand, markdown_plugins, note_paste, now, platform, project, project_terminal, reader_code,
+        reader_diagnostics, reader_features, reader_fonts, reader_history, reader_layout,
+        reader_manager_links, reader_manager_start, reader_project_create,
+        reader_project_navigation, reader_settings, reader_t3_settings, reader_text_style,
+        reader_toast, reader_ui_state, source_presentation, Dismiss, DismissManagerModel,
+        UpdateInOwnWindow, OPEN_IN_TERMINAL_KEY,
     };
     pub(crate) use gpui::prelude::FluentBuilder as _;
     pub(crate) use gpui::*;

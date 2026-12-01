@@ -268,11 +268,12 @@ impl ProjectsPicker {
         &mut self,
         entries: Vec<picker::T3Entry>,
         recent: Vec<String>,
+        linked: Vec<picker::LinkedGroup>,
         error: Option<String>,
         loading: bool,
         cx: &mut Context<Self>,
     ) {
-        self.model.refresh_t3(entries, recent, error);
+        self.model.refresh_t3(entries, recent, linked, error);
         self.loading = loading;
         self.rebuild(cx);
     }
@@ -409,9 +410,11 @@ impl ProjectsPicker {
     /// Domains carry their project count; sections never collapse.
     fn render_header(&self, group: &Group, index: usize, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        let label = match group.key {
-            GroupKey::Recent => group.label.to_uppercase(),
-            GroupKey::Domain(_) => format!("{} · {}", group.label.to_uppercase(), group.count),
+        let name = group.label.to_uppercase();
+        let label = match &group.unavailable {
+            Some(reason) => format!("{name} · {reason}"),
+            None if group.key == GroupKey::Recent => name,
+            None => format!("{name} · {}", group.count),
         };
         div()
             .id(("project-section", index))
@@ -427,6 +430,11 @@ impl ProjectsPicker {
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(theme.muted_foreground)
+            .truncate()
+            .when_some(group.unavailable.clone(), |header, reason| {
+                let reason = gpui::SharedString::from(reason);
+                header.tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+            })
             .child(label)
     }
     /// ⚠ for a project.yaml problem, the activity glyph while the manager
@@ -449,6 +457,7 @@ impl ProjectsPicker {
         let key = row.key.clone();
         let hovered_key = key.clone();
         let menu_project = row.project.clone();
+        let linked = row.t3.as_ref().is_some_and(|entry| entry.peer.is_some());
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&row.key);
         let active = match &row.key.t3_id {
@@ -542,7 +551,7 @@ impl ProjectsPicker {
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |_, _, _, cx| {
-                    if !menu_project.folder.as_os_str().is_empty() {
+                    if !linked && !menu_project.folder.as_os_str().is_empty() {
                         cx.stop_propagation();
                         cx.emit(ProjectMenu(menu_project.clone()));
                     }

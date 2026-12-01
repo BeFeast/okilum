@@ -54,4 +54,4 @@ steps:
   - id: open-project-without-vault-folder
     keys: [Down, Return]
     wait: 1
-    text: This T3 project has no folder in this vault.
+    text: No vault

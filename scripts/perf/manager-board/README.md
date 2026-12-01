@@ -1,5 +1,7 @@
 # Board + Manager reference (#2464 / #2465)
 
+The Board workload below applies to builds before #3398. Current builds mount the Manager timeline and Reader without the Board. The analyzer can still read archived captures.
+
 The opt-in `project-ui-harness` mode `performance` mounts the production Reader,
 Manager, composer and Board. Its synthetic data contains 200 completed runs,
 1,200 timeline items (Markdown, source-keyed tool-call groups and response folds),

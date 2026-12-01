@@ -238,8 +238,6 @@ pub(super) struct State {
     subscriptions: Vec<Subscription>,
     edit_revision: u64,
     last_edit: Option<LocalDraft>,
-    handoff: HandoffIdentity,
-    handoff_receiver: okilum_t3::draft_handoff::Receiver,
     handoff_surface_visible: bool,
     typed_generation: u64,
     suspended: Option<LocalDraft>,
@@ -281,13 +279,11 @@ impl ProjectView {
             .typed_generation
             .checked_add(1)
             .expect("typed composer lease exhausted");
-        self.draft_handoff_visibility(false);
     }
     /// Hide the previous conversation's composer while its replacement native
     /// credential is being restored. The old writer already owns its snapshot.
     pub(super) fn draft_prepare_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft_key() != self.threads.draft.key {
-            self.draft_handoff_visibility(false);
             // Capture has already been queued by edits for the previous owner.
             // Never reinterpret that owner's hidden token under the next key.
             self.composer
@@ -377,7 +373,7 @@ impl ProjectView {
                         generation: self.threads.draft.typed_generation,
                     };
                     self.threads.draft.attachments = local.draft.attachments;
-                    let restored = self.composer.update(cx, |composer, cx| {
+                    let _ = self.composer.update(cx, |composer, cx| {
                         composer.restore_typed_context(
                             scope,
                             local.draft.text,
@@ -386,9 +382,6 @@ impl ProjectView {
                             cx,
                         )
                     });
-                    if restored.is_ok() {
-                        self.draft_handoff_connection_ready(cx);
-                    }
                 }
             }
             return;
@@ -405,9 +398,7 @@ impl ProjectView {
             }
         });
         self.draft_capture(cx);
-        self.discuss.set_visible(None);
         let draft = &mut self.threads.draft;
-        draft.handoff.invalidate();
         draft.epoch = draft.epoch.wrapping_add(1);
         let epoch = draft.epoch;
         draft.key = Some(key.clone());
@@ -511,7 +502,6 @@ impl ProjectView {
                     return;
                 }
                 this.threads.draft.loading = false;
-                let mut handoff_restored = false;
                 match result {
                     Ok((writer, restored)) => {
                         let writer = Arc::new(writer);
@@ -541,8 +531,6 @@ impl ProjectView {
                             )
                         }) {
                             this.threads.draft.error = Some(error.to_owned());
-                        } else {
-                            handoff_restored = true;
                         }
                     }
                     Err(error) => {
@@ -579,12 +567,6 @@ impl ProjectView {
                 }
                 this.compose
                     .update(cx, |input, cx| input.set_disabled(false, cx));
-                if handoff_restored {
-                    // The restore/draft epochs and visible lease were checked
-                    // above. Re-read the current connection/access and physical
-                    // surface now; the eventual port mints its current epoch.
-                    this.draft_handoff_connection_ready(cx);
-                }
                 // Observe the restoration write as well: failed attachment or
                 // metadata retention must be visible without another keystroke.
                 if this.threads.draft.writer.is_some() {
@@ -777,12 +759,6 @@ impl ProjectView {
     // Restore must finish before native asset preparation or text-only MCP send.
     pub(super) fn draft_ready(&self) -> bool {
         !self.threads.draft.loading
-    }
-
-    pub(super) fn draft_unbound_context_allowed(&self) -> bool {
-        !self.threads.draft.loading
-            && self.threads.draft.key.is_none()
-            && self.threads.draft.error.is_none()
     }
 
     // MCP cannot carry native asset references; keep its text-only guard.
@@ -1402,111 +1378,15 @@ mod tests {
     }
 }
 
-// BEGIN PURE HANDOFF IDENTITY
-/// Separate from the disk restore epoch: hiding/replacing a composer must also
-/// revoke pending handoffs, even when the durable conversation key is unchanged.
-#[derive(Default)]
-struct HandoffIdentity {
-    visible: bool,
-    scope: Option<(Key, u64, u64)>,
-    generation: Option<u64>,
-}
-impl HandoffIdentity {
-    fn invalidate(&mut self) {
-        self.scope = None;
-        self.generation = None;
-    }
-
-    fn resolve(&mut self, scope: Option<(Key, u64, u64)>) -> Option<u64> {
-        let scope = scope.filter(|_| self.visible);
-        if scope.is_none() {
-            self.invalidate();
-            return None;
-        }
-        if self.scope != scope {
-            // Process-wide identity also prevents replay into a new ProjectView
-            // whose per-view connection/draft epochs start at zero again.
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            self.generation = NEXT
-                .try_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |id| id.checked_add(1),
-                )
-                .ok();
-            self.scope = scope;
-        }
-        self.generation
-    }
-}
-#[cfg(test)]
-mod handoff_identity_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    #[test]
-    fn discuss_1784_view_and_connection_epochs_are_independent_components() {
-        let key = ("origin".into(), "project".into(), "thread".into());
-        let mut state = HandoffIdentity {
-            visible: true,
-            ..Default::default()
-        };
-        let first = state.resolve(Some((key.clone(), 1, 2))).unwrap();
-        assert_eq!(state.resolve(Some((key.clone(), 1, 2))), Some(first));
-        let replaced = state.resolve(Some((key.clone(), 2, 1))).unwrap();
-        assert_ne!(
-            replaced, first,
-            "equal sums cannot alias view and connection epochs"
-        );
-        let returned = state.resolve(Some((key, 1, 2))).unwrap();
-        assert_ne!(returned, first, "A → B → A must receive a fresh identity");
-    }
-    #[test]
-    fn visible_identity_revokes_on_hide_access_and_replacement() {
-        let scope = (("origin".into(), "project".into(), "thread".into()), 1, 1);
-        let mut state = HandoffIdentity::default();
-        assert_eq!(state.resolve(Some(scope.clone())), None);
-        state.visible = true;
-        let first = state.resolve(Some(scope.clone())).unwrap();
-        assert_eq!(state.resolve(Some(scope.clone())), Some(first));
-        state.visible = false;
-        assert_eq!(state.resolve(Some(scope.clone())), None);
-        state.visible = true;
-        let reopened = state.resolve(Some(scope.clone())).unwrap();
-        assert_ne!(first, reopened);
-        assert_eq!(state.resolve(None), None); // live access was revoked
-        let restored = state.resolve(Some(scope.clone())).unwrap();
-        assert_ne!(restored, reopened);
-        state.invalidate(); // owner replaced same-thread surface/access
-        assert_ne!(state.resolve(Some(scope.clone())).unwrap(), restored);
-        let mut other_view = HandoffIdentity {
-            visible: true,
-            ..Default::default()
-        };
-        assert_ne!(other_view.resolve(Some(scope)).unwrap(), restored);
-    }
-}
-// END PURE HANDOFF IDENTITY
-
-/// A short-lived UI-thread adapter; target validation and insertion cannot be
-/// separated by an async await. The owner must never use it for a webview panel.
-pub(super) struct NativeComposerPort<'a, 'cx> {
-    view: &'a mut ProjectView,
-    window: &'a mut Window,
-    cx: &'a mut Context<'cx, ProjectView>,
-}
-
 impl ProjectView {
     /// Reader owns physical visibility. Identical render notifications leave
     /// the current lease untouched; explicit lifecycle changes revoke it.
-    pub fn draft_handoff_surface_visible(&mut self, visible: bool, cx: &App) {
+    pub fn draft_handoff_surface_visible(&mut self, visible: bool, _cx: &App) {
         if self.threads.draft.handoff_surface_visible == visible {
             return;
         }
         self.threads.draft.handoff_surface_visible = visible;
         self.draft_handoff_connection_changing();
-        if visible {
-            self.draft_handoff_connection_ready(cx);
-        }
     }
 
     pub(super) fn draft_handoff_surface_is_visible(&self) -> bool {
@@ -1521,109 +1401,6 @@ impl ProjectView {
                 .read(cx)
                 .typed_scope()
                 .is_some_and(|scope| self.draft_typed_owner_valid(scope))
-    }
-
-    /// Required owner hook before showing/hiding/replacing the native surface,
-    /// and before revoking/replacing access (even for the same thread). Repeated
-    /// calls deliberately invalidate old requests. Webview visibility uses false.
-    pub(super) fn draft_handoff_visibility(&mut self, visible: bool) {
-        self.threads.draft.handoff.invalidate();
-        self.threads.draft.handoff.visible = visible;
-        self.discuss.set_visible(None);
-    }
-
-    pub fn draft_handoff_target(&mut self, cx: &App) -> Option<okilum_t3::draft_handoff::Target> {
-        let allowed = self.active
-            && self.section == ProjectSection::Manager
-            && !self.executors_open
-            && self.threads.draft.handoff_surface_visible
-            && self.draft_handoff_owner_ready(cx)
-            && !self.native.deleted()
-            && reader_features::enabled(reader_features::Feature::Agents, cx)
-            && self.native.model_client().is_some_and(|client| {
-                client.access_allowed()
-                    && !self
-                        .threads
-                        .handoff_revoked
-                        .as_ref()
-                        .is_some_and(|revoked| Arc::ptr_eq(revoked, &client))
-            });
-        let key = self
-            .draft_key()
-            .filter(|key| allowed && Some(key) == self.threads.draft.key.as_ref());
-        // Keep epochs as independent identity components. Arithmetic mixing
-        // would collide for different connection/view generations.
-        let scope = key
-            .clone()
-            .map(|key| (key, self.generation, self.native.connection_epoch));
-        let generation = self.threads.draft.handoff.resolve(scope)?;
-        let (_, project, thread) = key?;
-        Some(okilum_t3::draft_handoff::Target {
-            project,
-            thread,
-            generation,
-        })
-    }
-
-    pub(super) fn draft_handoff_port<'a, 'cx>(
-        &'a mut self,
-        window: &'a mut Window,
-        cx: &'a mut Context<'cx, Self>,
-    ) -> NativeComposerPort<'a, 'cx> {
-        NativeComposerPort {
-            view: self,
-            window,
-            cx,
-        }
-    }
-}
-
-impl okilum_t3::draft_handoff::ComposerPort for NativeComposerPort<'_, '_> {
-    fn append(
-        &mut self,
-        request: &okilum_t3::draft_handoff::Request,
-    ) -> Result<okilum_t3::draft_handoff::Acknowledgement, okilum_t3::draft_handoff::Refusal> {
-        let target = self.view.draft_handoff_target(self.cx);
-        let input = self.view.compose.read(self.cx);
-        if input.presentation().is_disabled()
-            || !input.is_editable()
-            || input.ime_settling(self.cx)
-            || input.completion_active(self.cx)
-        {
-            return Err(okilum_t3::draft_handoff::Refusal::Unavailable);
-        }
-        let has_source = !self
-            .view
-            .composer
-            .read(self.cx)
-            .typed_source_text(self.cx)
-            .is_empty();
-        // Move only the replay guard out, allowing the normal InputEvent capture
-        // to run without borrowing draft state across the input transaction.
-        let mut receiver = std::mem::take(&mut self.view.threads.draft.handoff_receiver);
-        let result = receiver.apply(target.as_ref(), request, |text| {
-            self.view.compose.update(self.cx, |input, cx| {
-                let end = input.value().len();
-                input.set_selected_range(end..end, cx);
-                let insertion = if !has_source {
-                    text.to_owned()
-                } else {
-                    format!("\n\n{text}")
-                };
-                input.insert(insertion, self.window, cx);
-                self.window.focus(&input.focus_handle(cx), cx);
-            });
-            Ok(())
-        });
-        self.view.threads.draft.handoff_receiver = receiver;
-        if result.is_ok() {
-            // Preserve the ordinary serialized revision-aware writer and its
-            // visible failure path. This acknowledgement confirms insertion,
-            // never disk durability or message preparation/send.
-            self.view.draft_changed(self.window, self.cx);
-            self.cx.notify();
-        }
-        result
     }
 }
 

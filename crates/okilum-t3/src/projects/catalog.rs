@@ -73,12 +73,15 @@ impl Catalog {
                     changed = true;
                 }
                 Update::Thread(thread, true) if visible_thread(&thread) => {
-                    if self.threads.get(&thread.id) != Some(&thread) {
-                        self.threads.insert(thread.id.clone(), thread);
+                    if self.threads.get(&thread.id) != Some(thread.as_ref()) {
+                        self.threads.insert(thread.id.clone(), *thread);
                         changed = true;
                     }
                 }
-                Update::Thread(Thread { id, .. }, _) | Update::RemoveThread(id) => {
+                Update::Thread(thread, _) => {
+                    changed |= self.threads.remove(&thread.id).is_some();
+                }
+                Update::RemoveThread(id) => {
                     changed |= self.threads.remove(&id).is_some();
                 }
                 Update::RemoveProject(id) => {
@@ -93,11 +96,11 @@ impl Catalog {
 
     pub fn activity(&self) -> BTreeMap<String, Activity> {
         let mut counts: BTreeMap<String, Activity> = BTreeMap::new();
-        for thread in self.threads.values() {
+        for thread in self.threads.values().filter(|thread| !thread.is_settled()) {
             counts
                 .entry(thread.project_id.clone())
                 .or_default()
-                .record(&thread.status);
+                .record(thread.effective_status());
         }
         counts
     }

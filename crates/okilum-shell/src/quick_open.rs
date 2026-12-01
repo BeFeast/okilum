@@ -857,7 +857,7 @@ impl Reader {
         } else {
             (
                 self.palette_projects(&query, PROJECTS_SHOWN),
-                !self.project_navigation.t3.entries.is_empty(),
+                self.project_navigation.t3.has_entries(),
             )
         };
         Sections {

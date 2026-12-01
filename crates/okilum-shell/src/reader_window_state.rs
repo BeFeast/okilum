@@ -476,6 +476,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_t3_dashboard_vault(Some(&changes), cx);
         if okilum_core::now_feed::snapshot_changed(&changes)
             || self.now_feed.ideas.changed(&changes)
         {

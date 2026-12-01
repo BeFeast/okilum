@@ -759,7 +759,7 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
 }
 
 #[gpui::test]
-fn projects_menu_scope_switch_and_leave_restore_the_original_tree(cx: &mut TestAppContext) {
+fn projects_switch_without_narrowing_the_tree_or_writing_the_vault(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::test_init(cx);
         bind_keys(cx);
@@ -776,6 +776,16 @@ fn projects_menu_scope_switch_and_leave_restore_the_original_tree(cx: &mut TestA
         std::fs::write(vault.join(folder).join("note.md"), "# Project note\n").unwrap();
     }
     std::fs::write(vault.join("note.md"), "# Retained note\n").unwrap();
+    for (name, source) in [
+        (".okilum/board.toml", "title = 'Legacy board'\n"),
+        (".okilum/board-local.toml", "cards = []\n"),
+        ("ops/decisions/legacy.md", "# Legacy decision\n"),
+    ] {
+        let path = vault.join("Dev/Areas/App").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    let vault_before = vault_files(&vault);
     let mut reader = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| {
@@ -812,10 +822,11 @@ fn projects_menu_scope_switch_and_leave_restore_the_original_tree(cx: &mut TestA
             view.pane.content.clone(),
         )
     });
-    for folder in ["Dev/Areas/App", "Music/Areas/Studio"] {
-        let project = okilum_t3::projects::Project::read(&vault.join(folder)).unwrap();
-        visual.update(|window, cx| {
-            reader.update(cx, |view, cx| view.enter_vault_project(project, window, cx))
+    let projects = [("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")];
+    reader.update(visual, |view, cx| view.fixture_t3_projects(&projects, cx));
+    for (id, folder) in projects {
+        reader.update_in(visual, |view, window, cx| {
+            view.enter_t3_project(id, window, cx)
         });
         visual.run_until_parked();
         reader.read_with(visual, |view, _| {
@@ -823,12 +834,16 @@ fn projects_menu_scope_switch_and_leave_restore_the_original_tree(cx: &mut TestA
                 view.project_navigation.active.as_ref().unwrap().folder,
                 vault.join(folder)
             );
-            assert!(!view.tree.rows.is_empty(), "scoped tree positive control");
-            assert!(view
-                .tree
-                .rows
-                .iter()
-                .all(|r| r.path.starts_with(&format!("{folder}/"))));
+            assert!(view.viewing_t3_dashboard());
+            assert_eq!(view.tree.scope(), "");
+            assert_eq!(
+                view.tree
+                    .rows
+                    .iter()
+                    .map(|row| row.path.clone())
+                    .collect::<Vec<_>>(),
+                before.0,
+            );
             assert_eq!(view.pane.current_rel, "note.md");
             assert!(view.pane.content == before.2);
         });
@@ -850,6 +865,7 @@ fn projects_menu_scope_switch_and_leave_restore_the_original_tree(cx: &mut TestA
         assert_eq!(view.panels, before.1);
         assert!(view.pane.content == before.2);
     });
+    assert_eq!(vault_files(&vault), vault_before);
     assert!(
         visual.debug_bounds("reader-project").is_none(),
         "old top-right toggle is removed"

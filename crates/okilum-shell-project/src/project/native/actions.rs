@@ -8,6 +8,8 @@ use serde_json::json;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 mod approval;
+mod dashboard;
+pub(crate) use dashboard::DashboardTarget;
 mod question_progress;
 use question_progress::{QuestionProgress, Transition};
 mod question_attachments;
@@ -187,8 +189,13 @@ impl Render for RequestCard {
 #[cfg(test)]
 type RequestObservations = std::cell::RefCell<Vec<(u64, u64, bool, bool)>>;
 
+enum Owner {
+    Manager(WeakEntity<ProjectView>),
+    Dashboard(DashboardTarget),
+}
+
 pub struct Actions {
-    parent: WeakEntity<ProjectView>,
+    owner: Owner,
     pub state: State,
     // Presentation survives an unsynchronized reconnect, never grants authority.
     display_requests: Vec<Request>,
@@ -215,8 +222,12 @@ pub struct Actions {
 }
 impl Actions {
     pub(super) fn new(parent: WeakEntity<ProjectView>) -> Self {
+        Self::for_owner(Owner::Manager(parent))
+    }
+
+    fn for_owner(owner: Owner) -> Self {
         Self {
-            parent,
+            owner,
             state: State::default(),
             display_requests: Vec::new(),
             pinned: false,
@@ -717,7 +728,10 @@ impl Actions {
             return;
         };
         let conversation = self.conversation.clone();
-        let parent = self.parent.clone();
+        let Owner::Manager(parent) = &self.owner else {
+            return;
+        };
+        let parent = parent.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(question_progress::AUTO_ADVANCE_DELAY)
@@ -779,7 +793,18 @@ impl Actions {
                 .and_then(|progress| progress.transition(request_id)),
             _ => None,
         };
-        let parent = self.parent.clone();
+        let parent = match &self.owner {
+            Owner::Manager(parent) => parent.clone(),
+            Owner::Dashboard(_) => {
+                let actions = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = actions.update(cx, |actions, cx| {
+                        actions.dashboard_send(Some(intent), None, submission, window, cx);
+                    });
+                });
+                return;
+            }
+        };
         #[cfg(test)]
         self.deferred_dispatches
             .set(self.deferred_dispatches.get() + 1);
@@ -903,7 +928,7 @@ impl Actions {
                     })
                     .child(format!("{}/{count}", index + 1)),
             );
-        if request.dismissible {
+        if request.dismissible && matches!(self.owner, Owner::Manager(_)) {
             let id = request_id.clone();
             let dismiss = Intent::Dismiss {
                 request_id: id.clone(),
@@ -1166,7 +1191,7 @@ impl Actions {
                 }
             })),
         );
-        if !collapsed {
+        if !collapsed && matches!(self.owner, Owner::Manager(_)) {
             controls = controls.child(self.render_question_file_controls(&control, disabled, cx));
         }
         form.child(controls).into_any_element()
@@ -1380,7 +1405,10 @@ impl Render for Actions {
         }
         for record in self.records.iter().filter(|r| r.sequence.is_none()) {
             let retry = record.clone();
-            let parent = self.parent.clone();
+            let Owner::Manager(parent) = &self.owner else {
+                break;
+            };
+            let parent = parent.clone();
             let mut row = v_flex().w_full().min_w_0().gap_1().child(format!(
                 "{} — delivery unconfirmed",
                 record.command.intent.label()
@@ -1414,6 +1442,23 @@ impl Render for Actions {
         panel
     }
 }
+// Both surfaces publish the same immutable command format and retry the same
+// journal entry, including when an acknowledgement was lost.
+fn send_retained(
+    journal: &Journal,
+    intent: Option<Intent>,
+    retry: Option<Record>,
+    retained: &mut bool,
+    dispatch: impl FnOnce(&okilum_t3::actions::Command) -> Result<u64, StreamError>,
+) -> anyhow::Result<Record> {
+    let record = match retry {
+        Some(record) => record,
+        None => journal.prepare(intent.context("missing action")?)?,
+    };
+    *retained = true;
+    journal.send(&record, dispatch)
+}
+
 impl ProjectView {
     fn native_action_conversation(&self) -> Option<(String, String)> {
         self.environment
@@ -1593,9 +1638,7 @@ impl ProjectView {
                     if let (Some(capture), Some(Intent::Message { message_id, .. })) = (&typed_capture, &intent) {
                         capture.retain(message_id).map_err(anyhow::Error::msg)?;
                     }
-                    let record = match retry { Some(r) => r, None => journal.prepare(intent.context("missing action")?)? };
-                    retained = true;
-                    journal.send(&record, |command| {
+                    send_retained(&journal, intent, retry, &mut retained, |command| {
                         if matches!(&command.intent, Intent::Respond { attachments_by_question_id, .. } if !attachments_by_question_id.is_empty()) {
                             let capabilities = question_capabilities.as_ref().ok_or(StreamError::Protocol("Confirm question attachment support before retrying"))?;
                             client.dispatch_with_question_attachments(command, capabilities)

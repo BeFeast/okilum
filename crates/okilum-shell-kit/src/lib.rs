@@ -15,7 +15,6 @@ pub mod appearance;
 pub mod brand;
 pub mod clock;
 pub mod code_view;
-pub mod contextual_help;
 pub mod count_label;
 pub mod font_role;
 pub mod lucide;

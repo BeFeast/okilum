@@ -86,6 +86,18 @@ fn open_thread(
     Ok(())
 }
 
+pub fn open_thread_at(
+    identity: &ServerIdentity,
+    thread: &str,
+    origin: Option<&str>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let environment = origin
+        .map(|origin| Environment::new("t3", origin))
+        .transpose()?;
+    open_thread(identity, thread, environment.as_ref(), cx)
+}
+
 fn target_url(
     identity: &okilum_t3::ServerIdentity,
     thread: &str,

@@ -16,8 +16,7 @@ async fn rotation_policy_1473_actual_coordinator_ack_and_replaced_authority_guar
         let state = tempfile::tempdir().unwrap();
         let mut owner = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
-            let project =
-                cx.new(|cx| discuss_handoff::native_tests::view(state.path(), window, cx));
+            let project = cx.new(|cx| draft_fixture::view(state.path(), window, cx));
             let composer = project.read(cx).composer.clone();
             owner = Some(project);
             Root::new(composer, window, cx)

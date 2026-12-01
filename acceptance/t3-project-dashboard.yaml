@@ -1,0 +1,158 @@
+# Project without a vault folder: open the dashboard, watch one worker's PR
+# go red then merge as the worker settles, and read its conversation.
+# Project with a vault folder and no threads: only the header is populated.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1000, 725]
+ready_text: Workspace entry
+generate:
+  - {path: Research/Fieldwork.md, kind: markdown, bytes: 256, first_line: Fieldwork, last_line: End}
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: /fixture/cedar
+      pinnedAt: '2026-01-01T00:00:00Z'
+      projectIcon: {kind: lucide, name: hammer, color: blue}
+      repositoryIdentity: {displayName: studio/cedar, webUrl: 'https://example.com/studio/cedar'}
+    - id: desk
+      title: Research Desk
+      workspaceRoot: '{vault}/Research'
+  threads:
+    - &worker
+      id: worker
+      projectId: cedar
+      lineage: {parentThreadId: manager}
+      title: Build Worker
+      status: running
+      modelSelection: {instanceId: codex, model: Codex Sol}
+      createdAt: '{now}'
+      pullRequests:
+        - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: open, checksState: pending}}
+    - id: manager
+      projectId: cedar
+      title: Cedar Studio Manager
+      status: completed
+      pendingBackgroundTasks: [{kind: subagent}]
+    - {id: yesterday, projectId: cedar, title: Older work, status: completed, settledOverride: settled, settledAt: '2020-01-01T00:00:00Z'}
+  conversations:
+    worker:
+      thread: {id: worker, projectId: cedar, title: Build Worker}
+      runs: [{id: run, status: completed}]
+      attempts: []
+      turnItems:
+        - &reply {id: reply, runId: run, status: completed, threadId: worker, ordinal: 1, type: assistant_message, text: 'Cedar build complete.'}
+      visibleTurnItems:
+        - {sourceThreadId: worker, sourceItemId: reply, visibility: local, item: *reply}
+    manager:
+      thread: {id: manager, projectId: cedar, title: Cedar Studio Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: choose-cedar
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [Cedar Studio, Research Desk]
+  - id: dashboard
+    keys: [Up, Return]
+    wait: 1
+    text_order: [Cedar Studio, No vault, studio/cedar, Running now, Cedar Studio Manager, Waiting, Build Worker, Codex Sol, Open]
+    text_absent: Done today
+  - id: checks-fail-live
+    t3_events:
+      - kind: thread.updated
+        sequence: 2
+        location: active
+        thread:
+          <<: *worker
+          pullRequests:
+            - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: open, checksState: failing}}
+    wait: 1
+    pixels:
+      region: [35, 260, 240, 45]
+      expression: 'r>0.5 && g<0.35 && b<0.55 && r-g>0.40 ? 1 : 0'
+      min: 600
+      max: 8000
+  - id: worker-settles-live
+    t3_events:
+      - kind: thread.updated
+        sequence: 3
+        location: active
+        thread:
+          <<: *worker
+          status: completed
+          settledOverride: settled
+          settledAt: '{now}'
+          pullRequests:
+            - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: merged}}
+    wait: 1
+    text_order: [Running now, Cedar Studio Manager, Done today, Build Worker, Merged]
+    text_absent: Older work
+  - id: open-thread
+    click: [124, 282]
+    wait: 1
+    region: [0, 38, 785, 710]
+    text_order: [Dashboard, Build Worker, Assistant, Cedar build complete.]
+    text_absent: Message your manager
+  - id: back-to-dashboard
+    click: [55, 65]
+    wait: 1
+    text: Done today
+  - id: settled-preview
+    t3_events:
+      - kind: thread.updated
+        sequence: 4
+        location: active
+        thread: &finished {id: alpha, projectId: cedar, title: Alpha work, status: completed, settledOverride: settled, settledAt: '{now}'}
+      - kind: thread.updated
+        sequence: 5
+        location: active
+        thread: {<<: *finished, id: bravo, title: Bravo work}
+      - kind: thread.updated
+        sequence: 6
+        location: active
+        thread: {<<: *finished, id: charlie, title: Charlie work}
+      - kind: thread.updated
+        sequence: 7
+        location: active
+        thread: {<<: *finished, id: delta, title: Delta work}
+    wait: 1
+    region: [0, 38, 785, 710]
+    text_order: [Done today, Alpha work, Delta work, 1 more]
+    text_absent: Build Worker
+  - id: expand-settled
+    click: [405, 486]
+    wait: 1
+    region: [0, 38, 785, 710]
+    text_order: [Done today, Delta work, Build Worker, Show less]
+  - id: leave-project
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: choose-empty-project
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Research Desk
+  - id: empty-dashboard
+    keys: [Down, Return]
+    wait: 1
+    text_order: [Research Desk, Files]
+    text_absent: Running now
+  - id: empty-omits-done
+    text_absent: Done today
+  - id: reveal-project-folder
+    click: [274, 108]
+    wait: 1
+    region: [10, 118, 230, 90]
+    text_order: [Research, Fieldwork]

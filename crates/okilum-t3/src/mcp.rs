@@ -482,6 +482,35 @@ impl ManagerGateway for McpGateway {
         self.paginate("t3_project_list", json!({}), "projects")
     }
 
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            links: Vec<crate::LinkedEnvironment>,
+        }
+        let listed: Listed = self.call("t3_environment_links", json!({}))?;
+        Ok(listed.links)
+    }
+
+    fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {
+        self.paginate(
+            "t3_project_list",
+            json!({ "environmentId": environment_id }),
+            "projects",
+        )
+    }
+
+    fn linked_project_threads(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+    ) -> GatewayResult<Vec<ThreadSummary>> {
+        self.paginate(
+            "t3_thread_list",
+            json!({ "environmentId": environment_id, "projectId": project_id, "includeSubagents": true }),
+            "threads",
+        )
+    }
+
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
         self.call("t3_project_read", json!({ "projectId": project_id }))
     }

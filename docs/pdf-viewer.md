@@ -7,8 +7,8 @@ decisions slice 1 made.
 
 ## Shape
 
-- `crates/okilum-shell-platform/src/pdf_engine.rs` opens documents, reads
-  page sizes and renders BGRA bitmaps through PDFium.
+- `crates/okilum-pdf` (re-exported by `crates/okilum-shell-platform/src/pdf_engine.rs`)
+  opens documents, reads page sizes and renders BGRA bitmaps through PDFium.
 - `crates/okilum-shell-viewers/src/reader_pdf.rs` is the GPUI viewer:
   - every page slot is sized from the page dimensions as soon as the document
     opens, so the scrollbar is right before any bitmap exists;

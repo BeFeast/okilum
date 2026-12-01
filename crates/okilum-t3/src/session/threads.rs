@@ -83,6 +83,8 @@ impl Thread {
             linked_pull_request: self.linked_pull_request,
             pull_requests: None,
             settled,
+            settled_at: self.settled_at,
+            created_at: None,
             parent_thread_id: None,
             item_count: 0,
             updated_at: self.updated_at,

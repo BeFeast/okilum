@@ -36,12 +36,7 @@ fn rotation_1473_close_and_connection_change_revoke_mounted_claim_without_touchi
     let mut owner = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let project = cx.new(|cx| {
-            discuss_handoff::native_tests::view_with_draft(
-                state.path(),
-                "Authored draft 🧠\n",
-                window,
-                cx,
-            )
+            draft_fixture::view_with_draft(state.path(), "Authored draft 🧠\n", window, cx)
         });
         owner = Some(project.clone());
         let composer = project.read(cx).composer.clone();
@@ -134,7 +129,7 @@ fn rotation_1473_held_mount_refuses_a_closed_surface_and_fresh_mount_still_works
     let mut store = None;
     let mut owner = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let project = cx.new(|cx| discuss_handoff::native_tests::view(state.path(), window, cx));
+        let project = cx.new(|cx| draft_fixture::view(state.path(), window, cx));
         owner = Some(project.clone());
         let composer = project.read(cx).composer.clone();
         Root::new(composer, window, cx)

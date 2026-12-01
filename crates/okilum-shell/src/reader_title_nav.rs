@@ -536,6 +536,9 @@ impl Reader {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
+                if this.project_navigation.t3.active_is_linked() {
+                    return;
+                }
                 if let Some(project) = this
                     .project_navigation
                     .active

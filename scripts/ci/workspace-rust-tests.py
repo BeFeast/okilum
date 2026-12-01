@@ -9,7 +9,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-COMMAND = ["cargo", "test", "--locked", "-p", "okilum-core", "-p", "okilum-shell", "-p", "okilum-shell-kit",
+COMMAND = ["cargo", "test", "--locked", "-p", "okilum-core", "-p", "okilum-pdf", "-p", "okilum-shell", "-p", "okilum-shell-kit",
            "-p", "okilum-shell-platform", "-p", "okilum-shell-text", "-p", "okilum-shell-viewers", "-p", "okilum-shell-logs", "-p", "okilum-shell-sync", "-p", "okilum-shell-project", "-p", "okilum-shell-brain", "-p", "okilum-sync", "-p", "okilum-t3", "--no-fail-fast", "--"]
 LOG = "reader_log"
 REVEAL = "platform::reveal::tests::"
@@ -92,13 +92,15 @@ def main(*, shared=False):
     pdf_profiles = set()
     for raw in inventory.stdout.splitlines():
         line = ANSI.sub("", raw).strip()
-        match = re.search(r'\((.+[/\\](?:okilum|okilum_shell_platform|okilum_shell_viewers)-[^)]+)\)$', line)
+        match = re.search(r'\((.+[/\\](?:okilum|okilum_pdf|okilum_shell_platform|okilum_shell_viewers)-[^)]+)\)$', line)
         if line.startswith("Running unittests ") and match:
             directory = Path(match[1]).parent
             if directory.name == 'deps':
                 pdf_profiles.add(directory.parent)
             elif directory.name == 'out' and directory.parent.parent.name == 'build':
                 pdf_profiles.add(directory.parents[2])
+            elif directory.name == 'out' and len(directory.parents) > 3 and directory.parents[2].name == 'build':
+                pdf_profiles.add(directory.parents[3])
     pdf_platform = {
         ('Linux', 'x86_64'): 'linux-x64', ('Linux', 'aarch64'): 'linux-arm64',
         ('Darwin', 'arm64'): 'mac-arm64', ('Darwin', 'x86_64'): 'mac-x64',

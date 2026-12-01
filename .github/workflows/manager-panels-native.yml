@@ -53,7 +53,7 @@ jobs:
           cargo test --locked --workspace --no-run
       - name: Exercise mounted Reader panels and compiled negative controls
         run: python3 scripts/ci/manager-panels-check.py
-      - name: Retain complete native Manager, gateway and Board controls
+      - name: Retain complete native Manager and gateway controls
         shell: bash
         run: |
           cargo test --locked -p okilum-shell-project --lib project:: -- --list > "$RUNNER_TEMP/manager-tests.txt"

@@ -1,0 +1,151 @@
+# PDF tool: test fixtures and engine spikes (#3371)
+
+Slice S1 of the PDF tool epic (#3369). The core crate is `crates/okilum-pdf`
+(S0, #3370). This note records the test fixtures, the independent-reader
+check and the spike results that later slices (page operations, unlock,
+forms) build on.
+
+## Fixture matrix
+
+Fixtures are generated at test time; no PDF binaries are added to git. The
+generators live in `okilum_pdf::fixture` behind the `fixture-matrix` feature,
+which this crate's own tests always have. `lopdf`, `hayro` and
+`jpeg-encoder` are optional dependencies enabled only by that feature (and
+dev-dependencies), so they never ship in the app. `test-support` alone, which
+the shell crates enable for their tests, does not pull them in.
+
+| Generator | Contents |
+|---|---|
+| `forms(need_appearances)` | One page. Text `name`, multiline `notes`, read-only `id`, Cyrillic `ru`, Hebrew `he`; checkbox `agree`; radio group `color` (two widgets); combo `country`; list `langs`; `address` parent with inherited `/FT` and kids `street`, `city`. `need_appearances = true` sets `/NeedAppearances true` and writes no `/AP`; `false` writes an appearance stream for every widget. `FORM_FIELDS` lists names, kinds and widget counts. |
+| `images()` | One page, `IMAGE_FIXTURE` lists placements: RGB JPEG (used twice), Adobe CMYK JPEG, Flate RGB, 1-bit gray, RGB with an `/SMask`, an inline image (`/AHx`), and an image inside a Form XObject. |
+| `structure()` | Four pages: Letter, A4, 300×200 with `/Rotate 90`, Letter with `/Rotate 270`. Outlines `Introduction` → page 1 and `Глава 2` → page 3, an AcroForm with one text field, a URI link, a GoTo link and a `/Text` note. |
+| `signed()` | One page with a `/Sig` field whose `/ByteRange` covers the whole file. `/Contents` is zero-filled: signed for detection and preservation tests, never valid for validation. |
+| `pdf(pages)` | The S0 coloured-page generator, unchanged. |
+
+The encrypted files a–f stay in `scripts/qa/make-pdf-fixture.py` (pikepdf).
+
+Not generated:
+
+- **JPX (JPEG 2000).** No encoder exists in the dependency tree. The vault PDFs
+  on the pool host cover it.
+- **A cryptographically valid signature.** Signing is v3 work (PAdES).
+
+## Independent-reader check
+
+`fixture::readable_everywhere(bytes) -> Result<Readback, String>` and its
+panicking form `fixture::assert_readable_everywhere(bytes)` open a file in
+three readers:
+
+- PDFium, through `PdfDocument::open`, rendering every page 200 px wide;
+- lopdf, `Document::load_mem`, resolving every page dictionary;
+- hayro 0.8, a second, pure-Rust renderer, rendering every page about 200 px wide.
+
+The check fails when a reader cannot open the file, when the page counts
+differ, or when a page has no non-white pixel in either renderer. Every
+fixture above passes it.
+
+Negative controls (`truncated_and_reader_specific_files_fail_the_independent_reader_check`):
+
+- the structure fixture cut to two thirds of its length fails;
+- so do non-PDF bytes and a page with no marks.
+
+Observed on Linux, 2026-12-01: the structure fixture is 2732 bytes. Cut to
+1821 bytes, it is already rejected by PDFium (`Unreadable`), so lopdf and
+hayro are not reached. The blank-page control fails in the ink step.
+
+The image fixture also records each placement's centre colour in both
+renderers. They agree within a few levels everywhere except the 1-bit
+checkerboard (PDFium 101 grey, hayro black): at this scale PDFium smooths the
+1-bit edges and hayro does not. The colour assertions therefore cover only the
+solid images: Flate blue, the Form XObject orange, the inline magenta and the
+CMYK cyan. Both engines render the CMYK JPEG as rgb(0, 174, 239) with
+`/Decode [1 0 1 0 1 0 1 0]`.
+
+## Spike results (PDFium chromium/8125, pdfium-render 0.9.6)
+
+Each result is asserted by a test in `crates/okilum-pdf/src/spikes.rs`, so a
+PDFium bump that changes the behaviour fails there first.
+
+### 1. Does PDFium page import keep AcroForm and outlines?
+
+**No.** `PdfPages::append` (`FPDF_ImportPages`) into a new document copies the
+pages and their `/Annots`, but not the catalog's `/Outlines` or `/AcroForm`.
+
+The structure fixture (4 pages) and the form fixture (1 page) were merged into
+a new document. The output had:
+
+- 5 pages;
+- no `/Outlines`, no `/AcroForm`, 0 PDFium bookmarks, `form()` = `None`;
+- all 13 widget annotations still on their pages, but orphaned: PDFium reports
+  0 form fields;
+- both link annotations on page 1.
+
+The output still passes the independent-reader check.
+
+Consequence for S3 (merge): to keep forms, the merge must rebuild `/AcroForm`
+(`/Fields` from the imported widgets' top-level parents, plus `/DR`, `/DA`
+and `/NeedAppearances`). To keep outlines, it must rebuild `/Outlines` with
+destinations remapped to the new page objects, using lopdf. Until then, merge
+says what it drops. Test: `spike_page_import_drops_acroform_and_outlines_but_keeps_widgets`.
+
+Side finding: pdfium-render 0.9.6 `PdfPageLinks::get(i)` passes `i` as the
+`FPDFLink_Enumerate` annotation cursor, not as a link index. When a non-link
+annotation comes before a link, that link is returned twice. The structure
+fixture's page 1 (a widget, then two links) enumerates three links. Count link
+annotations with `annotations()` and `PdfPageAnnotationType::Link` instead.
+The structure test pins this behaviour.
+
+### 2. Is the `FPDF_REMOVE_SECURITY` output unencrypted?
+
+**Yes.** Files a, c, d, e and f were each opened with the user password
+through the zeroizing registry path:
+
+- a: AES-256, R6;
+- c: AES-128, R4;
+- d: AES-256, R6, empty owner password;
+- e: RC4-128, R3, damaged xref;
+- f: AES-128, R4, junk before the header.
+
+`FPDF_SaveAsCopy` with flag `FPDF_REMOVE_SECURITY` (4 in the 8125 bindings)
+then wrote a copy that:
+
+- has no `/Encrypt` (raw byte scan and lopdf agree);
+- opens in PDFium with no password and reports no encryption;
+- still finds "sample" on page 1;
+- passes the independent-reader check with 3 pages.
+
+Control: the same save with flags 0 keeps `/Encrypt` and needs the password.
+
+The constant is not public in pdfium-render (its `bindgen` module is
+private), so `spikes.rs` mirrors it with a comment. The deprecated value 3
+must not be used.
+
+**Owner-only file b, opened with no password:** the flag also strips the
+restrictions and writes an unencrypted copy. PDFium enforces nothing here.
+The core must enforce Oleg's 30.11 policy itself, before it calls
+`FPDF_SaveAsCopy`: restrictions are dropped only with the owner password.
+
+Test: `spike_remove_security_writes_an_unencrypted_copy`.
+
+### 3. Does pdfium-render `set_value` regenerate appearances?
+
+**No.** In the form fixture, `PdfFormTextField::set_value("WWWW…")` on
+`name` (old value `Ada`, with an appearance stream) changed `/V`. It left the
+`/AP /N` stream byte-identical: it still draws `(Ada) Tj`. A hayro render of
+the field rectangle had the same ink before and after (716 pixels).
+
+pdfium-render implements `set_value` as `FPDFAnnot_SetStringValue(annot, "V", …)`,
+a plain dictionary write. Any reader that honours the existing appearance
+shows the old value.
+
+Consequence for S5 (forms): filling must regenerate appearances. Options:
+
+- PDFium's form-fill path (`FORM_OnFocus`/`FORM_ReplaceSelection`, and
+  `FORM_SetIndexSelected` for choices) on a loaded page with a form handle;
+- or remove `/AP` and set `/NeedAppearances true`, which leaves the
+  appearance to each reader and fails the hayro check;
+- or write the appearance stream ourselves.
+
+S5's acceptance ("visible in a hayro render") rules out the second option.
+
+Test: `spike_set_value_does_not_regenerate_the_appearance`.

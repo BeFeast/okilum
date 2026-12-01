@@ -55,7 +55,6 @@ impl ProjectView {
             self.threads.pause();
         }
         if active {
-            self.draft_handoff_connection_ready(cx);
             self.start_thread_directory(window, cx);
         }
     }
@@ -78,9 +77,6 @@ impl ProjectView {
         if self.threads.worker.is_some() {
             return;
         }
-        // This is also the install_native completion path, after its pause and
-        // connection replacement. Never re-enable from an old stream callback.
-        self.draft_handoff_connection_ready(cx);
         let Some(binding) = &self.binding else {
             self.draft_handoff_connection_changing();
             return;
@@ -254,7 +250,6 @@ impl ProjectView {
         // request to transfer another thread's draft or retarget an old handoff.
         self.draft_handoff_connection_changing();
         self.native_start(window, cx);
-        self.draft_handoff_connection_ready(cx);
         cx.notify();
     }
 
@@ -301,7 +296,7 @@ mod tests {
             active_run_id: None,
             latest_run_id: None,
             archived_at: None,
-            deleted_at: None,
+            ..Default::default()
         }
     }
 
@@ -389,8 +384,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .apply(&[
-                    shell::Update::Thread(row("executor-a", "managers"), true),
-                    shell::Update::Thread(row("foreign", "unbound"), true),
+                    shell::Update::Thread(Box::new(row("executor-a", "managers")), true),
+                    shell::Update::Thread(Box::new(row("foreign", "unbound")), true),
                 ]);
             // Shell activity for other threads cannot retarget any conversation.
             assert_eq!(view.chat.as_ref().unwrap().thread_id, "mcp:manager");

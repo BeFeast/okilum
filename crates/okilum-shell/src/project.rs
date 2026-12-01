@@ -1,5 +1,5 @@
 //! Reader-coupled glue and Reader-integration tests for `okilum-shell-project`
-//! (#3237, epic #3241). All non-Reader Project/Board/Manager/Records code lives
+//! (#3237, epic #3241). All non-Reader Project/Manager code lives
 //! in `crates/okilum-shell-project`.
 use super::*;
 pub(crate) use okilum_shell_project::project::*;
@@ -7,12 +7,10 @@ pub(crate) use okilum_shell_project::project::*;
 pub(crate) mod agent_rules;
 #[cfg(test)]
 pub(crate) mod agent_skills;
-pub(crate) mod board;
 #[cfg(native_manager)]
 pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
 pub(crate) mod performance;
-pub(crate) mod records;
 #[cfg(test)]
 pub(crate) mod rules_reread;
 
@@ -64,11 +62,6 @@ impl Reader {
         changes: &okilum_core::Changes,
         cx: &mut Context<Self>,
     ) {
-        if !changes.is_empty() {
-            for records in self.project_navigation.records.values() {
-                records.update(cx, |records, cx| records.changed(cx));
-            }
-        }
         if let Some(project) = self.project.as_ref().filter(|_| self.project_open) {
             project.update(cx, |view, cx| view.resources_changed(changes, cx));
         }
@@ -252,7 +245,6 @@ impl Reader {
                     },
                 );
                 project.update(cx, |view, _| view._resource_open = Some(_resource_open));
-                this.connect_project_board(project.clone(), window, cx);
                 this.project = Some(project);
                 cx.notify();
             });
@@ -323,15 +315,6 @@ fn open_mounted_header(
                 #[cfg(target_os = "linux")]
                 if performance {
                     performance::populate(&project, cx);
-                    let board =
-                        cx.new(|cx| board::Board::performance_fixture(vault.clone(), window, cx));
-                    cx.observe(&board, |reader, _, cx| reader.project_board_changed(cx))
-                        .detach();
-                    reader
-                        .project_navigation
-                        .boards
-                        .insert(vault.clone(), board);
-                    reader.project_navigation.board_visible = true;
                 }
                 reader.project = Some(project);
                 reader.project_open = true;

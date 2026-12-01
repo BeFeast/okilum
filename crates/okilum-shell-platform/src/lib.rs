@@ -51,7 +51,7 @@ use okilum_shell_kit::test_support::init as test_init;
 
 /// Whether this build has the platform crate's `test-support` feature: true
 /// only in test builds. `okilum --build-info` reports it (#1043, #3234).
-pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support") || okilum_pdf::TEST_SUPPORT;
 
 /// Linux Sprint credential key prefix, mirroring `linux_sprint::credential_key`.
 pub(crate) fn credential_key(key: &str) -> String {

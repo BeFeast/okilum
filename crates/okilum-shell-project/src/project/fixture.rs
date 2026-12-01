@@ -413,12 +413,6 @@ pub fn open_with_mounted_header(
     open_mounted_header: fn(PathBuf, Arc<Fake>, &mut App),
     cx: &mut App,
 ) -> bool {
-    if board::waiting::fixture::open(cx) {
-        return true;
-    }
-    if board::fixture::open(cx) {
-        return true;
-    }
     #[cfg(native_manager)]
     if threads::native_fixture::open(cx) {
         return true;
@@ -445,20 +439,6 @@ pub fn open_with_mounted_header(
         reader_features::set_enabled(reader_features::Feature::Agents, true, cx);
     }
     let state = reader_history::state_directory().expect("isolated fixture state");
-    if matches!(
-        mode.as_str(),
-        "board-list-peek-dark"
-            | "board-kanban-peek-dark"
-            | "board-list-dark"
-            | "board-list-light"
-            | "board-kanban-dark"
-            | "board-kanban-light"
-            | "board-kanban-filtered-dark"
-            | "board-kanban-filtered-light"
-    ) {
-        board::Board::open_list_fixture(state, mode.starts_with("board-kanban"), cx);
-        return true;
-    }
     if picker_reference {
         picker_reference_preferences(&state);
     }

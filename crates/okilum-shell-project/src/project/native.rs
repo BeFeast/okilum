@@ -260,10 +260,9 @@ impl ProjectView {
         let attempt = ConnectionAttempt::begin(self, environment.origin());
         cx.spawn_in(window, async move |this, cx| {
             let task = match this.update_in(cx, |this, _, cx| {
-                attempt.current(this).then(|| {
-                    this.credentials
-                        .read(&NativeToken::credential_key(&environment), cx)
-                })
+                attempt
+                    .current(this)
+                    .then(|| this.credentials.read_native(&environment, cx))
             }) {
                 Ok(Some(task)) => task,
                 _ => return,

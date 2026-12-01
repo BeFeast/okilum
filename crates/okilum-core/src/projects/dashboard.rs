@@ -1,0 +1,326 @@
+//! Read-only dashboard projection for the selected project folder.
+use crate::note_templates::{open_folder, read_file};
+use crate::now_feed::{LoadOutcome, NowFeed};
+use crate::render::{heading_section, strip_inline_markdown, without_frontmatter};
+use crate::vault::note_path;
+use regex::Regex;
+use std::cmp::Reverse;
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+use walkdir::WalkDir;
+
+const RECENT_NOTES: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sources {
+    state: PathBuf,
+    log: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct Blocks {
+    pub goal: Option<String>,
+    pub builds: Vec<String>,
+    pub questions: Option<Questions>,
+    pub reviews: Vec<NoteRow>,
+    pub notes: Vec<NoteRow>,
+}
+
+pub struct Questions {
+    pub path: String,
+    pub items: Vec<String>,
+}
+
+pub struct NoteRow {
+    pub path: String,
+    pub title: String,
+}
+
+impl Sources {
+    pub fn new(root: &Path, folder: &Path) -> Option<Self> {
+        let state = folder.strip_prefix(root).ok()?;
+        if state.as_os_str().is_empty()
+            || state
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return None;
+        }
+        let log = state.strip_prefix("state").ok().and_then(|context| {
+            (context.components().count() == 2).then(|| Path::new("log").join(context))
+        });
+        Some(Self {
+            state: state.to_owned(),
+            log,
+        })
+    }
+
+    fn folders(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.state.as_path()).chain(self.log.as_deref())
+    }
+
+    pub fn changed(&self, changes: &crate::Changes) -> bool {
+        crate::now_feed::snapshot_changed(changes)
+            || changes.changed.iter().chain(&changes.removed).any(|path| {
+                self.folders()
+                    .any(|folder| Path::new(path).starts_with(folder))
+            })
+            || changes.directories.iter().any(|path| {
+                let path = Path::new(path);
+                self.folders()
+                    .any(|folder| path.starts_with(folder) || folder.starts_with(path))
+            })
+    }
+
+    pub fn load(&self, root: &Path) -> Blocks {
+        let Ok(root) = root.canonicalize() else {
+            return Blocks::default();
+        };
+        let goal = read_note(&root, &self.state.join("@index.md"))
+            .as_deref()
+            .and_then(stage_goal);
+        let question_file = self.state.join("ops/oleg-questions.md");
+        let questions = read_note(&root, &question_file).and_then(|source| {
+            let items = open_questions(&source);
+            (!items.is_empty()).then(|| Questions {
+                path: note_path(&question_file),
+                items,
+            })
+        });
+        let builds = self
+            .log
+            .as_ref()
+            .and_then(|log| newest_daily(&root, &log.join("daily")))
+            .and_then(|daily| read_note(&root, &daily))
+            .map_or_else(Vec::new, |daily| beta_builds(&daily));
+        let reviews = match NowFeed::load(&root) {
+            LoadOutcome::Ready(feed) => feed
+                .ready_to_review()
+                .filter(|item| {
+                    self.folders()
+                        .any(|folder| Path::new(&item.source_path).starts_with(folder))
+                })
+                .map(|item| NoteRow {
+                    path: item.source_path.clone(),
+                    title: item.title.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Blocks {
+            goal,
+            builds,
+            questions,
+            reviews,
+            notes: self.recent_notes(&root),
+        }
+    }
+
+    fn recent_notes(&self, root: &Path) -> Vec<NoteRow> {
+        let mut notes: Vec<_> = self
+            .folders()
+            .filter_map(|folder| local_dir(root, folder))
+            .flat_map(|folder| {
+                WalkDir::new(folder)
+                    .follow_root_links(false)
+                    .into_iter()
+                    .filter_entry(|entry| {
+                        entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                    })
+            })
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                if !entry.file_type().is_file() || !is_markdown(path) {
+                    return None;
+                }
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                let path = path.strip_prefix(root).ok()?;
+                let row = NoteRow {
+                    path: note_path(path),
+                    title: path.file_stem()?.to_string_lossy().into_owned(),
+                };
+                Some((modified, row))
+            })
+            .collect();
+        notes.sort_unstable_by(|(left_time, left), (right_time, right)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        notes
+            .into_iter()
+            .take(RECENT_NOTES)
+            .map(|(_, row)| row)
+            .collect()
+    }
+}
+
+fn read_note(root: &Path, path: &Path) -> Option<String> {
+    let parent = open_folder(root, path.parent()?).ok()??;
+    read_file(&parent, path.file_name()?.to_str()?).ok()?
+}
+
+fn local_dir(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let folder = root.join(relative);
+    (folder.canonicalize().ok()? == folder && folder.is_dir()).then_some(folder)
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn newest_daily(root: &Path, folder: &Path) -> Option<PathBuf> {
+    let dir = local_dir(root, folder)?;
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_file() || !is_markdown(&path) {
+                return None;
+            }
+            let name = path.file_stem()?.to_str()?;
+            let date = name.get(..10)?;
+            // The same directory can hold dated owner reports and delivery notes.
+            if !matches!(&name[10..], "" | "-daily") {
+                return None;
+            }
+            let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+            Some((date, Reverse(name.len()), path))
+        })
+        .max()
+        .and_then(|(_, _, path)| path.strip_prefix(root).ok().map(Path::to_owned))
+}
+
+fn prose_lines(body: &str) -> impl Iterator<Item = &str> {
+    let spans = crate::prose::prose_spans(body);
+    let mut offset = 0;
+    body.split_inclusive('\n').filter_map(move |line| {
+        let at = offset;
+        offset += line.len();
+        let span = spans.get(spans.partition_point(|span| span.end <= at))?;
+        span.contains(&at).then_some(line.trim_end())
+    })
+}
+
+fn stage_goal(source: &str) -> Option<String> {
+    static GOAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[.!?]\s+)(?:stage goal|goal|цель(?: этапа)?)\s*[:—–-]\s*(.+)")
+            .unwrap()
+    });
+    let body = without_frontmatter(source);
+    for title in ["Stage goal", "Goal", "Цель этапа", "Цель"] {
+        if let Some(section) = heading_section(body, title) {
+            if let Some(line) = prose_lines(&section).skip(1).find_map(prose_text) {
+                return Some(first_sentence(&line).to_owned());
+            }
+        }
+    }
+    let mut intro = None;
+    for line in prose_lines(body).filter_map(prose_text) {
+        if let Some(goal) = GOAL.captures(&line) {
+            return Some(first_sentence(goal[1].trim()).to_owned());
+        }
+        if intro.is_none() {
+            intro = Some(first_sentence(&line).to_owned());
+        }
+    }
+    intro
+}
+
+fn prose_text(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with(['#', '>', '<', '|']) {
+        return None;
+    }
+    let text = strip_inline_markdown(line);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().any(char::is_alphanumeric).then_some(text)
+}
+
+fn first_sentence(line: &str) -> &str {
+    line.match_indices(['.', '!', '?'])
+        .find_map(|(end, _)| (line.as_bytes().get(end + 1) == Some(&b' ')).then(|| &line[..=end]))
+        .unwrap_or(line)
+}
+
+fn open_questions(source: &str) -> Vec<String> {
+    let Some(section) = heading_section(without_frontmatter(source), "Open") else {
+        return Vec::new();
+    };
+    prose_lines(&section)
+        .filter_map(|line| {
+            let text = line.strip_prefix("- ")?.trim();
+            if ["~~", "[x]", "[X]"]
+                .into_iter()
+                .any(|prefix| text.starts_with(prefix))
+            {
+                return None;
+            }
+            let text = text.strip_prefix("[ ] ").unwrap_or(text);
+            let text = match text.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
+                Some((tag, rest)) if !tag.starts_with('[') && !rest.starts_with(['(', '[']) => {
+                    rest.trim_start()
+                }
+                _ => text,
+            };
+            prose_text(text)
+        })
+        .collect()
+}
+
+fn beta_builds(source: &str) -> Vec<String> {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(#{1,6})\s+(?:[A-Z0-9]+[.)]\s+)?(?:latest\s+)?(?:beta|бета)\b").unwrap()
+    });
+    static MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:latest\s+)?(?:beta|бета)\b").unwrap());
+    static PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(Linux|macOS|Mac|Windows)\s*[:=]?\s*(\d+(?:\.\d+)*)\b").unwrap()
+    });
+    let mut beta_section = None;
+    let mut beta_indent = None;
+    let mut builds = [None, None, None];
+    for line in prose_lines(without_frontmatter(source)) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            let level = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+            if beta_section.is_some_and(|active| level <= active) {
+                beta_section = None;
+            }
+            if HEADING.is_match(trimmed) {
+                beta_section = Some(level);
+            }
+            beta_indent = None;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let text = strip_inline_markdown(trimmed).replace('`', "");
+        if beta_indent.is_some_and(|active| indent <= active) {
+            beta_indent = None;
+        }
+        let marker = MARKER.is_match(&text);
+        if marker {
+            beta_indent = Some(indent);
+        }
+        let captures = PLATFORM.captures_iter(&text);
+        for row in captures.filter(|row| {
+            marker
+                || ((beta_section.is_some() || beta_indent.is_some())
+                    && row.get(0).is_some_and(|whole| whole.start() == 0))
+        }) {
+            let (slot, platform) = match row[1].to_ascii_lowercase().as_str() {
+                "linux" => (0, "Linux"),
+                "mac" | "macos" => (1, "Mac"),
+                _ => (2, "Windows"),
+            };
+            builds[slot].get_or_insert_with(|| format!("{platform} {}", &row[2]));
+        }
+    }
+    builds.into_iter().flatten().collect()
+}

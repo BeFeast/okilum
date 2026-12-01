@@ -18,7 +18,7 @@ linux-sprint = []
 # fixture, rich_clipboard test_sink, own_window_capture).
 # okilum-shell enables it as a dev-dependency only; `okilum --build-info`
 # reports it and native_binary_guard.py refuses it.
-test-support = []
+test-support = ["okilum-pdf/test-support"]
 
 [dependencies]
 anyhow = "1"
@@ -30,15 +30,12 @@ futures = "0.3"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
 gpui_platform.workspace = true
-libloading = "0.8"
-pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125"] }
-secrecy = "0.10"
-zeroize = "1.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 log = "0.4"
 okilum-core = { workspace = true, default-features = false }
 okilum-http = { path = "../okilum-http" }
 okilum-paste = { path = "../okilum-paste" }
+okilum-pdf = { path = "../okilum-pdf" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 percent-encoding = "2"
@@ -58,6 +55,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 webp = { version = "=0.3.1", default-features = false }
 
 [dev-dependencies]
+okilum-pdf = { path = "../okilum-pdf", features = ["test-support"] }
 okilum-write-authority = { path = "../okilum-write-authority", features = ["test-isolation"] }
 okilum-core = { workspace = true, features = ["test-support"] }
 okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }

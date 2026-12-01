@@ -211,6 +211,21 @@ impl NativeClient {
             cursor,
         )
     }
+    pub fn linked_history(
+        &self,
+        environment_id: &str,
+        thread_id: &str,
+        cursor: &str,
+    ) -> StreamResult<crate::projection::HistoryPage> {
+        let reply = self.manager_rpc(
+            "peerLinks.threadHistoryPage",
+            json!({"environmentId":environment_id,"threadId":thread_id,"cursor":cursor}),
+            false,
+        )?;
+        serde_json::from_value(reply)
+            .map_err(|_| StreamError::Protocol("invalid linked history page"))
+    }
+
     /// `timeout` bounds HTTP, connect, socket I/O and heartbeat waits. DNS
     /// resolution uses the platform resolver. Never call on the UI thread.
     pub fn new(
@@ -506,6 +521,23 @@ impl NativeClient {
         thread_id: &str,
         resume: Option<ResumeCursor>,
     ) -> StreamResult<ThreadSubscription> {
+        self.subscribe_thread(thread_id, resume, None)
+    }
+
+    pub fn subscribe_linked_thread(
+        &self,
+        environment_id: &str,
+        thread_id: &str,
+    ) -> StreamResult<ThreadSubscription> {
+        self.subscribe_thread(thread_id, None, Some(environment_id))
+    }
+
+    fn subscribe_thread(
+        &self,
+        thread_id: &str,
+        resume: Option<ResumeCursor>,
+        linked_environment: Option<&str>,
+    ) -> StreamResult<ThreadSubscription> {
         if !self.access.allowed() {
             return Err(StreamError::Closed);
         }
@@ -531,11 +563,20 @@ impl NativeClient {
             closed: false,
             access: self.access.clone(),
         };
-        let mut payload = json!({"threadId":thread_id,"requestCompletionMarker":true,"acceptBoundedSnapshot":true});
-        if let Some(cursor) = &subscription.cursor {
-            payload["afterSequence"] = cursor.sequence.into();
-        }
-        subscription.send(json!({"_tag":"Request","id":"1","tag":"orchestration.subscribeThread","payload":payload,"headers":[]}))?;
+        let (tag, payload) = if let Some(environment) = linked_environment {
+            (
+                "peerLinks.subscribeThread",
+                json!({"environmentId":environment,"threadId":thread_id}),
+            )
+        } else {
+            let mut payload = json!({"threadId":thread_id,"requestCompletionMarker":true,"acceptBoundedSnapshot":true});
+            if let Some(cursor) = &subscription.cursor {
+                payload["afterSequence"] = cursor.sequence.into();
+            }
+            ("orchestration.subscribeThread", payload)
+        };
+        subscription
+            .send(json!({"_tag":"Request","id":"1","tag":tag,"payload":payload,"headers":[]}))?;
         Ok(subscription)
     }
 }

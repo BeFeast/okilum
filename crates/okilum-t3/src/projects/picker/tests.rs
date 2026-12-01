@@ -306,6 +306,7 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
         .map(|row| {
             let folder = catalog::vault_folder(&root, row);
             T3Entry {
+                peer: None,
                 id: row.id.clone(),
                 group: catalog::group(&root, row),
                 repository: row
@@ -333,7 +334,7 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
     assert_eq!(entries[1].group, Group::Brain);
     assert_eq!(entries[2].vault_folder.as_ref(), Some(&tracked));
     let mut model = PickerModel::new(root, Discovery::default(), vec![tracked]);
-    model.refresh_t3(entries, vec!["d".into()], None);
+    model.refresh_t3(entries, vec!["d".into()], Vec::new(), None);
     let groups = model.groups();
     assert_eq!(
         groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),

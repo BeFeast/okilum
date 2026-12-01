@@ -34,6 +34,7 @@ pub fn install(
     cx: &mut App,
 ) {
     let _ = RELEASE_VERSION.set(release_version);
+    let _ = crate::pdf_engine::configure_library_location(crate::pdf_engine::LIBRARY_LOCATION);
     cx.set_global(PlatformHooks {
         toast_error,
         checked_path,

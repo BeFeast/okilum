@@ -26,7 +26,7 @@ pub enum Manager {
     Thread(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
     pub folder: PathBuf,
     pub name: String,
