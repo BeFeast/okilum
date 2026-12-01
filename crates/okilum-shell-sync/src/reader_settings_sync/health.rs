@@ -125,7 +125,8 @@ impl SyncSettings {
             .into_any_element()
     }
 }
-#[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
+// Same gate as `check_managed`, its caller: `test-support` builds compile it too.
+#[cfg(all(target_os = "macos", not(test)))]
 pub(super) fn managed_enabled() -> bool {
     use okilum_sync_controller::sidecar::{
         macos::account_state_directory, store::UnixStore, Intent,
