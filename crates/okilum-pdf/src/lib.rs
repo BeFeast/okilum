@@ -9,6 +9,7 @@ pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
 pub mod images;
+pub mod ops;
 pub mod output;
 pub mod render;
 pub mod text;
