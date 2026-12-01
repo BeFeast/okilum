@@ -246,6 +246,14 @@ pub fn create_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Res
     crate::vault_mutation::validate_directories(root, relative, true)?;
     let _scope = okilum_write_authority::operation(root)?;
     let _admission = okilum_write_authority::operation_for_directory(&root.join(relative))?;
+    // A deleted registered folder this create brings back is re-registered;
+    // one that reappeared outside the app still asks for Retry (#3272).
+    okilum_write_authority::create_folders_in_operation(|| {
+        make_folders(root, relative, exclusive_last)
+    })
+}
+
+fn make_folders(root: &Path, relative: &Path, exclusive_last: bool) -> Result<()> {
     #[cfg(windows)]
     {
         let mut folder = crate::windows_files::Directory::open(root)?;

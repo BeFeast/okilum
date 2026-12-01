@@ -234,7 +234,7 @@ pub fn validate_folder(root: &Path, folder: &Path) -> io::Result<()> {
             Ok(_) => {
                 return Err(io::Error::other(
                     "Attachment folders must be real directories inside the vault",
-                ));
+                ))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -276,12 +276,7 @@ pub fn admit_folder(
 pub fn prepare_folder(root: &Path, folder: &Path) -> io::Result<()> {
     validate_folder(root, folder)?;
     let relative = folder.strip_prefix(root).map_err(io::Error::other)?;
-    // A deleted registered folder this create brings back is re-registered;
-    // one that reappeared outside the app still asks for Retry.
-    okilum_write_authority::create_folders_in_operation(|| {
-        okilum_core::note_files::create_folders(root, relative, false)
-    })
-    .map_err(io::Error::other)?;
+    okilum_core::note_files::create_folders(root, relative, false).map_err(io::Error::other)?;
     validate_folder(root, folder)
 }
 
@@ -935,12 +930,11 @@ mod tests {
             "![[Pasted image 20261023193000-1.png]]\n[[Report Q3-1.pdf]]"
         );
         // No temporary file is left behind.
-        assert!(std::fs::read_dir(&folder).unwrap().all(|e| {
-            !e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".okilum-paste-")
-        }));
+        assert!(std::fs::read_dir(&folder).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".okilum-paste-")));
     }
 
     #[test]
