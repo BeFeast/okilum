@@ -4,7 +4,10 @@ use crate::fixture::{
     readable_everywhere_with_blank_pages,
 };
 use crate::{write_output, OutputCheck, OutputTarget, PdfDocument};
-use image::{codecs::png::PngEncoder, codecs::webp::WebPEncoder, ExtendedColorType, ImageEncoder};
+use image::{
+    codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
+    ExtendedColorType, ImageEncoder,
+};
 use lopdf::Document;
 
 fn jpeg() -> Vec<u8> {
@@ -34,7 +37,11 @@ fn original_size_preserves_jpeg_stream_and_adds_margins() {
         }]
     );
 
-    let parsed = Document::load_mem(&bytes).unwrap();
+    assert_jpeg_stream(&bytes, &jpeg);
+}
+
+fn assert_jpeg_stream(bytes: &[u8], jpeg: &[u8]) {
+    let parsed = Document::load_mem(bytes).unwrap();
     let images: Vec<_> = parsed
         .objects
         .values()
@@ -56,6 +63,106 @@ fn original_size_preserves_jpeg_stream_and_adds_margins() {
         b"DCTDecode"
     );
     assert_eq!(images[0].content, jpeg);
+}
+
+fn oriented_image(format: ImageFormat, orientation: u8) -> Vec<u8> {
+    let pixels: Vec<_> = (0..40)
+        .flat_map(|y| {
+            (0..80)
+                .flat_map(move |x| CORNER_COLORS[usize::from(y >= 20) * 2 + usize::from(x >= 40)])
+        })
+        .collect();
+    // Little-endian TIFF header and one SHORT entry for the EXIF orientation.
+    let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+    let mut bytes = Vec::new();
+    fn encode(mut encoder: impl ImageEncoder, pixels: &[u8], exif: Vec<u8>) {
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(pixels, 80, 40, ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+    match format {
+        ImageFormat::Jpeg => encode(JpegEncoder::new_with_quality(&mut bytes, 95), &pixels, exif),
+        ImageFormat::Png => encode(PngEncoder::new(&mut bytes), &pixels, exif),
+        ImageFormat::WebP => encode(WebPEncoder::new_lossless(&mut bytes), &pixels, exif),
+        _ => unreachable!(),
+    }
+    bytes
+}
+
+const CORNER_COLORS: [[u8; 3]; 4] = [[220, 20, 20], [20, 220, 20], [20, 20, 220], [220, 220, 20]];
+
+fn assert_oriented_page(
+    format: ImageFormat,
+    orientation: u8,
+    dimensions: (u32, u32),
+    corners: [usize; 4],
+) {
+    let source = oriented_image(format, orientation);
+    let pdf = from_images(
+        &[ImageSource(&source)],
+        PageFit::OriginalSize { margin: 10. },
+    )
+    .unwrap();
+    let (width, height) = dimensions;
+    let doc = PdfDocument::open(pdf.clone(), None).unwrap();
+    assert_eq!(
+        doc.sizes(),
+        &[PageSize {
+            width: (width + 20) as f32,
+            height: (height + 20) as f32
+        }],
+        "{format:?}, EXIF {orientation}",
+    );
+
+    let bitmap = hayro_render(&pdf, 0, width + 20).unwrap();
+    let left = 10 + width / 4;
+    let right = 10 + 3 * width / 4;
+    let top = 10 + height / 4;
+    let bottom = 10 + 3 * height / 4;
+    for ((x, y), corner) in [(left, top), (right, top), (left, bottom), (right, bottom)]
+        .into_iter()
+        .zip(corners)
+    {
+        let actual = bitmap.pixel(x, y);
+        let expected = CORNER_COLORS[corner];
+        assert!(
+            expected
+                .into_iter()
+                .zip(actual)
+                .all(|(expected, actual)| expected.abs_diff(actual) <= 12),
+            "{format:?}, EXIF {orientation}, ({x}, {y}): expected {expected:?}, got {actual:?}",
+        );
+    }
+    assert_eq!(bitmap.pixel(2, bitmap.height / 2), [255; 4]);
+    if format == ImageFormat::Jpeg {
+        assert_jpeg_stream(&pdf, &source);
+    }
+}
+
+#[test]
+fn jpeg_exif_orientation_rotates_and_mirrors_without_reencoding() {
+    // Expected source quadrants in reading order after applying each EXIF value.
+    for (orientation, dimensions, corners) in [
+        (6, (40, 80), [2, 0, 3, 1]),
+        (1, (80, 40), [0, 1, 2, 3]),
+        (2, (80, 40), [1, 0, 3, 2]),
+        (3, (80, 40), [3, 2, 1, 0]),
+        (4, (80, 40), [2, 3, 0, 1]),
+        (5, (40, 80), [0, 2, 1, 3]),
+        (7, (40, 80), [3, 1, 2, 0]),
+        (8, (40, 80), [1, 3, 0, 2]),
+    ] {
+        assert_oriented_page(ImageFormat::Jpeg, orientation, dimensions, corners);
+    }
+}
+
+#[test]
+fn png_and_webp_exif_orientation_is_applied_to_pixels() {
+    for format in [ImageFormat::Png, ImageFormat::WebP] {
+        assert_oriented_page(format, 6, (40, 80), [2, 0, 3, 1]);
+    }
 }
 
 fn raster(webp: bool) -> Vec<u8> {

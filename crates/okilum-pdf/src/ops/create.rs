@@ -1,6 +1,7 @@
 //! In-memory PDF creation. Publish the returned bytes with [`crate::write_output`].
 
 use crate::{with_engine, OpenError, PageSize, MAX_IMAGE_PIXELS};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use pdfium_render::prelude::{
     PdfDocument, PdfPageImageObject, PdfPageObjectsCommon, PdfPagePaperSize, PdfPoints, PdfiumError,
@@ -157,7 +158,7 @@ fn append_image(
         Ok(format @ (ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)) => format,
         _ => return Err(CreateError::UnsupportedImage { page: index }),
     };
-    let decoder = ImageReader::with_format(Cursor::new(bytes), format)
+    let mut decoder = ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .map_err(|_| unreadable())?;
     let (width, height) = decoder.dimensions();
@@ -171,27 +172,56 @@ fn append_image(
             height,
         });
     }
+    let orientation = decoder.orientation().map_err(|_| unreadable())?;
+    let (width, height) = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    };
     let (size, width, height) = fit_image(fit, width as f32, height as f32, index)?;
     let mut page = document
         .pages_mut()
         .create_page_at_end(paper(size, index)?)?;
-    let mut object = if format == ImageFormat::Jpeg {
-        PdfPageImageObject::new_from_jpeg_reader(document, Cursor::new(bytes))
-            .map_err(|_| unreadable())?
+    let (mut object, placement_orientation) = if format == ImageFormat::Jpeg {
+        let object = PdfPageImageObject::new_from_jpeg_reader(document, Cursor::new(bytes))
+            .map_err(|_| unreadable())?;
+        (object, orientation)
     } else {
-        let decoded = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
-        PdfPageImageObject::new(document, &decoded)?
+        let mut decoded = DynamicImage::from_decoder(decoder).map_err(|_| unreadable())?;
+        decoded.apply_orientation(orientation);
+        (
+            PdfPageImageObject::new(document, &decoded)?,
+            Orientation::NoTransforms,
+        )
     };
+    let [a, b, c, d, e, f] = orientation_matrix(placement_orientation);
     object.transform(
-        width,
-        0.,
-        0.,
-        height,
-        (size.width - width) / 2.,
-        (size.height - height) / 2.,
+        a * width,
+        b * height,
+        c * width,
+        d * height,
+        e * width + (size.width - width) / 2.,
+        f * height + (size.height - height) / 2.,
     )?;
     page.objects_mut().add_image_object(object)?;
     Ok(())
+}
+
+// PDF image space is a unit square with Y pointing up. Include translation so
+// the oriented square still occupies [0, 1] on both axes before scaling.
+fn orientation_matrix(orientation: Orientation) -> [f32; 6] {
+    match orientation {
+        Orientation::NoTransforms => [1., 0., 0., 1., 0., 0.],
+        Orientation::FlipHorizontal => [-1., 0., 0., 1., 1., 0.],
+        Orientation::Rotate180 => [-1., 0., 0., -1., 1., 1.],
+        Orientation::FlipVertical => [1., 0., 0., -1., 0., 1.],
+        Orientation::Rotate90FlipH => [0., -1., -1., 0., 1., 1.],
+        Orientation::Rotate90 => [0., -1., 1., 0., 0., 1.],
+        Orientation::Rotate270FlipH => [0., 1., 1., 0., 0., 0.],
+        Orientation::Rotate270 => [0., 1., -1., 0., 1., 0.],
+    }
 }
 
 fn fit_image(
