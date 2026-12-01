@@ -208,6 +208,14 @@ pub fn search_named_first_by(
             .then(b.1.cmp(&a.1))
             .then(b.2.cmp(&a.2))
             .then(is_markdown(&b.0.path).cmp(&is_markdown(&a.0.path)))
+            // Equal rank: undated names keep their place; dated names
+            // (`2026-11-28-…`) list newest first, so a fresh report is not
+            // listed after every older one (#3350).
+            .then(
+                name_date(&a.0.path)
+                    .map(std::cmp::Reverse)
+                    .cmp(&name_date(&b.0.path).map(std::cmp::Reverse)),
+            )
             .then(a.0.path.cmp(&b.0.path))
     });
     matches
@@ -224,6 +232,11 @@ fn score(text: &str, query: &str, name: bool) -> Option<i64> {
         return Some(10000);
     }
     if name && text.starts_with(query) {
+        return Some(7000);
+    }
+    // A leading date is the vault's naming convention for reports and logs,
+    // not part of the name: `2026-11-28-call-prep` starts with `call` (#3350).
+    if name && strip_date(text).is_some_and(|rest| rest.starts_with(query)) {
         return Some(7000);
     }
     if let Some(offset) = text.find(query) {
@@ -245,6 +258,29 @@ fn score(text: &str, query: &str, name: bool) -> Option<i64> {
     None
 }
 
+/// The text after a leading `YYYY-MM-DD` and one separator, if it has one.
+fn strip_date(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    (digits(0..4)
+        && bytes.get(4) == Some(&b'-')
+        && digits(5..7)
+        && bytes.get(7) == Some(&b'-')
+        && digits(8..10)
+        && matches!(bytes.get(10), Some(b'-' | b'_' | b' ')))
+    .then(|| &text[11..])
+}
+
+/// The leading `YYYY-MM-DD` of a path's file name; ISO dates sort as text.
+pub fn name_date(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    strip_date(name).map(|_| &name[..10])
+}
+
 /// Tantivy emits escaped text and `<b>` marks. Use the actual matched token,
 /// not query syntax or its stem, when landing in the rendered document.
 pub fn matched_text(html: &str) -> Option<String> {
@@ -263,6 +299,52 @@ pub fn matched_text(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dated_names_match_after_the_date_and_list_newest_first() {
+        let notes: Vec<_> = [
+            "reports/2026-09-09-zephyr-rent-coverage.md",
+            "reports/2026-11-28-zephyr-call-prep.md",
+            "reports/2026-10-04-zephyr-cash-flow.md",
+            "reports/2026-11-26-case-fines-zephyr.md",
+            "reports/zephyr-summary.md",
+        ]
+        .iter()
+        .map(|path| Note {
+            path: (*path).into(),
+            title: path
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .trim_end_matches(".md")
+                .into(),
+        })
+        .collect();
+        // A title that starts with the word ranks with a dated name that does.
+        let titles = HashMap::from([(
+            "reports/2026-09-09-zephyr-rent-coverage.md".to_string(),
+            "Zephyr: rent coverage".to_string(),
+        )]);
+        let found: Vec<_> = search_titled(&notes, &titles, "zephyr", &[], 10)
+            .into_iter()
+            .map(|note| note.path)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                // An undated name keeps its place above dated ones.
+                "reports/zephyr-summary.md",
+                "reports/2026-11-28-zephyr-call-prep.md",
+                "reports/2026-10-04-zephyr-cash-flow.md",
+                "reports/2026-09-09-zephyr-rent-coverage.md",
+                // The word inside the name, not after the date: a lower tier.
+                "reports/2026-11-26-case-fines-zephyr.md",
+            ]
+        );
+        assert_eq!(name_date("a/2026-11-28-x.md"), Some("2026-11-28"));
+        assert_eq!(name_date("2026-11-28.md"), None);
+        assert_eq!(name_date("a/notes-2026-11-28.md"), None);
+    }
+
     #[test]
     fn project_ranking_keeps_the_same_context_across_state_and_log() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
