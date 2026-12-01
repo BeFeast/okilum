@@ -505,27 +505,35 @@ def compare(candidate, baseline, *, expectations=CONSUMER_EXPECTATIONS):
     return result.result
 
 
-def load_baseline(path=None):
-    """Merge historical RPC docs with separately attributed current decoded docs.
+def _load_snapshot(directory, manifest, expected_roots=None):
+    metadata = json.loads((directory / manifest).read_text())
+    packed = (directory / metadata['snapshot']).read_bytes()
+    if hashlib.sha256(packed).hexdigest() != metadata['sha256']:
+        raise SchemaError(manifest + ': compressed digest mismatch')
+    raw = gzip.decompress(packed)
+    if hashlib.sha256(raw).hexdigest() != metadata['decoded_json_sha256']:
+        raise SchemaError(manifest + ': decoded digest mismatch')
+    snapshot = json.loads(raw)
+    if set(snapshot) != set(metadata['roots']) or (
+            expected_roots is not None and set(snapshot) != expected_roots):
+        raise SchemaError(manifest + ': baseline roots mismatch')
+    return snapshot
 
-    A custom baseline can replace an explicit decoded root, but cannot silently
-    omit protection of the current consumer surfaces.
+
+def load_baseline(path=None):
+    """Merge separately attributed RPC and decoded-consumer baselines.
+
+    A custom baseline can replace explicit roots but cannot omit protection of
+    the native client surfaces.
     """
     directory = Path(__file__).resolve().parent
     historical = json.loads(Path(path or directory / 'snapshot.json').read_text())
-    metadata = json.loads((directory / 'consumer-baseline.json').read_text())
-    packed = (directory / metadata['snapshot']).read_bytes()
-    if hashlib.sha256(packed).hexdigest() != metadata['sha256']:
-        raise SchemaError('current consumer baseline compressed digest mismatch')
-    raw = gzip.decompress(packed)
-    if hashlib.sha256(raw).hexdigest() != metadata['decoded_json_sha256']:
-        raise SchemaError('current consumer baseline decoded digest mismatch')
-    consumer = json.loads(raw)
-    if set(consumer) != set(metadata['roots']) or set(consumer) != {STREAM, BOUNDED}:
-        raise SchemaError('current consumer baseline roots mismatch')
     if not isinstance(historical, dict) or not historical:
         raise SchemaError('historical baseline must be a nonempty root mapping')
     result = dict(historical)
-    for root, document in consumer.items():
-        result.setdefault(root, document)
+    for snapshot in (
+            _load_snapshot(directory, 'consumer-baseline.json', {STREAM, BOUNDED}),
+            _load_snapshot(directory, 'manager-rpc-baseline.json')):
+        for root, document in snapshot.items():
+            result.setdefault(root, document)
     return result

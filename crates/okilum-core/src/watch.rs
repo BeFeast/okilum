@@ -413,6 +413,7 @@ impl VaultWatcher {
                     || crate::vault::note_path(relative) == crate::now_feed::SNAPSHOT_PATH
                     || crate::vault::note_path(relative) == crate::now_feed::PEOPLE_PATH
                     || crate::vault::note_path(relative) == crate::ai_digest::INDEX_PATH
+                    || crate::vault::note_path(relative) == crate::ideas_ranked::SNAPSHOT_PATH
                 {
                     let parent = relative.parent().unwrap_or(Path::new(""));
                     self.pending
@@ -422,6 +423,7 @@ impl VaultWatcher {
                     if noted == crate::now_feed::SNAPSHOT_PATH
                         || noted == crate::now_feed::PEOPLE_PATH
                         || noted == crate::ai_digest::INDEX_PATH
+                        || noted == crate::ideas_ranked::SNAPSHOT_PATH
                     {
                         self.pending.directories.insert(noted);
                     }

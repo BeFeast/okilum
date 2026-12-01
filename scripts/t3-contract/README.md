@@ -33,10 +33,11 @@ Current scope:
    `consumer-baseline.json`; decoded shapes do not substitute for wire runtime
    proof. Diff and actual schema remain artifacts even on failure.
 
-Both hosted observation and the local updater gate now exercise the same real
-`okilum_t3::stream::NativeClient` path. All six literal boolean proofs are
-required: `pair`, `environment_capabilities`, `subscribe_thread`,
-`resume_thread`, `subscribe_shell`, and `dispatch_command`.
+Both hosted observation and the local updater gate exercise the same real
+`okilum_t3::stream::NativeClient` path. Both require all nine literal proofs:
+`pair`, `environment_capabilities`, `subscribe_thread`, `resume_thread`,
+`subscribe_shell`, `http_shell`, `history`, `dispatch_command`, and
+`attachment_transfer`.
 
 `environment_capabilities` reads the paired server's profile through the public
 `NativeClient::environment_profile` (`server.getConfig`) and checks the capability
@@ -60,7 +61,27 @@ messages/runs, and a real protocol-v2 descriptor before any mutation. Its harmle
 A new native snapshot must then contain the exact renamed title at a cursor at
 least as recent as the command acknowledgement. An RPC acknowledgement alone is
 not proof. Only the native client's public APIs count; fixture MCP setup never
-substitutes for the shell or dispatch proof.
+substitutes for the shell or dispatch proof. In the same disposable server, the
+client reads the model catalog and uploads, downloads and deletes a synthetic
+file. The Board session gateway must find the scratch thread in
+`GET /api/orchestration/shell`. The native history client must decode an empty
+older page from `GET /api/orchestration/threads/{id}/history`. The idle fixture
+has no server-issued cursor, so the probe supplies a synthetic position-zero
+cursor. The Manager continues to use opaque cursors issued by the server. The server starts no provider run.
+
+The schema check also compares the dispatch union (start, queue, steer,
+interrupt, approval, question answer, question attachments, model selection,
+create, settle and archive), shell streams, and decoded thread projections and
+events (including runtime requests, run status, usage limits, notices and
+handoffs). It checks the actual registered WebSocket method tags and the schemas
+for turn-item detail and attachment RPCs. For the two HTTP routes it compares
+the registered paths and decoded response schemas from the HTTP endpoint
+registry. Regression tests compare this coverage with the Rust client call
+sites. The `manager-rpc-baseline.json` manifest pins the source and digest for
+the additional WebSocket and HTTP roots. A schema mismatch exits with a bounded field or method path in the
+receipt before scratch setup. Command and event schema compatibility is checked
+without running providers or requiring a fixture to produce live approvals or
+usage limits.
 
 Each receive stage has a 30-second cancellation watchdog. The complete native
 subprocess has a 150-second hard process-group deadline; setup and descriptor
@@ -95,14 +116,15 @@ exist. The caller owns disposal of candidate state, including the idle scratch
 fixture and temporary auth records; this harness does not delete server state.
 It inherits no provider credentials, proxy credentials or live T3 configuration.
 
-Exit 0 requires compatible schemas **and all five actual native proofs**;
-otherwise exit 1 writes FAIL. Compatibility uses the default explicit consumer
-expectations and the digest-validated historical plus decoded-consumer baselines
+Exit 0 requires compatible schemas and all nine native proofs.
+Exit 1 writes FAIL. Compatibility uses the default explicit consumer
+expectations and the digest-validated historical, decoded-consumer and Manager protocol baselines
 from `compatibility.load_baseline()`. Removed fields (including optional fields), RPCs or variants, newly required
 fields, narrowing, and unknown constructs fail; safe additions remain informational.
-The atomic mode-0600 JSON receipt includes the five booleans, sanitized descriptor
+The atomic mode-0600 JSON receipt includes the nine booleans, sanitized descriptor
 version, exact server/client/schema SHA256 digests, canonical merged-baseline
-SHA256, and compatibility counts. It never contains credentials, peer exception
+SHA256, compatibility counts, and the first breaking path and diagnosis on a
+schema failure. It never contains credentials, peer exception
 text, server logs or child output. PASS binds those exact inputs; it is not a
 blanket approval of a different binary or schema.
 
@@ -129,6 +151,41 @@ Never upload the disposable server home or server logs: startup may print
 pairing credentials. The server process group is terminated before temporary
 state is removed. Artifacts contain only version/digest/outcome/schema/diff.
 
+## Read-only check against an existing T3 URL
+
+Use the prebuilt example with `--read-only` and pass a JSON object on stdin
+containing `origin` and an existing `access_token` that grants
+`orchestration:read`. An optional `thread_id` chooses a specific shell thread.
+With no thread ID, the check picks an idle, unarchived shell row. For example,
+where `$PROBE_INPUT` is a private file containing that JSON:
+
+```sh
+timeout 150 /build/examples/nightly_contract --read-only < "$PROBE_INPUT"
+```
+
+This uses the Board session gateway for HTTP shell and its protocol header, the native WebSocket
+ticket and protocol negotiation, server config and model catalog, the shell
+stream and a thread subscription applied to the Manager projection. The process
+emits a small receipt with the build version and check results. Read-only PASS
+covers the reached endpoints and thread projection. Use the isolated candidate
+gate for dispatch and attachment proof and supply the exact exported schema for
+commands and incoming variants absent from the selected thread.
+
+## Nightly activation
+
+Publish the reviewed Okilum probe bundle to the existing contract-gate
+deployment on the updater and builder before enforcing the new proof. Run the
+contract against the exact candidate binary and source revision. For a fork that
+means the patch commit in the candidate manifest. The host update hook should
+require a successful check before the candidate enters the live runtime, retain
+the previous launcher on failure, and send one line to the assistant thread.
+The proposed host diff and rollout are reviewed separately from running this CLI.
+If the fork job rejects a build, it withholds the fork manifest. The updater may
+then consider the clean upstream release and activate it without the fork
+patches only after that exact release independently passes the contract and
+database preflight. A contract failure on the candidate the updater checks keeps
+the running build.
+
 ## Updating the baseline
 
 Review the full generated diff and the consumer compatibility implications;
@@ -137,12 +194,16 @@ dependency in an isolated package and make it resolvable at the upstream root.
 Then generate (no server required):
 
 ```sh
-node scripts/t3-contract/schema.mjs /path/to/upstream /tmp/actual-schema.json
-diff -u scripts/t3-contract/snapshot.json /tmp/actual-schema.json
-python3 -m unittest discover -s scripts/t3-contract -p 'test_*.py' -v
+work=$(mktemp -d)
+node scripts/t3-contract/schema.mjs /path/to/upstream "$work/actual-schema.json"
+diff -u scripts/t3-contract/snapshot.json "$work/actual-schema.json"
+okilum-slot run --source-dir "$PWD" -- python3 -B -m unittest discover -s scripts/t3-contract -p 'test_*.py' -v
 ```
 
-Update `snapshot.json` and `baseline.json` together in a reviewed PR. Metadata is
+Update `snapshot.json` and `baseline.json` together in a reviewed PR.
+For changes to the additional Manager HTTP and WebSocket contracts, regenerate the roots named in
+`manager-rpc-baseline.json` and update that manifest and its deterministic gzip
+snapshot together. Metadata is
 separate from schema so a version-only nightly change does not create drift.
 The initial snapshot was generated from the official release tag recorded in
 `baseline.json`. Static/unit and normal PR compilation remain distinct evidence from actual
@@ -167,6 +228,6 @@ it is not a request to compile locally. This CLI never builds that artifact.
 
 Run the full Python wrapper where the isolated candidate state and matching CLI
 are available (baldr/CI). Maestro may run only the ready-made native probe artifact
-against an existing candidate, using private stdin prepared by the candidate
-owner; it must not start a candidate server or share/copy live server state.
+against an existing server in `--read-only` mode, using a private stdin
+pipe or file. The candidate test runs on the builder and uses disposable state.
 The hosted nightly bootstrap belongs exclusively to CI.
