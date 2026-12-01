@@ -4,14 +4,17 @@ use gpui_component::{
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
 };
-use okilum_core::now_actions::{self, Action, Receipt, Target};
+use okilum_core::{
+    ideas_ranked::Proposal,
+    now_actions::{Action, IdeaChoice, Receipt, Submission, Target},
+};
 use okilum_t3::projects::waiting::{Row, Source};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Actions {
     area: Option<String>,
-    pending_notes: BTreeSet<String>,
+    pub(super) pending_notes: BTreeSet<String>,
     pending_requests: BTreeSet<(Source, String)>,
     pub(super) answered: BTreeSet<String>,
     intentions: Vec<(String, String, String)>,
@@ -164,7 +167,13 @@ impl Reader {
                 .on_click(move |_, window, cx| {
                     let _ = reader.update(cx, |this, cx| {
                         if this.vault_root == root && this.now_feed_ready() {
-                            this.submit_now_note(target.clone(), action, field.clone(), window, cx);
+                            let text = field.read(cx).value().to_string();
+                            let submission = Submission::Standard {
+                                target: target.clone(),
+                                action,
+                                text,
+                            };
+                            this.submit_now_note(submission, Some(field.clone()), window, cx);
                         }
                     });
                 }),
@@ -172,11 +181,33 @@ impl Reader {
             .into_any_element()
     }
 
+    pub(super) fn submit_idea_choice(
+        &mut self,
+        id: &str,
+        proposal: &Proposal,
+        choice: IdeaChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar.now_enabled() || self.sidebar.left_mode != reader_sidebar::LeftMode::Now {
+            return;
+        }
+        let Some(target) = self.now_feed.ideas.current_target(id, proposal).cloned() else {
+            return;
+        };
+        let submission = Submission::Idea {
+            target,
+            id: id.to_owned(),
+            proposal: proposal.clone(),
+            choice,
+        };
+        self.submit_now_note(submission, None, window, cx);
+    }
+
     fn submit_now_note(
         &mut self,
-        target: Target,
-        action: Action,
-        input: Entity<InputState>,
+        submission: Submission,
+        input: Option<Entity<InputState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -184,28 +215,21 @@ impl Reader {
             reader_toast::error("Editor recovery storage is unavailable", window, cx);
             return;
         };
-        let path = target.path().to_owned();
+        let path = submission.path().to_owned();
         if !self.now_feed.actions.pending_notes.insert(path.clone()) {
             return;
         }
         cx.notify();
-        let text = input.read(cx).value().to_string();
         let root = self.vault_root.clone();
         cx.spawn_in(window, async move |reader, cx| {
-            let (job_root, drafts, reply) =
-                (root.clone(), state.join("editor-drafts"), text.clone());
+            let (job_root, drafts, job) = (
+                root.clone(),
+                state.join("editor-drafts"),
+                submission.clone(),
+            );
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    now_actions::apply(
-                        &job_root,
-                        &drafts,
-                        &target,
-                        action,
-                        &reply,
-                        chrono::Utc::now(),
-                    )
-                })
+                .spawn(async move { job.apply(&job_root, &drafts, chrono::Utc::now()) })
                 .await;
             let _ = reader.update_in_own_window(cx, |this, window, cx| {
                 if this.vault_root != root || this.session_directory.as_ref() != Some(&state) {
@@ -214,20 +238,38 @@ impl Reader {
                 this.now_feed.actions.pending_notes.remove(&path);
                 match result {
                     Ok(receipt) => {
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        if let Some(input) = input {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         let actions = &mut this.now_feed.actions;
-                        let message = match action {
-                            Action::DecideCase => {
+                        let message = match submission {
+                            Submission::Standard {
+                                action: Action::DecideCase,
+                                ..
+                            } => {
                                 actions.answered.insert(path.clone());
                                 "Decision saved"
                             }
-                            Action::AddIntention => {
+                            Submission::Standard {
+                                action: Action::AddIntention,
+                                text,
+                                ..
+                            } => {
                                 actions.intentions.push((
                                     path.clone(),
                                     receipt.saved_revision().to_owned(),
                                     text.trim().to_owned(),
                                 ));
                                 "Intention added"
+                            }
+                            Submission::Idea {
+                                id,
+                                proposal,
+                                choice,
+                                ..
+                            } => {
+                                this.now_feed.ideas.record(&id, &receipt, proposal, choice);
+                                "Idea answer saved"
                             }
                         };
                         this.now_note_changed(path, cx);
