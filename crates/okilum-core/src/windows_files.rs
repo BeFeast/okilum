@@ -279,13 +279,31 @@ impl Directory {
         Ok(open_regular(&self.child(name)?)?.0)
     }
     pub fn create_directory(&self, name: &OsStr) -> Result<()> {
+        self.create_directory_identified(name).map(drop)
+    }
+    /// Like [`Self::create_directory`], and return the identity of the folder
+    /// this call made, read from a handle of the prepared folder before its
+    /// no-replace publication (a rename keeps the file ID and creation time).
+    /// `None` when that identity cannot be read; the folder is still created.
+    pub fn create_directory_identified(
+        &self,
+        name: &OsStr,
+    ) -> Result<Option<okilum_write_authority::FolderIdentity>> {
         let destination = self.child(name)?;
         let prepared = self
             .path
             .join(format!(".okilum-create-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&prepared)?;
+        let identity = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&prepared)
+            .map_err(anyhow::Error::from)
+            .and_then(|folder| okilum_write_authority::FolderIdentity::from_file(&folder))
+            .ok();
         // WRITE_THROUGH publication and NOREPLACE apply to folders as well.
-        move_no_replace(&prepared, &destination)
+        move_no_replace(&prepared, &destination)?;
+        Ok(identity)
     }
     pub fn open(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "Expected an absolute directory");

@@ -226,3 +226,49 @@ fn identity_2710_filesystem_topology_must_survive_legacy_migration() {
         (&same_old_fs, &same_fs)
     ]));
 }
+
+#[test]
+fn identity_2710_promoted_legacy_child_migrates_when_it_returns() {
+    let (temporary, parent) = fixture();
+    let root = temporary.path().join("other-vault");
+    let child = root.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let authority = Authority::open_in(&parent.account, &child).unwrap();
+    Authority::open_in(&parent.account, &root).unwrap();
+    let old = legacy(&authority);
+    let reopened = Authority::open_in(&parent.account, &child).unwrap();
+    assert_eq!(reopened.root(), root);
+    reopened.operation().unwrap();
+    let upgraded = read::<Binding>(&authority.binding_path).unwrap();
+    assert_eq!(upgraded.schema, BINDING_SCHEMA);
+    assert_eq!(upgraded.epoch, old.epoch);
+}
+
+#[test]
+fn identity_2710_deleted_legacy_folder_inside_a_promoted_child_does_not_block_it() {
+    let (temporary, parent) = fixture();
+    let root = temporary.path().join("other-vault");
+    let child = root.join("child");
+    let deep = child.join("deep");
+    fs::create_dir_all(&deep).unwrap();
+    let deep_authority = Authority::open_in(&parent.account, &deep).unwrap();
+    let child_authority = Authority::open_in(&parent.account, &child).unwrap();
+    assert_eq!(child_authority.root(), child);
+    Authority::open_in(&parent.account, &root).unwrap();
+    legacy(&child_authority);
+    let deep_binding = legacy(&deep_authority);
+    fs::remove_dir(&deep).unwrap();
+    let reopened = Authority::open_in(&parent.account, &child).unwrap();
+    reopened.operation().unwrap();
+    assert_eq!(
+        read::<Binding>(&child_authority.binding_path)
+            .unwrap()
+            .schema,
+        BINDING_SCHEMA
+    );
+    // The deleted folder keeps its legacy record until it returns.
+    assert_eq!(
+        read::<Binding>(&deep_authority.binding_path).unwrap(),
+        deep_binding
+    );
+}

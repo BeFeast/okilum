@@ -98,6 +98,31 @@ published enclosing scope on their next admission, including nested rollback.
 A live lease or unfinished child hold prevents promotion until it finishes or is
 explicitly released/recovered; discovery surfaces that refusal. Publishing the
 parent binding is the atomic promotion point; old bindings remain durable.
+The parent controls admission, while any registered child still binds the
+physical identity of its path. A child publication holds a shared lock on that
+child as well as the controlling scope. Delayed and inherited publications
+preserve these fences until their leases are released.
+A registered child whose folder is gone does not block its parent: creating,
+restoring or pasting into that path is admitted through the parent, as before
+the child fence. The folder is created through
+`create_folders_in_operation` inside the entered operation; when that create
+brings the folder back, the child record is rebound to it through the same
+checks as Retry (a refusal leaves the record unchanged). The decision follows
+the identity read from a handle to the prepared folder before atomic exclusive
+publication. A folder that another process publishes first or swaps in later
+keeps the old binding and still needs Retry. Unix filesystems without exclusive
+rename can still create a directory with exclusive `mkdirat`. They supply no
+creation identity, so the old binding also stays in place for Retry. A deleted
+legacy folder inside a requested one keeps its schema-1 record and migrates
+when it returns.
+
+Registration keeps account records and their lock directories even while a
+root is absent (#3272). Schema-2 clients can issue durable references without
+writing an eligibility marker, so a registration cannot infer that an absent
+scope is unreferenced. Keeping the live record also preserves the path binding
+for older versions. The registration scan reads the bounded record contents
+on every new root, with no persisted cache.
+
 Interrupted initialization without a published binding can resume under the
 registry lock, but an unfinished durable hold is never reset.
 Root registration serializes a short metadata transaction on the opening worker.
