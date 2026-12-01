@@ -11,8 +11,9 @@ run_group() {
     }
     unlink "$evidence"
 }
-# OKILUM_ADMISSION_PART (sync-managed-admission-runs.py): the pool gate runs
-# crash, remaining-0 and remaining-1 on three shards; default all.
+# OKILUM_ADMISSION_PART (sync-managed-admission-runs.py): hosted agent-checks
+# runs crash, remaining-1 and remaining-0 as separate steps and the pool gate
+# runs them across three shards; default all.
 part=${OKILUM_ADMISSION_PART:-all}
 case $part in
     all|crash|remaining-0|remaining-1) ;;
