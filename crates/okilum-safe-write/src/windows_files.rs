@@ -448,7 +448,8 @@ impl Directory {
         validate_file_name(name)?;
         Ok(self.path.join(name))
     }
-    fn prepared(&self, bytes: &[u8], security_source: Option<&File>) -> Result<PathBuf> {
+    #[doc(hidden)]
+    pub fn prepared(&self, bytes: &[u8], security_source: Option<&File>) -> Result<PathBuf> {
         self.prepared_tracked(bytes, security_source, |_, _| Ok(()))
     }
     pub fn prepared_tracked(
@@ -903,13 +904,15 @@ fn copy_integrity(source: &File, prepared: &File) -> Result<()> {
 #[doc(hidden)]
 pub struct Descriptor(pub PSECURITY_DESCRIPTOR);
 #[derive(PartialEq, Eq)]
-struct Dacl {
+#[doc(hidden)]
+pub struct Dacl {
     present: bool,
     protected: bool,
     aces: Option<Vec<Vec<u8>>>,
 }
 impl Descriptor {
-    fn dacl(&self) -> Result<Dacl> {
+    #[doc(hidden)]
+    pub fn dacl(&self) -> Result<Dacl> {
         let mut present = 0;
         let mut defaulted = 0;
         let mut acl = std::ptr::null_mut();
@@ -949,7 +952,8 @@ impl Descriptor {
             aces,
         })
     }
-    fn restore_dacl(&self, path: &Path, committed: &File) -> Result<()> {
+    #[doc(hidden)]
+    pub fn restore_dacl(&self, path: &Path, committed: &File) -> Result<()> {
         let expected = self.dacl()?;
         if Descriptor::from_file(committed)?.dacl()? == expected {
             return Ok(());
@@ -1029,7 +1033,8 @@ impl Descriptor {
         ensure!(ok, "Copy source DACL: {}", std::io::Error::last_os_error());
         Ok(descriptor)
     }
-    fn from_file(file: &File) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn from_file(file: &File) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
         let status = unsafe {
             GetSecurityInfo(
@@ -1090,7 +1095,8 @@ pub fn move_no_replace(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn replace(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
+#[doc(hidden)]
+pub fn replace(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
     let note = wide(note)?;
     let proposed = wide(proposed)?;
     let backup = wide(backup)?;
