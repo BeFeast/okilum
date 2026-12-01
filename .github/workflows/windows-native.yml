@@ -77,14 +77,26 @@ jobs:
         if: inputs.package == 'okilum-core'
         shell: pwsh
         run: ./scripts/ci/windows-filesystems.ps1
-      - name: Archive exact-source native core test executables
+      - name: Locate native core test executables
         if: always() && inputs.package == 'okilum-core'
+        id: core-test-executables
+        shell: pwsh
+        run: |
+          $paths = foreach ($package in @('okilum-core', 'okilum-write-authority')) {
+            $crate = $package.Replace('-', '_')
+            $pattern = "target/debug/build/$package/*/out/$crate-*.exe"
+            $tests = @(Get-ChildItem -Path $pattern -File)
+            if (!$tests) { throw "No native $package test executables found at $pattern" }
+            $tests.FullName
+          }
+          $paths | Write-Host
+          @('paths<<EOF'; $paths; 'EOF') | Add-Content $env:GITHUB_OUTPUT
+      - name: Archive exact-source native core test executables
+        if: always() && steps.core-test-executables.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: windows-filesystem-tests-${{ github.sha }}
-          path: |
-            target/debug/deps/okilum_core-*.exe
-            target/debug/deps/okilum_write_authority-*.exe
+          path: ${{ steps.core-test-executables.outputs.paths }}
           retention-days: 3
           if-no-files-found: error
       - name: Build the Windows network regression companion
