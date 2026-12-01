@@ -931,6 +931,67 @@ impl ProjectView {
         self.clear_connection(cx);
     }
 
+    pub(crate) fn draft_dashboard_answer(
+        &mut self,
+        project: &str,
+        question: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let unavailable = "Open the project's Manager conversation to draft an answer.";
+        #[cfg(native_manager)]
+        {
+            let Some(binding) = self.binding.as_ref() else {
+                return unavailable;
+            };
+            if binding.manager.project_id.as_deref() != Some(project)
+                || binding
+                    .manager
+                    .thread_id
+                    .as_deref()
+                    .zip(self.chat.as_ref())
+                    .is_none_or(|(thread, chat)| thread != chat.thread_id)
+                || !self.active
+                || self.section != ProjectSection::Manager
+                || self.executors_open
+                || !self.draft_handoff_surface_is_visible()
+                || !self.draft_handoff_owner_ready(cx)
+                || self.native.deleted()
+                || !self
+                    .native
+                    .model_client()
+                    .is_some_and(|client| client.access_allowed())
+            {
+                return unavailable;
+            }
+            let composer = self.composer.read(cx);
+            let input = self.compose.read(cx);
+            if !composer.typed_source_text(cx).is_empty()
+                || composer.typed_has_authored_metadata()
+                || !input.value().is_empty()
+                || !self.draft_attachments().is_empty()
+            {
+                return "The Manager already has a draft. Send or clear it before drafting this answer.";
+            }
+            if input.presentation().is_disabled()
+                || !input.is_editable()
+                || input.ime_settling(cx)
+                || input.completion_active(cx)
+            {
+                return unavailable;
+            }
+            let draft = format!("Answer to the project question:\n\n{question}\n\nMy answer:\n");
+            self.compose.update(cx, |input, cx| {
+                input.insert(draft, window, cx);
+                window.focus(&input.focus_handle(cx), cx);
+            });
+            self.draft_changed(window, cx);
+            cx.notify();
+            return "Answer draft added to the Manager. Review it before sending.";
+        }
+        #[cfg(not(native_manager))]
+        unavailable
+    }
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.set_active_since(active, std::time::Instant::now(), window, cx);
     }

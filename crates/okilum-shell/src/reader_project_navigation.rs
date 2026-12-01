@@ -162,6 +162,30 @@ impl Host for Reader {
         }
     }
 
+    fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_backlinks_panel_open(true);
+        #[cfg(native_manager)]
+        if let Some(project) = &self.project {
+            let available = if self.body_bounds.size.width > px(0.) {
+                f32::from(
+                    (self.body_bounds.size.width + window.viewport_size().width
+                        - self.body_viewport_width)
+                        .max(px(0.)),
+                )
+            } else {
+                f32::from(window.viewport_size().width)
+            };
+            let visible = self.project_open
+                && self.project_navigation.active.is_some()
+                && self
+                    .workspace_panels()
+                    .visible(reader_layout::Panel::Backlinks, available);
+            project.update(cx, |project, cx| {
+                project.manager_surface_visible(visible, cx)
+            });
+        }
+    }
+
     fn set_link_notice(&mut self, notice: String) {
         self.link_notice = Some(notice.into());
     }

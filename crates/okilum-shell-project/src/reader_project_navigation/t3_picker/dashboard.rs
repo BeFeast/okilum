@@ -7,6 +7,7 @@ use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
 mod chat;
+mod replies;
 use chat::Chat;
 
 const DONE_PREVIEW: usize = 4;
@@ -15,6 +16,8 @@ const DONE_PREVIEW: usize = 4;
 pub(super) struct Dashboard {
     expanded: bool,
     chat: Option<Entity<Chat>>,
+    reply: Option<Entity<Chat>>,
+    question_notice: Option<String>,
     manager: Option<Entity<Chat>>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
@@ -54,6 +57,7 @@ pub fn close_t3_dashboard_chat<H: Host>(host: &mut H) {
 
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     sync_t3_dashboard_vault(host, None, cx);
+    replies::prune(host, cx);
     let candidate = {
         let directory = &host.navigation().t3;
         // A vault Manager keeps its existing binding, credentials and draft.
@@ -183,11 +187,10 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     });
     let manager = bound_manager.or_else(|| named_manager(entry, &threads));
     let now = chrono::Local::now();
-    let (waiting, active): (Vec<_>, Vec<_>) = threads.iter().copied().partition(|thread| {
-        !thread.is_settled()
-            && thread.effective_status() == "waiting"
-            && thread.has_pending_user_input
-    });
+    let (waiting, active): (Vec<_>, Vec<_>) = threads
+        .iter()
+        .copied()
+        .partition(|thread| replies::waiting(thread));
     let running = running_threads(&active, manager);
     let mut done: Vec<_> = threads
         .into_iter()
@@ -247,8 +250,8 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                                 .when_some(blocks.questions.as_ref(), |section, questions| {
                                     section.children(questions.items.iter().enumerate().map(
                                         |(index, title)| {
-                                            t3_dashboard_note_row::<H>(
-                                                format!("t3-question-{index}"),
+                                            replies::question_row::<H>(
+                                                index,
                                                 title,
                                                 &questions.path,
                                                 cx,
@@ -256,8 +259,14 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                                         },
                                     ))
                                 })
+                                .when_some(
+                                    directory.dashboard.question_notice.clone(),
+                                    |section, notice| {
+                                        section.child(div().px_2().text_sm().child(notice))
+                                    },
+                                )
                                 .children(waiting.into_iter().map(|thread| {
-                                    t3_thread_row::<H>(thread, false, false, now, cx)
+                                    replies::waiting_row(host, entry, thread, now, cx)
                                 }))
                                 .children(blocks.reviews.iter().enumerate().map(
                                     |(index, note)| {

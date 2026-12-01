@@ -487,26 +487,14 @@ fn picker_gateway(
         return Task::ready(Ok(gateway));
     }
     #[cfg(debug_assertions)]
-    if let Some(origin) = std::env::var("OKILUM_VERIFY_T3_ORIGIN")
-        .ok()
-        .filter(|origin| environment.host() == "127.0.0.1" && environment.origin() == *origin)
-    {
+    if let Some(secret) = project::credentials::verify_native_secret(&environment) {
         return cx.background_executor().spawn(async move {
-            let secret = serde_json::to_vec(&serde_json::json!({
-                "origin": origin, "access_token": "verify-fixture",
-                "expires_at": 4_000_000_000u64, "scope": "orchestration:read",
-            }))?;
             let token = okilum_t3::stream::NativeToken::from_secret(&environment, &secret)?;
             let gateway = okilum_t3::SessionGateway::native(environment.clone(), Some(token))?
                 .with_access(access.clone());
             let mcp = okilum_t3::McpGateway::new(
                 environment,
-                Some(okilum_t3::StoredToken {
-                    access_token: "verify-fixture".into(),
-                    expires_at: 4_000_000_000,
-                    scope: "orchestration:read".into(),
-                    client_id: "fixture".into(),
-                }),
+                Some(project::credentials::verify_mcp_token()),
             )?
             .with_access(access);
             Ok(

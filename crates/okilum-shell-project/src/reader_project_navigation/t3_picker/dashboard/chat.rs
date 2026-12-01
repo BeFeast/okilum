@@ -1,6 +1,9 @@
 //! Retained read-only subscription and paged history in the shared chat Feed.
 use super::*;
-use crate::project::feed::Feed;
+use crate::project::{
+    feed::Feed,
+    native::actions::{Actions, DashboardTarget},
+};
 use okilum_t3::{projection::Projection, stream::NativeClient};
 use std::sync::Mutex;
 
@@ -19,6 +22,7 @@ pub(super) struct Chat {
     origin: Option<String>,
     client: Option<Arc<NativeClient>>,
     projection: Arc<Mutex<Projection>>,
+    reply: Option<(Entity<Actions>, Subscription)>,
     loading: bool,
     history_busy: bool,
     error: Option<String>,
@@ -59,6 +63,7 @@ impl Chat {
             on_link_error,
             origin: directory.origin.clone(),
             client: directory.client.clone(),
+            reply: None,
             loading: false,
             history_busy: false,
             error: None,
@@ -68,6 +73,23 @@ impl Chat {
         };
         chat.connect(cx);
         chat
+    }
+
+    pub(super) fn enable_reply(&mut self, state: &Path, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|client| client.can_operate()) else {
+            return;
+        };
+        let Ok(environment) = okilum_t3::Environment::new("dashboard", &client.origin()) else {
+            return;
+        };
+        let target = DashboardTarget {
+            client,
+            journal: okilum_t3::actions::Journal::new(state, &environment, &self.thread_id),
+            projection: self.projection.clone(),
+        };
+        let actions = cx.new(|cx| Actions::dashboard(target, self.thread_id.clone(), cx));
+        let observation = cx.observe(&actions, |_, _, cx| cx.notify());
+        self.reply = Some((actions, observation));
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -125,8 +147,10 @@ impl Chat {
             self.title.clone_from(&metadata.title);
         }
         if changes.changed() {
-            self.feed
-                .update(cx, |feed, cx| feed.apply_native(changes, &[], cx));
+            if self.reply.is_none() {
+                self.feed
+                    .update(cx, |feed, cx| feed.apply_native(changes, &[], cx));
+            }
             cx.notify();
         }
     }
@@ -169,12 +193,25 @@ impl Chat {
 }
 
 impl Render for Chat {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let on_back = self.on_back.clone();
         let on_link_error = self.on_link_error.clone();
         let origin = self.origin.clone();
         let thread_id = self.thread_id.clone();
         let has_history = self.projection.lock().unwrap().metadata.has_more_history;
+        if let Some((actions, _)) = &self.reply {
+            let ready = !self.loading && self.error.is_none();
+            return v_flex()
+                .min_w_0()
+                .px_2()
+                .pb_2()
+                .when(self.loading, |form| form.child("Loading request…"))
+                .when_some(self.error.clone(), |form, error| form.child(error))
+                .child(actions.update(cx, |actions, cx| {
+                    actions.render_dashboard(ready, window, cx)
+                }))
+                .into_any_element();
+        }
         v_flex()
             .size_full()
             .min_h_0()
@@ -262,5 +299,6 @@ impl Render for Chat {
                 )
             })
             .child(div().flex_1().min_h_0().child(self.feed.clone()))
+            .into_any_element()
     }
 }

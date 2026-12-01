@@ -7,6 +7,7 @@ import json
 import socket
 import struct
 import threading
+import uuid
 
 
 class Fixture:
@@ -27,6 +28,8 @@ class Fixture:
                              threads=expand(spec.get("threads", [])))
         self.linked = expand(spec.get("linked", []))
         self.conversations = expand(spec.get("conversations", {}))
+        self.reply = expand(spec.get("reply"))
+        self.commands = []
         self.subscriptions = set()
         self.lock = threading.Lock()
         self.ready = threading.Event()
@@ -97,6 +100,9 @@ class Fixture:
                 if self.path == "/.well-known/t3/environment":
                     self.json_response({"environmentId": "fixture", "label": "T3 fixture"})
                     return
+                if self.path == "/api/orchestration/shell":
+                    self.json_response(fixture.snapshot)
+                    return
                 if self.path == "/api/projects":
                     self.json_response({"projects": fixture.snapshot["projects"]})
                     return
@@ -138,6 +144,8 @@ class Fixture:
                                      "projection": conversations[thread_id]},
                                     {"kind": "synchronized"},
                                 ]})
+                            elif message["_tag"] == "Request" and message["tag"] == "orchestration.dispatchCommand":
+                                fixture.respond(self, message)
                             elif message["_tag"] == "Ping":
                                 self.send_frame({"_tag": "Pong"})
                 except (ConnectionError, OSError):
@@ -170,6 +178,33 @@ class Fixture:
         (state / "t3-last-origin.json").write_text(json.dumps(self.origin))
         self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.worker.start()
+
+    def respond(self, handler, message):
+        command = message["payload"]
+        self.commands.append(command)
+        exit = {"_tag": "Failure", "cause": []}
+        if self.reply and len(self.commands) == self.reply["attempts"]:
+            expected = self.reply["command"]
+            first = self.commands[0]
+            if (all(command.get(k) == v for k, v in expected.items())
+                    and all(attempt == first for attempt in self.commands)
+                    and command.get("commandId", "").startswith("okilum-")):
+                uuid.UUID(command["commandId"].removeprefix("okilum-"))
+                seq = self.snapshot["snapshotSequence"] + 1
+                self.snapshot["snapshotSequence"] = seq
+                thread = next(t for t in self.snapshot["threads"] if t["id"] == command["threadId"])
+                thread.update(status="running", hasPendingUserInput=False)
+                exit = {"_tag": "Success", "value": {"sequence": seq}}
+                for subscriber in self.subscriptions:
+                    subscriber.send_frame({"_tag": "Chunk", "requestId": "1", "values": [{
+                        "kind": "thread.updated", "sequence": seq, "location": "active",
+                        "thread": thread,
+                    }]})
+        handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
+
+    def observed_commands(self):
+        with self.lock:
+            return self.commands.copy()
 
     def publish(self, events):
         if not self.ready.wait(5):

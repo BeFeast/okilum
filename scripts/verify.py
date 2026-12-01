@@ -814,6 +814,14 @@ def run(args, scenario, output, result):
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'click_word' in step:
+                                rig.shot(shot)
+                                found = words(shot, step.get('click_region', step.get('region', scenario['region'])))
+                                matches = [word for word in found if word['text'] == step['click_word']]
+                                require(len(matches) == 1, {'click_word': step['click_word'], 'words': found})
+                                word = matches[0]
+                                rig.click((word['left'] + word['right']) // 2,
+                                          (word['top'] + word['bottom']) // 2)
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
@@ -874,6 +882,10 @@ def run(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 't3_commands' in step:
+                            require(t3 is not None, 't3_commands needs a t3_projects fixture')
+                            check['t3_commands'] = t3.observed_commands()
+                            require(len(check['t3_commands']) == step['t3_commands'], check)
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
