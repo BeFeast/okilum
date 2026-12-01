@@ -618,7 +618,7 @@ fn write_output_inner(
                 }
                 #[cfg(windows)]
                 safe_fs::Replacement::ConflictAfterRestore { recovery }
-                | safe_fs::Replacement::StagingSubstitution { recovery } => {
+                | safe_fs::Replacement::ForeignFileRecovered { recovery } => {
                     Err(OutputError::RevisionConflictWithRecovery { path: recovery })
                 }
                 safe_fs::Replacement::Saved { preimage } => {

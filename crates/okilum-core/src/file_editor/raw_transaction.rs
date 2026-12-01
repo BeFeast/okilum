@@ -451,7 +451,7 @@ impl FileEditor {
             Replacement::Conflict => anyhow::bail!("Rollback conflicted; recovery retained"),
             Replacement::ConflictWithBackup { preimage }
             | Replacement::ConflictAfterRestore { recovery: preimage }
-            | Replacement::StagingSubstitution { recovery: preimage } => {
+            | Replacement::ForeignFileRecovered { recovery: preimage } => {
                 anyhow::bail!(
                     "Rollback conflicted. A recovery copy is at {}",
                     preimage.display()

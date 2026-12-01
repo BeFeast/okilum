@@ -1651,9 +1651,9 @@ impl FileEditor {
             | crate::windows_files::Replacement::ConflictAfterRestore { .. } => {
                 return Ok(Save::Conflict);
             }
-            crate::windows_files::Replacement::StagingSubstitution { recovery } => {
+            crate::windows_files::Replacement::ForeignFileRecovered { recovery } => {
                 anyhow::bail!(
-                    "The save installed a different file and restored the previous note. The displaced file is at {}",
+                    "The save conflicted and restored the displaced note. Another version is at {}",
                     recovery.display()
                 );
             }
