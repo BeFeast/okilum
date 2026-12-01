@@ -3,13 +3,17 @@
 //! Native PDFium handles never leave the engine thread. Callers interact
 //! through [`PdfDocument`] or queue synchronous work via [`with_engine`].
 
+pub mod clipboard;
 pub mod doc;
 pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
+pub mod images;
 pub mod render;
 pub mod text;
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]
@@ -17,11 +21,16 @@ mod spikes;
 #[cfg(test)]
 mod tests;
 
+pub use clipboard::{clipboard_image, copy_image, CopyError};
 pub use doc::{EncryptionInfo, OpenError, PdfDocument, Permissions};
 pub use engine::{
     configure_library_location, library_location, with_engine, Engine, LibraryLocation,
 };
 pub use image;
+pub use images::{
+    ExtractError, ExtractedImage, ExtractedImages, ImageFormat, ImageSink, SkipReason,
+    SkippedImage, MAX_IMAGE_PIXELS,
+};
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};
 pub use secrecy::SecretString;
