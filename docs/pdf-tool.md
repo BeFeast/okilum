@@ -239,8 +239,12 @@ implementation:
   `require_unencrypted`, and custom closures). A failed check removes only the
   owned staging file and leaves the original PDF byte-identical.
 - **Verified bytes are the published bytes:** on Windows the staging file is
-  held open without write sharing from verification through publication, so it
-  cannot change, and `NextTo` renames that handle. On Unix nothing can lock a
+  held open without write sharing from verification on, so it cannot change;
+  `NextTo` publishes by renaming that handle. `Replace` checks the recorded
+  staging identity and bytes under the lock, releases it only because
+  `ReplaceFileW` refuses to open a replacement another handle shares, and
+  re-reads the published file: changed bytes put the original back
+  (`ReplaceFileW` again, both versions kept). On Unix nothing can lock a
   named file against the same user, so the staging inode is re-read through
   the held descriptor (identity, single link, exact bytes) right before the
   rename and again on the published inode right after it. A change before the

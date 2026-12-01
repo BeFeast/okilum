@@ -826,7 +826,8 @@ pub struct PreparedReplacement<'a> {
     prepared: PathBuf,
     prepared_identity: Identity,
     /// Read handle on the recorded staging file without write sharing, taken
-    /// for verification or at commit and held through ReplaceFileW (#3372).
+    /// for verification or at commit and held until just before ReplaceFileW
+    /// (#3372).
     staging: std::cell::OnceCell<File>,
     backup: PathBuf,
     expected: Vec<u8>,
@@ -904,13 +905,15 @@ impl PreparedReplacement<'_> {
                 prepared.display()
             ))
         );
+        // ReplaceFileW opens the replacement without sharing reads (CI,
+        // 2026-12-01: ERROR_SHARING_VIOLATION while this lock was held), so
+        // the lock ends here. The published bytes are checked again below
+        // and a change in this gap is reversed.
+        drop(staging);
         replace_files(&path, &prepared, &backup)?;
         let (displaced_guard, displaced, displaced_info) = read_file(&backup)?;
         if displaced != expected || identity(&displaced_info) != identity(&info) {
             drop(displaced_guard);
-            // The reversal replaces our published file: ReplaceFileW needs
-            // write access to it, which the staging lock does not share.
-            drop(staging);
             // Reversal also keeps the displaced proposed/late-racing source.
             // Never delete either version, including a writer racing reversal.
             let recovery = directory
@@ -922,9 +925,6 @@ impl PreparedReplacement<'_> {
         let source_security = Descriptor::from_file(&displaced_guard)?;
         drop(displaced_guard);
         drop(guard);
-        // The staging lock is released only after publication; later bytes
-        // at the canonical name are edits of the published file.
-        drop(staging);
         // REPLACEFILE_WRITE_THROUGH is unsupported by Windows. Flush the file
         // before and after replacement instead of claiming that flag works.
         let mut committed = retry(|| {
@@ -944,7 +944,19 @@ impl PreparedReplacement<'_> {
         let mut actual = Vec::new();
         committed.read_to_end(&mut actual)?;
         if actual != proposed {
-            return Ok(Replacement::Conflict);
+            // Our own staging file was published with bytes that were not
+            // the verified ones: put the original back, keep both versions.
+            drop(committed);
+            let recovery = directory
+                .path
+                .join(format!(".okilum-save-{}.changed", uuid::Uuid::new_v4()));
+            replace_files(&path, &backup, &recovery).context(
+                "The published file changed after verification and the original could not be put back; all versions were retained",
+            )?;
+            bail!(StagingChanged(format!(
+                "The prepared file changed after verification; the original was put back and the changed file was kept as {}",
+                recovery.display()
+            )));
         }
         // ReplaceFileW can add an explicit grant for the displaced owner when
         // fallback ownership differs. Restore only the DACL, through a handle
