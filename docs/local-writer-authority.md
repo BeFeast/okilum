@@ -108,13 +108,13 @@ the child fence. The folder is created through
 `create_folders_in_operation` inside the entered operation; when that create
 brings the folder back, the child record is rebound to it through the same
 checks as Retry (a refusal leaves the record unchanged). The decision follows
-the app's own create call, not an earlier existence check: each missing level
-is created non-recursively, and only a folder whose create call succeeded is
-rebound. A folder that another program makes between the check and the create
-(`AlreadyExists`) keeps its record, though the note is still created in it. A folder that reappears any
-other way, including while an admitted lease waits or is dropped without
-entering, still reports `RootReplaced` and needs the user's Retry. A deleted legacy folder inside a requested one keeps its schema-1
-record and migrates when it returns.
+the identity read from a handle to the prepared folder before atomic exclusive
+publication. A folder that another process publishes first or swaps in later
+keeps the old binding and still needs Retry. Unix filesystems without exclusive
+rename can still create a directory with exclusive `mkdirat`. They supply no
+creation identity, so the old binding also stays in place for Retry. A deleted
+legacy folder inside a requested one keeps its schema-1 record and migrates
+when it returns.
 
 Registration keeps account records and their lock directories even while a
 root is absent (#3272). Schema-2 clients can issue durable references without
