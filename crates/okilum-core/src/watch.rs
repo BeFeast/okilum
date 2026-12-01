@@ -435,9 +435,14 @@ impl VaultWatcher {
                 // batch; moved trees report both directory scopes.
                 // ReadDirectoryChangesW uses Modify(Any) for directory
                 // attribute updates, including access-time changes from reads.
-                let windows_directory_metadata = cfg!(windows)
-                    && matches!(ev.kind, EventKind::Modify(notify::event::ModifyKind::Any));
-                if (!windows_directory_metadata && p.is_dir())
+                let directory = p.is_dir();
+                if directory
+                    && cfg!(windows)
+                    && matches!(ev.kind, EventKind::Modify(notify::event::ModifyKind::Any))
+                {
+                    continue;
+                }
+                if directory
                     // Windows removes entries without their old type. Once
                     // gone, stat and the extension cannot identify a folder.
                     || matches!(
