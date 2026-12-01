@@ -334,6 +334,8 @@ pub(crate) mod hooks {
         /// Another writer acting after the folders are made, before the notes.
         pub static AFTER_FOLDERS: Hook = const { Cell::new(None) };
     }
+    // The tests that set hooks are Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn set(slot: &'static std::thread::LocalKey<Hook>, hook: impl FnOnce() + 'static) {
         slot.with(|cell| cell.set(Some(Box::new(hook))));
     }

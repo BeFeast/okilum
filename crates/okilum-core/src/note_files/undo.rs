@@ -87,7 +87,7 @@ impl CreatedItem {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Runs after Undo checked the item at its name and before it moves
     /// that name aside: another writer acting at the deletion boundary.
