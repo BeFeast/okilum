@@ -219,10 +219,13 @@ implementation:
   via atomic exchange (`RENAME_EXCHANGE` / `renameatx_np` on Unix;
   `ReplaceFileW` on Windows). The displaced file must be the revision checked
   at preparation: on Unix the same inode as well as the same bytes, so a
-  same-bytes replacement with other permissions is not replaced; a mode change
-  on that inode is copied to the published file. A mismatch reverses the
-  exchange. Displaced bytes are kept on disk as the hidden `.okilum-save-*`
-  backup returned in `PublishedOutput::displaced_backup`. A Unix volume without
+  same-bytes replacement with other permissions is refused. On Unix, the
+  proposed inode gets the current source mode before the exchange. Both sides
+  are checked and any mismatch reverses the exchange before the directories
+  are synced. The displaced inode is retained in a private, hidden
+  `.okilum-save-*` directory beside the original. On Windows, the displaced
+  inode is retained in a hidden `.okilum-save-*.previous` file. The full path
+  is returned in `PublishedOutput::displaced_backup`. A Unix volume without
   an atomic exchange (`EXCHANGE` unsupported, e.g. many network mounts) is
   refused before the source moves: the link fallback empties the canonical name
   for a moment and has no recovery record, so a crash there would lose the PDF.
@@ -232,10 +235,10 @@ implementation:
   Windows reparse-point refusal), pinned, and revalidated against the supplied
   path at publication; a symlink anywhere in the chain is refused.
 - **Pre-publish verification:** `write_output` reads the flushed staging file
-  back through the descriptor/handle that publication uses, checks exact byte
-  equality, `%PDF-` header and `%%EOF` trailer, re-opens the bytes in PDFium,
-  verifies page count and renders every page to count ink, then runs
-  `OutputCheck` post-conditions (`expected_pages`, `require_ink_every_page`,
+  back through a checked descriptor or handle, checks exact byte equality,
+  the `%PDF-` header and the `%%EOF` trailer, opens the bytes in PDFium, verifies
+  page count and renders every page to count ink, then runs `OutputCheck`
+  post-conditions (`expected_pages`, `require_ink_every_page`,
   `require_unencrypted`, and custom closures). A failed check removes only the
   owned staging file and leaves the original PDF byte-identical.
 - **Verified bytes are the published bytes:** on Windows the staging file is
@@ -243,15 +246,20 @@ implementation:
   `NextTo` publishes by renaming that handle. `Replace` checks the recorded
   staging identity and bytes under the lock, releases it only because
   `ReplaceFileW` refuses to open a replacement another handle shares, and
-  re-reads the published file: changed bytes put the original back
-  (`ReplaceFileW` again, both versions kept). On Unix nothing can lock a
-  named file against the same user, so the staging inode is re-read through
-  the held descriptor (identity, single link, exact bytes) right before the
-  rename and again on the published inode right after it. A change before the
-  rename publishes nothing; a change in the rename window is withdrawn from the
-  public name (`NextTo`: moved back to a hidden `.okilum-create-*` name;
-  `Replace`: exchanged back). The changed file is retained for inspection and
-  the error is `OutputError::VerificationFailed`.
+  re-reads the published file. If the installed file has changed identity or
+  bytes, the checked original is restored and the file at the published name
+  is kept separately. If Windows reports that it moved only the original to
+  backup, recovery restores it to a vacant name through its checked handle.
+  If a concurrent file occupies the name, the original stays at the reported
+  backup path. These recovery paths also apply to Markdown saves on Windows.
+  On Unix, the staging name used for verification is never used for the
+  publication syscall. A fresh inode in a pinned private directory is written
+  with the verified bytes, flushed and compared byte for byte before it can be
+  published. Changing the exposed staging entry cannot affect that inode. The
+  published entry is checked again before syncing the destination directory.
+  The private copy isolates publication from edits to the staging entry by a
+  sync client. A process running as the same user can still modify files it
+  can access.
 - **`ImageFolderSink` (`ImageSink`):** opens and pins its folder at
   construction and publishes every extracted image (`#3376`) into that same
   folder through the create-only staging + read-back byte verification + `" 2"`

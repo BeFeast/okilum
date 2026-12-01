@@ -4,7 +4,9 @@
 use crate::unix_publish::{self, flagged_rename as renameat_with};
 pub use crate::StagingChanged;
 use anyhow::{bail, ensure, Context, Result};
-use rustix::fs::{linkat, openat, statat, unlinkat, AtFlags, Mode, OFlags, RenameFlags, CWD};
+use rustix::fs::{
+    linkat, mkdirat, openat, statat, unlinkat, AtFlags, Mode, OFlags, RenameFlags, CWD,
+};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -157,7 +159,7 @@ impl Directory {
             return Ok(None);
         }
         let (mut temp, temp_name) = self.temporary()?;
-        let backup_path = parent.join(&temp_name);
+        let staged_path = parent.join(&temp_name);
         let prep: Result<()> = (|| {
             temp.set_permissions(metadata.permissions())?;
             temp.write_all(proposed)?;
@@ -178,7 +180,7 @@ impl Directory {
             target_name: name.to_owned(),
             temp,
             temp_name,
-            backup_path,
+            staged_path,
             expected_identity,
             expected: expected.to_vec(),
             proposed: proposed.to_vec(),
@@ -188,10 +190,32 @@ impl Directory {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs after the final pre-publication check, just before the rename:
-    /// the window a same-user writer can still use (#3372).
+    /// Substitutes or mutates the exposed staging entry at the commit boundary.
     static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static BEFORE_PUBLICATION_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn after_exchange() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_EXCHANGE.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
+fn sync_publication(directory: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PUBLICATION_SYNC.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    directory.sync_all()
 }
 
 fn before_rename() {
@@ -201,8 +225,7 @@ fn before_rename() {
     }
 }
 
-/// Read a held descriptor from its start. Verification and publication use
-/// the same descriptor, so a swapped name can never be read in its place.
+/// Read the open inode from its start, without resolving its name again.
 fn read_from_start(file: &File) -> Result<Vec<u8>> {
     let mut reader = file;
     reader.seek(SeekFrom::Start(0))?;
@@ -224,6 +247,91 @@ fn staged_intact(directory: &File, name: &OsStr, file: &File, expected: &[u8]) -
         && metadata.is_file()
         && metadata.nlink() == 1
         && read_from_start(file)? == expected)
+}
+
+/// A separate file and pinned directory for publication. The verifier's
+/// staging name lives in the destination folder, where a sync client can
+/// replace it or keep writing through a previously opened descriptor. We
+/// publish a private copy of the verified bytes, never that mutable entry.
+struct Publication<'a> {
+    parent: &'a File,
+    directory: File,
+    name: String,
+    file: File,
+    keep: bool,
+}
+
+impl<'a> Publication<'a> {
+    const ENTRY: &'static str = "file";
+
+    fn new(parent: &'a File, prefix: &str, bytes: &[u8]) -> Result<Self> {
+        let name = format!("{prefix}{}", uuid::Uuid::new_v4());
+        mkdirat(parent, name.as_str(), Mode::RWXU)?;
+        let directory = File::from(openat(
+            parent,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let file = match openat(
+            &directory,
+            Self::ENTRY,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(file) => File::from(file),
+            Err(error) => {
+                let _ = unlinkat(parent, name.as_str(), AtFlags::REMOVEDIR);
+                return Err(error.into());
+            }
+        };
+        let mut publication = Self {
+            parent,
+            directory,
+            name,
+            file,
+            keep: false,
+        };
+        publication.file.write_all(bytes)?;
+        Ok(publication)
+    }
+
+    fn entry(&self) -> &OsStr {
+        OsStr::new(Self::ENTRY)
+    }
+
+    fn verify_and_sync(&self, permissions: fs::Permissions, bytes: &[u8]) -> Result<()> {
+        self.file.set_permissions(permissions)?;
+        self.file.sync_all()?;
+        ensure!(
+            staged_intact(&self.directory, self.entry(), &self.file, bytes)?,
+            StagingChanged("The private publication changed before commit".into())
+        );
+        Ok(())
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.directory.sync_all()?;
+        sync_publication(self.parent)
+    }
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        // The entry might now hold the displaced original. Only remove it if
+        // it still belongs to the proposed file, and never recurse.
+        let _ = clean_owned_temp(&self.directory, self.entry(), &self.file);
+        let same_directory = statat(self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .zip(self.directory.metadata().ok())
+            .is_some_and(|(stat, meta)| unix_publish::same_identity(&stat, &meta));
+        if same_directory {
+            let _ = unlinkat(self.parent, self.name.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
 }
 
 pub struct PreparedCreation<'a> {
@@ -254,87 +362,86 @@ impl<'a> PreparedCreation<'a> {
         read_from_start(&self.file)
     }
 
-    /// Publish the verified inode under `target_name`, never replacing an
-    /// existing entry. The inode is re-read through the held descriptor just
-    /// before and just after the rename: a same-user writer can reach the
-    /// named staging file, so a publication whose bytes differ from the
-    /// verified bytes is withdrawn from the public name and retained.
+    /// Publish a private read-back copy of the verified bytes, exclusively.
     pub fn publish_no_replace(
         mut self,
         target_name: &OsStr,
     ) -> std::result::Result<(), PublishCreateError<'a>> {
-        if let Err(error) = self.directory.validate(&self.parent) {
-            return Err(PublishCreateError::Other(error));
-        }
-        match staged_intact(
-            &self.directory.file,
-            &self.temporary,
-            &self.file,
-            &self.bytes,
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(PublishCreateError::Other(
-                    StagingChanged(
-                        "The prepared file changed after verification; nothing was published"
-                            .into(),
-                    )
-                    .into(),
-                ))
-            }
-            Err(error) => return Err(PublishCreateError::Other(error)),
-        }
+        let directory = &self.directory.file;
+        let publication = Publication::new(directory, ".okilum-create-", &self.bytes)
+            .map_err(PublishCreateError::Other)?;
         before_rename();
+        self.directory
+            .validate(&self.parent)
+            .map_err(PublishCreateError::Other)?;
+        if !staged_intact(directory, &self.temporary, &self.file, &self.bytes)
+            .map_err(PublishCreateError::Other)?
+        {
+            self.temporary.clear();
+            return Err(PublishCreateError::Other(
+                StagingChanged(
+                    "The prepared file changed after verification; nothing was published".into(),
+                )
+                .into(),
+            ));
+        }
+        publication
+            .verify_and_sync(
+                self.file
+                    .metadata()
+                    .map_err(|error| PublishCreateError::Other(error.into()))?
+                    .permissions(),
+                &self.bytes,
+            )
+            .map_err(PublishCreateError::Other)?;
         match unix_publish::no_replace(
-            &self.directory.file,
-            &self.temporary,
-            &self.directory.file,
+            &publication.directory,
+            publication.entry(),
+            directory,
             target_name,
         ) {
             Ok(()) => {
-                self.temporary.clear();
-                if let Err(error) = self.directory.file.sync_all() {
-                    return Err(PublishCreateError::Other(
-                        anyhow::Error::from(error)
-                            .context("The new file exists, but its folder could not be synced"),
-                    ));
+                if !staged_intact(directory, target_name, &publication.file, &self.bytes)
+                    .unwrap_or(false)
+                {
+                    return Err(PublishCreateError::Other(withdraw(
+                        directory,
+                        target_name,
+                        &publication.file,
+                    )));
                 }
-                match staged_intact(&self.directory.file, target_name, &self.file, &self.bytes) {
-                    Ok(true) => Ok(()),
-                    Ok(false) | Err(_) => {
-                        Err(PublishCreateError::Other(self.withdraw(target_name)))
-                    }
-                }
+                publication
+                    .sync()
+                    .context("The verified file exists, but its folder could not be synced")
+                    .map_err(PublishCreateError::Other)
             }
             Err(rustix::io::Errno::EXIST) => Err(PublishCreateError::AlreadyExists(self)),
             Err(error) => Err(PublishCreateError::Other(error.into())),
         }
     }
+}
 
-    /// Move our own published inode back out of the public name, create-only.
-    fn withdraw(&self, target_name: &OsStr) -> anyhow::Error {
-        let directory = &self.directory.file;
-        let retained = format!(".okilum-create-{}", uuid::Uuid::new_v4());
-        let moved = (|| -> Result<()> {
-            let stat = statat(directory, target_name, AtFlags::SYMLINK_NOFOLLOW)?;
-            ensure!(
-                unix_publish::same_identity(&stat, &self.file.metadata()?),
-                "the public name now holds another file"
-            );
-            unix_publish::no_replace(directory, target_name, directory, OsStr::new(&retained))?;
-            directory.sync_all()?;
-            Ok(())
-        })();
-        StagingChanged(match moved {
-            Ok(()) => format!(
-                "The new file changed after verification; it was withdrawn and kept as {retained}"
-            ),
-            Err(error) => format!(
-                "The new file changed after verification and could not be withdrawn: {error:#}"
-            ),
-        })
-        .into()
-    }
+fn withdraw(directory: &File, target_name: &OsStr, published: &File) -> anyhow::Error {
+    let retained = format!(".okilum-create-{}", uuid::Uuid::new_v4());
+    let moved = (|| -> Result<()> {
+        let stat = statat(directory, target_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            unix_publish::same_identity(&stat, &published.metadata()?),
+            "the public name now holds another file"
+        );
+        unix_publish::no_replace(directory, target_name, directory, OsStr::new(&retained))?;
+        directory.sync_all()?;
+        Ok(())
+    })();
+    StagingChanged(match moved {
+        Ok(()) => format!(
+            "The new file changed after verification; it was withdrawn and kept as {retained}"
+        ),
+        Err(error) => {
+            format!("The new file changed after verification and could not be withdrawn: {error:#}")
+        }
+    })
+    .into()
 }
 
 impl Drop for PreparedCreation<'_> {
@@ -351,7 +458,7 @@ pub struct PreparedReplacement<'a> {
     target_name: OsString,
     temp: File,
     temp_name: String,
-    backup_path: PathBuf,
+    staged_path: PathBuf,
     expected_identity: (u64, u64),
     expected: Vec<u8>,
     proposed: Vec<u8>,
@@ -359,7 +466,7 @@ pub struct PreparedReplacement<'a> {
 
 impl PreparedReplacement<'_> {
     pub fn prepared_path(&self) -> &Path {
-        &self.backup_path
+        &self.staged_path
     }
 
     pub fn read_staged(&self) -> Result<Vec<u8>> {
@@ -388,104 +495,120 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
 
-    /// Atomically exchange the verified staging inode with the source. Both
-    /// sides are checked after the exchange: the displaced inode must be the
-    /// revision identified at preparation (bytes alone can carry other
-    /// permissions), and the published inode must still hold the verified
-    /// bytes. Either mismatch exchanges back. Volumes without an atomic
-    /// exchange are refused before the source moves (#3372).
+    /// Exchange the private publication with the source. Check both sides
+    /// and reverse a conflict before syncing either directory.
     pub fn commit_before(self, before_exchange: impl FnOnce()) -> Result<Replacement> {
         self.directory.validate(&self.parent)?;
         before_exchange();
         let directory = &self.directory.file;
-        let old_name = OsStr::new(&self.temp_name);
-        if !staged_intact(directory, old_name, &self.temp, &self.proposed)? {
+        let staged_name = OsStr::new(&self.temp_name);
+        let mut publication = Publication::new(directory, ".okilum-save-", &self.proposed)?;
+        before_rename();
+        if !staged_intact(directory, staged_name, &self.temp, &self.proposed)? {
             return Err(StagingChanged(format!(
                 "The prepared file changed after verification; the original was not replaced and the staging file {} was kept",
                 self.temp_name
             ))
             .into());
         }
-        before_rename();
-        match renameat_with(
-            directory,
-            old_name,
+
+        let mut source = open_regular_at(directory, &self.target_name)?;
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        let metadata = source.metadata()?;
+        if bytes != self.expected || (metadata.dev(), metadata.ino()) != self.expected_identity {
+            self.discard()?;
+            return Ok(Replacement::Conflict);
+        }
+        let permissions = metadata.permissions();
+        publication.verify_and_sync(permissions.clone(), &self.proposed)?;
+        // Make the private recovery location durable before the exchange.
+        source.sync_all()?;
+        publication.directory.sync_all()?;
+        clean_owned_temp(directory, staged_name, &self.temp)?;
+        self.directory.validate(&self.parent)?;
+        if source.metadata()?.permissions() != permissions {
+            return Ok(Replacement::Conflict);
+        }
+
+        let backup = self
+            .parent
+            .join(&publication.name)
+            .join(publication.entry());
+        let exchange = || {
+            renameat_with(
+                &publication.directory,
+                publication.entry(),
+                directory,
+                &self.target_name,
+                RenameFlags::EXCHANGE,
+            )
+        };
+        match exchange() {
+            Ok(()) => {}
+            Err(error) if unix_publish::unsupported(error) => {
+                bail!(anyhow::Error::from(error).context(
+                    "This drive cannot replace a file atomically; the original was not changed. Save a new copy instead",
+                ));
+            }
+            Err(error) => {
+                publication.keep = true;
+                return Err(anyhow::Error::from(error).context(format!(
+                    "The drive did not confirm the replacement; inspect the original and any backup at {}",
+                    backup.display()
+                )));
+            }
+        }
+
+        after_exchange();
+        let displaced_matches = open_regular_at(&publication.directory, publication.entry())
+            .and_then(|mut file| {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                let metadata = file.metadata()?;
+                Ok(bytes == self.expected
+                    && (metadata.dev(), metadata.ino()) == self.expected_identity
+                    && metadata.permissions() == permissions)
+            })
+            .unwrap_or(false);
+        let published_matches = staged_intact(
             directory,
             &self.target_name,
-            RenameFlags::EXCHANGE,
-        ) {
-            Ok(()) => {
-                directory.sync_all()?;
-                let displaced = open_regular_at(directory, old_name)
-                    .and_then(|mut file| {
-                        file.sync_all()?;
-                        let metadata = file.metadata()?;
-                        let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes)?;
-                        Ok((bytes, metadata))
-                    })
-                    .ok()
-                    .filter(|(bytes, metadata)| {
-                        *bytes == self.expected
-                            && (metadata.dev(), metadata.ino()) == self.expected_identity
-                    });
-                let published =
-                    staged_intact(directory, &self.target_name, &self.temp, &self.proposed)
-                        .unwrap_or(false);
-                let Some((_, displaced)) = displaced.filter(|_| published) else {
-                    renameat_with(
-                        directory,
-                        old_name,
-                        directory,
-                        &self.target_name,
-                        RenameFlags::EXCHANGE,
-                    )?;
-                    directory.sync_all()?;
-                    if !published {
-                        return Err(StagingChanged(format!(
-                            "The prepared file changed after verification; the original was put back and the changed file was kept as {}",
-                            self.temp_name
-                        ))
-                        .into());
-                    }
-                    return Ok(Replacement::Conflict);
-                };
-                // A permission change on the checked inode after preparation
-                // must not be lost: publish with the displaced inode's mode.
-                if self.temp.metadata()?.permissions() != displaced.permissions() {
-                    self.temp.set_permissions(displaced.permissions())?;
-                    self.temp.sync_all()?;
-                }
-                self.directory.validate(&self.parent)?;
-                Ok(Replacement::Saved {
-                    preimage: self.backup_path,
-                })
+            &publication.file,
+            &self.proposed,
+        )
+        .unwrap_or(false);
+        if !displaced_matches || !published_matches {
+            let reversal = exchange();
+            publication.keep = reversal.is_err() || !published_matches;
+            reversal.with_context(|| format!(
+                "The PDF replacement raced and could not be reversed; inspect the original and the backup at {}",
+                backup.display()
+            ))?;
+            publication
+                .sync()
+                .context("The original was put back but its folder could not be synced")?;
+            if !published_matches {
+                return Err(StagingChanged(format!(
+                    "The prepared file changed after verification; the original was put back. Inspect {}",
+                    backup.display()
+                )).into());
             }
-            Err(error) if unix_publish::unsupported(error) => {
-                // The link-based fallback empties the canonical name for a
-                // moment and has no recovery record (#3372 r1). Refuse before
-                // the source moves; creating a new file still works here.
-                Err(with_cleanup(
-                    anyhow::Error::from(error).context(
-                        "This drive cannot replace a file atomically; the original was not changed. Save a new copy instead",
-                    ),
-                    clean_owned_temp(directory, old_name, &self.temp),
-                ))
-            }
-            Err(error)
-                if matches!(
-                    error,
-                    rustix::io::Errno::IO | rustix::io::Errno::TIMEDOUT | rustix::io::Errno::STALE
-                ) =>
-            {
-                Err(anyhow::Error::from(error)
-                    .context("The drive did not confirm whether the replacement was published; staging retained"))
-            }
-            Err(error) => Err(with_cleanup(
-                error.into(),
-                clean_owned_temp(directory, old_name, &self.temp),
-            )),
+            return Ok(Replacement::Conflict);
         }
+        publication.sync().with_context(|| {
+            format!(
+            "The verified replacement is visible but could not be synced; the original is at {}",
+            backup.display()
+        )
+        })?;
+        self.directory.validate(&self.parent).with_context(|| {
+            format!(
+                "The replacement completed in the pinned folder; the original was retained in {}",
+                publication.name
+            )
+        })?;
+        Ok(Replacement::Saved { preimage: backup })
     }
 }
 
@@ -612,10 +735,147 @@ mod tests {
         });
     }
 
-    /// A write that lands after the last pre-publication check is caught on
-    /// the published inode and withdrawn from the public name.
     #[test]
-    fn create_withdraws_a_publication_changed_in_the_rename_window() {
+    fn create_rejects_a_substituted_staging_entry_at_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let plan = directory.prepare_create(&parent, b"verified").unwrap();
+        assert_eq!(plan.read_staged().unwrap(), b"verified");
+        let staged = plan.staged_path().to_owned();
+        let renamed = parent.join("verified-stage");
+        BEFORE_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&staged, renamed).unwrap();
+                fs::write(staged, b"substituted").unwrap();
+            }));
+        });
+        let Err(PublishCreateError::Other(error)) = plan.publish_no_replace(OsStr::new("out"))
+        else {
+            panic!("a substituted staging entry must fail");
+        };
+        assert!(error.is::<StagingChanged>(), "{error:#}");
+        assert!(!parent.join("out").exists());
+    }
+
+    #[test]
+    fn replace_has_the_current_source_mode_at_first_visibility() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let note = parent.join("note");
+        fs::write(&note, b"original").unwrap();
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o644)).unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let identity = directory.regular_file_identity(OsStr::new("note")).unwrap();
+        let plan = directory
+            .prepare_replace(
+                &parent,
+                OsStr::new("note"),
+                identity,
+                b"original",
+                b"verified",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.read_staged().unwrap(), b"verified");
+        let visible = note.clone();
+        AFTER_EXCHANGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(fs::read(&visible).unwrap(), b"verified");
+                assert_eq!(fs::metadata(&visible).unwrap().mode() & 0o777, 0o600);
+            }));
+        });
+        assert!(matches!(
+            plan.commit_before(|| {
+                fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+            })
+            .unwrap(),
+            Replacement::Saved { .. }
+        ));
+        assert!(AFTER_EXCHANGE.with(|hook| hook.borrow().is_none()));
+    }
+
+    #[test]
+    fn replace_reverses_a_failed_exchange_before_directory_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let note = parent.join("note");
+        fs::write(&note, b"original").unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let identity = directory.regular_file_identity(OsStr::new("note")).unwrap();
+        let plan = directory
+            .prepare_replace(
+                &parent,
+                OsStr::new("note"),
+                identity,
+                b"original",
+                b"verified",
+            )
+            .unwrap()
+            .unwrap();
+        let staged = plan.prepared_path().to_owned();
+        change_staged_before_rename(staged);
+        let visible = note.clone();
+        BEFORE_PUBLICATION_SYNC.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(
+                    fs::read(visible).unwrap(),
+                    b"original",
+                    "interruption at directory sync must leave the original at its name"
+                );
+            }));
+        });
+        let error = plan.commit().unwrap_err();
+        assert!(error.is::<StagingChanged>(), "{error:#}");
+        // A pre-publication refusal has no directory sync to interrupt.
+        BEFORE_PUBLICATION_SYNC.with(|hook| hook.borrow_mut().take());
+        assert_eq!(fs::read(note).unwrap(), b"original");
+    }
+
+    #[test]
+    fn replace_only_syncs_after_reversing_a_displaced_revision_conflict() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let note = parent.join("note");
+        fs::write(&note, b"original").unwrap();
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o644)).unwrap();
+        let original = File::open(&note).unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let identity = directory.regular_file_identity(OsStr::new("note")).unwrap();
+        let plan = directory
+            .prepare_replace(
+                &parent,
+                OsStr::new("note"),
+                identity,
+                b"original",
+                b"verified",
+            )
+            .unwrap()
+            .unwrap();
+        AFTER_EXCHANGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                original
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }));
+        });
+        let visible = note.clone();
+        BEFORE_PUBLICATION_SYNC.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(fs::read(visible).unwrap(), b"original");
+            }));
+        });
+        assert_eq!(plan.commit().unwrap(), Replacement::Conflict);
+        assert!(BEFORE_PUBLICATION_SYNC.with(|hook| hook.borrow().is_none()));
+        assert_eq!(fs::metadata(note).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn create_refuses_a_write_to_staging_at_publication() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
         let directory = Directory::open(&parent).unwrap();
@@ -629,17 +889,15 @@ mod tests {
         assert!(error.is::<StagingChanged>(), "{error:#}");
         assert!(
             !parent.join("out").exists(),
-            "withdrawn from the public name"
+            "the changed stage was never published"
         );
         let retained = service_files(&parent, ".okilum-create-");
         assert_eq!(retained.len(), 1, "{error:#}");
         assert_eq!(fs::read(&retained[0]).unwrap(), b"changed");
     }
 
-    /// Same window for Replace: the exchange is reversed, so the original
-    /// stays at the public name and the changed staging file is kept.
     #[test]
-    fn replace_exchanges_back_a_publication_changed_in_the_rename_window() {
+    fn replace_refuses_a_write_to_staging_at_publication() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
         fs::write(parent.join("note"), b"original").unwrap();

@@ -608,12 +608,20 @@ fn write_output_inner(
             match outcome {
                 safe_fs::Replacement::Conflict => Err(OutputError::RevisionConflict),
                 safe_fs::Replacement::Saved { preimage } => {
-                    let backup_name = preimage
+                    #[cfg(unix)]
+                    let backup_relative = preimage.strip_prefix(&parent).map_err(|err| {
+                        OutputError::Io(
+                            anyhow::Error::new(err)
+                                .context("the backup is outside the source folder"),
+                        )
+                    })?;
+                    #[cfg(windows)]
+                    let backup_relative = preimage
                         .file_name()
                         .ok_or_else(|| OutputError::Io(anyhow::anyhow!("missing backup name")))?;
                     Ok(PublishedOutput {
                         path: source_path.to_path_buf(),
-                        displaced_backup: Some(return_parent.join(backup_name)),
+                        displaced_backup: Some(return_parent.join(backup_relative)),
                         pages,
                     })
                 }
@@ -905,10 +913,12 @@ mod tests {
         let backup = published
             .displaced_backup
             .expect("Replace must retain the displaced backup");
-        assert_eq!(backup.parent(), Some(dir.path()));
-        assert!(backup
-            .file_name()
+        let relative_backup = backup.strip_prefix(dir.path()).unwrap();
+        assert!(relative_backup
+            .components()
+            .next()
             .unwrap()
+            .as_os_str()
             .to_string_lossy()
             .starts_with(".okilum-save-"));
         assert_eq!(fs::read(&backup).unwrap(), original);

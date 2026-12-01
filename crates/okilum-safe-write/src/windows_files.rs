@@ -20,8 +20,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_INVALID_OWNER,
-        ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-        INVALID_HANDLE_VALUE,
+        ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     },
     Security::{
         Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
@@ -874,6 +874,14 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
     pub fn commit_before(self, before: impl FnOnce()) -> Result<Replacement> {
+        self.commit_using(before, replace_files)
+    }
+
+    fn commit_using(
+        self,
+        before: impl FnOnce(),
+        publish: impl FnOnce(&Path, &Path, &Path) -> Result<()>,
+    ) -> Result<Replacement> {
         self.staging_guard()?;
         let Self {
             directory,
@@ -910,16 +918,26 @@ impl PreparedReplacement<'_> {
         // the lock ends here. The published bytes are checked again below
         // and a change in this gap is reversed.
         drop(staging);
-        replace_files(&path, &prepared, &backup)?;
-        let (displaced_guard, displaced, displaced_info) = read_file(&backup)?;
-        if displaced != expected || identity(&displaced_info) != identity(&info) {
+        if let Err(error) = publish(&path, &prepared, &backup) {
+            return Err(recover_partial_replace(
+                error,
+                &backup,
+                &path,
+                identity(&info),
+                &prepared,
+            ));
+        }
+        let (displaced_guard, displaced, displaced_info) =
+            read_file(&backup).with_context(|| {
+                format!(
+                    "Could not verify the displaced original at {}",
+                    backup.display()
+                )
+            })?;
+        let displaced_identity = identity(&displaced_info);
+        if displaced != expected || displaced_identity != identity(&info) {
             drop(displaced_guard);
-            // Reversal also keeps the displaced proposed/late-racing source.
-            // Never delete either version, including a writer racing reversal.
-            let recovery = directory
-                .path
-                .join(format!(".okilum-save-{}.raced", uuid::Uuid::new_v4()));
-            replace_files(&path, &backup, &recovery).context("Save raced with another replacement; all surviving recovery files have been retained")?;
+            reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
             return Ok(Replacement::Conflict);
         }
         let source_security = Descriptor::from_file(&displaced_guard)?;
@@ -927,34 +945,50 @@ impl PreparedReplacement<'_> {
         drop(guard);
         // REPLACEFILE_WRITE_THROUGH is unsupported by Windows. Flush the file
         // before and after replacement instead of claiming that flag works.
-        let mut committed = retry(|| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&path)
-        })?;
-        let committed_info = information(&committed)?;
-        plain(&committed_info, false, &committed)?;
-        if identity(&committed_info) != prepared_identity {
-            return Ok(Replacement::Conflict);
-        }
-        committed.seek(SeekFrom::Start(0))?;
-        let mut actual = Vec::new();
-        committed.read_to_end(&mut actual)?;
+        let checked = (|| -> Result<_> {
+            let committed = retry(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&path)
+            })?;
+            let committed_info = information(&committed)?;
+            if identity(&committed_info) != prepared_identity {
+                return Ok(None);
+            }
+            plain(&committed_info, false, &committed)?;
+            let actual = read_from_start(&committed)?;
+            Ok(Some((committed, actual)))
+        })();
+        let (committed, actual) = match checked {
+            Ok(Some(checked)) => checked,
+            Ok(None) => {
+                // A different file can be installed in the release-to-replace
+                // gap or arrive after publication. In either case retain it
+                // separately when bringing the checked original back.
+                reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
+                return Ok(Replacement::Conflict);
+            }
+            Err(error) => {
+                reverse_replacement(&path, &backup, displaced_identity, &directory.path, "raced")?;
+                return Err(error.context(
+                    "The published file could not be verified; the original was put back",
+                ));
+            }
+        };
         if actual != proposed {
-            // Our own staging file was published with bytes that were not
-            // the verified ones: put the original back, keep both versions.
             drop(committed);
-            let recovery = directory
-                .path
-                .join(format!(".okilum-save-{}.changed", uuid::Uuid::new_v4()));
-            replace_files(&path, &backup, &recovery).context(
-                "The published file changed after verification and the original could not be put back; all versions were retained",
+            let recovery = reverse_replacement(
+                &path,
+                &backup,
+                displaced_identity,
+                &directory.path,
+                "changed",
             )?;
             bail!(StagingChanged(format!(
-                "The prepared file changed after verification; the original was put back and the changed file was kept as {}",
+                "The prepared file changed after verification; the original was put back. Inspect {}",
                 recovery.display()
             )));
         }
@@ -967,6 +1001,90 @@ impl PreparedReplacement<'_> {
         committed.sync_all().context("The replacement completed but durability could not be confirmed; retain draft and recovery files")?;
         Ok(Replacement::Saved { preimage: backup })
     }
+}
+
+/// Restore a known backup to a vacant public name, using the checked handle
+/// itself. A concurrent file at the public name wins this create-only move.
+fn restore_backup_no_replace(backup: &Path, path: &Path, expected: Identity) -> Result<bool> {
+    let original = staging_guard(
+        backup,
+        expected,
+        GENERIC_READ | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+    )?;
+    match rename_handle_no_replace(&original, path) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                || std::fs::symlink_metadata(path).is_ok() =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_partial_replace(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+        == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)
+}
+
+fn recover_partial_replace(
+    error: anyhow::Error,
+    backup: &Path,
+    path: &Path,
+    expected: Identity,
+    prepared: &Path,
+) -> anyhow::Error {
+    if !is_partial_replace(&error) {
+        return error;
+    }
+    // With a backup, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 means Windows moved
+    // the old file aside and failed to install the proposal.
+    match restore_backup_no_replace(backup, path, expected) {
+        Ok(true) => error.context(format!(
+            "The original was put back; the prepared file was retained at {}", prepared.display()
+        )),
+        Ok(false) => error.context(format!(
+            "A concurrent file occupies the original name; the original is at {} and the prepared file at {}",
+            backup.display(), prepared.display()
+        )),
+        Err(recovery) => error.context(format!(
+            "Could not put back the original at {}: {recovery:#}. Inspect the original, backup at {}, and prepared file at {}",
+            path.display(), backup.display(), prepared.display()
+        )),
+    }
+}
+
+fn reverse_replacement(
+    path: &Path,
+    backup: &Path,
+    original: Identity,
+    folder: &Path,
+    suffix: &str,
+) -> Result<PathBuf> {
+    let recovery = folder.join(format!(".okilum-save-{}.{suffix}", uuid::Uuid::new_v4()));
+    let reverse = || -> Result<()> {
+        if restore_backup_no_replace(backup, path, original)? {
+            return Ok(());
+        }
+        if let Err(error) = replace_files(path, backup, &recovery) {
+            // A partial reversal displaced the raced file to recovery but
+            // left the original in backup. Fill the gap without clobbering.
+            if is_partial_replace(&error) && restore_backup_no_replace(backup, path, original)? {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        Ok(())
+    };
+    reverse().with_context(|| format!(
+        "The replacement could not be reversed; inspect the original at {}, the backup at {}, and the raced file at {}",
+        path.display(), backup.display(), recovery.display()
+    ))?;
+    Ok(recovery)
 }
 
 fn with_retained(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
@@ -1370,3 +1488,102 @@ pub fn checked_identity(path: &Path) -> Result<Identity> {
 
 #[allow(dead_code)]
 type _UnusedOsString = OsString;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn windows_restores_original_after_staging_substitution_at_replace() {
+        for late_edit in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = Directory::open(temp.path()).unwrap();
+            let name = OsStr::new("note.md");
+            let note = directory.child(name).unwrap();
+            fs::write(&note, b"original").unwrap();
+            let plan = directory
+                .prepare_replace(name, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.read_staged().unwrap(), b"verified");
+            let boundary_bytes = if late_edit {
+                b"late edit"
+            } else {
+                b"wrong one"
+            };
+            let outcome = plan
+                .commit_using(
+                    || {},
+                    |note, stage, backup| {
+                        if late_edit {
+                            replace_files(note, stage, backup)?;
+                            let edit = note.with_extension("edit");
+                            fs::write(&edit, boundary_bytes)?;
+                            fs::rename(edit, note)?;
+                        } else {
+                            fs::rename(stage, stage.with_extension("verified"))?;
+                            fs::write(stage, boundary_bytes)?;
+                            replace_files(note, stage, backup)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(matches!(outcome, Replacement::Conflict));
+            assert_eq!(fs::read(&note).unwrap(), b"original");
+            assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|ext| ext == "raced")
+                    && fs::read(path).unwrap() == boundary_bytes
+            }));
+        }
+    }
+
+    #[test]
+    fn windows_recovers_partial_replace_without_overwriting_a_concurrent_file() {
+        for occupied in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = Directory::open(temp.path()).unwrap();
+            let name = OsStr::new("note.md");
+            let note = directory.child(name).unwrap();
+            fs::write(&note, b"original").unwrap();
+            let plan = directory
+                .prepare_replace(name, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            let staged = plan.prepared_path().to_owned();
+            let preimage = plan.preimage_path().to_owned();
+            let error = plan
+                .commit_using(
+                    || {},
+                    |note, _, backup| {
+                        move_no_replace(note, backup)?;
+                        if occupied {
+                            fs::write(note, b"concurrent")?;
+                        }
+                        Err(std::io::Error::from_raw_os_error(
+                            ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32,
+                        )
+                        .into())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32),
+            );
+            assert_eq!(fs::read(&staged).unwrap(), b"verified");
+            if occupied {
+                assert_eq!(fs::read(&note).unwrap(), b"concurrent");
+                assert_eq!(fs::read(&preimage).unwrap(), b"original");
+                assert!(format!("{error:#}").contains(&preimage.display().to_string()));
+            } else {
+                assert_eq!(fs::read(&note).unwrap(), b"original");
+                assert!(!preimage.exists());
+            }
+        }
+    }
+}
