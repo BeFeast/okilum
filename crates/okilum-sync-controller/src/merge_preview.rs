@@ -1,7 +1,8 @@
 //! Lossless first-sync planning. No daemon discovery, file IO or implicit consent.
-use caseless::default_case_fold_str;
+use caseless::Caseless;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use unicode_normalization::UnicodeNormalization;
 
 /// Complete, authenticated inventory of regular canonical files. Adapters must
 /// reject symlinks, unreadable entries, incomplete pagination and unknown kinds.
@@ -38,6 +39,9 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidInventory,
+    /// Merged paths that collide under the portability policy. Each group lists
+    /// the distinct spellings, sorted; a folder carries a trailing `/`.
+    PathCollision(Vec<Vec<String>>),
     SameScope,
     Stale,
     UnrelatedConsentRequired,
@@ -46,6 +50,26 @@ pub enum Error {
 /// Opaque consent cannot be transplanted to a different plan or revision.
 #[derive(Clone, Debug)]
 pub struct Consent([u8; 32]);
+
+/// Reservation rules used to verify an already-consented schema-1 manifest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPolicy {
+    Portable,
+    CanonicalCaseless,
+    Caseless,
+    Exact,
+}
+
+impl PathPolicy {
+    fn key(self, path: &str) -> String {
+        match self {
+            Self::Portable => alias_key(path),
+            Self::CanonicalCaseless => path.chars().nfd().default_case_fold().nfd().collect(),
+            Self::Caseless => caseless::default_case_fold_str(path),
+            Self::Exact => path.to_owned(),
+        }
+    }
+}
 
 impl Plan {
     /// Exact read-only inputs retained by this revision-bound plan.
@@ -57,6 +81,14 @@ impl Plan {
         &self.merged
     }
     pub fn preview(here: Snapshot, there: Snapshot) -> Result<Self, Error> {
+        Self::build(here, there, PathPolicy::Portable)
+    }
+
+    pub(crate) fn build(
+        here: Snapshot,
+        there: Snapshot,
+        policy: PathPolicy,
+    ) -> Result<Self, Error> {
         validate(&here)?;
         validate(&there)?;
         if here.scope == there.scope {
@@ -74,12 +106,8 @@ impl Plan {
                 return Err(Error::InvalidInventory);
             }
         }
-        // Either peer may use a case-insensitive vault. Fold reservation keys
-        // on every platform while keeping the original spelling in the plan.
-        let mut reserved: BTreeSet<_> = paths
-            .iter()
-            .map(|path| default_case_fold_str(path))
-            .collect();
+        // Reserve names under the chosen policy while keeping their original spelling.
+        let mut reserved: BTreeSet<_> = paths.iter().map(|path| policy.key(path)).collect();
         let mut merged = here.files.clone();
         let mut entries = Vec::new();
         for path in paths {
@@ -87,16 +115,15 @@ impl Plan {
             let kind = match (here.files.get(&path), there.files.get(&path)) {
                 (Some(a), Some(b)) if a == b => Kind::Equal,
                 (Some(_), Some(b)) => {
-                    if ancestors(&default_case_fold_str(&path))
-                        .any(|parent| reserved.contains(parent))
+                    if policy == PathPolicy::Caseless
+                        && ancestors(&policy.key(&path)).any(|parent| reserved.contains(parent))
                     {
-                        // Changing the suffix cannot unblock a parent that aliases a file.
                         return Err(Error::InvalidInventory);
                     }
                     let mut n = 1u64;
                     let target = loop {
                         let candidate = conflict_copy_path(&path, n);
-                        let key = default_case_fold_str(&candidate);
+                        let key = policy.key(&candidate);
                         let subtree = format!("{key}/");
                         let has_descendants = reserved
                             .range(subtree.clone()..)
@@ -123,6 +150,12 @@ impl Plan {
                 kind,
                 conflict_path,
             });
+        }
+        if matches!(policy, PathPolicy::Portable | PathPolicy::CanonicalCaseless) {
+            let collisions = collision_groups(merged.keys(), policy);
+            if !collisions.is_empty() {
+                return Err(Error::PathCollision(collisions));
+            }
         }
         let fingerprint = plan_fingerprint(&here, &there);
         Ok(Self {
@@ -268,6 +301,78 @@ impl<S: ExclusiveSession> Backend for GuardedBackend<S> {
     }
 }
 
+/// A portability key using Unicode canonical caseless matching after removing
+/// the characters that HFS+ FastUnicodeCompare maps to zero. See Apple's
+/// gLowerCaseTable in hfs/core/UCStringCompareData.h.
+fn alias_key(path: &str) -> String {
+    path.chars()
+        .filter(|c| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))
+        .nfd()
+        .default_case_fold()
+        .nfd()
+        .collect()
+}
+
+/// Group every file and ancestor folder by key, including a file against a folder.
+pub(crate) fn collision_groups<'a>(
+    paths: impl Iterator<Item = &'a String>,
+    policy: PathPolicy,
+) -> Vec<Vec<String>> {
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in paths {
+        let key = policy.key(path);
+        for (folder, folder_key) in ancestors(path).zip(ancestors(&key)) {
+            names
+                .entry(folder_key.to_owned())
+                .or_default()
+                .insert(format!("{folder}/"));
+        }
+        names.entry(key).or_default().insert(path.clone());
+    }
+    names
+        .into_values()
+        .filter(|spellings| spellings.len() > 1)
+        .map(|spellings| spellings.into_iter().collect())
+        .collect()
+}
+
+/// User-facing spellings and their origins in the two preview inventories.
+pub fn describe_collisions<'a>(
+    groups: &[Vec<String>],
+    here: impl Iterator<Item = &'a str>,
+    there: impl Iterator<Item = &'a str>,
+) -> String {
+    fn spellings<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+        paths
+            .flat_map(|path| {
+                ancestors(path)
+                    .map(|dir| format!("{dir}/"))
+                    .chain([path.into()])
+            })
+            .collect()
+    }
+    let here = spellings(here);
+    let there = spellings(there);
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|path| {
+                    let side = match (here.contains(path), there.contains(path)) {
+                        (true, true) => "local and remote",
+                        (true, false) => "local",
+                        (false, true) => "remote",
+                        (false, false) => "planned conflict copy",
+                    };
+                    format!("{path:?} ({side})")
+                })
+                .collect::<Vec<_>>()
+                .join(" = ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(index, _)| &path[..index])
 }
