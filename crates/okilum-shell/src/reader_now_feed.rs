@@ -214,7 +214,6 @@ impl Reader {
             &self.now_feed.areas,
             &self.now_feed.role_names,
         );
-        let tokens = brand::palette(cx);
         let stamp = if self.now_feed.stamp.is_empty() {
             "—".to_owned()
         } else {
@@ -240,12 +239,6 @@ impl Reader {
         for group in &presented.groups {
             body = body.child(self.feed_group(group, window, cx));
         }
-        let reader = cx.entity().downgrade();
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘⇧\\"
-        } else {
-            "Ctrl+Shift+\\"
-        };
         v_flex()
             .id("now-sidebar")
             .debug_selector(|| "now-feed".into())
@@ -262,29 +255,7 @@ impl Reader {
                     .overflow_y_scroll()
                     .child(body),
             )
-            .child(
-                h_flex()
-                    .id("now-tree-footer")
-                    .w_full()
-                    .flex_none()
-                    .h(px(30.))
-                    .px_3()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(tokens.border_subtle)
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .text_color(tokens.text_muted)
-                    .debug_selector(|| "now-tree-footer".into())
-                    .child("Tree")
-                    .child(div().flex_1())
-                    .child(shortcut)
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            this.set_left_mode(reader_sidebar::LeftMode::Tree, window, cx)
-                        });
-                    }),
-            )
+            .child(self.now_tree_footer("Tree", cx))
             .into_any_element()
     }
 

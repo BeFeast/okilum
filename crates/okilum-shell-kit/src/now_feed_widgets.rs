@@ -58,6 +58,37 @@ pub fn item(
         .into_any_element()
 }
 
+pub fn tree_footer(
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let tokens = brand::palette(cx);
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘⇧\\"
+    } else {
+        "Ctrl+Shift+\\"
+    };
+    h_flex()
+        .id("now-tree-footer")
+        .w_full()
+        .flex_none()
+        .h(px(30.))
+        .px_3()
+        .gap_1()
+        .border_t_1()
+        .border_color(tokens.border_subtle)
+        .cursor_pointer()
+        .text_size(px(10.))
+        .text_color(tokens.text_muted)
+        .debug_selector(|| "now-tree-footer".into())
+        .child(label.into())
+        .child(div().flex_1())
+        .child(shortcut)
+        .on_click(on_click)
+        .into_any_element()
+}
+
 pub fn warning(selector: &'static str, line: String, tooltip: String, cx: &App) -> AnyElement {
     h_flex()
         .id(SharedString::from(selector))

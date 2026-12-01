@@ -661,6 +661,18 @@ impl Reader {
             .into_any_element()
     }
 
+    pub(super) fn now_tree_footer(
+        &self,
+        label: impl Into<SharedString>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        okilum_shell_kit::now_feed_widgets::tree_footer(
+            label,
+            cx.listener(|this, _, window, cx| this.set_left_mode(LeftMode::Tree, window, cx)),
+            cx,
+        )
+    }
+
     pub(super) fn now_toolbar(
         &self,
         label: String,
@@ -1069,32 +1081,7 @@ impl Reader {
             .iter()
             .filter(|entry| entry.kind != okilum_core::vault::EntryKind::Directory)
             .count();
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘⇧\\"
-        } else {
-            "Ctrl+Shift+\\"
-        };
-        let footer = h_flex()
-            .id("now-tree-footer")
-            .w_full()
-            .flex_none()
-            .h(px(30.))
-            .px_3()
-            .gap_1()
-            .border_t_1()
-            .border_color(tokens.border_subtle)
-            .cursor_pointer()
-            .text_size(px(10.))
-            .text_color(tokens.text_muted)
-            .debug_selector(|| "now-tree-footer".into())
-            .child(format!("Tree · {file_count} files"))
-            .child(div().flex_1())
-            .child(shortcut)
-            .on_click(move |_, window, cx| {
-                let _ = reader.update(cx, |this, cx| {
-                    this.set_left_mode(LeftMode::Tree, window, cx)
-                });
-            });
+        let footer = self.now_tree_footer(format!("Tree · {file_count} files"), cx);
         v_flex()
             .id("now-sidebar")
             .debug_selector(|| "now-sidebar".into())
