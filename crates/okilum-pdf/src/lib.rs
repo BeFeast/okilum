@@ -11,6 +11,7 @@ pub mod fixture;
 pub mod images;
 pub mod output;
 pub mod render;
+pub mod security;
 pub mod text;
 
 #[cfg(test)]

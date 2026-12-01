@@ -293,7 +293,6 @@ impl Engine {
         self.documents.get(&id).map(|document| document.allow_copy)
     }
 
-    #[cfg(test)]
     pub(crate) fn document_handle(&self, id: u64) -> Option<FPDF_DOCUMENT> {
         self.documents.get(&id).map(|document| document.handle)
     }
