@@ -875,6 +875,41 @@ mod tests {
     }
 
     #[test]
+    fn replace_keeps_external_edits_after_exchange() {
+        for rename_over in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().canonicalize().unwrap();
+            let note = parent.join("note");
+            fs::write(&note, b"original").unwrap();
+            let directory = Directory::open(&parent).unwrap();
+            let name = OsStr::new("note");
+            let identity = directory.regular_file_identity(name).unwrap();
+            let plan = directory
+                .prepare_replace(&parent, name, identity, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            let edited = note.clone();
+            AFTER_EXCHANGE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    if rename_over {
+                        let incoming = edited.with_extension("edit");
+                        fs::write(&incoming, b"late edit").unwrap();
+                        fs::rename(incoming, edited).unwrap();
+                    } else {
+                        fs::write(edited, b"late edit").unwrap();
+                    }
+                }));
+            });
+            let outcome = plan.commit();
+            assert_eq!(fs::read(&note).unwrap(), b"late edit");
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let backups = service_files(&parent, ".okilum-save-");
+            assert_eq!(backups.len(), 1);
+            assert_eq!(fs::read(backups[0].join("file")).unwrap(), b"original");
+        }
+    }
+
+    #[test]
     fn create_refuses_a_write_to_staging_at_publication() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();

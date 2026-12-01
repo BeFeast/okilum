@@ -927,6 +927,10 @@ impl PreparedReplacement<'_> {
                 &prepared,
             ));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = AFTER_REPLACE.with(|hook| hook.borrow_mut().take()) {
+            hook(&path);
+        }
         let (displaced_guard, displaced, displaced_info) =
             read_file(&backup).with_context(|| {
                 format!(
@@ -1001,6 +1005,20 @@ impl PreparedReplacement<'_> {
         committed.sync_all().context("The replacement completed but durability could not be confirmed; retain draft and recovery files")?;
         Ok(Replacement::Saved { preimage: backup })
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type AfterReplaceHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static AFTER_REPLACE: std::cell::RefCell<Option<AfterReplaceHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn after_replace_for_test(hook: impl FnOnce(&Path) + 'static) {
+    AFTER_REPLACE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Restore a known backup to a vacant public name, using the checked handle
@@ -1531,13 +1549,36 @@ mod tests {
                 )
                 .unwrap();
             assert!(matches!(outcome, Replacement::Conflict));
-            assert_eq!(fs::read(&note).unwrap(), b"original");
-            assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
-                let path = entry.unwrap().path();
-                path.extension().is_some_and(|ext| ext == "raced")
-                    && fs::read(path).unwrap() == boundary_bytes
-            }));
+            if late_edit {
+                assert_eq!(fs::read(&note).unwrap(), boundary_bytes);
+            } else {
+                assert_eq!(fs::read(&note).unwrap(), b"original");
+                assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.extension().is_some_and(|ext| ext == "raced")
+                        && fs::read(path).unwrap() == boundary_bytes
+                }));
+            }
         }
+    }
+
+    #[test]
+    fn windows_preserves_an_in_place_edit_after_replace() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = Directory::open(temp.path()).unwrap();
+        let name = OsStr::new("note.md");
+        let note = directory.child(name).unwrap();
+        fs::write(&note, b"original").unwrap();
+        let plan = directory
+            .prepare_replace(name, b"original", b"verified")
+            .unwrap()
+            .unwrap();
+        let backup = plan.preimage_path().to_owned();
+        after_replace_for_test(|note| fs::write(note, b"late edit").unwrap());
+        let outcome = plan.commit();
+        assert_eq!(fs::read(&note).unwrap(), b"late edit");
+        assert_eq!(fs::read(backup).unwrap(), b"original");
+        assert!(matches!(outcome.unwrap(), Replacement::Conflict));
     }
 
     #[test]

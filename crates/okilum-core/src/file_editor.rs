@@ -2423,6 +2423,35 @@ mod windows_editor_tests {
         assert!(!reopened.has_pending_revision());
     }
     #[test]
+    fn windows_editor_later_rename_keeps_newer_markdown_at_note_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let note = root.join("Note.md");
+        let state = fixture.path().join("drafts");
+        fs::write(&note, "base\r\n").unwrap();
+        let mut editor = FileEditor::open(&note, &state).unwrap();
+        editor.set_text("my draft\r\n".into()).unwrap();
+        okilum_safe_write::windows_files::after_replace_for_test(|note| {
+            let edit = note.with_extension("edit");
+            fs::write(&edit, "newer external revision\r\n").unwrap();
+            fs::rename(edit, note).unwrap();
+        });
+        assert_eq!(editor.save().unwrap(), Save::Conflict);
+        assert_eq!(fs::read(&note).unwrap(), b"newer external revision\r\n");
+        drop(editor);
+        let recovered = FileEditor::open(&note, &state).unwrap();
+        assert_eq!(recovered.text(), "my draft\r\n");
+        assert!(recovered.dirty());
+        assert!(crate::source_history::list(&state, &root)
+            .unwrap()
+            .versions
+            .iter()
+            .any(|v| v.text == "base\r\n" && v.protected));
+    }
+
+    #[test]
     fn windows_editor_racing_save_keeps_disk_draft_and_prepared_recovery() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("vault");
