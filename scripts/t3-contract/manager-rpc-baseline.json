@@ -1,0 +1,30 @@
+{
+  "decoded_json_sha256": "3ce1b27999d746723b22138265f0be7ecb4d345757fab6f7ac2a9df12cc81b46",
+  "effect": "4.1.6",
+  "roots": [
+    "GET /api/orchestration/shell.output.decoded",
+    "GET /api/orchestration/shell.registered",
+    "GET /api/orchestration/threads/{id}/history.output.decoded",
+    "GET /api/orchestration/threads/{id}/history.registered",
+    "assets.createUrl.input",
+    "assets.createUrl.output",
+    "assets.createUrl.registered",
+    "attachments.createUploadUrl.input",
+    "attachments.createUploadUrl.output",
+    "attachments.createUploadUrl.registered",
+    "attachments.delete.input",
+    "attachments.delete.registered",
+    "getTurnItem.input",
+    "getTurnItem.output",
+    "orchestration.dispatchCommand.registered",
+    "orchestration.getTurnItem.registered",
+    "orchestration.subscribeShell.registered",
+    "orchestration.subscribeThread.registered",
+    "server.getConfig.registered"
+  ],
+  "sha256": "d4f09f434b7b231051d60aca0fd27094473f0b212cf813edb55c090710cb5e64",
+  "snapshot": "manager-rpc-snapshot.json.gz",
+  "source_commit": "e5e6ac0e2c6d464db7280af67f343e10c6b621d7",
+  "tag": "v0.1.14-nightly.20261128.5413",
+  "upstream": "https://github.com/pingdotgg/t3code"
+}

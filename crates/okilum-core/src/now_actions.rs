@@ -1,6 +1,11 @@
 //! Explicit, revision-bound edits behind Now's inline vault actions.
+mod ideas;
+pub use ideas::{apply_idea, load_idea_target, IdeaChoice, IdeaTarget};
+
 use crate::frontmatter_edit::{activate_case, has_lone_cr, revision, validate_relative_path};
-use crate::{file_editor::FileEditor, now_feed, vault_descriptor, vault_mutation};
+use crate::{
+    file_editor::FileEditor, ideas_ranked::Proposal, now_feed, vault_descriptor, vault_mutation,
+};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use comrak::{nodes::NodeValue, parse_document, Arena, Options};
@@ -94,11 +99,57 @@ pub enum Action {
     AddIntention,
 }
 
-impl Action {
+#[derive(Clone)]
+pub enum Submission {
+    Standard {
+        target: Target,
+        action: Action,
+        text: String,
+    },
+    Idea {
+        target: IdeaTarget,
+        id: String,
+        proposal: Proposal,
+        choice: IdeaChoice,
+    },
+}
+
+impl Submission {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Standard { target, .. } => target.path(),
+            Self::Idea { target, .. } => target.path(),
+        }
+    }
+
+    pub fn apply(&self, root: &Path, drafts: &Path, now: DateTime<Utc>) -> Result<Receipt> {
+        match self {
+            Self::Standard {
+                target,
+                action,
+                text,
+            } => apply(root, drafts, target, *action, text, now),
+            Self::Idea {
+                target,
+                id,
+                proposal,
+                choice,
+            } => apply_idea(root, drafts, target, id, proposal, *choice, now),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NoteAction {
+    Standard(Action),
+    DecideIdea,
+}
+
+impl NoteAction {
     fn headings(self) -> [&'static str; 2] {
         match self {
-            Self::DecideCase => ["История", "History"],
-            Self::AddIntention => ["Намерения", "Intentions"],
+            Self::Standard(Action::DecideCase) | Self::DecideIdea => ["История", "History"],
+            Self::Standard(Action::AddIntention) => ["Намерения", "Intentions"],
         }
     }
 
@@ -106,20 +157,24 @@ impl Action {
         let text = one_line(text)?;
         let now = now.with_timezone(&chrono_tz::Asia::Jerusalem);
         let today = now.format("%Y-%m-%d").to_string();
-        let (base, bullet) = match self {
-            Self::DecideCase => (
-                activate_case(source, &today).map_err(anyhow::Error::msg)?,
-                format!(
-                    "- {} — {}: {text}",
-                    now.format("%d.%m %H:%M"),
-                    one_line(owner)?
-                ),
+        let base = match self {
+            Self::Standard(Action::DecideCase) => {
+                activate_case(source, &today).map_err(anyhow::Error::msg)?
+            }
+            Self::DecideIdea => ideas::with_history(source)?,
+            Self::Standard(Action::AddIntention) => source.to_owned(),
+        };
+        let bullet = match self {
+            Self::Standard(Action::DecideCase) | Self::DecideIdea => format!(
+                "- {} — {}: {text}",
+                now.format("%d.%m %H:%M"),
+                one_line(owner)?
             ),
-            Self::AddIntention => (source.to_owned(), format!("- {text} ({today})")),
+            Self::Standard(Action::AddIntention) => format!("- {text} ({today})"),
         };
         let body_start = body_start(&base);
         let body = &base[body_start..];
-        let target_section = section(body, self.headings(), None)?;
+        let target_section = section(body, self.headings())?;
         let heading_line = line(body, target_section.heading);
         let preceding = &base[..body_start + target_section.heading];
         let eol = if heading_line.ends_with("\r\n")
@@ -131,7 +186,7 @@ impl Action {
         };
         let after_heading = target_section.heading + line(body, target_section.heading).len();
         let mut at = match self {
-            Self::DecideCase => {
+            Self::Standard(Action::DecideCase) | Self::DecideIdea => {
                 let blank = line(body, after_heading);
                 if blank.trim().is_empty() && blank.ends_with('\n') {
                     after_heading + blank.len()
@@ -139,9 +194,9 @@ impl Action {
                     after_heading
                 }
             }
-            Self::AddIntention => target_section.end,
+            Self::Standard(Action::AddIntention) => target_section.end,
         };
-        if matches!(self, Self::AddIntention) {
+        if matches!(self, Self::Standard(Action::AddIntention)) {
             // Keep trailing separators in place, between the new item and the
             // next section, including when the source ends in blank lines.
             while at > after_heading {
@@ -166,7 +221,7 @@ impl Action {
         // A blank line is required to start a list after prose.
         let preceding_line = prefix.lines().next_back().unwrap_or_default();
         if at == after_heading
-            || (matches!(self, Self::AddIntention)
+            || (matches!(self, Self::Standard(Action::AddIntention))
                 && !preceding_line.trim().is_empty()
                 && !preceding_line.starts_with("- "))
         {
@@ -194,9 +249,10 @@ impl Action {
             "The inline edit did not preserve unrelated source bytes"
         );
         let after_body = &after[body_start..];
-        let verified = section(after_body, self.headings(), Some(bullet_at))?;
+        let verified = section(after_body, self.headings())?;
         ensure!(
             verified.heading == target_section.heading
+                && verified.items.contains(&bullet_at)
                 && line(after_body, bullet_at).trim_end_matches(['\r', '\n']) == bullet,
             "Could not verify the new line under the expected heading"
         );
@@ -230,6 +286,7 @@ fn line(source: &str, at: usize) -> &str {
 struct Section {
     heading: usize,
     end: usize,
+    items: Vec<usize>,
 }
 
 fn mask(bytes: &mut [u8]) {
@@ -242,7 +299,16 @@ fn mask(bytes: &mut [u8]) {
 
 /// Mask HTML and Obsidian comments without changing authored byte offsets,
 /// then use Markdown source positions to exclude code and verify the list item.
-fn section(body: &str, names: [&str; 2], bullet: Option<usize>) -> Result<Section> {
+fn section(body: &str, names: [&str; 2]) -> Result<Section> {
+    find_section(body, names)?.with_context(|| {
+        format!(
+            "Expected one unambiguous ## {} (or ## {}) heading",
+            names[0], names[1]
+        )
+    })
+}
+
+fn find_section(body: &str, names: [&str; 2]) -> Result<Option<Section>> {
     let mut masked = body.as_bytes().to_owned();
     if body.contains("<!--") {
         let prose = crate::prose::prose_spans(body);
@@ -268,7 +334,7 @@ fn section(body: &str, names: [&str; 2], bullet: Option<usize>) -> Result<Sectio
         .collect();
     let mut headings = Vec::new();
     let mut candidates = Vec::new();
-    let mut item_found = false;
+    let mut items = Vec::new();
     for node in doc.descendants().skip(1) {
         let data = node.data.borrow();
         let Some(&offset) = offsets.get(data.sourcepos.start.line.saturating_sub(1)) else {
@@ -292,16 +358,21 @@ fn section(body: &str, names: [&str; 2], bullet: Option<usize>) -> Result<Sectio
                     }
                 }
             }
-            NodeValue::Item(_) if bullet == Some(offset) => {
-                item_found |= node
+            NodeValue::Item(_)
+                if node
                     .parent()
                     .and_then(|list| list.parent())
                     .is_some_and(|parent| std::ptr::eq(parent, doc))
                     && data.sourcepos.start.column == 1
-                    && line(masked, offset) == line(body, offset);
+                    && line(masked, offset) == line(body, offset) =>
+            {
+                items.push(offset);
             }
             _ => {}
         }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
     }
     let [(heading, true)] = candidates.as_slice() else {
         bail!(
@@ -314,16 +385,12 @@ fn section(body: &str, names: [&str; 2], bullet: Option<usize>) -> Result<Sectio
         .into_iter()
         .find(|at| at > heading)
         .unwrap_or(body.len());
-    if let Some(bullet) = bullet {
-        ensure!(
-            item_found && *heading < bullet && bullet < end,
-            "The new line is outside the target section"
-        );
-    }
-    Ok(Section {
+    items.retain(|item| *heading < *item && *item < end);
+    Ok(Some(Section {
         heading: *heading,
         end,
-    })
+        items,
+    }))
 }
 
 fn is_intention_path(relative: &str) -> bool {
@@ -462,13 +529,32 @@ pub fn apply(
     text: &str,
     now: DateTime<Utc>,
 ) -> Result<Receipt> {
+    apply_note(
+        root,
+        drafts,
+        target,
+        NoteAction::Standard(action),
+        text,
+        now,
+    )
+}
+
+fn apply_note(
+    root: &Path,
+    drafts: &Path,
+    target: &Target,
+    action: NoteAction,
+    text: &str,
+    now: DateTime<Utc>,
+) -> Result<Receipt> {
     ensure!(
         !root.symlink_metadata()?.file_type().is_symlink(),
         "Choose a real vault directory"
     );
     let root = root.canonicalize()?;
     ensure!(
-        !matches!(action, Action::AddIntention) || is_intention_path(target.path()),
+        !matches!(action, NoteAction::Standard(Action::AddIntention))
+            || is_intention_path(target.path()),
         "Choose an area overview"
     );
     // Register the selected root before FileEditor resolves nested publishers.
@@ -477,10 +563,12 @@ pub fn apply(
     let before = editor.text().to_owned();
     target.verify(&before)?;
     let owner = match action {
-        Action::DecideCase => now_feed::load_role_names(&root)
-            .remove("owner")
-            .unwrap_or_else(|| "owner".into()),
-        Action::AddIntention => String::new(),
+        NoteAction::Standard(Action::DecideCase) | NoteAction::DecideIdea => {
+            now_feed::load_role_names(&root)
+                .remove("owner")
+                .unwrap_or_else(|| "owner".into())
+        }
+        NoteAction::Standard(Action::AddIntention) => String::new(),
     };
     let after = action.plan(&before, text, &owner, now)?;
     let saved = Target::capture(target.path(), &after);

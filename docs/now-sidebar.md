@@ -111,3 +111,20 @@ read the owner label from `@Schema/people.yaml`. Each write checks the target
 revision captured when Now loaded, uses the same write admission and source
 editor as explicit saves, and offers Undo while the saved revision matches.
 Now reflects confirmed edits immediately. Its snapshot remains generator-owned.
+
+## Ideas (#3353)
+
+Ideas opens from the Now toolbar and reads `@views/out/ideas-ranked.json`
+version 1. The list is sorted by descending score. Expand an idea to see its
+score breakdown and answer each proposed action. Missing, empty and invalid
+snapshots have their own states.
+
+A choice uses the inline decision editor and Undo described above. The
+destination is the published `source_path`, which must be a `type: idea`
+Markdown note in the current vault. The answer is the text of the usual
+dated History bullet, for example
+`- 29.11 20:05 — Coordinator: deep-research (Research demand): later`.
+Okilum adds a History heading when needed and preserves the idea's frontmatter.
+The latest matching answer stays visible when Ideas reloads. Later can be
+followed by Yes or No. The generator owns the snapshot and Gardener/Launch
+handles any follow-up.
