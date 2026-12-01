@@ -61,14 +61,16 @@ and to `app_footprint::roots()` (or the OS-specific removal) before updating it.
   nothing is removed), leaves the emptied drafts folder for the editors that
   run until quit (the post-quit cleanup removes it when still empty), then
   shows a warning before it quits (an
-  `osascript` alert when the window is gone); Windows first starts a
+  `osascript` alert when the window is gone). After quit, the detached cleanup
+  lists any additional journals it finds, including interrupted journal
+  writes. It leaves their bytes in place and stops cleanup if it cannot verify
+  the paths that hold them. Windows first starts a
   read-only helper, before the Sync stop and the purge, that lists the
   journals still in the drafts folder from disk once Update.exe has exited,
   so a hook that fails, refuses to purge (Sync could not be stopped; Velopack
   still removes the app) or is ended by Velopack's 60 s hook limit is
   covered; if it cannot start, the removing cleanup gives the notice, and if
-  that cannot start either, the hook shows the message itself. A journal an editor writes after the drafts were
-  settled is not removed either, but only Windows lists it.
+  that cannot start either, the hook shows the message itself.
 - **Inside vaults:** `.okilum-save-*` / `.okilum-create-*` transient files may
   remain after a crash. They are part of the vault and are never deleted
   automatically.
