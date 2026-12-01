@@ -1245,11 +1245,18 @@ fn file_and_case_aliased_folder_stop_preview_with_or_without_a_conflict() {
 #[test]
 fn collision_description_names_each_group() {
     assert_eq!(
-        describe_collisions(&[
-            vec!["README.md".into(), "Readme.md".into()],
-            vec!["Notes".into(), "notes/".into()],
-        ]),
-        r#""README.md" = "Readme.md"; "Notes" = "notes/""#
+        describe_collisions(
+            &[
+                vec!["README.md".into(), "ReadMe.md".into(), "Readme.md".into()],
+                vec!["Notes".into(), "notes/".into()],
+            ],
+            ["README.md", "ReadMe.md", "Notes"].into_iter(),
+            ["ReadMe.md", "Readme.md", "notes/a.md"].into_iter(),
+        ),
+        concat!(
+            r#""README.md" (local) = "ReadMe.md" (local and remote) = "Readme.md" (remote); "#,
+            r#""Notes" (local) = "notes/" (remote)"#,
+        )
     );
 }
 

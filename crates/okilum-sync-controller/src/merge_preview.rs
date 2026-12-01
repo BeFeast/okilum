@@ -39,8 +39,7 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidInventory,
-    /// Merged paths that name the same file or folder on a case-insensitive or
-    /// normalization-insensitive volume (NTFS, default APFS). Each group lists
+    /// Merged paths that collide under the portability policy. Each group lists
     /// the distinct spellings, sorted; a folder carries a trailing `/`.
     PathCollision(Vec<Vec<String>>),
     SameScope,
@@ -52,6 +51,26 @@ pub enum Error {
 #[derive(Clone, Debug)]
 pub struct Consent([u8; 32]);
 
+/// Reservation rules used to verify an already-consented schema-1 manifest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPolicy {
+    Portable,
+    CanonicalCaseless,
+    Caseless,
+    Exact,
+}
+
+impl PathPolicy {
+    fn key(self, path: &str) -> String {
+        match self {
+            Self::Portable => alias_key(path),
+            Self::CanonicalCaseless => path.chars().nfd().default_case_fold().nfd().collect(),
+            Self::Caseless => caseless::default_case_fold_str(path),
+            Self::Exact => path.to_owned(),
+        }
+    }
+}
+
 impl Plan {
     /// Exact read-only inputs retained by this revision-bound plan.
     pub fn originals(&self) -> (&Snapshot, &Snapshot) {
@@ -62,6 +81,14 @@ impl Plan {
         &self.merged
     }
     pub fn preview(here: Snapshot, there: Snapshot) -> Result<Self, Error> {
+        Self::build(here, there, PathPolicy::Portable)
+    }
+
+    pub(crate) fn build(
+        here: Snapshot,
+        there: Snapshot,
+        policy: PathPolicy,
+    ) -> Result<Self, Error> {
         validate(&here)?;
         validate(&there)?;
         if here.scope == there.scope {
@@ -79,10 +106,8 @@ impl Plan {
                 return Err(Error::InvalidInventory);
             }
         }
-        // Either peer may use a case- or normalization-insensitive vault. Fold
-        // reservation keys on every platform while keeping the original
-        // spelling in the plan.
-        let mut reserved: BTreeSet<_> = paths.iter().map(|path| alias_key(path)).collect();
+        // Reserve names under the chosen policy while keeping their original spelling.
+        let mut reserved: BTreeSet<_> = paths.iter().map(|path| policy.key(path)).collect();
         let mut merged = here.files.clone();
         let mut entries = Vec::new();
         for path in paths {
@@ -90,10 +115,15 @@ impl Plan {
             let kind = match (here.files.get(&path), there.files.get(&path)) {
                 (Some(a), Some(b)) if a == b => Kind::Equal,
                 (Some(_), Some(b)) => {
+                    if policy == PathPolicy::Caseless
+                        && ancestors(&policy.key(&path)).any(|parent| reserved.contains(parent))
+                    {
+                        return Err(Error::InvalidInventory);
+                    }
                     let mut n = 1u64;
                     let target = loop {
                         let candidate = conflict_copy_path(&path, n);
-                        let key = alias_key(&candidate);
+                        let key = policy.key(&candidate);
                         let subtree = format!("{key}/");
                         let has_descendants = reserved
                             .range(subtree.clone()..)
@@ -121,10 +151,12 @@ impl Plan {
                 conflict_path,
             });
         }
-        // One check over the whole union, before consent and any write: a
-        // writer on a case- or normalization-insensitive peer would otherwise
-        // open the wrong file after earlier files were already published.
-        reject_aliases(merged.keys())?;
+        if matches!(policy, PathPolicy::Portable | PathPolicy::CanonicalCaseless) {
+            let collisions = collision_groups(merged.keys(), policy);
+            if !collisions.is_empty() {
+                return Err(Error::PathCollision(collisions));
+            }
+        }
         let fingerprint = plan_fingerprint(&here, &there);
         Ok(Self {
             here,
@@ -269,18 +301,26 @@ impl<S: ExclusiveSession> Backend for GuardedBackend<S> {
     }
 }
 
-/// Canonical caseless key (Unicode `NFD(toCasefold(NFD(X)))`): two names with
-/// the same key are one entry on NTFS or default APFS. No component of a valid
-/// key changes `/`, so the key of an ancestor is the matching key prefix.
+/// A portability key using Unicode canonical caseless matching after removing
+/// the characters that HFS+ FastUnicodeCompare maps to zero. See Apple's
+/// gLowerCaseTable in hfs/core/UCStringCompareData.h.
 fn alias_key(path: &str) -> String {
-    path.chars().nfd().default_case_fold().nfd().collect()
+    path.chars()
+        .filter(|c| !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))
+        .nfd()
+        .default_case_fold()
+        .nfd()
+        .collect()
 }
-/// Group every file and ancestor folder of `paths` by `alias_key` and name all
-/// groups with more than one spelling, including a file against a folder.
-fn reject_aliases<'a>(paths: impl Iterator<Item = &'a String>) -> Result<(), Error> {
+
+/// Group every file and ancestor folder by key, including a file against a folder.
+pub(crate) fn collision_groups<'a>(
+    paths: impl Iterator<Item = &'a String>,
+    policy: PathPolicy,
+) -> Vec<Vec<String>> {
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in paths {
-        let key = alias_key(path);
+        let key = policy.key(path);
         for (folder, folder_key) in ancestors(path).zip(ancestors(&key)) {
             names
                 .entry(folder_key.to_owned())
@@ -289,25 +329,44 @@ fn reject_aliases<'a>(paths: impl Iterator<Item = &'a String>) -> Result<(), Err
         }
         names.entry(key).or_default().insert(path.clone());
     }
-    let collisions: Vec<Vec<String>> = names
+    names
         .into_values()
         .filter(|spellings| spellings.len() > 1)
         .map(|spellings| spellings.into_iter().collect())
-        .collect();
-    if collisions.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::PathCollision(collisions))
-    }
+        .collect()
 }
-/// User-facing list of `PathCollision` groups, e.g. `"README.md" = "Readme.md"`.
-pub fn describe_collisions(groups: &[Vec<String>]) -> String {
+
+/// User-facing spellings and their origins in the two preview inventories.
+pub fn describe_collisions<'a>(
+    groups: &[Vec<String>],
+    here: impl Iterator<Item = &'a str>,
+    there: impl Iterator<Item = &'a str>,
+) -> String {
+    fn spellings<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+        paths
+            .flat_map(|path| {
+                ancestors(path)
+                    .map(|dir| format!("{dir}/"))
+                    .chain([path.into()])
+            })
+            .collect()
+    }
+    let here = spellings(here);
+    let there = spellings(there);
     groups
         .iter()
         .map(|group| {
             group
                 .iter()
-                .map(|path| format!("{path:?}"))
+                .map(|path| {
+                    let side = match (here.contains(path), there.contains(path)) {
+                        (true, true) => "local and remote",
+                        (true, false) => "local",
+                        (false, true) => "remote",
+                        (false, false) => "planned conflict copy",
+                    };
+                    format!("{path:?} ({side})")
+                })
                 .collect::<Vec<_>>()
                 .join(" = ")
         })

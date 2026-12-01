@@ -5,12 +5,16 @@ use super::*;
 use crate::direct::inventory::tree::Stamp;
 #[cfg(unix)]
 use rustix::fs::{mkdirat, openat, renameat_with, Mode, OFlags, RenameFlags};
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 #[path = "storage/windows.rs"]
 mod windows;
+
+pub(super) const LEGACY_SCHEMA: u32 = 1;
+pub(super) const PORTABLE_SCHEMA: u32 = 2;
 
 const MAX_METADATA: usize = 32 * 1024 * 1024;
 const MAX_TOTAL: usize = 2 * MAX_BYTES;
@@ -218,7 +222,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 impl Store {
     pub fn create(state: &Path, binding: Binding) -> Result<Self> {
         ensure!(
-            binding.schema == 1
+            matches!(binding.schema, LEGACY_SCHEMA | PORTABLE_SCHEMA)
                 && !binding.operation.is_nil()
                 && binding.metadata_size <= MAX_METADATA,
             "invalid first Sync operation"
@@ -248,7 +252,8 @@ impl Store {
         let binding: Binding =
             serde_json::from_slice(&private::read(&directory.join("binding.json"))?)?;
         ensure!(
-            binding.schema == 1 && binding.operation == operation,
+            matches!(binding.schema, LEGACY_SCHEMA | PORTABLE_SCHEMA)
+                && binding.operation == operation,
             "first Sync journal identity changed"
         );
         Ok(Self {
@@ -411,27 +416,58 @@ impl Store {
         let meta = self.metadata()?;
         let here = meta.here.load(self)?;
         let there = meta.there.load(self)?;
+        let matches_manifest = |plan: &merge_preview::Plan| {
+            let files = plan.merged_files();
+            files.len() == meta.merged.len()
+                && files.iter().all(|(path, bytes)| {
+                    meta.merged.get(path).is_some_and(|blob| {
+                        blob.size == bytes.len() && blob.hash == wire::fingerprint(bytes)
+                    })
+                })
+        };
+        if self.binding.schema == LEGACY_SCHEMA {
+            use merge_preview::PathPolicy::*;
+            // Schema 1 did not record the planner version. A candidate must
+            // reconstruct every path and byte in the immutable saved target.
+            for policy in [Portable, CanonicalCaseless, Caseless, Exact] {
+                match merge_preview::Plan::build(here.clone(), there.clone(), policy) {
+                    Ok(plan) if matches_manifest(&plan) => return Ok(plan),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("staged union differs from consented first Sync plan");
+        }
         let plan = merge_preview::Plan::preview(here, there)
             .map_err(|e| anyhow::anyhow!("invalid first Sync plan: {e:?}"))?;
-        let merged: BTreeMap<_, _> = plan
-            .merged_files()
-            .iter()
-            .map(|(path, bytes)| {
-                (
-                    path.clone(),
-                    Blob {
-                        hash: wire::fingerprint(bytes),
-                        size: bytes.len(),
-                    },
-                )
-            })
-            .collect();
         ensure!(
-            merged == meta.merged,
+            matches_manifest(&plan),
             "staged union differs from consented first Sync plan"
         );
         Ok(plan)
     }
+
+    fn publication_plan(&self) -> Result<(merge_preview::Plan, BTreeSet<String>)> {
+        let plan = self.plan()?;
+        let mut aliases = BTreeSet::new();
+        if self.binding.schema == LEGACY_SCHEMA {
+            aliases.extend(
+                merge_preview::collision_groups(
+                    plan.merged_files().keys(),
+                    merge_preview::PathPolicy::Portable,
+                )
+                .into_iter()
+                .flatten()
+                .map(|path| path.trim_end_matches('/').to_owned()),
+            );
+            if !aliases.is_empty() {
+                for path in plan.merged_files().keys() {
+                    verify_legacy_lookup(&self.binding.source.path, path, &aliases)?;
+                }
+            }
+        }
+        Ok((plan, aliases))
+    }
+
     pub fn prepare(&mut self) -> Result<()> {
         self.plan()?;
         ensure!(
@@ -503,13 +539,14 @@ impl Store {
         );
         validate()?;
         self.compatible(self.binding.phase != Phase::Prepared)?;
+        let (plan, aliases) = self.publication_plan()?;
         self.binding.phase = Phase::Publishing;
         self.save()?;
-        let plan = self.plan()?;
         let root = tree::open_root(&self.binding.source.path)?;
         for (path, bytes) in plan.merged_files() {
             validate()?;
             tree::verify_root(&root, &self.binding.source.path)?;
+            verify_legacy_lookup(&self.binding.source.path, path, &aliases)?;
             let (parent, name) = parent(&root, path, true)?;
             let existing = openat(
                 &parent,
@@ -653,6 +690,46 @@ impl Store {
         )
     }
 }
+// Check existing spellings before publication, then again at each affected
+// lookup. A name missing in preflight can become an alias when an earlier
+// target is created. The publisher still pins directories and writes no-replace.
+fn verify_legacy_lookup(root: &Path, path: &str, aliases: &BTreeSet<String>) -> Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let prefixes = path
+        .match_indices('/')
+        .map(|(index, _)| &path[..index])
+        .chain([path]);
+    for prefix in prefixes.filter(|prefix| aliases.contains(*prefix)) {
+        let target = root.join(prefix);
+        let metadata = match std::fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let parent = target.parent().context("missing first Sync parent")?;
+        let name = target.file_name().context("missing first Sync name")?;
+        let mut exact = false;
+        for entry in std::fs::read_dir(parent)? {
+            if entry?.file_name() == name {
+                exact = true;
+                break;
+            }
+        }
+        ensure!(
+            exact
+                && if prefix == path {
+                    metadata.is_file()
+                } else {
+                    metadata.is_dir()
+                },
+            "destination lookup aliases saved first Sync path {prefix:?}; recovery stopped"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn parent(root: &File, path: &str, create: bool) -> Result<(File, String)> {
     tree::validate_path(path)?;
