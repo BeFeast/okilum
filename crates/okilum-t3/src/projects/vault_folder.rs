@@ -6,13 +6,14 @@
 //!
 //! Every vault write is create-only through `okilum_core::note_files`
 //! (writer authority, descriptor walk, NOREPLACE): an existing folder is
-//! never written into. It is offered for linking instead. Undo removes the
-//! tracked folder from T3 and only those created files and folders that are
-//! still unchanged.
+//! never written into. It is offered for linking instead. Undo runs only
+//! while the created folder is exactly as created; T3 then stops tracking it
+//! and the folder goes to Trash, never deleted, so nothing anyone wrote into
+//! it meanwhile can be lost.
 use std::path::{Component, Path};
 
 use anyhow::{bail, ensure, Context, Result};
-use okilum_core::note_files::{self, CreatedItem};
+use okilum_core::note_files::{self, CreatedFolder};
 
 use crate::gateway::ManagerGateway;
 use crate::projects::Kind;
@@ -231,38 +232,20 @@ fn agents_source(vault: &Path, offer: &Offer, title: &str, today: &str) -> Resul
     ))
 }
 
-/// The files and folders one «Create project folder» wrote, in creation
-/// order: the folders it made itself, then the notes. Each carries the
-/// receipt of that creation; a folder another writer made meanwhile is not
-/// in the list, so neither Undo nor a T3 refusal removes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Created {
-    pub items: Vec<CreatedItem>,
-}
-
-impl Created {
-    /// Remove what is unchanged, newest first. Returns what was kept, why.
-    pub fn remove(&self, vault: &Path) -> Vec<String> {
-        let mut kept = Vec::new();
-        for item in self.items.iter().rev() {
-            if let Err(error) = item.undo(vault) {
-                kept.push(format!("{error:#}"));
-            }
-        }
-        kept
-    }
-}
+/// A recoverable move of a vault item, `(vault, vault-relative path)`: the
+/// system Trash in the app (`move_to_trash`). Undo never deletes.
+pub type Trash<'a> = &'a (dyn Fn(&Path, &Path) -> Result<()> + Sync);
 
 /// Create the planned folder with its `@index.md` (and `AGENTS.md` when the
-/// domain has a template). Fails, writing nothing into it, when the folder
-/// exists by now.
+/// domain has a template). The folder appears at its name already holding
+/// them. Fails, touching nothing there, when something exists there by now.
 pub fn create_folder(
     vault: &Path,
     offer: &Offer,
     title: &str,
     workspace_root: &str,
     today: &str,
-) -> Result<Created> {
+) -> Result<CreatedFolder> {
     ensure!(
         offer.target == Target::New,
         "{} already exists",
@@ -272,78 +255,23 @@ pub fn create_folder(
         relative_ok(&offer.relative),
         "Choose a folder inside the vault"
     );
+    let index = index_source(offer, title, workspace_root, today);
     let agents = agents_source(vault, offer, title, today)?;
-    #[cfg(test)]
-    hooks::run(&hooks::BEFORE_FOLDERS);
-    // The last folder is exclusive: one that appeared meanwhile is refused.
-    // Only the folders this call made come back with receipts.
-    let folders = note_files::create_folders_receipted(vault, Path::new(&offer.relative), true)
-        .with_context(|| format!("{} already exists or cannot be created", offer.relative))?;
-    let mut created = Created { items: folders };
-    #[cfg(test)]
-    hooks::run(&hooks::AFTER_FOLDERS);
-    let result = (|| -> Result<()> {
-        // The notes go only into the folder this call made, checked against
-        // its receipt when each is published.
-        let leaf = created
-            .items
-            .last()
-            .filter(|item| item.relative == offer.relative)
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "{} was created but could not be identified; nothing was written into it",
-                    offer.relative
-                )
-            })?;
-        let mut notes = vec![(
-            "@index.md",
-            index_source(offer, title, workspace_root, today),
-        )];
-        if let Some(agents) = agents {
-            notes.push(("AGENTS.md", agents));
-        }
-        for (name, source) in notes {
-            let relative = format!("{}/{name}", offer.relative);
-            created.items.push(note_files::create_with_source_receipted(
-                vault,
-                Path::new(&relative),
-                source.as_bytes(),
-                &leaf,
-            )?);
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let kept = created.remove(vault);
-        if kept.is_empty() {
-            return Err(error);
-        }
-        return Err(error.context(format!("Kept: {}", kept.join("; "))));
+    let mut notes = vec![("@index.md", index.as_bytes())];
+    if let Some(agents) = &agents {
+        notes.push(("AGENTS.md", agents.as_bytes()));
     }
-    Ok(created)
+    note_files::create_folder_with_notes(vault, Path::new(&offer.relative), &notes)
+        .with_context(|| format!("{} already exists or cannot be created", offer.relative))
 }
 
-#[cfg(test)]
-pub(crate) mod hooks {
-    use std::cell::Cell;
-    type Hook = Cell<Option<Box<dyn FnOnce()>>>;
-    thread_local! {
-        /// Another writer acting before the folders are made.
-        pub static BEFORE_FOLDERS: Hook = const { Cell::new(None) };
-        /// Another writer acting after the folders are made, before the notes.
-        pub static AFTER_FOLDERS: Hook = const { Cell::new(None) };
-    }
-    // The tests that set hooks are Unix-only.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub fn set(slot: &'static std::thread::LocalKey<Hook>, hook: impl FnOnce() + 'static) {
-        slot.with(|cell| cell.set(Some(Box::new(hook))));
-    }
-    pub(super) fn run(slot: &'static std::thread::LocalKey<Hook>) {
-        if let Some(hook) = slot.with(Cell::take) {
-            hook();
-        }
-    }
+/// Move the created folder to Trash if it is unchanged. Returns why it was
+/// kept, when it was.
+fn discard(created: &CreatedFolder, vault: &Path, trash: Trash<'_>) -> Option<String> {
+    created
+        .discard(vault, trash)
+        .err()
+        .map(|error| format!("{error:#}"))
 }
 
 /// The folder's path as T3 should track it: on the T3 host's copy of the
@@ -362,13 +290,13 @@ pub struct Done {
     pub relative: String,
     pub tracked: String,
     /// `None` when an existing folder was linked.
-    pub created: Option<Created>,
+    pub created: Option<CreatedFolder>,
     pub project: Project,
 }
 
 /// Create (or, for an existing folder, only link) the project folder and
-/// have T3 track it. When T3 refuses, the files just created are removed
-/// again. Blocks; run it off the UI thread.
+/// have T3 track it. When T3 refuses, the folder just created goes to Trash
+/// if it is unchanged. Blocks; run it off the UI thread.
 pub fn apply(
     gateway: &dyn ManagerGateway,
     vault: &Path,
@@ -376,6 +304,7 @@ pub fn apply(
     offer: &Offer,
     listing: &[Project],
     today: &str,
+    trash: Trash<'_>,
 ) -> Result<Done> {
     let created = match offer.target {
         Target::New => Some(create_folder(
@@ -406,12 +335,10 @@ pub fn apply(
             project: updated,
         }),
         Err(error) => {
-            let kept = created
-                .map(|created| created.remove(vault))
-                .unwrap_or_default();
+            let kept = created.and_then(|created| discard(&created, vault, trash));
             let mut message = format!("T3 did not track the folder: {error}");
-            if !kept.is_empty() {
-                message.push_str(&format!(". Kept: {}", kept.join("; ")));
+            if let Some(kept) = kept {
+                message.push_str(&format!(". Kept: {kept}"));
             }
             bail!(message)
         }
@@ -422,21 +349,30 @@ pub fn apply(
 #[derive(Clone, Debug)]
 pub struct Undone {
     pub project: Project,
-    /// Created items that changed since and stayed, with the reason.
-    pub kept: Vec<String>,
+    /// Why the created folder stayed in the vault, when it did.
+    pub kept: Option<String>,
 }
 
-/// T3 stops tracking the folder, then the unchanged created files and
-/// folders go. When T3 refuses, nothing in the vault is touched.
-pub fn undo(gateway: &dyn ManagerGateway, vault: &Path, done: &Done) -> Result<Undone> {
+/// Undo only what is still exactly as created: when the created folder
+/// changed, nothing is undone and T3 keeps tracking it. Otherwise T3 stops
+/// tracking it, then it goes to Trash (never deleted). When T3 refuses,
+/// nothing in the vault is touched.
+pub fn undo(
+    gateway: &dyn ManagerGateway,
+    vault: &Path,
+    done: &Done,
+    trash: Trash<'_>,
+) -> Result<Undone> {
+    if let Some(created) = &done.created {
+        created.unchanged(vault)?;
+    }
     let project = gateway
         .untrack_folder(&done.project_id, &done.tracked)
         .map_err(|error| anyhow::anyhow!("T3 still tracks the folder: {error}"))?;
     let kept = done
         .created
         .as_ref()
-        .map(|created| created.remove(vault))
-        .unwrap_or_default();
+        .and_then(|created| discard(created, vault, trash));
     Ok(Undone { project, kept })
 }
 

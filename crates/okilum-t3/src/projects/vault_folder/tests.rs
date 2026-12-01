@@ -5,6 +5,7 @@ use crate::types::{
     ThreadQuery, ThreadSummary, TrackedFolder,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const GROVE: &str = "version: 1\nlayers:\n  state: \"state/{domain}/{context}/{rest}\"\n\
@@ -16,6 +17,30 @@ fn vault() -> (tempfile::TempDir, PathBuf) {
     std::fs::create_dir_all(root.join("@Schema")).unwrap();
     std::fs::write(root.join(LAYOUT), GROVE).unwrap();
     (dir, root)
+}
+
+/// A Trash for the tests: one rename into `bin`, like the system Trash.
+fn trash_in(bin: &Path) -> impl Fn(&Path, &Path) -> Result<()> + Sync + '_ {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    move |root, relative| {
+        let name = format!(
+            "{}-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            relative.to_string_lossy().replace('/', "_")
+        );
+        std::fs::rename(root.join(relative), bin.join(name))?;
+        Ok(())
+    }
+}
+
+/// What is in the test Trash, by name.
+fn in_bin(bin: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn project() -> Project {
@@ -142,9 +167,19 @@ fn a_vault_without_a_usable_layout_gets_no_offer() {
 #[test]
 fn create_writes_a_schema_index_and_t3_tracks_only_that_folder() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     let t3 = FakeT3::default();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let done = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
     let folder = root.join("state/dev/harbor-tools");
     let index = std::fs::read_to_string(folder.join("@index.md")).unwrap();
     assert!(index.starts_with("---\ntype: area-inventory\ncreated: 2026-12-01\nupdated: 2026-12-01\ntags: [dev, harbor-tools]\narea: Dev\nstatus: active\nlayer: state\ncontext: harbor-tools\n---\n\n# Harbor Tools\n"), "{index}");
@@ -164,13 +199,16 @@ fn create_writes_a_schema_index_and_t3_tracks_only_that_folder() {
         crate::projects::catalog::vault_folder(&root, &done.project),
         Some(folder)
     );
-    // `state/` and `state/dev/` were new too: folders + the index.
-    assert_eq!(done.created.as_ref().unwrap().items.len(), 4);
+    assert_eq!(
+        done.created.as_ref().unwrap().relative(),
+        "state/dev/harbor-tools"
+    );
 }
 
 #[test]
 fn a_domain_template_adds_agents_md() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.join("@Schema/Templates/project/dev")).unwrap();
     std::fs::write(
         root.join("@Schema/Templates/project/dev/AGENTS.md"),
@@ -185,6 +223,7 @@ fn a_domain_template_adds_agents_md() {
         &offer,
         &[],
         "2026-12-01",
+        &trash_in(bin.path()),
     )
     .unwrap();
     assert_eq!(
@@ -196,6 +235,7 @@ fn a_domain_template_adds_agents_md() {
 #[test]
 fn an_existing_folder_is_linked_and_never_written() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     let folder = root.join("state/dev/harbor-tools");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("@index.md"), "mine").unwrap();
@@ -207,7 +247,16 @@ fn an_existing_folder_is_linked_and_never_written() {
         ..offer.clone()
     };
     let t3 = FakeT3::default();
-    let error = apply(&t3, &root, &project(), &stale, &[], "2026-12-01").unwrap_err();
+    let error = apply(
+        &t3,
+        &root,
+        &project(),
+        &stale,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("already exists"), "{error:#}");
     assert!(t3.calls.lock().unwrap().is_empty());
     assert_eq!(
@@ -216,24 +265,35 @@ fn an_existing_folder_is_linked_and_never_written() {
     );
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 
-    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let done = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
     assert_eq!(done.created, None);
     assert_eq!(
         std::fs::read_to_string(folder.join("@index.md")).unwrap(),
         "mine"
     );
-    let undone = undo(&t3, &root, &done).unwrap();
-    assert!(undone.kept.is_empty());
+    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
+    assert!(undone.kept.is_none());
     assert!(
         folder.join("@index.md").exists(),
-        "Undo of a link deletes nothing"
+        "Undo of a link moves nothing"
     );
+    assert!(in_bin(bin.path()).is_empty());
     assert!(t3.tracked.lock().unwrap().is_empty());
 }
 
 #[test]
 fn a_file_at_the_place_blocks_the_offer() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.join("state/dev")).unwrap();
     std::fs::write(root.join("state/dev/harbor-tools"), "file").unwrap();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
@@ -244,7 +304,8 @@ fn a_file_at_the_place_blocks_the_offer() {
         &project(),
         &offer,
         &[],
-        "2026-12-01"
+        "2026-12-01",
+        &trash_in(bin.path()),
     )
     .is_err());
     assert_eq!(
@@ -254,61 +315,102 @@ fn a_file_at_the_place_blocks_the_offer() {
 }
 
 #[test]
-fn undo_removes_only_unchanged_created_files() {
+fn undo_takes_back_only_an_unchanged_folder_and_never_deletes() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.join("state/dev")).unwrap();
     std::fs::write(root.join("state/dev/keep.md"), "keep").unwrap();
     let t3 = FakeT3::default();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
+    let done = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
     let folder = root.join("state/dev/harbor-tools");
+    let path = okilum_core::vault::note_path(&folder);
+
+    // Edited since: Undo does nothing at all, and T3 keeps tracking it.
     std::fs::write(folder.join("@index.md"), "# Harbor Tools\nEdited by hand\n").unwrap();
-    let undone = undo(&t3, &root, &done).unwrap();
-    assert_eq!(undone.kept.len(), 2, "{:?}", undone.kept); // the edited index, its folder
-    assert!(undone.kept[0].contains("changed"), "{:?}", undone.kept);
+    let error = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap_err();
+    assert!(format!("{error:#}").contains("changed"), "{error:#}");
     assert_eq!(
         std::fs::read_to_string(folder.join("@index.md")).unwrap(),
         "# Harbor Tools\nEdited by hand\n"
     );
+    assert_eq!(*t3.tracked.lock().unwrap(), std::slice::from_ref(&path));
+    assert!(in_bin(bin.path()).is_empty());
+
+    // Unchanged: T3 stops tracking it and the folder goes to Trash whole.
+    std::fs::remove_dir_all(&folder).unwrap();
+    t3.tracked.lock().unwrap().clear();
+    let offer = super::offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
+    let done = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
+    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
+    assert!(undone.kept.is_none(), "{:?}", undone.kept);
+    assert!(!folder.exists());
     assert!(
         t3.tracked.lock().unwrap().is_empty(),
         "T3 no longer tracks it"
     );
-    assert!(root.join("state/dev/keep.md").exists());
-
-    // Unchanged: everything this click created goes, nothing else.
-    std::fs::remove_dir_all(&folder).unwrap();
-    let offer = super::offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
-    assert_eq!(
-        done.created.as_ref().unwrap().items.len(),
-        2,
-        "state/dev existed"
-    );
-    let undone = undo(&t3, &root, &done).unwrap();
-    assert!(undone.kept.is_empty(), "{:?}", undone.kept);
-    assert!(!folder.exists());
+    let moved = in_bin(bin.path());
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(bin.path().join(&moved[0]).join("@index.md").is_file());
     assert!(root.join("state/dev/keep.md").exists());
 }
 
 #[test]
 fn t3_refusing_the_folder_leaves_the_vault_as_it_was() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     let t3 = FakeT3 {
         refuse: true,
         ..Default::default()
     };
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let error = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap_err();
+    let error = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("T3 did not track"), "{error:#}");
     assert!(
-        !root.join("state").exists(),
-        "created folders are taken back"
+        !root.join("state/dev/harbor-tools").exists(),
+        "the created folder went to Trash"
     );
+    assert_eq!(in_bin(bin.path()).len(), 1);
     // Undo that T3 refuses touches nothing in the vault.
     let ok = FakeT3::default();
-    let done = apply(&ok, &root, &project(), &offer, &[], "2026-12-01").unwrap();
-    assert!(undo(&t3, &root, &done).is_err());
+    let done = apply(
+        &ok,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
+    assert!(undo(&t3, &root, &done, &trash_in(bin.path())).is_err());
     assert!(root.join("state/dev/harbor-tools/@index.md").exists());
 }
 
@@ -326,73 +428,48 @@ fn t3_on_another_host_tracks_its_own_copy_of_the_vault() {
     );
 }
 
-/// Finding 1 of the #3402 review: a folder Sync makes on the way while the
-/// project folder is created belongs to Sync. Neither a T3 refusal nor Undo
-/// removes it.
+/// Finding 1 of the first #3402 review: a folder on the way that Sync made
+/// belongs to Sync. Neither a T3 refusal nor Undo takes any parent back.
 #[test]
-fn a_parent_another_writer_made_meanwhile_is_not_taken_back() {
+fn parents_stay_after_undo_and_after_a_t3_refusal() {
     let (_dir, root) = vault();
+    let bin = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.join("state")).unwrap();
     let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
     assert_eq!(offer.target, Target::New);
-
-    let sync = root.join("state/dev");
-    hooks::set(&hooks::BEFORE_FOLDERS, move || {
-        std::fs::create_dir(sync).unwrap()
-    });
+    // Sync makes `state/dev` after the offer was shown.
+    std::fs::create_dir(root.join("state/dev")).unwrap();
     let t3 = FakeT3::default();
-    let done = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap();
-    let undone = undo(&t3, &root, &done).unwrap();
-    assert!(undone.kept.is_empty(), "{:?}", undone.kept);
+    let done = apply(
+        &t3,
+        &root,
+        &project(),
+        &offer,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path()),
+    )
+    .unwrap();
+    let undone = undo(&t3, &root, &done, &trash_in(bin.path())).unwrap();
+    assert!(undone.kept.is_none(), "{:?}", undone.kept);
     assert!(!root.join("state/dev/harbor-tools").exists());
     assert!(root.join("state/dev").is_dir(), "Sync's folder stays");
-    let made: Vec<_> = done
-        .created
-        .as_ref()
-        .unwrap()
-        .items
-        .iter()
-        .map(|item| item.relative.clone())
-        .collect();
-    assert_eq!(
-        made,
-        ["state/dev/harbor-tools", "state/dev/harbor-tools/@index.md"]
-    );
 
-    // The same on a T3 refusal.
-    let sync = root.join("state/music");
-    hooks::set(&hooks::BEFORE_FOLDERS, move || {
-        std::fs::create_dir(sync).unwrap()
-    });
     let music = super::offer(&root, "Harbor Tools", Kind::Code, Some("music")).unwrap();
     let refusing = FakeT3 {
         refuse: true,
         ..Default::default()
     };
-    assert!(apply(&refusing, &root, &project(), &music, &[], "2026-12-01").is_err());
+    assert!(apply(
+        &refusing,
+        &root,
+        &project(),
+        &music,
+        &[],
+        "2026-12-01",
+        &trash_in(bin.path())
+    )
+    .is_err());
     assert!(!root.join("state/music/harbor-tools").exists());
-    assert!(root.join("state/music").is_dir(), "Sync's folder stays");
-}
-
-/// Finding 1, second half: a folder swapped in for the new project folder
-/// after its exclusive create receives no notes and is not removed.
-#[test]
-fn a_folder_swapped_in_after_the_create_gets_no_notes() {
-    let (_dir, root) = vault();
-    let offer = offer(&root, "Harbor Tools", Kind::Code, None).unwrap();
-    let dev = root.join("state/dev");
-    hooks::set(&hooks::AFTER_FOLDERS, move || {
-        std::fs::rename(dev.join("harbor-tools"), dev.join("ours")).unwrap();
-        std::fs::create_dir(dev.join("harbor-tools")).unwrap();
-    });
-    let t3 = FakeT3::default();
-    let error = apply(&t3, &root, &project(), &offer, &[], "2026-12-01").unwrap_err();
-    assert!(t3.calls.lock().unwrap().is_empty(), "T3 was not asked");
-    let swapped = root.join("state/dev/harbor-tools");
-    assert!(swapped.is_dir(), "{error:#}");
-    assert_eq!(
-        std::fs::read_dir(&swapped).unwrap().count(),
-        0,
-        "nothing was written into the other writer's folder: {error:#}"
-    );
+    assert!(root.join("state/music").is_dir(), "an empty parent stays");
 }

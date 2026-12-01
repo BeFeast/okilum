@@ -273,7 +273,7 @@ impl Directory {
         )
     }
     /// The writer-authority identity of this pinned folder, from its handle.
-    pub fn folder_identity(&self) -> Result<okilum_write_authority::FolderIdentity> {
+    pub(crate) fn folder_identity(&self) -> Result<okilum_write_authority::FolderIdentity> {
         okilum_write_authority::FolderIdentity::from_file(
             self._ancestors.last().context("Missing pinned directory")?,
         )
@@ -399,11 +399,13 @@ impl Directory {
     fn prepared(&self, bytes: &[u8], security_source: Option<&File>) -> Result<PathBuf> {
         self.prepared_tracked(bytes, security_source, |_, _| Ok(()))
     }
+    /// `created` sees the prepared file's own creation handle (`CREATE_NEW`)
+    /// before any byte is written.
     fn prepared_tracked(
         &self,
         bytes: &[u8],
         security_source: Option<&File>,
-        mut created: impl FnMut(&Path, Identity) -> Result<()>,
+        mut created: impl FnMut(&Path, &File) -> Result<()>,
     ) -> Result<PathBuf> {
         let path = self
             .path
@@ -460,7 +462,7 @@ impl Directory {
             return Err(std::io::Error::last_os_error()).context("Prepare save file");
         }
         let mut file = unsafe { File::from_raw_handle(raw) };
-        created(&path, identity(&information(&file)?))?;
+        created(&path, &file)?;
         if owner_fallback {
             // Creation can grant the creator a handle even when OWNER RIGHTS
             // ACEs deny a later open under the new owner. Exercise effective
@@ -503,25 +505,22 @@ impl Directory {
         self.create_preserving(name, bytes, None)
     }
     /// Like [`Self::create`], and return the identity of the file this call
-    /// published, read from the prepared file before its no-replace
-    /// publication (a rename keeps the file ID and creation time). `None`
-    /// when it cannot be read; the file is still published.
-    pub fn create_identified(
+    /// published (#3400), read from the handle that created the prepared file
+    /// (`CREATE_NEW`), never from a path opened again later. A rename keeps
+    /// the file ID and creation time. `None` when it cannot be read.
+    pub(crate) fn create_identified(
         &self,
         name: &OsStr,
         bytes: &[u8],
     ) -> Result<Option<okilum_write_authority::FolderIdentity>> {
         let destination = self.child(name)?;
-        let prepared = self.prepared(bytes, None)?;
-        let identity = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&prepared)
-            .map_err(anyhow::Error::from)
-            .and_then(|file| okilum_write_authority::FolderIdentity::from_file(&file))
-            .ok();
+        let mut receipt = None;
+        let prepared = self.prepared_tracked(bytes, None, |_, file| {
+            receipt = okilum_write_authority::FolderIdentity::from_file(file).ok();
+            Ok(())
+        })?;
         move_no_replace(&prepared, &destination).context("Publish new file without overwrite")?;
-        Ok(identity)
+        Ok(receipt)
     }
     /// First Sync can retain a displaced inode under an ignored recovery name
     /// and publish into the now-absent canonical name with that original DACL
@@ -589,7 +588,7 @@ impl Directory {
         name: &OsStr,
         expected: &[u8],
         proposed: &[u8],
-        created: impl FnMut(&Path, Identity) -> Result<()>,
+        mut created: impl FnMut(&Path, Identity) -> Result<()>,
     ) -> Result<Option<PreparedReplacement<'_>>> {
         let path = self.child(name)?;
         let (guard, bytes, info) = read_file(&path)?;
@@ -600,7 +599,9 @@ impl Directory {
             info.dwFileAttributes & FILE_ATTRIBUTE_READONLY == 0,
             "The note is not writable; your draft must remain protected"
         );
-        let prepared = self.prepared_tracked(proposed, Some(&guard), created)?;
+        let prepared = self.prepared_tracked(proposed, Some(&guard), |path, file| {
+            created(path, identity(&information(file)?))
+        })?;
         let backup = self
             .path
             .join(format!(".okilum-save-{}.previous", uuid::Uuid::new_v4()));
@@ -1071,40 +1072,6 @@ pub fn checked_identity(path: &Path) -> Result<Identity> {
 /// Undo only an untouched creation, through the checked DELETE handle itself.
 /// No path-based unlink can delete a racing replacement. A nonempty folder is refused.
 pub fn undo_created(path: &Path, expected: Identity, source: Option<&[u8]>) -> Result<()> {
-    undo_created_checked(path, source, |_, info| {
-        ensure!(
-            identity(info) == expected,
-            "This item was replaced; it was kept"
-        );
-        Ok(())
-    })
-}
-
-/// [`undo_created`] for a creation receipt (#3400): the writer-authority
-/// identity (volume, full file ID, creation time) read from the DELETE handle
-/// must equal the one recorded from the prepared object.
-pub fn undo_created_receipt(
-    path: &Path,
-    expected: &okilum_write_authority::FolderIdentity,
-    source: Option<&[u8]>,
-) -> Result<()> {
-    undo_created_checked(path, source, |guard, _| {
-        ensure!(
-            okilum_write_authority::FolderIdentity::from_file(guard)
-                .ok()
-                .as_ref()
-                == Some(expected),
-            "This item was replaced; it was kept"
-        );
-        Ok(())
-    })
-}
-
-fn undo_created_checked(
-    path: &Path,
-    source: Option<&[u8]>,
-    same: impl FnOnce(&File, &Information) -> Result<()>,
-) -> Result<()> {
     // Fence the primitive itself: both creation Undo and startup history cleanup
     // reach this native unlink. Nested save cleanup inherits its writer lease.
     let _admission = okilum_write_authority::operation_for_path(path)?;
@@ -1132,7 +1099,10 @@ fn undo_created_checked(
     })?;
     let info = information(&guard)?;
     plain(&info, directory, &guard)?;
-    same(&guard, &info)?;
+    ensure!(
+        identity(&info) == expected,
+        "This item was replaced; it was kept"
+    );
     if let Some(source) = source {
         let mut bytes = Vec::new();
         guard.read_to_end(&mut bytes)?;

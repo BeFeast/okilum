@@ -100,6 +100,13 @@ fn scope(fd: rustix::fd::BorrowedFd<'_>) -> Result<Scope> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The window of the directory fallback: after the absence check, before
+    /// the plain rename (#3400 regression tests).
+    pub(crate) static BEFORE_COMPAT_DIRECTORY_RENAME: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
 thread_local! { static FLAG_ERROR: std::cell::Cell<Option<Errno>> = const { std::cell::Cell::new(None) }; }
 #[cfg(test)]
 pub(crate) fn inject<T>(error: Errno, body: impl FnOnce() -> T) -> T {
@@ -224,6 +231,12 @@ pub fn no_replace_compatible(
             Err(Errno::NOENT) => {}
             Err(e) => return Err(e),
         }
+        #[cfg(test)]
+        BEFORE_COMPAT_DIRECTORY_RENAME.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook();
+            }
+        });
         // Network-only compatibility: an external empty directory can appear
         // between the check and rename. Never recursively remove a destination.
         return rustix::fs::renameat(a, source, b, target);
