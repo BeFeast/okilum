@@ -874,6 +874,14 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
     pub fn commit_before(self, before: impl FnOnce()) -> Result<Replacement> {
+        self.commit_using(before, replace_files)
+    }
+
+    fn commit_using(
+        self,
+        before: impl FnOnce(),
+        publish: impl FnOnce(&Path, &Path, &Path) -> Result<()>,
+    ) -> Result<Replacement> {
         self.staging_guard()?;
         let Self {
             directory,
@@ -910,7 +918,7 @@ impl PreparedReplacement<'_> {
         // the lock ends here. The published bytes are checked again below
         // and a change in this gap is reversed.
         drop(staging);
-        replace_files(&path, &prepared, &backup)?;
+        publish(&path, &prepared, &backup)?;
         let (displaced_guard, displaced, displaced_info) = read_file(&backup)?;
         if displaced != expected || identity(&displaced_info) != identity(&info) {
             drop(displaced_guard);
@@ -1370,3 +1378,104 @@ pub fn checked_identity(path: &Path) -> Result<Identity> {
 
 #[allow(dead_code)]
 type _UnusedOsString = OsString;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn windows_restores_original_after_staging_substitution_at_replace() {
+        for late_edit in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = Directory::open(temp.path()).unwrap();
+            let name = OsStr::new("note.md");
+            let note = directory.child(name).unwrap();
+            fs::write(&note, b"original").unwrap();
+            let plan = directory
+                .prepare_replace(name, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.read_staged().unwrap(), b"verified");
+            let boundary_bytes = if late_edit {
+                b"late edit"
+            } else {
+                b"wrong one"
+            };
+            let outcome = plan
+                .commit_using(
+                    || {},
+                    |note, stage, backup| {
+                        if late_edit {
+                            replace_files(note, stage, backup)?;
+                            let edit = note.with_extension("edit");
+                            fs::write(&edit, boundary_bytes)?;
+                            fs::rename(edit, note)?;
+                        } else {
+                            fs::rename(stage, stage.with_extension("verified"))?;
+                            fs::write(stage, boundary_bytes)?;
+                            replace_files(note, stage, backup)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(matches!(outcome, Replacement::Conflict));
+            assert_eq!(fs::read(&note).unwrap(), b"original");
+            assert!(fs::read_dir(temp.path()).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.extension().is_some_and(|ext| ext == "raced")
+                    && fs::read(path).unwrap() == boundary_bytes
+            }));
+        }
+    }
+
+    #[test]
+    fn windows_recovers_partial_replace_without_overwriting_a_concurrent_file() {
+        use windows_sys::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
+
+        for occupied in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = Directory::open(temp.path()).unwrap();
+            let name = OsStr::new("note.md");
+            let note = directory.child(name).unwrap();
+            fs::write(&note, b"original").unwrap();
+            let plan = directory
+                .prepare_replace(name, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            let staged = plan.prepared_path().to_owned();
+            let preimage = plan.preimage_path().to_owned();
+            let error = plan
+                .commit_using(
+                    || {},
+                    |note, _, backup| {
+                        move_no_replace(note, backup)?;
+                        if occupied {
+                            fs::write(note, b"concurrent")?;
+                        }
+                        Err(std::io::Error::from_raw_os_error(
+                            ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32,
+                        )
+                        .into())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32),
+            );
+            assert_eq!(fs::read(&staged).unwrap(), b"verified");
+            if occupied {
+                assert_eq!(fs::read(&note).unwrap(), b"concurrent");
+                assert_eq!(fs::read(&preimage).unwrap(), b"original");
+                assert!(format!("{error:#}").contains(&preimage.display().to_string()));
+            } else {
+                assert_eq!(fs::read(&note).unwrap(), b"original");
+                assert!(!preimage.exists());
+            }
+        }
+    }
+}

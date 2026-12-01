@@ -194,6 +194,29 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static BEFORE_PUBLICATION_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn after_exchange() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_EXCHANGE.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
+fn sync_publication(directory: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_PUBLICATION_SYNC.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    directory.sync_all()
+}
+
 fn before_rename() {
     #[cfg(test)]
     if let Some(hook) = BEFORE_RENAME.with(|hook| hook.borrow_mut().take()) {
@@ -415,7 +438,8 @@ impl PreparedReplacement<'_> {
             RenameFlags::EXCHANGE,
         ) {
             Ok(()) => {
-                directory.sync_all()?;
+                after_exchange();
+                sync_publication(directory)?;
                 let displaced = open_regular_at(directory, old_name)
                     .and_then(|mut file| {
                         file.sync_all()?;
@@ -610,6 +634,105 @@ mod tests {
         BEFORE_RENAME.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || fs::write(path, b"changed").unwrap()));
         });
+    }
+
+    #[test]
+    fn create_rejects_a_substituted_staging_entry_at_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let plan = directory.prepare_create(&parent, b"verified").unwrap();
+        assert_eq!(plan.read_staged().unwrap(), b"verified");
+        let staged = plan.staged_path().to_owned();
+        let renamed = parent.join("verified-stage");
+        BEFORE_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&staged, renamed).unwrap();
+                fs::write(staged, b"substituted").unwrap();
+            }));
+        });
+        let Err(PublishCreateError::Other(error)) = plan.publish_no_replace(OsStr::new("out"))
+        else {
+            panic!("a substituted staging entry must fail");
+        };
+        assert!(error.is::<StagingChanged>(), "{error:#}");
+        assert!(!parent.join("out").exists());
+    }
+
+    #[test]
+    fn replace_has_the_current_source_mode_at_first_visibility() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let note = parent.join("note");
+        fs::write(&note, b"original").unwrap();
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o644)).unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let identity = directory.regular_file_identity(OsStr::new("note")).unwrap();
+        let plan = directory
+            .prepare_replace(
+                &parent,
+                OsStr::new("note"),
+                identity,
+                b"original",
+                b"verified",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.read_staged().unwrap(), b"verified");
+        let visible = note.clone();
+        AFTER_EXCHANGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(fs::read(&visible).unwrap(), b"verified");
+                assert_eq!(fs::metadata(&visible).unwrap().mode() & 0o777, 0o600);
+            }));
+        });
+        assert!(matches!(
+            plan.commit_before(|| {
+                fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+            })
+            .unwrap(),
+            Replacement::Saved { .. }
+        ));
+        assert!(AFTER_EXCHANGE.with(|hook| hook.borrow().is_none()));
+    }
+
+    #[test]
+    fn replace_reverses_a_failed_exchange_before_directory_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let note = parent.join("note");
+        fs::write(&note, b"original").unwrap();
+        let directory = Directory::open(&parent).unwrap();
+        let identity = directory.regular_file_identity(OsStr::new("note")).unwrap();
+        let plan = directory
+            .prepare_replace(
+                &parent,
+                OsStr::new("note"),
+                identity,
+                b"original",
+                b"verified",
+            )
+            .unwrap()
+            .unwrap();
+        let staged = plan.prepared_path().to_owned();
+        change_staged_before_rename(staged);
+        let visible = note.clone();
+        BEFORE_PUBLICATION_SYNC.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(
+                    fs::read(visible).unwrap(),
+                    b"original",
+                    "interruption at directory sync must leave the original at its name"
+                );
+            }));
+        });
+        let error = plan.commit().unwrap_err();
+        assert!(error.is::<StagingChanged>(), "{error:#}");
+        // A pre-publication refusal has no directory sync to interrupt.
+        BEFORE_PUBLICATION_SYNC.with(|hook| hook.borrow_mut().take());
+        assert_eq!(fs::read(note).unwrap(), b"original");
     }
 
     /// A write that lands after the last pre-publication check is caught on
