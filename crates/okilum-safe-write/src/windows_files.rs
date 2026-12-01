@@ -113,6 +113,10 @@ fn metadata(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     );
     Ok(info)
 }
+fn creation_time(info: &BY_HANDLE_FILE_INFORMATION) -> u64 {
+    (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime)
+}
 pub fn information(file: &File) -> Result<Information> {
     Ok(Information {
         metadata: metadata(file)?,
@@ -934,6 +938,7 @@ impl PreparedReplacement<'_> {
         // ReplaceFileW opens the replacement without sharing reads (CI,
         // 2026-12-01: ERROR_SHARING_VIOLATION while this lock was held), so
         // the lock ends here. Check the result before acknowledging the save.
+        let staging_created = creation_time(&metadata(&staging)?);
         drop(staging);
         if let Err(error) = publish(&path, &prepared, &backup) {
             return Err(recover_partial_replace(
@@ -990,9 +995,13 @@ impl PreparedReplacement<'_> {
         };
         let committed_identity = identity(&committed_info);
         let substituted = committed_identity != prepared_identity;
-        // A later rename-over can remove the prepared file. A linked staging
-        // file outside the public name is required as evidence of substitution.
-        if substituted && !directory.staging_survives(prepared_identity) {
+        // A later writer can remove our publication or move it aside. A
+        // surviving stage still has its own creation time. If ReplaceFileW
+        // published it, it would have inherited the displaced creation time.
+        if substituted
+            && (staging_created == creation_time(&displaced_info)
+                || !directory.staging_survives(prepared_identity, staging_created))
+        {
             return Ok(Replacement::ConflictWithBackup { preimage: backup });
         }
         let verify = || -> Result<_> {
@@ -1035,7 +1044,7 @@ impl PreparedReplacement<'_> {
 }
 
 impl Directory {
-    fn staging_survives(&self, identity: Identity) -> bool {
+    fn staging_survives(&self, identity: Identity, created: u64) -> bool {
         let Identity::Full { file, .. } = identity else {
             return false;
         };
@@ -1086,6 +1095,7 @@ impl Directory {
             && !standard.DeletePending
             && standard.NumberOfLinks > 0
             && file_identity(&file).is_ok_and(|actual| actual == identity)
+            && metadata(&file).is_ok_and(|info| creation_time(&info) == created)
     }
 }
 
@@ -1581,8 +1591,8 @@ pub enum Replacement {
     ConflictAfterRestore {
         recovery: PathBuf,
     },
-    /// The source was restored after a staging-name substitution. The file
-    /// displaced by the reversal is outside the caller's draft history.
+    /// The source was restored and the file displaced by the reversal may
+    /// contain bytes outside the caller's draft history.
     ForeignFileRecovered {
         recovery: PathBuf,
     },
@@ -1640,15 +1650,22 @@ type _UnusedOsString = OsString;
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::windows::fs::FileTimesExt;
 
     #[test]
     fn windows_restores_original_after_staging_substitution_at_replace() {
-        for late_edit in [false, true] {
+        for (late_edit, keep_published) in [(false, false), (true, false), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let directory = Directory::open(temp.path()).unwrap();
             let name = OsStr::new("note.md");
             let note = directory.child(name).unwrap();
             fs::write(&note, b"original").unwrap();
+            File::options()
+                .write(true)
+                .open(&note)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH))
+                .unwrap();
             let plan = directory
                 .prepare_replace(name, b"original", b"verified")
                 .unwrap()
@@ -1666,6 +1683,9 @@ mod tests {
                     |note, stage, backup| {
                         if late_edit {
                             replace_files(note, stage, backup)?;
+                            if keep_published {
+                                fs::rename(note, note.with_extension("published"))?;
+                            }
                             let edit = note.with_extension("edit");
                             fs::write(&edit, boundary_bytes)?;
                             fs::rename(edit, note)?;
