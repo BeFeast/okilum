@@ -77,12 +77,14 @@ pub(crate) mod reader_diagnostics {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) mod reader_fonts {
     pub(crate) fn code(cx: &gpui::App) -> gpui::SharedString {
         crate::hooks::code_font(cx)
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) mod reader_toast {
     pub(crate) fn error(message: impl Into<String>, window: &mut gpui::Window, cx: &mut gpui::App) {
         crate::hooks::toast_error(message, window, cx);
@@ -119,14 +121,14 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
 /// in the app.
 #[allow(unused_imports)]
 pub(crate) mod prelude {
-    #[cfg(target_os = "linux")]
-    pub(crate) use crate::reader_sync_conflicts;
     #[cfg(test)]
     pub(crate) use crate::test_init;
     pub(crate) use crate::{
-        brand, reader_confirm, reader_diagnostics, reader_features, reader_fonts, reader_history,
-        reader_settings, reader_sync_help, reader_toast, reader_ui_state,
+        brand, reader_confirm, reader_diagnostics, reader_features, reader_history,
+        reader_settings, reader_sync_help, reader_ui_state,
     };
+    #[cfg(target_os = "linux")]
+    pub(crate) use crate::{reader_fonts, reader_sync_conflicts, reader_toast};
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) use crate::{reader_settings_sync, reader_sync_merge};
     pub(crate) use gpui::prelude::FluentBuilder as _;

@@ -59,7 +59,6 @@ pub(crate) mod native {
 mod native_tests {
     use super::native;
     use ::core::prelude::v1::test;
-    use okilum_shell_viewers::hooks::ThumbnailRequest as _;
     use std::path::Path;
     use std::time::Duration;
 
