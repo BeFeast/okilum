@@ -1184,11 +1184,7 @@ impl Searcher {
         // Field scopes, ranges, quotes, boosts, wildcards and unary/boolean
         // operators are syntax. Interior hyphens/apostrophes are ordinary text
         // and use the same tokenizer as their indexed source.
-        let syntax = query.chars().any(|c| "\"():[]{}^~*\\".contains(c))
-            || query
-                .split_whitespace()
-                .any(|word| word.starts_with(['-', '+']) || matches!(word, "AND" | "OR" | "NOT"));
-        if syntax {
+        if query_syntax(query) {
             return parsed;
         }
         let mut analyzer = analyzer::analyzer();
@@ -1266,16 +1262,27 @@ impl Searcher {
         // a cached one would need reload plumbing for no measured gain yet.
         let reader = self.committed_reader()?;
         let searcher = reader.searcher();
+        // Recency applies to plain text queries only (#3350): their score is
+        // lexical alone. Syntax (`*`, field scopes, date ranges, a bare date
+        // widened into a range) keeps the engine's scoring unchanged.
+        let plain_text = !query_syntax(query) && widened == query;
         let scoped = |query: Box<dyn Query>| -> Box<dyn Query> {
             if let Some(paths) = paths {
-                let filter = tantivy::query::TermSetQuery::new(
+                let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
                     paths
                         .iter()
                         .map(|p| tantivy::Term::from_field_text(self.f.path_id, p)),
-                );
+                ));
+                // For plain text the path filter is membership only, so the
+                // recency factor scales relevance and never a constant.
+                let filter = if plain_text {
+                    Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
+                } else {
+                    filter
+                };
                 Box::new(tantivy::query::BooleanQuery::new(vec![
                     (tantivy::query::Occur::Must, query),
-                    (tantivy::query::Occur::Must, Box::new(filter)),
+                    (tantivy::query::Occur::Must, filter),
                 ]))
             } else {
                 query
@@ -1283,14 +1290,33 @@ impl Searcher {
         };
         let ranked = self.with_phrase_preference(parsed.box_clone(), query);
         let filtered = scoped(ranked);
-        let mut top = searcher.search(&filtered, &TopDocs::with_limit(limit).order_by_score())?;
+        // Recency is part of the score before the top-N cut, read from the
+        // `date` fast field (frontmatter date/created/updated): no document
+        // reads, and undated notes keep their engine score (#3350).
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let collector = || {
+            TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
+                let dates = segment.fast_fields().date("date").ok();
+                move |doc: tantivy::DocId, score: tantivy::Score| {
+                    let age_days = dates
+                        .as_ref()
+                        .and_then(|column| column.first(doc))
+                        .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
+                    if plain_text {
+                        score * recency_factor(age_days)
+                    } else {
+                        score
+                    }
+                }
+            })
+        };
+        let mut top = searcher.search(&filtered, &collector())?;
         if top.is_empty() {
             // Nothing exact: allow one typo. The exact query is still what the
             // snippet generator highlights against, so a fuzzy hit shows the
             // word as written in the note rather than nothing at all.
             if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = searcher
-                    .search(&scoped(fuzzy), &TopDocs::with_limit(limit).order_by_score())?;
+                top = searcher.search(&scoped(fuzzy), &collector())?;
             }
         }
         let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
@@ -1346,7 +1372,52 @@ impl Searcher {
                 display_snippet,
             });
         }
+        // Exact score ties only: undated notes keep their place, dated ones
+        // list newest first (#3350). Stable, so everything else keeps the
+        // engine order.
+        hits.sort_by(|a, b| {
+            b.score.total_cmp(&a.score).then_with(|| {
+                crate::quick_open::name_date(&a.path)
+                    .map(std::cmp::Reverse)
+                    .cmp(&crate::quick_open::name_date(&b.path).map(std::cmp::Reverse))
+            })
+        });
         Ok(hits)
+    }
+}
+
+/// Largest share a fresh date adds to a note's score (#3350): enough to lift
+/// a note written today above older notes of comparable relevance (a length
+/// normalisation difference), never above a clearly better match.
+const RECENCY_BOOST: f32 = 0.15;
+/// Days over which the boost fades linearly to nothing.
+const RECENCY_DAYS: f32 = 30.0;
+
+/// Field scopes, ranges, quotes (double or single), boosts, wildcards and
+/// unary/boolean operators are syntax. Interior hyphens/apostrophes are ordinary text and
+/// use the same tokenizer as their indexed source.
+fn query_syntax(query: &str) -> bool {
+    query.chars().any(|c| "\"():[]{}^~*\\".contains(c))
+        || query.split_whitespace().any(|word| {
+            word.starts_with(['-', '+'])
+                // The parser quotes a phrase with single quotes as well; an
+                // apostrophe inside a word (O'Brien) stays ordinary text.
+                || word.starts_with('\'')
+                || word.ends_with('\'')
+                || matches!(word, "AND" | "OR" | "NOT")
+        })
+}
+
+/// Score multiplier for a note whose frontmatter date is `age_days` old.
+/// Undated notes, old notes and unreadable dates keep their score.
+fn recency_factor(age_days: Option<f32>) -> f32 {
+    match age_days {
+        // A date up to a day ahead is today in another time zone; a date
+        // further ahead is a plan or a typo, not a fresh note.
+        Some(age) if age.is_finite() && age >= -1.0 => {
+            1.0 + RECENCY_BOOST * (1.0 - age.max(0.0) / RECENCY_DAYS).clamp(0.0, 1.0)
+        }
+        _ => 1.0,
     }
 }
 
@@ -1670,3 +1741,154 @@ mod date_query_tests {
 #[cfg(test)]
 #[path = "search_lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod recency_tests {
+    use super::*;
+
+    /// #3350: among exactly tied hits, an undated note keeps its place and
+    /// dated notes list newest first.
+    #[test]
+    fn exact_ties_keep_undated_first_and_list_dated_newest_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [
+            "reports/2026-09-09-older.md",
+            "reports/summary.md",
+            "reports/2026-11-28-newer.md",
+        ];
+        let documents: Vec<_> = paths
+            .iter()
+            .map(|path| SearchDocument {
+                path: (*path).into(),
+                title: "Report".into(),
+                text: "zephyr coverage plan".into(),
+            })
+            .collect();
+        let engine = Searcher::build_documents(&documents, dir.path())?;
+        let hits = engine.search("zephyr", 3)?;
+        assert!(
+            hits.windows(2).all(|pair| pair[0].score == pair[1].score),
+            "positive control: identical documents tie: {hits:?}"
+        );
+        let order: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "reports/summary.md",
+                "reports/2026-11-28-newer.md",
+                "reports/2026-09-09-older.md"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recency_factor_fades_and_never_penalises() {
+        assert_eq!(recency_factor(None), 1.0);
+        assert_eq!(recency_factor(Some(f32::NAN)), 1.0);
+        assert!((recency_factor(Some(0.0)) - 1.15).abs() < 1e-6);
+        assert!((recency_factor(Some(-0.5)) - 1.15).abs() < 1e-6);
+        assert_eq!(
+            recency_factor(Some(-3.0)),
+            1.0,
+            "a date days ahead is no boost"
+        );
+        assert!((recency_factor(Some(15.0)) - 1.075).abs() < 1e-6);
+        assert_eq!(recency_factor(Some(30.0)), 1.0);
+        assert_eq!(recency_factor(Some(400.0)), 1.0);
+    }
+
+    /// #3350: a note dated yesterday lists above an older note of comparable
+    /// relevance that the engine scores slightly higher, before the cut;
+    /// a clearly better match stays first.
+    #[test]
+    fn a_fresh_note_rises_above_comparable_older_ones_before_the_cut() -> Result<()> {
+        let now = time::OffsetDateTime::now_utc();
+        let day = |days_ago: i64| (now - time::Duration::days(days_ago)).date().to_string();
+        let (recent, old) = (day(1), day(80));
+        let note = |date: &str, text: &str| format!("---\ncreated: {date}\n---\n{text}\n");
+        let dir = tempfile::tempdir()?;
+        let older = "reports/2026-09-09-older.md";
+        let fresh = "reports/2026-11-28-fresh.md";
+        let best = "reports/best.md";
+        let documents = [
+            (older, note(&old, "zephyr coverage plan for the month")),
+            (
+                fresh,
+                note(&recent, "zephyr coverage plan for the month ahead now"),
+            ),
+            (best, "zephyr zephyr zephyr zephyr".to_string()),
+        ]
+        .map(|(path, text)| SearchDocument {
+            path: path.into(),
+            title: "Report".into(),
+            text,
+        });
+        let engine = Searcher::build_documents(&documents, dir.path())?;
+        let hits = engine.search("zephyr", 3)?;
+        let order: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(order, [best, fresh, older], "{hits:?}");
+        // The cut happens after the boost: one row is the fresh note's.
+        assert_eq!(engine.search("zephyr", 2)?[1].path, fresh);
+        // Search contents always passes the inventory: the path filter must
+        // not lend the boost a constant to scale, so a clearly better match
+        // (over twice the lexical score) keeps the first row.
+        let all = [older, fresh, best].map(String::from);
+        let scoped: Vec<_> = engine
+            .search_in_paths("zephyr", 3, &all)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(scoped, [best, fresh, older]);
+        assert_eq!(engine.search_in_paths("zephyr", 1, &all)?[0].path, best);
+        // Syntax keeps the engine's scoring: no recency for a text query with
+        // a date range (its constant clause would be scaled too) ...
+        let range = format!(
+            "zephyr date:[{}T00:00:00Z TO {}T00:00:00Z]",
+            day(400),
+            day(-2)
+        );
+        let ranged: Vec<_> = engine
+            .search_in_paths(&range, 3, &all)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(ranged, [older, fresh], "{range}");
+        // A quoted word is syntax in either quote style: no recency, and both
+        // spellings rank alike.
+        let quoted = |q: &str| -> Result<Vec<String>> {
+            Ok(engine
+                .search_in_paths(q, 3, &all)?
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect())
+        };
+        assert_eq!(quoted("'zephyr'")?, quoted("\"zephyr\"")?);
+        assert_eq!(quoted("'zephyr'")?, [best, older, fresh]);
+        assert!(!query_syntax("o'brien zephyr") && query_syntax("'zephyr plan'"));
+        // ... and a match-all query keeps a positive score for every note.
+        let everything = engine.search_in_paths("*", 3, &all)?;
+        assert_eq!(everything.len(), 3);
+        assert!(
+            everything.iter().all(|hit| hit.score > 0.0),
+            "{everything:?}"
+        );
+        // Positive control: without the date the shorter note wins.
+        let dir = tempfile::tempdir()?;
+        let undated = documents
+            .iter()
+            .map(|document| SearchDocument {
+                text: document.text.replace(&recent, "x").replace(&old, "x"),
+                ..document.clone()
+            })
+            .collect::<Vec<_>>();
+        let engine = Searcher::build_documents(&undated, dir.path())?;
+        let order: Vec<_> = engine
+            .search("zephyr", 3)?
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(order, [best, older, fresh]);
+        Ok(())
+    }
+}

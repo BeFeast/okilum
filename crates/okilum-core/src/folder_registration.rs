@@ -1,12 +1,12 @@
 //! Explorer folder verbs owned exclusively by the installed application's hooks.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-const KEYS: [&str; 2] = [
+pub const VAULT_VERB_KEYS: [&str; 2] = [
     "HKCU\\Software\\Classes\\Directory\\shell\\BeFeast.Okilum.OpenVault",
     "HKCU\\Software\\Classes\\Directory\\Background\\shell\\BeFeast.Okilum.OpenVault",
 ];
 
-const SINGLE_FILE_KEY: &str =
+pub const SINGLE_FILE_KEY: &str =
     "HKCU\\Software\\Classes\\SystemFileAssociations\\.md\\shell\\BeFeast.Okilum.OpenSingleFile";
 
 pub(crate) fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>> {
@@ -27,7 +27,7 @@ pub(crate) fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>>
         add(key.into(), &["/v", "MultiSelectModel"], "Single".into());
         add(format!("{key}\\command"), &["/ve"], command_line);
     };
-    for (key, selection) in KEYS.into_iter().zip(["%1", "%V"]) {
+    for (key, selection) in VAULT_VERB_KEYS.into_iter().zip(["%1", "%V"]) {
         // Append a path component, not a trailing backslash. This also quotes
         // drive/UNC roots correctly under Windows command-line parsing.
         push_verb(
@@ -45,7 +45,8 @@ pub(crate) fn install_commands(executable: &std::path::Path) -> Vec<Vec<String>>
 }
 
 fn uninstall_commands() -> Vec<Vec<String>> {
-    KEYS.into_iter()
+    VAULT_VERB_KEYS
+        .into_iter()
         .chain([SINGLE_FILE_KEY])
         .map(|key| vec!["delete".into(), key.into(), "/f".into()])
         .collect()

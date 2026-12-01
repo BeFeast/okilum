@@ -1185,7 +1185,11 @@ impl Admission {
     pub fn close(&self) {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(windows)]
+    pub fn try_close(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     pub fn reopen(&self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1209,7 +1213,7 @@ pub static ADMISSION: Admission = Admission::open();
 
 /// Uninstall only: the action lock regardless of admission, held across the
 /// helper's stop and the purge (#588).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn serial_actions() -> std::sync::MutexGuard<'static, ()> {
     ACTIONS
         .lock()

@@ -30,6 +30,8 @@ const NAMES_PLACEHOLDER: &str = "Go to note, project or file";
 /// Pins and projects past these counts stay in the title bar and the switcher.
 const PINNED_SHOWN: usize = 9;
 const PROJECTS_SHOWN: usize = 5;
+/// Rows one palette query returns, in both modes.
+const QUERY_LIMIT: usize = 100;
 
 pub(super) fn bind_palette_keys(cx: &mut App) {
     cx.bind_keys([
@@ -1086,7 +1088,7 @@ impl Reader {
                             &searcher,
                             eligible_paths(&vault).iter().map(String::as_str),
                             &query,
-                            100,
+                            QUERY_LIMIT,
                         )
                         .map(|rows| (rows, String::new()))
                         .map_err(|error| error.to_string()),
@@ -1141,7 +1143,7 @@ impl Reader {
                         &query,
                         &recent,
                         |path| vault.folders().project_contains(&first, path),
-                        100,
+                        QUERY_LIMIT,
                     )
                 };
                 let rows = found
@@ -1835,10 +1837,31 @@ impl Reader {
             } else {
                 "Esc Clear"
             };
-            if full_text {
-                format!("↑ ↓ Select · Enter Open · {escape}")
+            // The list scrolls without a scrollbar: say how many rows it holds,
+            // so a match below the fold is not taken for a missing note (#3350).
+            // Names mode counts file rows only, never commands or projects.
+            let (count, noun) = if full_text {
+                (self.quick_open.rows.len(), ("match", "matches"))
             } else {
-                format!("↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
+                let files = self
+                    .palette_items()
+                    .iter()
+                    .filter(|(_, item)| matches!(item, PaletteItem::File(_)))
+                    .count();
+                (files, ("file", "files"))
+            };
+            // The query cap, not the rows left after Pinned/Recent, says "+".
+            let capped = self.quick_open.rows.len() >= QUERY_LIMIT;
+            let count = match count {
+                0 => String::new(),
+                _ if capped => format!("{QUERY_LIMIT}+ {} · ", noun.1),
+                1 => format!("1 {} · ", noun.0),
+                n => format!("{n} {} · ", noun.1),
+            };
+            if full_text {
+                format!("{count}↑ ↓ Select · Enter Open · {escape}")
+            } else {
+                format!("{count}↑ ↓ Move · ↵ Open · Tab Next section · {escape}")
             }
         };
         div()

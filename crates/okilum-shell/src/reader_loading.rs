@@ -2135,6 +2135,10 @@ impl Reader {
             self.reconcile_deleted_source_in_background(window, cx);
             return;
         }
+        if self.is_generated_ai_digest() {
+            self.reconcile_document_source(None, window, cx);
+            return;
+        }
         // A deleted note stays on screen with its own notice (#1986).
         if self.track_deleted_note(sources, cx) {
             self.refresh_link_preparation(cx);
@@ -2267,9 +2271,13 @@ impl Reader {
                     // immutable bytes with equality checks and rendering. A
                     // graph-only publication must keep authored-link identity,
                     // document selection and history when source is unchanged.
-                    let (raw, encoding_damaged) = match raw {
-                        Some(raw) => (raw, vault.note_encoding_damaged(&target)),
-                        None => {
+                    let generated = (target == okilum_core::ai_digest::VIEW_PATH)
+                        .then(|| okilum_core::ai_digest::view_source(&vault.root))
+                        .flatten();
+                    let (raw, encoding_damaged) = match (raw, generated.as_ref()) {
+                        (_, Some(source)) => (Arc::<str>::from(source.as_str()), false),
+                        (Some(raw), None) => (raw, vault.note_encoding_damaged(&target)),
+                        (None, None) => {
                             anyhow::ensure!(
                                 vault.root.canonicalize()? == vault.root,
                                 "The opened folder has been redirected"
@@ -2298,6 +2306,7 @@ impl Reader {
                             .into()
                     };
                     document.encoding_damaged = encoding_damaged;
+                    document.built_in = generated.is_some();
                     if document.canonical_source == previous_canonical
                         && document.encoding_damaged == previous_damaged
                         && Some(document.source.as_str()) == previous_rendered.as_deref()

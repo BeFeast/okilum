@@ -1,5 +1,5 @@
 #!/bin/sh
-app=$1; pid=$2; state=$3
+id=$1; pid=$2; state=$3
 if [ $# -ge 3 ]; then shift 3; else set --; fi
 while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
 sleep 1
@@ -53,9 +53,6 @@ if [ -n "$notice" ]; then
     trap alert_late_drafts EXIT
 fi
 [ -z "$unresolved" ] || exit 0
-# Only a real Okilum bundle names what to clean: no bundle, no guess.
-case "$app" in *.app) ;; *) exit 0 ;; esac
-id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null) || exit 0
 case "$id" in com.befeast.okilum|com.befeast.okilum.*) ;; *) exit 0 ;; esac
 defaults delete "$id" >/dev/null 2>&1
 # The quit line written after the purge: only the log, and the folder only if
@@ -88,6 +85,4 @@ for target in "$lib/Preferences/$id.plist" "$lib/Saved Application State/$id.sav
     rm -rf "$target"
 done
 find "$lib/Logs/DiagnosticReports" -maxdepth 1 -iname 'okilum*' -exec rm -f {} + 2>/dev/null
-case "$app" in
-    *.app) mkdir -p "$HOME/.Trash" && mv "$app" "$HOME/.Trash/Okilum $(date +%Y-%m-%d\ %H.%M.%S).app" ;;
-esac
+exit 0
