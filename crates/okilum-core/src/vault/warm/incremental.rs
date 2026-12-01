@@ -1438,7 +1438,10 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("Case-only"));
-        std::fs::create_dir(state.vault.root.join("DIR")).unwrap();
+        let before_rename = state.vault.root.join("dir");
+        let intermediate = state.vault.root.join("dir-staging");
+        std::fs::rename(before_rename, &intermediate).unwrap();
+        std::fs::rename(intermediate, state.vault.root.join("DIR")).unwrap();
         let error = state
             .apply_with_reader(
                 &crate::Changes {

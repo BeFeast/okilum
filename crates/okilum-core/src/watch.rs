@@ -678,9 +678,25 @@ mod service_metadata_tests {
                 "fixture must become quiet"
             );
         }
-        // Control: another YAML file in the same folder stays silent.
+        // Windows may also report a parent directory event for the write.
+        // Neither that hint nor the file itself is a language-policy edit.
         std::fs::write(root.join("@Schema/other.yaml"), "x: 1\n").unwrap();
-        assert!(watcher.wait(Duration::from_secs(2)).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(changes) = watcher.wait(deadline.saturating_duration_since(Instant::now())) {
+            assert!(
+                !changes.language_policy
+                    && changes.changed.is_empty()
+                    && changes.removed.is_empty(),
+                "{changes:?}"
+            );
+            assert!(
+                changes.directories.iter().all(|path| path == "@Schema"),
+                "{changes:?}"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         // #2847: an `_Schema` copy is an ordinary file, not the policy.
         std::fs::write(root.join("_Schema/language.yaml"), "backlog: [x]\n").unwrap();
         let ordinary = watcher.wait(Duration::from_secs(5));
@@ -695,11 +711,27 @@ mod service_metadata_tests {
             "backlog:\n  - pattern: 'x'\n    good: y\n",
         )
         .unwrap();
-        let changes = watcher
-            .wait(Duration::from_secs(5))
-            .expect("a policy-only write must be delivered");
-        assert!(changes.language_policy, "{changes:?}");
-        assert!(changes.notes_empty() && changes.metadata.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let changes = loop {
+            let changes = watcher
+                .wait(deadline.saturating_duration_since(Instant::now()))
+                .expect("a policy-only write must be delivered");
+            if changes.language_policy {
+                break changes;
+            }
+            assert!(Instant::now() < deadline, "{changes:?}");
+        };
+        assert!(
+            changes.changed.is_empty()
+                && changes.removed.is_empty()
+                && !changes.rescan
+                && changes.metadata.is_empty(),
+            "{changes:?}"
+        );
+        assert!(
+            changes.directories.iter().all(|path| path == "@Schema"),
+            "{changes:?}"
+        );
         assert!(!changes.is_empty());
         assert!(is_language_policy(Path::new("@Schema/language.yaml")));
         assert!(!is_language_policy(Path::new("@Schema")));

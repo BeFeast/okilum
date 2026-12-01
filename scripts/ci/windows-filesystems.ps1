@@ -99,5 +99,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Owned ReFS VHDX detach failed' }
     }
     # All paths under this UUID directory were created by this invocation.
-    Remove-Item -LiteralPath $owned -Recurse -Force
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if (!(Test-Path -LiteralPath $owned)) { break }
+        try {
+            Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
+            break
+        } catch {
+            if (!(Test-Path -LiteralPath $owned)) { break }
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds (200 * $attempt)
+        }
+    }
 }

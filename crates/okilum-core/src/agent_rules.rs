@@ -954,7 +954,7 @@ mod tests {
             stack
                 .layers
                 .iter()
-                .map(|l| l.path.to_str().unwrap())
+                .map(|l| l.path.as_path())
                 .collect::<Vec<_>>(),
             [
                 "@AgentContract.md",
@@ -966,6 +966,7 @@ mod tests {
                 "Dev/App/AGENTS.md",
                 "Dev/App/CLAUDE.md"
             ]
+            .map(Path::new)
         );
         assert!(stack.layers[3].error.as_deref().unwrap().contains("cycle"));
         assert!(stack.layers[4].error.is_some());
@@ -1055,9 +1056,14 @@ mod claude_fallback_tests {
                 PathBuf::from("Dev/App/sub/CLAUDE.local.md"),
             ]
         );
+        let warnings = stack
+            .agents_fallback_warnings()
+            .into_iter()
+            .map(|(path, message)| (path, message.replace(std::path::MAIN_SEPARATOR, "/")))
+            .collect::<Vec<_>>();
         let line = |path: &str, text: &str| (PathBuf::from(path), text.to_owned());
         assert_eq!(
-            stack.agents_fallback_warnings(),
+            warnings,
             [
                 line(
                     "CLAUDE.md",
