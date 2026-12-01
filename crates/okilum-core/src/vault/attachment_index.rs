@@ -338,8 +338,7 @@ mod tests {
     #[test]
     fn inventory_mutations_rebuild_the_index_from_current_identities() {
         let mut vault = project(10);
-        vault.warm_attachment_index();
-        let stale = vault.attachment_index_identity();
+        let stale = vault.attachment_index();
         vault.set_attachment_identity("assets/new.png", true);
         assert!(
             !vault.attachment_index_ready(),
@@ -350,7 +349,7 @@ mod tests {
                 .rendered;
         let image = url::Url::from_file_path(vault.root.join("assets/new.png")).unwrap();
         assert!(rendered.contains(image.as_str()), "{rendered}");
-        assert_ne!(vault.attachment_index_identity(), stale);
+        assert!(!Arc::ptr_eq(&vault.attachment_index(), &stale));
 
         vault.set_attachment_identity("assets/new.png", false);
         let rendered =
