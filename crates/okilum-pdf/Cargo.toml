@@ -15,6 +15,9 @@ test-support = []
 fixture-matrix = ["test-support", "dep:hayro", "dep:jpeg-encoder", "dep:lopdf"]
 
 [dependencies]
+# Okilum's clipboard crate, already locked by okilum-shell-platform; `image-data`
+# adds image copy (#3376).
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libloading = "0.8"
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025"] }

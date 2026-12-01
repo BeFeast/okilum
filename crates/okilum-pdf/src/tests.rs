@@ -123,8 +123,14 @@ fn generates_and_opens_the_encrypted_matrix() {
         .iter()
         .all(|glyph| glyph.text.is_none()));
     assert_eq!(restricted.find_on_page(0, "sample", 10).len(), 1);
+    // Image extraction is copying: it honours the copy bit (#3376).
+    assert_eq!(
+        restricted.extract_images().err(),
+        Some(ExtractError::CopyNotAllowed)
+    );
     let unlocked = PdfDocument::open(read('b'), Some(&owner)).unwrap();
     assert!(unlocked.encryption().unwrap().permissions.copy);
+    assert!(unlocked.extract_images().is_ok());
     let glyphs = unlocked.glyphs(0).unwrap();
     let text: String = glyphs.iter().filter_map(|glyph| glyph.text).collect();
     assert!(text.contains("Okilum sample page 1"), "{text}");
