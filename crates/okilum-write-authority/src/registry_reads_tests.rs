@@ -605,38 +605,59 @@ fn registry_reads_keep_the_read_error_of_a_record() {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn registry_reads_reread_a_record_the_migration_rewrote() {
-    let _fresh = Fresh::new();
-    let temp = tempfile::tempdir().unwrap();
-    let account = temp.path().join("account");
-    let mut authorities = Vec::new();
-    for name in ["one", "two", "three"] {
-        let root = temp.path().join(name);
+    fn check(base: &Path, expect_upgrade: bool) {
+        let _fresh = Fresh::new();
+        let account = base.join("account");
+        let mut authorities = Vec::new();
+        for name in ["one", "two", "three"] {
+            let root = base.join(name);
+            fs::create_dir(&root).unwrap();
+            authorities.push(Authority::open_in(&account, &root).unwrap());
+        }
+        // Make "two" a schema 1 record as older builds wrote it.
+        let legacy = &authorities[1];
+        let mut binding = legacy.binding.clone();
+        binding.schema = 1;
+        for identity in [
+            &mut binding.root_identity,
+            &mut binding.directory,
+            &mut binding.admission,
+            &mut binding.writers,
+            &mut binding.owner,
+        ] {
+            identity.3 = None;
+        }
+        persist(&legacy.binding_path, &binding, false).unwrap();
+        // The migration scan rewrites it in the same lock hold as the registry
+        // scan, which must read the new file instead of using what the migration
+        // scan read before the rewrite.
+        counters();
+        let root = base.join("four");
         fs::create_dir(&root).unwrap();
-        authorities.push(Authority::open_in(&account, &root).unwrap());
+        Authority::open_in(&account, &root).unwrap();
+        assert_eq!(
+            read::<Binding>(&legacy.binding_path).unwrap().schema,
+            if expect_upgrade { 2 } else { 1 }
+        );
+        // Migration: reads all three records; registry scan: reuses "one" and
+        // "three", reads "two" again.
+        assert_eq!(counters(), [2, 4], "[reused, reads]");
     }
-    // Make "two" a schema 1 record as older builds wrote it.
-    let legacy = &authorities[1];
-    let mut binding = legacy.binding.clone();
-    binding.schema = 1;
-    for identity in [
-        &mut binding.root_identity,
-        &mut binding.directory,
-        &mut binding.admission,
-        &mut binding.writers,
-        &mut binding.owner,
-    ] {
-        identity.3 = None;
+
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        let probe = identity(temp.path()).unwrap();
+        let mut legacy_probe = probe.clone();
+        legacy_probe.3 = None;
+        if !legacy_probe.legacy_matches(&probe) {
+            // ReFS 128-bit file IDs intentionally refuse schema-1 auto-upgrade;
+            // verify both the ReFS refusal + reread and a real NTFS upgrade.
+            check(temp.path(), false);
+            let ntfs = tempfile::tempdir_in(std::env::var_os("LOCALAPPDATA").unwrap()).unwrap();
+            check(ntfs.path(), true);
+            return;
+        }
     }
-    persist(&legacy.binding_path, &binding, false).unwrap();
-    // The migration scan rewrites it in the same lock hold as the registry
-    // scan, which must read the new file instead of using what the migration
-    // scan read before the rewrite.
-    counters();
-    let root = temp.path().join("four");
-    fs::create_dir(&root).unwrap();
-    Authority::open_in(&account, &root).unwrap();
-    assert_eq!(read::<Binding>(&legacy.binding_path).unwrap().schema, 2);
-    // Migration: reads all three records; registry scan: reuses "one" and
-    // "three", reads "two" again.
-    assert_eq!(counters(), [2, 4], "[reused, reads]");
+    check(temp.path(), true);
 }

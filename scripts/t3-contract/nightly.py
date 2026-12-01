@@ -21,12 +21,11 @@ import urllib.request
 import uuid
 
 from compatibility import compare, load_baseline
+from probe import FLAGS as RUNTIME_PROOFS
 
 UPSTREAM = 'pingdotgg/t3code'
 MARKER = '<!-- okilum-t3-nightly-contract -->'
 ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_PROOFS = ('pair', 'environment_capabilities', 'subscribe_thread', 'resume_thread',
-                  'subscribe_shell', 'dispatch_command')
 # Descriptor flags the native client reads (crates/okilum-t3 stream/capabilities.rs).
 CONSUMED_CAPABILITIES = frozenset({'questionAttachments', 'attachmentUploads',
                                    'fileAttachments.maxUploadBytes'})
@@ -35,7 +34,8 @@ NATIVE_STAGES = frozenset({
     'preflight', 'descriptor', 'native_pair', 'environment_profile', 'scratch_identity', 'initial_subscribe',
     'initial_snapshot_decode_and_completion', 'resume_subscribe',
     'resume_decode_and_completion', 'shell_subscribe_and_completion',
-    'scratch_dispatch', 'dispatch_snapshot_verification',
+    'scratch_dispatch', 'dispatch_snapshot_verification', 'scratch_attachment_transfer',
+    'http_shell', 'history',
 })
 
 
@@ -318,7 +318,9 @@ def run(output):
         raise RuntimeError('Server contract probe runs only on GitHub-hosted Actions')
     receipt = {'enabled_operations': ['NativeToken::pair', 'server.getConfig capability flags',
                                       'subscribeThread snapshot', 'subscribeThread resume',
-                                      'subscribeShell snapshot/completion', 'dispatchCommand title update'],
+                                      'subscribeShell snapshot/completion', 'HTTP shell snapshot',
+                                      'HTTP thread history page', 'dispatchCommand title update',
+                                      'scratch attachment upload/download/delete'],
                'deferred_operations': []}
     output.mkdir(parents=True, exist_ok=True)
     try:

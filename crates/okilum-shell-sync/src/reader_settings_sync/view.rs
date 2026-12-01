@@ -90,7 +90,9 @@ impl Render for SyncSettings {
                 ),
         );
         let header = header.child(self.render_status(cx));
-        let header = header.child(self.render_first_sync_recovery(cx));
+        let header = header.when(!self.first_sync.pending.is_empty(), |header| {
+            header.child(self.render_first_sync_recovery(cx))
+        });
         let mut content = v_flex().gap_6().w_full().min_w_0();
         let empty = self
             .snapshot
@@ -446,7 +448,7 @@ impl Render for SyncSettings {
             .min_h_0()
             .gap_6()
             .when(self.presentation.wizard.is_none(), |panel| {
-                panel.child(self.render_approval(cx))
+                panel.children(self.render_approval(cx))
             })
             .child(header)
             .child(
@@ -551,7 +553,7 @@ impl SyncSettings {
             .debug_selector(|| "sync-current-step".into())
             .flex_shrink_0()
             .gap_2();
-        let mut line = h_flex()
+        let line = h_flex()
             .id(if self.error.is_some() {
                 "sync-error"
             } else {
@@ -570,6 +572,8 @@ impl SyncSettings {
             .w_full()
             .p_4()
             .gap_4()
+            .gap_y(px(8.))
+            .flex_wrap()
             .justify_between()
             .rounded_lg()
             .bg(if self.error.is_some() {
@@ -582,11 +586,14 @@ impl SyncSettings {
                     .id("sync-status")
                     .debug_selector(|| "sync-status".into())
                     .flex_1()
+                    // Wrap actions onto the next row before squeezing the status text.
+                    .flex_basis(rems(10.))
                     .min_w_0()
                     .whitespace_normal()
                     .text_sm()
                     .child(status),
             );
+        let mut actions = h_flex().gap_2().flex_wrap().max_w_full().flex_shrink_0();
         if self.error.is_some() {
             let existing = self
                 .error
@@ -605,7 +612,7 @@ impl SyncSettings {
             let repair = super::linux_runtime::repair_label(self.error.as_deref());
             #[cfg(not(target_os = "linux"))]
             let repair: Option<&str> = None;
-            line = line.child(
+            actions = actions.child(
                 Button::new("sync-retry")
                     .flex_shrink_0()
                     .label(if let Some(repair) = repair {
@@ -662,7 +669,7 @@ impl SyncSettings {
                     })),
             );
         } else {
-            line = line.child(
+            actions = actions.child(
                 Button::new("sync-refresh")
                     .debug_selector(|| "sync-refresh".into())
                     .flex_shrink_0()
@@ -677,7 +684,7 @@ impl SyncSettings {
             && super::linux_runtime::managed_repair(self.error.as_deref())
                 != Some(super::linux_runtime::ManagedRepair::Reconcile)
         {
-            line = line.child(
+            actions = actions.child(
                 Button::new("sync-update-runtime")
                     .flex_shrink_0()
                     .label("Update Sync runtime")
@@ -687,7 +694,7 @@ impl SyncSettings {
                     ),
             );
         }
-        result = result.child(line);
+        result = result.child(line.child(actions));
         if self.error.is_some() {
             result = result.child(
                 Button::new("sync-error-details")
@@ -774,79 +781,78 @@ impl SyncSettings {
         }
         result.into_any_element()
     }
-    pub(super) fn render_approval(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(pending) = self
+    pub(super) fn render_approval(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self
             .snapshot
             .as_ref()
             .and_then(|s| s.pending.as_ref())
-            .filter(|p| p.incoming)
-        else {
-            return div().into_any_element();
-        };
+            .filter(|p| p.incoming)?;
         let p = brand::palette(cx);
         let id = pending.request_id;
-        h_flex()
-            .id("sync-approval-banner")
-            .debug_selector(|| "sync-approval-banner".into())
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p_4()
-            .gap_4()
-            .bg(p.selected)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .whitespace_normal()
-                            .child(format!("{} wants to connect", pending.name)),
-                    )
-                    .child(
-                        div()
-                            .id("sync-approval-device")
-                            .debug_selector(|| "sync-approval-device".into())
-                            .w_full()
-                            .whitespace_normal()
-                            .text_sm()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(presentation::device_line(pending)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .whitespace_normal()
-                            .text_sm()
-                            .text_color(p.text_muted)
-                            .child(presentation::approval_check(&pending.name)),
-                    ),
-            )
-            .child(
-                Button::new("sync-reject-computer")
-                    .debug_selector(|| "sync-reject-computer".into())
-                    .flex_shrink_0()
-                    .ghost()
-                    .label("Reject")
-                    .disabled(self.locked())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.run(Operation::Reject(id), cx)),
-                    ),
-            )
-            .child(
-                Button::new("sync-approve-computer")
-                    .debug_selector(|| "sync-approve-computer".into())
-                    .flex_shrink_0()
-                    .primary()
-                    .label("Approve")
-                    .disabled(self.locked())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.run(Operation::Approve(id), cx)),
-                    ),
-            )
-            .into_any_element()
+        Some(
+            h_flex()
+                .id("sync-approval-banner")
+                .debug_selector(|| "sync-approval-banner".into())
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .p_4()
+                .gap_4()
+                .bg(p.selected)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .child(format!("{} wants to connect", pending.name)),
+                        )
+                        .child(
+                            div()
+                                .id("sync-approval-device")
+                                .debug_selector(|| "sync-approval-device".into())
+                                .w_full()
+                                .whitespace_normal()
+                                .text_sm()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(presentation::device_line(pending)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_sm()
+                                .text_color(p.text_muted)
+                                .child(presentation::approval_check(&pending.name)),
+                        ),
+                )
+                .child(
+                    Button::new("sync-reject-computer")
+                        .debug_selector(|| "sync-reject-computer".into())
+                        .flex_shrink_0()
+                        .ghost()
+                        .label("Reject")
+                        .disabled(self.locked())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.run(Operation::Reject(id), cx)),
+                        ),
+                )
+                .child(
+                    Button::new("sync-approve-computer")
+                        .debug_selector(|| "sync-approve-computer".into())
+                        .flex_shrink_0()
+                        .primary()
+                        .label("Approve")
+                        .disabled(self.locked())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.run(Operation::Approve(id), cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
     pub(super) fn render_wizard(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);
@@ -918,7 +924,7 @@ impl SyncSettings {
                     "Confirm this is the computer you just used. {} is waiting for your approval.",
                     pending.name
                 )))
-                .child(self.render_approval(cx))
+                .children(self.render_approval(cx))
                 .into_any_element();
         }
         if self.error.is_some() && step != Step::Expired {

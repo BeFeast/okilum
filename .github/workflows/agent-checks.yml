@@ -110,6 +110,9 @@ jobs:
         run: |
           python scripts/ci/windows-sync-identity-check.py
           exit $LASTEXITCODE
+      - name: Run Windows uninstall cleanup controls
+        shell: pwsh
+        run: cargo test --locked -p okilum-shell-platform --lib windows_cleanup_powershell_behavior -- --ignored --nocapture
       - name: Run native Windows delta console controls
         shell: pwsh
         run: |
