@@ -282,6 +282,9 @@ impl Reader {
             for records in self.project_navigation.records.values() {
                 records.update(cx, |records, cx| records.set_visible(false, cx));
             }
+            self.project_navigation.t3.stop();
+            self.project_navigation.t3.entries.clear();
+            self.sync_projects_picker(cx);
             self.project_navigation.discovered = false;
             self.project_navigation.discovery = Default::default();
             self.project_navigation.t3_gateways.clear();

@@ -281,3 +281,74 @@ fn broken_manifests_stay_visible_and_external_paths_never_become_rows() {
         "unknown kind hides under a kind filter"
     );
 }
+
+#[test]
+fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
+    use crate::projects::catalog::{self, Activity, Group};
+    use serde_json::json;
+
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let tracked = root.join("Work Notes");
+    std::fs::create_dir(&tracked).unwrap();
+    let raw: Vec<crate::Project> = serde_json::from_value(json!([
+        {"id":"p", "title":"Pinned Repo", "workspaceRoot":"/checkouts/p", "pinnedAt":"today"},
+        {"id":"b", "title":"Brain Desk", "workspaceRoot":&root},
+        {"id":"c", "title":"Harbor", "workspaceRoot":"/checkouts/c",
+         "trackedFolders":[{"path":&tracked}],"repositoryIdentity":{"displayName":"studio/harbor"}},
+        {"id":"d", "title":"Detached", "workspaceRoot":"/checkouts/d"},
+        {"id":"x", "title":"Archived", "workspaceRoot":"/checkouts/x", "archivedAt":"today"}
+    ]))
+    .unwrap();
+    let entries = raw
+        .iter()
+        .filter(|row| catalog::visible(row))
+        .map(|row| {
+            let folder = catalog::vault_folder(&root, row);
+            T3Entry {
+                id: row.id.clone(),
+                group: catalog::group(&root, row),
+                repository: row
+                    .repository_identity
+                    .as_ref()
+                    .and_then(|r| r.display_name.clone()),
+                vault_folder: folder.clone(),
+                project: Project {
+                    folder: folder.unwrap_or_default(),
+                    name: row.title.clone(),
+                    kind: if catalog::is_brain(&root, row) {
+                        Kind::Knowledge
+                    } else {
+                        Kind::Code
+                    },
+                    environment: None,
+                    manager_project: None,
+                    manager: Manager::NotStarted,
+                    appearance: Default::default(),
+                },
+                activity: Activity::default(),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries[1].group, Group::Brain);
+    assert_eq!(entries[2].vault_folder.as_ref(), Some(&tracked));
+    let mut model = PickerModel::new(root, Discovery::default(), vec![tracked]);
+    model.refresh_t3(entries, vec!["d".into()], None);
+    let groups = model.groups();
+    assert_eq!(
+        groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
+        ["Recent", "Pinned", "Brain", "Code"]
+    );
+    assert_eq!(groups[0].rows[0].location, "без vault");
+    assert_eq!(groups[0].rows[0].key.t3_id.as_deref(), Some("d"));
+    assert_eq!(groups[0].rows[1].key.t3_id.as_deref(), Some("c"));
+    assert_eq!(groups[3].count, 2);
+    model.toggle_domain("Code");
+    assert!(model.groups()[3].collapsed);
+    model.set_query("studio work");
+    let matching = model.groups();
+    assert_eq!(matching[1].rows[0].key.t3_id.as_deref(), Some("c"));
+    assert_eq!(matching[1].rows[0].location, "Work Notes");
+    model.set_query("");
+    assert!(model.groups()[3].collapsed);
+}

@@ -180,6 +180,7 @@ impl Reader {
                                         this.project_navigation.gateway_generation.wrapping_add(1);
                                     this.project_navigation.t3_gateways.clear();
                                     this.refresh_project_statuses(window, cx);
+                                    this.resume_t3_picker_after_pairing(cx);
                                 },
                             )
                             .detach();

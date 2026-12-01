@@ -649,9 +649,7 @@ fn projects_help_opens_offline_from_the_projects_section_with_and_without_projec
 }
 
 #[gpui::test]
-fn projects_section_is_the_shared_picker_with_quiet_skips_and_row_warnings(
-    cx: &mut TestAppContext,
-) {
+fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
         crate::test_init(cx);
@@ -706,6 +704,9 @@ fn projects_section_is_the_shared_picker_with_quiet_skips_and_row_warnings(
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
     };
+    reader.update(visual, |view, cx| {
+        view.fixture_t3_projects(&[("App", "Dev/Areas/App")], cx)
+    });
     show(visual);
     reader.read_with(visual, |view, _| {
         let discovery = &view.project_navigation.discovery;
@@ -719,62 +720,24 @@ fn projects_section_is_the_shared_picker_with_quiet_skips_and_row_warnings(
         assert_eq!(discovery.errors.len(), 1, "{:?}", discovery.errors);
         assert!(discovery.errors[0].0.ends_with("Music/Areas/Broken"));
     });
-    // The picker is the rendered surface: left-aligned, grouped by domain,
-    // the broken manifest is a muted row in its own domain.
     let section = visual
         .debug_bounds("app-section")
         .expect("section rendered");
     let picker = visual
         .debug_bounds("projects-picker")
         .expect("the shared picker is the Projects surface");
-    assert!(
-        picker.origin.x - section.origin.x < px(40.),
-        "left-aligned, not centered: {picker:?} in {section:?}"
-    );
-    for selector in [
-        "project-section-0",
-        "project-choice-1",
-        "project-choice-2",
-        "project-section-3",
-        "project-problem-4",
-    ] {
-        assert!(visual.debug_bounds(selector).is_some(), "{selector}");
-    }
-    assert!(visual.debug_bounds("project-choice-5").is_none());
-    // The page has the switcher's rows (#1520): an icon slot before every
-    // name, ⚠ only where project.yaml needs fixing (grisaille names a
-    // manager thread without its T3 environment; Broken cannot be read).
-    for index in [1, 2] {
-        let icon = visual
-            .debug_bounds(leak_selector(format!("project-icon-{index}")))
-            .expect("icon slot");
-        let row = visual
-            .debug_bounds(leak_selector(format!("project-choice-{index}")))
-            .unwrap();
-        assert!(icon.left() - row.left() < px(12.), "icon on the left");
-    }
-    assert!(
-        visual.debug_bounds("project-status-1").is_none(),
-        "App: quiet"
-    );
-    assert!(
-        visual.debug_bounds("project-status-2").is_some(),
-        "grisaille: ⚠"
-    );
-    assert!(
-        visual.debug_bounds("project-status-4").is_some(),
-        "Broken: ⚠"
-    );
+    assert!(picker.origin.x - section.origin.x < px(40.));
+    assert!(visual.debug_bounds("project-choice-1").is_some());
+    assert!(visual.debug_bounds("project-choice-2").is_none());
+    assert!(visual.debug_bounds("project-problem-4").is_none());
     let entity = reader.read_with(visual, |view, _| {
         view.project_navigation.picker.clone().unwrap()
     });
     entity.read_with(visual, |picker, _| {
         let groups = picker.model().groups();
-        let labels: Vec<_> = groups.iter().map(|g| g.label.as_str()).collect();
-        assert_eq!(labels, ["Dev", "Music"]);
-        assert!(groups[1].problems[0]
-            .detail
-            .contains("invalid project kind"));
+        assert_eq!(groups[0].label, "Brain");
+        assert_eq!(groups[0].count, 1);
+        assert!(groups[0].problems.is_empty());
     });
     // Choosing a row enters through the existing pipeline and becomes recent.
     let app = visual.debug_bounds("project-choice-1").unwrap();
@@ -785,7 +748,7 @@ fn projects_section_is_the_shared_picker_with_quiet_skips_and_row_warnings(
             view.project_navigation.active.as_ref().unwrap().folder,
             vault.join("Dev/Areas/App")
         );
-        assert_eq!(view.sidebar.recent_projects, ["Dev/Areas/App"]);
+        assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
     });
     show(visual);
     entity.read_with(visual, |picker, _| {
@@ -1350,10 +1313,6 @@ fn executors_segment_uses_real_registry_shows_mismatches_and_retains_rows_and_dr
         );
         assert!(v.executors_refreshing.is_none());
     });
-}
-
-fn leak_selector(selector: String) -> &'static str {
-    Box::leak(selector.into_boxed_str())
 }
 
 #[gpui::test]

@@ -732,7 +732,12 @@ def run(args, scenario, output, result):
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
+        t3 = None
         try:
+            if 't3_projects' in scenario:
+                from verify_t3_projects import Fixture
+                t3 = Fixture(scenario['t3_projects'], vault, state)
+                rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
@@ -796,6 +801,12 @@ def run(args, scenario, output, result):
                                     for a in step['open_args']
                                 ]
                                 command(binary, *argv, env=rig.env, stdout=log, stderr=log, timeout=15)
+                            if 't3_events' in step:
+                                require(t3 is not None, 't3_events needs a t3_projects fixture')
+                                t3.publish(step['t3_events'])
+                            if step.get('t3_disconnect'):
+                                require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
+                                t3.disconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -915,6 +926,8 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if t3 is not None:
+                t3.close()
             for path in (root / 'home').rglob('reader-diagnostic.log'):
                 shutil.copy2(path, output / 'reader-diagnostic.log')
             rig.close()

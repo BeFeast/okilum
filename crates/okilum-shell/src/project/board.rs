@@ -193,6 +193,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(active) = self.project_navigation.active.as_ref().filter(|active| {
+            self.project_navigation.t3.active_id.is_some()
+                && self.project_navigation.board_visible
+                && active.folder.as_os_str().is_empty()
+        }) {
+            return v_flex()
+                .size_full()
+                .p_6()
+                .gap_2()
+                .child(div().text_lg().child(active.name.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("This T3 project has no folder in this vault."),
+                )
+                .into_any_element();
+        }
         let board = self
             .project_navigation
             .active

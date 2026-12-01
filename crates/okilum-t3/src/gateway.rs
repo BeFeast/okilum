@@ -110,6 +110,18 @@ pub trait ManagerGateway: Send + Sync {
 
     fn list_projects(&self) -> GatewayResult<Vec<Project>>;
 
+    /// Bootstrap the picker, preferring the T3 project tool when available.
+    fn picker_projects(&self) -> GatewayResult<Vec<Project>> {
+        self.list_projects()
+    }
+
+    /// The native shell stream uses a separate, explicitly paired credential.
+    fn project_stream_client(
+        &self,
+    ) -> crate::stream::StreamResult<Option<crate::stream::NativeClient>> {
+        Ok(None)
+    }
+
     /// One project, its `projectIcon` and `faviconPath` included.
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
         let _ = project_id;

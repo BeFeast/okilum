@@ -24,73 +24,28 @@ p{margin:16px 0}.lede{font-size:20px;line-height:28px;max-width:680px}.meta,time
 <p id="recording" class="meta">2:15 · Real Linux beta 7838 · Private practice vault · Visible cursor and English captions. No audio. Captions are also embedded below the recorded UI for offline playback.</p>
 <p><a href="assets/projects-tutorial.mp4" download>Download the video</a></p></section>
 <article id="steps" aria-label="Written Projects guide">
-<p>A project gives a vault folder a Board for tasks and tabs for its decisions,
-reports and handovers. Notes stay ordinary Markdown files. A local project
-needs no account, repository or T3 connection.</p>
-<h2>Before you start</h2>
-<p>You need a vault folder you can write to. For a first try, use a separate
-practice vault. Open <strong>Settings → Features</strong> and turn on <strong>Agents</strong>. This
-reveals Projects; it does not connect T3 or start a Manager.</p>
+<p>Turn on <strong>Agents</strong> in <strong>Settings → Features</strong>. In <strong>Settings → T3</strong>, sign in
+and connect the Manager to receive live project updates.</p>
+<h2>Find a project</h2>
+<p>Open <strong>Projects</strong> from the app menu or the title bar. The command palette also
+lists projects. Search by title, repository or vault folder.</p>
+<p><strong>Pinned</strong> follows T3&#x27;s pins. <strong>Brain</strong> includes projects rooted in this vault.
+The other projects appear under <strong>Code</strong>. <strong>Recent</strong> follows the projects you
+opened in this vault. The activity dot counts running, waiting and failed T3
+threads.</p>
+<p>Select a project to open it. <strong>без vault</strong> means the project has no folder in
+this vault. Projects with that label still open. Choose <strong>Files</strong> to return to
+your notes or <strong>Leave project</strong> from the title-bar switcher to leave the project.</p>
 <h2>Create a project</h2>
-<ol start="1">
-<li>Open the app menu and choose <strong>Projects</strong>. The page lists the projects found
-in this vault. Search and <strong>All / Code / Knowledge / Hybrid</strong> narrow the list.</li>
-<li>Choose <strong>New project…</strong>. Enter <strong>Folder</strong> as a path inside the vault; an
-existing folder keeps its notes. Enter <strong>Name</strong> and choose <strong>Code</strong>,
-<strong>Knowledge</strong> or <strong>Hybrid</strong>.</li>
-<li>Leave <strong>Create the project in T3</strong> unchecked for local work, then choose
-<strong>Create project</strong>. The manifest is saved as <code>.okilum/project.toml</code> in that
-folder, and an <code>@index.md</code> note is added only when the folder has none.</li>
-</ol>
-<h2>Open the project and move around</h2>
-<ol start="4">
-<li>Select the project in the list. Tabs are on the left; the Manager panel is
-on the right.</li>
-<li><strong>Board</strong> holds local cards and, after you add a repository, linked issues.
-<strong>Decisions</strong>, <strong>Reports</strong> and <strong>Handovers</strong> show read-only Markdown records
-from the project's <code>decisions</code>, <code>reports</code> and <code>handovers</code> folders (or their
-<code>ops/</code> versions; Reports also reads <code>ops/daily</code>). Select a record to read it.
-Create or edit records in Files, then choose <strong>Refresh</strong> on that tab.</li>
-<li>The project name in the top bar switches projects. It lists recent and all
-projects, <strong>New project…</strong> and <strong>Leave project</strong>.</li>
-<li>Choose <strong>Files</strong> at the top left to return to the vault tree and your notes.
-<strong>Projects</strong> in the top bar opens a project again.</li>
-</ol>
-<h2>Put a first task on the Board</h2>
-<ol start="8">
-<li>On the <strong>Board</strong> tab choose <strong>Create board</strong>. Keep the title; Goal,
-Repository and Stage note are optional. Choose <strong>Create board</strong> to save.
-Manage board opens.</li>
-<li>Choose <strong>Local cards → Add card</strong>. Enter a title such as “Order tile
-samples”, keep <strong>Todo</strong> and choose <strong>Save card</strong>.</li>
-<li>Choose <strong>Back to Manage board</strong>, then close it. The card is listed under
-<strong>Очередь / Queue</strong>; click that heading if the group is collapsed.</li>
-</ol>
-<p>Cards are saved in <code>.okilum/board-local.toml</code> and are still there after you
-leave and reopen the project. The Board's own <strong>Help</strong> covers card states,
-views, search and linked issues.</p>
-<h2>What a local project does not do</h2>
-<p>The Manager panel says <strong>This area is not connected to T3</strong> until you choose
-<strong>Set up local Manager</strong>. Manager, T3 projects and agents are optional and are
-not part of this guide or its video.</p>
-<p>Decisions, Reports and Handovers only read records that already exist; they do
-not create them. A local Board shows no pull request or CI status until you add
-a repository in <strong>Manage board → Board details</strong>.</p>
-<p>Opening Help changes no files and starts no service. Creating a project, a
-Board or a card writes files in the project folder.</p>
-<h2>If something is missing</h2>
-<p><strong>Projects is not in the app menu:</strong> turn on <strong>Agents</strong> in <strong>Settings →
-Features</strong>.</p>
-<p><strong>No projects are listed:</strong> a folder becomes a project only through its
-manifest. Create one with <strong>New project…</strong>. A manifest Okilum cannot read is
-listed with a warning sign; hover it for the reason.</p>
-<p><strong>A new record does not appear:</strong> save it in one of the record folders above,
-then choose <strong>Refresh</strong> on that tab.</p>
-<p>The bundled video shows a real Linux beta 7838, source
-<code>aef9f091571c5c1367509b05ef6fe0ce2ea5052e</code>, using a private practice vault.
-Its cursor and captions show every step from turning on Agents to the reopened
-project with its saved card. It is a tutorial, not a timing measurement or
-human acceptance.</p>
+<p>Choose <strong>New project…</strong>, then enter its folder and name. Enable <strong>Create the
+project in T3</strong> when you want it in the picker. Existing local manifests and
+Board cards stay in their folders.</p>
+<h2>If the list is missing or out of date</h2>
+<p>Read the muted connection message at the top of Projects. Okilum keeps the
+last list it received when T3 goes offline. Check the connection in
+<strong>Settings → T3</strong>.</p>
+<p>The bundled video records the earlier local Projects workflow in
+Linux beta 7838. The Board and record tabs in that video use the files in a vault folder.</p>
 
 <figure><img src="assets/projects-board.png" width="1440" height="960" alt="Kitchen remodel project reopened on its Board tab, with Order tile samples saved under Очередь, Queue, and marked Local. The Manager panel says this area is not connected to T3."><figcaption>The reopened project keeps its saved card. Local work does not need a connected Manager.</figcaption></figure></article>
 <details id="transcript"><summary>Read the complete video transcript</summary><div class="transcript"><p><time>0:00</time> Start in an ordinary vault. A project adds a Board and records beside your notes.</p>
