@@ -301,10 +301,11 @@ fn nested_boundary_stops_source_reads_links_projection_and_incremental_updates(
     fs::write(root.join("Unit/Attachment.txt"), "Opaque bytes")?;
     fs::write(root.join("Unit/Events.jsonl"), "{\"event\":\"nested\"}\n")?;
     fs::write(root.join("Events.jsonl"), "{\"event\":\"outer\"}\n")?;
+    let canonical = root.canonicalize()?;
     let (vault, snapshot, _) =
         warm::reconcile_with_reader(&root, None, false, &mut |_, _| Ok(()), &mut |path| {
             assert!(
-                path == root.join("Control.md") || path == root.join("Service/Note.md"),
+                path == canonical.join("Control.md") || path == canonical.join("Service/Note.md"),
                 "unexpected read of {}",
                 path.display()
             );

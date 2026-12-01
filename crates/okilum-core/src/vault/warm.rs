@@ -313,7 +313,7 @@ struct PrimarySnapshot {
 /// independent of reconcile publication, which may finish after a newer open.
 pub fn remember_primary(base: &Path, root: &Path, path: &str) -> Result<()> {
     ensure!(relative(path), "Invalid cached primary path");
-    let root = root.canonicalize()?;
+    let root = super::canonical_root(root)?;
     let file_path = root.join(path);
     ensure!(
         file_path.canonicalize()?.starts_with(&root),
@@ -548,7 +548,7 @@ impl StartupSnapshot {
         );
         let mut snapshot: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            snapshot.schema == SCHEMA && snapshot.root == root.canonicalize()?,
+            snapshot.schema == SCHEMA && snapshot.root == super::canonical_root(root)?,
             "Reader startup cache schema/root mismatch"
         );
         let delta = incremental::Delta::load(base, &snapshot.root, snapshot.source_id.as_deref())?;
@@ -776,7 +776,7 @@ impl Snapshot {
             "Reader source bank schema mismatch"
         );
         ensure!(
-            snapshot.root == root.canonicalize()?,
+            snapshot.root == super::canonical_root(root)?,
             "Reader source bank root mismatch"
         );
         if let Some(delta) = incremental::Delta::load(base, &snapshot.root, Some(&snapshot.id))? {
@@ -951,6 +951,7 @@ pub fn reconcile(
 }
 
 /// Reconcile with a caller-owned source reader, retaining per-entry I/O failures.
+/// Source paths are rooted at the canonical vault directory.
 pub fn reconcile_with_reader(
     root: &Path,
     previous: Option<&Snapshot>,
@@ -1129,8 +1130,8 @@ fn begin_reconcile<'a>(
     previous: Option<&'a Snapshot>,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(PathBuf, Option<&'a Snapshot>, Vault)> {
-    let canonical = root
-        .canonicalize()
+    // Use one identity for scan paths, source diagnostics, and cache validation.
+    let canonical = super::canonical_root(root)
         .with_context(|| format!("Resolve vault directory {}", display_path(root)))?;
     let previous = previous.filter(|p| p.root == canonical && p.schema == SCHEMA);
     let vault = Vault::scan_metadata_with(&canonical, checkpoint)?;
@@ -1395,7 +1396,7 @@ pub fn save_provisional(
     primary: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        vault.inventory_scanned && vault.root.canonicalize()? == snapshot.root,
+        vault.inventory_scanned && super::canonical_root(&vault.root)? == snapshot.root,
         "Cannot cache unfinished/foreign inventory"
     );
     if !snapshot.is_persisted_in(base) {
