@@ -134,7 +134,7 @@ pub enum Update {
     Snapshot(Vec<Thread>),
     /// The server's requested completion marker, distinct from directory data.
     Synchronized,
-    Thread(Thread, bool),
+    Thread(Box<Thread>, bool),
     RemoveThread(String),
     RemoveProject(String),
     Projects(Vec<crate::Project>),
@@ -178,6 +178,7 @@ impl Directory {
                     self.synchronized = true;
                 }
                 Update::Thread(thread, active) => {
+                    let thread = thread.as_ref();
                     if *active && self.visible(thread) {
                         if self.threads.get(&thread.id) != Some(thread) {
                             self.threads.insert(thread.id.clone(), thread.clone());
@@ -316,7 +317,7 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                     Some("archive") => false,
                     _ => return Err(invalid()),
                 };
-                Update::Thread(thread(&value["thread"])?, active)
+                Update::Thread(Box::new(thread(&value["thread"])?), active)
             }
             Some("thread.removed") => Update::RemoveThread(id(value, "threadId")?),
             Some("project.removed") => Update::RemoveProject(id(value, "projectId")?),

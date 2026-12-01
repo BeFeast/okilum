@@ -73,12 +73,15 @@ impl Catalog {
                     changed = true;
                 }
                 Update::Thread(thread, true) if visible_thread(&thread) => {
-                    if self.threads.get(&thread.id) != Some(&thread) {
-                        self.threads.insert(thread.id.clone(), thread);
+                    if self.threads.get(&thread.id) != Some(thread.as_ref()) {
+                        self.threads.insert(thread.id.clone(), *thread);
                         changed = true;
                     }
                 }
-                Update::Thread(Thread { id, .. }, _) | Update::RemoveThread(id) => {
+                Update::Thread(thread, _) => {
+                    changed |= self.threads.remove(&thread.id).is_some();
+                }
+                Update::RemoveThread(id) => {
                     changed |= self.threads.remove(&id).is_some();
                 }
                 Update::RemoveProject(id) => {

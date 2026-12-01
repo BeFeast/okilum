@@ -1,17 +1,24 @@
-//! Project workspace owns Board and Manager; Files restores the vault browser.
+//! Reader-coupled workspace/tree glue and integration tests for
+//! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241).
 use super::*;
-use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, LeaveProject, NewProject, Presentation, ProjectMenu, ProjectsPicker,
-    Selected,
+use gpui_component::menu::PopupMenu;
+use okilum_shell_project::reader_project_navigation::{
+    discover_projects, open_project_icon_dialog, open_project_menu, palette_projects, pickers,
+    record_recent_project, refresh_project_icon, refresh_project_statuses, release_picker_focus,
+    show_app_section, show_project_switcher, sync_projects_picker, Host,
 };
-use okilum_t3::projects::{
-    icon::{Counterpart, ProjectIcon, Saved as IconSaved},
-    Discovery, Project,
+pub(super) use okilum_shell_project::reader_project_navigation::{
+    t3_gateways, t3_picker, Gateways, Section,
 };
+use okilum_t3::projects::Project;
 
-mod t3_picker;
-
-pub(super) type Gateways = std::collections::BTreeMap<String, Arc<dyn okilum_t3::ManagerGateway>>;
+#[cfg(test)]
+use okilum_shell_project::reader_project_navigation::{
+    cached_project_icons, manager_gateway, merge_icon_links, refresh_project_icons,
+    save_project_icon, store_project_icons, t3_probe,
+};
+#[cfg(test)]
+use okilum_t3::projects::icon::{Counterpart, ProjectIcon};
 
 #[cfg(test)]
 mod token_tests;
@@ -24,302 +31,144 @@ fn canonical_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
-/// Local metadata and logo paths are available before any network operation.
-fn cached_project_icons(
-    state: Option<&Path>,
-    projects: &[Project],
-) -> std::collections::BTreeMap<PathBuf, Counterpart> {
-    let Some(state) = state else {
-        return Default::default();
-    };
-    let origins = project::browser_connections(state, projects).unwrap_or_default();
-    okilum_t3::projects::icon::cache::load(&state.join("project-logos"), projects, &origins)
-}
-
-/// Drop cached metadata of this vault's renamed, deleted or rebound projects
-/// (#1948). `projects` is the vault's whole discovery; a one-project refresh
-/// never collects. Without readable T3 connections nothing is collected.
-fn collect_project_icons(state: Option<&Path>, vault: &Path, projects: &[Project]) {
-    let Some(state) = state else { return };
-    let Ok(origins) = project::browser_connections(state, projects) else {
-        return;
-    };
-    let cache = state.join("project-logos");
-    if let Err(error) = okilum_t3::projects::icon::cache::collect(&cache, vault, projects, &origins)
-    {
-        diagnostic_error!("Project icon cache: {error:#}");
-    }
-}
-
-fn store_project_icons(
-    state: Option<&Path>,
-    projects: &[Project],
-    refresh: &okilum_t3::projects::icon::CounterpartRefresh,
-) {
-    let Some(state) = state else { return };
-    let origins = project::browser_connections(state, projects).unwrap_or_default();
-    if let Err(error) = okilum_t3::projects::icon::cache::store(
-        &state.join("project-logos"),
-        projects,
-        &origins,
-        refresh,
-    ) {
-        diagnostic_error!("Project icon cache: {error:#}");
-    }
-}
-
-fn refresh_project_icons(
-    vault: &Path,
-    projects: &[Project],
-    gateways: &Gateways,
-    state: Option<&Path>,
-) -> okilum_t3::projects::icon::CounterpartRefresh {
-    let logos = state.map(|state| state.join("project-logos"));
-    let refresh = okilum_t3::projects::icon::refresh_counterparts(
-        vault,
-        projects,
-        gateways,
-        logos.as_deref(),
-    );
-    store_project_icons(state, projects, &refresh);
-    refresh
-}
-
-/// A project's icon as shown before a save, put back if the save fails.
-struct ShownIcon {
-    link: Option<Counterpart>,
-    manifest: Option<ProjectIcon>,
-}
-
-/// Read the two separate OS credential audiences on the UI thread, then build
-/// the shared gateway off-thread. Merely reading never pairs or opens a browser.
-/// A saved but invalid native bearer is an error, never an MCP fallback.
-pub(super) fn restore_gateway(
-    env: okilum_t3::Environment,
-    mcp: Option<Arc<dyn okilum_t3::ManagerGateway>>,
-    access: okilum_t3::NetworkAccess,
-    cx: &App,
-) -> Task<anyhow::Result<Arc<dyn okilum_t3::ManagerGateway>>> {
-    project::credentials::Store::default().gateway(env, mcp, access, cx)
-}
-
-/// Board, Projects, icons and read-only summaries use the native bearer on
-/// Linux and macOS. MCP remains available when no native credential exists.
-#[cfg(test)]
-pub(super) fn manager_gateway(
-    env: okilum_t3::Environment,
-    mcp: Arc<dyn okilum_t3::ManagerGateway>,
-    native: Option<okilum_t3::stream::NativeToken>,
-    access: okilum_t3::NetworkAccess,
-) -> anyhow::Result<Arc<dyn okilum_t3::ManagerGateway>> {
-    project::credentials::manager_gateway(env, mcp, native, access)
-}
-
-/// One gateway per T3 connection saved on this machine (t3-connections.json,
-/// written when the Manager panel connects): native bearer reads and icon
-/// writes, with the separate MCP fallback. `None` once
-/// the Reader is gone.
-pub(super) async fn t3_gateways(
-    this: &WeakEntity<Reader>,
-    state: Option<PathBuf>,
-    cx: &mut AsyncWindowContext,
-) -> Option<Gateways> {
-    let access = this
-        .update_in_own_window(cx, |_, _, cx| {
-            reader_features::access(reader_features::Feature::Agents, cx)
-        })
-        .ok()?;
-    if !access.allowed() {
-        return None;
-    }
-    #[cfg(test)]
-    let probe = t3_probe::sweep().await;
-    let projects = this
-        .update_in_own_window(cx, |reader, _, _| {
-            reader.project_navigation.discovery.projects.clone()
-        })
-        .ok()?;
-    let connections = cx
-        .background_executor()
-        .spawn(async move {
-            match state {
-                Some(state) => project::browser_connections(&state, &projects),
-                None => Ok(std::collections::BTreeMap::<String, String>::new()),
-            }
-        })
-        .await;
-    let mut gateways = Gateways::new();
-    if let Ok(connections) = connections {
-        for (alias, origin) in connections {
-            let Ok(env) = okilum_t3::Environment::new(&alias, &origin) else {
-                continue;
-            };
-            #[cfg(test)]
-            if let Some(gateway) = probe.as_ref().and_then(|p| p.connect(&alias, &origin)) {
-                gateways.insert(alias.clone(), gateway);
-                continue;
-            }
-            #[cfg(test)]
-            let mcp = probe.as_ref().and_then(|p| p.token.clone()).map(|token| {
-                Arc::new(
-                    okilum_t3::McpGateway::new(env.clone(), Some(token))
-                        .unwrap()
-                        .with_access(access.clone()),
-                ) as Arc<dyn okilum_t3::ManagerGateway>
-            });
-            #[cfg(not(test))]
-            let mcp = None;
-            let task = this
-                .update_in_own_window(cx, |_, _, cx| restore_gateway(env, mcp, access.clone(), cx))
-                .ok()?;
-            let gateway = task.await;
-            match gateway {
-                Ok(gateway) => {
-                    gateways.insert(alias, gateway);
-                }
-                Err(error) => {
-                    diagnostic_error!("okilum: T3 connection {alias} unusable: {error:#}")
-                }
-            }
-        }
-    }
-    Some(gateways)
-}
-
-/// Test-only instrument (#1521): every attempt this file makes to reach T3
-/// is counted, also those that would fail, and a probed connection gets a
-/// fake gateway in place of the native bearer and MCP transports.
-#[cfg(test)]
-mod t3_probe {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    pub(super) struct Probe {
-        /// `t3_gateways` entries: status sweeps and on-demand icon connects.
-        pub sweeps: AtomicUsize,
-        /// The (alias, origin) of every T3 connection a sweep opened.
-        pub connects: Mutex<Vec<(String, String)>>,
-        /// Board and Manager transports built through `manager_gateway`.
-        pub manager_gateways: AtomicUsize,
-        /// What every probed connection gets instead of a real transport;
-        /// without one, the real transports are built.
-        pub gateway: Option<Arc<dyn okilum_t3::ManagerGateway>>,
-        /// The stored token real transports get, as the keychain would
-        /// give it; the test platform's keychain is always empty.
-        pub token: Option<okilum_t3::StoredToken>,
-        /// While set, a sweep waits here before it reads any connection.
-        pub gate: Mutex<Option<async_channel::Receiver<()>>>,
-        /// While set, a sweep blocks its thread this long, as a hung T3
-        /// connect would.
-        pub delay: Mutex<Option<std::time::Duration>>,
-    }
-
-    impl Probe {
-        pub(super) fn connect(
-            &self,
-            alias: &str,
-            origin: &str,
-        ) -> Option<Arc<dyn okilum_t3::ManagerGateway>> {
-            self.connects
-                .lock()
-                .unwrap()
-                .push((alias.into(), origin.into()));
-            self.gateway.clone()
-        }
-    }
-
-    thread_local! {
-        static CURRENT: std::cell::RefCell<Option<Arc<Probe>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// The probe of this test thread, until the returned guard drops.
-    pub(super) fn install(probe: Arc<Probe>) -> Installed {
-        okilum_shell_project::hooks::install_manager_gateway_probe(record_manager_gateway);
-        CURRENT.with(|current| *current.borrow_mut() = Some(probe));
-        Installed
-    }
-
-    pub(super) struct Installed;
-    impl Drop for Installed {
-        fn drop(&mut self) {
-            CURRENT.with(|current| current.borrow_mut().take());
-        }
-    }
-
-    fn current() -> Option<Arc<Probe>> {
-        CURRENT.with(|current| current.borrow().clone())
-    }
-
-    pub(super) async fn sweep() -> Option<Arc<Probe>> {
-        let probe = current()?;
-        probe.sweeps.fetch_add(1, SeqCst);
-        let delay = *probe.delay.lock().unwrap();
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
-        }
-        let gate = probe.gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            let _ = gate.recv().await;
-        }
-        Some(probe)
-    }
-
-    pub(super) fn record_manager_gateway() {
-        if let Some(probe) = current() {
-            probe.manager_gateways.fetch_add(1, SeqCst);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Section {
-    #[default]
-    Reader,
-    Projects,
-    Inbox,
-    Logs,
-}
-
-#[derive(Default)]
-pub(super) struct State {
-    pub section: Section,
-    pub(super) t3: t3_picker::Directory,
-    pub discovery: Discovery,
-    pub status_managers: std::collections::BTreeMap<PathBuf, okilum_t3::projects::Manager>,
-    pub statuses: std::collections::BTreeMap<PathBuf, okilum_t3::projects::Status>,
-    /// Latest T3 activity per project folder, from the same status sweep.
-    /// Empty while T3 cannot be read; Now then orders by folder activity.
-    pub activity: std::collections::BTreeMap<PathBuf, u64>,
-    pub loading: bool,
-    /// The T3 connections of the last status sweep, kept for icon writes.
-    pub t3_gateways: Gateways,
-    /// Credential changes invalidate remote results without cancelling discovery.
-    pub gateway_generation: u64,
-    /// `discovery` holds this vault's scan, possibly empty (#1518).
-    pub discovered: bool,
-    pub generation: u64,
-    pub active: Option<Project>,
-    pub boards: std::collections::BTreeMap<PathBuf, Entity<project::board::Board>>,
-    pub records: std::collections::BTreeMap<PathBuf, Entity<project::records::RecordsView>>,
-    pub board_visible: bool,
-    pub(super) saved: Option<Saved>,
-    /// Shared Project presentation for this vault, persisted independently of Tree.
-    pub(super) layout: Option<reader_layout::ViewLayout>,
-    /// The shared #1520 picker is the Projects section surface.
-    pub picker: Option<Entity<ProjectsPicker>>,
-    /// The same picker as the title-bar switcher's popover (#1519), fed by
-    /// the same discovery and status sync.
-    pub switcher: Option<Entity<ProjectsPicker>>,
-}
+pub(super) type State = okilum_shell_project::reader_project_navigation::State<Saved>;
 
 pub(super) struct Saved {
     pub(super) tree: reader_tree::Tree,
     pub(super) panels: reader_layout::Panels,
     pub(super) widths: reader_layout::Widths,
     pub(super) tree_offset: Point<Pixels>,
+}
+
+impl Host for Reader {
+    type Saved = Saved;
+
+    fn navigation(&self) -> &State {
+        &self.project_navigation
+    }
+
+    fn navigation_mut(&mut self) -> &mut State {
+        &mut self.project_navigation
+    }
+
+    fn is_single_file(&self) -> bool {
+        self.single_file
+    }
+
+    fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    fn vault(&self) -> &Arc<Vault> {
+        &self.vault
+    }
+
+    fn session_directory(&self) -> Option<&Path> {
+        self.session_directory.as_deref()
+    }
+
+    fn project_request(&self) -> u64 {
+        self.project_request
+    }
+
+    fn project_view(&self) -> Option<&Entity<project::ProjectView>> {
+        self.project.as_ref()
+    }
+
+    fn sidebar(&self) -> &reader_sidebar::State {
+        &self.sidebar
+    }
+
+    fn sidebar_mut(&mut self) -> &mut reader_sidebar::State {
+        &mut self.sidebar
+    }
+
+    fn save_sidebar(&self, cx: &mut Context<Self>) {
+        Reader::save_sidebar(self, cx);
+    }
+
+    fn file_menu_mut(&mut self) -> &mut Option<(Entity<PopupMenu>, Point<Pixels>)> {
+        &mut self.file_menu
+    }
+
+    fn default_new_project_folder(&self) -> String {
+        Reader::default_new_project_folder(self)
+    }
+
+    fn project_picker_open(&self) -> bool {
+        self.title_nav.switcher_open || self.quick_open.open
+    }
+
+    fn pointer_on_switcher(&self, position: Point<Pixels>) -> bool {
+        self.title_nav.on_switcher(position)
+    }
+
+    fn cancel_workspace_restore(&mut self) {
+        Reader::cancel_workspace_restore(self);
+    }
+
+    fn close_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::close_project_switcher(self, window, cx);
+    }
+
+    fn restore_document_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::restore_document_focus(self, window, cx);
+    }
+
+    fn refresh_palette_sections(&mut self, cx: &mut Context<Self>) {
+        Reader::refresh_palette_sections(self, cx);
+    }
+
+    fn refresh_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::refresh_waiting(self, window, cx);
+    }
+
+    fn finish_enter_t3_project(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_workspace_restore();
+        self.finish_enter_vault_project(project, window, cx);
+    }
+
+    fn leave_vault_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::leave_vault_project(self, window, cx);
+    }
+
+    fn open_project_files(
+        &mut self,
+        folder: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_vault_files(window, cx);
+        if let Some(folder) = folder {
+            self.reveal_in_tree(folder, window, cx);
+        }
+    }
+
+    fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_vault_project(window, cx);
+        self.open_note(path, None, window, cx);
+    }
+
+    fn render_project_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        Reader::render_project_tabs(self, cx)
+    }
+
+    fn set_backlinks_panel_open(&mut self, open: bool) {
+        if open {
+            self.panels.open(reader_layout::Panel::Backlinks);
+        } else {
+            self.panels.close(reader_layout::Panel::Backlinks);
+        }
+    }
+
+    fn set_link_notice(&mut self, notice: String) {
+        self.link_notice = Some(notice.into());
+    }
 }
 
 impl Reader {
@@ -338,7 +187,7 @@ impl Reader {
                 project.service_metadata_changed(window, cx)
             });
         }
-        self.discover_projects(generation, window, cx);
+        discover_projects(self, generation, window, cx);
     }
 
     /// Project workspace never allocates a second folder browser, even if an
@@ -386,100 +235,15 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        self.cancel_workspace_restore();
-        self.project_navigation.section = section;
-        self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
-        self.project_navigation.loading = false;
-        if section != Section::Projects {
-            self.release_picker_focus(window, cx);
-        }
-        if section == Section::Projects {
-            let generation = self.project_navigation.generation;
-            self.project_navigation.loading = true;
-            self.ensure_projects_picker(window, cx);
-            let loading = self.project_navigation.t3.loading;
-            if let Some(picker) = &self.project_navigation.picker {
-                let active = self
-                    .project_navigation
-                    .active
-                    .as_ref()
-                    .map(|p| p.folder.clone());
-                picker.update(cx, |picker, cx| {
-                    picker.set_loading(loading, cx);
-                    picker.set_active(active, cx);
-                    picker.focus_input(window, cx);
-                });
-            }
-            self.ensure_t3_picker(cx);
-            if !self.project_navigation.discovered {
-                self.discover_projects(generation, window, cx);
-            }
-        }
-        cx.notify();
+        show_app_section(self, section, window, cx);
     }
 
-    /// Rescan manifests off the UI thread and feed every mounted picker.
-    fn discover_projects(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        let vault = self.vault_root.clone();
-        let state = self.session_directory.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let (discovery, icons) = cx
-                .background_executor()
-                .spawn(async move {
-                    let discovery = okilum_t3::projects::discover(&vault);
-                    let icons = cached_project_icons(state.as_deref(), &discovery.projects);
-                    collect_project_icons(state.as_deref(), &vault, &discovery.projects);
-                    (discovery, icons)
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if generation != this.project_navigation.generation {
-                    return;
-                }
-                let folders = discovery
-                    .projects
-                    .iter()
-                    .map(|p| p.folder.clone())
-                    .collect();
-                this.merge_icon_links(folders, icons, cx);
-                this.project_navigation.discovery = discovery;
-                this.project_navigation.discovered = true;
-                this.project_navigation.loading = false;
-                this.refresh_waiting(window, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// «<project> ▾» opens the shared picker below the switcher (#1519).
-    /// Opening does not cancel an entry in flight: no generation bump.
     pub(super) fn show_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        let picker = self.ensure_switcher_picker(window, cx);
-        let navigation = &self.project_navigation;
-        let active = navigation.active.as_ref().map(|p| p.folder.clone());
-        let loading = navigation.t3.loading;
-        picker.update(cx, |picker, cx| {
-            picker.set_query(String::new(), window, cx);
-            picker.set_loading(loading, cx);
-            picker.set_active(active, cx);
-            picker.focus_input(window, cx);
-        });
-        self.ensure_t3_picker(cx);
+        show_project_switcher(self, window, cx);
     }
 
-    /// ⌘K shares the same subscription and vault-scoped project history.
     pub(super) fn ensure_palette_projects(&mut self, cx: &mut Context<Self>) {
-        self.ensure_t3_picker(cx);
+        t3_picker::ensure_t3_picker(self, cx);
     }
 
     pub(super) fn palette_projects(
@@ -487,278 +251,42 @@ impl Reader {
         query: &str,
         limit: usize,
     ) -> Vec<okilum_shell_kit::projects_picker::picker::Row> {
-        let mut model = self.projects_picker_model();
-        model.set_query(query);
-        let mut seen = std::collections::BTreeSet::new();
-        model
-            .groups()
-            .into_iter()
-            .flat_map(|group| group.rows)
-            .filter(|row| seen.insert(row.key.t3_id.clone()))
-            .take(limit)
-            .collect()
+        palette_projects(self, query, limit)
     }
 
     pub(super) fn refresh_project_statuses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        let projects = self.project_navigation.discovery.projects.clone();
-        let state = self.session_directory.clone();
-        let generation = self.project_navigation.generation;
-        let gateway_generation = self.project_navigation.gateway_generation;
-        let vault = self.vault_root.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(gateways) = t3_gateways(&this, state.clone(), cx).await else {
-                return;
-            };
-            let managers = projects
-                .iter()
-                .map(|p| (p.folder.clone(), p.manager.clone()))
-                .collect();
-            let kept = gateways.clone();
-            let scan = vault.clone();
-            let icon_projects = projects.clone();
-            let icon_gateways = gateways.clone();
-            let refresh = cx
-                .background_executor()
-                .spawn(async move {
-                    refresh_project_icons(&scan, &icon_projects, &icon_gateways, state.as_deref())
-                })
-                .await;
-            let current = this
-                .update_in_own_window(cx, |this, _, cx| {
-                    if this.vault_root != vault
-                        || this.project_navigation.generation != generation
-                        || this.project_navigation.gateway_generation != gateway_generation
-                    {
-                        return false;
-                    }
-                    this.project_navigation.t3_gateways = kept;
-                    this.merge_icon_links(
-                        refresh.confirmed.into_iter().collect(),
-                        refresh.links,
-                        cx,
-                    );
-                    true
-                })
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
-            let (statuses, activity) = cx
-                .background_executor()
-                .spawn(async move { okilum_t3::projects::observe(&projects, &gateways) })
-                .await;
-            let _ = this.update_in_own_window(cx, |this, _, cx| {
-                if this.vault_root == vault
-                    && this.project_navigation.generation == generation
-                    && this.project_navigation.gateway_generation == gateway_generation
-                {
-                    this.project_navigation.statuses = statuses;
-                    this.project_navigation.activity = activity;
-                    this.project_navigation.status_managers = managers;
-
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        refresh_project_statuses(self, window, cx);
     }
 
-    /// T3's word on these projects' icons replaces what was known of them.
+    #[cfg(test)]
     pub(super) fn merge_icon_links(
         &mut self,
         folders: Vec<PathBuf>,
         links: std::collections::BTreeMap<PathBuf, Counterpart>,
         cx: &mut Context<Self>,
     ) {
-        let icons = cx.default_global::<okilum_shell_kit::project_avatar::ProjectIcons>();
-        for folder in folders {
-            icons.links.remove(&folder);
-        }
-        icons.links.extend(links);
-        for picker in self.pickers() {
-            picker.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
+        merge_icon_links(self, folders, links, cx);
     }
 
-    /// The entered project's T3 icon, without the full status sweep.
-    fn refresh_project_icon(
-        &mut self,
-        project: Project,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if project.environment.is_none() {
-            return;
-        }
-        let state = self.session_directory.clone();
-        let vault = self.vault_root.clone();
-        let known = self.project_navigation.t3_gateways.clone();
-        let gateway_generation = self.project_navigation.gateway_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let gateways = if known.is_empty() {
-                match t3_gateways(&this, state.clone(), cx).await {
-                    Some(gateways) => gateways,
-                    None => return,
-                }
-            } else {
-                known
-            };
-            let kept = gateways.clone();
-            let scan = vault.clone();
-            let refresh = cx
-                .background_executor()
-                .spawn(async move {
-                    refresh_project_icons(
-                        &scan,
-                        std::slice::from_ref(&project),
-                        &gateways,
-                        state.as_deref(),
-                    )
-                })
-                .await;
-            let _ = this.update_in_own_window(cx, |this, _, cx| {
-                if this.vault_root != vault
-                    || this.project_navigation.gateway_generation != gateway_generation
-                {
-                    return;
-                }
-                if this.project_navigation.t3_gateways.is_empty() {
-                    this.project_navigation.t3_gateways = kept;
-                }
-                this.merge_icon_links(refresh.confirmed.into_iter().collect(), refresh.links, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Right-click on a project (#1627): «Change icon…» at the pointer.
     pub(super) fn open_project_menu(
         &mut self,
         project: Project,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gpui_component::menu::{PopupMenu, PopupMenuItem};
-        self.close_project_switcher(window, cx);
-        let reader = cx.entity().downgrade();
-        let local_reader = reader.clone();
-        let local_project = project.clone();
-        let local_request = self.project_request;
-        let popup = PopupMenu::build(window, cx, move |menu, _, _| {
-            let reader = reader.clone();
-            let project = project.clone();
-            menu.item(
-                PopupMenuItem::new("Change icon…").on_click(move |_, window, cx| {
-                    let project = project.clone();
-                    let _ = reader.update(cx, |this, cx| {
-                        this.open_project_icon_dialog(project, window, cx)
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new("Connect / reconnect existing local T3 project…").on_click({
-                    let reader = local_reader.clone();
-                    let project = local_project.clone();
-                    move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            if this.project_request != local_request
-                                || !this.local_binding_target_current(&project)
-                            {
-                                return;
-                            }
-                            this.open_local_project_binding(project.clone(), window, cx);
-                        });
-                    }
-                }),
-            )
-        });
-        cx.subscribe(&popup, |this, dismissed, _: &DismissEvent, cx| {
-            if this
-                .file_menu
-                .as_ref()
-                .is_some_and(|(menu, _)| menu.entity_id() == dismissed.entity_id())
-            {
-                this.file_menu = None;
-                cx.notify();
-            }
-        })
-        .detach();
-        popup.focus_handle(cx).focus(window, cx);
-        self.file_menu = Some((popup, window.mouse_position()));
-        cx.notify();
+        open_project_menu(self, project, window, cx);
     }
 
-    /// T3 Code's «Choose project icon»; Save and Reset store the choice.
     pub(super) fn open_project_icon_dialog(
         &mut self,
         project: Project,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gpui_component::WindowExt as _;
-        use okilum_shell_kit::project_icon_dialog::{IconDialogEvent, ProjectIconDialog, TITLE};
-        self.file_menu = None;
-        let current = okilum_shell_kit::project_avatar::manual_icon(&project, cx);
-        let name = project.name.clone();
-        let dialog = cx.new(|cx| ProjectIconDialog::new(&name, current.as_ref(), window, cx));
-        // The choice arrives with the window of the press. A subscription
-        // would run in the Reader's "current window" instead: whichever
-        // window drew the Reader last (another vault window, Settings), or
-        // none, and Save then did nothing at all.
-        let reader = cx.entity().downgrade();
-        dialog.update(cx, |dialog, _| {
-            dialog.on_choice(move |event, window, cx| {
-                let icon = match event {
-                    IconDialogEvent::Cancel => {
-                        window.close_dialog(cx);
-                        return;
-                    }
-                    IconDialogEvent::Reset => None,
-                    IconDialogEvent::Save(icon) => Some(icon.clone()),
-                };
-                window.close_dialog(cx);
-                let project = project.clone();
-                if reader
-                    .update(cx, |this, cx| {
-                        this.save_project_icon(project, icon, window, cx)
-                    })
-                    .is_err()
-                {
-                    diagnostic_error!("Project icon: the window that asked for the icon is gone");
-                }
-            })
-        });
-        let content = dialog.clone();
-        window.open_dialog(cx, move |d, _, _| {
-            d.title(TITLE)
-                .width(px(520.))
-                .on_ok(|_, _, _| false)
-                .child(content.clone())
-        });
-        // The dialog takes the focus as it opens; the search gets it after.
-        window.defer(cx, move |window, cx| {
-            dialog.update(cx, |dialog, cx| {
-                let tab = dialog.draft().tab;
-                dialog.set_tab(tab, window, cx)
-            });
-        });
-        cx.notify();
+        open_project_icon_dialog(self, project, window, cx);
     }
 
-    /// Where T3 logos of repositories checked out elsewhere are kept.
-    fn project_logo_cache(&self) -> Option<PathBuf> {
-        self.session_directory
-            .as_ref()
-            .map(|state| state.join("project-logos"))
-    }
-
-    /// In T3 for a project T3 has, in project.yaml otherwise (#1627). The
-    /// project shows the choice at once; T3 or project.yaml confirms it,
-    /// and a failure puts the old icon back and says why in a toast.
+    #[cfg(test)]
     pub(super) fn save_project_icon(
         &mut self,
         project: Project,
@@ -766,230 +294,69 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = icon.as_ref().map_or("reset", ProjectIcon::kind);
-        let target = match project.environment.as_deref() {
-            Some(alias) => format!("t3:{alias}"),
-            None => "project manifest".into(),
-        };
-        diagnostic_error!(
-            "Project icon: saving project={:?} folder={} kind={kind} target={target}",
-            project.name,
-            project.folder.display()
-        );
-        let shown = self.shown_project_icon(&project.folder, cx);
-        self.show_project_icon(&project.folder, icon.as_ref(), cx);
-        let vault = self.vault_root.clone();
-        let known = self
-            .project_navigation
-            .t3
-            .gateway_for(&project)
-            .or_else(|| {
-                project
-                    .environment
-                    .as_ref()
-                    .and_then(|alias| self.project_navigation.t3_gateways.get(alias).cloned())
-            });
-        let connect = known.is_none()
-            && project.environment.is_some()
-            && self.project_navigation.t3_gateways.is_empty();
-        let state = self.session_directory.clone();
-        let logos = self.project_logo_cache();
-        cx.spawn_in(window, async move |this, cx| {
-            let gateway = match known {
-                Some(gateway) => Some(gateway),
-                None if connect => {
-                    let gateways = t3_gateways(&this, state.clone(), cx)
-                        .await
-                        .unwrap_or_default();
-                    project
-                        .environment
-                        .as_ref()
-                        .and_then(|alias| gateways.get(alias).cloned())
-                }
-                None => None,
-            };
-            let target = project.clone();
-            let scan = vault.clone();
-            let saved = cx
-                .background_executor()
-                .spawn(async move {
-                    let saved = okilum_t3::projects::icon::save_icon_with_logos(
-                        &scan,
-                        &target,
-                        gateway.as_deref(),
-                        icon.as_ref(),
-                        logos.as_deref(),
-                    );
-                    if let Ok(IconSaved::T3(link)) = &saved {
-                        let refresh = okilum_t3::projects::icon::CounterpartRefresh {
-                            confirmed: [target.folder.clone()].into_iter().collect(),
-                            links: [(target.folder.clone(), link.clone())]
-                                .into_iter()
-                                .collect(),
-                        };
-                        store_project_icons(
-                            state.as_deref(),
-                            std::slice::from_ref(&target),
-                            &refresh,
-                        );
-                    }
-                    saved
-                })
-                .await;
-            let result = match &saved {
-                Ok(IconSaved::T3(link)) => format!("ok t3 project={}", link.project_id),
-                Ok(IconSaved::Manifest(_)) => "ok project manifest".into(),
-                Err(error) => format!("error: {error:#}"),
-            };
-            diagnostic_error!(
-                "Project icon: saved project={:?} kind={kind} result={result}",
-                project.name
-            );
-            let delivered = this.update_in_own_window(cx, |this, window, cx| {
-                if this.vault_root == vault {
-                    this.finish_project_icon(project, saved, shown, window, cx);
-                }
-            });
-            if let Err(error) = delivered {
-                diagnostic_error!("Project icon: the result did not reach the window: {error:#}");
-            }
-        })
-        .detach();
+        save_project_icon(self, project, icon, window, cx);
     }
 
-    /// What a project shows now: its T3 link and its project.yaml icon.
-    fn shown_project_icon(&self, folder: &Path, cx: &App) -> ShownIcon {
-        let navigation = &self.project_navigation;
-        ShownIcon {
-            link: cx
-                .try_global::<okilum_shell_kit::project_avatar::ProjectIcons>()
-                .and_then(|icons| icons.links.get(folder).cloned()),
-            manifest: navigation
-                .active
-                .iter()
-                .chain(navigation.discovery.projects.iter())
-                .find(|p| p.folder == folder)
-                .and_then(|p| p.appearance.icon.clone()),
-        }
+    pub(super) fn release_picker_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        release_picker_focus(self, window, cx);
     }
 
-    /// Shows `icon` on the project before T3 or project.yaml has it.
-    fn show_project_icon(
+    pub(super) fn sync_projects_picker(&mut self, cx: &mut Context<Self>) {
+        sync_projects_picker(self, cx);
+    }
+
+    pub(crate) fn resume_t3_picker_after_pairing(&mut self, cx: &mut Context<Self>) {
+        t3_picker::resume_t3_picker_after_pairing(self, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_t3_projects(
         &mut self,
-        folder: &Path,
-        icon: Option<&ProjectIcon>,
+        projects: &[(&str, &str)],
         cx: &mut Context<Self>,
     ) {
-        let linked = match cx
-            .default_global::<okilum_shell_kit::project_avatar::ProjectIcons>()
-            .links
-            .get_mut(folder)
-        {
-            Some(link) => {
-                link.icon = icon.cloned();
-                true
-            }
-            None => false,
-        };
-        if linked {
-            self.refresh_project_avatars(cx);
-        } else {
-            self.set_manifest_icon(folder, icon.cloned(), cx);
-        }
+        t3_picker::fixture_t3_projects(self, projects, cx);
     }
 
-    /// Puts back what the project showed before a failed save.
-    fn restore_project_icon(&mut self, folder: &Path, shown: ShownIcon, cx: &mut Context<Self>) {
-        let icons = cx.default_global::<okilum_shell_kit::project_avatar::ProjectIcons>();
-        match shown.link {
-            Some(link) => {
-                icons.links.insert(folder.to_owned(), link);
-            }
-            None => {
-                icons.links.remove(folder);
-            }
-        }
-        self.set_manifest_icon(folder, shown.manifest, cx);
-    }
-
-    fn set_manifest_icon(
+    pub(crate) fn enter_t3_project(
         &mut self,
-        folder: &Path,
-        icon: Option<ProjectIcon>,
-        cx: &mut Context<Self>,
-    ) {
-        let navigation = &mut self.project_navigation;
-        for known in navigation
-            .discovery
-            .projects
-            .iter_mut()
-            .chain(navigation.active.iter_mut())
-            .filter(|p| p.folder == folder)
-        {
-            known.appearance.icon = icon.clone();
-        }
-        self.sync_projects_picker(cx);
-        self.refresh_project_avatars(cx);
-    }
-
-    /// Every avatar redraws: the pickers and the sidebar header.
-    fn refresh_project_avatars(&mut self, cx: &mut Context<Self>) {
-        for picker in self.pickers() {
-            picker.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
-    }
-
-    fn finish_project_icon(
-        &mut self,
-        project: Project,
-        saved: anyhow::Result<IconSaved>,
-        shown: ShownIcon,
+        id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let folder = project.folder.clone();
-        match saved {
-            Ok(IconSaved::T3(counterpart)) => {
-                let links = std::collections::BTreeMap::from([(folder.clone(), counterpart)]);
-                self.merge_icon_links(vec![folder], links, cx);
-            }
-            Ok(IconSaved::Manifest(read_back)) => {
-                let appearance = read_back.appearance.clone();
-                let navigation = &mut self.project_navigation;
-                for known in navigation
-                    .discovery
-                    .projects
-                    .iter_mut()
-                    .chain(navigation.active.iter_mut())
-                    .filter(|p| p.folder == folder)
-                {
-                    known.appearance = appearance.clone();
-                }
-                self.sync_projects_picker(cx);
-                self.merge_icon_links(vec![folder], Default::default(), cx);
-            }
-            Err(error) => {
-                self.restore_project_icon(&folder, shown, cx);
-                reader_toast::error(
-                    format!("Cannot change the icon of {}: {error:#}", project.name),
-                    window,
-                    cx,
-                );
-            }
-        }
-        cx.notify();
+        t3_picker::enter_t3_project(self, id, window, cx);
     }
 
-    /// Every mounted picker: the Projects section and the title-bar switcher.
-    fn pickers(&self) -> Vec<Entity<ProjectsPicker>> {
-        let navigation = &self.project_navigation;
-        navigation
-            .picker
-            .iter()
-            .chain(navigation.switcher.iter())
-            .cloned()
-            .collect()
+    pub(crate) fn reset_t3_dashboard(&mut self) {
+        t3_picker::reset_t3_dashboard(self);
+    }
+
+    pub(crate) fn close_t3_dashboard_chat(&mut self) {
+        t3_picker::close_t3_dashboard_chat(self);
+    }
+
+    pub(crate) fn sync_t3_dashboard_vault(
+        &mut self,
+        changes: Option<&okilum_core::Changes>,
+        cx: &mut Context<Self>,
+    ) {
+        t3_picker::sync_t3_dashboard_vault(self, changes, cx);
+    }
+
+    pub(crate) fn render_t3_dashboard_manager(&self) -> Option<AnyElement> {
+        t3_picker::render_t3_dashboard_manager(self)
+    }
+
+    pub(crate) fn has_t3_dashboard_manager(&self) -> bool {
+        t3_picker::has_t3_dashboard_manager(self)
+    }
+
+    pub(crate) fn viewing_t3_dashboard(&self) -> bool {
+        t3_picker::viewing_t3_dashboard(self)
+    }
+
+    pub(crate) fn render_t3_dashboard(&self, cx: &mut Context<Self>) -> AnyElement {
+        t3_picker::render_t3_dashboard(self, cx)
     }
 
     pub(super) fn enter_vault_project(
@@ -1150,8 +517,8 @@ impl Reader {
             recent.truncate(32);
             self.save_sidebar(cx);
         } else {
-            self.record_recent_project(&project.folder, cx);
-            self.refresh_project_icon(project.clone(), window, cx);
+            record_recent_project(self, &project.folder, cx);
+            refresh_project_icon(self, project.clone(), window, cx);
         }
         self.sync_projects_picker(cx);
         self.release_picker_focus(window, cx);
@@ -1181,7 +548,7 @@ impl Reader {
         self.project_navigation.t3.active_id = None;
         self.reset_t3_dashboard();
         self.project_navigation.section = Section::Reader;
-        for picker in self.pickers() {
+        for picker in pickers(self) {
             picker.update(cx, |picker, cx| {
                 picker.set_active(None, cx);
                 picker.set_active_t3(None, cx);
@@ -1208,150 +575,6 @@ impl Reader {
                 .set_offset(saved.tree_offset);
         }
         cx.notify();
-    }
-
-    /// The hidden picker's search must not keep keyboard focus from the note.
-    pub(super) fn release_picker_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.pickers().iter().any(|picker| {
-            gpui::Focusable::focus_handle(picker.read(cx), cx).contains_focused(window, cx)
-        });
-        if focused {
-            self.restore_document_focus(window, cx);
-        }
-    }
-
-    fn recent_project_folders(&self) -> Vec<PathBuf> {
-        self.sidebar
-            .recent_projects
-            .iter()
-            .map(|rel| self.vault_root.join(rel))
-            .collect()
-    }
-
-    /// One picker per vault generation; `reset_vault_projects` drops it.
-    fn ensure_projects_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_navigation.picker.is_some() {
-            return;
-        }
-        let picker = self.new_projects_picker(Presentation::Page, window, cx);
-        self.project_navigation.picker = Some(picker);
-    }
-
-    /// The switcher's popover: the same component, discovery and recents.
-    fn ensure_switcher_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ProjectsPicker> {
-        if let Some(picker) = &self.project_navigation.switcher {
-            return picker.clone();
-        }
-        let picker = self.new_projects_picker(Presentation::Popover, window, cx);
-
-        cx.subscribe_in(&picker, window, |this, _, _: &DismissEvent, window, cx| {
-            // Esc closes. A press on the switcher itself is its own toggle
-            // click, so the outside-press dismissal leaves it to that click.
-            if window.last_input_was_keyboard()
-                || !this.title_nav.on_switcher(window.mouse_position())
-            {
-                this.close_project_switcher(window, cx);
-            }
-        })
-        .detach();
-        cx.subscribe_in(&picker, window, |this, _, _: &LeaveProject, window, cx| {
-            this.close_project_switcher(window, cx);
-            this.leave_vault_project(window, cx);
-        })
-        .detach();
-        self.project_navigation.switcher = Some(picker.clone());
-        picker
-    }
-
-    fn new_projects_picker(
-        &mut self,
-        presentation: Presentation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ProjectsPicker> {
-        let model = self.projects_picker_model();
-        let picker = cx.new(|cx| ProjectsPicker::new(model, presentation, window, cx));
-        let active_id = self.project_navigation.t3.active_id.clone();
-        picker.update(cx, |picker, cx| picker.set_active_t3(active_id, cx));
-        cx.subscribe_in(&picker, window, |this, _, event: &Selected, window, cx| {
-            this.close_project_switcher(window, cx);
-            if let Some(id) = &event.1 {
-                this.enter_t3_project(id, window, cx);
-            }
-        })
-        .detach();
-        cx.subscribe_in(
-            &picker,
-            window,
-            |this, _, event: &ProjectMenu, window, cx| {
-                this.open_project_menu(event.0.clone(), window, cx);
-            },
-        )
-        .detach();
-        // «+ New project…» asks for the folder (#1475).
-        cx.subscribe_in(&picker, window, |this, _, _: &NewProject, window, cx| {
-            this.open_new_project_dialog(None, window, cx);
-        })
-        .detach();
-        picker
-    }
-
-    fn projects_picker_model(&self) -> PickerModel {
-        let mut model = PickerModel::new_with_folders(
-            self.vault_root.clone(),
-            Discovery::default(),
-            self.recent_project_folders(),
-            self.vault.folders().clone(),
-        );
-        model.refresh_t3(
-            self.project_navigation.t3.picker_entries(),
-            self.sidebar.recent_t3_projects.clone(),
-            self.project_navigation.t3.linked_groups(),
-            self.project_navigation.t3.error.clone(),
-        );
-        model
-    }
-
-    pub(super) fn sync_projects_picker(&mut self, cx: &mut Context<Self>) {
-        let t3 = &self.project_navigation.t3;
-        for picker in self.pickers() {
-            picker.update(cx, |picker, cx| {
-                picker.update_t3(
-                    t3.picker_entries(),
-                    self.sidebar.recent_t3_projects.clone(),
-                    t3.linked_groups(),
-                    t3.error.clone(),
-                    t3.loading,
-                    cx,
-                );
-                picker.set_active_t3(t3.active_id.clone(), cx);
-            });
-        }
-    }
-
-    fn record_recent_project(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        let Ok(relative) = folder.strip_prefix(&self.vault_root) else {
-            return;
-        };
-        let relative = okilum_core::vault::note_path(relative);
-        let recent = &mut self.sidebar.recent_projects;
-        if recent.first() != Some(&relative) {
-            recent.retain(|p| p != &relative);
-            recent.insert(0, relative);
-            recent.truncate(32);
-            self.save_sidebar(cx);
-        }
-        for picker in self.pickers() {
-            let folder = folder.to_owned();
-            picker.update(cx, |picker, cx| {
-                picker.record_opened(&folder, cx);
-                picker.set_active(Some(folder.clone()), cx);
-            });
-        }
     }
 
     pub(super) fn render_app_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2588,7 +1811,8 @@ mod local_reader_without_t3_tests {
             *probe.connects.lock().unwrap(),
             [("test".to_owned(), origin.clone())]
         );
-        assert_eq!(t3.calls(), ["list_projects"]);
+        // The picker reads the selected server identity when starting the directory.
+        assert_eq!(t3.calls(), ["list_projects", "server_identity"]);
         assert_eq!(probe.manager_gateways.load(SeqCst), 0);
         reader.read_with(visual, |r, cx| {
             let navigation = &r.project_navigation;
