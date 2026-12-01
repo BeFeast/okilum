@@ -1,6 +1,9 @@
 //! Read-only local media surfaces. Opening a document never launches another app.
 use crate::prelude::*;
 
+mod timing;
+pub use timing::duration_seconds;
+
 pub fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -22,42 +25,129 @@ pub fn relative_file(root: &Path, path: &Path) -> anyhow::Result<String> {
     Ok(okilum_core::vault::note_path(relative))
 }
 
-pub fn video_card(root: &Path, path: &Path, cx: &App) -> AnyElement {
-    let relative = relative_file(root, path).ok();
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let details = std::fs::metadata(path)
-        .map(|m| format!("Video · {} bytes", m.len()))
-        .unwrap_or_else(|_| "This video couldn’t be read.".into());
-    let mut card = v_flex()
-        .id(SharedString::from(path.to_string_lossy().into_owned()))
-        .gap_3()
-        .p_4()
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded_md()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(details),
-        );
-    if let Some(rel) = relative {
-        let root = root.to_path_buf();
-        card = card.child(
-            Button::new("video-open-system")
-                .label("Open with default app")
-                .debug_selector(|| "video-open-system".into())
-                .on_click(move |_, window, cx| {
-                    reader_files::run(reader_files::FileAction::Open, &root, &rel, window, cx);
-                }),
-        );
+pub fn video_card(root: &Path, path: &Path, window: &mut Window, cx: &mut App) -> AnyElement {
+    window
+        .use_keyed_state(
+            SharedString::from(format!("video:{}:{}", root.display(), path.display())),
+            cx,
+            |_, cx| VideoCard::new(root.to_owned(), path.to_owned(), cx),
+        )
+        .into_any_element()
+}
+
+struct VideoDetails {
+    relative: String,
+    bytes: u64,
+    duration: Option<std::time::Duration>,
+}
+
+impl VideoDetails {
+    fn read(root: &Path, path: &Path) -> anyhow::Result<Self> {
+        let relative = relative_file(root, path)?;
+        let checked = reader_files::checked_path(root, &relative)?;
+        let metadata = std::fs::metadata(&checked)?;
+        anyhow::ensure!(metadata.is_file(), "Choose a regular video file");
+        let duration = duration_seconds(&checked, u64::MAX)
+            .ok()
+            .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok());
+        Ok(Self {
+            relative,
+            bytes: metadata.len(),
+            duration,
+        })
     }
-    card.into_any_element()
+
+    fn label(&self) -> String {
+        let duration = self.duration.map_or_else(
+            || "Duration unavailable".to_owned(),
+            |duration| {
+                let seconds = duration.as_secs();
+                let hours = seconds / 3600;
+                let minutes = seconds / 60 % 60;
+                let seconds = seconds % 60;
+                if hours == 0 {
+                    format!("{minutes}:{seconds:02}")
+                } else {
+                    format!("{hours}:{minutes:02}:{seconds:02}")
+                }
+            },
+        );
+        format!("Video · {} bytes · {duration}", self.bytes)
+    }
+}
+
+struct VideoCard {
+    root: PathBuf,
+    name: String,
+    details: Option<anyhow::Result<VideoDetails>>,
+    _load: Task<()>,
+}
+
+impl VideoCard {
+    fn new(root: PathBuf, path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let probe_root = root.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { VideoDetails::read(&probe_root, &path) });
+        let load = cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.details = Some(result);
+                cx.notify();
+            });
+        });
+        Self {
+            root,
+            name,
+            details: None,
+            _load: load,
+        }
+    }
+}
+
+impl Render for VideoCard {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let details = match &self.details {
+            None => "Reading video details…".into(),
+            Some(Ok(details)) => details.label(),
+            Some(Err(_)) => "This video couldn’t be read.".into(),
+        };
+        let mut card = v_flex()
+            .gap_3()
+            .p_4()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.name.clone()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(details),
+            );
+        if let Some(Ok(details)) = &self.details {
+            let root = self.root.clone();
+            let rel = details.relative.clone();
+            card = card.child(
+                Button::new("video-open-system")
+                    .label("Open with default app")
+                    .debug_selector(|| "video-open-system".into())
+                    .on_click(move |_, window, cx| {
+                        reader_files::run(reader_files::FileAction::Open, &root, &rel, window, cx);
+                    }),
+            );
+        }
+        card
+    }
 }
 
 #[cfg(test)]
@@ -99,8 +189,8 @@ mod tests {
 
     struct Card(PathBuf);
     impl Render for Card {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            video_card(self.0.parent().unwrap(), &self.0, cx)
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            video_card(self.0.parent().unwrap(), &self.0, window, cx)
         }
     }
 

@@ -412,6 +412,7 @@ impl VaultWatcher {
                     || relative.extension().is_some_and(|ext| ext == "jsonl")
                     || crate::vault::note_path(relative) == crate::now_feed::SNAPSHOT_PATH
                     || crate::vault::note_path(relative) == crate::now_feed::PEOPLE_PATH
+                    || crate::vault::note_path(relative) == crate::ai_digest::INDEX_PATH
                 {
                     let parent = relative.parent().unwrap_or(Path::new(""));
                     self.pending
@@ -420,6 +421,7 @@ impl VaultWatcher {
                     let noted = crate::vault::note_path(relative);
                     if noted == crate::now_feed::SNAPSHOT_PATH
                         || noted == crate::now_feed::PEOPLE_PATH
+                        || noted == crate::ai_digest::INDEX_PATH
                     {
                         self.pending.directories.insert(noted);
                     }

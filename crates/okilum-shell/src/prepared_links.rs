@@ -238,6 +238,19 @@ impl Reader {
                             document.built_in = matches!(source, std::borrow::Cow::Borrowed(_));
                             return Ok((document, None));
                         }
+                        // Generated from @views/out/digests.json unless the vault
+                        // has its own note at this path (#3354).
+                        if rel == okilum_core::ai_digest::VIEW_PATH {
+                            if let Some(source) = okilum_core::ai_digest::view_source(&vault.root) {
+                                let mut document = PreparedDocument::from(
+                                    okilum_core::render::reader_document_from_source(
+                                        &vault, &rel, &source,
+                                    ),
+                                );
+                                document.built_in = true;
+                                return Ok((document, None));
+                            }
+                        }
                         #[cfg(target_os = "macos")]
                         reader_icloud::materialize(&vault.root.join(&rel), || {
                             cloud_send.send_blocking(()).map_err(|_| anyhow::anyhow!("Opening cancelled"))

@@ -846,6 +846,7 @@ impl Reader {
                 .child(div().p_6().child(reader_media::video_card(
                     &self.vault_root,
                     &preview.path,
+                    window,
                     cx,
                 )))
                 .into_any_element();
