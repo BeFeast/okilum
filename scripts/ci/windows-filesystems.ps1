@@ -99,15 +99,36 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Owned ReFS VHDX detach failed' }
     }
     # All paths under this UUID directory were created by this invocation.
-    for ($attempt = 1; $attempt -le 5; $attempt++) {
-        if (!(Test-Path -LiteralPath $owned)) { break }
-        try {
-            Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
-            break
-        } catch {
-            if (!(Test-Path -LiteralPath $owned)) { break }
-            if ($attempt -eq 5) { throw }
-            Start-Sleep -Milliseconds (200 * $attempt)
-        }
-    }
+    # Python's Windows rmtree handles junctions without traversing them and
+    # reports the child that could not be removed.
+    python -c @'
+import os
+import shutil
+import stat
+import sys
+import time
+
+def clear_readonly(remove, path, error):
+    if isinstance(error[1], FileNotFoundError):
+        return
+    if isinstance(error[1], PermissionError):
+        info = os.lstat(path)
+        if not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if not info.st_mode & stat.S_IWRITE:
+                os.chmod(path, info.st_mode | stat.S_IWRITE)
+                remove(path)
+                return
+    raise error[1]
+
+root = sys.argv[1]
+for attempt in range(5):
+    try:
+        shutil.rmtree(root, onerror=clear_readonly)
+        break
+    except OSError:
+        if attempt == 4:
+            raise
+        time.sleep(0.2 * (attempt + 1))
+'@ $owned
+    if ($LASTEXITCODE -ne 0) { throw "Failed to remove the native test fixture ($LASTEXITCODE)" }
 }
