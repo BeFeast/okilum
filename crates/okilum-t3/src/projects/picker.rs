@@ -1,5 +1,6 @@
 //! Shared presentation model for the title-bar picker and command palette.
 //! Discovery, manifest parsing and live manager checks stay in `projects`.
+use super::catalog;
 use super::{Discovery, Kind, Manager, Project, Status};
 use okilum_core::vault_conventions::Folders;
 use std::sync::Arc;
@@ -107,11 +108,13 @@ pub enum GroupKey {
 pub struct RowKey {
     pub group: GroupKey,
     pub folder: PathBuf,
+    pub t3_id: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Row {
     pub key: RowKey,
     pub project: Project,
+    pub t3: Option<T3Entry>,
     pub domain: String,
     /// Human breadcrumbs distinguish identical names without exposing absolute paths.
     pub location: String,
@@ -152,6 +155,17 @@ pub struct Group {
     pub problems: Vec<Problem>,
 }
 
+/// A picker entry projected from the T3 catalog in the context of this vault.
+#[derive(Clone, Debug)]
+pub struct T3Entry {
+    pub id: String,
+    pub group: catalog::Group,
+    pub vault_folder: Option<PathBuf>,
+    pub repository: Option<String>,
+    pub project: Project,
+    pub activity: catalog::Activity,
+}
+
 pub struct PickerModel {
     vault: PathBuf,
     folders: Arc<Folders>,
@@ -162,6 +176,9 @@ pub struct PickerModel {
     collapsed: BTreeSet<String>,
     recent: Vec<PathBuf>,
     observations: BTreeMap<PathBuf, ManagerObservation>,
+    t3: Option<Vec<T3Entry>>,
+    recent_t3: Vec<String>,
+    connection_error: Option<String>,
 }
 impl PickerModel {
     /// `recent` is most-recent-first, scoped to this vault. It records confirmed
@@ -187,6 +204,9 @@ impl PickerModel {
             collapsed: BTreeSet::new(),
             recent,
             observations: BTreeMap::new(),
+            t3: None,
+            recent_t3: Vec::new(),
+            connection_error: None,
         };
         model.refresh(discovery);
         model
@@ -210,6 +230,127 @@ impl PickerModel {
                 .then(a.folder.cmp(&b.folder))
         });
     }
+    pub fn refresh_t3(
+        &mut self,
+        mut entries: Vec<T3Entry>,
+        recent: Vec<String>,
+        error: Option<String>,
+    ) {
+        entries.sort_by_cached_key(|entry| (entry.project.name.to_lowercase(), entry.id.clone()));
+        self.t3 = Some(entries);
+        self.recent_t3 = recent;
+        self.connection_error = error;
+    }
+
+    pub fn is_t3(&self) -> bool {
+        self.t3.is_some()
+    }
+
+    pub fn connection_error(&self) -> Option<&str> {
+        self.connection_error.as_deref()
+    }
+
+    fn t3_groups(&self, entries: &[T3Entry]) -> Vec<Group> {
+        let matches = |entry: &T3Entry| {
+            let location = entry
+                .vault_folder
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&self.vault).ok());
+            let location = location
+                .map(|path| path.to_string_lossy())
+                .unwrap_or_default();
+            let haystack = format!(
+                "{} {} {} {}",
+                entry.project.name,
+                location,
+                entry.repository.as_deref().unwrap_or_default(),
+                entry.group.label()
+            )
+            .to_lowercase();
+            self.filter.matches(entry.project.kind)
+                && self
+                    .query
+                    .split_whitespace()
+                    .all(|word| haystack.contains(&word.to_lowercase()))
+        };
+        let row = |entry: &T3Entry, group| Row {
+            key: RowKey {
+                group,
+                folder: PathBuf::new(),
+                t3_id: Some(entry.id.clone()),
+            },
+            project: entry.project.clone(),
+            t3: Some(entry.clone()),
+            domain: entry.group.label().into(),
+            location: entry
+                .vault_folder
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&self.vault).ok())
+                .map(|path| {
+                    if path.as_os_str().is_empty() {
+                        "Vault".into()
+                    } else {
+                        okilum_core::vault::note_path(path)
+                    }
+                })
+                .unwrap_or_else(|| "без vault".into()),
+            manager: ManagerIndicator::NotStarted,
+            manager_detail: None,
+        };
+        let mut seen = BTreeSet::new();
+        let recent: Vec<_> = self
+            .recent_t3
+            .iter()
+            .filter_map(|id| entries.iter().find(|entry| &entry.id == id))
+            .chain(self.recent.iter().filter_map(|folder| {
+                // Existing history is folder-based. Only migrate an unambiguous match.
+                let mut matching = entries
+                    .iter()
+                    .filter(|entry| entry.vault_folder.as_ref() == Some(folder));
+                let entry = matching.next()?;
+                matching.next().is_none().then_some(entry)
+            }))
+            .filter(|entry| seen.insert(&entry.id) && matches(entry))
+            .take(RECENT_LIMIT)
+            .map(|entry| row(entry, GroupKey::Recent))
+            .collect();
+        let mut groups = Vec::new();
+        if !recent.is_empty() {
+            groups.push(Group {
+                key: GroupKey::Recent,
+                label: "Recent".into(),
+                count: recent.len(),
+                collapsed: false,
+                rows: recent,
+                problems: Vec::new(),
+            });
+        }
+        for group in catalog::Group::ALL {
+            let label = group.label();
+            let key = GroupKey::Domain(label.into());
+            let collapsed = self.query.trim().is_empty() && self.collapsed.contains(label);
+            let matching = entries
+                .iter()
+                .filter(|entry| entry.group == group && matches(entry));
+            let count = matching.clone().count();
+            if count > 0 {
+                groups.push(Group {
+                    key: key.clone(),
+                    label: label.into(),
+                    count,
+                    collapsed,
+                    rows: if collapsed {
+                        Vec::new()
+                    } else {
+                        matching.map(|entry| row(entry, key.clone())).collect()
+                    },
+                    problems: Vec::new(),
+                });
+            }
+        }
+        groups
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -370,8 +511,10 @@ impl PickerModel {
             key: RowKey {
                 group,
                 folder: project.folder.clone(),
+                t3_id: None,
             },
             project: project.clone(),
+            t3: None,
             domain: domain(&self.vault, &self.folders, &project.folder).expect("validated project"),
             location,
             manager: self.indicator(project),
@@ -379,6 +522,9 @@ impl PickerModel {
         }
     }
     pub fn groups(&self) -> Vec<Group> {
+        if let Some(entries) = &self.t3 {
+            return self.t3_groups(entries);
+        }
         let mut groups = Vec::new();
         let mut seen = BTreeSet::new();
         let recent: Vec<_> = self

@@ -1,13 +1,15 @@
 //! Project workspace owns Board and Manager; Files restores the vault browser.
 use super::*;
 use okilum_shell_kit::projects_picker::{
-    picker::{ManagerObservation, PickerModel},
-    LeaveProject, NewProject, Presentation, ProjectMenu, ProjectsPicker, Selected,
+    picker::PickerModel, LeaveProject, NewProject, Presentation, ProjectMenu, ProjectsPicker,
+    Selected,
 };
 use okilum_t3::projects::{
     icon::{Counterpart, ProjectIcon, Saved as IconSaved},
     Discovery, Project,
 };
+
+mod t3_picker;
 
 pub(super) type Gateways = std::collections::BTreeMap<String, Arc<dyn okilum_t3::ManagerGateway>>;
 
@@ -284,6 +286,7 @@ pub(super) enum Section {
 #[derive(Default)]
 pub(super) struct State {
     pub section: Section,
+    pub(super) t3: t3_picker::Directory,
     pub discovery: Discovery,
     pub status_managers: std::collections::BTreeMap<PathBuf, okilum_t3::projects::Manager>,
     pub statuses: std::collections::BTreeMap<PathBuf, okilum_t3::projects::Status>,
@@ -397,6 +400,7 @@ impl Reader {
             let generation = self.project_navigation.generation;
             self.project_navigation.loading = true;
             self.ensure_projects_picker(window, cx);
+            let loading = self.project_navigation.t3.loading;
             if let Some(picker) = &self.project_navigation.picker {
                 let active = self
                     .project_navigation
@@ -404,12 +408,15 @@ impl Reader {
                     .as_ref()
                     .map(|p| p.folder.clone());
                 picker.update(cx, |picker, cx| {
-                    picker.set_loading(true, cx);
+                    picker.set_loading(loading, cx);
                     picker.set_active(active, cx);
                     picker.focus_input(window, cx);
                 });
             }
-            self.discover_projects(generation, window, cx);
+            self.ensure_t3_picker(cx);
+            if !self.project_navigation.discovered {
+                self.discover_projects(generation, window, cx);
+            }
         }
         cx.notify();
     }
@@ -444,10 +451,7 @@ impl Reader {
                 this.project_navigation.discovery = discovery;
                 this.project_navigation.discovered = true;
                 this.project_navigation.loading = false;
-                this.sync_projects_picker(cx);
-                this.refresh_project_statuses(window, cx);
                 this.refresh_waiting(window, cx);
-                this.refresh_palette_sections(cx);
                 cx.notify();
             });
         })
@@ -463,90 +467,34 @@ impl Reader {
         let picker = self.ensure_switcher_picker(window, cx);
         let navigation = &self.project_navigation;
         let active = navigation.active.as_ref().map(|p| p.folder.clone());
-        let empty =
-            navigation.discovery.projects.is_empty() && navigation.discovery.errors.is_empty();
+        let loading = navigation.t3.loading;
         picker.update(cx, |picker, cx| {
             picker.set_query(String::new(), window, cx);
-            picker.set_loading(empty, cx);
+            picker.set_loading(loading, cx);
             picker.set_active(active, cx);
             picker.focus_input(window, cx);
         });
-        let generation = self.project_navigation.generation;
-        self.discover_projects(generation, window, cx);
+        self.ensure_t3_picker(cx);
     }
 
-    /// ⌘K lists projects too (#1518). The first open in a vault scans the
-    /// manifests once, without the manager status sweep the switcher runs;
-    /// the switcher and the Projects section rescan as before.
+    /// ⌘K shares the same subscription and vault-scoped project history.
     pub(super) fn ensure_palette_projects(&mut self, cx: &mut Context<Self>) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
-        if self.single_file || self.project_navigation.discovered || !self.vault_root.is_dir() {
-            return;
-        }
-        let generation = self.project_navigation.generation;
-        let vault = self.vault_root.clone();
-        let state = self.session_directory.clone();
-        cx.spawn(async move |this, cx| {
-            let scan = vault.clone();
-            let (discovery, icons) = cx
-                .background_executor()
-                .spawn(async move {
-                    let discovery = okilum_t3::projects::discover(&scan);
-                    let icons = cached_project_icons(state.as_deref(), &discovery.projects);
-                    collect_project_icons(state.as_deref(), &scan, &discovery.projects);
-                    (discovery, icons)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let navigation = &mut this.project_navigation;
-                if this.vault_root != vault
-                    || navigation.generation != generation
-                    || navigation.discovered
-                {
-                    return;
-                }
-                navigation.discovered = true;
-                let folders = discovery
-                    .projects
-                    .iter()
-                    .map(|p| p.folder.clone())
-                    .collect();
-                navigation.discovery = discovery;
-                this.merge_icon_links(folders, icons, cx);
-                this.sync_projects_picker(cx);
-                this.refresh_palette_sections(cx);
-            });
-        })
-        .detach();
+        self.ensure_t3_picker(cx);
     }
 
-    /// The palette's Projects section: the shared #1520 picker model's rows
-    /// for `query` (recent projects first, then by domain), each project
-    /// once. «All projects…» opens the full switcher with the same text.
     pub(super) fn palette_projects(
         &self,
         query: &str,
         limit: usize,
     ) -> Vec<okilum_shell_kit::projects_picker::picker::Row> {
-        let navigation = &self.project_navigation;
-        if navigation.discovery.projects.is_empty() {
-            return Vec::new();
-        }
-        let mut model = PickerModel::new_with_folders(
-            self.vault_root.clone(),
-            navigation.discovery.clone(),
-            self.recent_project_folders(),
-            self.vault.folders().clone(),
-        );
+        let mut model = self.projects_picker_model();
         model.set_query(query);
         let mut seen = std::collections::BTreeSet::new();
         model
             .groups()
             .into_iter()
             .flat_map(|group| group.rows)
-            .filter(|row| seen.insert(row.project.folder.clone()))
+            .filter(|row| seen.insert(row.key.t3_id.clone()))
             .take(limit)
             .collect()
     }
@@ -610,7 +558,7 @@ impl Reader {
                     this.project_navigation.statuses = statuses;
                     this.project_navigation.activity = activity;
                     this.project_navigation.status_managers = managers;
-                    this.sync_projects_picker_statuses(cx);
+
                     cx.notify();
                 }
             });
@@ -831,10 +779,16 @@ impl Reader {
         let shown = self.shown_project_icon(&project.folder, cx);
         self.show_project_icon(&project.folder, icon.as_ref(), cx);
         let vault = self.vault_root.clone();
-        let known = project
-            .environment
-            .as_ref()
-            .and_then(|alias| self.project_navigation.t3_gateways.get(alias).cloned());
+        let known = self
+            .project_navigation
+            .t3
+            .gateway_for(&project)
+            .or_else(|| {
+                project
+                    .environment
+                    .as_ref()
+                    .and_then(|alias| self.project_navigation.t3_gateways.get(alias).cloned())
+            });
         let connect = known.is_none()
             && project.environment.is_some()
             && self.project_navigation.t3_gateways.is_empty();
@@ -1089,7 +1043,10 @@ impl Reader {
                     return;
                 }
                 match fresh {
-                    Ok(project) => this.finish_enter_vault_project(project, window, cx),
+                    Ok(project) => {
+                        this.project_navigation.t3.active_id = None;
+                        this.finish_enter_vault_project(project, window, cx);
+                    }
                     Err(error) => {
                         // The failed project becomes a muted problem row, not a recent.
                         let navigation = &mut this.project_navigation;
@@ -1130,10 +1087,14 @@ impl Reader {
         {
             project.manager = okilum_t3::projects::Manager::NotStarted;
         }
-        let Ok(relative) = project.folder.strip_prefix(&self.vault_root) else {
+        let relative = project
+            .folder
+            .strip_prefix(&self.vault_root)
+            .ok()
+            .map(okilum_core::vault::note_path);
+        if relative.is_none() && self.project_navigation.t3.active_id.is_none() {
             return;
-        };
-        let relative = okilum_core::vault::note_path(relative);
+        }
         if self.project_navigation.active.is_some() {
             self.project_navigation.layout = Some(reader_layout::ViewLayout::capture(
                 &self.panels,
@@ -1162,7 +1123,11 @@ impl Reader {
         // replace its Board when its asynchronous preparation finishes later.
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
-        self.tree.scope_to(relative.as_str());
+        if let Some(relative) = &relative {
+            self.tree.scope_to(relative);
+        } else if let Some(saved) = &self.project_navigation.saved {
+            self.tree = saved.tree.clone();
+        }
         self.tree_revealed = self.selected_file().to_owned();
         if let Some(layout) = &self.project_navigation.layout {
             (self.panels, self.panel_widths) = layout.restore();
@@ -1177,12 +1142,27 @@ impl Reader {
         self.tree_earlier_roots.clear();
         self.project_navigation.active = Some(project.clone());
         self.project_navigation.section = Section::Reader;
-        self.record_recent_project(&project.folder, cx);
+        if let Some(id) = self.project_navigation.t3.active_id.clone() {
+            let recent = &mut self.sidebar.recent_t3_projects;
+            recent.retain(|entry| entry != &id);
+            recent.insert(0, id);
+            recent.truncate(32);
+            self.save_sidebar(cx);
+        } else {
+            self.record_recent_project(&project.folder, cx);
+            self.refresh_project_icon(project.clone(), window, cx);
+        }
+        self.sync_projects_picker(cx);
         self.release_picker_focus(window, cx);
         self.focus_handle.focus(window, cx);
-        self.refresh_project_icon(project.clone(), window, cx);
-        self.ensure_project_board(project.folder.clone(), window, cx);
-        self.open_project_area(project.folder, window, cx);
+        if relative.is_some() {
+            self.ensure_project_board(project.folder.clone(), window, cx);
+            self.open_project_area(project.folder, window, cx);
+        } else {
+            self.close_project(window, cx);
+            self.panels.close(reader_layout::Panel::Backlinks);
+            self.project_navigation.board_visible = true;
+        }
         cx.notify();
     }
 
@@ -1197,9 +1177,13 @@ impl Reader {
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         self.close_project(window, cx);
         self.project_navigation.active = None;
+        self.project_navigation.t3.active_id = None;
         self.project_navigation.section = Section::Reader;
         for picker in self.pickers() {
-            picker.update(cx, |picker, cx| picker.set_active(None, cx));
+            picker.update(cx, |picker, cx| {
+                picker.set_active(None, cx);
+                picker.set_active_t3(None, cx);
+            });
         }
         if let Some(saved) = self.project_navigation.saved.take() {
             self.tree = saved.tree;
@@ -1261,7 +1245,7 @@ impl Reader {
             return picker.clone();
         }
         let picker = self.new_projects_picker(Presentation::Popover, window, cx);
-        self.sync_picker_statuses(&picker, cx);
+
         cx.subscribe_in(&picker, window, |this, _, _: &DismissEvent, window, cx| {
             // Esc closes. A press on the switcher itself is its own toggle
             // click, so the outside-press dismissal leaves it to that click.
@@ -1287,18 +1271,15 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ProjectsPicker> {
-        let model = PickerModel::new_with_folders(
-            self.vault_root.clone(),
-            self.project_navigation.discovery.clone(),
-            self.recent_project_folders(),
-            self.vault.folders().clone(),
-        );
+        let model = self.projects_picker_model();
         let picker = cx.new(|cx| ProjectsPicker::new(model, presentation, window, cx));
+        let active_id = self.project_navigation.t3.active_id.clone();
+        picker.update(cx, |picker, cx| picker.set_active_t3(active_id, cx));
         cx.subscribe_in(&picker, window, |this, _, event: &Selected, window, cx| {
             this.close_project_switcher(window, cx);
-            // Same revalidating activation pipeline as before; recents are
-            // recorded only after a successful entry.
-            this.enter_vault_project(event.0.clone(), window, cx);
+            if let Some(id) = &event.1 {
+                this.enter_t3_project(id, window, cx);
+            }
         })
         .detach();
         cx.subscribe_in(
@@ -1317,38 +1298,35 @@ impl Reader {
         picker
     }
 
+    fn projects_picker_model(&self) -> PickerModel {
+        let mut model = PickerModel::new_with_folders(
+            self.vault_root.clone(),
+            Discovery::default(),
+            self.recent_project_folders(),
+            self.vault.folders().clone(),
+        );
+        model.refresh_t3(
+            self.project_navigation.t3.entries.clone(),
+            self.sidebar.recent_t3_projects.clone(),
+            self.project_navigation.t3.error.clone(),
+        );
+        model
+    }
+
     pub(super) fn sync_projects_picker(&mut self, cx: &mut Context<Self>) {
-        let discovery = self.project_navigation.discovery.clone();
+        let t3 = &self.project_navigation.t3;
         for picker in self.pickers() {
-            let discovery = discovery.clone();
-            picker.update(cx, |picker, cx| picker.update_discovery(discovery, cx));
+            picker.update(cx, |picker, cx| {
+                picker.update_t3(
+                    t3.entries.clone(),
+                    self.sidebar.recent_t3_projects.clone(),
+                    t3.error.clone(),
+                    t3.loading,
+                    cx,
+                );
+                picker.set_active_t3(t3.active_id.clone(), cx);
+            });
         }
-        self.sync_projects_picker_statuses(cx);
-    }
-
-    fn sync_projects_picker_statuses(&mut self, cx: &mut Context<Self>) {
-        for picker in self.pickers() {
-            self.sync_picker_statuses(&picker, cx);
-        }
-    }
-
-    fn sync_picker_statuses(&self, picker: &Entity<ProjectsPicker>, cx: &mut Context<Self>) {
-        let navigation = &self.project_navigation;
-        let observations = navigation
-            .statuses
-            .iter()
-            .filter_map(|(folder, status)| {
-                let manager = navigation.status_managers.get(folder)?.clone();
-                Some((
-                    folder.clone(),
-                    ManagerObservation {
-                        manager,
-                        status: status.clone(),
-                    },
-                ))
-            })
-            .collect();
-        picker.update(cx, |picker, cx| picker.update_statuses(observations, cx));
     }
 
     fn record_recent_project(&mut self, folder: &Path, cx: &mut Context<Self>) {
@@ -1396,16 +1374,6 @@ impl Reader {
                     Some(picker) => body.child(div().flex_1().min_h_0().child(picker.clone())),
                     None => body.child("Loading projects…"),
                 };
-                if !self.project_navigation.loading
-                    && self.project_navigation.discovery.projects.is_empty()
-                    && self.project_navigation.discovery.errors.is_empty()
-                {
-                    body = body.child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No project manifests found in this vault."),
-                    );
-                }
             }
             Section::Inbox => {
                 body = body.child(div().text_lg().child("Inbox"));
@@ -1664,7 +1632,9 @@ mod icon_save_tests {
         });
         let reader = entity.unwrap();
         visual.run_until_parked();
-        reader.update_in(visual, |r, _, cx| r.ensure_palette_projects(cx));
+        reader.update_in(visual, |r, window, cx| {
+            r.refresh_service_metadata(window, cx)
+        });
         visual.run_until_parked();
 
         assert_eq!(entries(), 2, "only the deleted project's entry is gone");
@@ -1741,7 +1711,9 @@ mod icon_save_tests {
         });
         let reader = entity.unwrap();
         visual.run_until_parked();
-        reader.update_in(visual, |r, _, cx| r.ensure_palette_projects(cx));
+        reader.update_in(visual, |r, window, cx| {
+            r.refresh_service_metadata(window, cx)
+        });
         visual.run_until_parked();
         reader.read_with(visual, |_, cx| {
             assert_eq!(
@@ -2479,7 +2451,10 @@ mod local_reader_without_t3_tests {
         reader.read_with(visual, |r, _| {
             assert_no_t3(probe, t3, r, "local paths");
             let navigation = &r.project_navigation;
-            assert!(navigation.discovered, "the palette scanned for projects");
+            assert!(
+                navigation.t3.entries.is_empty(),
+                "no connection means no projects"
+            );
             assert!(navigation.discovery.projects.is_empty());
             assert!(navigation.picker.is_none() && navigation.switcher.is_none());
         });
@@ -2515,25 +2490,16 @@ mod local_reader_without_t3_tests {
             "with T3 blocked the local paths took {blocked:?} (baseline {baseline:?}, bound {bound:?}): they waited on T3"
         );
 
-        // Positive control, same instrument: the Projects view asks T3, and
-        // a sweep really waits on the hung T3 (shortened here).
-        let control = Duration::from_millis(300);
-        *probe.delay.lock().unwrap() = Some(control);
-        let opened = Instant::now();
         reader.update_in(visual, |r, window, cx| {
             r.show_app_section(Section::Projects, window, cx)
         });
         visual.run_until_parked();
-        assert!(opened.elapsed() >= control, "the sweep waited on T3");
-        assert_eq!(probe.sweeps.load(SeqCst), 1, "the Projects view asks T3");
-        assert!(
-            probe.connects.lock().unwrap().is_empty(),
-            "nothing is configured to connect to"
-        );
+        assert_eq!(probe.sweeps.load(SeqCst), 0, "no configured T3 connection");
         assert_eq!(t3.calls(), [] as [&str; 0]);
-        reader.read_with(visual, |r, _| {
-            assert!(r.project_navigation.picker.is_some());
-            assert!(r.project_navigation.statuses.is_empty());
+        reader.read_with(visual, |r, cx| {
+            let picker = r.project_navigation.picker.as_ref().unwrap().read(cx);
+            assert!(picker.model().connection_error().is_some());
+            assert!(picker.model().groups().is_empty());
         });
         assert!(!temp
             .path()
@@ -2569,27 +2535,28 @@ mod local_reader_without_t3_tests {
 
         use_local_reader(&reader, visual);
         reader.read_with(visual, |r, _| {
-            assert_no_t3(&probe, &t3, r, "local paths");
-            assert!(r.project_navigation.discovered);
-            let rows = r.palette_projects("", 8);
             assert_eq!(
-                rows.iter()
-                    .map(|row| row.project.name.as_str())
-                    .collect::<Vec<_>>(),
-                ["Okilum"],
-                "the palette discovered the local project without T3"
+                probe.sweeps.load(SeqCst),
+                1,
+                "the names palette requests Projects"
+            );
+            assert!(
+                r.palette_projects("", 8).is_empty(),
+                "a manifest is not a T3 listing"
             );
             assert!(r.project_navigation.picker.is_none());
         });
         assert_no_error_toast(visual, "local paths");
 
-        // Positive control, same instrument: the Projects view asks T3,
-        // whose answer is held back.
         reader.update_in(visual, |r, window, cx| {
             r.show_app_section(Section::Projects, window, cx)
         });
         visual.run_until_parked();
-        assert_eq!(probe.sweeps.load(SeqCst), 1, "the Projects view asks T3");
+        assert_eq!(
+            probe.sweeps.load(SeqCst),
+            1,
+            "the page shares the palette request"
+        );
         assert!(
             probe.connects.lock().unwrap().is_empty(),
             "T3 is still blocked"
@@ -2617,31 +2584,16 @@ mod local_reader_without_t3_tests {
             *probe.connects.lock().unwrap(),
             [("test".to_owned(), origin.clone())]
         );
-        assert!(
-            t3.calls().contains(&"list_threads"),
-            "the sweep asked T3: {:?}",
-            t3.calls()
-        );
+        assert_eq!(t3.calls(), ["list_projects"]);
         assert_eq!(probe.manager_gateways.load(SeqCst), 0);
         reader.read_with(visual, |r, cx| {
             let navigation = &r.project_navigation;
-            let folder = &navigation.discovery.projects[0].folder;
-            assert!(
-                matches!(
-                    navigation.statuses.get(folder),
-                    Some(okilum_t3::projects::Status::Unreachable(reason)) if reason.contains(UNREACHABLE)
-                ),
-                "{:?}",
-                navigation.statuses
-            );
             let picker = navigation.picker.as_ref().unwrap().read(cx);
-            assert!(
-                picker
-                    .model()
-                    .manager_detail(folder)
-                    .is_some_and(|detail| detail.contains(UNREACHABLE)),
-                "the Projects view says T3 is unreachable"
-            );
+            assert!(picker
+                .model()
+                .connection_error()
+                .is_some_and(|detail| detail.contains(UNREACHABLE)));
+            assert!(picker.model().groups().is_empty());
             assert!(navigation.active.is_none());
         });
         assert_no_error_toast(visual, "an unreachable T3");
@@ -2844,10 +2796,9 @@ mod local_reader_without_t3_tests {
         configured_project(&configured, &configured_state, &format!("http://{address}"));
         let (reader, visual) = open_reader(cx, &configured, &configured_state);
         visual.run_until_parked();
-        use_local_reader(&reader, visual);
         reader.read_with(visual, |r, _| {
-            assert_quiet_reader(r, "configured project");
-            assert_eq!(r.palette_projects("", 8).len(), 1, "discovered locally");
+            assert_quiet_reader(r, "configured project at startup");
+            assert!(r.palette_projects("", 8).is_empty());
         });
         assert_no_error_toast(visual, "configured project");
         assert_eq!(
@@ -2892,20 +2843,8 @@ mod local_reader_without_t3_tests {
         server.join().unwrap();
         reader.read_with(visual, |r, cx| {
             let navigation = &r.project_navigation;
-            let folder = &navigation.discovery.projects[0].folder;
-            assert!(
-                matches!(
-                    navigation.statuses.get(folder),
-                    Some(okilum_t3::projects::Status::Unreachable(_))
-                ),
-                "{:?}",
-                navigation.statuses
-            );
             let picker = navigation.picker.as_ref().unwrap().read(cx);
-            assert!(
-                picker.model().manager_detail(folder).is_some(),
-                "the Projects view says why T3 is unreachable"
-            );
+            assert!(picker.model().connection_error().is_some());
             assert!(navigation.active.is_none());
         });
         assert_no_error_toast(visual, "an unreachable T3");

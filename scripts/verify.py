@@ -327,6 +327,10 @@ def write_fixtures(vault, specs):
         if kind == 'text':
             target.write_text(spec['text'], encoding='utf-8')
             continue
+        if kind == 'pdf':
+            command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
+                    spec['variant'], str(target))
+            continue
         if kind == 'tar_gz':
             target.write_bytes(generate_tar_gz(spec))
             continue
@@ -642,6 +646,12 @@ def run(args, scenario, output, result):
             finally:
                 source.write_bytes(original)
         args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
+        if pdfium_setup.is_file() and any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ())):
+            profile = Path(args.binary).parent
+            platform = 'linux-arm64' if os.uname().machine == 'aarch64' else 'linux-x64'
+            command(sys.executable, str(pdfium_setup), platform, str(profile),
+                    str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
     try:
         require_app_binary(binary)
@@ -722,7 +732,12 @@ def run(args, scenario, output, result):
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
+        t3 = None
         try:
+            if 't3_projects' in scenario:
+                from verify_t3_projects import Fixture
+                t3 = Fixture(scenario['t3_projects'], vault, state)
+                rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
@@ -786,6 +801,12 @@ def run(args, scenario, output, result):
                                     for a in step['open_args']
                                 ]
                                 command(binary, *argv, env=rig.env, stdout=log, stderr=log, timeout=15)
+                            if 't3_events' in step:
+                                require(t3 is not None, 't3_events needs a t3_projects fixture')
+                                t3.publish(step['t3_events'])
+                            if step.get('t3_disconnect'):
+                                require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
+                                t3.disconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -799,6 +820,8 @@ def run(args, scenario, output, result):
                                 # Feed the whole literal query through a closed pipe.
                                 command('wtype', '-', input=step['type'], text=True,
                                         env=rig.env, timeout=10)
+                            if 'keys_after_type' in step:
+                                rig.keys(*step['keys_after_type'])
                             if 'vault_replace' in step:
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
@@ -903,6 +926,8 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if t3 is not None:
+                t3.close()
             for path in (root / 'home').rglob('reader-diagnostic.log'):
                 shutil.copy2(path, output / 'reader-diagnostic.log')
             rig.close()

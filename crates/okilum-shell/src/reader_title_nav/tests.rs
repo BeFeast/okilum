@@ -507,6 +507,12 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     }
     std::fs::write(vault.join("note.md"), "# Retained note\n").unwrap();
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    reader.update(visual, |view, cx| {
+        view.fixture_t3_projects(
+            &[("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")],
+            cx,
+        );
+    });
     let tree_before = reader.read_with(visual, |view, _| {
         view.tree
             .rows
@@ -553,7 +559,7 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
             vault.join("Dev/Areas/App")
         );
         assert!(!view.title_nav.switcher_open);
-        assert_eq!(view.sidebar.recent_projects, ["Dev/Areas/App"]);
+        assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
         assert!(view
             .tree
             .rows
@@ -581,10 +587,7 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
             view.project_navigation.active.as_ref().unwrap().folder,
             vault.join("Music/Areas/Studio")
         );
-        assert_eq!(
-            view.sidebar.recent_projects,
-            ["Music/Areas/Studio", "Dev/Areas/App"]
-        );
+        assert_eq!(view.sidebar.recent_t3_projects, ["Studio", "App"]);
     });
 
     // Leave project sits at the foot of the same menu.

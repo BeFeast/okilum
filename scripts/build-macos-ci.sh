@@ -179,6 +179,19 @@ plutil -lint "$APP/Contents/Info.plist"
 [[ $(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$APP/Contents/Info.plist") == okilum ]]
 
 okilum_phase sign-notarize-staple-app
+# The delivery runner can rebuild a product commit predating PDF support.
+if [[ -f scripts/pdfium-setup.py ]]; then
+    pdfium="$APP/Contents/Frameworks/libpdfium.dylib"
+    python3 scripts/pdfium-setup.py mac-arm64 "$APP/Contents/Frameworks" "$APP/Contents/Resources/Licenses/PDFium"
+    [[ $(lipo -archs "$pdfium") == arm64 ]]
+    pdfium_keychain=()
+    if [[ -n ${OKILUM_SIGNING_KEYCHAIN:-} ]]; then
+        pdfium_keychain=(--keychain "$OKILUM_SIGNING_KEYCHAIN")
+    fi
+    codesign ${pdfium_keychain[@]+"${pdfium_keychain[@]}"} --force --options runtime --timestamp --sign "$OKILUM_SIGNING_IDENTITY" "$pdfium"
+    codesign --verify --strict --verbose=2 "$pdfium"
+    codesign -dv --verbose=4 "$pdfium" 2>&1 | grep -Fx "TeamIdentifier=$TEAM_ID" >/dev/null
+fi
 source "${OKILUM_DELIVERY_TOOLS:-$PWD}/scripts/updater/sign-bundle.sh"
 okilum_phase dmg-sign-notarize-staple
 source "${OKILUM_DELIVERY_TOOLS:-$PWD}/scripts/updater/make-dmg.sh"

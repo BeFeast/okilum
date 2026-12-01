@@ -317,17 +317,18 @@ fn load_media(
         }
         media::Kind::Pdf => {
             let document =
-                crate::pdf_engine::PdfDocument::open(bytes).map_err(|error| match error {
-                    crate::pdf_engine::OpenError::Locked => {
+                crate::pdf_engine::PdfDocument::open(bytes, None).map_err(|error| match error {
+                    crate::pdf_engine::OpenError::NeedsPassword
+                    | crate::pdf_engine::OpenError::WrongPassword => {
                         anyhow::anyhow!("This PDF is password-protected")
                     }
-                    crate::pdf_engine::OpenError::Unreadable => {
+                    crate::pdf_engine::OpenError::Unreadable
+                    | crate::pdf_engine::OpenError::Unsupported => {
                         anyhow::anyhow!("This PDF could not be read")
                     }
                 })?;
             anyhow::ensure!(authority::Authority::permits(ticket), "Preview retired");
             let bitmap = document
-                .renderer()
                 .render(0, 1024)
                 .ok_or_else(|| anyhow::anyhow!("The first PDF page could not be rendered"))?;
             let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)

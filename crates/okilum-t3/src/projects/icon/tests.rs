@@ -523,6 +523,7 @@ fn repo_project(root: &str, favicon: &str, web: &str, provider: &str) -> crate::
         workspace_root: root.into(),
         favicon_path: Some(favicon.into()),
         repository_identity: Some(crate::RepositoryIdentity {
+            display_name: None,
             web_url: Some(web.into()),
             provider: Some(provider.into()),
             owner: Some("BeFeast".into()),

@@ -41,6 +41,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
 cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/okilum" "$APP/Contents/MacOS/okilum"
 ditto vendor/sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framework"
 python3 scripts/third-party-notices.py --stage "$APP/Contents/Resources/Licenses"
+python3 scripts/pdfium-setup.py mac-x64 "$APP/Contents/Frameworks" "$APP/Contents/Resources/Licenses/PDFium"
 python3 scripts/syncthing/bundle.py stage --app "$APP" --arch amd64
 # Deliberately no SUFeedURL: this QA app cannot offer arm64 feed updates.
 python3 - "$APP" <<'PY'
@@ -75,7 +76,8 @@ for COMPONENT in \
  "$FRAMEWORK/Versions/B/XPCServices/Downloader.xpc" \
  "$FRAMEWORK/Versions/B/XPCServices/Installer.xpc" \
  "$FRAMEWORK/Versions/B/Updater.app" \
- "$FRAMEWORK/Versions/B/Autoupdate" "$FRAMEWORK" "$APP"; do
+ "$FRAMEWORK/Versions/B/Autoupdate" "$FRAMEWORK" \
+ "$APP/Contents/Frameworks/libpdfium.dylib" "$APP"; do
  # The guarded expansion keeps an empty array legal under set -u in macOS's bash 3.2.
  codesign --force --preserve-metadata=identifier,entitlements ${SIGN_OPTIONS[@]+"${SIGN_OPTIONS[@]}"} \
   --sign "$OKILUM_SIGNING_IDENTITY" "$COMPONENT"

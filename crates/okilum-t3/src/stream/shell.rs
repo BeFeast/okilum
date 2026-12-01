@@ -29,6 +29,9 @@ pub enum Update {
     Thread(Thread, bool),
     RemoveThread(String),
     RemoveProject(String),
+    Projects(Vec<crate::Project>),
+    Project(Box<crate::Project>),
+    RepositoryIdentities(Vec<crate::Project>),
     Unchanged,
 }
 
@@ -85,7 +88,11 @@ impl Directory {
                 // Snapshot application already makes the directory usable.
                 // The wire marker is exposed for completion-sensitive clients
                 // without changing existing UI readiness or causing a redraw.
-                Update::Synchronized | Update::Unchanged => {}
+                Update::Synchronized
+                | Update::Unchanged
+                | Update::Projects(_)
+                | Update::Project(_)
+                | Update::RepositoryIdentities(_) => {}
             }
         }
         changed
@@ -116,6 +123,30 @@ fn thread(value: &Value) -> StreamResult<Thread> {
     }
     Ok(row)
 }
+fn project(value: &Value) -> StreamResult<crate::Project> {
+    let row: crate::Project = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    if row.id.trim().is_empty() || row.workspace_root.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
+fn projects(value: &Value) -> StreamResult<Vec<crate::Project>> {
+    let mut seen = BTreeSet::new();
+    value
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|value| {
+            let row = project(value)?;
+            if !seen.insert(row.id.clone()) {
+                return Err(invalid());
+            }
+            Ok(row)
+        })
+        .collect()
+}
+
 fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, Option<u64>)> {
     let values = value["values"]
         .as_array()
@@ -137,7 +168,9 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                 {
                     return Err(invalid());
                 }
-                updates.push(Update::Unchanged);
+                if let Some(rows) = snapshot.get("projects") {
+                    updates.push(Update::RepositoryIdentities(projects(rows)?));
+                }
                 continue;
             }
             let rows = snapshot["threads"].as_array().ok_or_else(invalid)?;
@@ -151,6 +184,9 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                 threads.push(row);
             }
             updates.push(Update::Snapshot(threads));
+            if let Some(rows) = snapshot.get("projects") {
+                updates.push(Update::Projects(projects(rows)?));
+            }
             cursor = Some(next);
             continue;
         }
@@ -176,10 +212,7 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
             }
             Some("thread.removed") => Update::RemoveThread(id(value, "threadId")?),
             Some("project.removed") => Update::RemoveProject(id(value, "projectId")?),
-            Some("project.updated") => {
-                id(&value["project"], "id")?;
-                Update::Unchanged
-            }
+            Some("project.updated") => Update::Project(Box::new(project(&value["project"])?)),
             _ => return Err(invalid()),
         };
         updates.push(update);
@@ -318,6 +351,50 @@ mod tests {
         assert!(
             decode(&json!({"values":[{"kind":"synchronized"}]}), None).is_err(),
             "a completion marker cannot stand in for the initial snapshot"
+        );
+    }
+
+    #[test]
+    fn project_stream_cannot_revive_stale_status_or_rename() {
+        use crate::projects::catalog::Catalog;
+        let project = |id: &str, title: &str| {
+            json!({
+                "id": id, "title": title, "workspaceRoot": "/fixture",
+            })
+        };
+        let mut thread = row("worker", "first");
+        thread["status"] = json!("failed");
+        let batch = json!({"values":[
+            {"kind":"snapshot","snapshot":{"snapshotSequence":12,
+              "projects":[project("first", "Before"), project("other", "Same folder")],
+              "threads":[thread.clone()]}},
+            {"kind":"project.updated","sequence":13,"project":project("first", "Renamed")},
+            {"kind":"thread.removed","sequence":14,"threadId":"worker"},
+            {"kind":"thread.updated","sequence":13,"location":"active","thread":thread.clone()},
+            {"kind":"project.updated","sequence":12,"project":project("first", "Before")}
+        ]});
+        let (updates, cursor) = decode(&batch, None).unwrap();
+        let mut catalog = Catalog::default();
+        assert!(catalog.apply(updates));
+        assert_eq!(catalog.projects["first"].title, "Renamed");
+        assert!(catalog.activity().is_empty());
+        let batch = json!({"values":[
+            {"kind":"thread.updated","sequence":15,"location":"active","thread":thread}
+        ]});
+        let (updates, cursor) = decode(&batch, cursor).unwrap();
+        assert!(catalog.apply(updates));
+        assert_eq!(catalog.activity()["first"].failed, 1);
+        assert_eq!(catalog.activity()["first"].count(), 1);
+        assert!(!catalog.activity().contains_key("other"));
+        let batch = json!({"values":[
+            {"kind":"project.removed","sequence":16,"projectId":"first"}
+        ]});
+        let (updates, _) = decode(&batch, cursor).unwrap();
+        assert!(catalog.apply(updates));
+        assert!(catalog.activity().is_empty());
+        assert_eq!(
+            catalog.projects.keys().collect::<Vec<_>>(),
+            [&"other".to_owned()]
         );
     }
 

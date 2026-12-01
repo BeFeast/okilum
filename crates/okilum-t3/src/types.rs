@@ -86,6 +86,10 @@ pub struct Project {
     pub title: String,
     pub workspace_root: String,
     pub default_model_selection: Option<ModelSelection>,
+    pub archived_at: Option<String>,
+    pub deleted_at: Option<String>,
+    pub pinned_at: Option<String>,
+    pub tracked_folders: Option<Vec<TrackedFolder>>,
     /// The logo T3 found in the workspace, relative to `workspace_root`.
     #[serde(default)]
     pub favicon_path: Option<String>,
@@ -99,10 +103,16 @@ pub struct Project {
     pub repository_identity: Option<RepositoryIdentity>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TrackedFolder {
+    pub path: String,
+}
+
 /// The part of T3's `repositoryIdentity` Okilum reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryIdentity {
+    pub display_name: Option<String>,
     #[serde(default)]
     pub web_url: Option<String>,
     /// `github`, `forgejo`, `gitea`, `gitlab`, … as T3 names the host.

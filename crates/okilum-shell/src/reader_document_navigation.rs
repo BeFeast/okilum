@@ -382,6 +382,11 @@ impl Reader {
     }
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pdf) = self.pdf_viewer().cloned() {
+            pdf.update(cx, |pdf, cx| pdf.open_find(window, cx));
+            return;
+        }
+
         if self.pane.editing.is_none() || self.pane.file_preview.is_some() {
             if let Some(target) = self.viewer_find_target(cx) {
                 target.focus(window, cx);

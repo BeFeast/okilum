@@ -39,10 +39,11 @@ components; this is a conservative superset of any individual release.
   with the same Feather MIT portions; Lucide.txt), the release T3 Code ships,
   bundled as crates/okilum-shell/assets/lucide/lucide.tsv.gz by
   scripts/lucide/bundle.py. Source: https://www.npmjs.com/package/lucide-static/v/0.564.0
-- PDF standard fonts: hayro-interpret embeds PDFium's Foxit fonts (BSD-3-Clause)
-  and a CC0 CMYK profile. Foxit-PDFium.txt retains the PDFium/Foxit notice;
-  about.toml clarifies hayro-interpret so cargo-about lists both licences.
-  Source: https://github.com/LaurenzV/hayro/tree/main/hayro-interpret/assets
+- PDFium (Chromium 8125): BSD-3-Clause. Each distribution includes the complete
+  upstream LICENSE and the individual PDFium, Foxit font and bundled component
+  notices from the checksum-pinned binary archive in its PDFium licenses directory.
+  Source: https://pdfium.googlesource.com/pdfium/
+  Binary build and bundled licenses: https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8125
 - Mermaid diagrams: merman 0.9.2 includes the EPL-2.0 ELK layout implementation
   (merman-elk-layered). Corresponding unmodified sources are available at
   https://crates.io/crates/merman-elk-layered/0.9.2. EPL-2.0 remains applicable to

@@ -492,7 +492,11 @@ impl Reader {
         let active = self.project_navigation.active.as_ref();
         let (label, icon, tip) = switcher_face(active);
         let avatar = active.map(|project| {
-            okilum_shell_kit::project_avatar::project_avatar(project, SWITCHER_AVATAR, cx)
+            if self.project_navigation.t3.active_id.is_some() {
+                okilum_shell_kit::projects_picker::t3_icon(project, SWITCHER_AVATAR, cx)
+            } else {
+                okilum_shell_kit::project_avatar::project_avatar(project, SWITCHER_AVATAR, cx)
+            }
         });
         let face = match (icon, avatar) {
             (_, Some(avatar)) => Button::new("title-switcher").ghost().child(
@@ -532,7 +536,12 @@ impl Reader {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, window, cx| {
-                if let Some(project) = this.project_navigation.active.clone() {
+                if let Some(project) = this
+                    .project_navigation
+                    .active
+                    .clone()
+                    .filter(|project| !project.folder.as_os_str().is_empty())
+                {
                     cx.stop_propagation();
                     this.open_project_menu(project, window, cx);
                 }

@@ -6,8 +6,13 @@
 //! bitmaps live in a byte-bounded cache. An evicted bitmap is also removed
 //! from the GPU atlas: dropping the last `Arc<RenderImage>` frees only the
 //! CPU copy (docs/research/477-inline-pdf.md §3.5).
-use crate::pdf_engine::{self, OpenError, PageSize, PdfDocument};
+use crate::pdf_engine::{
+    self, EncryptionInfo, Glyph, OpenError, PageSize, PdfDocument, SearchHit, SecretString, TextBox,
+};
+mod interaction;
+mod password;
 use crate::prelude::*;
+use password::PasswordEntry;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -209,7 +214,7 @@ impl Revision {
 
 enum Event {
     Opened {
-        sizes: Arc<[PageSize]>,
+        document: Arc<PdfDocument>,
         revision: Revision,
     },
     Failed {
@@ -220,6 +225,7 @@ enum Event {
         page: usize,
         width: u32,
         image: Option<Arc<RenderImage>>,
+        glyphs: Vec<Glyph>,
     },
 }
 
@@ -239,13 +245,16 @@ struct Shared {
 /// after the page in progress; nothing is queued behind a closed viewer.
 struct Worker(Arc<Shared>);
 impl Worker {
-    fn start(path: PathBuf) -> anyhow::Result<(Self, async_channel::Receiver<Event>)> {
+    fn start(
+        path: PathBuf,
+        password: Option<SecretString>,
+    ) -> anyhow::Result<(Self, async_channel::Receiver<Event>)> {
         let shared = Arc::new(Shared::default());
         let (events, receiver) = async_channel::bounded(2);
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("okilum-pdf".into())
-            .spawn(move || run_worker(&path, &thread_shared, &events))?;
+            .spawn(move || run_worker(&path, password, &thread_shared, &events))?;
         Ok((Self(shared), receiver))
     }
     /// Replaces the queue. Pages already rendered or being rendered at the
@@ -269,7 +278,10 @@ impl Drop for Worker {
     }
 }
 
-fn read_document(path: &Path) -> Result<(PdfDocument, Revision), OpenError> {
+fn read_document(
+    path: &Path,
+    password: Option<&SecretString>,
+) -> Result<(PdfDocument, Revision), OpenError> {
     // A file replaced while it is read is read again; a consistent snapshot
     // is what the viewer shows until the next change.
     for _ in 0..3 {
@@ -279,21 +291,31 @@ fn read_document(path: &Path) -> Result<(PdfDocument, Revision), OpenError> {
         }
         let bytes = std::fs::read(path).map_err(|_| OpenError::Unreadable)?;
         if Revision::read(path).ok().as_ref() == Some(&before) {
-            return PdfDocument::open(bytes).map(|document| (document, before));
+            return PdfDocument::open(bytes, password).map(|document| (document, before));
         }
     }
     Err(OpenError::Unreadable)
 }
 
-fn run_worker(path: &Path, shared: &Shared, events: &async_channel::Sender<Event>) {
+fn run_worker(
+    path: &Path,
+    password: Option<SecretString>,
+    shared: &Shared,
+    events: &async_channel::Sender<Event>,
+) {
     // Retain the attempted revision even when parsing or reading fails. Capturing
     // it before the read also lets the UI detect a write that raced the failure.
     let attempted_revision = Revision::read(path).ok();
-    let document = match read_document(path) {
+    let result = read_document(path, password.as_ref());
+    drop(password);
+    let document = match result {
         Ok((document, revision)) => {
-            let sizes = document.sizes().into();
+            let document = Arc::new(document);
             if events
-                .send_blocking(Event::Opened { sizes, revision })
+                .send_blocking(Event::Opened {
+                    document: document.clone(),
+                    revision,
+                })
                 .is_err()
             {
                 return;
@@ -308,7 +330,6 @@ fn run_worker(path: &Path, shared: &Shared, events: &async_channel::Sender<Event
             return;
         }
     };
-    let renderer = document.renderer();
     loop {
         let (page, width) = {
             let mut requests = shared.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,12 +348,17 @@ fn run_worker(path: &Path, shared: &Shared, events: &async_channel::Sender<Event
                     .unwrap_or_else(|e| e.into_inner());
             }
         };
-        let image = renderer.render(page, width).and_then(|bitmap| {
+        let image = document.render(page, width).and_then(|bitmap| {
             let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
             Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
         });
         if events
-            .send_blocking(Event::Page { page, width, image })
+            .send_blocking(Event::Page {
+                page,
+                width,
+                image,
+                glyphs: document.glyphs(page).unwrap_or_default(),
+            })
             .is_err()
         {
             return;
@@ -343,8 +369,9 @@ fn run_worker(path: &Path, shared: &Shared, events: &async_channel::Sender<Event
 enum State {
     Opening,
     Ready(Arc<[PageSize]>),
-    Locked,
+    Locked { wrong: bool },
     Unreadable,
+    Unsupported,
 }
 
 /// The page geometry of one frame: every page is scaled by the same factor,
@@ -434,6 +461,23 @@ pub struct PdfViewer {
     requested: Vec<(usize, u32)>,
     worker: Option<Worker>,
     _events: Option<Task<()>>,
+    document: Option<Arc<PdfDocument>>,
+    encryption: Option<EncryptionInfo>,
+    password: Option<SecretString>,
+    password_entry: PasswordEntry,
+    password_focus: FocusHandle,
+    focus_password: bool,
+    owner_prompt: bool,
+    focus: FocusHandle,
+    find_input: Entity<InputState>,
+    _find_subscription: Subscription,
+    find_open: bool,
+    search: Option<Task<()>>,
+    matches: Vec<SearchHit>,
+    active_match: Option<usize>,
+    glyphs: HashMap<usize, Arc<[Glyph]>>,
+    selection: Option<(usize, usize, usize)>,
+    dragging: bool,
 }
 
 impl PdfViewer {
@@ -449,6 +493,15 @@ impl PdfViewer {
             }
         })
         .detach();
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF…"));
+        let find_subscription =
+            cx.subscribe_in(&find_input, window, |this, _, event, _, cx| match event {
+                InputEvent::Change => this.run_find(cx),
+                InputEvent::PressEnter { shift, .. } => {
+                    this.find_step(if *shift { -1 } else { 1 }, cx)
+                }
+                _ => {}
+            });
         let mut this = Self {
             path,
             state: State::Opening,
@@ -466,6 +519,23 @@ impl PdfViewer {
             requested: Vec::new(),
             worker: None,
             _events: None,
+            document: None,
+            encryption: None,
+            password: None,
+            password_entry: PasswordEntry::default(),
+            password_focus: cx.focus_handle(),
+            focus_password: false,
+            owner_prompt: false,
+            focus: cx.focus_handle(),
+            find_input,
+            _find_subscription: find_subscription,
+            find_open: false,
+            search: None,
+            matches: Vec::new(),
+            active_match: None,
+            glyphs: HashMap::new(),
+            selection: None,
+            dragging: false,
         };
         this.open(cx);
         this
@@ -477,7 +547,15 @@ impl PdfViewer {
         self.requested.clear();
         self.measured = None;
         self.state = State::Opening;
-        match Worker::start(self.path.clone()) {
+        self.search = None;
+        self.document = None;
+        self.encryption = None;
+        self.matches.clear();
+        self.active_match = None;
+        self.glyphs.clear();
+        self.selection = None;
+        self.dragging = false;
+        match Worker::start(self.path.clone(), self.password.clone()) {
             Ok((worker, events)) => {
                 self.worker = Some(worker);
                 self._events = Some(cx.spawn(async move |this, cx| {
@@ -575,6 +653,13 @@ impl PdfViewer {
             let _ = window.drop_image(image);
         }
         self.revision = None;
+        self.password = None;
+        self.password_entry.clear();
+        self.document = None;
+        self.search = None;
+        self.matches.clear();
+        self.glyphs.clear();
+        self.selection = None;
         self.state = State::Unreadable;
         cx.emit(AvailabilityChanged);
         cx.notify();
@@ -594,7 +679,14 @@ impl PdfViewer {
 
     fn accept(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Opened { sizes, revision } => {
+            Event::Opened { document, revision } => {
+                let sizes: Arc<[PageSize]> = document.sizes().into();
+                self.encryption = document.encryption();
+                if self.encryption.is_none() {
+                    self.password = None;
+                }
+                self.document = Some(document);
+                self.owner_prompt = false;
                 self.revision = Some(revision);
                 self.pane.list =
                     ListState::new(sizes.len(), ListAlignment::Top, px(200.)).measure_all();
@@ -608,21 +700,37 @@ impl PdfViewer {
                 }
                 self.restore = remembered;
                 self.state = State::Ready(sizes);
+                if self.find_open {
+                    self.run_find(cx);
+                }
                 cx.emit(AvailabilityChanged);
                 self.check_revision(cx);
             }
             Event::Failed { error, revision } => {
                 self.revision = revision;
                 self.state = match error {
-                    OpenError::Locked => State::Locked,
+                    OpenError::NeedsPassword | OpenError::WrongPassword => {
+                        self.password = None;
+                        self.password_entry.clear();
+                        self.focus_password = true;
+                        State::Locked {
+                            wrong: error == OpenError::WrongPassword,
+                        }
+                    }
                     OpenError::Unreadable => State::Unreadable,
+                    OpenError::Unsupported => State::Unsupported,
                 };
                 cx.emit(AvailabilityChanged);
                 // A watcher event received while Opening was ignored. Recheck
                 // after the result so it cannot strand a now-complete source.
                 self.check_revision(cx);
             }
-            Event::Page { page, width, image } => {
+            Event::Page {
+                page,
+                width,
+                image,
+                glyphs,
+            } => {
                 self.requested.retain(|r| *r != (page, width));
                 let keep = self.keep();
                 match image {
@@ -632,6 +740,11 @@ impl PdfViewer {
                     // A page scrolled away while it rendered was never painted
                     // and has no atlas entry; it is simply dropped.
                     Some(image) if keep.contains(&page) => {
+                        self.glyphs.retain(|ix, _| {
+                            keep.contains(ix)
+                                || self.selection.is_some_and(|(page, _, _)| page == *ix)
+                        });
+                        self.glyphs.insert(page, glyphs.into());
                         let bytes = image.as_bytes(0).map_or(0, <[u8]>::len);
                         let evicted = self.cache.insert(page, width, bytes, image, keep);
                         self.released.extend(evicted);
@@ -768,7 +881,8 @@ impl PdfViewer {
         let failed: Rc<HashSet<usize>> = Rc::new(self.failed.iter().map(|(ix, _)| *ix).collect());
         let muted = cx.theme().muted_foreground;
         let item_geometry = geometry.clone();
-        let pages = list(state, move |ix, _, _| {
+        let viewer = cx.entity().downgrade();
+        let pages = list(state, move |ix, _, cx| {
             let page_size = item_geometry.page(ix);
             let mut page = div()
                 .debug_selector(move || format!("pdf-page-{ix}"))
@@ -790,6 +904,9 @@ impl PdfViewer {
                         .text_color(muted)
                         .child(Icon::new(IconName::File).size(px(32.))),
                 );
+            }
+            if let Some(entity) = viewer.upgrade() {
+                page = entity.read(cx).decorate_page(ix, page, viewer.clone());
             }
             h_flex()
                 .w_full()
@@ -838,13 +955,52 @@ impl Render for PdfViewer {
         }
         let content = match &self.state {
             State::Opening => div().into_any_element(),
-            State::Ready(sizes) => self.render_pages(sizes.clone(), window, cx),
-            State::Locked => Self::render_unavailable(
-                if cfg!(target_os = "macos") {
-                    "This PDF is password-protected. Press Space for Quick Look, or open it in another app."
-                } else {
-                    "This PDF is password-protected. Open it with the default app."
-                },
+            State::Ready(sizes) => {
+                let sizes = sizes.clone();
+                v_flex()
+                    .id("pdf-interaction")
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .on_action(
+                        cx.listener(|this, _: &FindInNote, window, cx| this.open_find(window, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(1, cx)))
+                    .on_action(cx.listener(|this, _: &FindPrev, _, cx| this.find_step(-1, cx)))
+                    .when(self.find_open, |pane| {
+                        pane.on_action(
+                            cx.listener(|this, _: &Dismiss, window, cx| {
+                                this.close_find(window, cx)
+                            }),
+                        )
+                    })
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if !this.focus.is_focused(window) {
+                            return;
+                        }
+                        let modifiers = event.keystroke.modifiers;
+                        let primary = if cfg!(target_os = "macos") {
+                            modifiers.platform
+                        } else {
+                            modifiers.control
+                        };
+                        if primary && event.keystroke.key == "c" && this.selection.is_some() {
+                            this.copy_selection(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(self.render_controls(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.render_pages(sizes, window, cx)),
+                    )
+                    .into_any_element()
+            }
+            State::Locked { wrong } => self.render_password(*wrong, window, cx),
+            State::Unsupported => Self::render_unavailable(
+                "This PDF uses unsupported features, or the PDF viewer is unavailable.",
                 cx,
             ),
             State::Unreadable => Self::render_unavailable(
@@ -1011,14 +1167,17 @@ mod tests {
         let path = dir.path().join("doc.pdf");
         let pages: Vec<_> = (0..6).map(|_| (300., 400., [0.2, 0.4, 0.8])).collect();
         std::fs::write(&path, fixture::pdf(&pages)).unwrap();
-        let (worker, events) = Worker::start(path).unwrap();
-        let Event::Opened { sizes, .. } = recv(&events) else {
+        let (worker, events) = Worker::start(path, None).unwrap();
+        let Event::Opened { document, .. } = recv(&events) else {
             panic!("expected the document to open");
         };
-        assert_eq!(sizes.len(), 6);
+        assert_eq!(document.sizes().len(), 6);
         worker.want(vec![(4, 150), (0, 300)]);
         for expected in [(4, 150, 200), (0, 300, 400)] {
-            let Event::Page { page, width, image } = recv(&events) else {
+            let Event::Page {
+                page, width, image, ..
+            } = recv(&events)
+            else {
                 panic!("expected a page");
             };
             let image = image.expect("page renders");
@@ -1045,7 +1204,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.pdf");
         std::fs::write(&path, b"%PDF-1.4 nothing else").unwrap();
-        let (_worker, events) = Worker::start(path).unwrap();
+        let (_worker, events) = Worker::start(path, None).unwrap();
         assert!(matches!(
             recv(&events),
             Event::Failed {
@@ -1053,7 +1212,7 @@ mod tests {
                 ..
             }
         ));
-        let (_worker, events) = Worker::start(dir.path().join("missing.pdf")).unwrap();
+        let (_worker, events) = Worker::start(dir.path().join("missing.pdf"), None).unwrap();
         assert!(matches!(
             recv(&events),
             Event::Failed {
@@ -1347,12 +1506,11 @@ mod tests {
 
     #[test]
     fn three_hundred_pages_open_and_render_anywhere() {
-        let document = PdfDocument::open(book(300)).unwrap();
+        let document = PdfDocument::open(book(300), None).unwrap();
         assert_eq!(document.sizes().len(), 300);
         assert_eq!(document.sizes()[9].width, 792.);
-        let renderer = document.renderer();
         for page in [0, 149, 299] {
-            let bitmap = renderer.render(page, 400).unwrap();
+            let bitmap = document.render(page, 400).unwrap();
             assert_eq!(bitmap.width, 400);
         }
     }
@@ -1366,10 +1524,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("book.pdf");
         std::fs::write(&path, book(300)).unwrap();
-        let (worker, events) = Worker::start(path).unwrap();
-        let Event::Opened { sizes, .. } = recv(&events) else {
+        let (worker, events) = Worker::start(path, None).unwrap();
+        let Event::Opened { document, .. } = recv(&events) else {
             panic!("expected the document to open");
         };
+        let sizes = document.sizes();
         let budget = 24 << 20;
         let mut cache = PageCache::new(budget);
         let mut largest = 0;
@@ -1385,7 +1544,10 @@ mod tests {
             let count = wanted.len();
             worker.want(wanted);
             for _ in 0..count {
-                let Event::Page { page, width, image } = recv(&events) else {
+                let Event::Page {
+                    page, width, image, ..
+                } = recv(&events)
+                else {
                     panic!("expected a page");
                 };
                 let image = image.unwrap_or_else(|| panic!("page {page} renders"));

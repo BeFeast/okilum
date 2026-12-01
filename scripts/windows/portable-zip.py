@@ -18,6 +18,11 @@ with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as bun
     # task, so the sync helper stays out of the ZIP (#1037; Sync UI #1029).
     for name in ('okilum.exe', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'):
         bundle.write(output / name, name)
+    if (output / 'pdfium.dll').is_file():
+        bundle.write(output / 'pdfium.dll', 'pdfium.dll')
+        for notice in sorted((output / 'licenses/PDFium').iterdir()):
+            if notice.is_file():
+                bundle.write(notice, notice.relative_to(output))
     for path in sorted((output / 'gpui-shaders').rglob('*')):
         if path.is_file():
             bundle.write(path, path.relative_to(output))

@@ -11,6 +11,11 @@ rig:
   persistent_pointer: true
 region: [0, 38, 790, 705]
 ready_text: Workspace entry
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: '{vault}/Cedar Studio'
 steps:
   - id: projects
     keys: [p]

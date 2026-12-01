@@ -124,6 +124,9 @@ pub struct State {
     /// Projects entered successfully, most recent first, vault-relative (#1520).
     #[serde(default)]
     pub recent_projects: Vec<String>,
+    /// Recent selections by T3 project id, scoped to this vault.
+    #[serde(default)]
+    pub recent_t3_projects: Vec<String>,
     /// Project folders whose Recent/Pinned menus show the whole vault. A
     /// project not listed here shows its own notes, the default (#1517).
     #[serde(default)]

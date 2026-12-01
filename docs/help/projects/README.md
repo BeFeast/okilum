@@ -27,9 +27,8 @@ sheet (`crates/okilum-shell-kit/src/contextual_help.rs`, also used by Board Help
 the video button exports the same immutable, content-addressed bundle outside
 the vault.
 
-The guide stays inside what the recorded build does locally. Manager, T3
-projects, agents, linked issues and creating records are named as optional or
-unavailable and are not shown.
+The written guide covers the current T3 project picker. The recording and its
+transcript document the earlier local Projects workflow in the recorded build.
 
 ## Website integration
 

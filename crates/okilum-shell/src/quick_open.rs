@@ -9,7 +9,9 @@ use super::*;
 use okilum_core::quick_open::FileFilter;
 use okilum_core::search_snippet::{plain_snippet, PlainSnippet};
 use okilum_core::SearchHit;
-use okilum_shell_kit::projects_picker::{icon_slot, kind_icon, picker::Row as ProjectRow};
+use okilum_shell_kit::projects_picker::{
+    activity_badge, avatar_slot, picker::Row as ProjectRow, row_icon,
+};
 
 use std::collections::HashMap;
 
@@ -784,7 +786,7 @@ impl Reader {
     ) -> (PaletteSection, String) {
         let key = match item {
             PaletteItem::Note(entry) => entry.path.clone(),
-            PaletteItem::Project(row) => row.project.folder.to_string_lossy().into_owned(),
+            PaletteItem::Project(row) => row.key.t3_id.clone().unwrap_or_default(),
             PaletteItem::CopyAsMarkdown => "copy-as-markdown".into(),
             PaletteItem::CopyWithFormatting => "copy-with-formatting".into(),
             PaletteItem::CopyAsJira => "copy-as-jira".into(),
@@ -855,7 +857,7 @@ impl Reader {
         } else {
             (
                 self.palette_projects(&query, PROJECTS_SHOWN),
-                !self.project_navigation.discovery.projects.is_empty(),
+                !self.project_navigation.t3.entries.is_empty(),
             )
         };
         Sections {
@@ -1347,10 +1349,13 @@ impl Reader {
             }
             PaletteItem::Project(row) => {
                 self.close_quick_open(window, cx);
-                let active = self.project_navigation.active.as_ref();
-                if active.is_none_or(|p| p.folder != row.project.folder) {
-                    // The switcher's revalidating entry; recents follow success.
-                    self.enter_vault_project(row.project, window, cx);
+                if let Some(id) = row
+                    .key
+                    .t3_id
+                    .as_ref()
+                    .filter(|id| self.project_navigation.t3.active_id.as_ref() != Some(*id))
+                {
+                    self.enter_t3_project(id, window, cx);
                 }
             }
             PaletteItem::AllProjects => {
@@ -1440,11 +1445,7 @@ impl Reader {
         let root = self.vault_root.clone();
         let inventory = self.watcher_generation;
         let vault_name = super::vault_name::shown(&self.vault_root, cx);
-        let active_project = self
-            .project_navigation
-            .active
-            .as_ref()
-            .map(|project| project.folder.clone());
+        let active_project = self.project_navigation.t3.active_id.clone();
         let scope = self
             .project_navigation
             .active
@@ -1705,7 +1706,8 @@ impl Reader {
                         .when_some(entry.age.clone(), |row, age| row.child(quiet(age)))
                         .into_any_element(),
                     PaletteItem::Project(project) => {
-                        let active = active_project.as_ref() == Some(&project.project.folder);
+                        let active =
+                            active_project.is_some() && active_project == project.key.t3_id;
                         // The Projects list's row (#1520): icon slot, name,
                         // muted domain; no kind text column.
                         section_row(*ix)
@@ -1713,7 +1715,7 @@ impl Reader {
                             .child(
                                 div()
                                     .text_color(muted)
-                                    .child(icon_slot(Some(kind_icon(&project.project)))),
+                                    .child(avatar_slot(Some(row_icon(project, cx)))),
                             )
                             .child(
                                 div()
@@ -1723,6 +1725,11 @@ impl Reader {
                                     .truncate()
                                     .child(project.project.name.clone()),
                             )
+                            .when_some(project.t3.as_ref(), |row, t3| {
+                                row.child(activity_badge(&t3.activity, cx))
+                                    .child(quiet(t3.repository.clone().unwrap_or_default()))
+                                    .child(quiet(project.location.clone()))
+                            })
                             .child(quiet(project.domain.clone()))
                             .child(
                                 div()
@@ -1821,6 +1828,12 @@ impl Reader {
                 },
             })
             .collect();
+        let t3_error = self.project_navigation.t3.error.as_ref().filter(|_| {
+            !full_text
+                && !self.single_file
+                && self.quick_open.scope.filter() != FileFilter::AgentFiles
+                && reader_features::enabled(reader_features::Feature::Agents, cx)
+        });
         let list = v_flex()
             .id("quick-open-results")
             .debug_selector(|| "quick-open-results".to_string())
@@ -1828,7 +1841,7 @@ impl Reader {
             .overflow_y_scroll()
             .children(children)
             .track_scroll(&self.quick_open.scroll)
-            .h(px(352.));
+            .h(px(if t3_error.is_some() { 330. } else { 352. }));
         let footer = if !self.quick_open.message.is_empty() {
             self.quick_open.message.clone()
         } else {
@@ -1901,6 +1914,17 @@ impl Reader {
                             .px_3()
                             .child(Input::new(&self.quick_open.input).cleanable(true)),
                     )
+                    .when_some(t3_error, |panel, reason| {
+                        panel.child(
+                            div()
+                                .px_3()
+                                .pt_1()
+                                .text_xs()
+                                .truncate()
+                                .text_color(muted)
+                                .child(format!("T3 unavailable · {reason}")),
+                        )
+                    })
                     .child(list)
                     .child(
                         div()
@@ -3517,10 +3541,16 @@ canaryhidden [[Target]]",
         // Before typing: every section but Files, which says what it would
         // list. Recent leaves out the note on screen. Projects are found on
         // the first open, without opening the switcher.
+        reader.update(visual, |v, cx| {
+            v.fixture_t3_projects(
+                &[("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")],
+                cx,
+            );
+        });
         reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
         visual.run_until_parked();
         reader.read_with(visual, |v, _| {
-            assert!(v.project_navigation.discovered);
+            assert_eq!(v.project_navigation.t3.entries.len(), 2);
             assert_eq!(
                 palette_rows(v),
                 [
@@ -3607,7 +3637,7 @@ canaryhidden [[Target]]",
                     .map(|p| p.folder.clone()),
                 Some(vault.join("Dev/Areas/App"))
             );
-            assert_eq!(v.sidebar.recent_projects, ["Dev/Areas/App"]);
+            assert_eq!(v.sidebar.recent_t3_projects, ["App"]);
         });
 
         // In the project: Pinned and Recent follow its This project scope,
@@ -3814,6 +3844,9 @@ canaryhidden [[Target]]",
 
         // Names palette, default view: agent files are out of every section;
         // a folder pin and the project stay.
+        reader.update(visual, |v, cx| {
+            v.fixture_t3_projects(&[("Site", "Dev/App")], cx)
+        });
         reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
         visual.run_until_parked();
         reader.read_with(visual, |v, _| {
