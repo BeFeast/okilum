@@ -987,6 +987,8 @@ impl ProjectView {
             });
             self.draft_changed(window, cx);
             cx.notify();
+            // Explicit: the `not(native_manager)` tail below follows this block.
+            #[allow(clippy::needless_return)]
             return "Answer draft added to the Manager. Review it before sending.";
         }
         #[cfg(not(native_manager))]

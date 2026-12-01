@@ -149,3 +149,47 @@ Consequence for S5 (forms): filling must regenerate appearances. Options:
 S5's acceptance ("visible in a hayro render") rules out the second option.
 
 Test: `spike_set_value_does_not_regenerate_the_appearance`.
+
+## Image extraction and image copy (S6, #3376)
+
+`PdfDocument::extract_images()` (`crates/okilum-pdf/src/images.rs`) visits
+every image object on every page, in drawing order, including images inside
+Form XObjects (nested up to 32 levels) and inline images. It returns
+`ExtractedImages` in memory and writes no files:
+
+- **JPEG pass-through.** A single `/DCTDecode` filter (or the inline
+  abbreviation `DCT`) with a grey, RGB, CalGray, CalRGB or ICCBased colour
+  space, a JPEG frame of 1 or 3 components matching the image size, and no
+  transparency is returned byte-identical as `.jpg`.
+- **PNG for the rest.** Every other image is rendered by PDFium on its own
+  (`FPDFImageObj_GetRenderedBitmap`) with its matrix temporarily set to its
+  pixel size, so the output keeps the image's own resolution. The soft mask
+  becomes the PNG alpha channel. CMYK, `/Decode`, indexed and 1-bit images
+  come out as RGB. The original matrix is restored afterwards. The page is
+  never regenerated, so the open document still renders the same.
+- **Duplicates.** Outputs with identical format and bytes are kept once.
+  `ExtractedImage::pages` lists every placement. Names are
+  `page-<p>-image-<n>.<ext>` from the first placement.
+- **Skipped placements stay visible.** Images over 2^26 pixels, and images
+  PDFium cannot decode, are listed in `skipped` with a reason.
+- **Copy permission.** Extracting is copying. A document whose copy bit is
+  off, opened without the owner password, returns `CopyNotAllowed`.
+
+Writing to disk goes through the `ImageSink` trait (`ExtractedImages::write_to`,
+one call per distinct image). The S2 output writer implements it.
+
+`copy_image(&ExtractedImage)` decodes the image to RGBA
+(`clipboard_image`, unit-tested without a clipboard). It puts the image on
+the system clipboard through `arboard`, the crate Okilum already uses for
+rich copy. arboard's `image-data` feature is now on. The clipboard owner
+lives for the whole process, because on X11 the offer disappears with its
+owner.
+
+Fixture results on Linux, 2026-12-01: 8 placements give 7 images. The RGB
+JPEG used twice is written once, byte-identical. The CMYK JPEG gives an RGB
+PNG of rgb(0, 174, 239) ±16, the same colour both page renderers show.
+The `/SMask` ramp comes back as alpha `64 + 6x` ±3. The Form XObject's
+orange image and the 8×8 inline image are found.
+
+JPX images are converted to PNG, not passed through as `.jp2`. No fixture
+covers them, and few viewers open `.jp2`.

@@ -158,6 +158,14 @@ pub(super) fn save_last_origin(state: &Path, env: &Environment) -> Result<()> {
     )
 }
 
+// A connection change revokes pending Manager rotation approval.
+#[cfg(native_manager)]
+impl super::ProjectView {
+    pub(super) fn draft_handoff_connection_changing(&mut self) {
+        self.revoke_rotation();
+    }
+}
+
 #[cfg(test)]
 mod origin_tests {
     use super::*;
@@ -282,13 +290,5 @@ mod origin_tests {
             Some("https://t3.oklabs.uk")
         );
         std::fs::remove_dir_all(base).unwrap();
-    }
-}
-
-// A connection change revokes pending Manager rotation approval.
-#[cfg(native_manager)]
-impl super::ProjectView {
-    pub(super) fn draft_handoff_connection_changing(&mut self) {
-        self.revoke_rotation();
     }
 }

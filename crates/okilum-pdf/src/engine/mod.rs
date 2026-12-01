@@ -288,6 +288,11 @@ impl Engine {
         Ok((id, sizes, encryption))
     }
 
+    /// Whether document `id` allows copying content, or `None` when it is not open.
+    pub(crate) fn allow_copy(&self, id: u64) -> Option<bool> {
+        self.documents.get(&id).map(|document| document.allow_copy)
+    }
+
     #[cfg(test)]
     pub(crate) fn document_handle(&self, id: u64) -> Option<FPDF_DOCUMENT> {
         self.documents.get(&id).map(|document| document.handle)
