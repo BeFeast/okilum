@@ -1,7 +1,7 @@
 //! Linked catalogs use the connected T3 server's forwarding tools. This T3
 //! protocol only streams the local shell and individual linked threads.
 use super::*;
-use futures_util::{stream::FuturesUnordered, StreamExt};
+use futures::{stream::FuturesUnordered, StreamExt};
 use okilum_t3::{
     projects::picker::LinkedGroup, GatewayError, LinkStatus, LinkedEnvironment, ManagerGateway,
     NetworkAccess,
@@ -46,7 +46,7 @@ impl Directory {
             .collect()
     }
 
-    pub(crate) fn has_entries(&self) -> bool {
+    pub fn has_entries(&self) -> bool {
         self.all_entries().next().is_some()
     }
 
@@ -62,7 +62,7 @@ impl Directory {
         self.all_entries().find(|entry| entry.id == id)
     }
 
-    pub(crate) fn active_is_linked(&self) -> bool {
+    pub fn active_is_linked(&self) -> bool {
         self.active_id
             .as_deref()
             .is_some_and(|id| id.starts_with(LINKED_PREFIX))
@@ -106,106 +106,103 @@ pub(super) fn raw_project_id(entry: &T3Entry) -> &str {
         .unwrap_or(&entry.id)
 }
 
-impl Reader {
-    pub(super) fn start_linked_picker(
-        &mut self,
-        epoch: u64,
-        gateway: Arc<dyn ManagerGateway>,
-        access: NetworkAccess,
-        cx: &mut Context<Self>,
-    ) {
-        let vault = self.vault_root.clone();
-        self.project_navigation.t3.linked_worker = Some(cx.spawn(async move |this, cx| {
-            let executor = cx.background_executor().clone();
-            while access.allowed() {
-                let Ok(visible) = this.update(cx, |reader, _| {
-                    reader.project_navigation.section == Section::Projects
-                        || reader.title_nav.switcher_open
-                        || reader.quick_open.open
-                        || (reader.viewing_t3_dashboard()
-                            && reader.project_navigation.t3.active_is_linked())
-                }) else {
-                    return;
-                };
-                if !visible {
-                    executor.timer(REFRESH_INTERVAL).await;
-                    continue;
-                }
-                let source = gateway.clone();
-                let links = executor
-                    .spawn(async move { source.linked_environments() })
-                    .await;
-                match links {
-                    Ok(links) => {
-                        let active = this.update(cx, |reader, _| {
-                            let directory = &reader.project_navigation.t3;
-                            directory.active_entry().and_then(|entry| {
-                                let peer = entry.peer.as_ref()?;
-                                Some((
-                                    peer.environment_id.clone(),
-                                    raw_project_id(entry).to_owned(),
-                                ))
-                            })
-                        });
-                        let Ok(active) = active else {
-                            return;
-                        };
-                        let mut pending = FuturesUnordered::new();
-                        for link in links {
-                            let source = gateway.clone();
-                            let selected = active
-                                .as_ref()
-                                .filter(|(id, _)| id == &link.identity.environment_id)
-                                .map(|(_, id)| id.clone());
-                            let vault = vault.clone();
-                            let executor = executor.clone();
-                            pending.push(async move {
-                                read_machine(&executor, source, link, selected, &vault).await
-                            });
-                        }
-                        let mut machines = BTreeMap::new();
-                        while let Some(machine) = pending.next().await {
-                            machines.insert(machine.group.identity.environment_id.clone(), machine);
-                        }
-                        if this
-                            .update(cx, |reader, cx| {
-                                let directory = &mut reader.project_navigation.t3;
-                                if directory.epoch != epoch || directory.linked == machines {
-                                    return;
-                                }
-                                directory.linked = machines;
-                                reader.refresh_t3_picker(cx);
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(GatewayError::NotConnected | GatewayError::Unsupported { .. }) => return,
-                    Err(error) => {
-                        if this
-                            .update(cx, |reader, cx| {
-                                let directory = &mut reader.project_navigation.t3;
-                                if directory.epoch != epoch || directory.linked.is_empty() {
-                                    return;
-                                }
-                                for machine in directory.linked.values_mut() {
-                                    machine.group.error = Some(error.to_string());
-                                    machine.snapshot = Snapshot::default();
-                                    machine.thread_error = None;
-                                }
-                                reader.refresh_t3_picker(cx);
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
+pub(super) fn start_linked_picker<H: Host>(
+    host: &mut H,
+    epoch: u64,
+    gateway: Arc<dyn ManagerGateway>,
+    access: NetworkAccess,
+    cx: &mut Context<H>,
+) {
+    let vault = host.vault_root().to_path_buf();
+    let worker = cx.spawn(async move |this, cx| {
+        let executor = cx.background_executor().clone();
+        while access.allowed() {
+            let Ok(visible) = this.update(cx, |host, _| {
+                host.navigation().section == Section::Projects
+                    || host.project_picker_open()
+                    || (viewing_t3_dashboard(host) && host.navigation().t3.active_is_linked())
+            }) else {
+                return;
+            };
+            if !visible {
                 executor.timer(REFRESH_INTERVAL).await;
+                continue;
             }
-        }));
-    }
+            let source = gateway.clone();
+            let links = executor
+                .spawn(async move { source.linked_environments() })
+                .await;
+            match links {
+                Ok(links) => {
+                    let active = this.update(cx, |host, _| {
+                        let directory = &host.navigation().t3;
+                        directory.active_entry().and_then(|entry| {
+                            let peer = entry.peer.as_ref()?;
+                            Some((
+                                peer.environment_id.clone(),
+                                raw_project_id(entry).to_owned(),
+                            ))
+                        })
+                    });
+                    let Ok(active) = active else {
+                        return;
+                    };
+                    let mut pending = FuturesUnordered::new();
+                    for link in links {
+                        let source = gateway.clone();
+                        let selected = active
+                            .as_ref()
+                            .filter(|(id, _)| id == &link.identity.environment_id)
+                            .map(|(_, id)| id.clone());
+                        let vault = vault.clone();
+                        let executor = executor.clone();
+                        pending.push(async move {
+                            read_machine(&executor, source, link, selected, &vault).await
+                        });
+                    }
+                    let mut machines = BTreeMap::new();
+                    while let Some(machine) = pending.next().await {
+                        machines.insert(machine.group.identity.environment_id.clone(), machine);
+                    }
+                    if this
+                        .update(cx, |host, cx| {
+                            let directory = &mut host.navigation_mut().t3;
+                            if directory.epoch != epoch || directory.linked == machines {
+                                return;
+                            }
+                            directory.linked = machines;
+                            refresh_t3_picker(host, cx);
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(GatewayError::NotConnected | GatewayError::Unsupported { .. }) => return,
+                Err(error) => {
+                    if this
+                        .update(cx, |host, cx| {
+                            let directory = &mut host.navigation_mut().t3;
+                            if directory.epoch != epoch || directory.linked.is_empty() {
+                                return;
+                            }
+                            for machine in directory.linked.values_mut() {
+                                machine.group.error = Some(error.to_string());
+                                machine.snapshot = Snapshot::default();
+                                machine.thread_error = None;
+                            }
+                            refresh_t3_picker(host, cx);
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            executor.timer(REFRESH_INTERVAL).await;
+        }
+    });
+    host.navigation_mut().t3.linked_worker = Some(worker);
 }
 
 async fn read_machine(

@@ -1,16 +1,19 @@
 //! Retained read-only subscription and paged history in the shared chat Feed.
 use super::*;
-use gpui::WeakEntity;
-use okilum_shell_project::project::feed::Feed;
+use crate::project::feed::Feed;
 use okilum_t3::{projection::Projection, stream::NativeClient};
 use std::sync::Mutex;
+
+pub(super) type OnBackFn = Rc<dyn Fn(&mut App)>;
+pub(super) type OnLinkErrorFn = Rc<dyn Fn(String, &mut App)>;
 
 pub(super) struct Chat {
     pub(super) thread_id: String,
     title: String,
     manager: bool,
     feed: Entity<Feed>,
-    reader: WeakEntity<Reader>,
+    on_back: OnBackFn,
+    on_link_error: OnLinkErrorFn,
     identity: Option<okilum_t3::ServerIdentity>,
     linked_environment: Option<String>,
     origin: Option<String>,
@@ -37,7 +40,8 @@ impl Chat {
         thread: Thread,
         directory: &Directory,
         manager: bool,
-        reader: WeakEntity<Reader>,
+        on_back: OnBackFn,
+        on_link_error: OnLinkErrorFn,
         cx: &mut Context<Self>,
     ) -> Self {
         let peer = directory
@@ -51,7 +55,8 @@ impl Chat {
             title: thread.title,
             manager,
             feed: cx.new(|cx| Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx)),
-            reader,
+            on_back,
+            on_link_error,
             origin: directory.origin.clone(),
             client: directory.client.clone(),
             loading: false,
@@ -165,8 +170,8 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reader = self.reader.clone();
-        let reader_for_link = reader.clone();
+        let on_back = self.on_back.clone();
+        let on_link_error = self.on_link_error.clone();
         let origin = self.origin.clone();
         let thread_id = self.thread_id.clone();
         let has_history = self.projection.lock().unwrap().metadata.has_more_history;
@@ -188,12 +193,7 @@ impl Render for Chat {
                                 .ghost()
                                 .small()
                                 .label("← Dashboard")
-                                .on_click(move |_, _, cx| {
-                                    let _ = reader.update(cx, |reader, cx| {
-                                        reader.project_navigation.t3.dashboard.chat = None;
-                                        cx.notify();
-                                    });
-                                }),
+                                .on_click(move |_, _, cx| on_back(cx)),
                         )
                     })
                     .when_some(self.identity.clone(), |header, identity| {
@@ -203,18 +203,13 @@ impl Render for Chat {
                                 .small()
                                 .label("Open in T3")
                                 .on_click(move |_, _, cx| {
-                                    if let Err(error) =
-                                        okilum_shell_project::project::desktop::open_thread_at(
-                                            &identity,
-                                            &thread_id,
-                                            origin.as_deref(),
-                                            cx,
-                                        )
-                                    {
-                                        let _ = reader_for_link.update(cx, |reader, cx| {
-                                            reader.link_notice = Some(format!("{error:#}").into());
-                                            cx.notify();
-                                        });
+                                    if let Err(error) = crate::project::desktop::open_thread_at(
+                                        &identity,
+                                        &thread_id,
+                                        origin.as_deref(),
+                                        cx,
+                                    ) {
+                                        on_link_error(format!("{error:#}"), cx);
                                     }
                                 }),
                         )

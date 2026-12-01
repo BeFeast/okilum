@@ -389,8 +389,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .apply(&[
-                    shell::Update::Thread(row("executor-a", "managers"), true),
-                    shell::Update::Thread(row("foreign", "unbound"), true),
+                    shell::Update::Thread(Box::new(row("executor-a", "managers")), true),
+                    shell::Update::Thread(Box::new(row("foreign", "unbound")), true),
                 ]);
             // Shell activity for other threads cannot retarget any conversation.
             assert_eq!(view.chat.as_ref().unwrap().thread_id, "mcp:manager");
