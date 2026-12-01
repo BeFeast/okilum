@@ -177,7 +177,7 @@ fn extract_and_split_produce_the_selected_pages() {
 }
 
 #[test]
-fn reorder_moves_pages_in_place_and_keeps_outlines_and_form() {
+fn reorder_moves_pages_and_reports_dropped_outlines_and_form() {
     let source = fixture::structure();
     let reordered = reorder(source.clone(), &[3, 1, 0, 2], &mut none()).unwrap();
     let read = pdfium_pages(&reordered.bytes);
@@ -186,9 +186,9 @@ fn reorder_moves_pages_in_place_and_keeps_outlines_and_form() {
     assert!(read[2].0.starts_with("Page 1"));
     assert_eq!(read[3].0, "Page 3");
     assert_eq!(lopdf_rotations(&reordered.bytes), [270, 0, 0, 90]);
-    assert_eq!(reordered.dropped, Dropped::default());
-    assert!(catalog_has(&reordered.bytes, b"Outlines"));
-    assert!(catalog_has(&reordered.bytes, b"AcroForm"));
+    assert!(reordered.dropped.outlines && reordered.dropped.form);
+    assert!(!catalog_has(&reordered.bytes, b"Outlines"));
+    assert!(!catalog_has(&reordered.bytes, b"AcroForm"));
     fixture::assert_readable_everywhere(&reordered.bytes);
 
     assert_eq!(
@@ -229,7 +229,8 @@ fn rotate_adds_to_the_current_rotate_of_selected_pages_only() {
         [90, 0, 180, 0]
     );
     assert_eq!(texts(&turned.bytes)[1..], labels(2..=4));
-    assert!(catalog_has(&turned.bytes, b"Outlines"));
+    assert!(turned.dropped.outlines);
+    assert!(!catalog_has(&turned.bytes, b"Outlines"));
     fixture::assert_readable_everywhere(&turned.bytes);
 
     let back = rotate(
@@ -266,8 +267,9 @@ fn delete_removes_the_listed_pages_and_keeps_one_at_least() {
     assert!(read[0].0.starts_with("Page 1"));
     assert_eq!(read[1], ("Page 3".to_string(), 90));
     assert_eq!(lopdf_rotations(&kept.bytes), [0, 90]);
-    assert!(catalog_has(&kept.bytes, b"Outlines"));
-    assert!(catalog_has(&kept.bytes, b"AcroForm"));
+    assert!(kept.dropped.outlines && kept.dropped.form);
+    assert!(!catalog_has(&kept.bytes, b"Outlines"));
+    assert!(!catalog_has(&kept.bytes, b"AcroForm"));
     fixture::assert_readable_everywhere(&kept.bytes);
 
     assert_eq!(
@@ -414,13 +416,13 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
         &mut none(),
     )
     .unwrap();
-    let target = OutputTarget::tagged_next_to(&source_path, "merged").unwrap();
-    let published = merged.write(&source_path, &target).unwrap();
+    let target = "report (merged).pdf";
+    let published = merged.write(&source_path, target).unwrap();
     assert_eq!(published.path, folder.path().join("report (merged).pdf"));
     assert_eq!(published.pages, 6);
     assert_eq!(std::fs::read(&published.path).unwrap(), merged.bytes);
     // The new-file default never overwrites: the next one gets a suffix.
-    let again = merged.write(&source_path, &target).unwrap();
+    let again = merged.write(&source_path, target).unwrap();
     assert_eq!(again.path, folder.path().join("report (merged) 2.pdf"));
     assert_eq!(
         std::fs::read(&source_path).unwrap(),
@@ -429,8 +431,8 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
     );
 
     let first = extract(source.clone(), &[0, 1, 2], &mut none()).unwrap();
-    let target = OutputTarget::tagged_next_to(&source_path, "pages 1-3").unwrap();
-    let published = first.write(&source_path, &target).unwrap();
+    let target = "report (pages 1-3).pdf";
+    let published = first.write(&source_path, target).unwrap();
     assert_eq!(published.path, folder.path().join("report (pages 1-3).pdf"));
 
     // Negative control: the rotate expectation applied to the unrotated
@@ -467,41 +469,7 @@ fn outputs_publish_through_the_safe_writer_and_a_wrong_expectation_writes_nothin
         "{error}"
     );
 
-    // The structure fixture has a form, so it is never replaced.
-    let error = turned
-        .write(&source_path, &OutputTarget::Replace)
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OutputError::ReplaceNotAllowed(ReplaceRefusal::MayBeSigned)
-        ),
-        "{error}"
-    );
     assert_eq!(std::fs::read(&source_path).unwrap(), source);
-
-    // Replace in place: a lossless edit of a file read from its path replaces
-    // it, and the displaced original is kept as a backup.
-    let plain_path = folder.path().join("plain.pdf");
-    let plain_bytes = plain(3, 0.3);
-    std::fs::write(&plain_path, &plain_bytes).unwrap();
-    let file = SourceFile::read(&plain_path).unwrap();
-    let turned = rotate(file, &[1], Rotation::Clockwise90, &mut none()).unwrap();
-    assert_eq!(turned.replace_refusal(), None);
-    let published = turned.write(&plain_path, &OutputTarget::Replace).unwrap();
-    assert_eq!(published.path, plain_path);
-    assert_eq!(
-        lopdf_rotations(&std::fs::read(&plain_path).unwrap()),
-        [0, 90, 0]
-    );
-    let backup = published.displaced_backup.expect("displaced backup");
-    assert_eq!(std::fs::read(backup).unwrap(), plain_bytes);
-    // The same result from bytes alone may not replace anything.
-    let unbound = rotate(plain_bytes, &[1], Rotation::Clockwise90, &mut none()).unwrap();
-    assert_eq!(
-        unbound.replace_refusal(),
-        Some(ReplaceRefusal::NotReadFromFile)
-    );
 }
 
 /// `output`'s expectation with the rotation of every page kept, so only the
@@ -519,7 +487,6 @@ fn unrotated(output: &PageOpOutput) -> PageOpOutput {
             })
             .collect(),
         dropped: Dropped::default(),
-        replace: Err(ReplaceRefusal::NotReadFromFile),
     }
 }
 
@@ -539,6 +506,8 @@ struct Branched {
     crop: bool,
     /// The catalog lists `report.csv` under `/Names /EmbeddedFiles`.
     attachment: bool,
+    hidden_form: bool,
+    named_bookmark: bool,
 }
 
 /// Node B also carries `/Rotate -90`, which page 2 inherits.
@@ -551,7 +520,11 @@ fn branched(options: Branched) -> Vec<u8> {
     let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     let form = w.stream(
         "/Type /XObject /Subtype /Form /BBox [0 0 400 250]",
-        b"0.2 0.4 0.8 rg 20 60 200 120 re f",
+        if options.hidden_form {
+            b"0.2 0.4 0.8 rg 355 60 40 120 re f"
+        } else {
+            b"0.2 0.4 0.8 rg 20 60 200 120 re f"
+        },
     );
     let resources = format!("<< /Font << /F1 {helv} 0 R >> /XObject << /Fm1 {form} 0 R >> >>");
     let c1 = w.stream("", b"BT /F1 24 Tf 0 0 0 rg 36 36 Td (Page 1) Tj ET");
@@ -559,11 +532,20 @@ fn branched(options: Branched) -> Vec<u8> {
         "",
         b"q /Fm1 Do Q BT /F1 24 Tf 0 0 0 rg 36 200 Td (Page 2) Tj ET",
     );
+    let annots = if options.named_bookmark {
+        let link = w.add(
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 20 20] /Border [0 0 0] \
+             /A << /S /GoTo /D (chapter) >> >>",
+        );
+        format!("/Annots [{link} 0 R]")
+    } else {
+        String::new()
+    };
     w.set(
         p1,
         format!(
             "<< /Type /Page /Parent {a} 0 R /MediaBox [0 0 300 200] /Resources {resources} \
-             /Contents {c1} 0 R >>"
+             /Contents {c1} 0 R {annots} >>"
         ),
     );
     let mut own = String::new();
@@ -600,7 +582,11 @@ fn branched(options: Branched) -> Vec<u8> {
     let on_root = if options.root_resources {
         let other = w.stream(
             "/Type /XObject /Subtype /Form /BBox [0 0 400 250]",
-            b"0.8 0.2 0.2 rg 160 20 200 120 re f",
+            if options.hidden_form {
+                b"0.8 0.2 0.2 rg 355 60 40 120 re f"
+            } else {
+                b"0.8 0.2 0.2 rg 160 20 200 120 re f"
+            },
         );
         format!("/Resources << /Font << /F1 {helv} 0 R >> /XObject << /Fm1 {other} 0 R >> >>")
     } else {
@@ -613,8 +599,13 @@ fn branched(options: Branched) -> Vec<u8> {
         ),
     );
     let outlines = w.reserve();
+    let dest = if options.named_bookmark {
+        "(chapter)".to_string()
+    } else {
+        format!("[{p1} 0 R /Fit]")
+    };
     let entry = w.add(format!(
-        "<< /Title (Start) /Parent {outlines} 0 R /Dest [{p1} 0 R /Fit] >>"
+        "<< /Title (Start) /Parent {outlines} 0 R /Dest {dest} >>"
     ));
     w.set(
         outlines,
@@ -626,6 +617,8 @@ fn branched(options: Branched) -> Vec<u8> {
             "<< /Type /Filespec /F (report.csv) /UF (report.csv) /EF << /F {data} 0 R >> >>"
         ));
         format!("/Names << /EmbeddedFiles << /Names [(report.csv) {spec} 0 R] >> >>")
+    } else if options.named_bookmark {
+        format!("/Names << /Dests << /Names [(chapter) [{p2} 0 R /Fit]] >> >>")
     } else {
         String::new()
     };
@@ -686,20 +679,13 @@ fn reorder_keeps_inherited_rotation_boxes_and_resources() {
             "{case}: moved page ink {ink}, source {source_ink}"
         );
         fixture::assert_readable_everywhere(&reordered.bytes);
-        // Page 2 inherits its /MediaBox, which PDFium cannot read, so the
-        // reorder is assembled instead and says what that drops.
         assert!(reordered.dropped.outlines, "{case}");
-        assert_eq!(
-            reordered.replace_refusal(),
-            Some(ReplaceRefusal::NewDocument),
-            "{case}"
-        );
         // The safe writer accepts it.
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("inherited.pdf");
         std::fs::write(&path, &source).unwrap();
-        let target = OutputTarget::tagged_next_to(&path, "reordered").unwrap();
-        reordered.write(&path, &target).unwrap();
+        reordered.write(&path, "inherited (reordered).pdf").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source);
     }
 }
 
@@ -743,102 +729,25 @@ fn a_blank_page_fails_verification_against_an_inked_source() {
     verify_pages(&document, &reordered.pages).unwrap();
 }
 
-/// Finding 2: a signed original is never replaced by a full rewrite; the
-/// loss is reported up front and a new file is still allowed.
 #[test]
-fn replacing_a_signed_original_is_refused_and_a_new_file_is_allowed() {
+fn a_signed_original_is_untouched_when_a_copy_is_published() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("signed.pdf");
-    let signed = fixture::signed();
-    std::fs::write(&path, &signed).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let turned = rotate(file, &[0], Rotation::Clockwise90, &mut none()).unwrap();
+    let source = fixture::signed();
+    std::fs::write(&path, &source).unwrap();
+    let turned = rotate(source.clone(), &[0], Rotation::Clockwise90, &mut none()).unwrap();
     assert!(turned.dropped.signatures);
-    let error = turned.write(&path, &OutputTarget::Replace).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OutputError::ReplaceNotAllowed(ReplaceRefusal::MayBeSigned)
-        ),
-        "{error}"
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), signed, "original untouched");
-    let names: Vec<_> = std::fs::read_dir(folder.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["signed.pdf"], "nothing else written");
-    let target = OutputTarget::tagged_next_to(&path, "rotated").unwrap();
-    let copy = turned.write(&path, &target).unwrap();
-    assert_eq!(copy.path, folder.path().join("signed (rotated).pdf"));
-    // Assembled outputs report it too.
-    let merged = merge(vec![plain(1, 0.1), signed], &mut none()).unwrap();
+    let copy = turned.write(&path, "signed.pdf").unwrap();
+    assert_eq!(copy.path, folder.path().join("signed 2.pdf"));
+    assert!(copy.displaced_backup.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+
+    let merged = merge(vec![source, plain(1, 0.3)], &mut none()).unwrap();
     assert!(merged.dropped.signatures);
-    // Control: an unsigned source reports nothing.
-    let plain_turn = rotate(plain(1, 0.1), &[0], Rotation::Clockwise90, &mut none()).unwrap();
-    assert!(!plain_turn.dropped.signatures);
 }
 
-/// Finding 3: a replacement is bound to the revision the operation read.
-#[test]
-fn replace_is_bound_to_the_source_revision_the_operation_read() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("doc.pdf");
-    let v1 = plain(1, 0.1);
-    std::fs::write(&path, &v1).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let stale = rotate(file, &[0], Rotation::Clockwise90, &mut none()).unwrap();
-    // A newer revision appears at the same path.
-    let v2 = plain(2, 0.6);
-    std::fs::write(&path, &v2).unwrap();
-    let error = stale.write(&path, &OutputTarget::Replace).unwrap_err();
-    assert!(matches!(error, OutputError::RevisionConflict), "{error}");
-    assert_eq!(std::fs::read(&path).unwrap(), v2, "newer revision kept");
-    let names: Vec<_> = std::fs::read_dir(folder.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["doc.pdf"], "no backup or staging left");
-    // An unrelated file is not a valid target either.
-    let other = folder.path().join("other.pdf");
-    let other_bytes = plain(3, 0.9);
-    std::fs::write(&other, &other_bytes).unwrap();
-    let error = stale.write(&other, &OutputTarget::Replace).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OutputError::ReplaceNotAllowed(ReplaceRefusal::OtherFile)
-        ),
-        "{error}"
-    );
-    assert_eq!(std::fs::read(&other).unwrap(), other_bytes);
-    // Another file with the same bytes moved onto the path is not the file
-    // the operation read (Unix records its identity).
-    #[cfg(unix)]
-    {
-        let file = SourceFile::read(&path).unwrap();
-        let bound = rotate(file, &[0], Rotation::Clockwise90, &mut none()).unwrap();
-        let twin = folder.path().join("twin.pdf");
-        std::fs::write(&twin, &v2).unwrap();
-        std::fs::rename(&twin, &path).unwrap();
-        let error = bound.write(&path, &OutputTarget::Replace).unwrap_err();
-        assert!(matches!(error, OutputError::RevisionConflict), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), v2);
-    }
-    // Control: an operation on the current revision replaces it.
-    let file = SourceFile::read(&path).unwrap();
-    let fresh = rotate(file, &[1], Rotation::Clockwise90, &mut none()).unwrap();
-    fresh.write(&path, &OutputTarget::Replace).unwrap();
-    assert_eq!(lopdf_rotations(&std::fs::read(&path).unwrap()), [0, 90]);
-}
-
-/// Page numbers (1-based) that the link annotations on 1-based page
-/// `page` point to, as lopdf reads their `/Dest`.
-fn link_targets(bytes: &[u8], page: u32) -> Vec<u32> {
-    let document = Document::load_mem(bytes).unwrap();
-    let pages = document.get_pages();
-    let number_of = |id| pages.iter().find(|(_, &p)| p == id).map(|(&n, _)| n);
-    let dict = document.get_dictionary(pages[&page]).unwrap();
+fn link_annotations(document: &Document, page: lopdf::ObjectId) -> Vec<&lopdf::Dictionary> {
+    let dict = document.get_dictionary(page).unwrap();
     let Ok(annots) = dict.get(b"Annots") else {
         return Vec::new();
     };
@@ -853,11 +762,31 @@ fn link_targets(bytes: &[u8], page: u32) -> Vec<u32> {
                 Object::Reference(id) => document.get_dictionary(*id).ok()?,
                 other => other.as_dict().ok()?,
             };
-            if annot.get(b"Subtype").and_then(Object::as_name).ok() != Some(&b"Link"[..]) {
+            (annot.get(b"Subtype").and_then(Object::as_name).ok() == Some(&b"Link"[..]))
+                .then_some(annot)
+        })
+        .collect()
+}
+
+fn link_targets(bytes: &[u8], page: u32) -> Vec<u32> {
+    let document = Document::load_mem(bytes).unwrap();
+    let pages = document.get_pages();
+    link_annotations(&document, pages[&page])
+        .into_iter()
+        .filter_map(|link| {
+            if let Ok(action) = link.get(b"A").and_then(Object::as_dict) {
+                assert_eq!(action.get(b"S").unwrap().as_name().unwrap(), b"URI");
                 return None;
             }
-            let dest = annot.get(b"Dest").ok()?.as_array().ok()?;
-            number_of(dest.first()?.as_reference().ok()?)
+            let dest = link.get(b"Dest").unwrap().as_array().unwrap();
+            let id = dest[0].as_reference().unwrap();
+            Some(
+                pages
+                    .iter()
+                    .find(|(_, &page)| page == id)
+                    .map(|(&n, _)| n)
+                    .unwrap(),
+            )
         })
         .collect()
 }
@@ -883,9 +812,16 @@ fn internal_links_follow_their_pages_or_are_reported() {
     assert_eq!(link_targets(&alone.bytes, 1), Vec::<u32>::new());
     assert_eq!(alone.dropped.internal_links, 1);
     let deleted = delete(source.clone(), &[1], &mut none()).unwrap();
+    assert!(link_targets(&deleted.bytes, 1).is_empty());
     assert_eq!(deleted.dropped.internal_links, 1);
+    let document = Document::load_mem(&deleted.bytes).unwrap();
+    assert_eq!(
+        link_annotations(&document, document.get_pages()[&1]).len(),
+        1,
+        "the URI link survives"
+    );
 
-    // In place, links keep their targets.
+    // Reorder also remaps retained links.
     let reordered = reorder(source, &[1, 0, 2, 3], &mut none()).unwrap();
     assert_eq!(link_targets(&reordered.bytes, 2), [1]);
     assert_eq!(reordered.dropped.internal_links, 0);
@@ -926,269 +862,147 @@ fn file_names(folder: &std::path::Path) -> Vec<std::ffi::OsString> {
     names
 }
 
-/// r2 finding 1: a reorder never publishes a page whose content or page
-/// boxes changed, even when its ink count is the same. It is either exact in
-/// place or rebuilt as a new document that cannot replace the original.
 #[test]
-fn reorder_keeps_every_pages_content_and_boxes_or_never_replaces() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("doc.pdf");
+fn reorder_keeps_effective_page_content_and_boxes() {
+    for source in [
+        branched(Branched {
+            inherit_resources: true,
+            root_resources: true,
+            own_media: true,
+            crop: true,
+            ..Branched::default()
+        }),
+        branched(Branched {
+            crop: true,
+            ..Branched::default()
+        }),
+    ] {
+        let reordered = reorder(source.clone(), &[1, 0], &mut none()).unwrap();
+        assert!(exact_render(&reordered.bytes, 0) == exact_render(&source, 1));
+        assert!(exact_render(&reordered.bytes, 1) == exact_render(&source, 0));
+        assert_eq!(
+            lopdf_box(&reordered.bytes, 0, b"MediaBox"),
+            [0., 0., 400., 250.]
+        );
+        assert_eq!(
+            lopdf_box(&reordered.bytes, 0, b"CropBox"),
+            [0., 0., 350., 220.]
+        );
+        assert_eq!(lopdf_rotations(&reordered.bytes), [270, 0]);
+        assert!(reordered.dropped.outlines);
+    }
+}
 
-    // Re-parenting page 2 would swap its inherited /Fm1 for the root's
-    // same-sized rectangle elsewhere: same ink, different page.
+#[test]
+fn reorder_reports_attachments_omitted_from_the_copy() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("report.pdf");
+    let source = branched(Branched {
+        inherit_resources: true,
+        own_media: true,
+        attachment: true,
+        ..Branched::default()
+    });
+    std::fs::write(&path, &source).unwrap();
+    let reordered = reorder(source.clone(), &[1, 0], &mut none()).unwrap();
+    assert!(reordered.dropped.attachments);
+    assert!(!catalog_has(&reordered.bytes, b"Names"));
+    reordered.write(&path, "report (reordered).pdf").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+}
+
+#[test]
+fn every_page_op_creates_a_copy_even_if_the_target_names_an_input() {
+    let folder = tempfile::tempdir().unwrap();
+    let first = folder.path().join("a.pdf");
+    let second = folder.path().join("b.pdf");
+    let input = plain(2, 0.3);
+    std::fs::write(&first, &input).unwrap();
+    std::fs::write(&second, &input).unwrap();
+
+    let mut outputs = vec![
+        merge(vec![input.clone(), input.clone()], &mut none()).unwrap(),
+        extract(input.clone(), &[0], &mut none()).unwrap(),
+        reorder(input.clone(), &[1, 0], &mut none()).unwrap(),
+        rotate(input.clone(), &[0], Rotation::Clockwise90, &mut none()).unwrap(),
+        delete(input.clone(), &[0], &mut none()).unwrap(),
+    ];
+    outputs.extend(split(input.clone(), &Split::Every(NonZeroUsize::MIN), &mut none()).unwrap());
+    for (i, output) in outputs.into_iter().enumerate() {
+        let copy = output.write(&first, "b.pdf").unwrap();
+        assert_eq!(copy.path, folder.path().join(format!("b {}.pdf", i + 2)));
+        assert!(copy.displaced_backup.is_none());
+        assert_eq!(std::fs::read(&first).unwrap(), input);
+        assert_eq!(std::fs::read(&second).unwrap(), input);
+    }
+    assert_eq!(file_names(folder.path()).len(), 9);
+}
+
+#[test]
+fn r3_reorder_preserves_content_outside_the_crop_box() {
     let source = branched(Branched {
         inherit_resources: true,
         root_resources: true,
         own_media: true,
-        ..Branched::default()
-    });
-    std::fs::write(&path, &source).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let reordered = reorder(file, &[1, 0], &mut none()).unwrap();
-    assert!(
-        exact_render(&reordered.bytes, 0) == exact_render(&source, 1),
-        "moved page 2 must look exactly like its source page"
-    );
-    assert!(exact_render(&reordered.bytes, 1) == exact_render(&source, 0));
-    let error = reordered.write(&path, &OutputTarget::Replace).unwrap_err();
-    assert_eq!(std::fs::read(&path).unwrap(), source, "original untouched");
-    assert_eq!(file_names(folder.path()), ["doc.pdf"]);
-    assert!(
-        matches!(
-            error,
-            OutputError::ReplaceNotAllowed(ReplaceRefusal::NewDocument)
-        ),
-        "{error}"
-    );
-
-    // Inherited /MediaBox and /CropBox keep their own values.
-    let source = branched(Branched {
         crop: true,
+        hidden_form: true,
         ..Branched::default()
     });
     let reordered = reorder(source.clone(), &[1, 0], &mut none()).unwrap();
     assert_eq!(
-        lopdf_box(&reordered.bytes, 0, b"MediaBox"),
-        [0., 0., 400., 250.]
-    );
-    assert_eq!(
         lopdf_box(&reordered.bytes, 0, b"CropBox"),
         [0., 0., 350., 220.]
     );
-    assert_eq!(lopdf_rotations(&reordered.bytes), [270, 0]);
-    assert_eq!(
-        reordered.replace_refusal(),
-        Some(ReplaceRefusal::NewDocument)
-    );
-
-    // Control: own /MediaBox, inherited /Rotate and /CropBox, own resources:
-    // exact in place, catalog kept, and it may replace the file it read.
-    let source = branched(Branched {
-        own_media: true,
-        crop: true,
-        ..Branched::default()
-    });
-    std::fs::write(&path, &source).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let reordered = reorder(file, &[1, 0], &mut none()).unwrap();
-    assert_eq!(reordered.dropped, Dropped::default());
-    assert_eq!(reordered.replace_refusal(), None);
-    assert!(catalog_has(&reordered.bytes, b"Outlines"));
-    assert_eq!(
-        lopdf_box(&reordered.bytes, 0, b"MediaBox"),
-        [0., 0., 400., 250.]
-    );
-    assert_eq!(
-        lopdf_box(&reordered.bytes, 0, b"CropBox"),
-        [0., 0., 350., 220.]
-    );
-    assert_eq!(lopdf_rotations(&reordered.bytes), [270, 0]);
-    assert!(exact_render(&reordered.bytes, 0) == exact_render(&source, 1));
-    reordered.write(&path, &OutputTarget::Replace).unwrap();
-}
-
-/// r2 finding 2: the reorder fallback is a new document; it never replaces
-/// the original and reports the embedded files it does not keep.
-#[test]
-fn reorder_fallback_never_replaces_and_reports_lost_attachments() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("report.pdf");
-    // Page 2 renders blank once moved away from B's resources: fallback.
-    let source = branched(Branched {
-        inherit_resources: true,
-        own_media: true,
-        attachment: true,
-        ..Branched::default()
-    });
-    std::fs::write(&path, &source).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let reordered = reorder(file, &[1, 0], &mut none()).unwrap();
-    let error = reordered.write(&path, &OutputTarget::Replace).unwrap_err();
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        source,
-        "original and its attachment kept"
-    );
-    assert_eq!(file_names(folder.path()), ["report.pdf"]);
+    assert!(exact_render(&source, 1) == exact_render(&reordered.bytes, 0));
+    let expanded = |bytes: &[u8], index: usize| {
+        let mut pdf = Document::load_mem(bytes).unwrap();
+        let page = pdf.get_pages()[&(index as u32 + 1)];
+        pdf.get_object_mut(page)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("CropBox", vec![0.into(), 0.into(), 400.into(), 250.into()]);
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        exact_render(&bytes, index)
+    };
+    let original = expanded(&source, 1);
     assert!(
-        matches!(
-            error,
-            OutputError::ReplaceNotAllowed(ReplaceRefusal::NewDocument)
-        ),
-        "{error}"
+        original != exact_render(&source, 1),
+        "expanding the crop exposes the drawing"
     );
-    assert!(reordered.dropped.attachments);
-    assert!(!catalog_has(&reordered.bytes, b"Names"));
-    // A new file is allowed.
-    let target = OutputTarget::tagged_next_to(&path, "reordered").unwrap();
-    reordered.write(&path, &target).unwrap();
+    assert!(
+        original == expanded(&reordered.bytes, 0),
+        "the drawing outside the original crop changed"
+    );
+}
 
-    // Control: an exact in-place reorder keeps the attachment.
+#[test]
+fn r3_subsets_drop_bookmarks_and_links_to_omitted_pages() {
     let source = branched(Branched {
-        own_media: true,
-        attachment: true,
+        named_bookmark: true,
         ..Branched::default()
     });
-    let reordered = reorder(source, &[1, 0], &mut none()).unwrap();
-    assert!(catalog_has(&reordered.bytes, b"Names"));
-    assert_eq!(reordered.dropped, Dropped::default());
-}
-
-/// A one-page document with a signature field `/Kids`-nested under a
-/// parent field, and/or a catalog `/Perms /DocMDP` entry.
-fn nested_signature(acroform: bool, perms: bool) -> Vec<u8> {
-    let mut w = fixture::Writer::new();
-    let catalog = w.reserve();
-    let pages = w.reserve();
-    let page = w.reserve();
-    let parent = w.reserve();
-    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-    let signature = w.add(format!(
-        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
-         /M (D:20261201000000Z) /ByteRange [0 10 20 30] /Contents <{}> >>",
-        "0".repeat(64)
-    ));
-    let widget = w.add(format!(
-        "<< /Type /Annot /Subtype /Widget /F 132 /P {page} 0 R /Rect [0 0 0 0] \
-         /Parent {parent} 0 R /FT /Sig /T (Approval) /V {signature} 0 R >>"
-    ));
-    w.set(parent, format!("<< /T (Approvals) /Kids [{widget} 0 R] >>"));
-    let content = w.stream("", b"BT /F1 24 Tf 36 36 Td (Signed page) Tj ET");
-    w.set(
-        page,
-        format!(
-            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
-             /Resources << /Font << /F1 {helv} 0 R >> >> /Contents {content} 0 R \
-             /Annots [{widget} 0 R] >>"
-        ),
-    );
-    w.set(
-        pages,
-        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
-    );
-    let mut extra = String::new();
-    if acroform {
-        let form = w.add(format!("<< /Fields [{parent} 0 R] /SigFlags 3 >>"));
-        extra += &format!("/AcroForm {form} 0 R ");
-    }
-    if perms {
-        extra += &format!("/Perms << /DocMDP {signature} 0 R >> ");
-    }
-    w.set(
-        catalog,
-        format!("<< /Type /Catalog /Pages {pages} 0 R {extra}>>"),
-    );
-    w.finish(catalog)
-}
-
-/// r2 finding 3: a signature PDFium 8125 does not count (a nested field,
-/// `/Perms /DocMDP`) still blocks a replacement, and so does any form,
-/// because signed status cannot be established for it.
-#[test]
-fn replace_refuses_nested_signatures_doc_mdp_and_any_form() {
-    let folder = tempfile::tempdir().unwrap();
-    let cases = [
-        ("nested", nested_signature(true, false)),
-        ("nested-docmdp", nested_signature(true, true)),
-        ("docmdp-only", nested_signature(false, true)),
-        ("unsigned-form", fixture::forms(false)),
-    ];
-    for (name, bytes) in cases {
-        let path = folder.path().join(format!("{name}.pdf"));
-        std::fs::write(&path, &bytes).unwrap();
-        let file = SourceFile::read(&path).unwrap();
-        let turned = rotate(file, &[0], Rotation::Clockwise90, &mut none()).unwrap();
-        let error = turned.write(&path, &OutputTarget::Replace).unwrap_err();
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: untouched");
+    assert!(catalog_has(&source, b"Outlines"));
+    assert!(catalog_has(&source, b"Names"));
+    for output in [
+        delete(source.clone(), &[1], &mut none()).unwrap(),
+        extract(source.clone(), &[0], &mut none()).unwrap(),
+        split(source, &Split::Every(NonZeroUsize::MIN), &mut none())
+            .unwrap()
+            .remove(0),
+    ] {
         assert!(
-            matches!(
-                error,
-                OutputError::ReplaceNotAllowed(ReplaceRefusal::MayBeSigned)
-            ),
-            "{name}: {error}"
+            !catalog_has(&output.bytes, b"Outlines"),
+            "bookmark points to an omitted page"
         );
-        assert_eq!(
-            turned.dropped.signatures,
-            name != "unsigned-form",
-            "{name}: signature reported"
-        );
-        // A new file is still allowed.
-        let target = OutputTarget::tagged_next_to(&path, "rotated").unwrap();
-        turned.write(&path, &target).unwrap();
-    }
-    // Control: a plain document without a form is replaced.
-    let path = folder.path().join("plain.pdf");
-    std::fs::write(&path, plain(1, 0.2)).unwrap();
-    let file = SourceFile::read(&path).unwrap();
-    let turned = rotate(file, &[0], Rotation::Clockwise90, &mut none()).unwrap();
-    assert!(!turned.dropped.signatures);
-    turned.write(&path, &OutputTarget::Replace).unwrap();
-}
-
-/// r2 finding 4: merge, extract and split are new documents and never
-/// replace a file, whichever path is given and whatever bytes it holds.
-#[test]
-fn merge_extract_and_split_never_replace_a_file() {
-    let folder = tempfile::tempdir().unwrap();
-    let first = folder.path().join("a.pdf");
-    let second = folder.path().join("b.pdf");
-    let bytes = plain(1, 0.4);
-    std::fs::write(&first, &bytes).unwrap();
-    std::fs::write(&second, &bytes).unwrap();
-    let merged = merge(
-        vec![
-            std::fs::read(&first).unwrap(),
-            std::fs::read(&second).unwrap(),
-        ],
-        &mut none(),
-    )
-    .unwrap();
-    for path in [&second, &first] {
-        let error = merged.write(path, &OutputTarget::Replace).unwrap_err();
-        assert_eq!(std::fs::read(path).unwrap(), bytes, "{path:?} untouched");
         assert!(
-            matches!(
-                error,
-                OutputError::ReplaceNotAllowed(ReplaceRefusal::NewDocument)
-            ),
-            "{error}"
+            !catalog_has(&output.bytes, b"Names"),
+            "named destination points to an omitted page"
         );
+        assert!(output.dropped.outlines);
+        let document = Document::load_mem(&output.bytes).unwrap();
+        assert!(link_annotations(&document, document.get_pages()[&1]).is_empty());
+        assert_eq!(output.dropped.internal_links, 1);
     }
-    assert_eq!(file_names(folder.path()), ["a.pdf", "b.pdf"]);
-    assert_eq!(merged.replace_refusal(), Some(ReplaceRefusal::NewDocument));
-    let pages = plain(3, 0.4);
-    let extracted = extract(pages.clone(), &[0, 1, 2], &mut none()).unwrap();
-    assert_eq!(
-        extracted.replace_refusal(),
-        Some(ReplaceRefusal::NewDocument)
-    );
-    let parts = split(
-        pages,
-        &Split::Every(NonZeroUsize::new(2).unwrap()),
-        &mut none(),
-    )
-    .unwrap();
-    assert!(parts
-        .iter()
-        .all(|part| part.replace_refusal() == Some(ReplaceRefusal::NewDocument)));
 }

@@ -11,7 +11,6 @@ use okilum_safe_write::windows_files as safe_fs;
 use secrecy::SecretString;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Where a PDF operation publishes its verified output bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,12 +161,7 @@ pub enum OutputError {
     InvalidFileName(String),
     SymlinkOrHardLink(String),
     RevisionConflict,
-    RevisionConflictWithRecovery {
-        path: PathBuf,
-    },
-    /// [`OutputTarget::Replace`] is not available for this output; a new
-    /// file still is (see [`crate::ReplaceRefusal`]).
-    ReplaceNotAllowed(crate::ReplaceRefusal),
+    RevisionConflictWithRecovery { path: PathBuf },
     VerificationFailed(String),
     Io(anyhow::Error),
 }
@@ -185,9 +179,6 @@ impl std::fmt::Display for OutputError {
                 "the source PDF changed; refresh before retrying. A recovery copy is at {}",
                 path.display()
             ),
-            Self::ReplaceNotAllowed(reason) => {
-                write!(f, "{reason}; save the result as a new file")
-            }
             Self::VerificationFailed(reason) => {
                 write!(f, "output PDF verification failed: {reason}")
             }
@@ -243,80 +234,6 @@ impl WriteHooks<'_> {
 #[cfg(test)]
 type TestHooks<'a> = WriteHooks<'a>;
 
-/// A PDF read from disk for an operation whose result may replace it: the
-/// absolute path it was read from, the file's identity (device and inode on
-/// Unix) and its exact bytes. [`OutputTarget::Replace`] of a result bound to
-/// a `SourceFile` succeeds only for that path while it still holds that file
-/// and those bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceFile {
-    path: PathBuf,
-    bytes: Arc<[u8]>,
-    identity: Option<(u64, u64)>,
-}
-
-impl SourceFile {
-    /// Read `path` through the same pinned, no-follow folder walk the writer
-    /// uses. Symbolic and hard links are refused, as for a replacement.
-    pub fn read(path: &Path) -> Result<Self, OutputError> {
-        let (abs, parent) = resolve_source_and_parent(path)?;
-        let directory = open_directory(&parent)?;
-        let name = abs
-            .file_name()
-            .ok_or_else(|| OutputError::InvalidFileName("missing source filename".into()))?;
-        #[cfg(unix)]
-        let (bytes, identity) = {
-            use std::os::unix::fs::MetadataExt;
-            let (bytes, metadata) = directory.read_bytes(name).map_err(classify_fs_error)?;
-            (bytes, Some((metadata.dev(), metadata.ino())))
-        };
-        #[cfg(windows)]
-        let (bytes, identity) = {
-            let (_file, bytes, _information) = directory.read(name).map_err(classify_fs_error)?;
-            (bytes, None)
-        };
-        Ok(Self {
-            path: abs,
-            bytes: Arc::from(bytes),
-            identity,
-        })
-    }
-
-    /// The absolute path the file was read from.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-/// Replace `target_path` with `proposed`, only when it is the file `source`
-/// was read from: the same absolute path, file identity (Unix) and bytes.
-pub(crate) fn replace_bound(
-    source: &SourceFile,
-    target_path: &Path,
-    proposed: &[u8],
-    check: OutputCheck<'_>,
-) -> Result<PublishedOutput, OutputError> {
-    let (abs, _) = resolve_source_and_parent(target_path)?;
-    if abs != source.path {
-        return Err(OutputError::ReplaceNotAllowed(
-            crate::ReplaceRefusal::OtherFile,
-        ));
-    }
-    write_output_inner(
-        target_path,
-        &OutputTarget::Replace,
-        Some(&source.bytes),
-        source.identity,
-        proposed,
-        check,
-        WriteHooks::default(),
-    )
-}
-
 /// Write `proposed` PDF bytes, re-open and verify them on disk before publish,
 /// and publish them according to `target`.
 pub fn write_output(
@@ -330,7 +247,6 @@ pub fn write_output(
         source_path,
         target,
         expected_source,
-        None,
         proposed,
         check,
         WriteHooks::default(),
@@ -346,15 +262,7 @@ fn write_output_with_hooks(
     check: OutputCheck<'_>,
     hooks: TestHooks<'_>,
 ) -> Result<PublishedOutput, OutputError> {
-    write_output_inner(
-        source_path,
-        target,
-        expected_source,
-        None,
-        proposed,
-        check,
-        hooks,
-    )
+    write_output_inner(source_path, target, expected_source, proposed, check, hooks)
 }
 
 fn validate_single_name_chars(text: &str) -> Result<(), OutputError> {
@@ -609,9 +517,6 @@ fn write_output_inner(
     source_path: &Path,
     target: &OutputTarget,
     expected_source: Option<&[u8]>,
-    // The identity the source had when it was read (Unix); a different file
-    // at the path now is a revision conflict even with the same bytes.
-    bound_identity: Option<(u64, u64)>,
     proposed: &[u8],
     check: OutputCheck<'_>,
     #[cfg_attr(not(test), allow(unused_mut))] mut hooks: WriteHooks<'_>,
@@ -664,15 +569,10 @@ fn write_output_inner(
                 let identity = directory
                     .regular_file_identity(file_name)
                     .map_err(classify_fs_error)?;
-                if bound_identity.is_some_and(|bound| bound != identity) {
-                    return Err(OutputError::RevisionConflict);
-                }
                 directory.prepare_replace(&parent, file_name, identity, expected, proposed)
             };
             #[cfg(windows)]
             let plan = {
-                // Windows binds by path and bytes; `SourceFile` records no identity there.
-                let _ = bound_identity;
                 let source_meta = std::fs::symlink_metadata(&abs_source)
                     .map_err(|e| OutputError::Io(e.into()))?;
                 if source_meta.file_type().is_symlink() || !source_meta.is_file() {

@@ -8,29 +8,10 @@
 //! which re-opens the staged file and checks every page against that
 //! expectation before the file appears.
 //!
-//! Two families, with different structure kept (see `docs/pdf-tool.md`):
-//!
-//! - **Assembled** outputs ([`merge`], [`extract`], [`split`]) import pages
-//!   into a new document with `FPDF_ImportPagesByIndex`. Page content,
-//!   annotations and links come along. The catalog does not: outlines and the
-//!   `/AcroForm` are dropped (S1 spike 1), and imported form widgets keep only
-//!   their appearance. [`PageOpOutput::dropped`] says what a source lost.
-//! - **In-place** edits ([`reorder`], [`rotate`], [`delete`]) change the
-//!   source document and save it in full, so its catalog (outlines, forms,
-//!   metadata) is kept. A [`reorder`] whose pages would lose inherited
-//!   resources falls back to the assembled path (see [`reorder`]).
-//!
-//! Every expected page also carries its ink count, rendered from a separate,
-//! read-only copy of its source, so a page that turns blank or changes its
-//! look fails verification.
-//!
-//! [`OutputTarget::Replace`] is the exception, not the rule (see
-//! [`ReplaceRefusal`]). It is allowed only for an in-place edit of a
-//! [`SourceFile`] that loses nothing ([`Dropped`] is empty), of a source with
-//! no signature, signature permission or form (PDFium cannot enumerate every
-//! signature field, so any form fails closed), and only for the path, file
-//! and bytes that file was read from. Merge, extract, split and a reorder
-//! rebuilt by import are new documents and always go to a new file.
+//! Every operation imports pages into a fresh document. PDFium resolves
+//! inherited page attributes during import. The new catalog carries none
+//! of the source catalog's entries, including its bookmarks and forms.
+//! [`PageOpOutput::dropped`] reports these and other known losses.
 //!
 //! Encrypted sources, including owner-password-only files that open without
 //! a password, are refused with [`PageOpError::Encrypted`]: a new document
@@ -44,23 +25,21 @@
 use crate::doc::{OpenError, PdfDocument};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
-    ink_pixels, replace_bound, write_output, OutputCheck, OutputError, OutputTarget,
-    PublishedOutput, SourceFile, VERIFY_RENDER_WIDTH,
+    ink_pixels, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
+    VERIFY_RENDER_WIDTH,
 };
 use crate::render::{bitmap_size, PageSize};
 use crate::save::{save_as_copy, FPDF_NO_INCREMENTAL};
 use pdfium_render::prelude::{
-    PdfiumLibraryBindings, FPDF_LINK, FPDF_PAGE, FPDF_PAGEOBJECT, FPDF_TEXTPAGE, FS_RECTF,
+    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_TEXTPAGE,
 };
 use std::collections::HashSet;
-use std::ffi::{c_int, c_uint, c_ulong};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ffi::{c_int, c_ulong};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 /// Pages imported per engine job. Each job is one `FPDF_ImportPagesByIndex`
 /// call; resources shared by pages of one source are copied once per call.
@@ -68,77 +47,6 @@ pub const IMPORT_CHUNK_PAGES: usize = 32;
 
 /// `PDFACTION_GOTO` from `fpdf_doc.h`.
 const PDFACTION_GOTO: c_ulong = 1;
-
-/// `FPDF_PAGEOBJ_*` from `fpdf_edit.h`.
-const PAGEOBJ_PATH: c_int = 2;
-const PAGEOBJ_IMAGE: c_int = 3;
-const PAGEOBJ_FORM: c_int = 5;
-
-/// Width of the exact-pixel render that an in-place edit compares with its
-/// source page, twice the safe writer's ink render.
-const SHAPE_RENDER_WIDTH: u32 = 2 * VERIFY_RENDER_WIDTH;
-
-/// Input of an in-place operation ([`reorder`], [`rotate`], [`delete`]).
-/// Only a [`SourceFile`] can make its result eligible to replace that file.
-#[derive(Debug, Clone)]
-pub enum PageSource {
-    Bytes(Vec<u8>),
-    File(SourceFile),
-}
-
-impl From<Vec<u8>> for PageSource {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self::Bytes(bytes)
-    }
-}
-
-impl From<SourceFile> for PageSource {
-    fn from(file: SourceFile) -> Self {
-        Self::File(file)
-    }
-}
-
-impl PageSource {
-    fn split(self) -> (Vec<u8>, Option<SourceFile>) {
-        match self {
-            Self::Bytes(bytes) => (bytes, None),
-            Self::File(file) => (file.bytes().to_vec(), Some(file)),
-        }
-    }
-}
-
-/// Why [`OutputTarget::Replace`] is refused for an output. A new file is
-/// always allowed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplaceRefusal {
-    /// A new document (merge, extract, split, or a reorder rebuilt by
-    /// import): its catalog is not the source's, so it never replaces a file.
-    NewDocument,
-    /// The operation was given bytes, not a [`SourceFile`].
-    NotReadFromFile,
-    /// The path to replace is not the one the [`SourceFile`] was read from.
-    OtherFile,
-    /// The source is signed, or has a signature permission (`/Perms`) or a
-    /// form that could hold a signature field PDFium does not enumerate. A
-    /// full rewrite would invalidate such a signature.
-    MayBeSigned,
-    /// The output loses something the source had ([`PageOpOutput::dropped`]).
-    LosesStructure,
-}
-
-impl std::fmt::Display for ReplaceRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NewDocument => "the result is a new document, not an edit of the original",
-            Self::NotReadFromFile => "the operation did not read the original from its file",
-            Self::OtherFile => "the file to replace is not the one the operation read",
-            Self::MayBeSigned => {
-                "the original is signed or has a form; replacing it could invalidate a signature"
-            }
-            Self::LosesStructure => "the result loses part of the original",
-        })
-    }
-}
 
 /// A clockwise turn added to a page's current `/Rotate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,13 +147,6 @@ pub enum PageOpError {
     EmptySelection,
     /// A delete would leave a document without pages.
     WouldRemoveAllPages,
-    /// Output page `page` (zero-based) of an in-place edit would not match
-    /// its source page in geometry, content or pixels, for example because
-    /// it picked up different inherited resources. Internal: [`reorder`]
-    /// then rebuilds the document by import.
-    ContentChanged {
-        page: usize,
-    },
     Cancelled,
     /// PDFium failed to import, edit or save, or the engine is unavailable.
     Engine,
@@ -279,11 +180,6 @@ impl std::fmt::Display for PageOpError {
             ),
             Self::EmptySelection => f.write_str("no pages were selected"),
             Self::WouldRemoveAllPages => f.write_str("a PDF must keep at least one page"),
-            Self::ContentChanged { page } => write!(
-                f,
-                "page {} would not look like its source page; nothing was produced",
-                page + 1
-            ),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Engine => f.write_str("the PDF engine failed"),
         }
@@ -300,13 +196,10 @@ pub struct Dropped {
     /// A source had an AcroForm or XFA form. Its widgets keep their
     /// appearance on the page but are no longer fillable fields.
     pub form: bool,
-    /// A source was digitally signed (PDFium counts a signature, or the file
-    /// names `/Sig`, `/ByteRange`, `/Perms` or `/DocMDP`). Its signatures do
-    /// not survive: an assembled output drops them with the form, and an
-    /// in-place edit is a full rewrite that invalidates them.
+    /// PDFium enumerated a signature in a source. The new document drops
+    /// source signatures, including ones PDFium does not enumerate.
     pub signatures: bool,
-    /// A source had embedded files (`/EmbeddedFiles`), which a new document
-    /// does not keep. In-place edits keep them.
+    /// A source had embedded files.
     pub attachments: bool,
     /// Links to a page of the same document that lead nowhere in the output:
     /// their target page is not in it, or PDFium's import could not remap
@@ -340,8 +233,6 @@ pub struct PageOpOutput {
     /// One entry per output page, in order.
     pub pages: Vec<ExpectedPage>,
     pub dropped: Dropped,
-    /// The file this output may replace, or why it may not.
-    pub(crate) replace: Result<SourceFile, ReplaceRefusal>,
 }
 
 impl PageOpOutput {
@@ -360,34 +251,29 @@ impl PageOpOutput {
             })
     }
 
-    /// Why [`OutputTarget::Replace`] is refused for this output, or `None`
-    /// when it may replace the [`SourceFile`] it was made from.
-    pub fn replace_refusal(&self) -> Option<ReplaceRefusal> {
-        self.replace.as_ref().err().copied()
-    }
-
-    /// Publish through the safe output writer (S2) with [`Self::output_check`].
+    /// Publish a new PDF through the safe output writer (S2). If the
+    /// requested filename is occupied, S2 chooses a collision suffix.
     ///
-    /// [`OutputTarget::Replace`] is refused with
-    /// [`OutputError::ReplaceNotAllowed`] unless [`Self::replace_refusal`] is
-    /// `None` and `source_path` is the path its [`SourceFile`] was read from.
-    /// The file there must still be that file (Unix identity) with those
-    /// bytes, otherwise the result is [`OutputError::RevisionConflict`].
-    /// Nothing is written in either case.
+    /// ```compile_fail,E0308
+    /// use okilum_pdf::{OutputTarget, PageOpOutput};
+    /// use std::path::Path;
+    ///
+    /// fn replace(output: &PageOpOutput, source: &Path) {
+    ///     let _ = output.write(source, &OutputTarget::Replace);
+    /// }
+    /// ```
     pub fn write(
         &self,
         source_path: &Path,
-        target: &OutputTarget,
+        filename: &str,
     ) -> Result<PublishedOutput, OutputError> {
-        match target {
-            OutputTarget::NextTo(_) => {
-                write_output(source_path, target, None, &self.bytes, self.output_check())
-            }
-            OutputTarget::Replace => match &self.replace {
-                Ok(file) => replace_bound(file, source_path, &self.bytes, self.output_check()),
-                Err(refusal) => Err(OutputError::ReplaceNotAllowed(*refusal)),
-            },
-        }
+        write_output(
+            source_path,
+            &OutputTarget::NextTo(filename.to_owned()),
+            None,
+            &self.bytes,
+            self.output_check(),
+        )
     }
 }
 
@@ -491,8 +377,7 @@ pub enum Split {
     Every(NonZeroUsize),
 }
 
-/// All pages of every source, in order, in one new document. The result is
-/// always written as a new file ([`ReplaceRefusal::NewDocument`]).
+/// All pages of every source, in order, in one new document.
 pub fn merge(
     sources: Vec<Vec<u8>>,
     control: &mut OpControl<'_>,
@@ -511,7 +396,7 @@ pub fn merge(
         .collect();
     let total = parts.iter().map(|(_, pages)| pages.len()).sum();
     let mut progress = Counter::new(control, total)?;
-    assemble(&parts, &mut progress)
+    assemble(&parts, &[], &mut progress)
 }
 
 /// The listed zero-based pages of `source`, in the listed order, in one new
@@ -528,7 +413,7 @@ pub fn extract(
     }
     check_pages(pages, count)?;
     let mut progress = Counter::new(control, pages.len())?;
-    assemble(&[(&source, pages.to_vec())], &mut progress)
+    assemble(&[(&source, pages.to_vec())], &[], &mut progress)
 }
 
 /// `source` cut into several new documents, one per part of `plan`.
@@ -565,32 +450,18 @@ pub fn split(
     let mut progress = Counter::new(control, total)?;
     ranges
         .into_iter()
-        .map(|range| assemble(&[(&source, range.collect())], &mut progress))
+        .map(|range| assemble(&[(&source, range.collect())], &[], &mut progress))
         .collect()
 }
 
 /// `source` with its pages in `order`: `order[i]` is the zero-based source
 /// page shown at position `i`. Every page must appear exactly once.
-///
-/// `FPDF_MovePages` re-parents pages, so a page could pick up a different
-/// inherited `/Rotate`, page box or `/Resources`. The pages are moved in
-/// place (keeping the catalog) only when every page has its own
-/// `/MediaBox`; each then also gets its effective `/Rotate` and crop box as
-/// its own entries. After the move, every page must match its source page
-/// exactly: media and crop box, rotation, a fingerprint of its page objects
-/// (Form XObjects included) and an exact-pixel render. Otherwise (an
-/// inherited `/MediaBox`, which PDFium cannot read, or any mismatch) the
-/// reorder is rebuilt by import, which resolves every inherited attribute.
-/// That result is a new document: [`PageOpOutput::dropped`] reports what it
-/// does not keep and it never replaces the original
-/// ([`ReplaceRefusal::NewDocument`]). Progress then restarts for that pass.
 pub fn reorder(
-    source: impl Into<PageSource>,
+    source: Vec<u8>,
     order: &[usize],
     control: &mut OpControl<'_>,
 ) -> Result<PageOpOutput, PageOpError> {
-    let (bytes, file) = source.into().split();
-    let source = open_source(0, bytes)?;
+    let source = open_source(0, source)?;
     let count = source.page_count();
     check_pages(order, count)?;
     if order.len() != count {
@@ -599,104 +470,38 @@ pub fn reorder(
             given: order.len(),
         });
     }
-    let id = source.document.id();
-    let own_media_boxes = with_engine(move |engine| {
-        (0..count).all(|index| {
-            engine
-                .page(id, index, |page, api, _| {
-                    own_box(api, page, PageBox::Media).is_some()
-                })
-                .unwrap_or(false)
-        })
-    })
-    .map_err(|_| PageOpError::Engine)?;
-    let moves: Vec<c_int> = order.iter().map(|&page| page as c_int).collect();
-    let in_place = if own_media_boxes {
-        edit_in_place(
-            &source,
-            file,
-            control,
-            order.to_vec(),
-            vec![0; count],
-            move |engine| {
-                if !(0..count).all(|index| materialize_inherited(engine, id, index)) {
-                    return false;
-                }
-                engine.document_handle(id).is_some_and(|handle| unsafe {
-                    // Moving every page, in the new order, to index 0 yields exactly that order.
-                    engine.bindings().FPDF_MovePages(
-                        handle,
-                        moves.as_ptr(),
-                        moves.len() as c_ulong,
-                        0,
-                    ) != 0
-                })
-            },
-        )
-    } else {
-        Err(PageOpError::ContentChanged { page: 0 })
-    };
-    match in_place {
-        Err(PageOpError::ContentChanged { .. }) => {
-            let fresh = open_source(0, source.bytes.to_vec())?;
-            let mut progress = Counter::new(control, count)?;
-            assemble(&[(&fresh, order.to_vec())], &mut progress)
-        }
-        result => result,
-    }
+    let mut progress = Counter::new(control, count)?;
+    assemble(&[(&source, order.to_vec())], &[], &mut progress)
 }
 
 /// `source` with the listed zero-based pages turned by `rotation`.
 pub fn rotate(
-    source: impl Into<PageSource>,
+    source: Vec<u8>,
     pages: &[usize],
     rotation: Rotation,
     control: &mut OpControl<'_>,
 ) -> Result<PageOpOutput, PageOpError> {
-    let (bytes, file) = source.into().split();
-    let source = open_source(0, bytes)?;
+    let source = open_source(0, source)?;
     if pages.is_empty() {
         return Err(PageOpError::EmptySelection);
     }
     let count = source.page_count();
     check_pages(pages, count)?;
-    let id = source.document.id();
     let mut turns = vec![0; count];
     for &page in pages {
         turns[page] = rotation.quarter_turns();
     }
-    let edit_pages = pages.to_vec();
-    edit_in_place(
-        &source,
-        file,
-        control,
-        (0..count).collect(),
-        turns,
-        move |engine| {
-            edit_pages.iter().all(|&index| {
-                engine
-                    .page(id, index, |page, api, _| unsafe {
-                        let Some(current) = rotation_degrees(api.FPDFPage_GetRotation(page)) else {
-                            return false;
-                        };
-                        let turned = rotation.apply(current);
-                        api.FPDFPage_SetRotation(page, c_int::from(turned / 90));
-                        rotation_degrees(api.FPDFPage_GetRotation(page)) == Some(turned)
-                    })
-                    .unwrap_or(false)
-            })
-        },
-    )
+    let mut progress = Counter::new(control, count)?;
+    assemble(&[(&source, (0..count).collect())], &turns, &mut progress)
 }
 
 /// `source` without the listed zero-based pages. At least one page must remain.
 pub fn delete(
-    source: impl Into<PageSource>,
+    source: Vec<u8>,
     pages: &[usize],
     control: &mut OpControl<'_>,
 ) -> Result<PageOpOutput, PageOpError> {
-    let (bytes, file) = source.into().split();
-    let source = open_source(0, bytes)?;
+    let source = open_source(0, source)?;
     let count = source.page_count();
     if pages.is_empty() {
         return Err(PageOpError::EmptySelection);
@@ -709,26 +514,8 @@ pub fn delete(
     let kept: Vec<usize> = (0..count)
         .filter(|index| !removed.contains(index))
         .collect();
-    let mut descending = pages.to_vec();
-    descending.sort_unstable_by(|a, b| b.cmp(a));
-    let id = source.document.id();
-    edit_in_place(
-        &source,
-        file,
-        control,
-        kept,
-        vec![0; count],
-        move |engine| {
-            let api = engine.bindings();
-            engine.document_handle(id).is_some_and(|handle| unsafe {
-                let before = api.FPDF_GetPageCount(handle);
-                for &page in &descending {
-                    api.FPDFPage_Delete(handle, page as c_int);
-                }
-                api.FPDF_GetPageCount(handle) == before - descending.len() as c_int
-            })
-        },
-    )
+    let mut progress = Counter::new(control, kept.len())?;
+    assemble(&[(&source, kept)], &[], &mut progress)
 }
 
 /// Progress across the whole operation, which may span several outputs.
@@ -766,12 +553,6 @@ impl<'c, 'a> Counter<'c, 'a> {
 struct Source {
     document: PdfDocument,
     probe: PdfDocument,
-    bytes: Arc<[u8]>,
-    /// Signed as far as PDFium or a scan of the raw bytes can tell.
-    signed: bool,
-    /// Signed, or has a form or signature permission that could hold a
-    /// signature PDFium does not see: never replaced by a full rewrite.
-    may_be_signed: bool,
 }
 
 impl Source {
@@ -795,34 +576,9 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 }
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
-    let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
+    let probe = open_document(index, bytes.clone())?;
     let document = open_document(index, bytes)?;
-    let probe = open_document(index, shared.to_vec())?;
-    let id = document.id();
-    // PDFium 8125 counts only signature fields listed directly in /Fields: a
-    // nested field (/Kids) or a /Perms entry goes unseen. Any form therefore
-    // counts as possibly signed, and a raw scan adds the uncompressed cases.
-    let (counted, form) = with_engine(move |engine| {
-        let api = engine.bindings();
-        let handle = engine.document_handle(id)?;
-        Some(unsafe {
-            (
-                api.FPDF_GetSignatureCount(handle) != 0,
-                api.FPDF_GetFormType(handle) != 0,
-            )
-        })
-    })
-    .ok()
-    .flatten()
-    .ok_or(PageOpError::Engine)?;
-    let signed = counted || names_signature(&shared);
-    Ok(Source {
-        document,
-        probe,
-        bytes: shared,
-        signed,
-        may_be_signed: signed || form,
-    })
+    Ok(Source { document, probe })
 }
 
 fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
@@ -842,44 +598,19 @@ fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
     Ok(())
 }
 
-/// Whether the raw file names a signature key as a PDF name token: `/Sig`,
-/// `/ByteRange`, `/Perms` or `/DocMDP`. Compressed object streams can hide
-/// them, which is why any form also blocks a replacement.
-fn names_signature(bytes: &[u8]) -> bool {
-    const KEYS: [&[u8]; 4] = [b"Sig", b"ByteRange", b"Perms", b"DocMDP"];
-    let ends_name = |c: u8| c.is_ascii_whitespace() || b"()<>[]{}/%".contains(&c);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && !ends_name(bytes[end]) && bytes[end] != 0 {
-                end += 1;
-            }
-            if KEYS.contains(&&bytes[start..end]) {
-                return true;
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
 /// Expected output page for source page `index` turned by `turns` quarter
-/// turns, plus the number of its internal links. Text and links come from
+/// turns, plus its internal link targets. Text and links come from
 /// the working document, ink from the probe copy.
 fn expected_page(
     engine: &Engine,
     source: (u64, u64),
     index: usize,
     turns: u16,
-) -> Option<(ExpectedPage, usize)> {
+) -> Option<(ExpectedPage, Vec<Option<usize>>)> {
     let (id, probe) = source;
     let page = fingerprint(engine, id, index)?;
     let ink = page_ink_of(engine, probe, index, turns)?;
-    let links = internal_link_targets(engine, id, index)?.len();
+    let links = internal_link_targets(engine, id, index, None)?;
     Some((
         ExpectedPage {
             text: page.text,
@@ -900,6 +631,7 @@ fn expected_page(
 /// or in a cycle can still be lost; [`Dropped::internal_links`] counts them.
 fn assemble(
     parts: &[(&Source, Vec<usize>)],
+    turns: &[u16],
     progress: &mut Counter<'_, '_>,
 ) -> Result<PageOpOutput, PageOpError> {
     if parts.iter().all(|(_, pages)| pages.is_empty()) {
@@ -922,6 +654,7 @@ fn assemble(
                     outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),
                     form: api.FPDF_GetFormType(handle) != 0,
                     attachments: api.FPDFDoc_GetAttachmentCount(handle) > 0,
+                    signatures: api.FPDF_GetSignatureCount(handle) > 0,
                     ..Dropped::default()
                 }
             })
@@ -932,16 +665,31 @@ fn assemble(
         dropped.outlines |= structure.outlines;
         dropped.form |= structure.form;
         dropped.attachments |= structure.attachments;
-        dropped.signatures |= source.signed;
+        dropped.signatures |= structure.signatures;
         for chunk in indices.chunks(IMPORT_CHUNK_PAGES) {
             progress.check()?;
             let chunk = chunk.to_vec();
+            let turns: Vec<u16> = chunk
+                .iter()
+                .map(|&page| turns.get(page).copied().unwrap_or(0))
+                .collect();
             let imported = with_engine(move |engine| {
                 let expected = chunk
                     .iter()
-                    .map(|&page| expected_page(engine, (source_id, probe_id), page, 0))
+                    .zip(turns)
+                    .map(|(&page, turns)| expected_page(engine, (source_id, probe_id), page, turns))
                     .collect::<Option<Vec<_>>>()?;
-                let order = links_first(engine, source_id, &chunk)?;
+                let targets: Vec<Vec<_>> = expected
+                    .iter()
+                    .map(|(_, links)| {
+                        links
+                            .iter()
+                            .flatten()
+                            .filter_map(|target| chunk.iter().position(|page| page == target))
+                            .collect()
+                    })
+                    .collect();
+                let order = links_first(&targets);
                 let api = engine.bindings();
                 let from = engine.document_handle(source_id)?;
                 let into = engine.document_handle(target_id)?;
@@ -977,12 +725,21 @@ fn assemble(
                         return None;
                     }
                 }
-                let kept = (0..chunk.len())
-                    .map(|offset| {
-                        internal_link_targets(engine, target_id, at as usize + offset)
-                            .map(|links| links.len())
-                    })
-                    .sum::<Option<usize>>()?;
+                let mut kept = 0;
+                for (offset, ((want, _), targets)) in expected.iter().zip(targets).enumerate() {
+                    let index = at as usize + offset;
+                    engine.page(target_id, index, |page, api, _| unsafe {
+                        let rotation = c_int::from(want.rotation / 90);
+                        if api.FPDFPage_GetRotation(page) != rotation {
+                            api.FPDFPage_SetRotation(page, rotation);
+                        }
+                    })?;
+                    let mapped: Vec<_> = targets
+                        .into_iter()
+                        .map(|position| at as usize + position)
+                        .collect();
+                    kept += internal_link_targets(engine, target_id, index, Some(&mapped))?.len();
+                }
                 Some((expected, kept))
             })
             .ok()
@@ -990,7 +747,7 @@ fn assemble(
             .ok_or(PageOpError::Engine)?;
             let (expected, kept) = imported;
             progress.advance(expected.len());
-            source_links += expected.iter().map(|(_, links)| links).sum::<usize>();
+            source_links += expected.iter().map(|(_, links)| links.len()).sum::<usize>();
             output_links += kept;
             pages.extend(expected.into_iter().map(|(page, _)| page));
         }
@@ -1010,32 +767,15 @@ fn assemble(
         bytes,
         pages,
         dropped,
-        replace: Err(ReplaceRefusal::NewDocument),
     })
 }
 
 /// An import order for `chunk` (positions into it) in which every page comes
 /// after the pages of the chunk it links to, where the links allow it.
-fn links_first(engine: &Engine, id: u64, chunk: &[usize]) -> Option<Vec<usize>> {
-    let position: std::collections::HashMap<usize, usize> = chunk
-        .iter()
-        .enumerate()
-        .map(|(position, &page)| (page, position))
-        .collect();
-    let targets = chunk
-        .iter()
-        .map(|&page| {
-            internal_link_targets(engine, id, page).map(|links| {
-                links
-                    .into_iter()
-                    .filter_map(|target| position.get(&target).copied())
-                    .collect::<Vec<_>>()
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let mut order = Vec::with_capacity(chunk.len());
-    let mut visited = vec![false; chunk.len()];
-    for start in 0..chunk.len() {
+fn links_first(targets: &[Vec<usize>]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(targets.len());
+    let mut visited = vec![false; targets.len()];
+    for start in 0..targets.len() {
         // Iterative post-order DFS: a page is emitted after its link targets.
         let mut stack = vec![(start, 0)];
         if visited[start] {
@@ -1054,274 +794,7 @@ fn links_first(engine: &Engine, id: u64, chunk: &[usize]) -> Option<Vec<usize>> 
             }
         }
     }
-    Some(order)
-}
-
-/// Give page `index`, which has its own `/MediaBox`, its effective `/Rotate`
-/// and crop box as its own entries, so re-parenting it cannot change them.
-fn materialize_inherited(engine: &Engine, id: u64, index: usize) -> bool {
-    engine
-        .page(id, index, |page, api, _| unsafe {
-            let raw = api.FPDFPage_GetRotation(page);
-            if rotation_degrees(raw).is_none() || own_box(api, page, PageBox::Media).is_none() {
-                return false;
-            }
-            let Some(crop) = effective_crop(api, page) else {
-                return false;
-            };
-            if own_box(api, page, PageBox::Crop).is_none() {
-                // An inherited /CropBox, or none: the page shows `crop`
-                // either way, and its own entry keeps it that way.
-                api.FPDFPage_SetCropBox(page, crop[0], crop[1], crop[2], crop[3]);
-            }
-            api.FPDFPage_SetRotation(page, raw);
-            rotation_degrees(api.FPDFPage_GetRotation(page)) == rotation_degrees(raw)
-        })
-        .unwrap_or(false)
-}
-
-#[derive(Clone, Copy)]
-enum PageBox {
-    Media,
-    Crop,
-}
-
-/// The page's own `/MediaBox` or `/CropBox` entry; PDFium's getters read
-/// only the page dictionary, never an inherited value.
-fn own_box(api: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, kind: PageBox) -> Option<[f32; 4]> {
-    let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
-    let found = unsafe {
-        match kind {
-            PageBox::Media => api.FPDFPage_GetMediaBox(page, &mut l, &mut b, &mut r, &mut t),
-            PageBox::Crop => api.FPDFPage_GetCropBox(page, &mut l, &mut b, &mut r, &mut t),
-        }
-    };
-    (found != 0).then_some([l, b, r, t])
-}
-
-/// The visible page area: the effective (inherited) `/CropBox` clipped to the
-/// effective `/MediaBox`.
-fn effective_crop(api: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> Option<[f32; 4]> {
-    let mut rect = FS_RECTF {
-        left: 0.,
-        top: 0.,
-        right: 0.,
-        bottom: 0.,
-    };
-    (unsafe { api.FPDF_GetPageBoundingBox(page, &mut rect) } != 0).then_some([
-        rect.left,
-        rect.bottom,
-        rect.right,
-        rect.top,
-    ])
-}
-
-/// What an in-place edit must leave unchanged on a page, besides its text
-/// and ink: geometry, page objects and, for an unturned page, every pixel.
-#[derive(Debug)]
-struct PageShape {
-    media: Option<[f32; 4]>,
-    crop: [f32; 4],
-    rotation: u16,
-    /// Hash of every page object's type, bounds and kind-specific size,
-    /// descending into Form XObjects.
-    objects: u64,
-    /// Hash of an exact BGRA render at [`SHAPE_RENDER_WIDTH`]; `None` for a
-    /// page the edit turns (its render differs by design; ink still counts).
-    pixels: Option<u64>,
-}
-
-impl PageShape {
-    fn matches(&self, other: &Self) -> bool {
-        // Re-serialized numbers may differ in the last digits.
-        let close = |a: &[f32; 4], b: &[f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
-        let media = match (&self.media, &other.media) {
-            (Some(a), Some(b)) => close(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        media
-            && close(&self.crop, &other.crop)
-            && self.rotation == other.rotation
-            && self.objects == other.objects
-            && self.pixels == other.pixels
-    }
-}
-
-fn page_shape(engine: &Engine, id: u64, index: usize, render: bool) -> Option<PageShape> {
-    let pixels = if render {
-        let bgra = render_page(engine, id, index, 0, SHAPE_RENDER_WIDTH)?;
-        let mut hasher = DefaultHasher::new();
-        bgra.hash(&mut hasher);
-        Some(hasher.finish())
-    } else {
-        None
-    };
-    engine
-        .page(id, index, |page, api, _| unsafe {
-            let mut hasher = DefaultHasher::new();
-            let count = api.FPDFPage_CountObjects(page);
-            count.hash(&mut hasher);
-            for k in 0..count.max(0) {
-                hash_object(api, api.FPDFPage_GetObject(page, k), &mut hasher, 0)?;
-            }
-            Some(PageShape {
-                media: own_box(api, page, PageBox::Media),
-                crop: effective_crop(api, page)?,
-                rotation: rotation_degrees(api.FPDFPage_GetRotation(page))?,
-                objects: hasher.finish(),
-                pixels,
-            })
-        })
-        .flatten()
-}
-
-/// Hash one page object (and a Form XObject's children) into `hasher`.
-unsafe fn hash_object(
-    api: &dyn PdfiumLibraryBindings,
-    object: FPDF_PAGEOBJECT,
-    hasher: &mut DefaultHasher,
-    depth: u32,
-) -> Option<()> {
-    if object.is_null() || depth > 64 {
-        return None;
-    }
-    let kind = api.FPDFPageObj_GetType(object);
-    kind.hash(hasher);
-    let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
-    if api.FPDFPageObj_GetBounds(object, &mut l, &mut b, &mut r, &mut t) != 0 {
-        for v in [l, b, r, t] {
-            ((v * 100.).round() as i64).hash(hasher);
-        }
-    }
-    match kind {
-        PAGEOBJ_PATH => api.FPDFPath_CountSegments(object).hash(hasher),
-        PAGEOBJ_IMAGE => {
-            let (mut w, mut h): (c_uint, c_uint) = (0, 0);
-            api.FPDFImageObj_GetImagePixelSize(object, &mut w, &mut h);
-            (w, h).hash(hasher);
-        }
-        PAGEOBJ_FORM => {
-            let count = api.FPDFFormObj_CountObjects(object);
-            count.hash(hasher);
-            for k in 0..count.max(0) {
-                hash_object(
-                    api,
-                    api.FPDFFormObj_GetObject(object, k as c_ulong),
-                    hasher,
-                    depth + 1,
-                )?;
-            }
-        }
-        _ => {}
-    }
-    Some(())
-}
-
-/// Read the pages named by `layout` (output page `i` shows source page
-/// `layout[i]`, turned by `turns[layout[i]]` quarter turns), apply `edit` and
-/// save the document in full. The source document is private to the
-/// operation, so editing it in place changes no caller state. The saved bytes
-/// are reopened and every page compared with its source page: ink, geometry,
-/// page objects and (for unturned pages) exact pixels. A mismatch is
-/// [`PageOpError::ContentChanged`].
-fn edit_in_place(
-    source: &Source,
-    file: Option<SourceFile>,
-    control: &mut OpControl<'_>,
-    layout: Vec<usize>,
-    turns: Vec<u16>,
-    edit: impl FnOnce(&mut Engine) -> bool + Send,
-) -> Result<PageOpOutput, PageOpError> {
-    let id = source.document.id();
-    let probe = source.probe.id();
-    let output_count = layout.len();
-    let mut progress = Counter::new(control, output_count)?;
-    let mut pages = Vec::with_capacity(output_count);
-    let mut shapes = Vec::with_capacity(output_count);
-    let mut source_links = 0;
-    for chunk in layout.chunks(IMPORT_CHUNK_PAGES) {
-        progress.check()?;
-        let chunk: Vec<(usize, u16)> = chunk.iter().map(|&page| (page, turns[page])).collect();
-        let read = with_engine(move |engine| {
-            chunk
-                .iter()
-                .map(|&(page, turns)| {
-                    let (expected, links) = expected_page(engine, (id, probe), page, turns)?;
-                    let mut shape = page_shape(engine, probe, page, turns == 0)?;
-                    shape.rotation = expected.rotation;
-                    Some((expected, links, shape))
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok()
-        .flatten()
-        .ok_or(PageOpError::Engine)?;
-        progress.advance(read.len());
-        for (page, links, shape) in read {
-            source_links += links;
-            pages.push(page);
-            shapes.push(shape);
-        }
-    }
-    progress.check()?;
-    let (bytes, output_links) = with_engine(move |engine| {
-        if !edit(engine) {
-            return None;
-        }
-        let links = (0..output_count)
-            .map(|index| internal_link_targets(engine, id, index).map(|links| links.len()))
-            .sum::<Option<usize>>()?;
-        let handle = engine.document_handle(id)?;
-        Some((
-            save_as_copy(engine.bindings(), handle, FPDF_NO_INCREMENTAL)?,
-            links,
-        ))
-    })
-    .ok()
-    .flatten()
-    .ok_or(PageOpError::Engine)?;
-    progress.check()?;
-    let written = PdfDocument::open(bytes.clone(), None).map_err(|_| PageOpError::Engine)?;
-    if written.sizes().len() != output_count {
-        return Err(PageOpError::Engine);
-    }
-    let written_id = written.id();
-    for (index, (want, shape)) in pages.iter().zip(&shapes).enumerate() {
-        progress.check()?;
-        let render = shape.pixels.is_some();
-        let (ink, got) = with_engine(move |engine| {
-            Some((
-                page_ink_of(engine, written_id, index, 0)?,
-                page_shape(engine, written_id, index, render)?,
-            ))
-        })
-        .ok()
-        .flatten()
-        .ok_or(PageOpError::Engine)?;
-        if !ink_matches(want.ink, ink) || !shape.matches(&got) {
-            return Err(PageOpError::ContentChanged { page: index });
-        }
-    }
-    progress.check()?;
-    let dropped = Dropped {
-        signatures: source.signed,
-        internal_links: source_links.saturating_sub(output_links),
-        ..Dropped::default()
-    };
-    let replace = if source.may_be_signed {
-        Err(ReplaceRefusal::MayBeSigned)
-    } else if !dropped.is_empty() {
-        Err(ReplaceRefusal::LosesStructure)
-    } else {
-        file.ok_or(ReplaceRefusal::NotReadFromFile)
-    };
-    Ok(PageOpOutput {
-        bytes,
-        pages,
-        dropped,
-        replace,
-    })
+    order
 }
 
 /// A BGRA render of page `index`, `width` pixels wide, with `turns` extra
@@ -1377,32 +850,81 @@ fn page_ink_of(engine: &Engine, id: u64, index: usize, turns: u16) -> Option<usi
     render_page(engine, id, index, turns, VERIFY_RENDER_WIDTH).map(|bgra| ink_pixels(&bgra))
 }
 
-/// Zero-based target pages of the internal links on page `index`: link
-/// annotations whose `/Dest` or GoTo action resolves to a page of the same
-/// document.
-fn internal_link_targets(engine: &Engine, id: u64, index: usize) -> Option<Vec<usize>> {
+/// Read internal targets, including unresolved destinations. On imported
+/// pages, remove links PDFium could not remap, including links whose Dest
+/// or GoTo action was stripped during import.
+fn internal_link_targets(
+    engine: &Engine,
+    id: u64,
+    index: usize,
+    allowed: Option<&[usize]>,
+) -> Option<Vec<Option<usize>>> {
     let document = engine.document_handle(id)?;
-    engine.page(id, index, |page, api, _| unsafe {
+    engine.page(id, index, |page, api, _| {
         let mut targets = Vec::new();
-        let mut cursor: c_int = 0;
-        let mut link: FPDF_LINK = null_mut();
-        while api.FPDFLink_Enumerate(page, &mut cursor, &mut link) != 0 {
-            let mut dest = api.FPDFLink_GetDest(document, link);
-            if dest.is_null() {
-                let action = api.FPDFLink_GetAction(link);
-                if !action.is_null() && api.FPDFAction_GetType(action) == PDFACTION_GOTO {
-                    dest = api.FPDFAction_GetDest(document, action);
-                }
+        for index in (0..unsafe { api.FPDFPage_GetAnnotCount(page) }).rev() {
+            let annotation = unsafe { api.FPDFPage_GetAnnot(page, index) };
+            if annotation.is_null() {
+                continue;
             }
-            if !dest.is_null() {
-                let target = api.FPDFDest_GetDestPageIndex(document, dest);
-                if target >= 0 {
-                    targets.push(target as usize);
+            let link = link_destination(api, document, annotation);
+            unsafe { api.FPDFPage_CloseAnnot(annotation) };
+            match (link, allowed) {
+                (LinkDestination::Internal(target), None) => targets.push(target),
+                (LinkDestination::Internal(Some(target)), Some(allowed))
+                    if allowed.contains(&target) =>
+                {
+                    targets.push(Some(target));
                 }
+                (LinkDestination::Internal(_) | LinkDestination::Inert, Some(_)) => {
+                    (unsafe { api.FPDFPage_RemoveAnnot(page, index) } != 0).then_some(())?;
+                }
+                _ => {}
             }
         }
-        targets
-    })
+        Some(targets)
+    })?
+}
+
+enum LinkDestination {
+    Other,
+    Inert,
+    Internal(Option<usize>),
+}
+
+/// Distinguish a local page destination from other actions, such as URLs.
+/// An imported Link can also be left with no action or destination at all.
+fn link_destination(
+    api: &dyn PdfiumLibraryBindings,
+    document: FPDF_DOCUMENT,
+    annotation: FPDF_ANNOTATION,
+) -> LinkDestination {
+    unsafe {
+        let link = api.FPDFAnnot_GetLink(annotation);
+        if link.is_null() {
+            return LinkDestination::Other;
+        }
+        let action = api.FPDFLink_GetAction(link);
+        let has_dest = api.FPDFAnnot_HasKey(annotation, "Dest") != 0;
+        let goto = !action.is_null() && api.FPDFAction_GetType(action) == PDFACTION_GOTO;
+        if !has_dest && !goto {
+            return if action.is_null() {
+                LinkDestination::Inert
+            } else {
+                LinkDestination::Other
+            };
+        }
+        let dest = if has_dest {
+            api.FPDFLink_GetDest(document, link)
+        } else {
+            api.FPDFAction_GetDest(document, action)
+        };
+        let target = (!dest.is_null())
+            .then(|| api.FPDFDest_GetDestPageIndex(document, dest))
+            .filter(|&target| (0..api.FPDF_GetPageCount(document)).contains(&target))
+            .map(|target| target as usize);
+        LinkDestination::Internal(target)
+    }
 }
 
 fn rotation_degrees(raw: c_int) -> Option<u16> {

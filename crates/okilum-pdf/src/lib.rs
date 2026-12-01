@@ -38,12 +38,11 @@ pub use images::{
 };
 pub use output::{
     write_output, ImageFolderSink, OutputCheck, OutputError, OutputTarget, PublishedOutput,
-    SourceFile, VerifiedPdf,
+    VerifiedPdf,
 };
 pub use pages::{
     delete, extract, merge, reorder, rotate, split, verify_pages, Dropped, ExpectedPage, OpControl,
-    PageOpError, PageOpOutput, PageSource, Progress, ReplaceRefusal, Rotation, Split,
-    IMPORT_CHUNK_PAGES,
+    PageOpError, PageOpOutput, Progress, Rotation, Split, IMPORT_CHUNK_PAGES,
 };
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};
