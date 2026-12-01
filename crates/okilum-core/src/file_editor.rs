@@ -2443,13 +2443,17 @@ mod windows_editor_tests {
         fs::write(&note, "base\r\n").unwrap();
         let mut editor = FileEditor::open(&note, &state).unwrap();
         editor.set_text("my draft\r\n".into()).unwrap();
-        okilum_safe_write::windows_files::after_replace_for_test(|note| {
-            let edit = note.with_extension("edit");
-            fs::write(&edit, "newer external revision\r\n").unwrap();
-            fs::rename(edit, note).unwrap();
-        });
-        assert_eq!(editor.save().unwrap(), Save::Conflict);
+        okilum_safe_write::windows_files::after_replace_for_test(
+            note.file_name().unwrap(),
+            |note| {
+                let edit = note.with_extension("edit");
+                fs::write(&edit, "newer external revision\r\n").unwrap();
+                fs::rename(edit, note).unwrap();
+            },
+        );
+        let outcome = editor.save();
         assert_eq!(fs::read(&note).unwrap(), b"newer external revision\r\n");
+        assert_eq!(outcome.unwrap(), Save::Conflict);
         drop(editor);
         let recovered = FileEditor::open(&note, &state).unwrap();
         assert_eq!(recovered.text(), "my draft\r\n");
