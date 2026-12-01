@@ -7,7 +7,7 @@ on:
       features: {required: false, default: ''}
       test-filter: {description: 'One test-name substring, not multiple filters or extra flags', required: false, default: ''}
 permissions: {contents: read}
-concurrency: {group: 'windows-native-${{ github.ref }}-${{ inputs.package }}-${{ inputs.source }}', cancel-in-progress: true}
+concurrency: {group: 'windows-native-${{ github.ref }}-${{ inputs.package }}-${{ inputs.source }}-${{ inputs.features }}', cancel-in-progress: true}
 jobs:
   icon:
     runs-on: ubuntu-24.04
@@ -78,6 +78,21 @@ jobs:
         run: |
           Get-Content rust-toolchain.toml; rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }; rustc -Vv; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $a = @('test', '--locked', '-p', $env:PKG); if ($env:FEATURES) { $a += @('--features', $env:FEATURES) }; if ($env:FILTER) { $a += $env:FILTER }; $a += @('--', '--nocapture', '--test-threads=1'); & cargo @a; exit $LASTEXITCODE
+      - name: Run safe-write regressions on NTFS and ReFS
+        if: inputs.package == 'okilum-safe-write' && contains(inputs.features, 'test-support')
+        shell: pwsh
+        run: |
+          $script = Get-Content 'scripts/ci/windows-filesystems.ps1' -Raw
+          $start = $script.IndexOf('    python scripts/ci/windows-recovery-check.py')
+          $end = $script.IndexOf('    Log "PASS $label', $start)
+          if ($start -lt 0 -or $end -le $start) { throw 'Filesystem suite shape changed' }
+          $tests = @'
+              & cargo test --locked -p okilum-safe-write --lib -- --nocapture --test-threads=1
+              if ($LASTEXITCODE -ne 0) { throw "$label safe-write regressions failed ($LASTEXITCODE)" }
+          '@
+          $script = $script.Substring(0, $start) + $tests + [Environment]::NewLine + $script.Substring($end)
+          $script = $script -replace '(?m)^    ReadOnlyInventory\r?$', ''
+          & ([scriptblock]::Create($script))
       - name: NTFS and ReFS mutation and recovery controls
         if: inputs.package == 'okilum-core'
         shell: pwsh
