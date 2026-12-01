@@ -194,6 +194,56 @@ orange image and the 8×8 inline image are found.
 JPX images are converted to PNG, not passed through as `.jp2`. No fixture
 covers them, and few viewers open `.jp2`.
 
+## Page operations (S3, #3373)
+
+`okilum_pdf::pages` (`crates/okilum-pdf/src/pages.rs`) adds `merge`,
+`extract`, `split` (`Split::Ranges` or `Split::Every(n)`), `reorder`, `rotate`
+and `delete`. Each takes source bytes and returns a `PageOpOutput` in memory;
+none of them writes a file. Page indices are zero-based.
+
+What each operation keeps:
+
+| Operation | How | Kept | Not kept |
+|---|---|---|---|
+| `merge`, `extract`, `split` | New document, `FPDF_ImportPagesByIndex` | Page content, `/Rotate`, annotations and links | Outlines and the `/AcroForm` (S1 spike 1). Imported widgets keep their appearance but are no longer fillable fields. `PageOpOutput::dropped` reports which of the two a source had |
+| `reorder`, `rotate`, `delete` | The source document edited and saved in full (`FPDF_MovePages`, `FPDFPage_SetRotation`, `FPDFPage_Delete`) | The whole catalog: outlines, forms, metadata | After `delete`, outline entries and fields that pointed at removed pages stay and lead nowhere |
+
+Rules:
+
+- **Encrypted sources are refused** (`PageOpError::Encrypted`), including
+  owner-password-only files that open without a password. A new document
+  would drop their protection without the owner password. Unlock first (S4).
+- **Rotation is relative.** `Rotation::Clockwise90`, `Rotate180` and
+  `CounterClockwise90` are added to each selected page's current `/Rotate`.
+- **No silent choices.** A duplicate page, a page out of range, an empty
+  selection, a reorder that is not a permutation, or a delete of every page
+  is an error, not a guess.
+- **Progress and cancel.** `OpControl` carries an optional progress callback
+  (pages done of the total, on the calling thread) and a cancel flag. Both
+  are checked between engine jobs of at most `IMPORT_CHUNK_PAGES` (32)
+  pages, so viewer renders interleave on the PDFium thread. A cancelled
+  operation returns `Cancelled` and produces nothing.
+- **Verified publish.** `PageOpOutput::pages` records the text and `/Rotate`
+  of every output page, read from its source page. `PageOpOutput::write`
+  publishes through `write_output` (S2) with `output_check()`: the staged file
+  must have that page count, and every page that text and rotation, before it
+  appears. Suggested names: `OutputTarget::tagged_next_to(source, "merged")`
+  gives `<name> (merged).pdf`, `"pages 1-3"` gives `<name> (pages 1-3).pdf`.
+
+Tests (`crates/okilum-pdf/src/page_tests.rs`) run on the S1 fixtures. They
+read the per-page text with PDFium and `/Rotate` with lopdf, and pass every
+output through the independent-reader check. Negative controls:
+
+- a rotate expectation applied to the unrotated file fails verification;
+- a swapped page order fails on the text;
+- neither publishes a file.
+
+Observed on Linux, 2026-12-01: merging two 150-page files took 18 ms in a
+debug build, with 11 progress events. The output was 97,770 bytes from
+2 × 46,471 bytes of input; the shared font is copied once per 32-page import
+call. Cancelling at 64 pages returned `Cancelled` with the last progress at
+64 of 300.
+
 ## Safe output writer (S2, #3372)
 
 Slice S2 adds `okilum_pdf::output` (`OutputTarget`, `OutputCheck`, `VerifiedPdf`,

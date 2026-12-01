@@ -293,9 +293,27 @@ impl Engine {
         self.documents.get(&id).map(|document| document.allow_copy)
     }
 
-    #[cfg(test)]
     pub(crate) fn document_handle(&self, id: u64) -> Option<FPDF_DOCUMENT> {
         self.documents.get(&id).map(|document| document.handle)
+    }
+
+    /// Register a new, empty PDFium document (`FPDF_CreateNewDocument`).
+    pub(crate) fn create_document(&mut self) -> Option<u64> {
+        let handle = unsafe { self.pdfium.bindings().FPDF_CreateNewDocument() };
+        if handle.is_null() {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.documents.insert(
+            id,
+            RegisteredDocument {
+                handle,
+                _bytes: Vec::new(),
+                allow_copy: true,
+            },
+        );
+        Some(id)
     }
 
     pub(crate) fn close_document(&mut self, id: u64) {
