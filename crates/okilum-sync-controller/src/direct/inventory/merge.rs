@@ -330,7 +330,11 @@ impl Controller {
             );
             let authority = Authority::for_root(&source.path)?.durable_binding()?;
             let journal = JournalBinding {
-                schema: 1,
+                schema: if recover {
+                    storage::LEGACY_SCHEMA
+                } else {
+                    storage::PORTABLE_SCHEMA
+                },
                 operation,
                 peer,
                 source,
@@ -695,7 +699,7 @@ impl Controller {
         let mut store = Store::create(
             &state,
             JournalBinding {
-                schema: 1,
+                schema: storage::PORTABLE_SCHEMA,
                 operation,
                 peer: preview.peer,
                 source,

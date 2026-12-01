@@ -13,11 +13,12 @@ group's live fixture runtime would fail it (#3069). On a build-slot pool slot
 (pid-namespace.py, needs passwordless sudo), after a positive control shows a
 same-uid decoy Syncthing outside is invisible inside (#3186 review).
 
-OKILUM_ADMISSION_PART selects the processes (default all). The pool gate runs
-`crash` (both checkpoint halves), `remaining-0` and `remaining-1` (the other
-parent tests, split by sorted name) on three shards, so no process waits behind
-another. Each part keeps the unchanged 600 s deadline, and every part checks
-the complete compiled inventory before it selects its own tests.
+OKILUM_ADMISSION_PART selects the processes (default all). Hosted agent-checks
+runs `crash` (both checkpoint halves), `remaining-1` and `remaining-0` (the
+other parent tests, split by sorted name) as separate steps, and the pool gate
+runs them on three shards, so no process waits behind the full set. Each part
+keeps the unchanged 600 s deadline, and every part checks the complete compiled
+inventory before it selects its own tests.
 """
 import os
 from pathlib import Path

@@ -261,12 +261,12 @@ const MIGRATED: &[(&str, &str, Option<&str>)] = &[
     ),
     // Multi-origin clients: the proxy is decided per request's origin.
     (
-        "crates/okilum-shell/src/note_paste/fetch.rs",
+        "crates/okilum-shell-platform/src/note_paste/fetch.rs",
         "okilum_http::per_request_builder(",
         Some(".connect_timeout(TIMEOUT)"),
     ),
     (
-        "crates/okilum-shell/src/note_paste/download.rs",
+        "crates/okilum-shell-platform/src/note_paste/download.rs",
         "okilum_http::per_request_builder(",
         Some(".connect_timeout(TIMEOUT)"),
     ),

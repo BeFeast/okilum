@@ -475,7 +475,18 @@ impl Controller {
                 files,
             },
         )
-        .map_err(|e| anyhow::anyhow!("cannot preview inventory: {e:?}"))?;
+        .map_err(|e| match e {
+            merge_preview::Error::PathCollision(groups) => anyhow::anyhow!(
+                "cannot preview inventory: these paths collide under the first Sync portability \
+                 policy. Rename paths so only one spelling per group remains, then preview again. {}",
+                merge_preview::describe_collisions(
+                    &groups,
+                    here.entries.iter().map(|entry| entry.path.as_str()),
+                    entries.iter().map(|entry| entry.path.as_str()),
+                )
+            ),
+            e => anyhow::anyhow!("cannot preview inventory: {e:?}"),
+        })?;
         Ok(Preview {
             plan,
             local: here,
