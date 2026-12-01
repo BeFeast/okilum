@@ -156,7 +156,7 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let neighbors: Vec<_> = KEYS
+        let neighbors: Vec<_> = VAULT_VERB_KEYS
             .iter()
             .map(|key| format!("{}\\QaNeighbor1914", key.rsplit_once('\\').unwrap().0))
             .collect();
@@ -168,18 +168,18 @@ mod tests {
                 .success());
         }
         uninstall();
-        for key in KEYS {
+        for key in VAULT_VERB_KEYS {
             assert!(!query(key).status.success());
         }
         install(exe);
         install(exe);
-        for key in KEYS {
+        for key in VAULT_VERB_KEYS {
             let result = query(key);
             assert!(result.status.success());
             assert!(String::from_utf8_lossy(&result.stdout).contains("Open in Okilum as Vault"));
         }
         uninstall();
-        for key in KEYS {
+        for key in VAULT_VERB_KEYS {
             assert!(!query(key).status.success());
         }
         for key in neighbors {
