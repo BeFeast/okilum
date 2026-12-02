@@ -626,28 +626,40 @@ def run(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
 
+    app = scenario.get('app', 'okilum')
+    require(app in ('okilum', 'okilum-pdf'), f'Unknown app: {app}')
+    result['app'] = app
+
     if not args.binary:
         if not os.environ.get('CARGO_TARGET_DIR') or os.environ.get('BUILD_SLOT_PROJECT') != 'okilum':
             raise RuntimeError('Builds require a build slot (CARGO_TARGET_DIR missing)')
         start = time.monotonic()
         command('bash', 'scripts/vendor-setup.sh', cwd=ROOT)
-        command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-        result['build_seconds'] = round(time.monotonic() - start, 3)
-        if args.measure_incremental:
-            source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
-            original = source.read_bytes()
-            try:
-                needle = b'pub(crate) fn init(cx: &mut App) {\n'
-                require(original.count(needle) == 1, 'Incremental probe insertion point moved')
-                source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
-                start = time.monotonic()
-                command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-                result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
-            finally:
-                source.write_bytes(original)
-        args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        if app == 'okilum-pdf':
+            command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
+        else:
+            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            if args.measure_incremental:
+                source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
+                original = source.read_bytes()
+                try:
+                    needle = b'pub(crate) fn init(cx: &mut App) {\n'
+                    require(original.count(needle) == 1, 'Incremental probe insertion point moved')
+                    source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
+                    start = time.monotonic()
+                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+                    result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
+                finally:
+                    source.write_bytes(original)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
         pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
-        if pdfium_setup.is_file() and any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ())):
+        if pdfium_setup.is_file() and (
+            app == 'okilum-pdf'
+            or any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ()))
+        ):
             profile = Path(args.binary).parent
             platform = 'linux-arm64' if os.uname().machine == 'aarch64' else 'linux-x64'
             command(sys.executable, str(pdfium_setup), platform, str(profile),
@@ -740,6 +752,12 @@ def run(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
+                    if app == 'okilum-pdf':
+                        argv = [binary]
+                        if note is not None:
+                            paths = [note] if isinstance(note, str) else list(note)
+                            argv.extend(str(vault / p) for p in paths)
+                        return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore:
                         argv.extend(['--vault', str(vault)])
@@ -748,7 +766,8 @@ def run(args, scenario, output, result):
                     return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
 
                 start = time.monotonic()
-                proc = launch(scenario.get('open', 'scenario.md'))
+                default_open = None if app == 'okilum-pdf' else 'scenario.md'
+                proc = launch(scenario.get('open', default_open))
                 # The app's after-first-frame diagnostic, not a sleep/window-exists proxy.
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
