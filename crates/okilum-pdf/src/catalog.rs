@@ -867,10 +867,12 @@ fn combine<'a>(
 
 /// The configuration's intent defaults to View (ISO 32000-1, Table 100).
 fn effective_intents(out: &Out, config: &Dictionary) -> Option<BTreeSet<Vec<u8>>> {
-    let Some(intent) = raw(config, b"Intent") else {
-        return Some(BTreeSet::from([b"View".to_vec()]));
+    let intent = match raw(config, b"Intent") {
+        Some(intent) => out.resolve(intent)?,
+        None => &Object::Null,
     };
-    match out.resolve(intent)? {
+    match intent {
+        Object::Null => Some(BTreeSet::from([b"View".to_vec()])),
         // lopdf already decodes name escapes. Preserve literal '#' bytes.
         Object::Name(name) => Some(BTreeSet::from([name.clone()])),
         Object::Array(names) => names

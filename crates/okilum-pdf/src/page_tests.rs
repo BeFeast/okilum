@@ -1388,7 +1388,12 @@ fn review_fix_merge_rejects_different_effective_layer_intents() {
     );
 
     let explicit_view = layered("/Intent [/View /#56iew]", true, "");
-    merge(vec![implicit_view.clone(), explicit_view], &mut none()).unwrap();
+    let null_intent = layered("/Intent null", true, "");
+    merge(
+        vec![implicit_view.clone(), explicit_view, null_intent],
+        &mut none(),
+    )
+    .unwrap();
 
     let literally_escaped_name = layered("/Intent /#2356iew", true, "");
     assert_eq!(
