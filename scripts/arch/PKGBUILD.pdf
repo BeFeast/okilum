@@ -1,0 +1,34 @@
+# Built from a checked-out, pinned source revision by build.sh.
+pkgname=okilum-pdf
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local-first desktop PDF tool'
+arch=('x86_64')
+url='https://git.oklabs.uk/BeFeast/okilum'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'fontconfig' 'freetype2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader')
+makedepends=('git' 'cmake' 'pkgconf' 'clang' 'mold' 'librsvg')
+options=('!debug' '!lto')
+
+build() {
+    cd "$OKILUM_SOURCE"
+    scripts/vendor-setup.sh
+    scripts/vendor-setup.sh --verify
+    python3 scripts/brand-assets.py verify
+    cargo build --release --locked -p okilum-pdf-app --bin okilum-pdf
+}
+
+package() {
+    cd "$OKILUM_SOURCE"
+    install -Dm755 "${CARGO_TARGET_DIR:-target}/release/okilum-pdf" "$pkgdir/usr/bin/okilum-pdf"
+    install -Dm644 scripts/pdf-app/okilum-pdf.desktop "$pkgdir/usr/share/applications/okilum-pdf.desktop"
+    local icon=crates/okilum-shell/assets/brand/app-icon-light.svg
+    install -Dm644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/apps/okilum-pdf.svg"
+    local size
+    for size in 16 22 24 32 48 64 128 256 512; do
+        install -d "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps"
+        rsvg-convert --width "$size" --height "$size" "$icon" \
+            --output "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/okilum-pdf.png"
+    done
+    bash scripts/pdf-app/stage-linux.sh "$pkgdir"
+}

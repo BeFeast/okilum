@@ -14,11 +14,24 @@ if ! command -v rustup >/dev/null; then
 fi
 rustc --version
 source scripts/ci/release-cache.sh
-mkdir -p dist/arch
-cp scripts/arch/PKGBUILD dist/arch/PKGBUILD
-cp scripts/arch/okilum.install dist/arch/okilum.install
-sed -i "s/^pkgver=.*/pkgver=0.1.$OKILUM_BUILD_VERSION/" dist/arch/PKGBUILD
-cd dist/arch
+case "${1:-okilum}" in
+  okilum)
+    mkdir -p dist/arch
+    cp scripts/arch/PKGBUILD dist/arch/PKGBUILD
+    cp scripts/arch/okilum.install dist/arch/okilum.install
+    cd dist/arch
+    ;;
+  okilum-pdf)
+    : "${OKILUM_PDF_VERSION:?}"
+    [[ $OKILUM_PDF_VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+    export OKILUM_RELEASE_VERSION="$OKILUM_PDF_VERSION"
+    mkdir -p dist/pdf-arch
+    cp scripts/arch/PKGBUILD.pdf dist/pdf-arch/PKGBUILD
+    cd dist/pdf-arch
+    ;;
+  *) echo "Unknown Arch application: $1" >&2; exit 2 ;;
+esac
+sed -i "s/^pkgver=.*/pkgver=$OKILUM_RELEASE_VERSION/" PKGBUILD
 makepkg --cleanbuild --noconfirm
 
 release_cache_stats

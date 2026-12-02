@@ -7,6 +7,13 @@
 # rejects newer distribution libraries) and the CI provenance record, and may use
 # OKILUM_CARGO_PROFILE. The result is never a release or beta artifact.
 set -euo pipefail
+app=${1:-okilum}
+case "$app" in
+    okilum) distribution=appimage; artifact=Okilum-x86_64.AppImage ;;
+    okilum-pdf) distribution=pdf-appimage; artifact=Okilum-PDF-x86_64.AppImage ;;
+    *) echo "Unknown AppImage application: $app" >&2; exit 2 ;;
+esac
+work_dir="dist/$distribution"
 local_dev=${OKILUM_LOCAL_DEV:-0}
 if [[ $local_dev == 1 ]]; then
     : "${OKILUM_BUILD_VERSION:?OKILUM_LOCAL_DEV=1 needs OKILUM_BUILD_VERSION}"
@@ -21,7 +28,7 @@ if [[ $local_dev == 1 ]]; then
     # Link like the CI job (forgejo-linux.yml): check-elf.py needs the
     # DT_RELACOUNT that GNU bfd writes and mold does not. The last -fuse-ld wins.
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=bfd"
-    rm -rf dist/appimage/AppDir dist/appimage/Okilum-x86_64.AppImage
+    rm -rf "$work_dir/AppDir" "$work_dir/$artifact"
 else
     : "${GITHUB_SHA:?}"
     test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -43,18 +50,22 @@ build_features=()
 if [[ "${GITHUB_REF_NAME:-}" == forgejo-linux-pr/* && "${GITHUB_REF_NAME}" != forgejo-linux-pr/hourly-* ]]; then
     build_features=(--features appimage-acceptance-harness)
 fi
-cargo build --profile "$cargo_profile" --locked -p okilum-shell -p okilum-sync-controller --bin okilum --bin okilum-sync-launch "${build_features[@]}"
+if [[ $app == okilum-pdf ]]; then
+    cargo build --profile "$cargo_profile" --locked -p okilum-pdf-app --bin okilum-pdf
+else
+    cargo build --profile "$cargo_profile" --locked -p okilum-shell -p okilum-sync-controller --bin okilum --bin okilum-sync-launch "${build_features[@]}"
+fi
 # Cargo names the dev profile's directory "debug"; others use the profile name.
 profile_dir=$cargo_profile
 [[ $cargo_profile != dev ]] || profile_dir=debug
-binary="$(realpath -m "${CARGO_TARGET_DIR:-target}")/$profile_dir/okilum"
+binary="$(realpath -m "${CARGO_TARGET_DIR:-target}")/$profile_dir/$app"
 launch_binary="$(realpath -m "${CARGO_TARGET_DIR:-target}")/$profile_dir/okilum-sync-launch"
-mkdir -p dist/appimage/evidence
+mkdir -p "$work_dir/evidence"
 python3 scripts/appimage/check-elf.py "$binary" \
-    2>&1 | tee dist/appimage/evidence/elf-before-deploy.log
+    2>&1 | tee "$work_dir/evidence/elf-before-deploy.log"
 "$binary" --help
-mkdir -p dist/appimage/tools
-cd dist/appimage
+mkdir -p "$work_dir/tools"
+cd "$work_dir"
 # URLs may move, but a changed tool/runtime fails closed against these byte pins.
 # A pinned copy from an earlier local build is reused; CI always starts empty.
 fetch() {
@@ -85,6 +96,21 @@ fi
 echo 'APPIMAGE_STATIC_RUNTIME_PASS (dynamic shell positive control passed)'
 # Extraction mode avoids any FUSE requirement on the build runner.
 export APPIMAGE_EXTRACT_AND_RUN=1
+if [[ $app == okilum-pdf ]]; then
+    rm -rf AppDir
+    ./tools/linuxdeploy --appdir AppDir --executable "$binary" \
+        --desktop-file ../../scripts/pdf-app/okilum-pdf.desktop \
+        --icon-file ../../crates/okilum-shell/assets/brand/app-icon-light.svg \
+        --icon-filename okilum-pdf
+    rm -f AppDir/AppRun
+    install -m755 ../../scripts/pdf-app/AppRun AppDir/AppRun
+    (cd ../.. && bash scripts/pdf-app/stage-linux.sh "$work_dir/AppDir")
+    python3 ../../scripts/appimage/check-elf.py AppDir/usr/bin/okilum-pdf
+    printf '%s\n' "$source_sha" > AppDir/SOURCE_SHA
+    ARCH=x86_64 ./tools/appimagetool --runtime-file tools/runtime AppDir "$artifact"
+    sha256sum "$artifact" > SHA256SUMS
+    exit 0
+fi
 ./tools/linuxdeploy --appdir AppDir --executable "$binary" \
     --executable "$launch_binary" \
     --executable /usr/bin/gpgv \

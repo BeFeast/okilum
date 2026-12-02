@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Okilum PDF
+Comment=Work with local PDF files
+Exec=okilum-pdf %F
+Icon=okilum-pdf
+Type=Application
+Categories=Office;
+MimeType=application/pdf;
+Terminal=false
+StartupWMClass=com.befeast.okilum.pdf

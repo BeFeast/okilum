@@ -28,14 +28,24 @@ def root(env):
     return temp / ('okilum-signing-' + env['GITHUB_RUN_ID'] + '-' + env['GITHUB_RUN_ATTEMPT'])
 
 
-def validate(env):
-    if (env.get('GITHUB_REF') != 'refs/heads/main' or env.get('GITHUB_RUN_ATTEMPT') != '1'
+def validate(env, pdf=False):
+    ref = env.get('GITHUB_REF', '')
+    if pdf:
+        component = r'(?:0|[1-9][0-9]*)'
+        if (not re.fullmatch(rf'refs/tags/okilum-pdf-v{component}\.{component}\.{component}', ref)
+                or env.get('GITHUB_EVENT_NAME') != 'push'):
+            raise ValueError('Only a PDF release tag can sign the PDF app')
+    if ((not pdf and ref != 'refs/heads/main') or env.get('GITHUB_RUN_ATTEMPT') != '1'
             or env.get('GITHUB_REPOSITORY') != 'BeFeast/okilum'):
-        raise ValueError('Only first-attempt trusted main signer')
+        raise ValueError('Only first-attempt trusted signer')
     source, workflow = env.get('PRODUCT_SOURCE', ''), env.get('GITHUB_SHA', '')
     if not all(re.fullmatch('[0-9a-f]{40}', s) for s in [source, workflow]):
         raise ValueError('Full source/workflow identities required')
-    if env.get('VERIFY_ONLY') == 'true':
+    if pdf:
+        if source != workflow:
+            raise ValueError('PDF tag, workflow and product must match')
+        call(['git', 'merge-base', '--is-ancestor', source, 'refs/remotes/origin/main'])
+    elif env.get('VERIFY_ONLY') == 'true':
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from macos_verify_authorization import authorize
         if authorize(env) != source:
@@ -84,8 +94,8 @@ def restore(keychains, default):
         raise ValueError('Original keychain configuration not restored')
 
 
-def setup(env):
-    payload = validate(env)  # All missing/context errors stop before any keychain writes.
+def setup(env, pdf=False):
+    payload = validate(env, pdf=pdf)  # All missing/context errors stop before any keychain writes.
     directory = root(env)
     directory.mkdir(mode=0o700)  # Existing/ambiguous operation directory is never reused.
     keychain = directory / 'shipping.keychain-db'
@@ -174,10 +184,11 @@ def notary_reason(stderr):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['setup', 'cleanup'])
+    parser.add_argument('command', choices=["setup", "setup-pdf", "cleanup"])
     command = parser.parse_args().command
     try:
-        {'setup': setup, 'cleanup': cleanup}[command](dict(os.environ))
+        {'setup': setup, 'setup-pdf': lambda env: setup(env, pdf=True),
+         'cleanup': cleanup}[command](dict(os.environ))
     except Exception as error:
         # Commands can contain secret argv; no exception/traceback/response body is logged.
         operation = type(error).__name__
