@@ -115,7 +115,7 @@ jobs:
           runuser -u builder -- env OKILUM_PDF_VERSION="$OKILUM_PDF_VERSION" \
             OKILUM_BUILD_VERSION="$GITHUB_RUN_NUMBER" bash scripts/arch/build.sh okilum-pdf
           pacman -U --noconfirm dist/pdf-arch/okilum-pdf-*.pkg.tar.zst
-          desktop-file-validate /usr/share/applications/okilum-pdf.desktop
+          desktop-file-validate /usr/share/applications/com.befeast.okilum.pdf.desktop
           okilum-pdf --help
           test -s /usr/share/licenses/okilum-pdf/PDFium/pdfium.txt
           test -s /usr/share/licenses/okilum-pdf/THIRD_PARTY_NOTICES.md

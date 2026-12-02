@@ -21,7 +21,7 @@ build() {
 package() {
     cd "$OKILUM_SOURCE"
     install -Dm755 "${CARGO_TARGET_DIR:-target}/release/okilum-pdf" "$pkgdir/usr/bin/okilum-pdf"
-    install -Dm644 scripts/pdf-app/okilum-pdf.desktop "$pkgdir/usr/share/applications/okilum-pdf.desktop"
+    install -Dm644 scripts/pdf-app/com.befeast.okilum.pdf.desktop "$pkgdir/usr/share/applications/com.befeast.okilum.pdf.desktop"
     local icon=crates/okilum-shell/assets/brand/app-icon-light.svg
     install -Dm644 "$icon" "$pkgdir/usr/share/icons/hicolor/scalable/apps/okilum-pdf.svg"
     local size

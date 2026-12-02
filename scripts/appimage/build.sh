@@ -99,7 +99,7 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 if [[ $app == okilum-pdf ]]; then
     rm -rf AppDir
     ./tools/linuxdeploy --appdir AppDir --executable "$binary" \
-        --desktop-file ../../scripts/pdf-app/okilum-pdf.desktop \
+        --desktop-file ../../scripts/pdf-app/com.befeast.okilum.pdf.desktop \
         --icon-file ../../crates/okilum-shell/assets/brand/app-icon-light.svg \
         --icon-filename okilum-pdf
     rm -f AppDir/AppRun
