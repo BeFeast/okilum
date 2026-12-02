@@ -2,7 +2,7 @@
 
 use crate::engine::{close_later, with_engine};
 use crate::render::PageSize;
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashSet;
 
@@ -112,15 +112,18 @@ pub(crate) fn inspect_signatures(
 
 fn structural_signatures(doc: &Document) -> lopdf::Result<SignatureStatus> {
     let catalog = doc.catalog()?;
-    if catalog.has(b"Perms") {
-        let perms = catalog.get_deref(b"Perms", doc)?.as_dict()?;
-        if perms.has(b"DocMDP") {
-            let certification = perms.get_deref(b"DocMDP", doc)?.as_dict()?;
-            if forbids_changes(doc, certification)? {
+    if let Some(perms) = optional_entry(doc, catalog, b"Perms")? {
+        let mut signed = false;
+        for (key, value) in perms.as_dict()?.iter() {
+            let Some((_, value)) = resolve_optional(doc, value)? else {
+                continue;
+            };
+            if key == b"DocMDP" && forbids_changes(doc, value.as_dict()?)? {
                 return Ok(SignatureStatus::ReadOnlyCertification);
             }
+            signed = true;
         }
-        if !perms.is_empty() {
+        if signed {
             return Ok(SignatureStatus::Signed);
         }
     }
@@ -137,12 +140,39 @@ fn structural_signatures(doc: &Document) -> lopdf::Result<SignatureStatus> {
     Ok(SignatureStatus::Unsigned)
 }
 
-fn forbids_changes(doc: &Document, certification: &Dictionary) -> lopdf::Result<bool> {
-    if !certification.has(b"Reference") {
-        return Ok(false);
+fn resolve_optional<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> lopdf::Result<Option<(Option<ObjectId>, &'a Object)>> {
+    match doc.dereference(object) {
+        // PDF treats references to nonexistent objects as null.
+        Ok((_, Object::Null)) | Err(lopdf::Error::ObjectNotFound(_)) => Ok(None),
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(error) => Err(error),
     }
-    for reference in certification.get_deref(b"Reference", doc)?.as_array()? {
-        let entry = doc.dereference(reference)?.1.as_dict()?;
+}
+
+fn optional_entry<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    key: &[u8],
+) -> lopdf::Result<Option<&'a Object>> {
+    match dict.get(key) {
+        Ok(object) => Ok(resolve_optional(doc, object)?.map(|(_, value)| value)),
+        Err(lopdf::Error::DictKey(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn forbids_changes(doc: &Document, certification: &Dictionary) -> lopdf::Result<bool> {
+    let Some(references) = optional_entry(doc, certification, b"Reference")? else {
+        return Ok(false);
+    };
+    for reference in references.as_array()? {
+        let Some((_, entry)) = resolve_optional(doc, reference)? else {
+            continue;
+        };
+        let entry = entry.as_dict()?;
         if entry.get_deref(b"TransformMethod", doc)?.as_name()? == b"DocMDP" {
             let params = entry.get_deref(b"TransformParams", doc)?.as_dict()?;
             if params.has(b"P") && params.get_deref(b"P", doc)?.as_i64()? == 1 {
@@ -154,37 +184,38 @@ fn forbids_changes(doc: &Document, certification: &Dictionary) -> lopdf::Result<
 }
 
 fn signed_form_field(doc: &Document, catalog: &Dictionary) -> lopdf::Result<bool> {
-    if !catalog.has(b"AcroForm") {
+    let Some(form) = optional_entry(doc, catalog, b"AcroForm")? else {
         return Ok(false);
-    }
-    let form = catalog.get_deref(b"AcroForm", doc)?.as_dict()?;
-    if !form.has(b"Fields") {
+    };
+    let Some(roots) = optional_entry(doc, form.as_dict()?, b"Fields")? else {
         return Ok(false);
-    }
-    let roots = form.get_deref(b"Fields", doc)?.as_array()?;
-    let mut pending: Vec<_> = roots.iter().map(|field| (field, false)).collect();
+    };
+    let mut pending: Vec<_> = roots
+        .as_array()?
+        .iter()
+        .map(|field| (field, false))
+        .collect();
     let mut visited = HashSet::new();
     while let Some((field, inherits_sig)) = pending.pop() {
-        let (id, resolved) = doc.dereference(field)?;
+        let Some((id, resolved)) = resolve_optional(doc, field)? else {
+            continue;
+        };
         if id.is_some_and(|id| !visited.insert((id, inherits_sig))) {
             continue;
         }
         let dict = resolved.as_dict()?;
-        let is_sig = if dict.has(b"FT") {
-            dict.get_deref(b"FT", doc)?.as_name()? == b"Sig"
-        } else {
-            inherits_sig
+        let is_sig = match optional_entry(doc, dict, b"FT")? {
+            Some(field_type) => field_type.as_name()? == b"Sig",
+            None => inherits_sig,
         };
-        if is_sig && dict.has(b"V") && dict.get_deref(b"V", doc)?.as_dict().is_ok() {
-            return Ok(true);
+        if is_sig {
+            if let Some(value) = optional_entry(doc, dict, b"V")? {
+                value.as_dict()?;
+                return Ok(true);
+            }
         }
-        if dict.has(b"Kids") {
-            pending.extend(
-                dict.get_deref(b"Kids", doc)?
-                    .as_array()?
-                    .iter()
-                    .map(|kid| (kid, is_sig)),
-            );
+        if let Some(kids) = optional_entry(doc, dict, b"Kids")? {
+            pending.extend(kids.as_array()?.iter().map(|kid| (kid, is_sig)));
         }
     }
     Ok(false)
@@ -224,7 +255,11 @@ mod tests {
         let field = doc.add_object(dictionary! { "V" => signature });
         let root = doc.add_object(dictionary! {
             "FT" => Object::Name(b"Sig".to_vec()),
-            "Kids" => vec![Object::Reference(field)],
+            "Kids" => vec![
+                Object::Reference(field),
+                Object::Null,
+                Object::Reference((99999, 0)),
+            ],
         });
         doc.catalog_mut().unwrap().set(
             "AcroForm",
@@ -236,6 +271,52 @@ mod tests {
         assert_eq!(
             structural_signatures(&doc).unwrap(),
             SignatureStatus::Signed
+        );
+    }
+
+    #[test]
+    fn absent_permissions_are_unsigned_but_a_live_doc_mdp_reference_is_enforced() {
+        let mut doc =
+            Document::load_mem(&crate::fixture::pdf(&[(200., 200., [1., 0., 0.])])).unwrap();
+        let missing = Object::Reference((99999, 0));
+        for absent in [Object::Null, missing.clone()] {
+            doc.catalog_mut().unwrap().set("Perms", absent.clone());
+            assert_eq!(
+                structural_signatures(&doc).unwrap(),
+                SignatureStatus::Unsigned
+            );
+            doc.catalog_mut()
+                .unwrap()
+                .set("Perms", dictionary! { "DocMDP" => absent.clone() });
+            assert_eq!(
+                structural_signatures(&doc).unwrap(),
+                SignatureStatus::Unsigned
+            );
+            doc.catalog_mut().unwrap().set(
+                "Perms",
+                dictionary! { "DocMDP" => dictionary! { "Reference" => absent } },
+            );
+            assert_eq!(
+                structural_signatures(&doc).unwrap(),
+                SignatureStatus::Signed
+            );
+        }
+
+        let doc_mdp = dictionary! {
+            "TransformMethod" => Object::Name(b"DocMDP".to_vec()),
+            "TransformParams" => dictionary! { "P" => 1 },
+        };
+        doc.catalog_mut().unwrap().set(
+            "Perms",
+            dictionary! {
+                "DocMDP" => dictionary! {
+                    "Reference" => vec![Object::Null, missing, Object::Dictionary(doc_mdp)],
+                },
+            },
+        );
+        assert_eq!(
+            structural_signatures(&doc).unwrap(),
+            SignatureStatus::ReadOnlyCertification
         );
     }
 }

@@ -118,6 +118,7 @@ pub struct FormFillOptions {
     /// [`FormError::SignedDocument`] so callers can warn the user first.
     /// Filling without flattening saves incrementally and preserves the
     /// original signed bytes as a prefix.
+    /// Read-only DocMDP certification refuses changes regardless of this option.
     pub allow_invalidate_signatures: bool,
 }
 

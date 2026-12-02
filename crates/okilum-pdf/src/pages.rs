@@ -213,7 +213,7 @@ pub struct Dropped {
     /// A source had an AcroForm or XFA form. Its widgets keep their
     /// appearance on the page but are no longer fillable fields.
     pub form: bool,
-    /// The new document drops digital signatures from a source.
+    /// The new document may drop digital signatures from a source.
     pub signatures: bool,
     /// A source had embedded files.
     pub attachments: bool,
@@ -602,10 +602,10 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
-    let signatures = inspect_signatures(&bytes, None).map_err(|error| PageOpError::Open {
-        source: index,
-        error,
-    })? != SignatureStatus::Unsigned;
+    let signatures = !matches!(
+        inspect_signatures(&bytes, None),
+        Ok(SignatureStatus::Unsigned)
+    );
     let document = open_document(index, bytes)?;
     let probe_id = probe.id();
     let (structure, oc_properties) = with_engine(move |engine| {

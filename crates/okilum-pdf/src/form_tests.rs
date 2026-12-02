@@ -859,6 +859,53 @@ fn encrypted_form_fixture(
 }
 
 #[test]
+fn dangling_form_field_allows_detection_extraction_and_flattening() {
+    let mut doc = Document::load_mem(&fixture::forms(false)).unwrap();
+    let form = doc
+        .catalog()
+        .unwrap()
+        .get(b"AcroForm")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    doc.get_dictionary_mut(form)
+        .unwrap()
+        .get_mut(b"Fields")
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(Object::Reference((99999, 0)));
+    let mut original = Vec::new();
+    doc.save_to(&mut original).unwrap();
+
+    let signed = has_signatures(&original, None);
+    let extracted = extract(original.clone(), &[0], &mut OpControl::new());
+    let flattened = flatten_form(&original, None);
+    assert_eq!(signed, Ok(false));
+    let extracted = extracted.unwrap();
+    assert_eq!(extracted.page_count(), 1);
+    assert!(!extracted.dropped.signatures);
+    assert_eq!(lopdf_page_widget_count(&flattened.unwrap()), 0);
+}
+
+#[test]
+fn indeterminate_signature_status_warns_on_extraction_and_blocks_flattening() {
+    let mut doc = Document::load_mem(&fixture::forms(false)).unwrap();
+    doc.catalog_mut().unwrap().set("Perms", Object::Integer(1));
+    let mut original = Vec::new();
+    doc.save_to(&mut original).unwrap();
+
+    assert_eq!(has_signatures(&original, None), Err(OpenError::Unreadable));
+    assert!(matches!(
+        flatten_form(&original, None),
+        Err(FormError::Unreadable)
+    ));
+    let extracted = extract(original, &[0], &mut OpControl::new()).unwrap();
+    assert_eq!(extracted.page_count(), 1);
+    assert!(extracted.dropped.signatures);
+}
+
+#[test]
 fn empty_signature_field_does_not_block_flattening() {
     let mut doc = Document::load_mem(&signed_form_fixture(None)).unwrap();
     let field = doc
