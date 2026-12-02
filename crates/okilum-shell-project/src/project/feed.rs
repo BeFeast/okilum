@@ -59,6 +59,9 @@ fn activity_preview(text: &str) -> SharedString {
 
 pub struct Feed {
     parent: WeakEntity<ProjectView>,
+    /// A read-only Feed outside the Manager (dashboard thread view) fetches
+    /// attachments through its own T3 client instead of a parent ProjectView.
+    standalone: Option<Arc<okilum_t3::stream::NativeClient>>,
     assistant_label: &'static str,
     pub(super) actions: Option<Entity<super::native::actions::Actions>>,
     request_cards: HashMap<u64, Entity<super::native::actions::RequestCard>>,
@@ -110,6 +113,11 @@ impl Feed {
         feed
     }
 
+    /// Attachment access for a read-only Feed without a parent ProjectView.
+    pub fn set_standalone_client(&mut self, client: Option<Arc<okilum_t3::stream::NativeClient>>) {
+        self.standalone = client;
+    }
+
     pub(super) fn new(parent: WeakEntity<ProjectView>, cx: &mut Context<Self>) -> Self {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let scroll = cx.observe(&scroller, |this, _, cx| {
@@ -118,6 +126,7 @@ impl Feed {
         });
         Self {
             parent,
+            standalone: None,
             assistant_label: "Manager",
             actions: None,
             request_cards: HashMap::new(),

@@ -86,6 +86,39 @@ impl Actions {
             .into_any_element()
     }
 
+    /// The Manager panel composer: queue a message after the active run, or
+    /// start one, through the same retained journal as dashboard answers.
+    pub(crate) fn dashboard_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Owner::Dashboard(target) = &self.owner else {
+            return false;
+        };
+        let text = text.trim().to_owned();
+        if text.is_empty() || self.busy || !self.enabled {
+            return false;
+        }
+        let state = target.projection.lock().unwrap().action_state();
+        let mode = if state.active_run.is_some() {
+            okilum_t3::actions::DispatchMode::QueueAfterActive
+        } else {
+            okilum_t3::actions::DispatchMode::StartImmediately
+        };
+        let intent = Intent::message(text, mode);
+        if !state.allows(&intent) {
+            return false;
+        }
+        self.dashboard_send(Some(intent), None, None, window, cx);
+        true
+    }
+
+    pub(crate) fn has_display_requests(&self) -> bool {
+        !self.display_requests.is_empty()
+    }
+
     pub(super) fn dashboard_send(
         &mut self,
         intent: Option<Intent>,
@@ -106,7 +139,9 @@ impl Actions {
             .as_ref()
             .or_else(|| retry.as_ref().map(|record| &record.command.intent))
             .is_some_and(|intent| {
-                matches!(intent, Intent::Respond { .. })
+                // Respond answers a waiting item; Message is the Manager
+                // panel's composer. Nothing else is sent from the dashboard.
+                matches!(intent, Intent::Respond { .. } | Intent::Message { .. })
                     && target
                         .projection
                         .lock()

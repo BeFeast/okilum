@@ -3,8 +3,8 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, LeaveProject, NewProject, Presentation, ProjectMenu, ProjectsPicker,
-    Selected,
+    picker::PickerModel, LeaveProject, NewProject, OpenInT3, Presentation, ProjectMenu,
+    ProjectsPicker, Selected,
 };
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
@@ -1042,6 +1042,15 @@ fn ensure_switcher_picker<H: Host>(
         |this: &mut H, _, _: &LeaveProject, window, cx| {
             this.close_project_switcher(window, cx);
             this.leave_vault_project(window, cx);
+        },
+    )
+    .detach();
+    cx.subscribe_in(
+        &picker,
+        window,
+        |this: &mut H, _, _: &OpenInT3, window, cx| {
+            this.close_project_switcher(window, cx);
+            t3_picker::open_t3_project_in_desktop(this, cx);
         },
     )
     .detach();

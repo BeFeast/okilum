@@ -9,7 +9,7 @@ preferences:
 sidebar_state:
   left_mode: tree
   now_enabled: false
-region: [0, 38, 785, 710]
+region: [0, 38, 1366, 710]
 ready_text: Workspace entry
 rig:
   persistent_pointer: true
@@ -123,7 +123,7 @@ steps:
   - id: okilum-vault-blocks
     keys: [Up, Return]
     wait: 1
-    text_order: [Finish reader navigation, Linux 8120, Mac 40642, Windows 40643, Choose reader colors, Reader report, Reader plan, All notes]
+    text_order: [Finish reader navigation, Linux 8120, Mac 40642, Windows 40643, Choose reader colors, Reader report, Reader plan, All project notes]
     text_absent: Archive only
   - id: waiting-updates-in-place
     vault_replace:
@@ -146,10 +146,10 @@ steps:
   - id: toroid-vault-blocks
     keys: [Down, Return]
     wait: 1
-    text_order: [Finish recording transport, Linux 623, Confirm playback, Approval needed, Review transport proposal, Running now, Build pending, Playback plan, All notes]
+    text_order: [Finish recording transport, Linux 623, Confirm playback, Build pending, Approval needed, Review transport proposal, Playback plan, All project notes]
     text_absent: Unready draft
   - id: all-notes-opens-files
-    click: [287, 683]
+    click: [768, 531]
     wait: 1
     region: [0, 110, 245, 620]
     text_order: [toroid, ops]

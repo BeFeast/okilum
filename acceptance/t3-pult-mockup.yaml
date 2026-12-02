@@ -1,0 +1,180 @@
+# The approved 01.12 mockups (#3393, variant A «Пульт»), rebuilt with the
+# same synthetic data: the title-bar picker grouped and by activity, then the
+# Okilum dashboard with its four blocks and the Manager on the right.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 0, 1366, 768]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: state/dev/okilum/@index.md
+    kind: text
+    text: |
+      # Okilum
+      ## Stage goal
+      Projects and Sync in daily use.
+  - path: state/dev/okilum/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [pump] PR #3360: second writer-authority pass, r1 FIX FIRST (#3272)
+      - [pump] Windows Sync restage when the publisher changes (#3317)
+      ## Closed
+      - Archive only.
+  - path: log/dev/okilum/daily/2026-12-01.md
+    kind: text
+    text: |
+      # Okilum — 01.12 (daily)
+      ## Beta
+      - **Linux 8120**, current.
+      - **Mac 40642**, current.
+      - **Windows 40643**, current.
+  - path: log/dev/okilum/specs/Brief Feed A2 in Now.md
+    kind: text
+    text: '# Brief: Feed A2 in Now'
+  - path: state/dev/okilum/design/PDF tool design.md
+    kind: text
+    text: '# PDF tool design'
+  - path: state/health/@index.md
+    kind: text
+    text: '# Health'
+  - path: '@views/out/now.json'
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-12-01T08:00:00Z",
+        "groups": [{
+          "id": "available",
+          "items": [
+            {"id":"conflicts","group":"available","subgroup":"review","kind":"note","title":"Linux 8120: first-Sync conflict copies on slash keys","area":"dev","project":"okilum","source_path":"log/dev/okilum/specs/Brief Feed A2 in Now.md","overdue":false}
+          ]
+        }]
+      }
+mtime:
+  state/dev/okilum/design/PDF tool design.md: 1
+  log/dev/okilum/specs/Brief Feed A2 in Now.md: 2
+  log/dev/okilum/daily/2026-12-01.md: 3
+t3_projects:
+  projects:
+    - id: brain
+      title: Brain
+      workspaceRoot: '{vault}'
+      pinnedAt: '2026-01-01T00:00:00Z'
+      projectIcon: {kind: lucide, name: brain, color: blue}
+    - id: health
+      title: Brain · Health
+      workspaceRoot: '{vault}/state/health'
+      pinnedAt: '2026-01-01T00:00:01Z'
+      projectIcon: {kind: lucide, name: heart-pulse, color: blue}
+    - id: okilum
+      title: Okilum
+      workspaceRoot: /fixture/okilum
+      trackedFolders: [{path: '{vault}/state/dev/okilum'}]
+      pinnedAt: '2026-01-01T00:00:02Z'
+      repositoryIdentity: {displayName: BeFeast/okilum, webUrl: 'https://example.com/BeFeast/okilum'}
+    - id: player
+      title: OK Player
+      workspaceRoot: /fixture/ok-player
+      repositoryIdentity: {displayName: BeFeast/ok-player}
+    - id: scribe
+      title: Scribe
+      workspaceRoot: /fixture/scribe
+      repositoryIdentity: {displayName: BeFeast/scribe-service}
+  threads:
+    - {id: health-ask, projectId: health, title: Ear drops, status: waiting, hasPendingUserInput: true}
+    - {id: player-ci, projectId: player, title: Player CI, status: failed}
+    - id: manager
+      projectId: okilum
+      title: Okilum manager
+      status: waiting
+      hasPendingUserInput: true
+      modelSelection: {instanceId: claude, model: Opus}
+      createdAt: '{now}'
+      pullRequests:
+        - {number: 3385, url: 'https://example.com/BeFeast/okilum/pulls/3385', snapshot: {state: merged}}
+        - {number: 3387, url: 'https://example.com/BeFeast/okilum/pulls/3387', snapshot: {state: merged}}
+    - id: shard
+      projectId: okilum
+      lineage: {parentThreadId: manager}
+      title: '#3391 → #3390: land CI shard, then PR #3392'
+      status: running
+      modelSelection: {instanceId: codex, model: Codex}
+      createdAt: '{now}'
+      pullRequests:
+        - {number: 3392, url: 'https://example.com/BeFeast/okilum/pulls/3392', snapshot: {state: open, checksState: failing}}
+    - id: collisions
+      projectId: okilum
+      lineage: {parentThreadId: manager}
+      title: '#3386 first-Sync collisions'
+      status: completed
+      settledOverride: settled
+      settledAt: '{now}'
+      pullRequests:
+        - {number: 3387, url: 'https://example.com/BeFeast/okilum/pulls/3387', snapshot: {state: merged}}
+    - id: copies
+      projectId: okilum
+      lineage: {parentThreadId: manager}
+      title: '#3383 first-Sync conflict copies'
+      status: completed
+      settledOverride: settled
+      settledAt: '{now}'
+      pullRequests:
+        - {number: 3384, url: 'https://example.com/BeFeast/okilum/pulls/3384', snapshot: {state: merged}}
+    - {id: red, projectId: okilum, lineage: {parentThreadId: manager}, title: '#3389 main red shell-full', status: completed, settledOverride: settled, settledAt: '{now}'}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: okilum, title: Okilum manager}
+      runs: [{id: run, status: completed}]
+      attempts: []
+      turnItems:
+        - &said {id: said, runId: run, status: completed, threadId: manager, ordinal: 1, type: assistant_message, text: 'Landing #3392 after the CI shard. #3385 and #3387 merged, Linux 8120 is on your machine.'}
+      visibleTurnItems:
+        - {sourceThreadId: manager, sourceItemId: said, visibility: local, item: *said}
+    collisions:
+      thread: {id: collisions, projectId: okilum, title: '#3386 first-Sync collisions'}
+      runs: [{id: crun, status: completed, ordinal: 1, startedAt: '2026-12-01T10:00:00Z', completedAt: '2026-12-01T10:03:09Z'}]
+      attempts: []
+      turnItems:
+        - &ask {id: ask, runId: crun, status: completed, threadId: collisions, ordinal: 1, type: user_message, text: 'Fix the first-Sync collisions.'}
+        - &cmd1 {id: cmd1, runId: crun, status: completed, threadId: collisions, ordinal: 2, type: command_execution, command: 'cargo test -p okilum-sync', aggregatedOutput: ok}
+        - &cmd2 {id: cmd2, runId: crun, status: completed, threadId: collisions, ordinal: 3, type: command_execution, command: 'git push', aggregatedOutput: ok}
+        - &fixed {id: fixed, runId: crun, status: completed, threadId: collisions, ordinal: 4, type: assistant_message, text: 'Collisions fixed in PR 3387.'}
+      visibleTurnItems:
+        - {sourceThreadId: collisions, sourceItemId: ask, visibility: local, item: *ask}
+        - {sourceThreadId: collisions, sourceItemId: cmd1, visibility: local, item: *cmd1}
+        - {sourceThreadId: collisions, sourceItemId: cmd2, visibility: local, item: *cmd2}
+        - {sourceThreadId: collisions, sourceItemId: fixed, visibility: local, item: *fixed}
+steps:
+  - id: picker-groups
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [Brain, Okilum, Scribe]
+  - id: dashboard
+    type: Okilum
+    keys_after_type: [Return]
+    wait: 2
+    text_order: [Okilum, Projects and Sync in daily use]
+  - id: picker-popover
+    click: [100, 21]
+    wait: 1
+    text_order: [Brain, Okilum, Scribe]
+  - id: close-popover
+    keys: [Escape]
+    wait: 1
+    text: DONE TODAY
+  - id: thread-view
+    click: [150, 516]
+    wait: 2
+    text_order: [Dashboard, '#3386 first-Sync collisions', Fix the first-Sync collisions, Worked, Collisions fixed in PR 3387]
+    text_absent: cargo test

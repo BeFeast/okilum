@@ -8,7 +8,7 @@ const COPIED_FOR: Duration = Duration::from_millis(1200);
 impl Feed {
     /// Called with the synchronized projection's unsettled run identities.
     /// A completed commentary item is not a final response while its run works.
-    pub(in crate::project) fn set_copy_active_runs(
+    pub(crate) fn set_copy_active_runs(
         &mut self,
         runs: impl IntoIterator<Item = String>,
         cx: &mut Context<Self>,

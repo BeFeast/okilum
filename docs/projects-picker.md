@@ -7,10 +7,15 @@ directory belongs to the window's vault and uses the app's T3 connection.
 - **Pinned** contains projects pinned in T3.
 - **Brain** contains the other projects whose workspace root is inside the open vault.
 - **Code** contains the remaining projects. Archived and deleted projects are excluded.
-- **Recent** shows up to five successfully opened projects from this vault's history.
+- **Groups / By activity** (#3428): the second order lists projects with
+  failed, waiting or running threads first («Something happening»), the rest
+  under «Quiet». Every project is listed once; there is no Recent section in
+  the T3 picker (the title bar keeps its own Recent menu).
 
-The row shows T3's title and icon, the repository display name and the vault
-folder. Brain projects use their workspace root in the vault. Code projects use
+The row (two lines, 01.12 mockup) shows T3's icon and title, under it the
+repository display name and the vault folder, and at the right edge the live
+status: a dot with «running», «waiting for you» or «failed» and the count when
+above one. The switcher's foot offers «Open in T3 ↗» for the active project. Brain projects use their workspace root in the vault. Code projects use
 the first tracked folder available in the vault. A project with no folder shows **без vault**
 and opens by its T3 project ID. Opening it creates no folder. Search matches
 the title, repository, vault path and group. Search reveals matching rows
@@ -59,3 +64,24 @@ refreshes those lists while Projects, the project switcher, the command palette
 or a linked dashboard is visible. Selecting a linked project opens its T3
 dashboard. Files and vault blocks appear when the tracked folder exists in the
 open vault.
+
+## Dashboard layout (#3428)
+
+The dashboard follows the approved 01.12 mockup (variant A): the header with
+the project's pill links (repository ↗, vault folder → Files, Open in T3 ↗),
+the stage goal as one muted line, beta builds as chips with a «daily ↗» chip,
+then four cards in a 2×2 grid: Waiting for you, Running now, Done today, Notes.
+Empty cards show «—». The Manager thread is listed under Running now and
+answered in the Manager panel, which has a «Write to manager…» composer; it
+sends through the same retained journal as dashboard answers.
+
+«Open in T3» opens the T3 desktop app with `t3code://threads/<env>/<thread>`
+(the Manager, else the newest top-level thread). The web page is only the
+fallback where no desktop handler is registered.
+
+A thread opened from the dashboard is one centered reading column. Tool
+calls, checkpoints and subagents fold into one «Worked for …» line per run,
+as in the Manager panel. Images in messages load inline through the
+dashboard's own T3 client; Open and Save… work there too.
+
+`scripts/verify t3-pult-mockup` rebuilds the mockup with its own data.

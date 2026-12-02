@@ -23,6 +23,10 @@ pub(super) struct Chat {
     client: Option<Arc<NativeClient>>,
     projection: Arc<Mutex<Projection>>,
     reply: Option<(Entity<Actions>, Subscription)>,
+    /// The Manager panel's composer and the actions it sends through.
+    composer: Option<(Entity<Actions>, Subscription)>,
+    input: Option<Entity<gpui_component::input::InputState>>,
+    input_subscription: Option<Subscription>,
     loading: bool,
     history_busy: bool,
     error: Option<String>,
@@ -58,12 +62,19 @@ impl Chat {
             thread_id: thread.id,
             title: thread.title,
             manager,
-            feed: cx.new(|cx| Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx)),
+            feed: cx.new(|cx| {
+                let mut feed = Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx);
+                feed.set_standalone_client(directory.client.clone());
+                feed
+            }),
             on_back,
             on_link_error,
             origin: directory.origin.clone(),
             client: directory.client.clone(),
             reply: None,
+            composer: None,
+            input: None,
+            input_subscription: None,
             loading: false,
             history_busy: false,
             error: None,
@@ -90,6 +101,102 @@ impl Chat {
         let actions = cx.new(|cx| Actions::dashboard(target, self.thread_id.clone(), cx));
         let observation = cx.observe(&actions, |_, _, cx| cx.notify());
         self.reply = Some((actions, observation));
+    }
+
+    /// «Write to manager…» under the Manager's conversation (01.12 mockup).
+    pub(super) fn enable_composer(&mut self, state: &Path, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone().filter(|client| client.can_operate()) else {
+            return;
+        };
+        let Ok(environment) = okilum_t3::Environment::new("dashboard", &client.origin()) else {
+            return;
+        };
+        let target = DashboardTarget {
+            client,
+            journal: okilum_t3::actions::Journal::new(state, &environment, &self.thread_id),
+            projection: self.projection.clone(),
+        };
+        let actions = cx.new(|cx| Actions::dashboard(target, self.thread_id.clone(), cx));
+        let observation = cx.observe(&actions, |_, _, cx| cx.notify());
+        self.composer = Some((actions, observation));
+    }
+
+    fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((actions, _)), Some(input)) = (&self.composer, &self.input) else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        let sent = actions.update(cx, |actions, cx| {
+            actions.dashboard_message(text, window, cx)
+        });
+        if sent {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    fn render_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (actions, _) = self.composer.as_ref()?;
+        let actions = actions.clone();
+        let input = self
+            .input
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    gpui_component::input::InputState::new(window, cx)
+                        .placeholder("Write to manager…")
+                })
+            })
+            .clone();
+        if self.input_subscription.is_none() {
+            self.input_subscription = Some(cx.subscribe_in(
+                &input,
+                window,
+                |chat, _, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                        chat.send_composer(window, cx);
+                    }
+                },
+            ));
+        }
+        let ready = !self.loading && self.error.is_none();
+        let requests = actions.read(cx).has_display_requests();
+        Some(
+            v_flex()
+                .px_3()
+                .pb_3()
+                .pt_2()
+                .gap_2()
+                .when(requests, |view| {
+                    view.child(actions.update(cx, |actions, cx| {
+                        actions.render_dashboard(ready, window, cx)
+                    }))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(gpui_component::input::Input::new(&input).appearance(true)),
+                        )
+                        .child(
+                            Button::new("t3-manager-send")
+                                .small()
+                                .icon(IconName::ArrowUp)
+                                .tooltip("Send to manager")
+                                .disabled(!ready)
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.send_composer(window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -141,12 +248,37 @@ impl Chat {
     }
 
     fn publish(&mut self, cx: &mut Context<Self>) {
-        let changes = self.projection.lock().unwrap().take_changes();
+        let (mut changes, runs) = {
+            let mut projection = self.projection.lock().unwrap();
+            let changes = projection.take_changes();
+            let runs = projection.timeline_runs().cloned().collect::<Vec<_>>();
+            (changes, runs)
+        };
+        // Tool calls, checkpoints and subagents fold into one «Worked for …»
+        // line per run, exactly as in the Manager panel.
+        let timeline = changes.actions.is_some();
+        if let Some(state) = changes.actions.take() {
+            let unsettled = runs
+                .iter()
+                .filter(|run| {
+                    !matches!(
+                        run["status"].as_str(),
+                        Some("completed" | "interrupted" | "failed" | "cancelled" | "rolled_back")
+                    )
+                })
+                .filter_map(|run| run["id"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            let thread = self.thread_id.clone();
+            self.feed.update(cx, |feed, cx| {
+                feed.set_timeline_runs(&thread, &runs, state.active_run.clone(), cx);
+                feed.set_copy_active_runs(unsettled, cx);
+            });
+        }
         if let Some(metadata) = &changes.metadata {
             self.loading = false;
             self.title.clone_from(&metadata.title);
         }
-        if changes.changed() {
+        if changes.changed() || timeline {
             if self.reply.is_none() {
                 self.feed
                     .update(cx, |feed, cx| feed.apply_native(changes, &[], cx));
@@ -212,9 +344,14 @@ impl Render for Chat {
                 }))
                 .into_any_element();
         }
+        let composer = self.render_composer(window, cx);
+        // A thread opened from the dashboard reads as one centered column;
+        // the Manager panel keeps its full width.
+        let column = (!self.manager).then_some(px(820.));
         v_flex()
             .size_full()
             .min_h_0()
+            .when_some(column, |view, width| view.w_full().max_w(width).mx_auto())
             .child(
                 h_flex()
                     .px_4()
@@ -299,6 +436,7 @@ impl Render for Chat {
                 )
             })
             .child(div().flex_1().min_h_0().child(self.feed.clone()))
+            .children(composer)
             .into_any_element()
     }
 }

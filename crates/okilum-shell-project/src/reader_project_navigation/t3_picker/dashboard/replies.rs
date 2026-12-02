@@ -40,16 +40,19 @@ pub(super) fn waiting_row<H: Host>(
     v_flex()
         .child(
             h_flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(t3_thread_row::<H>(thread, false, false, now, cx)),
-                )
+                .items_start()
+                .gap_2()
+                .child(div().pt(px(6.)).child(pill("decide", Tone::Warning, cx)))
+                .child(div().flex_1().min_w_0().child(t3_thread_row::<H>(
+                    thread,
+                    RowKind::Waiting,
+                    now,
+                    cx,
+                )))
                 .when(inline, |row| {
                     row.child(
                         Button::new(SharedString::from(format!("t3-reply-{id}")))
-                            .ghost()
+                            .outline()
                             .small()
                             .label(if composer.is_some() {
                                 "Close reply"
@@ -64,7 +67,7 @@ pub(super) fn waiting_row<H: Host>(
                 .when_some(identity.filter(|_| !inline), |row, identity| {
                     row.child(
                         Button::new(SharedString::from(format!("t3-reply-open-{link_id}")))
-                            .ghost()
+                            .outline()
                             .small()
                             .label("Open in T3")
                             .on_click(cx.listener(move |host: &mut H, _, _, cx| {
@@ -132,29 +135,80 @@ fn toggle<H: Host>(host: &mut H, id: &str, cx: &mut Context<H>) {
     cx.notify();
 }
 
+/// An open item of `ops/oleg-questions.md`: «[source] text (#123)» shows as
+/// the text with «source · #123» under it.
+fn question_parts(title: &str) -> (String, Vec<String>) {
+    let mut text = title.trim();
+    let mut meta = Vec::new();
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((source, rest)) = rest.split_once(']') {
+            if !source.trim().is_empty() {
+                meta.push(source.trim().to_owned());
+            }
+            text = rest.trim_start();
+        }
+    }
+    if let Some(open) = text.rfind(" (#") {
+        let issue = &text[open + 2..];
+        if issue.ends_with(')')
+            && issue[1..issue.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        {
+            meta.push(issue[..issue.len() - 1].to_owned());
+            text = &text[..open];
+        }
+    }
+    (text.to_owned(), meta)
+}
+
 pub(super) fn question_row<H: Host>(
     index: usize,
     title: &str,
-    path: &str,
+    _path: &str,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let question = title.to_owned();
-    h_flex()
-        .child(div().flex_1().min_w_0().child(t3_dashboard_note_row::<H>(
-            format!("t3-question-{index}"),
-            title,
-            path,
-            cx,
-        )))
-        .child(
-            Button::new(SharedString::from(format!("t3-question-reply-{index}")))
-                .ghost()
-                .small()
-                .label("Reply")
-                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-                    draft_question(host, &question, window, cx)
-                })),
-        )
+    let (text, meta) = question_parts(title);
+    item_row(
+        Some(pill("decide", Tone::Warning, cx)),
+        text,
+        Some(meta.join(" · ")),
+        cx,
+    )
+    .child(
+        Button::new(SharedString::from(format!("t3-question-reply-{index}")))
+            .outline()
+            .small()
+            .label("Reply")
+            .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                draft_question(host, &question, window, cx)
+            })),
+    )
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::question_parts;
+
+    #[test]
+    fn source_and_issue_move_to_the_meta_line() {
+        assert_eq!(
+            question_parts("[pump] Windows Sync restage (#3317)"),
+            (
+                "Windows Sync restage".into(),
+                vec!["pump".into(), "#3317".into()]
+            )
+        );
+        assert_eq!(
+            question_parts("Plain question"),
+            ("Plain question".into(), vec![])
+        );
+        assert_eq!(
+            question_parts("Keep (#notes) as text"),
+            ("Keep (#notes) as text".into(), vec![])
+        );
+    }
 }
 
 fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx: &mut Context<H>) {
