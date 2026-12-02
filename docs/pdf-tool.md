@@ -433,35 +433,62 @@ implementation:
   collision suffix path. A write after the supplied path stops naming the
   pinned folder is refused.
 
-## AcroForm inspection, filling and flattening (S5, #3375)
+## AcroForm inspection, filling and flattening (S5, #3375, #3413)
 
 Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
 `flatten_form`, `fill_form_to_file`, `flatten_form_to_file`, `FormField`,
 `FormFieldKind`, `FormValue`, `FormFillOptions`, `FormError`,
-`UnsupportedFormFeature`, `FormWriteError`):
+`UnsupportedFormFeature`, `FormWriteError`) and the shared signature detector
+`okilum_pdf::has_signatures`:
 
-- **Zeroized open and XFA rejection:** documents open on the single PDFium
-  engine thread via `Engine::load_raw_document` (`FPDF_LoadMemDocument64`).
-  `FPDF_GetFormType` rejects full and foreground XFA forms with
-  `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before any edit or
-  disk write.
-- **Listing fields:** walks widget annotations across all pages inside a
-  PDFium form-fill environment, grouping multi-widget radio groups under their
-  qualified name and reporting kind, value, options, read-only, multiline,
-  multi-select and page indices. For radio widgets without `/AP` (e.g.
+- **Shared signature detection:** `okilum_pdf::has_signatures(bytes, password)`
+  combines `FPDF_GetSignatureCount` with a structural `lopdf` scan for
+  `/Type /Sig`, `/Type /DocTimeStamp`, `/ByteRange`+`/Contents` dictionaries,
+  and catalog `/Perms` entries. S3 (`Dropped::signatures`), S3b, S5, and S8
+  share this signal.
+- **Signed PDFs in S5:** filling a signed PDF without flattening saves
+  incrementally (`FPDF_INCREMENTAL`), preserving the original signed bytes as a
+  prefix. Flattening a signed PDF returns `FormError::SignedDocument` unless
+  `FormFillOptions::allow_invalidate_signatures` is explicitly enabled; the
+  signed source file is always left untouched.
+- **Zeroized open, XFA, and security-handler rejection:** documents open on the
+  single PDFium engine thread via `Engine::load_raw_document`
+  (`FPDF_LoadMemDocument64`). `FPDF_GetFormType` rejects full and foreground
+  XFA forms with `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before
+  any edit or disk write, and unsupported security handlers
+  (`OpenError::Unsupported`) map to
+  `FormError::Unsupported(UnsupportedFormFeature::SecurityHandler)` instead of
+  `FormError::Engine`.
+- **Listing fields & `/Opt` contract:** walks widget annotations across all
+  pages inside a PDFium form-fill environment, grouping multi-widget radio
+  groups under their qualified name and reporting kind, value, options,
+  read-only, multiline, multi-select and page indices. For `Combo` and `List`
+  fields, `FormField::options` and `FormValue` always use **display labels**
+  (`FPDFAnnot_GetOptionLabel`); when `/Opt` defines `[export_value display_label]`
+  pairs, PDFium writes the export value to `/V` while `list_form_fields`
+  reports the display label. For radio widgets without `/AP` (e.g.
   `/NeedAppearances true`), falls back to `/AS` so the active state is still
   reported.
-- **Filling with appearance regeneration:** drives PDFium's interactive form
-  APIs (`FORM_SetFocusedAnnot`, `FORM_SelectAllText`, `FORM_ReplaceSelection`,
-  `FORM_SetIndexSelected` for combo/list boxes, widget click + Space fallback
-  for checkboxes/radios, and `FORM_ForceToKillFocus`) so both `/V` and `/AP /N`
-  are updated and independent readers (`lopdf` and `hayro`) observe the new
-  values. Note that PDFium normalizes line breaks in multiline text fields to
-  `\r\n`.
-- **Flattening:** closes the form-fill environment and runs
-  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, removing widget
-  annotations while preserving the rendered field appearances in static page
-  content.
+- **Empty fill requests:** calling `fill_form` or `fill_form_to_file` with an
+  empty value map and `flatten: false` returns `FormError::EmptyFillRequest`
+  without publishing an unchanged copy.
+- **Filling with appearance regeneration and in-memory readback:** drives
+  PDFium's interactive form APIs (`FORM_SetFocusedAnnot`,
+  `FORM_SelectAllText`, `FORM_ReplaceSelection`, `FORM_SetIndexSelected` for
+  combo/list boxes, widget click + Space fallback for checkboxes/radios, and
+  `FORM_ForceToKillFocus`) so both `/V` and `/AP /N` are updated and
+  independent readers (`lopdf` and `hayro`) observe the new values. Immediately
+  after applying values, reads back every modified field in memory and returns
+  `FormError::ValueMismatch` (identifying the field) if PDFium truncated or
+  altered the value (for example `/MaxLen` or comb fields). Multi-select list
+  readback verifies selections as sets, independent of input order. Note that
+  PDFium normalizes line breaks in multiline text fields to `\r\n`.
+- **Flattening with metadata cleanup:** closes the form-fill environment, runs
+  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, and strips stale
+  `/AcroForm` (`/Fields` and `/NeedAppearances`) via `lopdf` (re-encrypting
+  with the original `EncryptionState` when the source was encrypted), removing
+  widget annotations and form metadata while preserving rendered field
+  appearances in static page content.
 - **Safe create-only output:** `fill_form_to_file` and `flatten_form_to_file`
   run all validation and PDFium operations in memory first (writing nothing on
   error) and publish exclusively through `output::write_output` with
@@ -480,3 +507,17 @@ lopdf checks the staged trailer for encryption.
 If the encrypted PDF opens with an empty user password, lopdf also checks
 the supplied owner credential before PDFium saves anything. An absent or
 rejected credential produces no output.
+
+## Reader PDF actions (S10, #3380)
+
+The reader header's PDF tools menu and the page context menu expose image
+extraction, unlocking, rotation and page extraction. Copy image uses the
+right-click position on the page. Encrypted PDFs must first be saved as an
+unlocked copy before rotating, extracting pages or merging. The Tree's merge
+dialog lists the files in page order and identifies where it will save the copy.
+
+Reader exports use the vault's writer admission and the S2 verified writer.
+PDF copies stay next to the source, with a numbered suffix on collision.
+Image extraction creates a new sibling folder and reports skipped images.
+The PDFium engine runs waiting viewer renders before queued tool work at
+request boundaries.

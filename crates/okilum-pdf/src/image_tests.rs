@@ -240,3 +240,19 @@ fn jpeg_frame_reads_the_sof_header() {
     assert_eq!(jpeg_frame(b"\x89PNG\r\n"), None);
     assert_eq!(jpeg_frame(&rgb[..20]), None, "truncated before the frame");
 }
+
+#[test]
+fn copy_targets_the_image_at_display_coordinates() {
+    let document = PdfDocument::open(fixture::images(), None).unwrap();
+    let hit = |x: f32, y: f32| document.image_at(0, x / 612., (792. - y) / 792.).unwrap();
+    let jpeg = hit(108., 636.).unwrap();
+    assert_eq!(jpeg.bytes, fixture_stream(b"DCTDecode", b"DeviceRGB"));
+    // Form matrix and its child image matrix must both be applied.
+    let nested = hit(324., 516.).unwrap();
+    assert!(close(
+        centre(&nested)[..3].try_into().unwrap(),
+        [255, 128, 0],
+        16
+    ));
+    assert!(hit(270., 516.).is_none(), "space between images");
+}

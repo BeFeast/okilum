@@ -1936,3 +1936,107 @@ fn catalog_entries_and_inert_links_not_kept_are_reported() {
     let kept = extract(inert_link(), &[0], &mut none()).unwrap();
     assert_eq!(kept.dropped.inert_links, 0);
 }
+
+/// A single layer-free page carrying two distinct text lines and an optional
+/// initial `/Rotate` value (placed on the page itself, or inherited from `/Pages`).
+fn two_line_pdf(line1: &str, line2: &str, initial_rotate: u16, inherited: bool) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let font = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let content = format!(
+        "BT /F1 18 Tf 72 700 Td {} Tj ET\nBT /F1 18 Tf 72 640 Td {} Tj ET\n",
+        fixture::text_string(line1),
+        fixture::text_string(line2),
+    );
+    let stream = w.stream("", content.as_bytes());
+    let (pages_rotate, page_rotate) = match (initial_rotate, inherited) {
+        (0, _) => (String::new(), String::new()),
+        (deg, true) => (format!(" /Rotate {deg}"), String::new()),
+        (deg, false) => (String::new(), format!(" /Rotate {deg}")),
+    };
+    let page = w.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 612 792]{page_rotate} \
+         /Resources << /Font << /F1 {font} 0 R >> >> /Contents {stream} 0 R >>"
+    ));
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1{pages_rotate} >>"),
+    );
+    w.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    w.finish(catalog)
+}
+
+#[test]
+fn rotating_multi_line_page_passes_publish_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    for (initial_rotate, inherited) in [(0u16, false), (90, false), (90, true)] {
+        let source = two_line_pdf(
+            "First line of text",
+            "Second line of text",
+            initial_rotate,
+            inherited,
+        );
+        let source_path = dir
+            .path()
+            .join(format!("source-{initial_rotate}-{inherited}.pdf"));
+        std::fs::write(&source_path, &source).unwrap();
+        for (label, rotation) in [
+            ("cw90", Rotation::Clockwise90),
+            ("180", Rotation::Rotate180),
+            ("ccw90", Rotation::CounterClockwise90),
+        ] {
+            let turned = rotate(source.clone(), &[0], rotation, &mut none()).unwrap();
+            let published = turned
+                .write(
+                    &source_path,
+                    &format!("rot-{initial_rotate}-{inherited}-{label}.pdf"),
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "initial_rotate={initial_rotate}, inherited={inherited}, {label}: publish failed: {e}"
+                    )
+                });
+            let reopened =
+                PdfDocument::open(std::fs::read(&published.path).unwrap(), None).unwrap();
+            assert_eq!(
+                reopened.page_rotation(0),
+                Some(rotation.apply(initial_rotate))
+            );
+            verify_pages(&reopened, &turned.pages).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rotated_multi_line_page_with_changed_text_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = two_line_pdf("First line of text", "Second line of text", 0, false);
+    let altered = two_line_pdf("First line of text", "Changed line text!", 0, false);
+    let swapped = two_line_pdf("Second line of text", "First line of text", 0, false);
+    let source_path = dir.path().join("source.pdf");
+    std::fs::write(&source_path, &source).unwrap();
+    for (label, rotation) in [
+        ("cw90", Rotation::Clockwise90),
+        ("180", Rotation::Rotate180),
+        ("ccw90", Rotation::CounterClockwise90),
+    ] {
+        let expected = rotate(source.clone(), &[0], rotation, &mut none()).unwrap();
+        for (kind, variant) in [("altered", &altered), ("swapped", &swapped)] {
+            let tampered = rotate(variant.clone(), &[0], rotation, &mut none()).unwrap();
+            let target = OutputTarget::NextTo(format!("tampered-{kind}-{label}.pdf"));
+            let error = write_output(
+                &source_path,
+                &target,
+                None,
+                &tampered.bytes,
+                expected.output_check(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, OutputError::VerificationFailed(reason) if reason.contains("page 1 text differs")),
+                "{kind}/{label}: expected text mismatch error, got {error}"
+            );
+        }
+    }
+}

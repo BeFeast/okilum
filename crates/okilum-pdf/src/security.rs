@@ -54,9 +54,33 @@ pub fn save_unlocked_copy(
     bytes: &[u8],
     password: Option<&SecretString>,
 ) -> Result<PublishedOutput, UnlockError> {
-    let source = open_for_unlock(bytes, password)?;
     let target =
         OutputTarget::tagged_next_to(source_path, "unlocked").map_err(UnlockError::Output)?;
+    save_unlocked_to(source_path, &target, bytes, password)
+}
+
+/// Publish at the confirmed new filename with the same readback verification.
+pub fn save_unlocked_copy_at(
+    source_path: &Path,
+    filename: &str,
+    bytes: &[u8],
+    password: Option<&SecretString>,
+) -> Result<PublishedOutput, UnlockError> {
+    save_unlocked_to(
+        source_path,
+        &OutputTarget::ExactNextTo(filename.to_owned()),
+        bytes,
+        password,
+    )
+}
+
+fn save_unlocked_to(
+    source_path: &Path,
+    target: &OutputTarget,
+    bytes: &[u8],
+    password: Option<&SecretString>,
+) -> Result<PublishedOutput, UnlockError> {
+    let source = open_for_unlock(bytes, password)?;
     let original_ink = (0..source.sizes().len())
         .map(|index| verification_ink(&source, index))
         .collect::<Result<Vec<_>, _>>()
@@ -85,7 +109,7 @@ pub fn save_unlocked_copy(
             }
             Ok(())
         });
-    write_output(source_path, &target, None, &proposed, check).map_err(UnlockError::Output)
+    write_output(source_path, target, None, &proposed, check).map_err(UnlockError::Output)
 }
 
 fn open_for_unlock(

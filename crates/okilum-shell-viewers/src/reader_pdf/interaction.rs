@@ -31,15 +31,22 @@ impl PdfViewer {
         } else {
             cx.theme().border
         };
+        let saving = self.save_password_prompt.is_some();
+        let prompt = if let Some(copy) = &self.save_password_prompt {
+            format!(
+                "Enter the owner password to save a copy without encryption to {}",
+                copy.destination.display()
+            )
+        } else if self.owner_prompt {
+            "Enter the owner password to remove restrictions.".to_owned()
+        } else {
+            "This PDF is password-protected.".to_owned()
+        };
         v_flex()
             .id("pdf-password-prompt")
             .p_6()
             .gap_3()
-            .child(if self.owner_prompt {
-                "Enter the owner password to remove restrictions."
-            } else {
-                "This PDF is password-protected."
-            })
+            .child(prompt)
             .when(wrong, |pane| pane.child("Incorrect password"))
             .child(
                 div()
@@ -58,11 +65,11 @@ impl PdfViewer {
                     .on_click(
                         cx.listener(|this, _, window, cx| window.focus(&this.password_focus, cx)),
                     )
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let shortcut =
                             event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                         match (event.keystroke.key.as_str(), shortcut) {
-                            ("enter", false) => this.unlock(cx),
+                            ("enter", false) => this.unlock(window, cx),
                             ("backspace", false) => this.password_entry.backspace(),
                             ("a", true) => this.password_entry.select_all(),
                             ("v", true) => {
@@ -96,8 +103,12 @@ impl PdfViewer {
                     .child(
                         Button::new("pdf-unlock")
                             .primary()
-                            .label("Unlock")
-                            .on_click(cx.listener(|this, _, _, cx| this.unlock(cx))),
+                            .label(if saving {
+                                "Save unlocked copy"
+                            } else {
+                                "Unlock"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| this.unlock(window, cx))),
                     )
                     .child(
                         Button::new("pdf-default-app")
@@ -108,12 +119,17 @@ impl PdfViewer {
                                 }
                             })),
                     )
-                    .when(self.owner_prompt, |row| {
+                    .when(self.owner_prompt || saving, |row| {
                         row.child(Button::new("pdf-cancel-owner").label("Cancel").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.owner_prompt = false;
+                            cx.listener(|this, _, window, cx| {
                                 this.password_entry.clear();
-                                this.open(cx);
+                                if this.save_password_prompt.take().is_some() {
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                } else {
+                                    this.owner_prompt = false;
+                                    this.open(cx);
+                                }
                             }),
                         ))
                     }),
@@ -121,8 +137,15 @@ impl PdfViewer {
             .into_any_element()
     }
 
-    fn unlock(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.state, State::Locked { .. }) {
+    fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_password_prompt.is_some() {
+            if !self.password_entry.is_empty() {
+                let copy = self.save_password_prompt.take().unwrap();
+                let password = self.password_entry.submit();
+                window.focus(&self.focus, cx);
+                self.save_unlocked(copy, password, window, cx);
+            }
+        } else if matches!(self.state, State::Locked { .. }) {
             self.password = Some(self.password_entry.submit());
             self.open(cx);
         }
@@ -304,10 +327,11 @@ impl PdfViewer {
                     );
             }
         }
-        row.into_any_element()
+        row.when(self.tool_running, |row| row.child("Working…"))
+            .into_any_element()
     }
 
-    fn copy_allowed(&self) -> bool {
+    pub(super) fn copy_allowed(&self) -> bool {
         self.encryption.is_none_or(|info| info.permissions.copy)
     }
 
@@ -330,7 +354,12 @@ impl PdfViewer {
         }
     }
 
-    pub(super) fn decorate_page(&self, ix: usize, page: Div, viewer: WeakEntity<Self>) -> Div {
+    pub(super) fn decorate_page(
+        &self,
+        ix: usize,
+        page: Div,
+        viewer: WeakEntity<Self>,
+    ) -> AnyElement {
         let selection = self.selection.filter(|(page, _, _)| *page == ix);
         let glyphs = self.glyphs.get(&ix).cloned();
         let first = self.matches.partition_point(|hit| hit.page < ix);
@@ -342,9 +371,12 @@ impl PdfViewer {
             .collect();
         let current = self.active_match;
         let hit_glyphs = glyphs.clone();
-        page.relative().child(
+        let page_bounds = Rc::new(Cell::new(Bounds::default()));
+        let measured = page_bounds.clone();
+        let menu_viewer = viewer.clone();
+        let decorated = page.relative().child(
             canvas(
-                |_, _, _| (),
+                move |bounds, _, _| measured.set(bounds),
                 move |bounds, _, window, _| {
                     let clip = window.content_mask().bounds;
                     if let Some(hit_glyphs) = hit_glyphs.clone() {
@@ -430,7 +462,20 @@ impl PdfViewer {
             .top_0()
             .left_0()
             .size_full(),
-        )
+        );
+        decorated
+            .id(("pdf-context-page", ix))
+            .context_menu(move |menu, window, cx| {
+                let bounds = page_bounds.get();
+                let position = window.mouse_position();
+                let image = bounds.contains(&position).then(|| tools::ImagePoint {
+                    page: ix,
+                    x: (position.x - bounds.origin.x) / bounds.size.width,
+                    y: (position.y - bounds.origin.y) / bounds.size.height,
+                });
+                Self::build_tools_menu(menu_viewer.clone(), menu, image, cx)
+            })
+            .into_any_element()
     }
 }
 

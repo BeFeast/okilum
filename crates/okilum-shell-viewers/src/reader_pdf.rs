@@ -11,6 +11,7 @@ use crate::pdf_engine::{
 };
 mod interaction;
 mod password;
+mod tools;
 use crate::prelude::*;
 use password::PasswordEntry;
 use std::cell::Cell;
@@ -18,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
+pub use tools::confirm_copy;
 
 /// Space between pages and above the first one.
 const PAGE_GAP: f32 = 12.;
@@ -29,7 +31,7 @@ const MARGIN_PAGES: usize = 1;
 /// Pages the viewport needs are kept even when they alone exceed it.
 const CACHE_BUDGET: usize = 128 << 20;
 /// Larger files are not read into memory.
-const MAX_FILE_BYTES: u64 = 512 << 20;
+const MAX_FILE_BYTES: u64 = pdf_engine::reader_output::MAX_FILE_BYTES;
 /// Zoom relative to fit width.
 const ZOOM_STEPS: [f32; 12] = [
     0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -445,6 +447,10 @@ impl gpui_base::ScrollbarHandle for Pane {
 
 pub struct PdfViewer {
     path: PathBuf,
+    write_root: Option<PathBuf>,
+    pdf_tool_program: Option<PathBuf>,
+    tool_running: bool,
+    save_password_prompt: Option<tools::UnlockedCopy>,
     state: State,
     revision: Option<Revision>,
     pane: Pane,
@@ -504,6 +510,10 @@ impl PdfViewer {
             });
         let mut this = Self {
             path,
+            write_root: None,
+            pdf_tool_program: None,
+            tool_running: false,
+            save_password_prompt: None,
             state: State::Opening,
             revision: None,
             pane: Pane {
@@ -537,11 +547,15 @@ impl PdfViewer {
             selection: None,
             dragging: false,
         };
+        Self::resolve_pdf_tool(cx);
         this.open(cx);
         this
     }
 
     fn open(&mut self, cx: &mut Context<Self>) {
+        if self.save_password_prompt.take().is_some() {
+            self.password_entry.clear();
+        }
         self.released.extend(self.cache.clear());
         self.failed.clear();
         self.requested.clear();
@@ -575,13 +589,10 @@ impl PdfViewer {
         cx.notify();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code)]
     fn is_ready(&self) -> bool {
         matches!(self.state, State::Ready(_))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn page_count(&self) -> Option<usize> {
         match &self.state {
             State::Ready(sizes) => Some(sizes.len()),
@@ -655,6 +666,7 @@ impl PdfViewer {
         self.revision = None;
         self.password = None;
         self.password_entry.clear();
+        self.save_password_prompt = None;
         self.document = None;
         self.search = None;
         self.matches.clear();
@@ -905,9 +917,11 @@ impl PdfViewer {
                         .child(Icon::new(IconName::File).size(px(32.))),
                 );
             }
-            if let Some(entity) = viewer.upgrade() {
-                page = entity.read(cx).decorate_page(ix, page, viewer.clone());
-            }
+            let page = if let Some(entity) = viewer.upgrade() {
+                entity.read(cx).decorate_page(ix, page, viewer.clone())
+            } else {
+                page.into_any_element()
+            };
             h_flex()
                 .w_full()
                 .justify_center()
@@ -955,6 +969,9 @@ impl Render for PdfViewer {
         }
         let content = match &self.state {
             State::Opening => div().into_any_element(),
+            State::Ready(_) if self.save_password_prompt.is_some() => {
+                self.render_password(false, window, cx)
+            }
             State::Ready(sizes) => {
                 let sizes = sizes.clone();
                 v_flex()
@@ -1030,7 +1047,7 @@ pub fn chrome(viewer: &Entity<PdfViewer>, cx: &App) -> reader_viewer_chrome::Vie
     if !viewer.read(cx).is_available() {
         return ViewerChrome::default();
     }
-    let actions = [
+    let mut actions: Vec<_> = [
         (
             "pdf-zoom-out",
             Icon::new(IconName::Minus),
@@ -1083,6 +1100,7 @@ pub fn chrome(viewer: &Entity<PdfViewer>, cx: &App) -> reader_viewer_chrome::Vie
         }
     })
     .collect();
+    actions.extend(PdfViewer::tools_action(viewer, cx));
     ViewerChrome {
         actions,
         ..Default::default()
@@ -1266,6 +1284,44 @@ mod tests {
 
     fn atlas_has(visual: &mut gpui::VisualTestContext, image: &Arc<RenderImage>) -> bool {
         visual.update(|window, _| window.has_image_atlas_entry(image))
+    }
+
+    #[gpui::test]
+    fn read_only_pdf_chrome_and_menu_use_cached_tool_availability(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::test_init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive-preview.pdf");
+        std::fs::write(&path, fixture::pdf(&[(300., 300., [1., 0., 0.])])).unwrap();
+        let (host, visual) = cx.add_window_view(|window, cx| Host {
+            viewer: Some(cx.new(|cx| PdfViewer::new(path, window, cx))),
+        });
+        let viewer = host.read_with(visual, |host, _| host.viewer.clone().unwrap());
+        settle(visual, &viewer, |v| v.is_ready());
+
+        // Model a completed lookup whose result differs from the current
+        // filesystem. Neither render nor menu construction should re-probe.
+        for available in [false, true, false] {
+            viewer.update(visual, |pdf, _| {
+                assert!(pdf.write_root.is_none());
+                pdf.pdf_tool_program = available.then(|| dir.path().join("missing-okilum-pdf"));
+            });
+            visual.update(|window, cx| {
+                assert_eq!(
+                    PdfViewer::tools_action(&viewer, cx).is_some(),
+                    available,
+                    "header must reflect the cached lookup"
+                );
+                let menu = gpui_component::menu::PopupMenu::build(window, cx, |menu, _, cx| {
+                    PdfViewer::build_tools_menu(viewer.downgrade(), menu, None, cx)
+                });
+                assert_eq!(
+                    !menu.read(cx).is_empty(),
+                    available,
+                    "context menu must reflect the cached lookup"
+                );
+            });
+        }
     }
 
     #[gpui::test]

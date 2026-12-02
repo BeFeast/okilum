@@ -100,3 +100,31 @@ fn unlock_collision_keeps_the_existing_copy() {
     assert_eq!(fs::read(occupied).unwrap(), b"existing");
     assert_eq!(fs::read(source).unwrap(), bytes);
 }
+
+#[test]
+fn confirmed_unlock_never_publishes_under_an_unconfirmed_name() {
+    let files = encrypted_matrix();
+    let root = fs::canonicalize(files.path()).unwrap();
+    let source = root.join("a.pdf");
+    let bytes = fs::read(&source).unwrap();
+    let password = SecretString::from("user123");
+    let preview = OutputTarget::tagged_next_to(&source, "unlocked").unwrap();
+    let confirmed = preview.preview_path(&source).unwrap();
+    let filename = confirmed.file_name().unwrap().to_str().unwrap();
+
+    fs::write(&confirmed, b"racing creator").unwrap();
+    assert!(save_unlocked_copy_at(&source, filename, &bytes, Some(&password)).is_err());
+    assert_eq!(fs::read(&confirmed).unwrap(), b"racing creator");
+    let next = root.join("a (unlocked) 2.pdf");
+    assert!(!next.exists());
+
+    assert_eq!(preview.preview_path(&source).unwrap(), next);
+    let filename = next.file_name().unwrap().to_str().unwrap();
+    let saved = save_unlocked_copy_at(&source, filename, &bytes, Some(&password)).unwrap();
+    assert_eq!(saved.path, next);
+    assert!(PdfDocument::open(fs::read(next).unwrap(), None)
+        .unwrap()
+        .encryption()
+        .is_none());
+    assert_eq!(fs::read(source).unwrap(), bytes);
+}

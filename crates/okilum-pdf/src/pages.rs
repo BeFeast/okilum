@@ -36,7 +36,7 @@
 use crate::catalog::{
     self, CatalogError, CatalogPlan, PartSource, Relink, COPIED_KEYS, RELINK_KEY,
 };
-use crate::doc::{OpenError, PdfDocument};
+use crate::doc::{inspect_signatures, OpenError, PdfDocument, SignatureStatus};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
     ink_pixels, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
@@ -227,8 +227,7 @@ pub struct Dropped {
     /// A source had an AcroForm or XFA form. Its widgets keep their
     /// appearance on the page but are no longer fillable fields.
     pub form: bool,
-    /// PDFium enumerated a signature in a source. The new document drops
-    /// source signatures, including ones PDFium does not enumerate.
+    /// The new document may drop digital signatures from a source.
     pub signatures: bool,
     /// A source had embedded files.
     pub attachments: bool,
@@ -652,6 +651,10 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
+    let signatures = !matches!(
+        inspect_signatures(&bytes, None),
+        Ok(SignatureStatus::Unsigned)
+    );
     let document = open_document(index, bytes.clone())?;
     let probe_id = probe.id();
     let (mut structure, names) = with_engine(move |engine| {
@@ -674,7 +677,7 @@ fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
                 outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),
                 form: api.FPDF_GetFormType(handle) != 0,
                 attachments: api.FPDFDoc_GetAttachmentCount(handle) > 0,
-                signatures: api.FPDF_GetSignatureCount(handle) > 0,
+                signatures,
                 tagged: api.FPDFCatalog_IsTagged(handle) != 0,
                 page_labels: api.FPDF_GetPageLabel(handle, 0, null_mut(), 0) > 0,
                 metadata: ["Title", "Author", "Subject", "Keywords"]
@@ -826,8 +829,8 @@ fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
 }
 
 /// Expected output page for source page `index` turned by `turns` quarter
-/// turns, plus what each of its annotations is as a link. Text and links
-/// come from the working document, ink from the probe copy.
+/// turns, plus what each of its annotations is as a link. Unrotated text and
+/// links come from the working document; ink and rotated text come from the probe copy.
 fn expected_page(
     engine: &Engine,
     source: (u64, u64),
@@ -836,12 +839,18 @@ fn expected_page(
 ) -> Option<(ExpectedPage, Vec<LinkDestination>)> {
     let (id, probe) = source;
     let page = fingerprint(engine, id, index)?;
+    let rotation = (page.rotation / 90 + turns) % 4 * 90;
     let ink = page_ink_of(engine, probe, index, turns)?;
+    let text = if rotation != page.rotation {
+        rotated_text(engine, probe, index, page.rotation, rotation)?
+    } else {
+        page.text
+    };
     let links = page_links(engine, id, index)?;
     Some((
         ExpectedPage {
-            text: page.text,
-            rotation: (page.rotation / 90 + turns) % 4 * 90,
+            text,
+            rotation,
             ink,
         },
         links,
@@ -854,6 +863,27 @@ fn internal_targets(links: &[LinkDestination]) -> impl Iterator<Item = Option<us
         LinkDestination::Internal(target) => Some(*target),
         _ => None,
     })
+}
+
+/// Text of `probe` page `index` as PDFium extracts it at `/Rotate = to`,
+/// restoring `from` on `probe` afterwards.
+///
+/// `FPDFText_LoadPage` orders multi-line text according to the page's
+/// `/Rotate`, so comparing a rotated output against unrotated source text
+/// fails even when the page content is untouched. Reading from the probe copy
+/// after setting `/Rotate` and reloading the page keeps the post-publish text
+/// check exact without mutating the source document imported from.
+fn rotated_text(engine: &Engine, probe: u64, index: usize, from: u16, to: u16) -> Option<String> {
+    engine.page(probe, index, |page, api, _| unsafe {
+        api.FPDFPage_SetRotation(page, c_int::from(to / 90));
+    })?;
+    let text = engine
+        .text(probe, index, |_, text, api, _| page_text(api, text))
+        .flatten();
+    engine.page(probe, index, |page, api, _| unsafe {
+        api.FPDFPage_SetRotation(page, c_int::from(from / 90));
+    });
+    text
 }
 
 /// Import `parts` into a new document, [`IMPORT_CHUNK_PAGES`] per engine job.

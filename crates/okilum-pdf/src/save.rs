@@ -3,6 +3,11 @@
 use pdfium_render::prelude::{PdfiumLibraryBindings, FPDF_DOCUMENT, FPDF_FILEWRITE};
 use std::ffi::{c_int, c_ulong, c_void};
 
+/// `FPDF_INCREMENTAL` from `fpdf_save.h` (1 in every binding up to
+/// pdfium_8125). Preserves original bytes as a prefix and appends an
+/// incremental update section.
+pub(crate) const FPDF_INCREMENTAL: u32 = 1;
+
 /// `FPDF_NO_INCREMENTAL` from `fpdf_save.h` (2 in every binding up to
 /// pdfium_8125). pdfium-render keeps its bindgen module private, so the value
 /// is mirrored here.
