@@ -87,7 +87,7 @@ pub(super) fn waiting_row<H: Host>(
         .when_some(composer, |row, composer| row.child(composer))
 }
 
-fn can_reply<H: Host>(host: &H, entry: &T3Entry) -> bool {
+pub(super) fn can_reply<H: Host>(host: &H, entry: &T3Entry) -> bool {
     entry.peer.is_none()
         && host.session_directory().is_some()
         && host

@@ -133,6 +133,78 @@ impl Actions {
         self.enabled && self.state.ready && !self.busy
     }
 
+    /// Under the Manager composer: the last send error and «Retry same
+    /// message» for each retained message T3 has not confirmed. Shown with or
+    /// without pending requests, so a failed send never blocks silently.
+    pub(crate) fn render_composer_status(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending: Vec<_> = self
+            .records
+            .iter()
+            .filter(|record| {
+                record.sequence.is_none() && matches!(record.command.intent, Intent::Message { .. })
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() && self.error.is_none() {
+            return None;
+        }
+        let mut status = v_flex().gap_1().min_w_0().text_sm();
+        for record in pending {
+            let text = match &record.command.intent {
+                Intent::Message { text, .. } => text.clone(),
+                _ => String::new(),
+            };
+            let allowed = self.retry_allowed(&record);
+            status = status.child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("Not confirmed: {text}")),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "retry-message-{}",
+                            record.command.command_id
+                        )))
+                        .ghost()
+                        .small()
+                        .label("Retry same message")
+                        .disabled(self.busy || !self.enabled || !allowed)
+                        .on_click(cx.listener(
+                            move |actions, _, window, cx| {
+                                actions.dashboard_send(
+                                    None,
+                                    Some(record.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+        }
+        Some(
+            status
+                .when_some(self.error.clone(), |status, error| status.child(error))
+                .into_any_element(),
+        )
+    }
+
+    /// A send failed before T3 or the journal kept the message.
+    pub(crate) fn message_lost(&self) -> bool {
+        self.error.is_some()
+            && !self.busy
+            && !self.records.iter().any(|record| {
+                record.sequence.is_none() && matches!(record.command.intent, Intent::Message { .. })
+            })
+    }
+
     pub(crate) fn has_display_requests(&self) -> bool {
         !self.display_requests.is_empty()
     }
@@ -192,11 +264,17 @@ impl Actions {
             let _ = this.update_in(cx, |actions, _, cx| {
                 actions.dashboard_load_records(records);
                 if let Err(error) = result {
-                    actions.error = Some(if matches!(error.downcast_ref::<StreamError>(), Some(StreamError::Rejected)) {
-                        "T3 did not confirm the answer. Retry the same action or open the thread in T3.".into()
-                    } else {
-                        format!("{error:#}. Check delivery in T3 or retry the retained action.")
-                    });
+                    actions.error = Some(
+                        if matches!(
+                            error.downcast_ref::<StreamError>(),
+                            Some(StreamError::Rejected)
+                        ) {
+                            "T3 did not confirm. Retry the same action or open the thread in T3."
+                                .into()
+                        } else {
+                            format!("{error:#}. Check delivery in T3 or retry the retained action.")
+                        },
+                    );
                 }
                 if let Some(submission) = &submission {
                     actions.finish_question_submission(submission);

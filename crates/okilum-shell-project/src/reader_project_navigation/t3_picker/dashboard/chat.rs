@@ -27,6 +27,8 @@ pub(super) struct Chat {
     composer: Option<(Entity<Actions>, Subscription)>,
     input: Option<Entity<gpui_component::input::InputState>>,
     input_subscription: Option<Subscription>,
+    /// The last composer text sent, restored if the send was never retained.
+    last_draft: Option<String>,
     loading: bool,
     history_busy: bool,
     error: Option<String>,
@@ -80,6 +82,7 @@ impl Chat {
             composer: None,
             input: None,
             input_subscription: None,
+            last_draft: None,
             loading: false,
             history_busy: false,
             error: None,
@@ -130,11 +133,13 @@ impl Chat {
         let (Some((actions, _)), Some(input)) = (&self.composer, &self.input) else {
             return;
         };
+        let (actions, input) = (actions.clone(), input.clone());
         let text = input.read(cx).value().to_string();
         let sent = actions.update(cx, |actions, cx| {
-            actions.dashboard_message(text, window, cx)
+            actions.dashboard_message(text.clone(), window, cx)
         });
         if sent {
+            self.last_draft = Some(text);
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
@@ -167,6 +172,11 @@ impl Chat {
             ));
         }
         let ready = !self.loading && self.error.is_none();
+        if actions.read(cx).message_lost() && input.read(cx).value().is_empty() {
+            if let Some(draft) = self.last_draft.take() {
+                input.update(cx, |input, cx| input.set_value(draft, window, cx));
+            }
+        }
         let (can_send, requests) = actions.update(cx, |actions, cx| {
             let can_send = actions.sync_dashboard(ready, window, cx);
             (can_send, actions.has_display_requests())
@@ -181,6 +191,11 @@ impl Chat {
                     view.child(actions.update(cx, |actions, cx| {
                         actions.render_dashboard(ready, window, cx)
                     }))
+                })
+                .when(!requests, |view| {
+                    view.children(
+                        actions.update(cx, |actions, cx| actions.render_composer_status(cx)),
+                    )
                 })
                 .child(
                     h_flex()

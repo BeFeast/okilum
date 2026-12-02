@@ -203,10 +203,13 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let now = chrono::Local::now();
     // The Manager's own question is answered in the Manager panel; the block
     // lists it under Running now, as in the mockup.
-    let (waiting, active): (Vec<_>, Vec<_>) = threads
-        .iter()
-        .copied()
-        .partition(|thread| replies::waiting(thread) && Some(thread.id.as_str()) != manager);
+    // Only when the Manager panel can show the request form; otherwise
+    // (linked machine, no session) the Manager stays in Waiting for you with
+    // its Open in T3 action.
+    let manager_answers_here = replies::can_reply(host, entry);
+    let (waiting, active): (Vec<_>, Vec<_>) = threads.iter().copied().partition(|thread| {
+        replies::waiting(thread) && !(manager_answers_here && Some(thread.id.as_str()) == manager)
+    });
     let running = running_threads(&active, manager);
     let children = |id: &str| {
         threads
