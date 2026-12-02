@@ -191,7 +191,7 @@ class Rig:
         if not views:
             return None
         view = next((v for v in views if v.get('focused')), views[0])
-        return {k: view.get(k) for k in ('app_id', 'type', 'rect', 'window_rect', 'geometry', 'deco_rect')}
+        return {k: view.get(k) for k in ('app_id', 'name', 'type', 'rect', 'window_rect', 'geometry', 'deco_rect')}
 
     def shot(self, path):
         time.sleep(.4)

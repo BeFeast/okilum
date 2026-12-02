@@ -470,7 +470,7 @@ impl Reader {
                 })
                 .collect();
             let mut vault_targets = std::collections::HashMap::new();
-            // An empty draft on screen is not listed yet, but it is unsaved.
+            // Keep the current draft accessible even when the bounded listing omits it.
             if let Some(root) =
                 current.filter(|root| reader_untitled::draft_folder(&session, root).is_some())
             {
@@ -485,7 +485,7 @@ impl Reader {
                             &path,
                             Some("now".into()),
                             true,
-                            Some("Untitled".into()),
+                            Some(reader_untitled::default_label(&root)),
                             None,
                         ),
                     );

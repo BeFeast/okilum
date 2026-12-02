@@ -975,6 +975,9 @@ def run(args, scenario, output, result):
                             check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
+                        if 'window_title' in step:
+                            check['window_title'] = (rig.window() or {}).get('name')
+                            require(check['window_title'] == step['window_title'], check)
                         if 'window' in step:
                             # Compositor-side window box (logical px): `rect` is
                             # where sway places the window, `geometry` its natural

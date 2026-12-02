@@ -880,8 +880,10 @@ impl Entry {
                         .drafts
                         .iter()
                         .find(|draft| &draft.file == file);
-                    let name =
-                        draft.map_or_else(|| "Untitled".to_owned(), |draft| draft.label.clone());
+                    let name = draft.map_or_else(
+                        || super::reader_untitled::default_label(file.parent().unwrap_or(file)),
+                        |draft| draft.label.clone(),
+                    );
                     Shown {
                         row: row.clone(),
                         name_hit: find_ci(&name, query),

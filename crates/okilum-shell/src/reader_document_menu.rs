@@ -651,6 +651,7 @@ impl Reader {
         self.pane.timeline = None;
         self.pane.current_rel.clear();
         self.pane.current_title.clear();
+        self.pane.draft_title = None;
         self.pane.note_source.clear();
         self.pane.note_canonical_source = None;
         self.pane.built_in_document = false;

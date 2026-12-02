@@ -610,7 +610,16 @@ impl Reader {
                 }
                 continue;
             }
-            items.push(SideItem::Tree(row.clone()));
+            let mut row_item = row.clone();
+            if let Some(title) = self
+                .pane
+                .draft_title
+                .as_ref()
+                .filter(|_| row.path == reader_untitled::FILE)
+            {
+                row_item.label.clone_from(title);
+            }
+            items.push(SideItem::Tree(row_item));
             #[cfg(any(unix, windows))]
             if let Some(create) = creation.filter(|c| c.folder == row.path) {
                 append_creation_rows(&mut items, create, row.depth + 1, scope);

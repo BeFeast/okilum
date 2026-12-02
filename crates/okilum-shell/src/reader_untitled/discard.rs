@@ -74,7 +74,7 @@ impl Target {
                 Content::Text(text) => label(&text),
                 Content::Unknown => None,
             })
-            .unwrap_or_else(|| "Untitled".into());
+            .unwrap_or_else(|| fallback_label(self.folder(), self.meta.number));
         let created = if self.meta.created > 0 {
             self.meta.created
         } else {
