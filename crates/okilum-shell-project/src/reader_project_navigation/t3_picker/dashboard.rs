@@ -848,6 +848,8 @@ pub(super) fn t3_thread_row<H: Host>(
         (Some("waiting"), Some(children)) => {
             vec![format!("waiting for {children}")]
         }
+        // Done rows are one line in the mockup: «title — merged» + PR pill.
+        _ if done => Vec::new(),
         _ => label
             .map(str::to_owned)
             .into_iter()
