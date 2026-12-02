@@ -779,9 +779,9 @@ def run(args, scenario, output, result):
                         return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
-                    if not restore:
+                    if not restore and not scenario.get('start_screen'):
                         argv.extend(['--vault', str(vault)])
-                    if note is not None:
+                    if note is not None and not scenario.get('start_screen'):
                         argv.extend(['--note', note])
                     return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
 

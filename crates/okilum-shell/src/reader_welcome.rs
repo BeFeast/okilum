@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    v_flex, Icon, IconName, Root, Sizable, TitleBar,
+    v_flex, Icon, IconName, Root, Sizable, TitleBar, WindowExt as _,
 };
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -729,6 +729,9 @@ impl Entry {
     }
 
     fn remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         match self.rows(cx).get(self.view.selected).cloned() {
             Some(Row::Vault(root)) => self.remove(root, cx),
             Some(Row::Draft(file)) => self.confirm_discard(file, window, cx),
@@ -736,27 +739,21 @@ impl Entry {
         }
     }
 
-    fn confirm_discard(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let label = self
-            .state
-            .listing
-            .drafts
-            .iter()
-            .find(|draft| draft.file == file)
-            .map_or_else(|| "Untitled".to_owned(), |draft| draft.label.clone());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Discard “{label}”?"),
-            Some("Its text is deleted."),
-            &["Discard draft", "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |entry, cx| {
-            if answer.await.ok() == Some(0) {
-                let _ = entry.update(cx, |entry, cx| entry.discard_draft(file, cx));
-            }
-        })
-        .detach();
+    pub(crate) fn confirm_discard(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.directory.clone() else {
+            reader_toast::error(
+                "Cannot discard draft: missing application state folder.",
+                window,
+                cx,
+            );
+            return;
+        };
+        super::reader_untitled::discard::confirm_from_start_screen(session, file, window, cx);
     }
 
     fn list_focused(&self, window: &Window) -> bool {
@@ -821,7 +818,7 @@ impl Entry {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view.filter_focused || self.first_launch() {
+        if self.view.filter_focused || self.first_launch() || window.has_active_dialog(cx) {
             return;
         }
         let keystroke = &event.keystroke;
@@ -1060,6 +1057,7 @@ impl Render for Entry {
                         .when(window.is_fullscreen(), |bar| bar.pl(px(10.))),
                 ),
             )
+            .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
     }
 }
@@ -1859,11 +1857,13 @@ fn row_menu(menu: PopupMenu, entry: WeakEntity<Entry>, row: Row, available: bool
             )
             .separator()
             .item(
-                PopupMenuItem::new("Discard draft…").on_click(move |_, window, cx| {
-                    let _ = entry.update(cx, |entry, cx| {
-                        entry.confirm_discard(file.clone(), window, cx)
-                    });
-                }),
+                PopupMenuItem::new(super::reader_untitled::discard::LABEL).on_click(
+                    move |_, window, cx| {
+                        let _ = entry.update(cx, |entry, cx| {
+                            entry.confirm_discard(file.clone(), window, cx)
+                        });
+                    },
+                ),
             )
         }
     }
