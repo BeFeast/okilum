@@ -189,8 +189,17 @@ impl std::fmt::Display for OutputError {
 
 impl std::error::Error for OutputError {}
 
-const VERIFY_RENDER_WIDTH: u32 = 200;
+pub(crate) const VERIFY_RENDER_WIDTH: u32 = 200;
 const VERIFY_INK_LEVEL: u8 = 240;
+
+/// Non-white pixels of a BGRA render, as counted for [`VerifiedPdf::page_ink`].
+pub(crate) fn ink_pixels(bgra: &[u8]) -> usize {
+    bgra.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[..3].iter().any(|&c| c < VERIFY_INK_LEVEL))
+        .count()
+}
 
 #[cfg(test)]
 type StageHook<'a> = Box<dyn FnOnce(&Path) + 'a>;
@@ -505,13 +514,7 @@ pub(crate) fn verification_ink(document: &PdfDocument, index: usize) -> Result<u
             index + 1
         )));
     }
-    Ok(bitmap
-        .bgra
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|pixel| pixel[..3].iter().any(|&c| c < VERIFY_INK_LEVEL))
-        .count())
+    Ok(ink_pixels(&bitmap.bgra))
 }
 
 fn write_output_inner(

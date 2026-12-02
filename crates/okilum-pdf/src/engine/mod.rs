@@ -297,6 +297,25 @@ impl Engine {
         self.documents.get(&id).map(|document| document.handle)
     }
 
+    /// Register a new, empty PDFium document (`FPDF_CreateNewDocument`).
+    pub(crate) fn create_document(&mut self) -> Option<u64> {
+        let handle = unsafe { self.pdfium.bindings().FPDF_CreateNewDocument() };
+        if handle.is_null() {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.documents.insert(
+            id,
+            RegisteredDocument {
+                handle,
+                _bytes: Vec::new(),
+                allow_copy: true,
+            },
+        );
+        Some(id)
+    }
+
     /// Open a raw `FPDF_DOCUMENT` handle on the engine thread using the
     /// zeroizing password loader. The caller owns `handle` and must close it
     /// with `FPDF_CloseDocument` while `bytes` remains alive and unmoved.

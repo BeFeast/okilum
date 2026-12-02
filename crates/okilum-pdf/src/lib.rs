@@ -12,7 +12,9 @@ pub mod forms;
 pub mod images;
 pub mod ops;
 pub mod output;
+pub mod pages;
 pub mod render;
+mod save;
 pub mod security;
 pub mod text;
 
@@ -22,6 +24,8 @@ mod form_tests;
 mod image_tests;
 #[cfg(test)]
 mod matrix_tests;
+#[cfg(test)]
+mod page_tests;
 #[cfg(test)]
 mod spikes;
 #[cfg(test)]
@@ -44,6 +48,10 @@ pub use images::{
 pub use output::{
     write_output, ImageFolderSink, OutputCheck, OutputError, OutputTarget, PublishedOutput,
     VerifiedPdf,
+};
+pub use pages::{
+    delete, extract, merge, reorder, rotate, split, verify_pages, Dropped, ExpectedPage, OpControl,
+    PageOpError, PageOpOutput, Progress, Rotation, Split, IMPORT_CHUNK_PAGES,
 };
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};

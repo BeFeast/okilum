@@ -193,6 +193,71 @@ orange image and the 8×8 inline image are found.
 JPX images are converted to PNG, not passed through as `.jp2`. No fixture
 covers them, and few viewers open `.jp2`.
 
+## Page operations (S3, #3373)
+
+`okilum_pdf::pages` provides merge, extract, split, reorder, rotate and
+delete. Each takes source bytes and returns an in-memory `PageOpOutput`.
+Page indices are zero-based. Every operation imports its selected pages into a
+fresh PDF. PDFium copies page content and resolves inherited `/Resources`,
+`/MediaBox`, `/CropBox` and `/Rotate` before the imported pages are put in
+output order. Rotation adds the requested turn to the selected pages.
+
+The new catalog omits source bookmarks, named destinations, AcroForm, embedded
+files, signatures and other catalog data. Imported form widgets can retain
+their appearance. The report (`dropped`) flags omitted outlines, forms,
+attachments, tagging (structure tree), page labels and document
+information (title, author, subject, keywords), and flags signatures that
+PDFium enumerates. Its signature enumeration does not cover every form
+hierarchy or catalog usage right. XMP metadata, output intents and viewer
+preferences are omitted without a flag; none of them changes what a page
+shows.
+
+Optional content (layers) is the one catalog entry whose loss changes what
+a page shows: without `/OCProperties` every layer is drawn. Content can be
+hidden without any `/OFF` state, too: an optional-content membership
+dictionary (`/OCMD` with `/P /AllOff`, or a visibility expression
+`/VE [/Not …]`) hides content while every group is ON, and PDFium's page
+import does not always carry the page `/Properties` entry that ties marked
+content to it. PDFium has no API to write `/OCProperties` into the new
+catalog, so every operation refuses a source whose catalog has
+`/OCProperties` at all (`PageOpError::OptionalContent`), once per source and
+before any page is imported. A merge refuses if any source has layers and
+names that source. The check reads PDFium's own non-incremental save of
+the source, in which objects packed in object streams are written out plain
+and name escapes are decoded. A stray `/OCProperties` name elsewhere in the
+file refuses it too. Keeping layers (copying the configuration, remapping
+groups, membership dictionaries and page `/Properties`) is follow-up #3411.
+
+An explicit internal link is kept when PDFium can remap it to a page in
+the same 32-page import call. Link targets are imported first within that
+chunk. Unresolved internal link annotations are removed and counted in
+`dropped.internal_links`. This includes links to omitted pages and named
+destinations, plus links across chunks or in cycles that PDFium cannot remap.
+External URI links are retained.
+
+- **Encrypted inputs.** Page operations refuse encrypted sources, including
+  owner-password-only files that open without a password. Save an unlocked
+  copy first (S4).
+- **Selection errors.** Duplicate pages, out-of-range indices, empty
+  selections, incomplete reorders and deleting every page return errors.
+- **Progress and cancellation.** `OpControl` checks cancellation between
+  jobs of up to 32 imported pages and after serialization. Progress is
+  reported on the calling thread. A cancelled operation returns no output.
+- **Verified new-file publication.** `PageOpOutput::write(path, filename)`
+  uses S2's create-only path. Occupied names get collision suffixes and
+  inputs are untouched. The staged file is reopened and checked for page
+  count and for each page's source text, expected rotation and rendered ink
+  (within 2%). Source ink comes from a separate PDFium document so rendering
+  cannot modify the pages used for import. In-place page operations are
+  tracked separately in #3410.
+
+The page operation tests include independent-reader checks for ordering and
+rotation, and negative controls for altered text, rotation and ink. Review
+regressions cover inherited resources and boxes, including colored content
+exposed by expanding a CropBox, bookmarks and links to omitted pages, and
+create-only publication even when the requested filename matches an input.
+The write API has a compile-fail test for passing a replacement target.
+
 ## Safe output writer (S2, #3372)
 
 Slice S2 adds `okilum_pdf::output` (`OutputTarget`, `OutputCheck`, `VerifiedPdf`,
@@ -211,7 +276,8 @@ implementation:
   Occupied names — including symlinks and dangling symlinks, and a name a
   racing creator takes between the check and the publication — advance to
   `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
-- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
+- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` (page
+  operations pass the bytes they read, see S3) and
   reuses the reader save contract: refuses symlinks, dangling symlinks and hard
   links (`nlink != 1`), stages and `fsync`s `.okilum-save-*` in the same folder
   preserving permissions/DACL, verifies the staged file on disk, and publishes
