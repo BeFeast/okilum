@@ -98,7 +98,7 @@ impl Actions {
             return false;
         };
         let text = text.trim().to_owned();
-        if text.is_empty() || self.busy || !self.enabled {
+        if text.is_empty() || self.busy || !self.enabled || self.has_pending_message() {
             return false;
         }
         let state = target.projection.lock().unwrap().action_state();
@@ -115,6 +115,14 @@ impl Actions {
         // `dashboard_send` re-reads the run state and may decline; only a
         // dispatch that actually started (busy) counts as sent.
         self.busy
+    }
+
+    /// Any retained message T3 has not confirmed yet. The journal refuses a
+    /// new message until it is confirmed, so the composer waits for its retry.
+    pub(crate) fn has_pending_message(&self) -> bool {
+        self.records.iter().any(|record| {
+            record.sequence.is_none() && matches!(record.command.intent, Intent::Message { .. })
+        })
     }
 
     /// A retained message with this text that T3 has not confirmed yet.
@@ -141,7 +149,7 @@ impl Actions {
         let operable = target.client.can_operate();
         self.set_enabled(connected && operable, cx);
         self.set_state(state, window, cx);
-        self.enabled && self.state.ready && !self.busy
+        self.enabled && self.state.ready && !self.busy && !self.has_pending_message()
     }
 
     /// Under the Manager composer: the last send error and «Retry same
