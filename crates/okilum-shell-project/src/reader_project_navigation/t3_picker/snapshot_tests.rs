@@ -69,6 +69,37 @@ fn event(catalog: &mut catalog::Catalog, n: u32) {
     }
 }
 
+#[test]
+fn a_linked_workspace_can_draw_a_logo_from_its_local_vault_copy() {
+    let scratch = tempfile::tempdir().unwrap();
+    let vault = scratch.path().join("vaults/fixture");
+    let folder = vault.join("Area");
+    std::fs::create_dir_all(&folder).unwrap();
+    let logo = folder.join("logo.svg");
+    std::fs::write(&logo, "<svg/>").unwrap();
+    let peer = okilum_t3::ServerIdentity {
+        environment_id: "peer".into(),
+        label: "Peer".into(),
+    };
+    let mut project = okilum_t3::Project {
+        workspace_root: "/Users/fixture/vaults/fixture/Area".into(),
+        favicon_path: Some("/Users/fixture/vaults/fixture/Area/logo.svg".into()),
+        ..Default::default()
+    };
+
+    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    assert_eq!(
+        work.entry.project.appearance.logo,
+        Some(logo.canonicalize().unwrap())
+    );
+
+    let shared = scratch.path().join("shared.svg");
+    std::fs::write(&shared, "<svg/>").unwrap();
+    project.favicon_path = Some(shared.display().to_string());
+    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    assert!(work.entry.project.appearance.logo.is_none());
+}
+
 #[gpui::test]
 async fn thread_updates_reuse_the_per_project_path_work(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

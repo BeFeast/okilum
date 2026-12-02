@@ -1,0 +1,110 @@
+# #3450: the Projects picker draws a shared logo, groups an unavailable
+# iCloud Obsidian workspace under Brain, pages through rows, and keeps
+# connection recovery and the empty search result visible together.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: shared/logo.svg
+    kind: text
+    text: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#ff00ff"/></svg>'
+t3_projects:
+  projects:
+    - id: atlas
+      title: Atlas Notes
+      workspaceRoot: /Users/fixture/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notebook/Atlas
+      faviconPath: '{vault}/shared/logo.svg'
+    - {id: amber, title: Amber Tools, workspaceRoot: /fixture/amber}
+    - {id: birch, title: Birch Tools, workspaceRoot: /fixture/birch}
+    - {id: cedar, title: Cedar Tools, workspaceRoot: /fixture/cedar}
+    - {id: delta, title: Delta Tools, workspaceRoot: /fixture/delta}
+    - {id: ember, title: Ember Tools, workspaceRoot: /fixture/ember}
+    - {id: fjord, title: Fjord Tools, workspaceRoot: /fixture/fjord}
+    - {id: grove, title: Grove Tools, workspaceRoot: /fixture/grove}
+    - {id: hazel, title: Hazel Tools, workspaceRoot: /fixture/hazel}
+    - {id: iris, title: Iris Tools, workspaceRoot: /fixture/iris}
+    - {id: juniper, title: Juniper Tools, workspaceRoot: /fixture/juniper}
+    - {id: kelp, title: Kelp Tools, workspaceRoot: /fixture/kelp}
+    - {id: larch, title: Larch Tools, workspaceRoot: /fixture/larch}
+    - {id: maple, title: Maple Tools, workspaceRoot: /fixture/maple}
+    - {id: oak, title: Oak Tools, workspaceRoot: /fixture/oak}
+    - {id: pine, title: Pine Tools, workspaceRoot: /fixture/pine}
+    - {id: quartz, title: Quartz Tools, workspaceRoot: /fixture/quartz}
+    - {id: reed, title: Reed Tools, workspaceRoot: /fixture/reed}
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Atlas Notes
+  - id: shared-logo
+    gate: logo
+    pixels:
+      region: [0, 38, 1366, 725]
+      expression: 'r>0.95 && g<0.05 && b>0.95 ? 1 : 0'
+      min: 25
+      max: 1000
+  - id: obsidian-workspace
+    gate: vault
+    text_order: [BRAIN, Atlas Notes, CODE, Amber Tools]
+  - id: focus-list
+    click_word: CODE
+  - id: page-down
+    gate: keyboard
+    keys: [Next]
+    text_absent: Atlas Notes
+  - id: page-up
+    gate: keyboard
+    keys: [Prior]
+    text: Atlas Notes
+  - id: filter-atlas
+    click: [425, 108]
+    type: Atlas
+    text: Atlas Notes
+    text_absent: Amber Tools
+  - id: focus-filtered-list
+    click: [320, 168]
+  - id: clear-query-from-list
+    gate: keyboard
+    keys: [Escape]
+    text: Amber Tools
+  - id: disconnect
+    t3_disconnect: true
+    wait: 2
+    text: T3 unavailable
+  - id: error-actions
+    gate: error
+    text_order: [T3 unavailable, Retry, Settings]
+  - id: empty-search-with-error
+    gate: error
+    click: [425, 108]
+    type: zzznomatches
+    text_order: [T3 unavailable, No matching projects]
+  - id: clear-project-search
+    keys: [Escape]
+  - id: quick-open-shows-error
+    keys: [k]
+    mods: [ctrl]
+    region: [368, 65, 500, 80]
+    text_order: [Quick open, T3 unavailable]
+  - id: return-to-projects
+    keys: [Escape]
+  - id: focus-brain-list
+    gate: keyboard-activate
+    click_word: BRAIN
+  - id: move-down-from-list
+    keys: [Down, Down]
+  - id: move-up-from-list
+    keys: [Up]
+  - id: open-from-list
+    gate: keyboard-activate
+    keys: [Return]
+    wait: 1
+    text_order: [Amber Tools, RUNNING NOW]
