@@ -166,10 +166,52 @@ suite and `scripts/ci/linux-rust-tests.sh` with Cargo offline. These are the sam
 Rust suites called by full Linux acceptance (`scripts/ci/check-linux.sh`); the
 nightly acceptance packaging checks retain their existing scope. The agent job
 also runs complete discovery of `scripts/ci`, `scripts/releases` and
-`scripts/updater`, and the helper requires that step to pass. AppImage process fixtures run serially so a
-concurrent fork cannot temporarily retain another fixture's installation lock
-before exec; all lifecycle assertions and test cases remain enabled. Both test shells raise their soft nofile limit via `test-nofile.sh`.
-The Linux Rust suites retain their existing conditional vendor workspace tests.
+`scripts/updater`, and the helper requires that step to pass. AppImage process
+fixtures run serially because a concurrent fork can temporarily retain another
+fixture's installation lock before exec. All lifecycle assertions and test
+cases remain enabled. The Linux Rust suites retain their existing conditional
+vendor workspace tests.
+
+The historical 1,132-fd peak included 227 each of inotify, epoll and eventfd,
+plus 211 search/cache fds.
+The same run still held 1,108 fds near exit. Ten serial GPUI fixtures retained
+four fds each under the upstream teardown and returned to baseline under
+`TestAppContext::quit`. The shell tests now use that teardown and keep a
+positive control with the upstream macro.
+[#1669](https://git.oklabs.uk/BeFeast/okilum/issues/1669#issuecomment-38051)
+[#3040](https://git.oklabs.uk/BeFeast/okilum/pulls/3040)
+
+On Linux at `310f3e5be`, the shell suite started at soft nofile 1024 and
+hard nofile 524288. The first `sysinfo` process scan raised the soft limit
+to the hard limit. The default-concurrency sample peaked at 2,143 fds,
+including 2,035 `/proc/*/stat` handles during overlapping Reader fixtures.
+With both limits held at 1024, the peak was 664 fds, including 512 process
+stats, 29 each of inotify, epoll and eventfd, and 20 Tantivy fds. In a serial
+pass at that limit, 35 focused tests passed.
+`stale_dialog_and_picker_cannot_navigate_or_write_for_another_document`
+reached 518 fds, including 513 process-stat handles. Between fixtures the
+count returned to four: three stdio fds and the deliberately retained
+upstream teardown control.
+
+The full shell samples ended with zero open Tantivy writer locks and zero
+Tantivy mappings. Four `reader_instance` tests left five loopback listeners
+blocked in `accept`, two from the test that opens an isolated second profile
+and one from each of the other three. The fixture now closes its request
+channel and wakes its listener at teardown. Failing GPUI fixtures also held
+watchers and generation pins until process exit. The teardown guard now
+releases the test app during unwinding while preserving the body panic.
+
+The AppImage descriptor-inheritance tests exercise a separate limit. Both
+request `F_DUPFD` at fd 1023 or higher. At soft nofile 1024 only fd 1023 is
+eligible, so their overlap can produce `EMFILE` with the fd table far from
+full. On the same Linux binary, the default run peaked at 31 fds and failed
+one of 67 tests. The serial run at 1024 passed 67/67 (peak 11). The default
+run at 524288 passed 67/67 (peak 32) and reached fd 1024.
+
+For an ad hoc Linux pool test, source `scripts/ci/test-nofile.sh` in the same
+shell that invokes Cargo. The helper raises the soft limit to the inherited
+hard limit. The full shell, Linux Rust suites, public Reader workflow, and
+runtime fixture diagnostic use it before running tests.
 
 The daily hosted Linux gate (`forgejo-linux.yml`, job `linux-checks`) runs
 `check-linux.sh` as two parallel matrix jobs (#3198): `checks` runs everything
