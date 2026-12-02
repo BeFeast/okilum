@@ -15,11 +15,13 @@ test-support = []
 fixture-matrix = ["test-support", "dep:hayro", "dep:jpeg-encoder", "dep:lopdf"]
 
 [dependencies]
+anyhow.workspace = true
 # Okilum's clipboard crate, already locked by okilum-shell-platform; `image-data`
 # adds image copy (#3376).
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libloading = "0.8"
+okilum-safe-write = { path = "../okilum-safe-write" }
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025"] }
 secrecy = "0.10"
 zeroize = "1.9"
@@ -32,4 +34,11 @@ lopdf = { version = "=0.47.0", optional = true, default-features = false }
 hayro = "=0.8.0"
 jpeg-encoder = { version = "=0.7.1", default-features = false, features = ["std"] }
 lopdf = { version = "=0.47.0", default-features = false }
+okilum-safe-write = { path = "../okilum-safe-write", features = ["test-support"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

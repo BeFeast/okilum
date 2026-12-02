@@ -8,10 +8,15 @@ pub mod doc;
 pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
+pub mod forms;
 pub mod images;
+pub mod ops;
+pub mod output;
 pub mod render;
 pub mod text;
 
+#[cfg(test)]
+mod form_tests;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]
@@ -26,10 +31,18 @@ pub use doc::{EncryptionInfo, OpenError, PdfDocument, Permissions};
 pub use engine::{
     configure_library_location, library_location, with_engine, Engine, LibraryLocation,
 };
+pub use forms::{
+    fill_form, fill_form_to_file, flatten_form, flatten_form_to_file, list_form_fields, FormError,
+    FormField, FormFieldKind, FormFillOptions, FormValue, FormWriteError, UnsupportedFormFeature,
+};
 pub use image;
 pub use images::{
     ExtractError, ExtractedImage, ExtractedImages, ImageFormat, ImageSink, SkipReason,
     SkippedImage, MAX_IMAGE_PIXELS,
+};
+pub use output::{
+    write_output, ImageFolderSink, OutputCheck, OutputError, OutputTarget, PublishedOutput,
+    VerifiedPdf,
 };
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};

@@ -445,14 +445,19 @@ impl FileEditor {
             )?
             .context("The note changed before rollback; recovery retained")?;
         self.track_raw_windows_preimage(plan.preimage_path(), plan.preimage_identity())?;
-        anyhow::ensure!(
-            matches!(
-                plan.commit()?,
-                crate::windows_files::Replacement::Saved { .. }
-            ),
-            "Rollback conflicted; recovery retained"
-        );
-        Ok(())
+        use crate::windows_files::Replacement;
+        match plan.commit()? {
+            Replacement::Saved { .. } => Ok(()),
+            Replacement::Conflict => anyhow::bail!("Rollback conflicted; recovery retained"),
+            Replacement::ConflictWithBackup { preimage }
+            | Replacement::ConflictAfterRestore { recovery: preimage }
+            | Replacement::ForeignFileRecovered { recovery: preimage } => {
+                anyhow::bail!(
+                    "Rollback conflicted. A recovery copy is at {}",
+                    preimage.display()
+                );
+            }
+        }
     }
 }
 

@@ -71,10 +71,12 @@ fn local_file_links_missing_and_refresh_preserve_original_rendered_identity() {
         .unwrap();
     assert_eq!(
         std::path::PathBuf::from(document_links::decode(copy)),
-        dir.path()
-            .canonicalize()
-            .unwrap()
-            .join("notes/missing.json")
+        okilum_core::vault::plain_path(
+            &dir.path()
+                .canonicalize()
+                .unwrap()
+                .join("notes/missing.json")
+        )
     );
     std::fs::write(dir.path().join("notes/missing.json"), "{}").unwrap();
     // Preparation owns one generation; another job refreshes the same emitted URL.

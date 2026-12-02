@@ -55,7 +55,8 @@ fn descriptor(sddl: &str) -> Descriptor {
         },
         0
     );
-    Descriptor(raw)
+    // The converter allocated raw with LocalAlloc; the Descriptor owns it now.
+    unsafe { Descriptor::from_raw(raw) }
 }
 fn set_named_security(path: &Path, sddl: &str, protection: u32) {
     use windows_sys::Win32::Security::{
@@ -67,11 +68,11 @@ fn set_named_security(path: &Path, sddl: &str, protection: u32) {
     let mut present = 0;
     let mut defaulted = 0;
     assert_ne!(
-        unsafe { GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted) },
+        unsafe { GetSecurityDescriptorOwner(sd.as_ptr(), &mut owner, &mut defaulted) },
         0
     );
     assert_ne!(
-        unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) },
+        unsafe { GetSecurityDescriptorDacl(sd.as_ptr(), &mut present, &mut dacl, &mut defaulted) },
         0
     );
     assert_ne!(present, 0);
@@ -99,7 +100,7 @@ fn apply_security(path: &Path, sddl: &str) {
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
                     | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
+                descriptor.as_ptr(),
             )
         },
         0,
@@ -253,7 +254,7 @@ impl Fixture {
         let sd = descriptor(&format!("O:BAD:P(A;;FA;;;{})", self.sid_text));
         let attrs = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
+            lpSecurityDescriptor: sd.as_ptr(),
             bInheritHandle: 0,
         };
         let raw = unsafe {

@@ -193,3 +193,110 @@ orange image and the 8×8 inline image are found.
 
 JPX images are converted to PNG, not passed through as `.jp2`. No fixture
 covers them, and few viewers open `.jp2`.
+
+## Safe output writer (S2, #3372)
+
+Slice S2 adds `okilum_pdf::output` (`OutputTarget`, `OutputCheck`, `VerifiedPdf`,
+`PublishedOutput`, `OutputError`, `ImageFolderSink`, `write_output`) and extracts
+the GPUI-free, vault-free reader save primitives from `okilum-core` into
+`crates/okilum-safe-write` so `okilum-core` and `okilum-pdf` share one
+implementation:
+
+- **`OutputTarget::NextTo(name)` (default):** validates a portable single
+  filename, normalizes a missing `.pdf` suffix while preserving `.PDF`
+  (byte-wise, so names such as `文档` never split a character), stages and
+  `fsync`s the bytes in the pinned destination directory, verifies the staged
+  file, and publishes create-only (`RENAME_NOREPLACE` / `renameatx_np` with
+  `linkat` fallback on Unix; a create-only rename of the staging handle itself,
+  `SetFileInformationByHandle(FileRenameInfo)`, then a flush, on Windows).
+  Occupied names — including symlinks and dangling symlinks, and a name a
+  racing creator takes between the check and the publication — advance to
+  `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
+- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
+  reuses the reader save contract: refuses symlinks, dangling symlinks and hard
+  links (`nlink != 1`), stages and `fsync`s `.okilum-save-*` in the same folder
+  preserving permissions/DACL, verifies the staged file on disk, and publishes
+  via atomic exchange (`RENAME_EXCHANGE` / `renameatx_np` on Unix;
+  `ReplaceFileW` on Windows). The displaced file must be the revision checked
+  at preparation: on Unix the same inode as well as the same bytes, so a
+  same-bytes replacement with other permissions is refused. On Unix, the
+  proposed inode gets the current source mode before the exchange. Both sides
+  are checked and any mismatch reverses the exchange before the directories
+  are synced. The displaced inode is retained in a private, hidden
+  `.okilum-save-*` directory beside the original. On Windows, the displaced
+  inode is retained in a hidden `.okilum-save-*.previous` file. The full path
+  is returned in `PublishedOutput::displaced_backup`. A Unix volume without
+  an atomic exchange (`EXCHANGE` unsupported, e.g. many network mounts) is
+  refused before the source moves: the link fallback empties the canonical name
+  for a moment and has no recovery record, so a crash there would lose the PDF.
+  `NextTo` still works on such volumes.
+- **Folder chain:** the supplied parent path is never canonicalized. It is
+  opened component by component without following links (Unix `O_NOFOLLOW`,
+  Windows reparse-point refusal), pinned, and revalidated against the supplied
+  path at publication; a symlink anywhere in the chain is refused.
+- **Pre-publish verification:** `write_output` reads the flushed staging file
+  back through a checked descriptor or handle, checks exact byte equality,
+  the `%PDF-` header and the `%%EOF` trailer, opens the bytes in PDFium, verifies
+  page count and renders every page to count ink, then runs `OutputCheck`
+  post-conditions (`expected_pages`, `require_ink_every_page`,
+  `require_unencrypted`, and custom closures). A failed check removes only the
+  owned staging file and leaves the original PDF byte-identical.
+- **Verified bytes are the published bytes:** on Windows the staging file is
+  held open without write sharing from verification on, so it cannot change;
+  `NextTo` publishes by renaming that handle. `Replace` checks the recorded
+  staging identity and bytes under the lock, releases it only because
+  `ReplaceFileW` refuses to open a replacement another handle shares, and
+  re-reads the published file. If the installed file has changed identity or
+  bytes, the checked original is restored and the file at the published name
+  is kept separately. If Windows reports that it moved only the original to
+  backup, recovery restores it to a vacant name through its checked handle.
+  If a concurrent file occupies the name, the original stays at the reported
+  backup path. These recovery paths also apply to Markdown saves on Windows.
+  On Unix, the staging name used for verification is never used for the
+  publication syscall. A fresh inode in a pinned private directory is written
+  with the verified bytes, flushed and compared byte for byte before it can be
+  published. Changing the exposed staging entry cannot affect that inode. The
+  published entry is checked again before syncing the destination directory.
+  The private copy isolates publication from edits to the staging entry by a
+  sync client. A process running as the same user can still modify files it
+  can access.
+- **`ImageFolderSink` (`ImageSink`):** opens and pins its folder at
+  construction and publishes every extracted image (`#3376`) into that same
+  folder through the create-only staging + read-back byte verification + `" 2"`
+  collision suffix path. A write after the supplied path stops naming the
+  pinned folder is refused.
+
+## AcroForm inspection, filling and flattening (S5, #3375)
+
+Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
+`flatten_form`, `fill_form_to_file`, `flatten_form_to_file`, `FormField`,
+`FormFieldKind`, `FormValue`, `FormFillOptions`, `FormError`,
+`UnsupportedFormFeature`, `FormWriteError`):
+
+- **Zeroized open and XFA rejection:** documents open on the single PDFium
+  engine thread via `Engine::load_raw_document` (`FPDF_LoadMemDocument64`).
+  `FPDF_GetFormType` rejects full and foreground XFA forms with
+  `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before any edit or
+  disk write.
+- **Listing fields:** walks widget annotations across all pages inside a
+  PDFium form-fill environment, grouping multi-widget radio groups under their
+  qualified name and reporting kind, value, options, read-only, multiline,
+  multi-select and page indices. For radio widgets without `/AP` (e.g.
+  `/NeedAppearances true`), falls back to `/AS` so the active state is still
+  reported.
+- **Filling with appearance regeneration:** drives PDFium's interactive form
+  APIs (`FORM_SetFocusedAnnot`, `FORM_SelectAllText`, `FORM_ReplaceSelection`,
+  `FORM_SetIndexSelected` for combo/list boxes, widget click + Space fallback
+  for checkboxes/radios, and `FORM_ForceToKillFocus`) so both `/V` and `/AP /N`
+  are updated and independent readers (`lopdf` and `hayro`) observe the new
+  values. Note that PDFium normalizes line breaks in multiline text fields to
+  `\r\n`.
+- **Flattening:** closes the form-fill environment and runs
+  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, removing widget
+  annotations while preserving the rendered field appearances in static page
+  content.
+- **Safe create-only output:** `fill_form_to_file` and `flatten_form_to_file`
+  run all validation and PDFium operations in memory first (writing nothing on
+  error) and publish exclusively through `output::write_output` with
+  create-only `OutputTarget::NextTo` and a post-write readback check verifying
+  filled field values (or zero remaining fields after flatten).
