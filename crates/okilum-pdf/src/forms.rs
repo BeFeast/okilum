@@ -10,16 +10,17 @@
 //! File writes go exclusively through the S2 safe output writer
 //! ([`crate::output::write_output`]) using create-only [`OutputTarget::NextTo`].
 
-use crate::doc::OpenError;
+use crate::doc::{raw_doc_has_signatures, OpenError};
 use crate::engine::with_engine;
 use crate::output::{write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput};
+use crate::save::{save_as_copy, FPDF_INCREMENTAL};
 use pdfium_render::prelude::{
-    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FILEWRITE, FPDF_FORMFILLINFO,
-    FPDF_FORMHANDLE, FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
+    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FORMFILLINFO, FPDF_FORMHANDLE,
+    FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
 };
-use secrecy::SecretString;
-use std::collections::BTreeMap;
-use std::ffi::{c_int, c_ulong, c_void};
+use secrecy::{ExposeSecret, SecretString};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{c_int, c_ulong};
 use std::path::Path;
 use std::ptr::null_mut;
 
@@ -62,12 +63,28 @@ pub enum FormFieldKind {
 }
 
 /// Value of an AcroForm field, used for both inspection and filling.
+///
+/// ## Choice fields (`/Opt` display labels vs. export values)
+///
+/// For [`FormFieldKind::Combo`] and [`FormFieldKind::List`], this API always
+/// exposes and accepts **display labels** (matching PDFium's
+/// `FPDFAnnot_GetOptionLabel`). When a PDF defines `/Opt` with
+/// `[export_value display_label]` pairs (ISO 32000-1 Table 231), selecting a
+/// display label writes the corresponding **export value** into the PDF's `/V`
+/// entry while [`list_form_fields`] continues to report the display label.
+///
+/// For [`FormFieldKind::Radio`], values and [`FormField::options`] use the
+/// widget's on-state export value (e.g. `"red"`, `"blue"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormValue {
     Text(String),
     Checkbox(bool),
+    /// On-state export value of the selected radio widget, or `None` if all off.
     Radio(Option<String>),
+    /// Display label of the selected option (or custom text for editable combo boxes).
     Combo(Option<String>),
+    /// Display labels of selected options. Readback verification is independent
+    /// of input order; [`list_form_fields`] returns selections in option order.
     List(Vec<String>),
     None,
 }
@@ -78,6 +95,9 @@ pub struct FormField {
     pub name: String,
     pub kind: FormFieldKind,
     pub value: FormValue,
+    /// Available choices: display labels for [`FormFieldKind::Combo`] and
+    /// [`FormFieldKind::List`], or on-state export values for
+    /// [`FormFieldKind::Radio`].
     pub options: Vec<String>,
     pub read_only: bool,
     pub multiline: bool,
@@ -91,12 +111,21 @@ pub struct FormFillOptions {
     /// Flatten all pages after filling so widgets are removed and their
     /// appearances become static page content.
     pub flatten: bool,
+    /// Allow a non-incremental rewrite (such as flattening) that invalidates
+    /// existing digital signatures in the output copy.
+    ///
+    /// Defaults to `false`: non-incremental operations on a signed PDF return
+    /// [`FormError::SignedDocument`] so callers can warn the user first.
+    /// Filling without flattening saves incrementally and preserves the
+    /// original signed bytes as a prefix.
+    pub allow_invalidate_signatures: bool,
 }
 
 /// Form features that are explicitly not supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedFormFeature {
     Xfa,
+    SecurityHandler,
 }
 
 /// Errors returned by form inspection, filling and flattening.
@@ -107,9 +136,19 @@ pub enum FormError {
     Unreadable,
     Unsupported(UnsupportedFormFeature),
     PermissionDenied,
+    SignedDocument,
+    EmptyFillRequest,
     FieldNotFound(String),
     FieldReadOnly(String),
-    InvalidValue { field: String, reason: String },
+    InvalidValue {
+        field: String,
+        reason: String,
+    },
+    ValueMismatch {
+        field: String,
+        expected: FormValue,
+        actual: FormValue,
+    },
     FlattenFailed(String),
     SaveFailed(String),
     Engine,
@@ -124,12 +163,29 @@ impl std::fmt::Display for FormError {
             Self::Unsupported(UnsupportedFormFeature::Xfa) => {
                 f.write_str("XFA forms are not supported")
             }
+            Self::Unsupported(UnsupportedFormFeature::SecurityHandler) => {
+                f.write_str("PDF uses an unsupported security handler")
+            }
             Self::PermissionDenied => f.write_str("PDF permissions forbid modifying forms"),
+            Self::SignedDocument => f.write_str(
+                "PDF contains digital signatures that would be invalidated by a non-incremental rewrite",
+            ),
+            Self::EmptyFillRequest => {
+                f.write_str("form fill request has no field values and flattening is disabled")
+            }
             Self::FieldNotFound(name) => write!(f, "form field not found: {name}"),
             Self::FieldReadOnly(name) => write!(f, "form field is read-only: {name}"),
             Self::InvalidValue { field, reason } => {
                 write!(f, "invalid value for form field {field:?}: {reason}")
             }
+            Self::ValueMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "form field {field:?} read back as {actual:?}, expected {expected:?}"
+            ),
             Self::FlattenFailed(reason) => write!(f, "failed to flatten form: {reason}"),
             Self::SaveFailed(reason) => write!(f, "failed to save form PDF: {reason}"),
             Self::Engine => f.write_str("PDFium engine is unavailable"),
@@ -145,7 +201,7 @@ impl From<OpenError> for FormError {
             OpenError::NeedsPassword => Self::NeedsPassword,
             OpenError::WrongPassword => Self::WrongPassword,
             OpenError::Unreadable => Self::Unreadable,
-            OpenError::Unsupported => Self::Engine,
+            OpenError::Unsupported => Self::Unsupported(UnsupportedFormFeature::SecurityHandler),
         }
     }
 }
@@ -288,39 +344,15 @@ impl Drop for Annot<'_> {
     }
 }
 
-#[repr(C)]
-struct WriteSink {
-    base: FPDF_FILEWRITE,
-    bytes: Vec<u8>,
-}
-
-unsafe extern "C" fn write_block(
-    this: *mut FPDF_FILEWRITE,
-    data: *const c_void,
-    size: c_ulong,
-) -> c_int {
-    // SAFETY: `this` is the first field of a live `#[repr(C)] WriteSink`.
-    let sink = unsafe { &mut *this.cast::<WriteSink>() };
-    let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-    sink.bytes.extend_from_slice(slice);
-    1
-}
-
-fn save_document(doc: &RawDoc<'_>) -> Result<Vec<u8>, FormError> {
-    let mut sink = WriteSink {
-        base: FPDF_FILEWRITE {
-            version: 1,
-            WriteBlock: Some(write_block),
-        },
-        bytes: Vec::new(),
-    };
-    let ok = unsafe { doc.api.FPDF_SaveAsCopy(doc.handle, &mut sink.base, 0) };
-    if ok == 0 || sink.bytes.is_empty() {
+fn save_document(doc: &RawDoc<'_>, flags: u32) -> Result<Vec<u8>, FormError> {
+    let bytes = save_as_copy(doc.api, doc.handle, flags)
+        .ok_or_else(|| FormError::SaveFailed("PDFium FPDF_SaveAsCopy returned failure".into()))?;
+    if bytes.is_empty() {
         return Err(FormError::SaveFailed(
-            "PDFium FPDF_SaveAsCopy returned failure".into(),
+            "PDFium FPDF_SaveAsCopy returned empty output".into(),
         ));
     }
-    Ok(sink.bytes)
+    Ok(bytes)
 }
 
 fn read_utf16_field(call: impl Fn(*mut FPDF_WCHAR, c_ulong) -> c_ulong) -> String {
@@ -972,10 +1004,102 @@ fn flatten_all_pages(doc: &RawDoc<'_>) -> Result<(), FormError> {
     Ok(())
 }
 
+fn verify_applied_values(
+    after: &[FieldRecord],
+    expected_values: &BTreeMap<String, FormValue>,
+) -> Result<(), FormError> {
+    let by_name: BTreeMap<&str, &FormValue> = after
+        .iter()
+        .map(|rec| (rec.field.name.as_str(), &rec.field.value))
+        .collect();
+    for (name, expected) in expected_values {
+        match by_name.get(name.as_str()) {
+            Some(actual) if values_match(actual, expected) => {}
+            Some(actual) => {
+                return Err(FormError::ValueMismatch {
+                    field: name.clone(),
+                    expected: expected.clone(),
+                    actual: (*actual).clone(),
+                });
+            }
+            None => return Err(FormError::FieldNotFound(name.clone())),
+        }
+    }
+    Ok(())
+}
+
+/// Remove stale `/AcroForm` metadata (`/Fields`, `/NeedAppearances`, and the
+/// catalog `/AcroForm` entry) after a full flatten so independent readers no
+/// longer report removed widgets as form fields.
+///
+/// If the flattened PDF is encrypted, re-encrypts with the original
+/// `EncryptionState` so encryption is never silently dropped.
+fn strip_flattened_acroform(
+    bytes: &[u8],
+    password: Option<&SecretString>,
+) -> Result<Vec<u8>, FormError> {
+    let mut doc = match password {
+        Some(pw) => lopdf::Document::load_mem_with_options(
+            bytes,
+            lopdf::LoadOptions::with_password(pw.expose_secret()),
+        )
+        .or_else(|_| lopdf::Document::load_mem(bytes)),
+        None => lopdf::Document::load_mem(bytes),
+    }
+    .map_err(|err| {
+        FormError::FlattenFailed(format!("lopdf could not load flattened PDF: {err}"))
+    })?;
+
+    let was_encrypted = doc.was_encrypted();
+    let encryption_state = if was_encrypted {
+        Some(doc.encryption_state.clone().ok_or_else(|| {
+            FormError::FlattenFailed(
+                "cannot preserve encryption metadata while cleaning flattened AcroForm".into(),
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let acroform_ref = doc
+        .catalog()
+        .ok()
+        .and_then(|cat| cat.get(b"AcroForm").ok().cloned());
+    if acroform_ref.is_none() {
+        return Ok(bytes.to_vec());
+    }
+    if let Some(lopdf::Object::Reference(id)) = acroform_ref {
+        if let Ok(dict) = doc.get_dictionary_mut(id) {
+            dict.remove(b"Fields");
+            dict.remove(b"NeedAppearances");
+        }
+    }
+    if let Ok(catalog) = doc.catalog_mut() {
+        catalog.remove(b"AcroForm");
+    }
+
+    if let Some(state) = encryption_state {
+        doc.encrypt(&state).map_err(|err| {
+            FormError::FlattenFailed(format!("lopdf could not re-encrypt flattened PDF: {err}"))
+        })?;
+    }
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).map_err(|err| {
+        FormError::FlattenFailed(format!("lopdf could not save cleaned flattened PDF: {err}"))
+    })?;
+    Ok(out)
+}
+
 /// List all AcroForm fields in `bytes`, including name, kind, current value,
 /// options, read-only flag and page indices.
 ///
-/// Returns [`FormError::Unsupported`]`(`[`UnsupportedFormFeature::Xfa`]`)` on XFA forms.
+/// Choice fields (`Combo` and `List`) report display labels in
+/// [`FormField::options`] and [`FormField::value`]; see [`FormValue`].
+///
+/// Returns [`FormError::Unsupported`]`(`[`UnsupportedFormFeature::Xfa`]`)` on
+/// XFA forms and [`FormError::Unsupported`]`(`[`UnsupportedFormFeature::SecurityHandler`]`)`
+/// on unsupported security handlers.
 pub fn list_form_fields(
     bytes: &[u8],
     password: Option<&SecretString>,
@@ -992,7 +1116,7 @@ pub fn list_form_fields(
         let records = collect_fields(&doc, &form)?;
         Ok(records.into_iter().map(|r| r.field).collect())
     })
-    .map_err(FormError::from)?
+    .map_err(|_| FormError::Engine)?
 }
 
 fn fill_form_with_page_count(
@@ -1001,7 +1125,10 @@ fn fill_form_with_page_count(
     values: &BTreeMap<String, FormValue>,
     options: FormFillOptions,
 ) -> Result<(Vec<u8>, usize), FormError> {
-    with_engine(|engine| {
+    if values.is_empty() && !options.flatten {
+        return Err(FormError::EmptyFillRequest);
+    }
+    let (saved, page_count) = with_engine(|engine| {
         let (handle, has_nonempty_password) = engine.load_raw_document(bytes, password)?;
         let doc = RawDoc {
             handle,
@@ -1019,23 +1146,52 @@ fn fill_form_with_page_count(
             !values.is_empty(),
             options.flatten,
         )?;
+        let signed = raw_doc_has_signatures(doc.api, doc.handle, bytes, password);
+        if signed && options.flatten && !options.allow_invalidate_signatures {
+            return Err(FormError::SignedDocument);
+        }
         {
             let form = FormEnv::new(&doc)?;
             let fields = collect_fields(&doc, &form)?;
             validate_fill_plan(&fields, values)?;
             apply_values(&doc, &form, values)?;
+            if !values.is_empty() {
+                let after = collect_fields(&doc, &form)?;
+                verify_applied_values(&after, values)?;
+            }
         }
         if options.flatten {
             flatten_all_pages(&doc)?;
         }
-        let saved = save_document(&doc)?;
+        let save_flags = if signed && !options.flatten {
+            FPDF_INCREMENTAL
+        } else {
+            0
+        };
+        let saved = save_document(&doc, save_flags)?;
         Ok((saved, page_count as usize))
     })
-    .map_err(FormError::from)?
+    .map_err(|_| FormError::Engine)??;
+
+    let saved = if options.flatten {
+        strip_flattened_acroform(&saved, password)?
+    } else {
+        saved
+    };
+    Ok((saved, page_count))
 }
 
 /// Fill AcroForm fields in `bytes` and optionally flatten all pages, returning
 /// the new PDF bytes in memory. Writes nothing to disk.
+///
+/// - Rejects empty `values` when `options.flatten` is `false` with
+///   [`FormError::EmptyFillRequest`].
+/// - Reads back every modified field in memory before flattening or saving,
+///   returning [`FormError::ValueMismatch`] if PDFium truncated or altered a
+///   value (for example, due to `/MaxLen` or comb fields).
+/// - On signed PDFs, filling without flattening saves incrementally to preserve
+///   the signed byte range; flattening returns [`FormError::SignedDocument`]
+///   unless [`FormFillOptions::allow_invalidate_signatures`] is `true`.
 pub fn fill_form(
     bytes: &[u8],
     password: Option<&SecretString>,
@@ -1052,15 +1208,19 @@ pub fn flatten_form(bytes: &[u8], password: Option<&SecretString>) -> Result<Vec
         bytes,
         password,
         &BTreeMap::new(),
-        FormFillOptions { flatten: true },
+        FormFillOptions {
+            flatten: true,
+            ..Default::default()
+        },
     )
 }
 
 /// Fill (and optionally flatten) a PDF file and publish the verified result as
 /// a create-only new file next to `source_path` via the S2 safe output writer.
 ///
-/// Any invalid input, unsupported XFA form, permission error, or field error
-/// returns an error before creating any file on disk.
+/// Any invalid input, unsupported XFA form, permission error, signed-document
+/// refusal, empty fill request, or field error returns an error before
+/// creating any file on disk.
 pub fn fill_form_to_file(
     source_path: &Path,
     password: Option<&SecretString>,
@@ -1068,6 +1228,9 @@ pub fn fill_form_to_file(
     options: FormFillOptions,
     output_name: Option<&str>,
 ) -> Result<PublishedOutput, FormWriteError> {
+    if values.is_empty() && !options.flatten {
+        return Err(FormError::EmptyFillRequest.into());
+    }
     let source_bytes = std::fs::read(source_path)
         .map_err(|err| FormWriteError::Output(OutputError::Io(err.into())))?;
     let (filled_bytes, expected_pages) =
@@ -1133,6 +1296,11 @@ fn normalize_newlines(s: &str) -> String {
 fn values_match(actual: &FormValue, expected: &FormValue) -> bool {
     match (actual, expected) {
         (FormValue::Text(a), FormValue::Text(b)) => normalize_newlines(a) == normalize_newlines(b),
+        (FormValue::List(a), FormValue::List(b)) => {
+            let a_set: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+            let b_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+            a_set == b_set
+        }
         _ => actual == expected,
     }
 }
@@ -1148,7 +1316,10 @@ pub fn flatten_form_to_file(
         source_path,
         password,
         &BTreeMap::new(),
-        FormFillOptions { flatten: true },
+        FormFillOptions {
+            flatten: true,
+            ..Default::default()
+        },
         output_name,
     )
 }

@@ -32,7 +32,7 @@ mod spikes;
 mod tests;
 
 pub use clipboard::{clipboard_image, copy_image, CopyError};
-pub use doc::{EncryptionInfo, OpenError, PdfDocument, Permissions};
+pub use doc::{has_signatures, EncryptionInfo, OpenError, PdfDocument, Permissions};
 pub use engine::{
     configure_library_location, library_location, with_engine, Engine, LibraryLocation,
 };
