@@ -1349,13 +1349,12 @@ impl Reader {
             }
             PaletteItem::Project(row) => {
                 self.close_quick_open(window, cx);
-                if let Some(id) = row
-                    .key
-                    .t3_id
-                    .as_ref()
-                    .filter(|id| self.project_navigation.t3.active_id.as_ref() != Some(*id))
-                {
-                    self.enter_t3_project(id, window, cx);
+                if let Some(id) = row.key.t3_id.as_ref() {
+                    if let Some(thread_id) = row.key.thread_id.as_ref() {
+                        self.enter_t3_project_thread(id, thread_id, window, cx);
+                    } else if self.project_navigation.t3.active_id.as_ref() != Some(id) {
+                        self.enter_t3_project(id, window, cx);
+                    }
                 }
             }
             PaletteItem::AllProjects => {

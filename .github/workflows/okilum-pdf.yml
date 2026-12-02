@@ -1,0 +1,228 @@
+name: okilum-pdf
+on:
+  push:
+    branches: ['agent-checks-fast/**']
+    tags: ['okilum-pdf-v*']
+    paths:
+      - '.github/workflows/okilum-pdf.yml'
+      - '.forgejo/workflows/okilum-pdf-release.yml'
+      - 'scripts/pdf-app/**'
+      - 'scripts/arch/PKGBUILD.pdf'
+      - 'scripts/arch/build.sh'
+      - 'scripts/appimage/build.sh'
+      - 'scripts/pdfium-setup.py'
+      - 'scripts/windows/pack.sh'
+      - 'crates/okilum-pdf*/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '4'
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve package version
+        id: version
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/tags/*)
+              git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+              version=$(python3 scripts/pdf-app/pdf-release.py version --tag "$GITHUB_REF_NAME")
+              ;;
+            *) version="0.0.$GITHUB_RUN_NUMBER" ;;
+          esac
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Render package icons from the approved SVG
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-env"
+          "$RUNNER_TEMP/icon-env/bin/pip" install CairoSVG==2.8.2
+          icon=crates/okilum-shell/assets/brand/app-icon-light.svg
+          "$RUNNER_TEMP/icon-env/bin/python" scripts/windows-icon.py "$icon" icons/okilum-pdf.ico
+          mkdir icons/OkilumPDF.iconset
+          for size in 16 32 128 256 512; do
+            "$RUNNER_TEMP/icon-env/bin/cairosvg" "$icon" --output-width "$size" --output-height "$size" \
+              -o "icons/OkilumPDF.iconset/icon_${size}x${size}.png"
+            "$RUNNER_TEMP/icon-env/bin/cairosvg" "$icon" --output-width "$((size * 2))" --output-height "$((size * 2))" \
+              -o "icons/OkilumPDF.iconset/icon_${size}x${size}@2x.png"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdf-icons
+          path: icons
+          if-no-files-found: error
+  appimage:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=bfd'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu 22.04 build dependencies
+        run: |
+          sudo bash scripts/ci/hosted-ubuntu-apt.sh \
+            build-essential cmake pkg-config curl git file patchelf libglib2.0-bin \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libvulkan1
+      - name: Build and smoke-test the PDF AppImage
+        run: |
+          bash scripts/appimage/build.sh okilum-pdf
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          dist/pdf-appimage/Okilum-PDF-x86_64.AppImage --help
+          cd dist/pdf-appimage
+          sha256sum -c SHA256SUMS
+          ./Okilum-PDF-x86_64.AppImage --appimage-extract
+          cmp AppDir/usr/lib/okilum-pdf/libpdfium.so squashfs-root/usr/lib/okilum-pdf/libpdfium.so
+          test -s squashfs-root/usr/share/licenses/okilum-pdf/PDFium/pdfium.txt
+          test -s squashfs-root/usr/share/licenses/okilum-pdf/THIRD_PARTY_NOTICES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okilum-pdf-appimage-${{ github.sha }}
+          path: dist/pdf-appimage/Okilum-PDF-x86_64.AppImage
+          if-no-files-found: error
+  arch:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: archlinux:base-devel@sha256:51dd3d24f7fba779e7c471caeee7804c50e8c134ad948e19685a1c83a42facc3
+    env:
+      OKILUM_PDF_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Install Arch build and packaging tools
+        run: |
+          pacman -Syu --noconfirm --needed nodejs git python curl cmake clang mold \
+            wayland libxkbcommon libxkbcommon-x11 fontconfig freetype2 libxcb \
+            vulkan-icd-loader librsvg desktop-file-utils
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and install the PDF package in the container
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$PWD"
+          runuser -u builder -- env OKILUM_PDF_VERSION="$OKILUM_PDF_VERSION" \
+            OKILUM_BUILD_VERSION="$GITHUB_RUN_NUMBER" bash scripts/arch/build.sh okilum-pdf
+          pacman -U --noconfirm dist/pdf-arch/okilum-pdf-*.pkg.tar.zst
+          desktop-file-validate /usr/share/applications/com.befeast.okilum.pdf.desktop
+          okilum-pdf --help
+          test -s /usr/share/licenses/okilum-pdf/PDFium/pdfium.txt
+          test -s /usr/share/licenses/okilum-pdf/THIRD_PARTY_NOTICES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okilum-pdf-arch-${{ github.sha }}
+          path: dist/pdf-arch/okilum-pdf-*.pkg.tar.zst
+          if-no-files-found: error
+  macos:
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      OKILUM_PDF_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pdf-icons
+          path: icons
+      - name: Build and smoke-test the PDF app bundle
+        run: |
+          scripts/vendor-setup.sh
+          scripts/vendor-setup.sh --verify
+          cargo build --release --locked --target aarch64-apple-darwin -p okilum-pdf-app --bin okilum-pdf
+          bash scripts/pdf-app/package-macos.sh dist/pdf-macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okilum-pdf-macos-unsigned-${{ github.sha }}
+          path: dist/pdf-macos/Okilum-PDF-macos-arm64.zip
+          if-no-files-found: error
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      OKILUM_PDF_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Preserve vendor patch line endings
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pdf-icons
+          path: dist/pdf-windows/icons
+      - name: Build and smoke-test unsigned Velopack packaging
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pdf-windows/payload | Out-Null
+          Copy-Item dist/pdf-windows/icons/okilum-pdf.ico dist/pdf-windows/payload
+          pwsh -NoProfile -File scripts/pdf-app/build-windows.ps1
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okilum-pdf-windows-payload-${{ github.sha }}
+          path: dist/pdf-windows/payload/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
+        with:
+          name: okilum-pdf-windows-unsigned-${{ github.sha }}
+          path: dist/pdf-windows/unsigned/
+          if-no-files-found: error
+  macos-sign:
+    if: startsWith(github.ref, 'refs/tags/okilum-pdf-v') && github.event_name == 'push'
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: okilum-pdf-release
+    env:
+      OKILUM_SIGNING_IDENTITY: ${{ vars.OKILUM_SIGNING_IDENTITY }}
+      OKILUM_NOTARY_PROFILE: ${{ vars.OKILUM_NOTARY_PROFILE }}
+      OKILUM_MAC_NOTARY_TEAM: ${{ secrets.OKILUM_MAC_NOTARY_TEAM }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: okilum-pdf-macos-unsigned-${{ github.sha }}
+          path: dist/pdf-macos-unsigned
+      - name: Create an ephemeral release keychain
+        env:
+          PRODUCT_SOURCE: ${{ github.sha }}
+          OKILUM_MAC_CERT_SHA256: ${{ secrets.OKILUM_MAC_CERT_SHA256 }}
+          OKILUM_MAC_DEVELOPER_ID_P12: ${{ secrets.OKILUM_MAC_DEVELOPER_ID_P12 }}
+          OKILUM_MAC_DEVELOPER_ID_PASSWORD: ${{ secrets.OKILUM_MAC_DEVELOPER_ID_PASSWORD }}
+          OKILUM_MAC_NOTARY_APPLE_ID: ${{ secrets.OKILUM_MAC_NOTARY_APPLE_ID }}
+          OKILUM_MAC_NOTARY_PASSWORD: ${{ secrets.OKILUM_MAC_NOTARY_PASSWORD }}
+        run: python3 scripts/releases/macos-keychain.py setup-pdf
+      - name: Sign PDFium and the bundle, notarize and staple
+        run: bash scripts/pdf-app/sign-macos.sh dist/pdf-macos-unsigned/Okilum-PDF-macos-arm64.zip dist/pdf-macos-signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: okilum-pdf-macos-signed-${{ github.sha }}
+          path: dist/pdf-macos-signed/Okilum-PDF-macos-arm64.zip
+          if-no-files-found: error
+      - if: always()
+        run: python3 scripts/releases/macos-keychain.py cleanup

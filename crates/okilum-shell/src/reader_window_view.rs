@@ -157,7 +157,7 @@ pub(super) fn reader_more_menu(
                     .menu("Recover link moves…", Box::new(RecoverLinkMoves))
             })
             .separator()
-            .menu("Recent files…", Box::new(ShowRecentFiles))
+            .menu("Recent (all vaults)…", Box::new(ShowRecentFiles))
             .menu("Open file…", Box::new(reader_open::OpenFile))
             .menu("Open folder…", Box::new(reader_open::OpenFolder))
             .menu(mode_label, Box::new(SwitchWindowMode))
@@ -1328,7 +1328,7 @@ impl Reader {
                     if panel == reader_layout::Panel::Backlinks
                         && self.project_navigation.active.is_some()
                     {
-                        self.render_manager_panel()
+                        self.render_manager_panel(cx)
                     } else {
                         self.side_panel(panel == reader_layout::Panel::Notes)
                     }
@@ -1337,7 +1337,7 @@ impl Reader {
         // A mounted native conversation supplies its own identity/status/actions.
         // Do not stack the Reader's generic Manager title above that header.
         let manager_headerless = self.project_navigation.active.is_some()
-            && (self.project.is_some() || self.has_t3_dashboard_manager());
+            && ((self.project_open && self.project.is_some()) || self.has_t3_dashboard_manager());
         let panels: Vec<_> = [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks]
             .into_iter()
             .filter(|panel| workspace_panels.visible(*panel, available))
@@ -1529,8 +1529,12 @@ impl Reader {
             .on_action(cx.listener(|this, _: &ToggleShortcutSheet, window, cx| {
                 this.toggle_shortcut_sheet(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &RecentOlder, _, cx| this.cycle_recent(1, cx)))
-            .on_action(cx.listener(|this, _: &RecentNewer, _, cx| this.cycle_recent(-1, cx)))
+            .on_action(
+                cx.listener(|this, _: &RecentOlder, window, cx| this.cycle_recent(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RecentNewer, window, cx| this.cycle_recent(-1, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &PaletteNext, _, cx| this.move_quick_open(1, cx)))
             .on_action(cx.listener(|this, _: &PalettePrevious, _, cx| this.move_quick_open(-1, cx)))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(None, window, cx)))
@@ -2064,7 +2068,7 @@ impl Reader {
                         .size_full(),
                     ),
             )
-            .when(self.recent_switcher.open(), |view| {
+            .when(self.recent_switcher.visible(), |view| {
                 view.child(self.render_recent(cx))
             })
             .when(self.quick_open.open, |view| {

@@ -1,0 +1,82 @@
+# An unavailable linked catalog remains actionable and recovers automatically.
+# A slow thread list shows a loading state. Activity remains visible on
+# both projects, and identically titled projects have a machine label.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  linked_discovery_unsupported: true
+  projects:
+    - {id: local, title: Shared Studio, workspaceRoot: /fixture/local}
+  linked:
+    - id: peer
+      label: Remote Station
+      first_thread_delay: 14
+      projects:
+        - {id: studio, title: Shared Studio, workspaceRoot: /fixture/remote}
+        - {id: design, title: Design Workshop, workspaceRoot: /fixture/design}
+        - {id: garden, title: Garden Journal, workspaceRoot: /fixture/garden, updatedAt: '2026-11-18T10:00:00Z'}
+      threads:
+        - {threadId: worker, projectId: studio, title: Remote Builder, status: running,
+           model: Codex Sol, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+        - {threadId: design-worker, projectId: design, title: Review Design, status: failed,
+           model: Codex Sol, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '2026-11-20T10:00:00Z'}
+steps:
+  - id: show-discovery-error
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [LINKED ENVIRONMENTS, Retry, Settings]
+  - id: discovery-error-by-activity
+    click_word: activity
+    text_order: [LINKED ENVIRONMENTS, Retry, Settings]
+  - id: recover-without-retry-click
+    t3_linked_discovery_unsupported: false
+    wait: 10
+    text: Remote Station
+  - id: select-remote-project
+    type: Remote Station Shared Studio
+    text: Shared Studio
+  - id: loading-remote-dashboard
+    keys: [Return]
+    wait: 0.5
+    text: Loading
+    text_absent: No manager thread
+  - id: loaded-remote-dashboard
+    wait: 16
+    text_order: [RUNNING NOW, Remote Builder]
+  - id: leave-dashboard
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: activity-persists-after-switch
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text_order: [RECENT ACTIVITY, Shared Studio, running, Remote Station]
+  - id: activity-for-unopened-projects
+    keys: [Escape]
+    wait: 1
+    text_order: [RECENT ACTIVITY, Shared Studio, running, Remote Station, Design Workshop, failed, '2026-11-20', Garden Journal, '2026-11-18', NO ACTIVITY DATE, Shared Studio]
+    t3_bulk_linked_threads: true
+  - id: expired-by-activity
+    t3_linked:
+      - {id: peer, label: Remote Station, status: expired}
+    wait: 7
+    text_order: [REMOTE STATION, Link expired, Retry, Settings]
+  - id: unreachable-by-activity
+    t3_linked:
+      - {id: peer, label: Remote Station, error: Machine offline}
+    wait: 7
+    text_order: [REMOTE STATION, Machine offline, Retry, Settings]
+  - id: unreachable-by-group
+    click_word: Groups
+    text_order: [REMOTE STATION, Machine offline, Retry, Settings]

@@ -173,11 +173,17 @@ async fn focus_return_pairs_once_narrows_scope_and_persists_only_the_native_cred
     let returns = focus_returns.clone();
     let focus_env = env.clone();
     let delivered_link = format!("{}/pair#token=23456789ABCD", env.origin());
+    let refreshed_origins = Arc::new(Mutex::new(Vec::new()));
+    let refreshes = refreshed_origins.clone();
     let (root, visual) = cx.add_window_view(|window, cx| {
         // The production Settings/panel observes Connections; this minimal
         // surface must notify the condition waiter on the same global updates.
         cx.observe_global::<Connections>(|_, cx| cx.notify())
             .detach();
+        observe_pairing(cx, move |_, origin, _| {
+            refreshes.lock().unwrap().push(origin.to_owned());
+        })
+        .detach();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
                 if entry(&focus_env, cx).stage == Stage::Waiting {
@@ -226,6 +232,7 @@ async fn focus_return_pairs_once_narrows_scope_and_persists_only_the_native_cred
         consume_clipboard(project::credentials::Store::default(), cx); // Duplicate activation must not exchange twice.
     });
     visual.update(|_, cx| {
+        assert!(refreshed_origins.lock().unwrap().is_empty());
         let e = entry(&env, cx);
         assert_eq!(e.stage, Stage::Error);
         assert!(
@@ -255,6 +262,7 @@ async fn focus_return_pairs_once_narrows_scope_and_persists_only_the_native_cred
         .await;
     visual.update(|_, cx| {
         let e = entry(&env, cx);
+        assert_eq!(*refreshed_origins.lock().unwrap(), vec![env.origin()]);
         assert_eq!(e.stage, Stage::Connected);
         assert!(e.client.is_some());
         assert!(e.expiry.is_some());
@@ -287,6 +295,7 @@ async fn focus_return_pairs_once_narrows_scope_and_persists_only_the_native_cred
         .condition(&root, |_, cx| entry(&env, cx).stage == Stage::Error)
         .await;
     visual.update(|_, cx| {
+        assert_eq!(*refreshed_origins.lock().unwrap(), vec![env.origin()]);
         let error = entry(&env, cx).error.unwrap();
         assert!(!error.contains("23456789ABCD"));
         assert!(!error.contains("synthetic-native-secret"));

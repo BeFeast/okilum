@@ -209,6 +209,93 @@ fn live_status_changes_do_not_scroll_back_to_the_selected_project(cx: &mut TestA
     });
 }
 
+/// #3447: the same on the T3 path. Every shell-stream update republishes all
+/// T3 entries through `update_t3`; it must not scroll back to the selection.
+#[gpui::test]
+fn t3_updates_do_not_scroll_back_to_the_selected_project(cx: &mut TestAppContext) {
+    use okilum_t3::projects::catalog::{Activity, Group as T3Group};
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        gpui_component::init(cx);
+    });
+    let root = PathBuf::from("vault");
+    let entries = |running: usize| {
+        (0..80)
+            .map(|i| {
+                let folder = root.join(format!("Dev/Areas/Project{i:02}"));
+                picker::T3Entry {
+                    id: format!("project-{i:02}"),
+                    peer: None,
+                    group: T3Group::Brain,
+                    vault_folder: Some(folder.clone()),
+                    vault_root: Some(root.clone()),
+                    vault_name: None,
+                    linked_vault_issue: None,
+                    workspace_root: Some(format!("/checkouts/project-{i:02}")),
+                    repository: None,
+                    activity: Activity {
+                        running: usize::from(i == 0) * running,
+                        ..Default::default()
+                    },
+                    threads: Vec::new(),
+                    project: Project {
+                        folder,
+                        name: format!("Project{i:02}"),
+                        kind: Kind::Knowledge,
+                        environment: None,
+                        manager_project: None,
+                        manager: Manager::NotStarted,
+                        appearance: Default::default(),
+                    },
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let model = PickerModel::new(root.clone(), Discovery::default(), Vec::new());
+    let mut entity = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let picker = cx.new(|cx| ProjectsPicker::new(model, Presentation::Page, window, cx));
+        entity = Some(picker.clone());
+        Root::new(picker, window, cx)
+    });
+    let picker = entity.unwrap();
+    picker.update_in(visual, |p, _, cx| {
+        p.update_t3(entries(0), Vec::new(), Vec::new(), None, false, cx)
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    picker.update_in(visual, |p, _, _| {
+        p.scroll.set_offset(point(px(0.), px(-400.)))
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let before = picker.read_with(visual, |p, _| (p.scroll.offset(), p.selected.clone()));
+    assert!(
+        before.0.y < px(0.),
+        "positive control: a scrollable T3 list moved away from the first row"
+    );
+    assert!(before.1.is_some(), "positive control: a row is selected");
+    picker.update_in(visual, |p, _, cx| {
+        p.update_t3(entries(1), Vec::new(), Vec::new(), None, false, cx)
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    picker.read_with(visual, |p, _| {
+        assert_eq!(p.scroll.offset(), before.0, "a T3 update keeps the scroll");
+        assert_eq!(p.selected, before.1);
+        assert!(
+            p.items.iter().any(|i| matches!(i, Item::Project(row)
+                if row.project.name == "Project00"
+                    && row.t3.as_ref().is_some_and(|t3| t3.activity.running == 1))),
+            "positive control: the update reached the row"
+        );
+    });
+    // The user's own move still brings the selection into view.
+    picker.update_in(visual, |p, _, cx| p.move_selection(1, cx));
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    picker.read_with(visual, |p, _| {
+        assert_ne!(p.scroll.offset(), before.0, "keyboard moves scroll")
+    });
+}
+
 #[gpui::test]
 fn leave_project_closes_the_popover_only_while_a_project_is_active(cx: &mut TestAppContext) {
     cx.update(|cx| {

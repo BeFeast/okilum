@@ -1664,6 +1664,21 @@ impl Settings {
                             ),
                         cx,
                     ))
+                    .child(setting_row(
+                        "Show previews in Recent",
+                        "Display scaled-down note previews in the Recent switcher. When off, Recent shows a compact list.",
+                        div()
+                            .debug_selector(|| "settings-recent-previews-control".into())
+                            .child(
+                                Switch::new("settings-recent-previews")
+                                    .accessibility_label("Show previews in Recent")
+                                    .checked(reader_ui_state::recent_previews(cx))
+                                    .on_click(|value, _, cx| {
+                                        reader_ui_state::set_recent_previews(*value, cx)
+                                    }),
+                            ),
+                        cx,
+                    ))
                     .child(ui_zoom_step_setting(cx))
                     .child(
                         v_flex()

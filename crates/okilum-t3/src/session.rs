@@ -418,6 +418,27 @@ impl ManagerGateway for SessionGateway {
         self.projects()
     }
 
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        let Some(client) = self.project_stream_client().map_err(|error| match error {
+            crate::stream::StreamError::Expired => GatewayError::Expired,
+            crate::stream::StreamError::PairingRequired => self.not_paired(),
+            other => GatewayError::Unreachable(other.to_string()),
+        })?
+        else {
+            return Err(GatewayError::Unsupported {
+                tool: "t3_environment_links".into(),
+            });
+        };
+        client.linked_environments().map_err(|error| match error {
+            crate::stream::StreamError::Expired => GatewayError::Expired,
+            crate::stream::StreamError::PairingRequired => self.not_paired(),
+            crate::stream::StreamError::Rejected => GatewayError::Unsupported {
+                tool: "peerLinks.list".into(),
+            },
+            other => GatewayError::Unreachable(other.to_string()),
+        })
+    }
+
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
         self.projects()?
             .into_iter()
@@ -643,19 +664,24 @@ impl ManagerGateway for PairedGateway {
     }
 
     fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
-        self.mcp.linked_environments()
+        match self.mcp.linked_environments() {
+            Ok(links) => Ok(links),
+            Err(
+                GatewayError::NotConnected
+                | GatewayError::NotPaired { .. }
+                | GatewayError::Expired
+                | GatewayError::Revoked,
+            ) if matches!(self.session.native, Some(Some(_))) => self.session.linked_environments(),
+            Err(error) => Err(error),
+        }
     }
 
     fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {
         self.mcp.linked_projects(environment_id)
     }
 
-    fn linked_project_threads(
-        &self,
-        environment_id: &str,
-        project_id: &str,
-    ) -> GatewayResult<Vec<ThreadSummary>> {
-        self.mcp.linked_project_threads(environment_id, project_id)
+    fn linked_threads(&self, environment_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.mcp.linked_threads(environment_id)
     }
 
     fn project_stream_client(
@@ -690,6 +716,13 @@ impl ManagerGateway for PairedGateway {
         self.projects_call(
             |s| s.create_project(title, workspace_root),
             |m| m.create_project(title, workspace_root),
+        )
+    }
+
+    fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.projects_call(
+            |s| s.picker_threads(project_id),
+            |m| m.picker_threads(project_id),
         )
     }
 

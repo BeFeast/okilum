@@ -1,0 +1,85 @@
+# A scratch window has visited four drafts. A tap toggles the two newest.
+# Control stays down across both Tab presses while the list is inspected.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Orchard Ledger
+
+  Golden pears are ready for harvest.
+region: [50, 95, 1266, 640]
+ready_text: Golden pears are ready for harvest
+steps:
+  - id: create-first-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 6
+  - id: label-first-draft
+    type: First Lantern Rehearsal
+    text: First Lantern Rehearsal
+  - id: create-second-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 1
+  - id: label-second-draft
+    type: "Second Harbor Dispatch\n\nCargo is ready for loading."
+    text: Cargo is ready for loading.
+  - id: create-third-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 1
+  - id: label-third-draft
+    type: "Third Meadow Survey\n\nWildflowers line the trail."
+    text: Wildflowers line the trail.
+  - id: create-fourth-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 1
+  - id: label-fourth-draft
+    type: "Fourth Orchard Calendar\n\nApples ripen in September."
+    text: Apples ripen in September.
+  - id: tap-opens-previous
+    keys: [Tab]
+    mods: [ctrl]
+    wait: 1
+    text: Wildflowers line the trail.
+  - id: tap-toggles-back
+    keys: [Tab]
+    mods: [ctrl]
+    wait: 1
+    text: Apples ripen in September.
+  - id: held-control-shows-four-full-names
+    key_sequence: [Tab, 4500, Tab]
+    mods: [ctrl]
+    wait: 0.5
+    region: [750, 72, 540, 150]
+    text_order:
+      - Fourth Orchard Calendar
+      - Third Meadow Survey
+      - Second Harbor Dispatch
+      - First Lantern Rehearsal
+  - id: release-opens-third-entry
+    finish_key_sequence: true
+    wait: 1
+    text: Cargo is ready for loading.
+  - id: shift-tab-wraps-toward-newer
+    keys: [Tab]
+    mods: [ctrl, shift]
+    wait: 1
+    text: First Lantern Rehearsal
+  - id: create-empty-fifth-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 1.5
+  - id: empty-draft-has-its-numbered-name
+    key_sequence: [Tab, 4500, Escape, 200]
+    mods: [ctrl]
+    wait: 0.5
+    region: [750, 72, 540, 150]
+    text_order: [Untitled 5, First Lantern Rehearsal]
+  - id: escape-keeps-the-empty-draft
+    finish_key_sequence: true
+    wait: 1
+    region: [790, 55, 120, 30]
+    text_order: [Untitled, '5']

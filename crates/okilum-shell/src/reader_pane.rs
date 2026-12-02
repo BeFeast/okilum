@@ -53,6 +53,7 @@ pub(super) struct Surface {
     // Which note this surface shows and its source.
     pub current_rel: String,
     pub current_title: String,
+    pub draft_title: Option<String>,
     /// Source of the open note as rendered, before any find marks. Kept so
     /// the find bar can re-mark it on every keystroke and restore it on Esc.
     pub note_source: String,
@@ -158,6 +159,7 @@ impl Surface {
             navigation: Default::default(),
             current_rel: String::new(),
             current_title: String::new(),
+            draft_title: None,
             note_source: String::new(),
             note_canonical_source: None,
             built_in_document: false,
@@ -611,6 +613,9 @@ impl Reader {
             self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
         }
         self.resume_active_pane(window, cx);
+        if self.document_ready() && self.pane.file_preview.is_none() {
+            self.remember_recent_document(cx);
+        }
         // The deleted-note notice describes the active pane's note.
         self.sync_deleted_notice(window, cx);
         self.record_usable_document(cx);

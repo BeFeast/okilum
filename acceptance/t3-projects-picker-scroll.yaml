@@ -1,0 +1,72 @@
+# #3447: scroll the open Projects picker down, then a T3 thread update arrives.
+# The list stays where the user scrolled; it does not jump back to the
+# selected first row. Arrow keys still bring the selection into view.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: p00, title: Amber Desk, workspaceRoot: /fixture/p00}
+    - {id: p01, title: Birch Desk, workspaceRoot: /fixture/p01}
+    - {id: p02, title: Cobalt Desk, workspaceRoot: /fixture/p02}
+    - {id: p03, title: Dune Desk, workspaceRoot: /fixture/p03}
+    - {id: p04, title: Ember Desk, workspaceRoot: /fixture/p04}
+    - {id: p05, title: Fjord Desk, workspaceRoot: /fixture/p05}
+    - {id: p06, title: Granite Desk, workspaceRoot: /fixture/p06}
+    - {id: p07, title: Heron Desk, workspaceRoot: /fixture/p07}
+    - {id: p08, title: Indigo Desk, workspaceRoot: /fixture/p08}
+    - {id: p09, title: Juniper Desk, workspaceRoot: /fixture/p09}
+    - {id: p10, title: Kestrel Desk, workspaceRoot: /fixture/p10}
+    - {id: p11, title: Lagoon Desk, workspaceRoot: /fixture/p11}
+    - {id: p12, title: Maple Desk, workspaceRoot: /fixture/p12}
+    - {id: p13, title: Nimbus Desk, workspaceRoot: /fixture/p13}
+    - {id: p14, title: Onyx Desk, workspaceRoot: /fixture/p14}
+    - {id: p15, title: Prairie Desk, workspaceRoot: /fixture/p15}
+    - {id: p16, title: Quartz Desk, workspaceRoot: /fixture/p16}
+    - {id: p17, title: Raven Desk, workspaceRoot: /fixture/p17}
+    - {id: p18, title: Sierra Desk, workspaceRoot: /fixture/p18}
+    - {id: p19, title: Tundra Desk, workspaceRoot: /fixture/p19}
+    - {id: p20, title: Umber Desk, workspaceRoot: /fixture/p20}
+    - {id: p21, title: Violet Desk, workspaceRoot: /fixture/p21}
+    - {id: p22, title: Willow Desk, workspaceRoot: /fixture/p22}
+    - {id: p23, title: Xenon Desk, workspaceRoot: /fixture/p23}
+    - {id: p24, title: Yarrow Desk, workspaceRoot: /fixture/p24}
+    - {id: p25, title: Zephyr Desk, workspaceRoot: /fixture/p25}
+  threads:
+    - {id: work, projectId: p25, title: Background work, status: idle, updatedAt: '2026-12-01T09:00:00Z'}
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Amber Desk
+  - id: scrolled-down
+    scroll: [600, 450, 300]
+    wait: 2
+    text: Zephyr Desk
+    text_absent: Amber Desk
+  - id: update-keeps-scroll
+    t3_events:
+      - kind: thread.updated
+        sequence: 2
+        location: active
+        thread: {id: work, projectId: p25, title: Background work, status: running, updatedAt: '{now}'}
+    wait: 2
+    text: Zephyr Desk
+    text_absent: Amber Desk
+  - id: second-update-keeps-scroll
+    t3_events:
+      - kind: thread.updated
+        sequence: 3
+        location: active
+        thread: {id: work, projectId: p25, title: Background work, status: idle, updatedAt: '{now}'}
+    wait: 2
+    text: Zephyr Desk
+    text_absent: Amber Desk

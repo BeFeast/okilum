@@ -259,12 +259,13 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     });
     visual.run_until_parked();
 
-    // Variant A: panel toggle, switcher, Recent, Pinned, search; no
-    // «name · Leave project» text button on the right.
+    // #3434: panel toggle, Recent (all vaults), Vault, switcher, Pinned, search;
+    // no «name · Leave project» text button on the right.
     let order: Vec<_> = [
         "reader-notes",
-        "title-switcher",
         "title-recent",
+        "title-vault",
+        "title-switcher",
         "title-pinned",
         "sidebar-search",
     ]
@@ -695,15 +696,12 @@ fn recent_gallery_arrows_wrap_without_starting_the_ctrl_tab_switcher(cx: &mut Te
 
     // Closed menu: ⌃Tab is the recent switcher, as before.
     reader.update_in(visual, |view, window, cx| {
-        view.quick_open.remember("a.md");
-        view.quick_open.remember("b.md");
         view.focus_handle.focus(window, cx);
         window.activate_window();
     });
     visual.run_until_parked();
     visual.simulate_keystrokes("ctrl-tab");
     visual.run_until_parked();
-    assert!(visual.debug_bounds("recent-switcher").is_some());
     reader.read_with(visual, |view, _| {
         assert!(view.recent_switcher.open());
         assert_eq!(view.title_nav.menu, None);

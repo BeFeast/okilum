@@ -61,6 +61,12 @@ fn update_toast_does_not_steal_focus_and_expires(cx: &mut TestAppContext) {
     visual.executor().advance_clock(Duration::from_secs(5));
     visual.run_until_parked();
     visual.update(|window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+        assert_eq!(window.focused(cx), before);
+    });
+    visual.executor().advance_clock(Duration::from_secs(5));
+    visual.run_until_parked();
+    visual.update(|window, cx| {
         assert!(window.notifications(cx).is_empty());
         assert_eq!(window.focused(cx), before);
     });

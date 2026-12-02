@@ -1,7 +1,7 @@
 //! Real, clipped Reader Markdown for Recent cards; no screenshots or source writes.
 //! Caller owns jobs, cancellation and cache eviction. Never call `load` in render.
 use crate::{markdown_plugins, reader_files, reader_fonts, reader_ui_state, MarkdownImage};
-use gpui::{div, prelude::*, px, AnyElement, App, ElementId};
+use gpui::{div, prelude::*, px, rems, AnyElement, App, ElementId};
 use gpui_component::{
     text::{SelectionFormat, TextView},
     ActiveTheme as _,
@@ -247,6 +247,13 @@ fn stamp(metadata: &std::fs::Metadata) -> anyhow::Result<String> {
     Ok(stamp)
 }
 
+/// Scaled-down body font size for Recent preview cards (#3434): small enough
+/// to fit a heading and several lines of body text inside 224×144 px while
+/// remaining legible.
+pub(crate) fn preview_font_size(cx: &App) -> f32 {
+    (reader_ui_state::font_size(cx) * 0.58).clamp(9.5, 11.0)
+}
+
 /// Paint native Markdown directly into a card. No GPU readback, screenshot,
 /// network fetch, source edit, or click-driven link navigation.
 /// Assets remain explicit unavailable placeholders; linked-note embeds stay pending.
@@ -258,6 +265,18 @@ pub(crate) fn render(
     cx: &mut App,
 ) -> AnyElement {
     let (width, height) = policy::dimensions(width_px, height_px);
+    let base = preview_font_size(cx);
+    let mut style = reader_fonts::text_style(cx)
+        .paragraph_gap(rems(0.3))
+        .heading_font_size(move |level, _| {
+            let factor = match level {
+                1 => 1.22,
+                2 => 1.12,
+                _ => 1.05,
+            };
+            px(base * factor)
+        });
+    style.root_list_indent = rems(0.6);
     let view = markdown_plugins(
         TextView::markdown(id, prepared.document.rendered.clone()),
         Arc::new(|_, _, _, _| {}),
@@ -265,9 +284,9 @@ pub(crate) fn render(
         SelectionFormat::Plain,
     )
     .code_block_actions(|_, _, _| div().into_any_element())
-    .style(reader_fonts::text_style(cx))
+    .style(style)
     .font_family(reader_fonts::note(cx))
-    .text_size(px(reader_ui_state::font_size(cx)))
+    .text_size(px(base))
     .text_color(cx.theme().foreground)
     .selectable(false)
     .scrollable(false)
@@ -275,6 +294,7 @@ pub(crate) fn render(
     div()
         .w(px(width as f32))
         .h(px(height as f32))
+        .p(px(6.))
         .overflow_hidden()
         .bg(cx.theme().background)
         .child(view)

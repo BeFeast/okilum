@@ -69,7 +69,7 @@ fn announce(current: Build, since: u64, window: &mut Window, cx: &mut App) {
                             show(current.clone(), Some(since), window, cx)
                         })
                 }),
-            Some(Duration::from_secs(4)),
+            Some(Duration::from_secs(8)),
             window,
             cx,
         );

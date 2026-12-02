@@ -1,0 +1,109 @@
+# #3457: one file-history gallery, opened globally or scoped to the vault.
+# The start screen offers draft recovery before a reader window exists.
+appearance: light
+start_screen: true
+preferences:
+  note_open_mode: read
+  vault_open: current
+  recent_previews: false
+region: [0, 0, 1366, 768]
+ready_text: Morning Draft
+rig:
+  persistent_pointer: true
+state_files:
+  - path: update-session.json
+    text: '{"schema":1,"last_documents":{"/Orchard Archive":"index.md","/Coastal Archive":"index.md"}}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/draft.json
+    text: '{"created": 1795000000}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/Untitled.md
+    text: "# Morning Draft"
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Crisp apples in the quiet meadow.
+  - path: cedar.md
+    kind: text
+    text: |
+      # Cedar Cabin
+
+      Warm hearth smoke in the valley.
+companion_vault:
+  dir: coastal-vault
+  generate:
+    - path: harbor.md
+      kind: text
+      text: |
+        # Harbor Beacon
+
+        Distant foghorn over calm water.
+sidebar_state:
+  recent:
+    - [orchard.md, 1795000300]
+    - [cedar.md, 1795000200]
+steps:
+  - id: startup-draft-recovery
+    text_order: [Drafts, Morning Draft, Recent vaults, Orchard Archive]
+    text_absent: Autumn Orchard
+  - id: record-another-vault
+    open_args: ["--vault", "{companion}", "--note", "harbor.md"]
+    wait: 2
+    text: Distant foghorn over calm water
+  - id: open-orchard
+    open_args: ["--vault", "{vault}", "--note", "orchard.md"]
+    wait: 2
+    text: Crisp apples in the quiet meadow
+  - id: create-draft
+    keys: [n]
+    mods: [alt]
+    hover: [950, 300]
+    wait: 3
+  - id: name-draft
+    type: Lantern scratch note
+    wait: 2
+    region: [683, 45, 683, 700]
+    text: Lantern scratch note
+  - id: vault-menu-links-to-file-history
+    click: [127, 22]
+    wait: 0.8
+  - id: vault-menu-has-one-entry-point
+    region: [0, 44, 680, 500]
+    text_absent: Cedar Cabin
+  - id: vault-menu-opens-scoped-gallery
+    region: [0, 55, 680, 640]
+    click_word: Opened
+    click_region: [0, 44, 680, 500]
+    wait: 1.5
+    text_order: [Opened files in OrchardVault, Drafts, Lantern scratch note, Autumn Orchard]
+    text_absent: Harbor Beacon
+  - id: same-gallery-switches-to-all-vaults
+    click_word: All
+    region: [0, 55, 680, 640]
+    wait: 1.2
+    text_order: [Recent (all vaults), Drafts, Lantern scratch note, Harbor Beacon]
+  - id: close-gallery
+    keys: [Escape]
+    wait: 0.4
+  - id: toolbar-opens-the-same-global-gallery
+    click: [55, 22]
+    wait: 1.2
+  - id: toolbar-has-all-vaults-and-drafts
+    region: [0, 55, 680, 640]
+    text_order: [Recent (all vaults), Drafts, Lantern scratch note, Harbor Beacon]
+  - id: close-toolbar-gallery
+    keys: [Escape]
+    wait: 0.4
+  - id: more-menu
+    click: [629, 22]
+    wait: 0.6
+  - id: menu-opens-the-same-global-gallery
+    click_word: Recent
+    click_region: [240, 44, 425, 550]
+    region: [0, 55, 680, 640]
+    wait: 1.2
+    text_order: [Recent (all vaults), Drafts, Lantern scratch note, Harbor Beacon]

@@ -980,7 +980,7 @@ impl ProjectView {
             {
                 return unavailable;
             }
-            let draft = format!("Answer to the project question:\n\n{question}\n\nMy answer:\n");
+            let draft = dashboard_answer_draft(question);
             self.compose.update(cx, |input, cx| {
                 input.insert(draft, window, cx);
                 window.focus(&input.focus_handle(cx), cx);
@@ -2370,3 +2370,7 @@ impl Render for ProjectView {
 
 #[cfg(any(test, feature = "test-support", feature = "project-ui-harness"))]
 pub mod fixture;
+
+pub(crate) fn dashboard_answer_draft(question: &str) -> String {
+    format!("Answer to the project question:\n\n{question}\n\nMy answer:\n")
+}

@@ -145,9 +145,24 @@ fn populate(
     let mut menu = menu
         .min_w(px(340.))
         .max_w(px(620.))
-        .max_h(px(420.))
-        .scrollable(true)
-        .label("Known vaults");
+        .max_h(px(480.))
+        .scrollable(true);
+    if !single_file {
+        let open_recent = reader.clone();
+        let vault_label = vault_name::shown(&current, cx);
+        menu = menu
+            .item(
+                PopupMenuItem::new(format!("Opened files in {vault_label}…")).on_click(
+                    move |_, window, cx| {
+                        let _ = open_recent.update(cx, |this, cx| {
+                            this.open_vault_recent_gallery(window, cx);
+                        });
+                    },
+                ),
+            )
+            .separator();
+    }
+    menu = menu.label("Known vaults");
     if !state.loaded {
         menu = menu.label("Loading…");
     } else if state.rows.is_empty() && state.error.is_none() {

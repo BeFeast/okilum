@@ -1,0 +1,196 @@
+# Follow a linked project to its local vault folder and resolve each Manager.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: state/dev/karaoke/@index.md
+    kind: text
+    text: |
+      # Karaoke
+      ## Stage goal
+      Polish the rehearsal view.
+  - path: state/dev/karaoke/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Confirm rehearsal time.
+  - path: state/dev/karaoke/ops/project.toml
+    kind: text
+    text: |
+      name = "Karaoke"
+      [t3]
+      schema_version = 1
+      [t3.manager]
+      thread_id = "sonereli"
+      project_id = "karaoke"
+  - path: state/dev/launch/ops/project.toml
+    kind: text
+    text: |
+      name = "Launch"
+      [t3]
+      schema_version = 1
+      [t3.manager]
+      workspace_mode = "local"
+t3_projects:
+  projects:
+    - {id: grove, title: Grove, workspaceRoot: '{vault}'}
+    - {id: launch, title: Launch, workspaceRoot: '{vault}/state/dev/launch'}
+    - {id: sap, title: SAP Work, workspaceRoot: /fixture/sap}
+  threads:
+    - {id: assistant, projectId: grove, title: 'Ассистент', status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+    - {id: grove-named, projectId: grove, title: Grove Manager, status: idle}
+    - {id: launch-named, projectId: launch, title: Launch Manager, status: idle}
+    - {id: sap-named, projectId: sap, title: SAP Manager, status: idle}
+  conversations:
+    assistant:
+      thread: {id: assistant, projectId: grove, title: 'Ассистент'}
+      runs: [{id: grove-run, status: completed}]
+      attempts: []
+      turnItems:
+        - &grove-reply {id: grove-reply, runId: grove-run, status: completed, threadId: assistant, ordinal: 1, type: assistant_message, text: 'Pinned manager ready.'}
+      visibleTurnItems:
+        - {sourceThreadId: assistant, sourceItemId: grove-reply, visibility: local, item: *grove-reply}
+    launch-named:
+      thread: {id: launch-named, projectId: launch, title: Launch Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+    sap-named:
+      thread: {id: sap-named, projectId: sap, title: SAP Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+  linked:
+    - id: maestro
+      label: Maestro
+      projects:
+        - {id: karaoke, title: Karaoke, workspaceRoot: /home/fixture/vaults/vault/state/dev/karaoke}
+        - id: archive
+          title: Archive
+          workspaceRoot: /fixture/archive
+          trackedFolders: [{path: /home/fixture/vaults/vault/state/dev/archive}]
+      threads:
+        - {threadId: sonereli, projectId: karaoke, title: 'Sonereli — Олег', status: idle,
+           model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+        - {threadId: pinned, projectId: karaoke, title: Karaoke Manager, status: idle, pinned: true,
+           model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+      conversations:
+        sonereli:
+          thread: {id: sonereli, projectId: karaoke, title: 'Sonereli — Олег'}
+          runs: [{id: run, status: completed}]
+          attempts: []
+          turnItems:
+            - &reply {id: reply, runId: run, status: completed, threadId: sonereli, ordinal: 1, type: assistant_message, text: 'Bound manager ready.'}
+          visibleTurnItems:
+            - {sourceThreadId: sonereli, sourceItemId: reply, visibility: local, item: *reply}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text_order: [Grove, Launch, SAP Work, MAESTRO, Karaoke]
+  - id: search-karaoke
+    type: Karaoke
+    wait: 1
+    text: Karaoke
+  - id: linked-vault-and-bound-manager
+    keys: [Return]
+    wait: 3
+    text_order: [state/dev/karaoke, Polish the rehearsal view, All project notes]
+  - id: bound-manager-transcript
+    text: Bound manager ready
+  - id: draft-linked-answer
+    gate: linked-dashboard-reply
+    click_word: Reply
+    click_region: [0, 100, 795, 350]
+    region: [805, 38, 561, 720]
+    text_order: [Confirm rehearsal time, My answer]
+    t3_commands: 0
+  - id: linked-draft-copy-action
+    gate: linked-dashboard-reply
+    region: [805, 38, 561, 720]
+    text: Copy draft
+  - id: leave-karaoke
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-grove
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Karaoke
+  - id: search-grove
+    keys: [a]
+    mods: [ctrl]
+    type: Grove
+    wait: 1
+    text: Grove
+  - id: pinned-manager
+    keys: [Return]
+    wait: 2
+    text: Pinned manager ready
+  - id: leave-grove
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-launch
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-launch
+    keys: [a]
+    mods: [ctrl]
+    type: Launch
+    wait: 1
+  - id: empty-binding-falls-through
+    keys: [Return]
+    wait: 2
+    text: Launch Manager
+  - id: leave-launch
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-sap
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-sap
+    keys: [a]
+    mods: [ctrl]
+    type: SAP Work
+    wait: 1
+  - id: shortened-manager-name
+    keys: [Return]
+    wait: 2
+    text: SAP Manager
+  - id: leave-sap
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-archive
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-archive
+    keys: [a]
+    mods: [ctrl]
+    type: Archive
+    wait: 1
+  - id: missing-local-copy
+    keys: [Return]
+    wait: 2
+    text: No local vault copy

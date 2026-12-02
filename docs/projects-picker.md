@@ -7,10 +7,10 @@ directory belongs to the window's vault and uses the app's T3 connection.
 - **Pinned** contains projects pinned in T3.
 - **Brain** contains the other projects whose workspace root is inside the open vault.
 - **Code** contains the remaining projects. Archived and deleted projects are excluded.
-- **Groups / By activity** (#3428): the second order lists projects with
-  failed, waiting or running threads first («Something happening»), the rest
-  under «Quiet». Every project is listed once; there is no Recent section in
-  the T3 picker (the title bar keeps its own Recent menu).
+- **Groups / By activity** (#3428, #3435): the second order lists projects by
+  their latest T3 thread update or settle time, newest first. Settled threads
+  contribute to the order. Project names break ties and order the rows under
+  «No activity date». Live status badges remain visible on their rows.
 
 The row (two lines, 01.12 mockup) shows T3's icon and title, under it the
 repository display name and the vault folder, and at the right edge the live
@@ -25,8 +25,8 @@ The initial listing comes from the T3 project gateway. The authenticated
 `orchestration.subscribeShell` snapshot and its project and thread events keep
 the listing current while the picker is open. The activity dot and count cover
 running, waiting and failed threads from the same environment. The subscription
-rejects events older than its applied sequence. A connection failure leaves the
-last project list visible, clears the live counts and shows a muted reason.
+rejects events older than its applied sequence. A connection failure keeps the
+last project list and activity dates, clears the live counts and shows a muted reason.
 Rendering and selection use the in-memory directory.
 
 Vault manifests and Board files remain local records. A manifest whose project
@@ -34,6 +34,8 @@ is absent from T3 does not appear in the picker.
 
 Run `scripts/verify t3-projects-picker` for the isolated loopback T3 scenario.
 It exercises the real project and WebSocket transports with synthetic records.
+Run `scripts/verify t3-projects-picker-activity` to check the order with dated
+and undated projects.
 
 ## Dashboard vault blocks (#3396)
 
@@ -63,7 +65,8 @@ linked conversations. It exposes linked catalogs through listing tools. Okilum
 refreshes those lists while Projects, the project switcher, the command palette
 or a linked dashboard is visible. Selecting a linked project opens its T3
 dashboard. Files and vault blocks appear when the tracked folder exists in the
-open vault.
+open vault. A linked project has an activity date when its thread list is
+available to the picker.
 
 ## Dashboard layout (#3428)
 
