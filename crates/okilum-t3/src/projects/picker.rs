@@ -183,6 +183,8 @@ pub struct T3Entry {
     pub peer: Option<crate::ServerIdentity>,
     pub group: catalog::Group,
     pub vault_folder: Option<PathBuf>,
+    pub vault_root: Option<PathBuf>,
+    pub vault_name: Option<String>,
     pub repository: Option<String>,
     pub project: Project,
     pub activity: catalog::Activity,
@@ -193,6 +195,46 @@ impl T3Entry {
         self.peer
             .as_ref()
             .map_or(self.group.label(), |peer| &peer.label)
+    }
+
+    /// Human-readable vault location for this entry relative to the currently
+    /// open `current_vault`, or `None` when the project has no vault.
+    pub fn vault_location(&self, current_vault: &Path) -> Option<String> {
+        let folder = self.vault_folder.as_deref()?;
+        let vault_root = self.vault_root.as_deref().unwrap_or(current_vault);
+        let relative = folder.strip_prefix(vault_root).ok()?;
+        let inner = okilum_core::vault::note_path(relative);
+        if vault_root == current_vault {
+            if inner.is_empty() {
+                Some(
+                    self.vault_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("Vault")
+                        .to_owned(),
+                )
+            } else {
+                Some(inner)
+            }
+        } else {
+            let name = self
+                .vault_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    vault_root
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .filter(|name| !name.is_empty())
+                })
+                .unwrap_or_else(|| "Vault".into());
+            if inner.is_empty() {
+                Some(name)
+            } else {
+                Some(format!("{name}/{inner}"))
+            }
+        }
     }
 }
 
@@ -300,13 +342,7 @@ impl PickerModel {
 
     fn t3_groups(&self, entries: &[T3Entry]) -> Vec<Group> {
         let matches = |entry: &T3Entry| {
-            let location = entry
-                .vault_folder
-                .as_deref()
-                .and_then(|path| path.strip_prefix(&self.vault).ok());
-            let location = location
-                .map(|path| path.to_string_lossy())
-                .unwrap_or_default();
+            let location = entry.vault_location(&self.vault).unwrap_or_default();
             let haystack = format!(
                 "{} {} {} {}",
                 entry.project.name,
@@ -331,16 +367,7 @@ impl PickerModel {
             t3: Some(entry.clone()),
             domain: entry.group_label().into(),
             location: entry
-                .vault_folder
-                .as_deref()
-                .and_then(|path| path.strip_prefix(&self.vault).ok())
-                .map(|path| {
-                    if path.as_os_str().is_empty() {
-                        "Vault".into()
-                    } else {
-                        okilum_core::vault::note_path(path)
-                    }
-                })
+                .vault_location(&self.vault)
                 .unwrap_or_else(|| "без vault".into()),
             manager: ManagerIndicator::NotStarted,
             manager_detail: None,

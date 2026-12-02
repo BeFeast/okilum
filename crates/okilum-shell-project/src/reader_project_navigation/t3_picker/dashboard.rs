@@ -1220,6 +1220,8 @@ mod tests {
             peer: None,
             group: catalog::Group::Brain,
             vault_folder: None,
+            vault_root: None,
+            vault_name: None,
             repository: None,
             activity: Default::default(),
             project: Project {

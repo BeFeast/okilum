@@ -338,6 +338,8 @@ pub trait Host: Sized + 'static {
     fn is_single_file(&self) -> bool;
     fn vault_root(&self) -> &Path;
     fn vault(&self) -> &Arc<Vault>;
+    fn open_vault_roots(&self, cx: &App) -> Vec<PathBuf>;
+    fn open_project_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>);
     fn session_directory(&self) -> Option<&Path>;
     fn project_request(&self) -> u64;
     fn project_view(&self) -> Option<&Entity<project::ProjectView>>;

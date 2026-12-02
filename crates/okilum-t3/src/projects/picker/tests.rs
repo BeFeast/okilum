@@ -304,20 +304,23 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
         .iter()
         .filter(|row| catalog::visible(row))
         .map(|row| {
-            let folder = catalog::vault_folder(&root, row);
+            let resolved = catalog::resolve_vault(&root, &[], row);
+            let folder = resolved.as_ref().map(|v| v.folder.clone());
             T3Entry {
                 peer: None,
                 id: row.id.clone(),
-                group: catalog::group(&root, row),
+                group: catalog::group_for_vault(row, resolved.as_ref()),
                 repository: row
                     .repository_identity
                     .as_ref()
                     .and_then(|r| r.display_name.clone()),
                 vault_folder: folder.clone(),
+                vault_root: resolved.as_ref().map(|v| v.root.clone()),
+                vault_name: resolved.as_ref().map(|v| v.name.clone()),
                 project: Project {
                     folder: folder.unwrap_or_default(),
                     name: row.title.clone(),
-                    kind: if catalog::is_brain(&root, row) {
+                    kind: if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
                         Kind::Knowledge
                     } else {
                         Kind::Code
@@ -393,4 +396,125 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
             .collect::<Vec<_>>(),
         ["b", "c", "p", "a", "d"]
     );
+}
+
+#[test]
+fn t3_picker_recognizes_known_and_marked_vaults() {
+    use crate::projects::catalog::{self, Activity, Group};
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let open_vault = base.join("Grove");
+    let sap_vault = base.join("SAP").join("vault");
+    let closed_vault = base.join("ArchiveBrain");
+    let closed_sub = closed_vault.join("Dev");
+    let obsidian_vault = base.join("ObsidianNotes");
+    let obsidian_sub = obsidian_vault.join("Music");
+    let okilum_marked = base.join("StandaloneVault");
+    let plain_repo = base.join("code-repo");
+    for dir in [
+        &open_vault,
+        &sap_vault,
+        &closed_sub,
+        &obsidian_sub,
+        &okilum_marked,
+        &plain_repo,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::create_dir(obsidian_vault.join(".obsidian")).unwrap();
+    std::fs::create_dir(okilum_marked.join(".okilum")).unwrap();
+    std::fs::write(
+        okilum_marked.join(".okilum/vault.json"),
+        r#"{"name":"Field Notes"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(plain_repo.join(".git")).unwrap();
+    std::fs::write(plain_repo.join("README.md"), "# Code repo\n").unwrap();
+
+    let known_vaults = vec![sap_vault.clone(), closed_vault.clone()];
+
+    let raw: Vec<crate::Project> = serde_json::from_value(json!([
+        {"id":"sap", "title":"SAP Work", "workspaceRoot":&sap_vault},
+        {"id":"dev", "title":"Dev", "workspaceRoot":&closed_sub},
+        {"id":"obs", "title":"Obsidian Root", "workspaceRoot":&obsidian_vault},
+        {"id":"music", "title":"Music", "workspaceRoot":&obsidian_sub},
+        {"id":"marked", "title":"Marked", "workspaceRoot":&okilum_marked},
+        {"id":"repo", "title":"Plain Repo", "workspaceRoot":&plain_repo},
+        {"id":"tracked", "title":"Tracked Repo", "workspaceRoot":&plain_repo,
+         "trackedFolders":[{"path":&closed_sub}]}
+    ]))
+    .unwrap();
+
+    let entries = raw
+        .iter()
+        .map(|row| {
+            let resolved = catalog::resolve_vault(&open_vault, &known_vaults, row);
+            let folder = resolved.as_ref().map(|v| v.folder.clone());
+            T3Entry {
+                peer: None,
+                id: row.id.clone(),
+                group: catalog::group_for_vault(row, resolved.as_ref()),
+                repository: None,
+                vault_folder: folder.clone(),
+                vault_root: resolved.as_ref().map(|v| v.root.clone()),
+                vault_name: resolved.as_ref().map(|v| v.name.clone()),
+                project: Project {
+                    folder: folder.unwrap_or_default(),
+                    name: row.title.clone(),
+                    kind: if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
+                        Kind::Knowledge
+                    } else {
+                        Kind::Code
+                    },
+                    environment: None,
+                    manager_project: None,
+                    manager: Manager::NotStarted,
+                    appearance: Default::default(),
+                },
+                activity: Activity::default(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let by_id: BTreeMap<String, &T3Entry> = entries.iter().map(|e| (e.id.clone(), e)).collect();
+    assert_eq!(by_id["sap"].vault_root.as_ref(), Some(&sap_vault));
+    assert_eq!(by_id["sap"].group, Group::Brain);
+    assert_eq!(by_id["dev"].vault_root.as_ref(), Some(&closed_vault));
+    assert_eq!(by_id["dev"].vault_folder.as_ref(), Some(&closed_sub));
+    assert_eq!(by_id["dev"].group, Group::Brain);
+    assert_eq!(by_id["obs"].vault_root.as_ref(), Some(&obsidian_vault));
+    assert_eq!(by_id["music"].vault_root.as_ref(), Some(&obsidian_vault));
+    assert_eq!(by_id["marked"].vault_root.as_ref(), Some(&okilum_marked));
+    assert_eq!(by_id["repo"].vault_root, None);
+    assert_eq!(by_id["repo"].group, Group::Code);
+    assert_eq!(by_id["tracked"].vault_root.as_ref(), Some(&closed_vault));
+    assert_eq!(by_id["tracked"].group, Group::Code);
+
+    let mut model = PickerModel::new(open_vault, Discovery::default(), Vec::new());
+    model.refresh_t3(entries, Vec::new(), Vec::new(), None);
+    let locations: BTreeMap<String, String> = model
+        .groups()
+        .into_iter()
+        .flat_map(|g| g.rows)
+        .filter_map(|r| Some((r.key.t3_id?, r.location)))
+        .collect();
+
+    assert_eq!(locations["sap"], "vault");
+    assert_eq!(locations["dev"], "ArchiveBrain/Dev");
+    assert_eq!(locations["obs"], "ObsidianNotes");
+    assert_eq!(locations["music"], "ObsidianNotes/Music");
+    assert_eq!(locations["marked"], "Field Notes");
+    assert_eq!(locations["repo"], "без vault");
+    assert_eq!(locations["tracked"], "ArchiveBrain/Dev");
+
+    model.set_query("obsidiannotes music");
+    let matched: Vec<String> = model
+        .groups()
+        .into_iter()
+        .flat_map(|g| g.rows)
+        .filter_map(|r| r.key.t3_id)
+        .collect();
+    assert_eq!(matched, ["music"]);
 }

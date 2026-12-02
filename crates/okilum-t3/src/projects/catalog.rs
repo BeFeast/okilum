@@ -147,12 +147,32 @@ impl Group {
     }
 }
 
+/// The vault containing a T3 project's folder: either the currently open vault,
+/// another known vault, or a folder marked with `.okilum/` or `.obsidian/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectVault {
+    pub root: PathBuf,
+    pub name: String,
+    pub folder: PathBuf,
+    pub from_workspace_root: bool,
+}
+
 /// Classification follows the workspace root. A Code project can still
-/// track a folder in this vault.
+/// track a folder in a vault.
 pub fn group(vault: &Path, project: &Project) -> Group {
     if project.pinned_at.is_some() {
         Group::Pinned
     } else if is_brain(vault, project) {
+        Group::Brain
+    } else {
+        Group::Code
+    }
+}
+
+pub fn group_for_vault(project: &Project, vault: Option<&ProjectVault>) -> Group {
+    if project.pinned_at.is_some() {
+        Group::Pinned
+    } else if vault.is_some_and(|resolved| resolved.from_workspace_root) {
         Group::Brain
     } else {
         Group::Code
@@ -164,20 +184,92 @@ pub fn is_brain(vault: &Path, project: &Project) -> bool {
 }
 
 pub fn vault_folder(vault: &Path, project: &Project) -> Option<PathBuf> {
-    let existing = |path: &Path| {
-        if !inside(vault, path) {
-            return None;
+    resolve_vault(vault, &[], project).map(|resolved| resolved.folder)
+}
+
+/// Resolve which vault (if any) a T3 project belongs to.
+///
+/// Checks `project.workspace_root` first, then `project.tracked_folders`.
+/// A path belongs to a vault when it is (or is inside) `current_vault`, any
+/// vault in `known_vaults`, or an ancestor directory with `.okilum/` or
+/// `.obsidian/` markers. Never reads note content or scans subdirectories.
+pub fn resolve_vault(
+    current_vault: &Path,
+    known_vaults: &[PathBuf],
+    project: &Project,
+) -> Option<ProjectVault> {
+    let known = canonical_known_vaults(current_vault, known_vaults);
+    if let Some((root, folder)) = resolve_path_vault(&known, Path::new(&project.workspace_root)) {
+        return Some(ProjectVault {
+            name: vault_display_name(&root),
+            root,
+            folder,
+            from_workspace_root: true,
+        });
+    }
+    project
+        .tracked_folders
+        .iter()
+        .flatten()
+        .find_map(|tracked| resolve_path_vault(&known, Path::new(&tracked.path)))
+        .map(|(root, folder)| ProjectVault {
+            name: vault_display_name(&root),
+            root,
+            folder,
+            from_workspace_root: false,
+        })
+}
+
+fn canonical_known_vaults(current_vault: &Path, known_vaults: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(known_vaults.len() + 1);
+    for root in std::iter::once(current_vault).chain(known_vaults.iter().map(PathBuf::as_path)) {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
         }
-        let folder = path.canonicalize().ok()?;
-        (folder.is_dir() && inside(vault, &folder)).then_some(folder)
-    };
-    existing(Path::new(&project.workspace_root)).or_else(|| {
-        project
-            .tracked_folders
-            .iter()
-            .flatten()
-            .find_map(|folder| existing(Path::new(&folder.path)))
-    })
+    }
+    roots
+}
+
+fn resolve_path_vault(known: &[PathBuf], candidate: &Path) -> Option<(PathBuf, PathBuf)> {
+    let folder = candidate.canonicalize().ok()?;
+    if !folder.is_dir() {
+        return None;
+    }
+    if let Some(root) = known
+        .iter()
+        .filter(|root| inside(root, &folder))
+        .max_by_key(|root| root.as_os_str().len())
+    {
+        return Some((root.clone(), folder));
+    }
+    folder
+        .ancestors()
+        .find(|dir| has_vault_marker(dir))
+        .map(|root| (root.to_path_buf(), folder.clone()))
+}
+
+fn has_vault_marker(dir: &Path) -> bool {
+    dir.join(".okilum").is_dir() || dir.join(".obsidian").is_dir()
+}
+
+fn vault_display_name(root: &Path) -> String {
+    if let Some(name) = okilum_core::vault_descriptor::read(root)
+        .and_then(|value| {
+            value
+                .get("name")?
+                .as_str()
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .filter(|name| !name.is_empty())
+    {
+        return name;
+    }
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Vault".into())
 }
 
 fn inside(vault: &Path, path: &Path) -> bool {

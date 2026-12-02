@@ -133,11 +133,13 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let epoch = host.navigation().t3.epoch;
     let vault = host.vault_root().to_path_buf();
     let state = host.session_directory().map(Path::to_path_buf);
+    let open_vaults = host.open_vault_roots(cx);
     let access = reader_features::access(reader_features::Feature::Agents, cx);
     let worker = cx.spawn(async move |this, cx| {
+        let origin_state = state.clone();
         let origin = cx
             .background_executor()
-            .spawn(async move { picker_origin(state.as_deref()) })
+            .spawn(async move { picker_origin(origin_state.as_deref()) })
             .await;
         let result: anyhow::Result<()> = async {
             let environment = origin?;
@@ -219,6 +221,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     cx.background_executor(),
                     Some(&alias),
                     &vault,
+                    state.clone(),
+                    open_vaults.clone(),
                     &catalog,
                     None,
                 )
@@ -251,6 +255,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     cx.background_executor(),
                     Some(&alias),
                     &vault,
+                    state.clone(),
+                    open_vaults.clone(),
                     &catalog,
                     None,
                 )
@@ -316,6 +322,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     cx.background_executor(),
                                     Some(&alias),
                                     &vault,
+                                    state.clone(),
+                                    open_vaults.clone(),
                                     &catalog,
                                     None,
                                 )
@@ -378,6 +386,8 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 peer: None,
                 group: catalog::Group::Brain,
                 vault_folder: Some(folder.clone()),
+                vault_root: Some(vault_root.clone()),
+                vault_name: None,
                 repository: None,
                 activity: Default::default(),
                 project: Project {
@@ -401,6 +411,23 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
 
 pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx: &mut Context<H>) {
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        return;
+    }
+    let other_vault = {
+        let nav = host.navigation();
+        let Some(entry) = nav.t3.entry(id) else {
+            return;
+        };
+        entry
+            .vault_root
+            .as_ref()
+            .filter(|root| entry.peer.is_none() && root.as_path() != host.vault_root())
+            .cloned()
+    };
+    if let Some(root) = other_vault {
+        host.close_project_switcher(window, cx);
+        release_picker_focus(host, window, cx);
+        host.open_project_vault(root, window, cx);
         return;
     }
     let project = {
@@ -524,6 +551,8 @@ async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
     vault: &Path,
+    state: Option<PathBuf>,
+    open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
 ) -> Snapshot {
@@ -540,12 +569,41 @@ async fn make_snapshot(
     let alias = alias.map(str::to_owned);
     let (entries, local_managers) = executor
         .spawn(async move {
+            let mut known_vaults = if peer.is_none() {
+                open_vaults
+            } else {
+                Vec::new()
+            };
+            if peer.is_none() {
+                if let Some(dir) = state.as_deref() {
+                    if let Ok(history) =
+                        okilum_shell_kit::reader_history::ReadingHistory::known_vault_roots(dir)
+                    {
+                        for root in history {
+                            if !known_vaults.contains(&root) {
+                                known_vaults.push(root);
+                            }
+                        }
+                    }
+                }
+            }
             let mut local_managers = BTreeSet::new();
             let entries = projects
                 .into_iter()
                 .map(|row| {
-                    let folder = catalog::vault_folder(&vault, &row);
-                    if let Some(folder) = folder.as_ref().filter(|_| peer.is_none()) {
+                    let resolved = if peer.is_none() {
+                        catalog::resolve_vault(&vault, &known_vaults, &row)
+                    } else {
+                        None
+                    };
+                    let folder = resolved.as_ref().map(|v| v.folder.clone());
+                    let vault_root = resolved.as_ref().map(|v| v.root.clone());
+                    let vault_name = resolved.as_ref().map(|v| v.name.clone());
+                    let in_current_vault = vault_root.as_deref() == Some(vault.as_path());
+                    if let Some(folder) = folder
+                        .as_ref()
+                        .filter(|_| peer.is_none() && in_current_vault)
+                    {
                         // Registered vault projects keep their bound Manager.
                         if !matches!(
                             okilum_t3::area_files::preferred_path(folder, "project"),
@@ -554,15 +612,16 @@ async fn make_snapshot(
                             local_managers.insert(row.id.clone());
                         }
                     }
-                    let group = catalog::group(&vault, &row);
-                    let kind = if catalog::is_brain(&vault, &row) {
+                    let group = catalog::group_for_vault(&row, resolved.as_ref());
+                    let kind = if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
                         okilum_t3::projects::Kind::Knowledge
                     } else {
                         okilum_t3::projects::Kind::Code
                     };
                     let relative = folder
                         .as_deref()
-                        .and_then(|folder| folder.strip_prefix(&vault).ok())
+                        .zip(vault_root.as_deref())
+                        .and_then(|(folder, root)| folder.strip_prefix(root).ok())
                         .map(okilum_core::vault::note_path)
                         .unwrap_or_default();
                     let logo = if peer.is_none() && row.project_icon.is_none() {
@@ -588,6 +647,8 @@ async fn make_snapshot(
                         peer: peer.clone(),
                         group,
                         vault_folder: folder.clone(),
+                        vault_root,
+                        vault_name,
                         project: Project {
                             folder: folder.unwrap_or_default(),
                             name: row.title,

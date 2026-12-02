@@ -248,8 +248,16 @@ async fn read_machine(
 
     let (snapshot, error, thread_error) = match result {
         Ok((catalog, thread_error)) => {
-            let snapshot =
-                make_snapshot(executor, None, vault, &catalog, Some(identity.clone())).await;
+            let snapshot = make_snapshot(
+                executor,
+                None,
+                vault,
+                None,
+                Vec::new(),
+                &catalog,
+                Some(identity.clone()),
+            )
+            .await;
             (snapshot, None, thread_error)
         }
         Err(error) => {
