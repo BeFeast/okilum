@@ -99,6 +99,7 @@ fn catalog() -> Vec<Entry> {
         entry::<HistoryVersionNext>("Next version in history", Navigation),
         entry::<HistoryVersionPrevious>("Previous version in history", Navigation),
         entry::<NewNote>("New note", Notes),
+        entry::<NewUntitled>("New scratch", Notes),
         entry::<SaveSource>("Save", Notes),
         entry::<ToggleTask>("Toggle task", Notes),
         entry::<reader_editor::OpenRenderedBlock>("Edit table, image or callout", Notes),
@@ -258,7 +259,7 @@ fn catalog() -> Vec<Entry> {
         entry::<reader_welcome::EntryEscape>("Clear filter or cancel", StartScreen),
         entry::<reader_welcome::EntryFocusNext>("Next start screen control", StartScreen),
         entry::<reader_welcome::EntryFocusPrevious>("Previous start screen control", StartScreen),
-        entry::<NewUntitled>("New file", StartScreen),
+        entry::<reader_welcome::EntryNewFile>("New file", StartScreen),
     ]
 }
 
@@ -1123,6 +1124,11 @@ mod tests {
         }
         let row = |label: &str| rows.iter().find(|row| row.label == label).unwrap();
         assert_eq!(row("New note").keys, [Os::CURRENT.shortcut("secondary-n")]);
+        assert_eq!(
+            row("New scratch").keys,
+            [Os::CURRENT.shortcut("secondary-f7")]
+        );
+        assert_eq!(row("New scratch").group, Group::Notes);
         // #3208: the start screen's own keys are listed under their group.
         assert_eq!(row("New file").keys, [Os::CURRENT.shortcut("secondary-n")]);
         assert_eq!(row("New file").group, Group::StartScreen);

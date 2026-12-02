@@ -746,7 +746,8 @@ impl Reader {
                                     .small()
                                     .ghost()
                                     .icon(IconName::Plus)
-                                    .label("New untitled file")
+                                    .label("New scratch")
+                                    .tooltip_with_action("New scratch", &NewUntitled, None)
                                     .debug_selector(|| "recent-gallery-new-untitled".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.new_untitled(window, cx)

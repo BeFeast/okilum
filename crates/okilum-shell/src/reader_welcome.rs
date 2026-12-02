@@ -44,6 +44,7 @@ actions!(
         EntryPrevious,
         EntryFirst,
         EntryLast,
+        EntryNewFile,
         EntryPageDown,
         EntryPageUp,
         EntryOpen,
@@ -73,7 +74,7 @@ pub(crate) fn install(cx: &mut App) {
             KeyBinding::new("escape", EntryEscape, context),
             KeyBinding::new("tab", EntryFocusNext, context),
             KeyBinding::new("shift-tab", EntryFocusPrevious, context),
-            KeyBinding::new("secondary-n", super::NewUntitled, context),
+            KeyBinding::new("secondary-n", EntryNewFile, context),
         ]);
         for number in 1..=9 {
             bindings.push(KeyBinding::new(
@@ -93,9 +94,6 @@ pub(crate) fn install(cx: &mut App) {
         KeyBinding::new("delete", EntryRemove, Some(CONTEXT)),
     ]);
     cx.bind_keys(bindings);
-    // New file where no Reader handles it: the start screen (#3208). A vault
-    // window's Reader handles `NewUntitled` itself and never reaches this.
-    cx.on_action(|_: &super::NewUntitled, cx| super::reader_startup::new_file(cx));
 }
 
 /// The start screen's view state: focus, filter, selection.
@@ -1037,9 +1035,9 @@ impl Render for Entry {
             .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
                 this.open_nth(action.0, window, cx)
             }))
-            .on_action(
-                cx.listener(|_, _: &super::NewUntitled, _, cx| super::reader_startup::new_file(cx)),
-            )
+            .on_action(cx.listener(|_, _: &EntryNewFile, window, cx| {
+                window.dispatch_action(Box::new(super::NewUntitled), cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.type_to_filter(event, window, cx)
             }))

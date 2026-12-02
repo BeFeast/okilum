@@ -762,6 +762,7 @@ pub(crate) fn install(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(file_key, OpenFile, None),
         KeyBinding::new(folder_key, OpenFolder, None),
+        KeyBinding::new("secondary-f7", super::NewUntitled, None),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-shift-n", NewWindow, None)]);
@@ -771,6 +772,9 @@ pub(crate) fn install(cx: &mut App) {
     cx.on_action(|_: &OpenFile, cx| pick(false, cx));
     cx.on_action(|_: &OpenFolder, cx| pick(true, cx));
     cx.on_action(|_: &NewVault, cx| new_vault(cx));
+    // Reader windows handle this themselves. The start screen and other
+    // windows without a Reader use the app's draft storage directly.
+    cx.on_action(|_: &super::NewUntitled, cx| super::reader_startup::new_file(cx));
     // The start screen's keys and its New file (#3208).
     super::reader_welcome::install(cx);
 }

@@ -990,17 +990,22 @@ impl Reader {
                             window,
                             cx,
                         );
-                    } else if let Err(error) = reader_open::open_window(
-                        Opts {
-                            open_path: Some(file),
-                            single_file: true,
-                            created_note: true,
-                            session_directory: Some(session),
-                            ..Default::default()
-                        },
-                        cx,
-                    ) {
-                        reader_open::show_error(error, cx);
+                    } else {
+                        // Opening a window reads the registered Readers, including this one.
+                        cx.defer(move |cx| {
+                            if let Err(error) = reader_open::open_window(
+                                Opts {
+                                    open_path: Some(file),
+                                    single_file: true,
+                                    created_note: true,
+                                    session_directory: Some(session),
+                                    ..Default::default()
+                                },
+                                cx,
+                            ) {
+                                reader_open::show_error(error, cx);
+                            }
+                        });
                     }
                 }
                 Err(error) => {
