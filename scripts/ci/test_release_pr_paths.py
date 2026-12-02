@@ -27,7 +27,11 @@ class ReleasePathsTests(unittest.TestCase):
             if path.name in ('github-mirror.yml', 'release-publish.yml', *WORKFLOWS):
                 continue
             with self.subTest(workflow=path.name):
-                self.assertNotIn('push', yaml.load(path.read_text(), Loader=yaml.BaseLoader)['on'])
+                events = yaml.load(path.read_text(), Loader=yaml.BaseLoader)['on']
+                if path.name == 'okilum-pdf-release.yml':
+                    self.assertEqual(events, {'push': {'tags': ['okilum-pdf-v*']}})
+                else:
+                    self.assertNotIn('push', events)
         for name in ('fast.yml', 'feedback-ci.yml'):
             self.assertEqual(re.findall(r'^  ([\w_]+):', triggers(name), re.M),
                              ['schedule', 'workflow_dispatch'])
