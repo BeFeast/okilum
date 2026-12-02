@@ -16,6 +16,12 @@ generate:
       # Karaoke
       ## Stage goal
       Polish the rehearsal view.
+  - path: state/dev/karaoke/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Confirm rehearsal time.
   - path: state/dev/karaoke/ops/project.toml
     kind: text
     text: |
@@ -103,6 +109,17 @@ steps:
     text_order: [state/dev/karaoke, Polish the rehearsal view, All project notes]
   - id: bound-manager-transcript
     text: Bound manager ready
+  - id: draft-linked-answer
+    gate: linked-dashboard-reply
+    click_word: Reply
+    click_region: [0, 100, 795, 350]
+    region: [805, 38, 561, 720]
+    text_order: [Confirm rehearsal time, My answer]
+    t3_commands: 0
+  - id: linked-draft-copy-action
+    gate: linked-dashboard-reply
+    region: [805, 38, 561, 720]
+    text: Copy draft
   - id: leave-karaoke
     keys: [p]
     mods: [ctrl, alt]
@@ -112,11 +129,13 @@ steps:
     keys: [p]
     mods: [ctrl, alt]
     wait: 1
+    text: Karaoke
   - id: search-grove
     keys: [a]
     mods: [ctrl]
     type: Grove
     wait: 1
+    text: Grove
   - id: pinned-manager
     keys: [Return]
     wait: 2

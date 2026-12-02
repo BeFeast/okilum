@@ -1,0 +1,91 @@
+# #3449: regain desktop links after a failed initial connection, then draft a
+# vault question in the dashboard Manager for a domain without a local binding.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: state/cypress/@index.md
+    kind: text
+    text: '# Cypress'
+  - path: state/cypress/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Choose keyboard shortcuts.
+t3_projects:
+  offline: true
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Build Worker, status: running}
+  conversations:
+    manager: &conversation
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+    worker:
+      <<: *conversation
+      thread: {id: worker, projectId: cypress, title: Build Worker}
+steps:
+  - id: picker-offline
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [T3 returned HTTP 503, Cypress Desk]
+  - id: pick-project-after-reconnect
+    t3_reconnect: true
+    wait: 4
+    text: Cypress Desk
+  - id: dashboard-after-reconnect
+    keys: [Down, Return]
+    wait: 2
+    text_order: [Cypress Desk, Choose keyboard shortcuts, Reply]
+  - id: open-recovered-project
+    gate: reconnect-identity
+    click_word: Open
+    click_region: [0, 38, 795, 95]
+    t3_opened_url: t3code://threads/fixture/manager
+  - id: draft-in-dashboard-manager
+    gate: dashboard-reply
+    click_word: Reply
+    click_region: [0, 100, 795, 350]
+    region: [805, 38, 561, 720]
+    text_order: [Choose keyboard shortcuts, My answer]
+    t3_commands: 0
+  - id: type-answer
+    gate: dashboard-reply
+    type: Keep this answer
+    region: [805, 38, 561, 720]
+    text: Keep this answer
+  - id: preserve-existing-draft
+    gate: dashboard-reply
+    click_word: Reply
+    click_region: [0, 100, 795, 350]
+    text: already has a draft
+    t3_commands: 0
+  - id: open-worker
+    click_word: Worker
+    click_region: [0, 100, 795, 350]
+    region: [0, 38, 795, 680]
+    text: Build Worker
+  - id: open-recovered-thread
+    gate: reconnect-identity
+    click: [150, 69]
+    t3_opened_url: t3code://threads/fixture/worker

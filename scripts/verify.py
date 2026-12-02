@@ -856,6 +856,9 @@ def run(args, scenario, output, result):
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
+                            if step.get('t3_reconnect'):
+                                require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
+                                t3.reconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:

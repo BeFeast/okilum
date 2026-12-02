@@ -50,6 +50,8 @@ pub struct Directory {
     origin: Option<String>,
     gateway: Option<(String, Arc<dyn okilum_t3::ManagerGateway>)>,
     connection_changes: Option<Subscription>,
+    #[cfg(native_manager)]
+    pairing_changes: Option<Subscription>,
     cancel: Option<CancelSubscription>,
 }
 
@@ -130,6 +132,16 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
         host.navigation_mut().t3.connection_changes = Some(
             cx.observe_global::<reader_t3_settings::Connection>(|host: &mut H, cx| {
                 restart_t3_picker(host, cx);
+            }),
+        );
+    }
+    #[cfg(native_manager)]
+    if host.navigation().t3.pairing_changes.is_none() {
+        host.navigation_mut().t3.pairing_changes = Some(
+            reader_t3_settings::manager::observe_pairing(cx, |host: &mut H, origin, cx| {
+                if host.navigation().t3.origin.as_deref() == Some(origin) {
+                    restart_t3_picker(host, cx);
+                }
             }),
         );
     }
@@ -216,6 +228,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     )
                 })
                 .await;
+            let mut refresh_identity = identity.is_none();
             let client = client.map(|client| client.map(Arc::new));
             this.update(cx, |host, _| {
                 let directory = &mut host.navigation_mut().t3;
@@ -314,6 +327,23 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         if !accepted {
                             return Ok(());
                         }
+                        if refresh_identity {
+                            let source = gateway.clone();
+                            if let Ok(identity) = cx
+                                .background_executor()
+                                .spawn(async move { source.server_identity() })
+                                .await
+                            {
+                                this.update(cx, |host, cx| {
+                                    let directory = &mut host.navigation_mut().t3;
+                                    if directory.epoch == epoch {
+                                        directory.dashboard.update_local_identity(&identity, cx);
+                                        directory.identity = Some(identity);
+                                        cx.notify();
+                                    }
+                                })?;
+                            }
+                        }
                         loop {
                             let (returned, updates, result) = cx
                                 .background_executor()
@@ -366,6 +396,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 this.update(cx, |host, cx| {
                     publish_t3_picker(host, epoch, None, Some(error.to_string()), cx)
                 })?;
+                refresh_identity = true;
                 failures = failures.saturating_add(1);
                 cx.background_executor()
                     .timer(Duration::from_secs(u64::from(failures.min(6)) * 2))

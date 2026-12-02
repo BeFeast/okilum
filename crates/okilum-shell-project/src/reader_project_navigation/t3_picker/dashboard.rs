@@ -26,6 +26,17 @@ pub(super) struct Dashboard {
     vault_load: Option<Task<()>>,
 }
 
+impl Dashboard {
+    pub(super) fn update_local_identity(&self, identity: &okilum_t3::ServerIdentity, cx: &mut App) {
+        for chat in [&self.chat, &self.reply, &self.manager]
+            .into_iter()
+            .flatten()
+        {
+            chat.update(cx, |chat, cx| chat.update_local_identity(identity, cx));
+        }
+    }
+}
+
 fn new_chat<H: Host>(
     thread: Thread,
     directory: &Directory,
@@ -190,6 +201,7 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
         show_open_in_t3 = true;
         ("T3 manager unavailable".to_owned(), error.to_owned())
     } else if directory.client.is_none() {
+        show_retry = true;
         show_settings = true;
         show_open_in_t3 = entry.is_some();
         (
