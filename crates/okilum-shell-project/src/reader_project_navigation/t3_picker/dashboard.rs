@@ -157,7 +157,8 @@ pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Op
 fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
     let directory = &host.navigation().t3;
     let palette = okilum_shell_kit::brand::palette(cx);
-    if directory.loading {
+    let entry = directory.active_entry();
+    if directory.loading || entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
         return div()
             .p_4()
             .text_sm()
@@ -166,7 +167,6 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
             .into_any_element();
     }
 
-    let entry = directory.active_entry();
     let mut show_retry = false;
     let mut show_settings = false;
     let mut show_open_in_t3 = false;
@@ -296,6 +296,8 @@ pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement
     let entry = directory.active_entry();
     let content = if let Some(chat) = &directory.dashboard.chat {
         chat.clone().into_any_element()
+    } else if entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
+        div().p_6().child("Loading…").into_any_element()
     } else if let Some(entry) = entry {
         render_t3_overview(host, entry, cx)
     } else {

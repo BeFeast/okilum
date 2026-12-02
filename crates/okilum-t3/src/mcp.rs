@@ -380,6 +380,16 @@ impl McpGateway {
         arguments: Value,
         field: &str,
     ) -> GatewayResult<Vec<T>> {
+        self.paginate_with_limit(tool, arguments, field, MAX_PAGES)
+    }
+
+    fn paginate_with_limit<T: DeserializeOwned>(
+        &self,
+        tool: &str,
+        arguments: Value,
+        field: &str,
+        max_pages: usize,
+    ) -> GatewayResult<Vec<T>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
@@ -389,7 +399,7 @@ impl McpGateway {
         }
         let mut all = Vec::new();
         let mut cursor = 0;
-        for _ in 0..MAX_PAGES {
+        for _ in 0..max_pages {
             let mut args = arguments.clone();
             args["cursor"] = cursor.into();
             args["limit"] = PAGE_SIZE.into();
@@ -413,15 +423,16 @@ impl McpGateway {
             }
         }
         Err(GatewayError::Protocol(format!(
-            "{tool}: listing exceeds {MAX_PAGES} pages"
+            "{tool}: listing exceeds {max_pages} pages"
         )))
     }
 
-    fn picker_thread_states(
+    fn hydrate_pending_waits(
         &self,
-        project_id: &str,
+        rows: &mut [ThreadSummary],
+        project_id: Option<&str>,
         environment_id: Option<&str>,
-    ) -> GatewayResult<Vec<ThreadSummary>> {
+    ) {
         #[derive(Deserialize)]
         struct Read {
             thread: WaitState,
@@ -436,12 +447,7 @@ impl McpGateway {
             pending_request_count: u64,
         }
 
-        let mut list_args = json!({ "projectId": project_id, "includeSubagents": true });
-        if let Some(environment_id) = environment_id {
-            list_args["environmentId"] = environment_id.into();
-        }
-        let mut rows: Vec<ThreadSummary> = self.paginate("t3_thread_list", list_args, "threads")?;
-        for row in &mut rows {
+        for row in rows {
             if row.activity_run_status.as_deref().unwrap_or(&row.status) != "waiting"
                 || row.settled
                 || row.settled_at.is_some()
@@ -452,6 +458,9 @@ impl McpGateway {
             {
                 continue;
             }
+            let Some(project_id) = project_id.or(row.project_id.as_deref()) else {
+                continue;
+            };
             // Read metadata beyond the end of the timeline. Returning a child's
             // final message can mark its result delivered in T3.
             const MAX_SAFE_POSITION: u64 = (1 << 53) - 1;
@@ -475,7 +484,6 @@ impl McpGateway {
                 row.pending_request_count = Some(thread.pending_request_count);
             }
         }
-        Ok(rows)
     }
 }
 
@@ -548,7 +556,16 @@ impl ManagerGateway for McpGateway {
         struct Listed {
             links: Vec<crate::LinkedEnvironment>,
         }
-        let listed: Listed = self.call("t3_environment_links", json!({}))?;
+        // A server can gain the optional tool after an upgrade. Re-discover
+        // capabilities on the picker's next retry if the cached list lacks it.
+        let result = self.call("t3_environment_links", json!({}));
+        if matches!(
+            result,
+            Err(GatewayError::Unsupported { .. } | GatewayError::Compatibility { .. })
+        ) {
+            *self.session.lock().unwrap() = None;
+        }
+        let listed: Listed = result?;
         Ok(listed.links)
     }
 
@@ -560,12 +577,25 @@ impl ManagerGateway for McpGateway {
         )
     }
 
-    fn linked_project_threads(
-        &self,
-        environment_id: &str,
-        project_id: &str,
-    ) -> GatewayResult<Vec<ThreadSummary>> {
-        self.picker_thread_states(project_id, Some(environment_id))
+    fn linked_threads(&self, environment_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        // This is one logical listing for the entire machine, so its cap
+        // must accommodate more threads than a per-project listing.
+        let mut rows: Vec<ThreadSummary> = self.paginate_with_limit(
+            "t3_thread_list",
+            json!({ "environmentId": environment_id, "allProjects": true, "includeSubagents": true }),
+            "threads",
+            200,
+        )?;
+        if rows
+            .iter()
+            .any(|row| row.project_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(GatewayError::Protocol(
+                "t3_thread_list: a linked thread has no projectId".into(),
+            ));
+        }
+        self.hydrate_pending_waits(&mut rows, None, Some(environment_id));
+        Ok(rows)
     }
 
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
@@ -609,7 +639,9 @@ impl ManagerGateway for McpGateway {
     }
 
     fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
-        self.picker_thread_states(project_id, None)
+        let mut rows = self.list_threads(project_id)?;
+        self.hydrate_pending_waits(&mut rows, Some(project_id), None);
+        Ok(rows)
     }
 
     fn list_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {

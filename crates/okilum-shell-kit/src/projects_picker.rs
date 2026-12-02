@@ -195,6 +195,11 @@ pub struct ProjectMenu(pub Project);
 #[derive(Clone, Debug)]
 pub struct NewProject;
 
+pub enum LinkedConnectionAction {
+    Retry,
+    Settings,
+}
+
 #[derive(Clone)]
 enum Item {
     Header(Group),
@@ -222,6 +227,7 @@ impl EventEmitter<LeaveProject> for ProjectsPicker {}
 impl EventEmitter<OpenInT3> for ProjectsPicker {}
 impl EventEmitter<ProjectMenu> for ProjectsPicker {}
 impl EventEmitter<NewProject> for ProjectsPicker {}
+impl EventEmitter<LinkedConnectionAction> for ProjectsPicker {}
 impl EventEmitter<DismissEvent> for ProjectsPicker {}
 impl Focusable for ProjectsPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -467,14 +473,19 @@ impl ProjectsPicker {
     }
     /// A section label, not a row: small caps-style text over a hairline.
     /// Domains carry their project count; sections never collapse.
-    fn render_header(&self, group: &Group, index: usize, cx: &App) -> impl IntoElement {
+    fn render_header(
+        &self,
+        group: &Group,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let name = group.label.to_uppercase();
         let t3 = self.model.is_t3();
-        let label = match &group.unavailable {
-            Some(reason) => format!("{name} · {reason}"),
-            None if group.key == GroupKey::Recent || t3 => name,
-            None => format!("{name} · {}", group.count),
+        let label = if group.key == GroupKey::Recent || t3 {
+            name
+        } else {
+            format!("{name} · {}", group.count)
         };
         let count = (t3 && group.unavailable.is_none()).then(|| group.count.to_string());
         div()
@@ -508,6 +519,37 @@ impl ProjectsPicker {
                             .child(count)
                     })),
             )
+            .when_some(group.unavailable.clone(), |header, reason| {
+                header
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(reason),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("linked-retry", index))
+                                    .label("Retry")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(LinkedConnectionAction::Retry)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("linked-settings", index))
+                                    .label("Settings")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(LinkedConnectionAction::Settings)
+                                    })),
+                            ),
+                    )
+            })
     }
     /// ⚠ for a project.yaml problem, the activity glyph while the manager
     /// works; the tooltip says which. Nothing otherwise.
@@ -545,19 +587,26 @@ impl ProjectsPicker {
             && self.active_t3 == row.key.t3_id;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
-        let in_activity = matches!(row.key.group, GroupKey::Activity(_));
-        let peer_label = in_activity
-            .then(|| t3.peer.as_ref().map(|peer| peer.label.as_str()))
-            .flatten();
+        let peer_label = t3.peer.as_ref().map(|peer| peer.label.as_str());
+        let date = t3.peer.as_ref().and_then(|_| {
+            row.matched_thread
+                .as_ref()
+                .and_then(|thread| thread.last_activity_at)
+                .or(t3.activity.last_activity_at)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+        });
         let detail = if let Some(thread) = &row.matched_thread {
-            let mut parts = vec![format!("Thread: {}", thread.title)];
-            if let Some(peer) = peer_label {
-                parts.push(peer.to_owned());
-            }
-            parts.join(" · ")
+            let title = format!("Thread: {}", thread.title);
+            peer_label
+                .into_iter()
+                .chain(date.as_deref())
+                .chain(Some(title.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
         } else {
             peer_label
                 .into_iter()
+                .chain(date.as_deref())
                 .chain(t3.repository.iter().map(String::as_str))
                 .chain(Some(row.location.as_str()))
                 .collect::<Vec<_>>()

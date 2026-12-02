@@ -38,6 +38,8 @@ pub struct Directory {
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
     linked: BTreeMap<String, linked::Machine>,
+    linked_discovery_error: Option<String>,
+    linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
     epoch: u64,
@@ -71,7 +73,9 @@ impl Directory {
         }
         self.worker.take();
         self.linked_worker.take();
+        self.linked_retry.take();
         self.linked.clear();
+        self.linked_discovery_error = None;
         self.gateway = None;
         self.client = None;
         self.identity = None;
@@ -686,8 +690,16 @@ async fn make_snapshot(
                         None
                     };
                     let workspace_root = row.workspace_root.clone();
+                    let mut activity = project_activity.remove(&row.id).unwrap_or_default();
+                    if peer.is_some() && activity.last_activity_at.is_none() {
+                        activity.last_activity_at = row
+                            .updated_at
+                            .as_deref()
+                            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                            .map(|date| date.with_timezone(&chrono::Utc));
+                    }
                     T3Entry {
-                        activity: project_activity.remove(&row.id).unwrap_or_default(),
+                        activity,
                         threads: project_threads.remove(&row.id).unwrap_or_default(),
                         repository: row
                             .repository_identity

@@ -7,6 +7,7 @@ import json
 import socket
 import struct
 import threading
+import time
 import uuid
 
 
@@ -45,9 +46,11 @@ class Fixture:
         self.snapshot = dict(snapshotSequence=1, projects=expand(spec["projects"]),
                              threads=expand(spec.get("threads", [])))
         self.linked = expand(spec.get("linked", []))
+        self.linked_discovery_unsupported = spec.get("linked_discovery_unsupported", False)
         self.conversations = expand(spec.get("conversations", {}))
         self.reply = expand(spec.get("reply"))
         self.commands = []
+        self.linked_thread_requests = []
         self.subscriptions = set()
         self.lock = threading.Lock()
         self.ready = threading.Event()
@@ -82,7 +85,7 @@ class Fixture:
                         result = {"tools": [{"name": name} for name in (
                             "t3_environment_read", "t3_thread_read", "t3_thread_send",
                             "t3_environment_links", "t3_project_list", "t3_thread_list",
-                        )]}
+                        ) if name != "t3_environment_links" or not fixture.linked_discovery_unsupported]}
                     elif method == "tools/call":
                         params = body["params"]
                         name = params["name"]
@@ -90,7 +93,7 @@ class Fixture:
                         if name == "t3_environment_links":
                             value = {"environmentId": "fixture", "links": [
                                 {"environmentId": peer["id"], "label": peer["label"],
-                                 "status": "unreachable" if peer.get("error") else "reachable",
+                                 "status": peer.get("status", "unreachable" if peer.get("error") else "reachable"),
                                  "lastError": peer.get("error")}
                                 for peer in fixture.linked
                             ]}
@@ -102,8 +105,13 @@ class Fixture:
                             if name == "t3_project_list":
                                 value = {"projects": peer["projects"], "nextCursor": None}
                             elif name == "t3_thread_list":
+                                with fixture.lock:
+                                    fixture.linked_thread_requests.append(args)
+                                    delay = peer.pop("first_thread_delay", 0)
+                                time.sleep(delay)
                                 value = {"threads": [thread for thread in peer.get("threads", [])
-                                                     if thread["projectId"] == args["projectId"]],
+                                                     if args.get("allProjects") or
+                                                     thread["projectId"] == args.get("projectId")],
                                          "nextCursor": None}
                             elif name == "t3_thread_read":
                                 value = {"thread": peer["thread_details"][args["threadId"]]}
@@ -225,6 +233,10 @@ class Fixture:
     def observed_commands(self):
         with self.lock:
             return self.commands.copy()
+
+    def observed_linked_thread_requests(self):
+        with self.lock:
+            return self.linked_thread_requests.copy()
 
     def publish(self, events):
         if not self.ready.wait(5):

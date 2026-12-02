@@ -680,12 +680,8 @@ impl ManagerGateway for PairedGateway {
         self.mcp.linked_projects(environment_id)
     }
 
-    fn linked_project_threads(
-        &self,
-        environment_id: &str,
-        project_id: &str,
-    ) -> GatewayResult<Vec<ThreadSummary>> {
-        self.mcp.linked_project_threads(environment_id, project_id)
+    fn linked_threads(&self, environment_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.mcp.linked_threads(environment_id)
     }
 
     fn project_stream_client(

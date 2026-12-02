@@ -76,6 +76,7 @@ impl Thread {
         };
         ThreadSummary {
             thread_id: self.id,
+            project_id: Some(self.project_id),
             title: self.title,
             status: status.into(),
             latest_run_id: self.latest_turn.map(|turn| turn.turn_id),

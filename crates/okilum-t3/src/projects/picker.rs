@@ -488,11 +488,8 @@ impl PickerModel {
                         .map(|matched_thread| self.t3_row(entry, key.clone(), matched_thread))
                 })
                 .collect();
-            let label_folded = okilum_core::vault::fold_search(&identity.label);
-            let unreachable_matches =
-                linked.error.is_some() && words.iter().all(|word| label_folded.contains(word));
             let unfiltered = words.is_empty() && self.filter == KindFilter::All;
-            if !rows.is_empty() || unreachable_matches || unfiltered {
+            if !rows.is_empty() || self.link_failure_matches(linked, &words) || unfiltered {
                 groups.push(Group {
                     key,
                     label: identity.label.clone(),
@@ -505,6 +502,11 @@ impl PickerModel {
             }
         }
         groups
+    }
+
+    fn link_failure_matches(&self, linked: &LinkedGroup, words: &[String]) -> bool {
+        let label = okilum_core::vault::fold_search(&linked.identity.label);
+        linked.error.is_some() && words.iter().all(|word| label.contains(word))
     }
 
     fn activity_groups(&self, entries: &[T3Entry], words: &[String]) -> Vec<Group> {
@@ -555,6 +557,20 @@ impl PickerModel {
                     unavailable: None,
                 })
             })
+            .chain(
+                self.linked
+                    .iter()
+                    .filter(|linked| self.link_failure_matches(linked, words))
+                    .map(|linked| Group {
+                        key: GroupKey::Linked(linked.identity.environment_id.clone()),
+                        label: linked.identity.label.clone(),
+                        count: 0,
+                        collapsed: false,
+                        rows: Vec::new(),
+                        problems: Vec::new(),
+                        unavailable: linked.error.clone(),
+                    }),
+            )
             .collect()
     }
 

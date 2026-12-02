@@ -107,6 +107,7 @@ pub struct Project {
     pub archived_at: Option<String>,
     pub deleted_at: Option<String>,
     pub pinned_at: Option<String>,
+    pub updated_at: Option<String>,
     pub tracked_folders: Option<Vec<TrackedFolder>>,
     /// The logo T3 found in the workspace, relative to `workspace_root`.
     #[serde(default)]
@@ -213,6 +214,7 @@ fn deserialize_model_options<'de, D: serde::Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
     pub thread_id: String,
+    pub project_id: Option<String>,
     pub title: String,
     pub status: String,
     pub latest_run_id: Option<String>,

@@ -1,13 +1,20 @@
 //! Linked catalogs use the connected T3 server's forwarding tools. This T3
 //! protocol only streams the local shell and individual linked threads.
 use super::*;
-use futures::{stream::FuturesUnordered, StreamExt};
+use futures::{
+    channel::mpsc,
+    future::{select, Either},
+    pin_mut,
+    stream::FuturesUnordered,
+    StreamExt,
+};
 use okilum_t3::{
     projects::picker::LinkedGroup, GatewayError, LinkStatus, LinkedEnvironment, ManagerGateway,
-    NetworkAccess,
+    NetworkAccess, ServerIdentity,
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+const MAX_DISCOVERY_BACKOFF: Duration = Duration::from_secs(60);
 
 // Keep the persisted local IDs intact and scope peer rows by environment.
 // Length-prefix the environment so delimiters in either ID cannot alias.
@@ -23,7 +30,7 @@ pub(super) fn project_key(environment: &str, project: &str) -> String {
 pub(super) struct Machine {
     group: LinkedGroup,
     snapshot: Snapshot,
-    thread_error: Option<String>,
+    loading_projects: BTreeSet<String>,
 }
 
 impl Directory {
@@ -43,6 +50,13 @@ impl Directory {
         self.linked
             .values()
             .map(|machine| machine.group.clone())
+            .chain(self.linked_discovery_error.iter().map(|error| LinkedGroup {
+                identity: ServerIdentity {
+                    environment_id: String::new(),
+                    label: "Linked environments".into(),
+                },
+                error: Some(error.clone()),
+            }))
             .collect()
     }
 
@@ -54,8 +68,25 @@ impl Directory {
         let peer = entry.peer.as_ref()?;
         self.linked
             .get(&peer.environment_id)?
-            .thread_error
+            .group
+            .error
             .as_deref()
+    }
+
+    pub(super) fn linked_project_loading(&self, entry: &T3Entry) -> bool {
+        entry.peer.as_ref().is_some_and(|peer| {
+            self.linked
+                .get(&peer.environment_id)
+                .is_some_and(|machine| machine.loading_projects.contains(raw_project_id(entry)))
+        })
+    }
+
+    pub(in crate::reader_project_navigation) fn retry_linked(&mut self) -> bool {
+        self.linked_retry.as_mut().is_some_and(|retry| {
+            retry
+                .try_send(())
+                .map_or_else(|error| error.is_full(), |()| true)
+        })
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<&T3Entry> {
@@ -150,10 +181,14 @@ pub(super) fn start_linked_picker<H: Host>(
         state: host.session_directory().map(Path::to_path_buf),
         open: host.open_vault_roots(cx),
     };
+    let (retry, mut retries) = mpsc::channel(1);
+    host.navigation_mut().t3.linked_retry = Some(retry);
     let worker = cx.spawn(async move |this, cx| {
         let executor = cx.background_executor().clone();
         let mut initial = true;
-        while access.allowed() {
+        let mut backoff = REFRESH_INTERVAL;
+        let mut forced = false;
+        loop {
             let Ok(visible) = this.update(cx, |host, _| {
                 host.navigation().section == Section::Projects
                     || host.project_picker_open()
@@ -161,173 +196,288 @@ pub(super) fn start_linked_picker<H: Host>(
             }) else {
                 return;
             };
-            if !visible && !initial {
-                executor.timer(REFRESH_INTERVAL).await;
-                continue;
-            }
-            initial = false;
-            let source = gateway.clone();
-            let links = executor
-                .spawn(async move { source.linked_environments() })
-                .await;
-            match links {
-                Ok(links) => {
-                    let active = this.update(cx, |host, _| {
-                        let directory = &host.navigation().t3;
-                        directory.active_entry().and_then(|entry| {
-                            let peer = entry.peer.as_ref()?;
-                            Some((
-                                peer.environment_id.clone(),
-                                raw_project_id(entry).to_owned(),
-                            ))
-                        })
-                    });
-                    let Ok(active) = active else {
-                        return;
-                    };
-                    let mut pending = FuturesUnordered::new();
-                    for link in links {
-                        let source = gateway.clone();
-                        let selected = active
-                            .as_ref()
-                            .filter(|(id, _)| id == &link.identity.environment_id)
-                            .map(|(_, id)| id.clone());
-                        let vaults = vaults.clone();
-                        let executor = executor.clone();
-                        let access = access.clone();
-                        pending.push(async move {
-                            read_machine(&executor, source, link, selected, vaults, &access).await
-                        });
+            let mut delay = REFRESH_INTERVAL;
+            if initial || forced || visible || backoff > REFRESH_INTERVAL {
+                initial = false;
+                let source = gateway.clone();
+                let links = if access.allowed() {
+                    executor
+                        .spawn(async move { source.linked_environments() })
+                        .await
+                } else {
+                    Err(GatewayError::NotConnected)
+                };
+                match links {
+                    Ok(links) => {
+                        backoff = REFRESH_INTERVAL;
+                        if this
+                            .update(cx, |host, cx| {
+                                let directory = &mut host.navigation_mut().t3;
+                                if directory.epoch != epoch {
+                                    return;
+                                }
+                                let had_error = directory.linked_discovery_error.take().is_some();
+                                let count = directory.linked.len();
+                                directory.linked.retain(|id, _| {
+                                    links.iter().any(|link| link.identity.environment_id == *id)
+                                });
+                                if had_error || count != directory.linked.len() {
+                                    refresh_t3_picker(host, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut pending = FuturesUnordered::new();
+                        for link in links {
+                            pending.push(refresh_machine(
+                                this.clone(),
+                                cx.clone(),
+                                epoch,
+                                gateway.clone(),
+                                link,
+                                vaults.clone(),
+                                access.clone(),
+                            ));
+                        }
+                        while pending.next().await.is_some() {}
                     }
-                    let mut machines = BTreeMap::new();
-                    while let Some(machine) = pending.next().await {
-                        machines.insert(machine.group.identity.environment_id.clone(), machine);
-                    }
-                    if this
-                        .update(cx, |host, cx| {
-                            let directory = &mut host.navigation_mut().t3;
-                            if directory.epoch != epoch || directory.linked == machines {
-                                return;
-                            }
-                            directory.linked = machines;
-                            refresh_t3_picker(host, cx);
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(GatewayError::NotConnected | GatewayError::Unsupported { .. }) => return,
-                Err(error) => {
-                    if this
-                        .update(cx, |host, cx| {
-                            let directory = &mut host.navigation_mut().t3;
-                            if directory.epoch != epoch || directory.linked.is_empty() {
-                                return;
-                            }
-                            for machine in directory.linked.values_mut() {
-                                machine.group.error = Some(error.to_string());
-                                machine.snapshot = Snapshot::default();
-                                machine.thread_error = None;
-                            }
-                            refresh_t3_picker(host, cx);
-                        })
-                        .is_err()
-                    {
-                        return;
+                    Err(error) => {
+                        if this
+                            .update(cx, |host, cx| {
+                                let directory = &mut host.navigation_mut().t3;
+                                if directory.epoch == epoch
+                                    && directory.fail_linked_discovery(error)
+                                {
+                                    refresh_t3_picker(host, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        (delay, backoff) = discovery_retry(backoff);
                     }
                 }
             }
-            executor.timer(REFRESH_INTERVAL).await;
+            let timer = executor.timer(delay);
+            let retry = retries.next();
+            pin_mut!(timer, retry);
+            forced = match select(retry, timer).await {
+                Either::Left((Some(()), _)) => true,
+                Either::Left((None, _)) => return,
+                Either::Right(_) => false,
+            };
         }
     });
     host.navigation_mut().t3.linked_worker = Some(worker);
 }
 
-async fn read_machine(
-    executor: &gpui::BackgroundExecutor,
+fn discovery_retry(backoff: Duration) -> (Duration, Duration) {
+    (backoff, (backoff * 2).min(MAX_DISCOVERY_BACKOFF))
+}
+
+impl Directory {
+    fn fail_linked_discovery(&mut self, error: GatewayError) -> bool {
+        let error = failure_reason(error);
+        if self.linked.is_empty() {
+            if self.linked_discovery_error.as_ref() == Some(&error) {
+                return false;
+            }
+            self.linked_discovery_error = Some(error);
+            return true;
+        }
+        let mut changed = false;
+        for machine in self.linked.values_mut() {
+            if machine.group.error.as_ref() != Some(&error) || !machine.snapshot.entries.is_empty()
+            {
+                machine.group.error = Some(error.clone());
+                machine.snapshot = Snapshot::default();
+                machine.loading_projects.clear();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discovery_retry, Directory, Duration, GatewayError, REFRESH_INTERVAL};
+
+    #[test]
+    fn not_connected_publishes_a_first_discovery_error_and_keeps_retrying() {
+        let mut directory = Directory::default();
+        let mut backoff = REFRESH_INTERVAL;
+        for expected_seconds in [4, 8, 16, 32, 60, 60] {
+            assert_eq!(
+                directory.fail_linked_discovery(GatewayError::NotConnected),
+                expected_seconds == 4,
+            );
+            let groups = directory.linked_groups();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].identity.label, "Linked environments");
+            assert!(groups[0].error.as_deref().unwrap().contains("Sign in"));
+            let delay;
+            (delay, backoff) = discovery_retry(backoff);
+            assert_eq!(delay, Duration::from_secs(expected_seconds));
+        }
+    }
+}
+
+fn failure_reason(error: GatewayError) -> String {
+    match error {
+        GatewayError::NotConnected
+        | GatewayError::NotPaired { .. }
+        | GatewayError::Expired
+        | GatewayError::Revoked
+        | GatewayError::InvalidCredential => {
+            "Sign in to T3 MCP in Settings to load linked projects".into()
+        }
+        other => other
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+async fn refresh_machine<H: Host>(
+    this: gpui::WeakEntity<H>,
+    mut cx: gpui::AsyncApp,
+    epoch: u64,
     gateway: Arc<dyn ManagerGateway>,
     link: LinkedEnvironment,
-    selected: Option<String>,
     vaults: Vaults,
-    access: &NetworkAccess,
-) -> Machine {
+    access: NetworkAccess,
+) {
     let identity = link.identity;
-    let result = if link.status == LinkStatus::Reachable {
-        let id = identity.environment_id.clone();
-        let access = access.clone();
-        executor
-            .spawn(async move {
-                let projects = gateway.linked_projects(&id)?;
-                let mut catalog = catalog::Catalog::default();
-                catalog.replace_projects(projects);
-                let mut thread_error = None;
-                let project_ids: Vec<String> = catalog
-                    .projects
-                    .values()
-                    .filter(|project| catalog::visible(project))
-                    .map(|project| project.id.clone())
-                    .collect();
-                for project_id in project_ids {
-                    if !access.allowed() {
-                        break;
+    let id = &identity.environment_id;
+    let executor = cx.background_executor().clone();
+    let projects = match link.status {
+        LinkStatus::Reachable => {
+            let source = gateway.clone();
+            let id = id.clone();
+            let access = access.clone();
+            executor
+                .spawn(async move {
+                    if access.allowed() {
+                        source.linked_projects(&id).map_err(failure_reason)
+                    } else {
+                        Err(failure_reason(GatewayError::NotConnected))
                     }
-                    match gateway.linked_project_threads(&id, &project_id) {
-                        Ok(rows) => {
-                            for row in rows {
-                                let thread = summary_thread(row, &project_id);
-                                catalog.threads.insert(thread.id.clone(), thread);
-                            }
-                        }
-                        Err(error) => {
-                            if selected.as_deref() == Some(project_id.as_str()) {
-                                thread_error = Some(error.to_string());
-                            }
-                        }
-                    }
-                }
-                Ok((catalog, thread_error))
-            })
-            .await
-            .map_err(|error: GatewayError| match error {
-                GatewayError::NotConnected
-                | GatewayError::NotPaired { .. }
-                | GatewayError::Expired
-                | GatewayError::Revoked => {
-                    "Sign in to T3 MCP in Settings to load linked projects".into()
-                }
-                other => other.to_string(),
-            })
-    } else if link.status == LinkStatus::Expired {
-        Err("Link expired".into())
-    } else {
-        Err(link
+                })
+                .await
+        }
+        LinkStatus::Expired => Err("Link expired".into()),
+        LinkStatus::Unreachable => Err(link
             .last_error
-            .unwrap_or_else(|| "Machine unreachable".into()))
+            .unwrap_or_else(|| "Machine unreachable".into())),
     };
-
-    let (snapshot, error, thread_error) = match result {
-        Ok((catalog, thread_error)) => {
-            let snapshot = make_snapshot(
-                executor,
-                None,
-                &vaults.current,
-                vaults.state,
-                vaults.open,
-                &catalog,
-                Some(identity.clone()),
-            )
-            .await;
-            (snapshot, None, thread_error)
-        }
+    let publish = |snapshot, loading_projects, error, cx: &mut gpui::AsyncApp| {
+        let machine = Machine {
+            group: LinkedGroup {
+                identity: identity.clone(),
+                error,
+            },
+            snapshot,
+            loading_projects,
+        };
+        this.update(cx, |host, cx| {
+            let directory = &mut host.navigation_mut().t3;
+            if directory.epoch == epoch && directory.linked.get(id) != Some(&machine) {
+                directory.linked.insert(id.clone(), machine);
+                refresh_t3_picker(host, cx);
+            }
+        })
+    };
+    let projects = match projects {
+        Ok(projects) => projects,
         Err(error) => {
-            let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
-            (Snapshot::default(), Some(reason), None)
+            let _ = publish(Snapshot::default(), BTreeSet::new(), Some(error), &mut cx);
+            return;
         }
     };
-    Machine {
-        group: LinkedGroup { identity, error },
-        snapshot,
-        thread_error,
+    let mut catalog = catalog::Catalog::default();
+    catalog.replace_projects(projects);
+    let Ok(loading_projects) = this.update(&mut cx, |host, _| {
+        let previous = host.navigation().t3.linked.get(id);
+        if let Some(machine) = previous {
+            catalog.threads = machine.snapshot.threads.clone();
+            catalog.threads.retain(|_, thread| {
+                catalog
+                    .projects
+                    .get(&thread.project_id)
+                    .is_some_and(catalog::visible)
+            });
+        }
+        catalog
+            .projects
+            .values()
+            .filter(|project| {
+                catalog::visible(project)
+                    && previous.is_none_or(|machine| {
+                        !machine
+                            .snapshot
+                            .projects
+                            .get(&project.id)
+                            .is_some_and(catalog::visible)
+                    })
+            })
+            .map(|project| project.id.clone())
+            .collect::<BTreeSet<_>>()
+    }) else {
+        return;
+    };
+    let snapshot = async |catalog: &catalog::Catalog| {
+        make_snapshot(
+            &executor,
+            None,
+            &vaults.current,
+            vaults.state.clone(),
+            vaults.open.clone(),
+            catalog,
+            Some(identity.clone()),
+        )
+        .await
+    };
+    if !loading_projects.is_empty() {
+        let initial = snapshot(&catalog).await;
+        if publish(initial, loading_projects, None, &mut cx).is_err() {
+            return;
+        }
     }
+    let error = if catalog.projects.values().any(catalog::visible) {
+        let id = id.clone();
+        let threads = executor
+            .spawn(async move {
+                if access.allowed() {
+                    gateway.linked_threads(&id)
+                } else {
+                    Err(GatewayError::NotConnected)
+                }
+            })
+            .await;
+        match threads {
+            Ok(rows) => {
+                catalog.threads = rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let project = catalog.projects.get(row.project_id.as_deref()?)?;
+                        catalog::visible(project).then(|| {
+                            let thread = summary_thread(row, &project.id);
+                            (thread.id.clone(), thread)
+                        })
+                    })
+                    .collect();
+                None
+            }
+            Err(error) => Some(failure_reason(error)),
+        }
+    } else {
+        None
+    };
+    let final_snapshot = snapshot(&catalog).await;
+    let _ = publish(final_snapshot, BTreeSet::new(), error, &mut cx);
 }

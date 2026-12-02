@@ -3,8 +3,8 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, LeaveProject, NewProject, OpenInT3, Presentation, ProjectMenu,
-    ProjectsPicker, Selected,
+    picker::PickerModel, LeaveProject, LinkedConnectionAction, NewProject, OpenInT3, Presentation,
+    ProjectMenu, ProjectsPicker, Selected,
 };
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
@@ -1069,6 +1069,22 @@ fn new_projects_picker<H: Host>(
 ) -> Entity<ProjectsPicker> {
     let model = projects_picker_model(host);
     let picker = cx.new(|cx| ProjectsPicker::new(model, presentation, window, cx));
+    cx.subscribe_in(
+        &picker,
+        window,
+        |this: &mut H, _, action: &LinkedConnectionAction, window, cx| match action {
+            LinkedConnectionAction::Retry => {
+                if !this.navigation_mut().t3.retry_linked() {
+                    t3_picker::retry_t3_picker(this, cx);
+                }
+            }
+            LinkedConnectionAction::Settings => {
+                this.close_project_switcher(window, cx);
+                this.open_t3_settings(cx);
+            }
+        },
+    )
+    .detach();
     let active_id = host.navigation().t3.active_id.clone();
     picker.update(cx, |picker, cx| picker.set_active_t3(active_id, cx));
     cx.subscribe_in(

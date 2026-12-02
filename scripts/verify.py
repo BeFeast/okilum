@@ -850,6 +850,9 @@ def run(args, scenario, output, result):
                             if 't3_linked' in step:
                                 require(t3 is not None, 't3_linked needs a t3_projects fixture')
                                 t3.linked = t3.expand(step['t3_linked'])
+                            if 't3_linked_discovery_unsupported' in step:
+                                require(t3 is not None, 'linked discovery needs a t3_projects fixture')
+                                t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
@@ -935,6 +938,12 @@ def run(args, scenario, output, result):
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
                             require(len(check['t3_commands']) == step['t3_commands'], check)
+                        if step.get('t3_bulk_linked_threads'):
+                            require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
+                            requests = t3.observed_linked_thread_requests()
+                            check['t3_linked_thread_requests'] = requests
+                            require(requests and all(request.get('allProjects') is True and
+                                                     'projectId' not in request for request in requests), check)
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
