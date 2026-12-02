@@ -1,0 +1,33 @@
+# #3453: start-screen Discard draft uses the safe reader_untitled/discard.rs
+# path (verify -> Trash -> Undo), showing the Trash confirmation, moving the
+# draft out of the start screen, and restoring it on Undo.
+appearance: light
+start_screen: true
+region: [0, 0, 1366, 768]
+ready_text: Golden Scratch
+rig:
+  persistent_pointer: true
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/draft.json
+    text: '{"created": 1795000000}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/Untitled.md
+    text: "# Golden Scratch"
+steps:
+  - id: open-confirm
+    keys: [Delete]
+    wait: 0.7
+    text: Draft age
+  - id: confirm-mentions-trash
+    text: moved to Trash
+  - id: confirm-discard
+    click: [872, 219]
+    wait: 1.0
+    text: Draft discarded
+    text_absent: Golden Scratch
+  - id: undo-discard
+    click: [1299, 706]
+    wait: 1.0
+    text: Draft restored
+  - id: restored-on-start-screen
+    wait: 0.5
+    text: Golden Scratch

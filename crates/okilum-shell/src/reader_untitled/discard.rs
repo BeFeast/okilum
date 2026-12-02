@@ -12,6 +12,11 @@ pub(crate) const LABEL: &str = "Discard draft…";
 struct PendingDiscards(std::collections::HashSet<PathBuf>);
 impl Global for PendingDiscards {}
 
+#[cfg(test)]
+pub(crate) struct TestTrashDir(pub(crate) PathBuf);
+#[cfg(test)]
+impl Global for TestTrashDir {}
+
 pub(super) fn pending(file: &Path, cx: &App) -> bool {
     cx.try_global::<PendingDiscards>()
         .is_some_and(|pending| pending.0.contains(file))
@@ -134,6 +139,152 @@ pub(crate) fn menu_item(reader: WeakEntity<Reader>, file: PathBuf) -> PopupMenuI
     })
 }
 
+pub(crate) fn confirm_from_start_screen(
+    session: PathBuf,
+    file: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    confirm_draft(session, file, None, None, window, cx);
+}
+
+fn confirm_draft(
+    session: PathBuf,
+    file: PathBuf,
+    live_label: Option<String>,
+    reader: Option<WeakEntity<Reader>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    let inspect = cx.background_executor().spawn(async move {
+        let target = Target::verify(&session, &file)?;
+        let (name, age) = target.details(live_label)?;
+        Ok::<_, anyhow::Error>((target, name, age))
+    });
+    cx.spawn(async move |cx| {
+        let inspected = inspect.await;
+        let answer = handle.update(cx, |_, window, cx| {
+            let (target, name, age) = match inspected {
+                Ok(details) => details,
+                Err(error) => {
+                    reader_toast::error(format!("Cannot discard draft: {error:#}"), window, cx);
+                    return None;
+                }
+            };
+            if pending(&target.file, cx) {
+                return None;
+            }
+            if let Some(reader) = &reader {
+                let _ = reader.update(cx, |this, cx| this.close_recent_gallery(window, cx));
+            }
+            let answer = reader_confirm::confirm(
+                window,
+                cx,
+                "Discard this draft?",
+                reader_confirm::Body {
+                    intro: vec![name, format!("Draft age · {age}")],
+                    items: Vec::new(),
+                    outro: vec!["The draft and its attachments will be moved to Trash.".into()],
+                },
+                "Discard",
+            );
+            Some((target, answer))
+        });
+        if let Ok(Some((target, answer))) = answer {
+            if answer.recv().await == Ok(true) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    discard_verified(target, reader.as_ref(), window, cx)
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+fn discard_verified(
+    target: Target,
+    origin: Option<&WeakEntity<Reader>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if pending(&target.file, cx) {
+        return;
+    }
+
+    // All local editors must let go before the worker can take the same
+    // editor lock. Already queued journal and autosave workers share it.
+    let mut released = true;
+    let mut seen = None;
+    if let Some(reader) = origin.and_then(WeakEntity::upgrade) {
+        seen = Some(reader.entity_id());
+        released = reader.update(cx, |reader, cx| {
+            reader.release_draft_editor(&target.file, cx)
+        });
+    }
+    if released {
+        released = reader_open::readers(cx)
+            .into_iter()
+            .filter(|reader| Some(reader.entity_id()) != seen)
+            .all(|reader| {
+                reader.update(cx, |reader, cx| {
+                    reader.release_draft_editor(&target.file, cx)
+                })
+            });
+    }
+    if !released {
+        reader_toast::error(
+            "Resolve the draft’s pending edits before discarding it.",
+            window,
+            cx,
+        );
+        return;
+    }
+
+    cx.default_global::<PendingDiscards>()
+        .0
+        .insert(target.file.clone());
+    let file = target.file.clone();
+    let handle = window.window_handle();
+    #[cfg(test)]
+    let test_trash = cx.try_global::<TestTrashDir>().map(|dir| dir.0.clone());
+    let executor = cx.background_executor().clone();
+    let moved = executor.clone().spawn(async move {
+        for _ in 0..20 {
+            #[cfg(test)]
+            let attempt = match &test_trash {
+                Some(trash) => target.move_with(|root, rel| {
+                    Ok(reader_trash_fs::Trashed::test_move(root, rel, trash))
+                }),
+                None => target.move_to_trash(),
+            };
+            #[cfg(not(test))]
+            let attempt = target.move_to_trash();
+            if let Some(trashed) = attempt? {
+                return Ok(trashed);
+            }
+            executor.timer(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("The draft still has an active editor. Close it and try again.")
+    });
+    cx.spawn(async move |cx| {
+        let moved = moved.await;
+        cx.update(|cx| {
+            cx.default_global::<PendingDiscards>().0.remove(&file);
+            if moved.is_ok() {
+                update_draft_windows(&file, true, cx);
+            }
+            let _ = handle.update(cx, |_, window, cx| match moved {
+                Ok(trashed) => show_undo(trashed, file, window, cx),
+                Err(error) => {
+                    reader_toast::error(format!("Cannot discard draft: {error:#}"), window, cx)
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 impl Reader {
     pub(crate) fn discarded_scratch_folder(&self) -> bool {
         self.single_file
@@ -160,47 +311,14 @@ impl Reader {
         } else {
             None
         };
-        let inspect = cx.background_executor().spawn(async move {
-            let target = Target::verify(&session, &file)?;
-            let (name, age) = target.details(live_label)?;
-            Ok::<_, anyhow::Error>((target, name, age))
-        });
-        cx.spawn_in(window, async move |reader, cx| {
-            let inspected = inspect.await;
-            let answer = reader.update_in_own_window(cx, |this, window, cx| {
-                let (target, name, age) = match inspected {
-                    Ok(details) => details,
-                    Err(error) => {
-                        reader_toast::error(format!("Cannot discard draft: {error:#}"), window, cx);
-                        return None;
-                    }
-                };
-                if pending(&target.file, cx) {
-                    return None;
-                }
-                this.close_recent_gallery(window, cx);
-                let answer = reader_confirm::confirm(
-                    window,
-                    cx,
-                    "Discard this draft?",
-                    reader_confirm::Body {
-                        intro: vec![name, format!("Draft age · {age}")],
-                        items: Vec::new(),
-                        outro: vec!["The draft and its attachments will be moved to Trash.".into()],
-                    },
-                    "Discard",
-                );
-                Some((target, answer))
-            });
-            if let Ok(Some((target, answer))) = answer {
-                if answer.recv().await == Ok(true) {
-                    let _ = reader.update_in_own_window(cx, |this, window, cx| {
-                        this.discard_draft(target, window, cx)
-                    });
-                }
-            }
-        })
-        .detach();
+        confirm_draft(
+            session,
+            file,
+            live_label,
+            Some(cx.entity().downgrade()),
+            window,
+            cx,
+        );
     }
 
     fn is_open_draft(&self, file: &Path) -> bool {
@@ -248,65 +366,6 @@ impl Reader {
             self.continue_deleted_navigation(Box::new(Self::show_empty_vault), window, cx);
         }
     }
-
-    fn discard_draft(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if pending(&target.file, cx) {
-            return;
-        }
-
-        // All local editors must let go before the worker can take the same
-        // editor lock. Already queued journal and autosave workers share it.
-        let owner = cx.entity_id();
-        let released = self.release_draft_editor(&target.file, cx)
-            && reader_open::readers(cx)
-                .into_iter()
-                .filter(|reader| reader.entity_id() != owner)
-                .all(|reader| {
-                    reader.update(cx, |reader, cx| {
-                        reader.release_draft_editor(&target.file, cx)
-                    })
-                });
-        if !released {
-            reader_toast::error(
-                "Resolve the draft’s pending edits before discarding it.",
-                window,
-                cx,
-            );
-            return;
-        }
-
-        cx.default_global::<PendingDiscards>()
-            .0
-            .insert(target.file.clone());
-        let file = target.file.clone();
-        let handle = window.window_handle();
-        let executor = cx.background_executor().clone();
-        let moved = executor.clone().spawn(async move {
-            for _ in 0..20 {
-                if let Some(trashed) = target.move_to_trash()? {
-                    return Ok(trashed);
-                }
-                executor.timer(Duration::from_millis(50)).await;
-            }
-            anyhow::bail!("The draft still has an active editor. Close it and try again.")
-        });
-        cx.spawn(async move |_, cx| {
-            let moved = moved.await;
-            cx.update(|cx| {
-                cx.default_global::<PendingDiscards>().0.remove(&file);
-                if moved.is_ok() {
-                    update_draft_windows(&file, true, cx);
-                }
-                let _ = handle.update(cx, |_, window, cx| match moved {
-                    Ok(trashed) => show_undo(trashed, file, window, cx),
-                    Err(error) => {
-                        reader_toast::error(format!("Cannot discard draft: {error:#}"), window, cx)
-                    }
-                });
-            });
-        })
-        .detach();
-    }
 }
 
 fn update_draft_windows(file: &Path, discarded: bool, cx: &mut App) {
@@ -319,6 +378,11 @@ fn update_draft_windows(file: &Path, discarded: bool, cx: &mut App) {
                 }
                 reader.refresh_recent_drafts(discarded.then_some(file), cx);
             });
+        });
+    }
+    if let Some(entry) = reader_startup::entry_entity(cx) {
+        entry.update(cx, |entry, cx| {
+            entry.refresh_drafts(discarded.then_some(file), cx);
         });
     }
     reader_open_windows::record_soon(cx);
@@ -334,6 +398,7 @@ fn show_undo(trashed: reader_trash_fs::Trashed, file: PathBuf, window: &mut Wind
             let file = file.clone();
             let started = started.clone();
             Button::new("undo-discard-draft")
+                .debug_selector(|| "undo-discard-draft".into())
                 .small()
                 .label("Undo")
                 .on_click(move |_, window, cx| {
