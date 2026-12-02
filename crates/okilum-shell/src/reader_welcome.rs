@@ -17,7 +17,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    v_flex, Icon, IconName, Root, Sizable, TitleBar,
+    v_flex, Icon, IconName, Root, Sizable, TitleBar, WindowExt as _,
 };
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -44,6 +44,7 @@ actions!(
         EntryPrevious,
         EntryFirst,
         EntryLast,
+        EntryNewFile,
         EntryPageDown,
         EntryPageUp,
         EntryOpen,
@@ -73,7 +74,7 @@ pub(crate) fn install(cx: &mut App) {
             KeyBinding::new("escape", EntryEscape, context),
             KeyBinding::new("tab", EntryFocusNext, context),
             KeyBinding::new("shift-tab", EntryFocusPrevious, context),
-            KeyBinding::new("secondary-n", super::NewUntitled, context),
+            KeyBinding::new("secondary-n", EntryNewFile, context),
         ]);
         for number in 1..=9 {
             bindings.push(KeyBinding::new(
@@ -93,9 +94,6 @@ pub(crate) fn install(cx: &mut App) {
         KeyBinding::new("delete", EntryRemove, Some(CONTEXT)),
     ]);
     cx.bind_keys(bindings);
-    // New file where no Reader handles it: the start screen (#3208). A vault
-    // window's Reader handles `NewUntitled` itself and never reaches this.
-    cx.on_action(|_: &super::NewUntitled, cx| super::reader_startup::new_file(cx));
 }
 
 /// The start screen's view state: focus, filter, selection.
@@ -616,11 +614,20 @@ impl Launch {
         }
     }
 
-    fn keystroke(self) -> Option<&'static str> {
+    fn shortcut(self, cx: &App) -> Option<String> {
         match self {
-            Launch::OpenFolder => Some("secondary-shift-o"),
-            Launch::OpenFile => Some("secondary-o"),
-            Launch::NewFile => Some("secondary-n"),
+            Launch::OpenFolder => super::reader_shortcuts::shortcut(&reader_open::OpenFolder, cx)
+                .or_else(|| Some(Os::CURRENT.shortcut("secondary-shift-o"))),
+            Launch::OpenFile => super::reader_shortcuts::shortcut(&reader_open::OpenFile, cx)
+                .or_else(|| Some(Os::CURRENT.shortcut("secondary-o"))),
+            Launch::NewFile => {
+                let entry = super::reader_shortcuts::shortcut(&EntryNewFile, cx)
+                    .unwrap_or_else(|| Os::CURRENT.shortcut("secondary-n"));
+                match super::reader_shortcuts::shortcut(&super::NewUntitled, cx) {
+                    Some(global) if global != entry => Some(format!("{entry} / {global}")),
+                    _ => Some(entry),
+                }
+            }
             _ => None,
         }
     }
@@ -731,6 +738,9 @@ impl Entry {
     }
 
     fn remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         match self.rows(cx).get(self.view.selected).cloned() {
             Some(Row::Vault(root)) => self.remove(root, cx),
             Some(Row::Draft(file)) => self.confirm_discard(file, window, cx),
@@ -738,27 +748,21 @@ impl Entry {
         }
     }
 
-    fn confirm_discard(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let label = self
-            .state
-            .listing
-            .drafts
-            .iter()
-            .find(|draft| draft.file == file)
-            .map_or_else(|| "Untitled".to_owned(), |draft| draft.label.clone());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Discard “{label}”?"),
-            Some("Its text is deleted."),
-            &["Discard draft", "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |entry, cx| {
-            if answer.await.ok() == Some(0) {
-                let _ = entry.update(cx, |entry, cx| entry.discard_draft(file, cx));
-            }
-        })
-        .detach();
+    pub(crate) fn confirm_discard(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.state.directory.clone() else {
+            reader_toast::error(
+                "Cannot discard draft: missing application state folder.",
+                window,
+                cx,
+            );
+            return;
+        };
+        super::reader_untitled::discard::confirm_from_start_screen(session, file, window, cx);
     }
 
     fn list_focused(&self, window: &Window) -> bool {
@@ -776,12 +780,18 @@ impl Entry {
             let count = Launch::ALL.len();
             self.view.action = to(self.view.action, count).min(count - 1);
         } else {
-            let count = self.rows(cx).len();
+            let rows = self.rows(cx);
+            let count = rows.len();
             if count == 0 {
                 return;
             }
             self.view.selected = to(self.view.selected, count).min(count - 1);
-            self.view.scroll.scroll_to_item(self.view.selected);
+            let has_drafts = rows.iter().any(|row| matches!(row, Row::Draft(_)));
+            let in_vaults = matches!(rows.get(self.view.selected), Some(Row::Vault(_)));
+            let heading_offset = usize::from(has_drafts) + usize::from(in_vaults);
+            self.view
+                .scroll
+                .scroll_to_item(self.view.selected + heading_offset);
         }
         cx.notify();
     }
@@ -823,7 +833,7 @@ impl Entry {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.view.filter_focused || self.first_launch() {
+        if self.view.filter_focused || self.first_launch() || window.has_active_dialog(cx) {
             return;
         }
         let keystroke = &event.keystroke;
@@ -885,8 +895,10 @@ impl Entry {
                         .drafts
                         .iter()
                         .find(|draft| &draft.file == file);
-                    let name =
-                        draft.map_or_else(|| "Untitled".to_owned(), |draft| draft.label.clone());
+                    let name = draft.map_or_else(
+                        || super::reader_untitled::default_label(file.parent().unwrap_or(file)),
+                        |draft| draft.label.clone(),
+                    );
                     Shown {
                         row: row.clone(),
                         name_hit: find_ci(&name, query),
@@ -1037,9 +1049,9 @@ impl Render for Entry {
             .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
                 this.open_nth(action.0, window, cx)
             }))
-            .on_action(
-                cx.listener(|_, _: &super::NewUntitled, _, cx| super::reader_startup::new_file(cx)),
-            )
+            .on_action(cx.listener(|_, _: &EntryNewFile, window, cx| {
+                window.dispatch_action(Box::new(super::NewUntitled), cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.type_to_filter(event, window, cx)
             }))
@@ -1062,6 +1074,7 @@ impl Render for Entry {
                         .when(window.is_fullscreen(), |bar| bar.pl(px(10.))),
                 ),
             )
+            .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
     }
 }
@@ -1174,7 +1187,7 @@ impl Entry {
         let r = brand::reader_palette(cx);
         let primary = action == Launch::OpenFolder;
         let tile = if compact { 28. } else { 34. };
-        let shortcut = action.keystroke().map(|keys| Os::CURRENT.shortcut(keys));
+        let shortcut = action.shortcut(cx);
         h_flex()
             .id(("startup-action", index))
             .debug_selector(move || format!("startup-action-{index}"))
@@ -1274,7 +1287,35 @@ impl Entry {
                     .track_scroll(&self.view.scroll)
             });
         let entity = cx.entity().downgrade();
+        let mut saw_draft_heading = false;
+        let mut saw_vault_heading = false;
+        let section_heading = |selector: &'static str, label: &'static str, top_pad: bool| {
+            div()
+                .debug_selector(move || selector.into())
+                .px_3()
+                .when(top_pad, |el| el.pt_2())
+                .pb_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .child(label)
+        };
         for (index, item) in shown.into_iter().enumerate() {
+            match &item.row {
+                Row::Draft(_) if !saw_draft_heading => {
+                    saw_draft_heading = true;
+                    list = list.child(section_heading("startup-section-drafts", "Drafts", false));
+                }
+                Row::Vault(_) if !saw_vault_heading => {
+                    saw_vault_heading = true;
+                    list = list.child(section_heading(
+                        "startup-section-vaults",
+                        "Recent vaults",
+                        saw_draft_heading,
+                    ));
+                }
+                _ => {}
+            }
             let selected = index == self.view.selected;
             list = list.child(self.recent_row(
                 index,
@@ -1685,7 +1726,9 @@ impl Entry {
     fn first_launch_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);
         let faint = brand::reader_palette(cx).text_faint;
-        let new_file_key = Os::CURRENT.shortcut("secondary-n");
+        let new_file_key = Launch::NewFile
+            .shortcut(cx)
+            .unwrap_or_else(|| Os::CURRENT.shortcut("secondary-n"));
         div()
             .id("startup-first-launch")
             .track_focus(&self.view.actions_focus)
@@ -1861,11 +1904,13 @@ fn row_menu(menu: PopupMenu, entry: WeakEntity<Entry>, row: Row, available: bool
             )
             .separator()
             .item(
-                PopupMenuItem::new("Discard draft…").on_click(move |_, window, cx| {
-                    let _ = entry.update(cx, |entry, cx| {
-                        entry.confirm_discard(file.clone(), window, cx)
-                    });
-                }),
+                PopupMenuItem::new(super::reader_untitled::discard::LABEL).on_click(
+                    move |_, window, cx| {
+                        let _ = entry.update(cx, |entry, cx| {
+                            entry.confirm_discard(file.clone(), window, cx)
+                        });
+                    },
+                ),
             )
         }
     }
@@ -2006,5 +2051,19 @@ mod tests {
         assert_eq!(relative_time(at(2026, 11, 17), now), "Tuesday");
         assert_eq!(relative_time(at(2026, 11, 8), now), "Nov 8");
         assert_eq!(relative_time(at(2025, 3, 2), now), "2025-03-02");
+    }
+
+    #[gpui::test]
+    fn issue3458_start_screen_shows_new_scratch_shortcut(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::reader_open::install(cx);
+        });
+        let shown = cx.read(|cx| Launch::NewFile.shortcut(cx));
+        let expected = format!(
+            "{} / {}",
+            Os::CURRENT.shortcut("secondary-n"),
+            Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY)
+        );
+        assert_eq!(shown.as_deref(), Some(expected.as_str()));
     }
 }

@@ -73,6 +73,7 @@ impl Reader {
             project.update(cx, |project, cx| project.set_active(false, window, cx));
         }
         self.project_open = false;
+        self.project = None;
     }
 
     #[cfg(test)]

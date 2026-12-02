@@ -641,12 +641,19 @@ def run(args, scenario, output, result):
             raise RuntimeError('Builds require a build slot (CARGO_TARGET_DIR missing)')
         start = time.monotonic()
         command('bash', 'scripts/vendor-setup.sh', cwd=ROOT)
+        build_env = os.environ.copy()
+        if 'build_version' in scenario:
+            version = scenario['build_version']
+            require(app == 'okilum' and type(version) is int and 0 < version < 2**64,
+                    'build_version requires a positive Okilum build number')
+            build_env['OKILUM_BUILD_VERSION'] = str(version)
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)
             args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
         else:
-            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT,
+                    env=build_env)
             result['build_seconds'] = round(time.monotonic() - start, 3)
             if args.measure_incremental:
                 source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
@@ -656,7 +663,8 @@ def run(args, scenario, output, result):
                     require(original.count(needle) == 1, 'Incremental probe insertion point moved')
                     source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
                     start = time.monotonic()
-                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT,
+                            env=build_env)
                     result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
                 finally:
                     source.write_bytes(original)
@@ -764,10 +772,13 @@ def run(args, scenario, output, result):
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
         t3 = None
+        t3_opened_url = None
         try:
             if 't3_projects' in scenario:
-                from verify_t3_projects import Fixture
+                from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
+                if any('t3_opened_url' in step for step in scenario['steps']):
+                    t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
@@ -779,9 +790,9 @@ def run(args, scenario, output, result):
                         return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
-                    if not restore:
+                    if not restore and not scenario.get('start_screen'):
                         argv.extend(['--vault', str(vault)])
-                    if note is not None:
+                    if note is not None and not scenario.get('start_screen'):
                         argv.extend(['--note', note])
                     return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
 
@@ -820,6 +831,7 @@ def run(args, scenario, output, result):
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
                 result['checks'] = []
+                key_sequence = None
                 for step in scenario['steps']:
                     name = step['id']
                     shot = output / f'{name}.png'
@@ -847,9 +859,23 @@ def run(args, scenario, output, result):
                             if 't3_linked' in step:
                                 require(t3 is not None, 't3_linked needs a t3_projects fixture')
                                 t3.linked = t3.expand(step['t3_linked'])
+                            if 't3_linked_discovery_unsupported' in step:
+                                require(t3 is not None, 'linked discovery needs a t3_projects fixture')
+                                t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
+                            if step.get('t3_reconnect'):
+                                require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
+                                t3.reconnect()
+                            if 'key_sequence' in step:
+                                require(key_sequence is None, 'Finish the previous key sequence first')
+                                key_sequence = rig.start_key_sequence(
+                                    step['key_sequence'], step.get('mods', ()))
+                            if step.get('finish_key_sequence'):
+                                require(key_sequence is not None, 'No key sequence to finish')
+                                require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
+                                key_sequence = None
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -862,6 +888,9 @@ def run(args, scenario, output, result):
                                 word = matches[0]
                                 rig.click((word['left'] + word['right']) // 2,
                                           (word['top'] + word['bottom']) // 2)
+                            if 'scroll' in step:
+                                # [x, y, dy]: wheel over a fixed pixel, dy > 0 scrolls down.
+                                rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
@@ -922,6 +951,12 @@ def run(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 't3_opened_url' in step:
+                            require(t3_opened_url is not None and t3_opened_url.is_file(),
+                                    'No desktop URL was opened')
+                            check['t3_opened_url'] = t3_opened_url.read_text().strip()
+                            t3_opened_url.unlink()
+                            require(check['t3_opened_url'] == step['t3_opened_url'], check)
                         if 't3_commands' in step:
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
@@ -948,6 +983,12 @@ def run(args, scenario, output, result):
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
+                        if step.get('t3_bulk_linked_threads'):
+                            require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
+                            requests = t3.observed_linked_thread_requests()
+                            check['t3_linked_thread_requests'] = requests
+                            require(requests and all(request.get('allProjects') is True and
+                                                     'projectId' not in request for request in requests), check)
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
@@ -973,6 +1014,9 @@ def run(args, scenario, output, result):
                             check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
+                        if 'window_title' in step:
+                            check['window_title'] = (rig.window() or {}).get('name')
+                            require(check['window_title'] == step['window_title'], check)
                         if 'window' in step:
                             # Compositor-side window box (logical px): `rect` is
                             # where sway places the window, `geometry` its natural

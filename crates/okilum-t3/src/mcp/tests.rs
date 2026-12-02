@@ -323,6 +323,45 @@ fn thread_listing_follows_the_cursor() {
 }
 
 #[test]
+fn mcp_only_picker_reads_pending_requests_for_waiting_threads() {
+    let server = fake_t3(|name, args| {
+        assert!(args.get("environmentId").is_none());
+        match name {
+            "t3_thread_list" => {
+                assert_eq!(args["projectId"], "p");
+                let row = |id, status| {
+                    json!({
+                        "threadId": id, "title": id, "status": status,
+                        "providerInstanceId": "codex", "model": "fixture",
+                        "runtimeMode": "full-access", "updatedAt": "2026-12-02T00:00:00Z"
+                    })
+                };
+                structured(json!({
+                    "threads": [row("question", "waiting"), row("worker", "running")],
+                    "nextCursor": null
+                }))
+            }
+            "t3_thread_read" => {
+                assert_eq!(args["threadId"], "question");
+                assert_eq!(args["afterPosition"], (1u64 << 53) - 1);
+                structured(json!({
+                    "thread": {
+                        "threadId": "question", "projectId": "p",
+                        "status": "waiting", "pendingRequestCount": 1
+                    }
+                }))
+            }
+            other => panic!("unexpected tool {other}"),
+        }
+    });
+    let rows = gateway(&server, Some(token("good")))
+        .picker_threads("p")
+        .unwrap();
+    assert_eq!(rows[0].pending_request_count, Some(1));
+    assert_eq!(rows[1].pending_request_count, None);
+}
+
+#[test]
 fn a_reply_as_an_event_stream_is_read() {
     let server = FakeServer::start(|request| {
         let message = request.json();

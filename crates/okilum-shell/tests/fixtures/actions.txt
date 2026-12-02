@@ -233,6 +233,7 @@ reader_entry::EntryFirst
 reader_entry::EntryFocusNext
 reader_entry::EntryFocusPrevious
 reader_entry::EntryLast
+reader_entry::EntryNewFile
 reader_entry::EntryNext
 reader_entry::EntryOpen
 reader_entry::EntryPageDown

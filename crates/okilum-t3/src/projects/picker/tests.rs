@@ -304,20 +304,26 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
         .iter()
         .filter(|row| catalog::visible(row))
         .map(|row| {
-            let folder = catalog::vault_folder(&root, row);
+            let resolved = catalog::resolve_vault(&root, &[], row);
+            let folder = resolved.as_ref().map(|v| v.folder.clone());
             T3Entry {
                 peer: None,
                 id: row.id.clone(),
-                group: catalog::group(&root, row),
+                group: catalog::group_for_vault(row, resolved.as_ref()),
                 repository: row
                     .repository_identity
                     .as_ref()
                     .and_then(|r| r.display_name.clone()),
                 vault_folder: folder.clone(),
+                vault_root: resolved.as_ref().map(|v| v.root.clone()),
+                vault_name: resolved.as_ref().map(|v| v.name.clone()),
+                linked_vault_issue: None,
+                workspace_root: Some(row.workspace_root.clone()),
+                threads: Vec::new(),
                 project: Project {
                     folder: folder.unwrap_or_default(),
                     name: row.title.clone(),
-                    kind: if catalog::is_brain(&root, row) {
+                    kind: if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
                         Kind::Knowledge
                     } else {
                         Kind::Code
@@ -354,37 +360,380 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
     model.set_query("");
     assert!(model.groups()[2].collapsed);
 
-    // By activity: failed, then waiting, then running, then the quiet rest.
+    // By activity: settled work can be newest, and old failures stay dated.
+    let threads = serde_json::from_value(json!([
+        {"id":"old", "projectId":"p", "title":"Cutroom work", "status":"failed",
+         "updatedAt":"2026-11-20T10:00:00Z"},
+        {"id":"running", "projectId":"c", "title":"Active work", "status":"running",
+         "updatedAt":"2026-12-02T09:00:00.500Z"},
+        {"id":"finished", "projectId":"b", "title":"Finished work", "status":"completed",
+         "updatedAt":"2026-12-02T08:00:00Z", "settledAt":"2026-12-02T12:00:00+02:00"},
+        {"id":"earlier", "projectId":"b", "title":"Earlier work", "status":"completed",
+         "updatedAt":"2026-12-02T07:00:00Z"},
+        {"id":"unknown", "projectId":"d", "title":"Unknown date", "status":"waiting",
+         "updatedAt":"invalid"}
+    ]))
+    .unwrap();
+    let mut catalog = catalog::Catalog::default();
+    catalog.apply(vec![crate::stream::shell::Update::Snapshot(threads)]);
+    let mut activity = catalog.activity();
     let mut active = entries;
-    active[2].activity = Activity {
-        running: 1,
-        waiting: 0,
-        failed: 0,
-    };
-    active[3].activity = Activity {
-        running: 0,
-        waiting: 1,
-        failed: 0,
-    };
-    active[0].activity = Activity {
-        running: 0,
-        waiting: 0,
-        failed: 1,
-    };
+    active[0].project.name = "Cutroom".into();
+    for entry in &mut active {
+        entry.activity = activity.remove(&entry.id).unwrap_or_default();
+    }
+    let mut undated = active[3].clone();
+    undated.id = "a".into();
+    undated.project.name = "archive".into();
+    undated.activity = Activity::default();
+    active.push(undated);
+
     model.refresh_t3(active, Vec::new(), Vec::new(), None);
     model.set_order(Order::Activity);
-    let groups = model.groups();
     assert_eq!(
-        groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
-        [ACTIVE_LABEL, QUIET_LABEL]
-    );
-    assert_eq!(
-        groups[0]
-            .rows
-            .iter()
-            .map(|r| r.key.t3_id.as_deref().unwrap())
+        model
+            .groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .map(|row| row.key.t3_id.unwrap())
             .collect::<Vec<_>>(),
-        ["p", "d", "c"]
+        ["b", "c", "p", "a", "d"]
     );
-    assert_eq!(groups[1].rows[0].key.t3_id.as_deref(), Some("b"));
+}
+
+#[test]
+fn t3_picker_recognizes_known_and_marked_vaults() {
+    use crate::projects::catalog::{self, Activity, Group};
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let open_vault = base.join("Grove");
+    let sap_vault = base.join("SAP").join("vault");
+    let closed_vault = base.join("ArchiveBrain");
+    let closed_sub = closed_vault.join("Dev");
+    let obsidian_vault = base.join("ObsidianNotes");
+    let obsidian_sub = obsidian_vault.join("Music");
+    let okilum_marked = base.join("StandaloneVault");
+    let plain_repo = base.join("code-repo");
+    for dir in [
+        &open_vault,
+        &sap_vault,
+        &closed_sub,
+        &obsidian_sub,
+        &okilum_marked,
+        &plain_repo,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::create_dir(obsidian_vault.join(".obsidian")).unwrap();
+    std::fs::create_dir(okilum_marked.join(".okilum")).unwrap();
+    std::fs::write(
+        okilum_marked.join(".okilum/vault.json"),
+        r#"{"name":"Field Notes"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(plain_repo.join(".git")).unwrap();
+    std::fs::write(plain_repo.join("README.md"), "# Code repo\n").unwrap();
+
+    let known_vaults = vec![sap_vault.clone(), closed_vault.clone()];
+
+    let raw: Vec<crate::Project> = serde_json::from_value(json!([
+        {"id":"sap", "title":"SAP Work", "workspaceRoot":&sap_vault},
+        {"id":"dev", "title":"Dev", "workspaceRoot":&closed_sub},
+        {"id":"obs", "title":"Obsidian Root", "workspaceRoot":&obsidian_vault},
+        {"id":"music", "title":"Music", "workspaceRoot":&obsidian_sub},
+        {"id":"marked", "title":"Marked", "workspaceRoot":&okilum_marked},
+        {"id":"repo", "title":"Plain Repo", "workspaceRoot":&plain_repo},
+        {"id":"tracked", "title":"Tracked Repo", "workspaceRoot":&plain_repo,
+         "trackedFolders":[{"path":&closed_sub}]}
+    ]))
+    .unwrap();
+
+    let entries = raw
+        .iter()
+        .map(|row| {
+            let resolved = catalog::resolve_vault(&open_vault, &known_vaults, row);
+            let folder = resolved.as_ref().map(|v| v.folder.clone());
+            T3Entry {
+                peer: None,
+                id: row.id.clone(),
+                group: catalog::group_for_vault(row, resolved.as_ref()),
+                repository: None,
+                vault_folder: folder.clone(),
+                vault_root: resolved.as_ref().map(|v| v.root.clone()),
+                vault_name: resolved.as_ref().map(|v| v.name.clone()),
+                linked_vault_issue: None,
+                workspace_root: Some(row.workspace_root.clone()),
+                threads: Vec::new(),
+                project: Project {
+                    folder: folder.unwrap_or_default(),
+                    name: row.title.clone(),
+                    kind: if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
+                        Kind::Knowledge
+                    } else {
+                        Kind::Code
+                    },
+                    environment: None,
+                    manager_project: None,
+                    manager: Manager::NotStarted,
+                    appearance: Default::default(),
+                },
+                activity: Activity::default(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let by_id: BTreeMap<String, &T3Entry> = entries.iter().map(|e| (e.id.clone(), e)).collect();
+    assert_eq!(by_id["sap"].vault_root.as_ref(), Some(&sap_vault));
+    assert_eq!(by_id["sap"].group, Group::Brain);
+    assert_eq!(by_id["dev"].vault_root.as_ref(), Some(&closed_vault));
+    assert_eq!(by_id["dev"].vault_folder.as_ref(), Some(&closed_sub));
+    assert_eq!(by_id["dev"].group, Group::Brain);
+    assert_eq!(by_id["obs"].vault_root.as_ref(), Some(&obsidian_vault));
+    assert_eq!(by_id["music"].vault_root.as_ref(), Some(&obsidian_vault));
+    assert_eq!(by_id["marked"].vault_root.as_ref(), Some(&okilum_marked));
+    assert_eq!(by_id["repo"].vault_root, None);
+    assert_eq!(by_id["repo"].group, Group::Code);
+    assert_eq!(by_id["tracked"].vault_root.as_ref(), Some(&closed_vault));
+    assert_eq!(by_id["tracked"].group, Group::Code);
+
+    let mut model = PickerModel::new(open_vault, Discovery::default(), Vec::new());
+    model.refresh_t3(entries, Vec::new(), Vec::new(), None);
+    let locations: BTreeMap<String, String> = model
+        .groups()
+        .into_iter()
+        .flat_map(|g| g.rows)
+        .filter_map(|r| Some((r.key.t3_id?, r.location)))
+        .collect();
+
+    assert_eq!(locations["sap"], "vault");
+    assert_eq!(locations["dev"], "ArchiveBrain/Dev");
+    assert_eq!(locations["obs"], "ObsidianNotes");
+    assert_eq!(locations["music"], "ObsidianNotes/Music");
+    assert_eq!(locations["marked"], "Field Notes");
+    assert_eq!(locations["repo"], "без vault");
+    assert_eq!(locations["tracked"], "ArchiveBrain/Dev");
+
+    model.set_query("obsidiannotes music");
+    let matched: Vec<String> = model
+        .groups()
+        .into_iter()
+        .flat_map(|g| g.rows)
+        .filter_map(|r| r.key.t3_id)
+        .collect();
+    assert_eq!(matched, ["music"]);
+}
+
+#[test]
+fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_envs() {
+    use crate::projects::catalog::{Activity, Group};
+    use chrono::DateTime;
+
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("grove");
+    std::fs::create_dir_all(&vault).unwrap();
+    let vault = vault.canonicalize().unwrap();
+
+    let maestro = crate::ServerIdentity {
+        environment_id: "maestro".into(),
+        label: "Maestro".into(),
+    };
+    let ts = DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    let m4_brain = T3Entry {
+        id: "m4-brain".into(),
+        peer: None,
+        group: Group::Brain,
+        vault_folder: Some(vault.clone()),
+        vault_root: Some(vault.clone()),
+        vault_name: None,
+        linked_vault_issue: None,
+        workspace_root: Some(vault.to_string_lossy().into_owned()),
+        repository: None,
+        activity: Activity::default(),
+        threads: Vec::new(),
+        project: Project {
+            folder: vault.clone(),
+            name: "m4 Brain".into(),
+            kind: Kind::Knowledge,
+            environment: None,
+            manager_project: None,
+            manager: Manager::NotStarted,
+            appearance: Default::default(),
+        },
+    };
+    let cafe = T3Entry {
+        id: "cafe".into(),
+        peer: None,
+        group: Group::Code,
+        vault_folder: None,
+        vault_root: None,
+        vault_name: None,
+        linked_vault_issue: None,
+        workspace_root: Some("/Users/oleg/work/Проекты/Ёлка".into()),
+        repository: None,
+        activity: Activity::default(),
+        threads: Vec::new(),
+        project: Project {
+            folder: PathBuf::new(),
+            name: "Café Desk".into(),
+            kind: Kind::Code,
+            environment: None,
+            manager_project: None,
+            manager: Manager::NotStarted,
+            appearance: Default::default(),
+        },
+    };
+    let linked_grove = T3Entry {
+        id: "linked/7/maestro/grove".into(),
+        peer: Some(maestro.clone()),
+        group: Group::Code,
+        vault_folder: None,
+        vault_root: None,
+        vault_name: None,
+        linked_vault_issue: None,
+        workspace_root: Some("/home/god/vaults/grove".into()),
+        repository: None,
+        activity: Activity {
+            running: 1,
+            last_activity_at: Some(ts),
+            ..Default::default()
+        },
+        threads: vec![T3Thread {
+            id: "t-assistant".into(),
+            title: "Ассистент".into(),
+            status: "running".into(),
+            settled: false,
+            last_activity_at: Some(ts),
+        }],
+        project: Project {
+            folder: PathBuf::new(),
+            name: "Grove".into(),
+            kind: Kind::Code,
+            environment: None,
+            manager_project: None,
+            manager: Manager::NotStarted,
+            appearance: Default::default(),
+        },
+    };
+    let linked_karaoke = T3Entry {
+        id: "linked/7/maestro/karaoke".into(),
+        peer: Some(maestro.clone()),
+        group: Group::Code,
+        vault_folder: None,
+        vault_root: None,
+        vault_name: None,
+        linked_vault_issue: None,
+        workspace_root: Some("/home/god/Developer/src/karaoke".into()),
+        repository: None,
+        activity: Activity {
+            waiting: 1,
+            last_activity_at: Some(ts),
+            ..Default::default()
+        },
+        threads: vec![T3Thread {
+            id: "t-sonereli".into(),
+            title: "Sonereli — Олег".into(),
+            status: "waiting".into(),
+            settled: false,
+            last_activity_at: Some(ts),
+        }],
+        project: Project {
+            folder: PathBuf::new(),
+            name: "Karaoke".into(),
+            kind: Kind::Code,
+            environment: None,
+            manager_project: None,
+            manager: Manager::NotStarted,
+            appearance: Default::default(),
+        },
+    };
+
+    let mut model = PickerModel::new(vault, Discovery::default(), Vec::new());
+    model.refresh_t3(
+        vec![m4_brain, cafe, linked_grove, linked_karaoke],
+        Vec::new(),
+        vec![LinkedGroup {
+            identity: maestro,
+            error: None,
+        }],
+        None,
+    );
+
+    // 1. "grove" matches local "m4 Brain" (via vault/folder name) and linked "Grove".
+    for order in [Order::Groups, Order::Activity] {
+        model.set_order(order);
+        model.set_query("Grove");
+        let names: Vec<_> = model
+            .groups()
+            .into_iter()
+            .flat_map(|g| g.rows)
+            .map(|r| r.project.name)
+            .collect();
+        assert!(
+            names.contains(&"m4 Brain".to_string()),
+            "{order:?}: {names:?}"
+        );
+        assert!(names.contains(&"Grove".to_string()), "{order:?}: {names:?}");
+        assert!(
+            !names.contains(&"Karaoke".to_string()),
+            "{order:?}: {names:?}"
+        );
+    }
+
+    // 2. Diacritic-, case-, and Cyrillic-insensitive matching on title and root path segments.
+    model.set_order(Order::Groups);
+    for query in ["cafe", "елка", "проекты"] {
+        model.set_query(query);
+        let ids: Vec<_> = model
+            .groups()
+            .into_iter()
+            .flat_map(|g| g.rows)
+            .filter_map(|r| r.key.t3_id)
+            .collect();
+        assert_eq!(ids, ["cafe"], "query={query}");
+    }
+
+    // 3. Linked project title match ("karaoke") works in both Groups and By activity.
+    for order in [Order::Groups, Order::Activity] {
+        model.set_order(order);
+        model.set_query("karaoke");
+        let rows: Vec<_> = model.groups().into_iter().flat_map(|g| g.rows).collect();
+        assert_eq!(rows.len(), 1, "{order:?}");
+        assert_eq!(rows[0].project.name, "Karaoke");
+        assert_eq!(rows[0].key.thread_id, None);
+    }
+
+    // 4. Thread-title match: "sonereli" / "Sonerelí" / "олег" finds Karaoke + thread in BOTH tabs.
+    for order in [Order::Groups, Order::Activity] {
+        model.set_order(order);
+        for query in ["sonereli", "Sonerelí", "олег", "karaoke sonereli"] {
+            model.set_query(query);
+            let rows: Vec<_> = model.groups().into_iter().flat_map(|g| g.rows).collect();
+            assert_eq!(rows.len(), 1, "order={order:?} query={query}");
+            assert_eq!(rows[0].project.name, "Karaoke");
+            assert_eq!(rows[0].key.thread_id.as_deref(), Some("t-sonereli"));
+            assert_eq!(
+                rows[0].matched_thread.as_ref().map(|t| t.title.as_str()),
+                Some("Sonereli — Олег")
+            );
+        }
+    }
+
+    // 5. Cyrillic thread-title match: "ассистент" finds linked Grove + thread in BOTH tabs.
+    for order in [Order::Groups, Order::Activity] {
+        model.set_order(order);
+        model.set_query("ассистент");
+        let rows: Vec<_> = model.groups().into_iter().flat_map(|g| g.rows).collect();
+        assert_eq!(rows.len(), 1, "{order:?}");
+        assert_eq!(rows[0].project.name, "Grove");
+        assert_eq!(rows[0].key.thread_id.as_deref(), Some("t-assistant"));
+        assert_eq!(
+            rows[0].matched_thread.as_ref().map(|t| t.title.as_str()),
+            Some("Ассистент")
+        );
+    }
 }

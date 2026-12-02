@@ -10,6 +10,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod discard;
+
 /// Below the session directory; never inside a vault or an index.
 const DIRECTORY: &str = "untitled";
 /// The one document of a draft folder.
@@ -34,6 +36,8 @@ struct Meta {
     origin: Option<PathBuf>,
     #[serde(default)]
     created: u64,
+    #[serde(default)]
+    number: Option<u64>,
 }
 
 /// One attachment of a draft: its path below the draft folder, size and digest.
@@ -106,6 +110,7 @@ pub(super) fn create(session: &Path, origin: Option<&Path>) -> anyhow::Result<Pa
     let parent = drafts_directory(session);
     std::fs::create_dir_all(&parent)?;
     collect(session, reader_sidebar::now());
+    let number = reserve_number(session)?;
     let directory = parent.join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&directory)?;
     let meta = Meta {
@@ -113,6 +118,7 @@ pub(super) fn create(session: &Path, origin: Option<&Path>) -> anyhow::Result<Pa
             .filter(|path| path.is_absolute())
             .map(Path::to_path_buf),
         created: reader_sidebar::now(),
+        number: Some(number),
     };
     write_new(&directory.join(META), &serde_json::to_vec(&meta)?)?;
     write_new(&directory.join(FILE), b"")?;
@@ -122,6 +128,36 @@ pub(super) fn create(session: &Path, origin: Option<&Path>) -> anyhow::Result<Pa
         std::fs::File::open(&parent)?.sync_all()?;
     }
     Ok(directory.join(FILE))
+}
+
+/// Reserve before creating the draft so a removed or trashed draft's number
+/// cannot be reused, even if it is later restored. A failed create can leave
+/// a gap. The separate lock serializes reservations across windows/processes.
+fn reserve_number(session: &Path) -> anyhow::Result<u64> {
+    use std::io::Write as _;
+
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(session.join("untitled-number.lock"))?;
+    lock.lock()?;
+    let counter = session.join("untitled-number");
+    let previous: u64 = match std::fs::read_to_string(&counter) {
+        Ok(value) => value.trim().parse()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let number = previous
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Scratch draft numbers exhausted"))?;
+    let mut next = tempfile::NamedTempFile::new_in(session)?;
+    writeln!(next, "{number}")?;
+    next.as_file().sync_all()?;
+    next.persist(counter)?;
+    #[cfg(unix)]
+    std::fs::File::open(session)?.sync_all()?;
+    Ok(number)
 }
 
 /// Create `path` (never replace it) with `bytes`, synced.
@@ -285,17 +321,39 @@ pub(super) fn draft_folder(session: &Path, root: &Path) -> Option<PathBuf> {
 
 /// Where Save starts: the folder the draft came from, while it exists.
 pub(super) fn origin(folder: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(folder.join(META)).ok()?;
-    let meta: Meta = serde_json::from_slice(&bytes).ok()?;
-    meta.origin.filter(|origin| origin.is_dir())
+    read_meta(folder)?.origin.filter(|origin| origin.is_dir())
 }
 
-/// The label of a draft: its first non-empty line without heading marks.
-pub(super) fn label(text: &str) -> Option<String> {
-    let line = text
-        .lines()
+fn read_meta(folder: &Path) -> Option<Meta> {
+    serde_json::from_slice(&std::fs::read(folder.join(META)).ok()?).ok()
+}
+
+/// Stable name used before there is a first line. Older drafts keep their
+/// identity without rewriting their metadata.
+pub(super) fn default_label(folder: &Path) -> String {
+    fallback_label(folder, read_meta(folder).and_then(|meta| meta.number))
+}
+
+fn fallback_label(folder: &Path, number: Option<u64>) -> String {
+    match number {
+        Some(1) => "Untitled".into(),
+        Some(number) => format!("Untitled {number}"),
+        None => format!(
+            "Untitled ({})",
+            folder.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    }
+}
+
+/// The first non-empty line of a draft, without heading marks.
+pub(super) fn first_text_line(text: &str) -> Option<&str> {
+    text.lines()
         .map(|line| line.trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())?;
+        .find(|line| !line.is_empty())
+}
+
+pub(super) fn label(text: &str) -> Option<String> {
+    let line = first_text_line(text)?;
     let mut label: String = line.chars().take(60).collect();
     if line.chars().count() > 60 {
         label.push('…');
@@ -303,8 +361,14 @@ pub(super) fn label(text: &str) -> Option<String> {
     Some(label)
 }
 
+/// A window can switch back to an empty draft as long as it still exists.
+pub(super) fn switchable(session: &Path, folder: &Path, cx: &App) -> bool {
+    let file = folder.join(FILE);
+    !discard::pending(&file, cx) && file.is_file() && !retired(session, folder)
+}
+
 /// A file name for Save: the label without characters no system accepts.
-pub(super) fn suggested_name(text: &str) -> String {
+fn suggested_name(text: &str, fallback: &str) -> String {
     let stem: String = label(text)
         .unwrap_or_default()
         .trim_end_matches('…')
@@ -318,15 +382,16 @@ pub(super) fn suggested_name(text: &str) -> String {
         })
         .collect();
     let stem = stem.trim().trim_matches('.').trim();
-    format!("{}.md", if stem.is_empty() { "Untitled" } else { stem })
+    format!("{}.md", if stem.is_empty() { fallback } else { stem })
 }
 
-/// Drafts holding anything unsaved, newest first, bounded: text in the file
-/// or only in recovery, or attachments. Retired drafts are left out.
+/// Openable drafts, newest first, bounded. Include fresh empty drafts,
+/// while omitting retired drafts and untouched drafts past their lifetime.
 pub(super) fn list(session: &Path) -> Vec<Listed> {
     let Ok(entries) = std::fs::read_dir(drafts_directory(session)) else {
         return Vec::new();
     };
+    let now = reader_sidebar::now();
     let mut listed: Vec<Listed> = entries
         .flatten()
         .take(256)
@@ -334,7 +399,12 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
             let folder = entry.path();
             let file = folder.join(FILE);
             let metadata = std::fs::symlink_metadata(&file).ok()?;
-            if !metadata.is_file() || retired(session, &folder) || untouched(session, &folder) {
+            let modified = metadata.modified().map(seconds).unwrap_or_default();
+            if !metadata.is_file()
+                || retired(session, &folder)
+                || (now.saturating_sub(modified) > EMPTY_DRAFT_LIFETIME
+                    && untouched(session, &folder))
+            {
                 return None;
             }
             let text = match content(session, &folder) {
@@ -342,8 +412,8 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
                 Content::Unknown => String::new(),
             };
             Some(Listed {
-                label: label(&text).unwrap_or_else(|| "Untitled".into()),
-                modified: metadata.modified().map(seconds).unwrap_or_default(),
+                label: label(&text).unwrap_or_else(|| default_label(&folder)),
+                modified,
                 file,
             })
         })
@@ -990,17 +1060,22 @@ impl Reader {
                             window,
                             cx,
                         );
-                    } else if let Err(error) = reader_open::open_window(
-                        Opts {
-                            open_path: Some(file),
-                            single_file: true,
-                            created_note: true,
-                            session_directory: Some(session),
-                            ..Default::default()
-                        },
-                        cx,
-                    ) {
-                        reader_open::show_error(error, cx);
+                    } else {
+                        // Opening a window reads the registered Readers, including this one.
+                        cx.defer(move |cx| {
+                            if let Err(error) = reader_open::open_window(
+                                Opts {
+                                    open_path: Some(file),
+                                    single_file: true,
+                                    created_note: true,
+                                    session_directory: Some(session),
+                                    ..Default::default()
+                                },
+                                cx,
+                            ) {
+                                reader_open::show_error(error, cx);
+                            }
+                        });
                     }
                 }
                 Err(error) => {
@@ -1021,6 +1096,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if discard::pending(&file, cx) {
+            return;
+        }
         if self.single_file && self.vault_root.join(&self.pane.current_rel) == file {
             return;
         }
@@ -1034,16 +1112,20 @@ impl Reader {
                 window,
                 cx,
             );
-        } else if let Err(error) = reader_open::open_window(
-            Opts {
+        } else {
+            let opts = Opts {
                 open_path: Some(file),
                 single_file: true,
                 session_directory: self.session_directory.clone(),
                 ..Default::default()
-            },
-            cx,
-        ) {
-            reader_open::show_error(error, cx);
+            };
+            // Window reuse inspects all Readers, including this one once its
+            // current update has ended.
+            cx.defer(move |cx| {
+                if let Err(error) = reader_open::open_window(opts, cx) {
+                    reader_open::show_error(error, cx);
+                }
+            });
         }
     }
 
@@ -1096,7 +1178,7 @@ impl Reader {
                 })
             })
             .unwrap_or_else(std::env::temp_dir);
-        let name = suggested_name(&contents);
+        let name = suggested_name(&contents, &default_label(&folder));
         let root = self.vault_root.clone();
         // Without an editor, the disk as Save found it is what this window knows.
         let disk_before = std::fs::read_to_string(folder.join(FILE)).unwrap_or_default();
@@ -1261,8 +1343,7 @@ mod tests {
             origin_folder.canonicalize().unwrap()
         );
         assert!(draft_folder(&session, folder).is_some());
-        // An untouched draft is not listed: nothing to protect yet.
-        assert!(list(&session).is_empty());
+        assert_eq!(list(&session)[0].label, "Untitled");
         let text = "# Shopping list\n\nmilk\n";
         std::fs::write(&file, text).unwrap();
         let listed = list(&session);
@@ -1281,6 +1362,48 @@ mod tests {
         assert!(folder.exists(), "the window may still show it for a while");
         collect(&session, reader_sidebar::now() + SAVED_LIFETIME + 60);
         assert!(!folder.exists(), "a retired draft folder is removed later");
+    }
+
+    #[test]
+    fn numbers_survive_removal_and_concurrent_creates() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path();
+        let first = create(session, None).unwrap();
+        let first_folder = first.parent().unwrap();
+        assert_eq!(default_label(first_folder), "Untitled");
+        std::fs::remove_dir_all(first_folder).unwrap();
+        let (second, third) = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| create(session, None).unwrap());
+            let other = create(session, None).unwrap();
+            (pending.join().unwrap(), other)
+        });
+        let mut labels = [second, third].map(|file| default_label(file.parent().unwrap()));
+        labels.sort();
+        assert_eq!(labels, ["Untitled 2", "Untitled 3"]);
+    }
+
+    #[test]
+    fn legacy_empty_draft_remains_openable_and_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path();
+        let folder = drafts_directory(session).join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(META), r#"{"created": 1}"#).unwrap();
+        std::fs::write(folder.join(FILE), "").unwrap();
+
+        create(session, None).unwrap();
+        let listed = list(session);
+        assert_eq!(listed.len(), 2);
+        let legacy = listed
+            .iter()
+            .find(|item| item.file.starts_with(&folder))
+            .unwrap();
+        assert_eq!(legacy.label, default_label(&folder));
+        assert_ne!(legacy.label, "Untitled");
+        assert_eq!(
+            std::fs::read_to_string(folder.join(META)).unwrap(),
+            r#"{"created": 1}"#
+        );
     }
 
     #[test]
@@ -2066,14 +2189,50 @@ I named it a.png yesterday, see `![[a.png]]`.\n\
         });
     }
 
+    /// #3458: the primary New scratch shortcut works from a single-file window
+    /// (opening a draft in place) and from the start screen (app-level handler).
+    #[gpui::test]
+    fn new_scratch_shortcut_opens_draft_from_single_file_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+            reader_open::install(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let docs = docs.canonicalize().unwrap();
+        std::fs::write(docs.join("Start.md"), "# Start\n").unwrap();
+        let session = temp.path().join("state");
+        let (reader, visual) = open_single(cx, &docs.join("Start.md"), &session);
+        reader.read_with(visual, |r, _| {
+            assert!(r.single_file);
+            assert!(r.current_draft().is_none());
+        });
+        visual.simulate_keystrokes(reader_open::NEW_SCRATCH_KEY);
+        settle(
+            visual,
+            &reader,
+            "the primary New scratch shortcut opens a draft in a single-file window",
+            |r, _| r.current_draft().is_some() && r.pane.editing.is_some(),
+        );
+    }
+
     #[test]
     fn names_and_labels_come_from_the_first_line() {
         assert_eq!(label("\n\n## Plan: Q4 \nrest").as_deref(), Some("Plan: Q4"));
         assert_eq!(label("   \n"), None);
-        assert_eq!(suggested_name("## Plan: Q4/5?\n"), "Plan- Q4-5-.md");
-        assert_eq!(suggested_name(""), "Untitled.md");
-        assert_eq!(suggested_name("..."), "Untitled.md");
+        assert_eq!(
+            suggested_name("## Plan: Q4/5?\n", "Untitled 2"),
+            "Plan- Q4-5-.md"
+        );
+        assert_eq!(suggested_name("", "Untitled 2"), "Untitled 2.md");
+        assert_eq!(suggested_name("...", "Untitled 2"), "Untitled 2.md");
         let long = "x".repeat(100);
-        assert_eq!(suggested_name(&long), format!("{}.md", "x".repeat(60)));
+        assert_eq!(
+            suggested_name(&long, "Untitled 2"),
+            format!("{}.md", "x".repeat(60))
+        );
     }
 }

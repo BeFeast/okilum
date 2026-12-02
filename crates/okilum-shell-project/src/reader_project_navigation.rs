@@ -3,8 +3,8 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, LeaveProject, NewProject, OpenInT3, Presentation, ProjectMenu,
-    ProjectsPicker, Selected,
+    picker::PickerModel, ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation,
+    ProjectMenu, ProjectsPicker, Selected,
 };
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
@@ -338,6 +338,8 @@ pub trait Host: Sized + 'static {
     fn is_single_file(&self) -> bool;
     fn vault_root(&self) -> &Path;
     fn vault(&self) -> &Arc<Vault>;
+    fn open_vault_roots(&self, cx: &Context<Self>) -> Vec<PathBuf>;
+    fn open_project_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>);
     fn session_directory(&self) -> Option<&Path>;
     fn project_request(&self) -> u64;
     fn project_view(&self) -> Option<&Entity<project::ProjectView>>;
@@ -369,6 +371,7 @@ pub trait Host: Sized + 'static {
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
     fn set_backlinks_panel_open(&mut self, open: bool);
     fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    fn open_t3_settings(&mut self, cx: &mut Context<Self>);
     fn set_link_notice(&mut self, notice: String);
 }
 
@@ -985,9 +988,9 @@ pub fn pickers<H: Host>(host: &H) -> Vec<Entity<ProjectsPicker>> {
 
 /// The hidden picker's search must not keep keyboard focus from the note.
 pub fn release_picker_focus<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let focused = pickers(host).iter().any(|picker| {
-        gpui::Focusable::focus_handle(picker.read(cx), cx).contains_focused(window, cx)
-    });
+    let focused = pickers(host)
+        .iter()
+        .any(|picker| picker.read(cx).contains_focus(window, cx));
     if focused {
         host.restore_document_focus(window, cx);
     }
@@ -1066,6 +1069,23 @@ fn new_projects_picker<H: Host>(
 ) -> Entity<ProjectsPicker> {
     let model = projects_picker_model(host);
     let picker = cx.new(|cx| ProjectsPicker::new(model, presentation, window, cx));
+    cx.subscribe_in(
+        &picker,
+        window,
+        |this: &mut H, _, action: &ConnectionAction, window, cx| match action {
+            ConnectionAction::RetryLocal => t3_picker::retry_t3_picker(this, cx),
+            ConnectionAction::RetryLinked => {
+                if !this.navigation_mut().t3.retry_linked() {
+                    t3_picker::retry_t3_picker(this, cx);
+                }
+            }
+            ConnectionAction::Settings => {
+                this.close_project_switcher(window, cx);
+                this.open_t3_settings(cx);
+            }
+        },
+    )
+    .detach();
     let active_id = host.navigation().t3.active_id.clone();
     picker.update(cx, |picker, cx| picker.set_active_t3(active_id, cx));
     cx.subscribe_in(
@@ -1074,7 +1094,11 @@ fn new_projects_picker<H: Host>(
         |this: &mut H, _, event: &Selected, window, cx| {
             this.close_project_switcher(window, cx);
             if let Some(id) = &event.1 {
-                t3_picker::enter_t3_project(this, id, window, cx);
+                if let Some(thread_id) = &event.2 {
+                    t3_picker::enter_t3_project_thread(this, id, thread_id, window, cx);
+                } else {
+                    t3_picker::enter_t3_project(this, id, window, cx);
+                }
             }
         },
     )

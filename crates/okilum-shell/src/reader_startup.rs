@@ -855,12 +855,9 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
     }
 }
 
-/// New file (#3208): an untitled draft (#1528) from the start screen, where
-/// no Reader exists to create one. The start screen closes once the draft's
-/// window is up, as for any other open.
-pub(crate) fn new_file(cx: &mut App) {
-    let directory = cx
-        .try_global::<Startup>()
+/// The open start screen entity, when the start screen is showing.
+pub(crate) fn entry_entity(cx: &App) -> Option<Entity<Entry>> {
+    cx.try_global::<Startup>()
         .and_then(|startup| startup.entry)
         .and_then(|window| {
             window
@@ -872,7 +869,13 @@ pub(crate) fn new_file(cx: &mut App) {
                 .downcast::<Entry>()
                 .ok()
         })
-        .and_then(|entry| entry.read(cx).state.directory.clone());
+}
+
+/// New file (#3208): an untitled draft (#1528) from the start screen, where
+/// no Reader exists to create one. The start screen closes once the draft's
+/// window is up, as for any other open.
+pub(crate) fn new_file(cx: &mut App) {
+    let directory = entry_entity(cx).and_then(|entry| entry.read(cx).state.directory.clone());
     #[cfg(test)]
     let directory = directory.or_else(|| {
         cx.try_global::<reader_history::TestSessionDirectory>()
@@ -1262,38 +1265,28 @@ impl Entry {
         .detach();
     }
 
-    /// Discard an unsaved draft: its folder goes, after the person agreed.
-    pub(crate) fn discard_draft(&mut self, file: PathBuf, cx: &mut Context<Self>) {
-        let removing = cx.background_executor().spawn({
-            let file = file.clone();
-            async move {
-                match file.parent() {
-                    Some(folder) => std::fs::remove_dir_all(folder),
-                    None => Ok(()),
-                }
-            }
-        });
+    /// Refresh the start screen's draft list after a safe discard or restore (#3453).
+    pub(crate) fn refresh_drafts(&mut self, discarded: Option<&Path>, cx: &mut Context<Self>) {
+        if let Some(file) = discarded {
+            self.state.listing.drafts.retain(|draft| {
+                draft.file != file && draft.file.canonicalize().ok().as_deref() != Some(file)
+            });
+            let rows = self.rows(cx).len();
+            self.view.clamp_selection(rows);
+            cx.notify();
+        }
+        let Some(directory) = self.state.directory.clone() else {
+            return;
+        };
+        let reading = cx
+            .background_executor()
+            .spawn(async move { super::reader_untitled::list(&directory) });
         cx.spawn(async move |entry, cx| {
-            let result = removing.await;
+            let drafts = reading.await;
             let _ = entry.update(cx, |entry, cx| {
-                match result {
-                    Ok(()) => {
-                        entry
-                            .state
-                            .listing
-                            .drafts
-                            .retain(|draft| draft.file != file);
-                        let rows = entry.rows(cx).len();
-                        entry.view.clamp_selection(rows);
-                    }
-                    Err(error) => {
-                        diagnostic_error!("Cannot discard {}: {error:#}", file.display());
-                        entry.state.notice = Some(Notice {
-                            text: "The draft couldn’t be discarded. Try again.".into(),
-                            root: None,
-                        });
-                    }
-                }
+                entry.state.listing.drafts = drafts;
+                let rows = entry.rows(cx).len();
+                entry.view.clamp_selection(rows);
                 cx.notify();
             });
         })
@@ -2152,5 +2145,180 @@ mod tests {
                 .collect()
         });
         assert_eq!(opened, vec![vault]);
+    }
+
+    #[gpui::test]
+    fn start_screen_discard_refuses_outside_and_symlinked_drafts(cx: &mut TestAppContext) {
+        use gpui_component::WindowExt as _;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let valid = super::super::reader_untitled::create(&state, None).unwrap();
+        std::fs::write(&valid, "# Valid Draft\n").unwrap();
+
+        let outside_dir = base.join("outside-folder");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("Untitled.md");
+        let outside_keep = outside_dir.join("keep.txt");
+        std::fs::write(&outside_file, "# Outside\n").unwrap();
+        std::fs::write(&outside_keep, "do not delete").unwrap();
+
+        #[cfg(unix)]
+        let (symlink_target, symlink_keep, symlink_file) = {
+            let target = base.join("symlink-target");
+            std::fs::create_dir_all(&target).unwrap();
+            let keep = target.join("precious.txt");
+            std::fs::write(&keep, "keep me").unwrap();
+            std::fs::write(target.join("Untitled.md"), "# Linked\n").unwrap();
+            std::fs::write(target.join("draft.json"), r#"{"created": 1795000000}"#).unwrap();
+            let link = state
+                .join("untitled")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, keep, link.join("Untitled.md"))
+        };
+
+        cx.update(|cx| {
+            crate::test_init(cx);
+            reader_open::install(cx);
+            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
+            launch(
+                Opts {
+                    session_directory: Some(state.clone()),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let entry = entry(cx);
+        let window = cx.update(|cx| cx.global::<Startup>().entry.unwrap());
+
+        window
+            .update(cx, |_, window, cx| {
+                entry.update(cx, |entry, cx| {
+                    entry.confirm_discard(outside_file.clone(), window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            !window
+                .update(cx, |_, window, cx| window.has_active_dialog(cx))
+                .unwrap(),
+            "outside path must be rejected before confirmation"
+        );
+        assert!(outside_file.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&outside_keep).unwrap(),
+            "do not delete"
+        );
+
+        #[cfg(unix)]
+        {
+            window
+                .update(cx, |_, window, cx| {
+                    entry.update(cx, |entry, cx| {
+                        entry.confirm_discard(symlink_file.clone(), window, cx)
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(
+                !window
+                    .update(cx, |_, window, cx| window.has_active_dialog(cx))
+                    .unwrap(),
+                "symlinked draft folder must be rejected before confirmation"
+            );
+            assert!(symlink_target.is_dir());
+            assert_eq!(std::fs::read_to_string(&symlink_keep).unwrap(), "keep me");
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn start_screen_discard_moves_to_trash_and_undo_restores_draft(cx: &mut TestAppContext) {
+        use gpui_component::WindowExt as _;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().canonicalize().unwrap();
+        let state = base.join("state");
+        let trash = base.join("isolated-trash");
+        std::fs::create_dir_all(&state).unwrap();
+        let draft = super::super::reader_untitled::create(&state, None).unwrap();
+        std::fs::write(&draft, "# Important Draft\n").unwrap();
+        let attachment = draft.parent().unwrap().join("pasted.txt");
+        std::fs::write(&attachment, "attachment bytes").unwrap();
+
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            super::super::bind_keys(cx);
+            reader_open::install(cx);
+            cx.set_global(reader_history::TestSessionDirectory(state.clone()));
+            cx.set_global(super::super::reader_untitled::discard::TestTrashDir(
+                trash.clone(),
+            ));
+            launch(
+                Opts {
+                    session_directory: Some(state.clone()),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let entry = entry(cx);
+        let window = cx.update(|cx| cx.global::<Startup>().entry.unwrap());
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        assert_eq!(
+            entry.read_with(&visual, |entry, _| entry.state.listing.drafts.len()),
+            1
+        );
+
+        entry.update_in(&mut visual, |entry, window, cx| {
+            entry.confirm_discard(draft.clone(), window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+
+        let confirm_button = visual
+            .debug_bounds("confirm-action")
+            .expect("Discard button in confirmation dialog");
+        visual.simulate_click(confirm_button.center(), Modifiers::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            !draft.parent().unwrap().exists(),
+            "draft folder moved to Trash"
+        );
+        assert!(
+            entry.read_with(&visual, |entry, _| entry.state.listing.drafts.is_empty()),
+            "discarded draft removed from start screen"
+        );
+
+        let undo_button = visual
+            .debug_bounds("undo-discard-draft")
+            .expect("Undo button in toast");
+        visual.simulate_click(undo_button.center(), Modifiers::default());
+        visual.run_until_parked();
+
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "# Important Draft\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&attachment).unwrap(),
+            "attachment bytes"
+        );
+        entry.read_with(&visual, |entry, _| {
+            assert_eq!(entry.state.listing.drafts.len(), 1);
+            assert_eq!(entry.state.listing.drafts[0].label, "Important Draft");
+        });
     }
 }

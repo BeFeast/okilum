@@ -1,0 +1,92 @@
+# #3437: discard and undo from Recent, then discard the same draft while
+# editing it and let the autosave timer pass before checking Recent again.
+appearance: light
+preferences:
+  note_open_mode: read
+open: orchard.md
+region: [0, 0, 1366, 768]
+ready_text: Orchard destination stays open
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: "# Orchard destination stays open"
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/draft.json
+    text: '{"created": 1795000000}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b55/Untitled.md
+    text: "# Golden Scratch"
+steps:
+  - id: show-draft-in-recent
+    click: [86, 23]
+    wait: 1.2
+    text: Golden Scratch
+  - id: draft-context-menu
+    right_click: [360, 220]
+    hover: [500, 235]
+    wait: 0.6
+    region: [355, 215, 125, 44]
+    text: Discard draft
+  - id: confirm-shows-draft
+    click: [414, 236]
+    wait: 0.7
+    text: Golden Scratch
+  - id: confirm-shows-age
+    text: Draft age
+  - id: confirm-discard
+    click: [872, 219]
+    wait: 1
+    text: Orchard destination stays open
+  - id: draft-gone-from-recent
+    click: [86, 23]
+    wait: 1
+    text: Recent (all vaults)
+    text_absent: Golden Scratch
+  - id: undo-discard
+    click: [1299, 706]
+    wait: 1
+    text: Draft restored
+  - id: restored-draft-in-recent
+    click: [86, 23]
+    wait: 1
+    text: Golden Scratch
+  - id: open-restored-draft
+    click: [360, 220]
+    wait: 2.5
+    region: [685, 46, 681, 710]
+    text: Golden Scratch
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.5
+  - id: edit-draft
+    keys: [End]
+    type: ' Quick edit'
+    text: Quick edit
+  - id: document-menu-offers-discard
+    click: [1336, 69]
+    hover: [900, 300]
+    wait: 0.6
+    text: Discard draft
+  - id: open-draft-confirmation
+    click_word: Discard
+    wait: 0.6
+    text: Golden Scratch Quick edit
+  - id: discard-open-draft
+    click: [1214, 219]
+    wait: 2.5
+    text: Draft discarded
+    text_absent: Golden Scratch
+  - id: draft-window-switches-away
+    region: [685, 46, 681, 710]
+    text: create a new scratch draft
+    text_absent: Cannot list folder
+  - id: autosave-does-not-bring-it-back
+    click: [739, 22]
+    wait: 1
+    text: Recent (all vaults)
+    text_absent: Golden Scratch

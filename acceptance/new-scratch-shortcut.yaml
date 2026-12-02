@@ -1,0 +1,37 @@
+# #3458: Alt+N (Cmd+Alt+N on macOS) opens a new scratch draft from a vault
+# window, and the Keyboard shortcuts sheet lists Alt+N for "New scratch".
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Orchard Ledger
+
+  Golden pears are ready for harvest.
+region: [0, 0, 1366, 768]
+ready_text: Golden pears are ready for harvest
+rig:
+  persistent_pointer: true
+steps:
+  - id: alt-n-opens-untitled
+    keys: [n]
+    mods: [alt]
+    hover: [950, 300]
+    wait: 4
+    text: Untitled
+  - id: type-into-draft
+    type: Lantern rehearsal
+    wait: 1.5
+    text: Lantern rehearsal
+  - id: open-shortcut-sheet
+    keys: [slash]
+    mods: [ctrl]
+    wait: 0.8
+  - id: filter-new-scratch
+    type: New scratch
+    wait: 0.8
+    text: Alt+N
+    text_order: [New scratch, Alt+N]
+    vault_files:
+      scenario.md: 1
+      '**/*.md': 1

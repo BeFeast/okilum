@@ -23,6 +23,7 @@ struct Thread {
     session: Option<Session>,
     updated_at: String,
     archived_at: Option<String>,
+    pinned_at: Option<String>,
     settled_override: Option<String>,
     settled_at: Option<String>,
     linked_pull_request: Option<Value>,
@@ -30,6 +31,8 @@ struct Thread {
     has_pending_approvals: bool,
     #[serde(default)]
     has_pending_user_input: bool,
+    activity_run_status: Option<String>,
+    pending_background_tasks: Option<Vec<crate::stream::shell::BackgroundTask>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,15 +76,22 @@ impl Thread {
         };
         ThreadSummary {
             thread_id: self.id,
+            project_id: Some(self.project_id),
             title: self.title,
             status: status.into(),
             latest_run_id: self.latest_turn.map(|turn| turn.turn_id),
             active_run_id,
+            pending_request_count: None,
+            has_pending_user_input: self.has_pending_user_input,
+            has_pending_approvals: self.has_pending_approvals,
+            activity_run_status: self.activity_run_status,
+            pending_background_tasks: self.pending_background_tasks,
             provider_instance_id: self.model_selection.instance_id,
             model: self.model_selection.model,
             runtime_mode: self.runtime_mode,
             linked_pull_request: self.linked_pull_request,
             pull_requests: None,
+            pinned: self.pinned_at.map(|_| true),
             settled,
             settled_at: self.settled_at,
             created_at: None,

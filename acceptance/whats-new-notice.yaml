@@ -1,0 +1,26 @@
+# A newer build starts with a previous build recorded. The post-update notice
+# appears, stays past the old four-second deadline, then closes on its own.
+appearance: light
+note: |
+  # Reader after update
+
+  The document remains readable after startup.
+region: [300, 90, 800, 540]
+ready_text: document remains readable
+build_version: 8172
+state_files:
+  - path: whats-new.json
+    text: '{"build":8171,"source":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+steps:
+  - id: notice-on-launch
+    wait: 0.5
+    region: [850, 625, 516, 125]
+    text: Updated to 0.1.8172
+  - id: notice-past-old-deadline
+    wait: 4.5
+    region: [850, 625, 516, 125]
+    text: Updated to 0.1.8172
+  - id: notice-closes-automatically
+    wait: 5
+    region: [850, 625, 516, 125]
+    text_absent: Updated to 0.1.8172

@@ -107,6 +107,7 @@ pub struct Project {
     pub archived_at: Option<String>,
     pub deleted_at: Option<String>,
     pub pinned_at: Option<String>,
+    pub updated_at: Option<String>,
     pub tracked_folders: Option<Vec<TrackedFolder>>,
     /// The logo T3 found in the workspace, relative to `workspace_root`.
     #[serde(default)]
@@ -213,16 +214,25 @@ fn deserialize_model_options<'de, D: serde::Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
     pub thread_id: String,
+    pub project_id: Option<String>,
     pub title: String,
     pub status: String,
     pub latest_run_id: Option<String>,
     #[serde(default)]
     pub active_run_id: Option<String>,
+    pub pending_request_count: Option<u64>,
+    #[serde(default)]
+    pub has_pending_user_input: bool,
+    #[serde(default)]
+    pub has_pending_approvals: bool,
+    pub activity_run_status: Option<String>,
+    pub pending_background_tasks: Option<Vec<crate::stream::shell::BackgroundTask>>,
     pub provider_instance_id: String,
     pub model: String,
     pub runtime_mode: String,
     pub linked_pull_request: Option<Value>,
     pub pull_requests: Option<Vec<Value>>,
+    pub pinned: Option<bool>,
     #[serde(default)]
     pub settled: bool,
     pub settled_at: Option<String>,

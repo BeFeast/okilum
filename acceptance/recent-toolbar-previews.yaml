@@ -1,0 +1,95 @@
+# Issue #3434:
+# 1. Toolbar order: Recent (all vaults) comes before the Vault button.
+# 2. The open vault's menu shows that vault's own recent files.
+# 3. Recent shows files across vaults with scaled-down readable previews (OCR
+#    finds multiple words of a fixture note's body) and a persisted toggle to
+#    switch to a compact list without previews.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+open: orchard.md
+region: [0, 0, 1366, 768]
+ready_text: Crisp apples and golden pears
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "AlphaVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard Notes
+
+      Crisp apples and golden pears ripen beside the quiet meadow lantern path every October.
+  - path: cedar.md
+    kind: text
+    text: |
+      # Cedar Cabin
+
+      Pine cones and warm hearth smoke drift through the valley.
+companion_vault:
+  dir: beta-vault
+  generate:
+    - path: .okilum/vault.json
+      kind: text
+      text: '{"version": 1, "name": "BetaVault"}'
+    - path: harbor.md
+      kind: text
+      text: |
+        # Harbor Beacon
+
+        Distant foghorn over calm silver water at dawn.
+sidebar_state:
+  recent:
+    - [orchard.md, 1795000300]
+    - [cedar.md, 1795000200]
+steps:
+  - id: toolbar-order
+    wait: 1
+    region: [0, 0, 520, 46]
+    text_order: [Recent, AlphaVault]
+  - id: vault-menu-shows-own-recent
+    click: [185, 23]
+    wait: 1
+    region: [100, 44, 420, 460]
+    text_order: [Autumn Orchard Notes, Cedar Cabin]
+  - id: close-vault-menu
+    keys: [Escape]
+    wait: 0.5
+  - id: open-companion-vault
+    open_args: ["--vault", "{companion}", "--note", "harbor.md"]
+    wait: 2
+    text: Distant foghorn over calm silver water
+  - id: recent-all-vaults-readable-preview
+    click: [86, 23]
+    wait: 1.5
+    region: [260, 60, 840, 640]
+    text_order: [Autumn Orchard Notes, Harbor Beacon]
+    text: lantern
+  - id: recent-preview-several-words
+    region: [260, 60, 840, 640]
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]
+  - id: toggle-compact-list
+    click: [905, 90]
+    wait: 1
+    region: [260, 60, 840, 640]
+    text: Autumn Orchard Notes
+    text_absent: lantern
+  - id: restart-keeps-compact
+    restart: session
+    wait: 2
+    region: [265, 50, 1100, 700]
+    text: Distant foghorn over calm silver water
+  - id: recent-still-compact-after-restart
+    click: [86, 23]
+    wait: 1.5
+    region: [260, 60, 840, 640]
+    text: Autumn Orchard Notes
+    text_absent: lantern
+  - id: toggle-previews-back-on
+    click: [835, 90]
+    wait: 1.5
+    region: [260, 60, 840, 640]
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]

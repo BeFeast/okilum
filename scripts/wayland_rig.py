@@ -131,6 +131,19 @@ class Rig:
         subprocess.run(['wtype', *args], env=self.env, check=True)
         time.sleep(.2)
 
+    def start_key_sequence(self, sequence, mods):
+        """Keep one virtual keyboard and its modifiers active through pauses."""
+        args = []
+        for mod in mods:
+            args += ['-M', mod]
+        for item in sequence:
+            args += ['-s', str(item)] if isinstance(item, int) else ['-k', item]
+        for mod in reversed(mods):
+            args += ['-m', mod]
+        process = subprocess.Popen(['wtype', *args], env=self.env)
+        self.procs.append(process)
+        return process
+
     def text(self, word):
         for ch in word:
             subprocess.run(['wtype', ch], env=self.env, check=True)
@@ -162,6 +175,13 @@ class Rig:
             holder.wait(timeout=10)
         time.sleep(.6)
 
+    def scroll(self, x, y, dy):
+        """A wheel scroll of dy (positive = down) with the pointer at (x, y)."""
+        self.move_pointer(x, y)
+        time.sleep(.3)
+        subprocess.run(['wlrctl', 'pointer', 'scroll', str(dy), '0'], env=self.env, check=True)
+        time.sleep(.6)
+
     def right_click(self, x, y):
         """A right click at output pixel (x, y)."""
         self.move_pointer(x, y)
@@ -184,7 +204,7 @@ class Rig:
         if not views:
             return None
         view = next((v for v in views if v.get('focused')), views[0])
-        return {k: view.get(k) for k in ('app_id', 'type', 'rect', 'window_rect', 'geometry', 'deco_rect')}
+        return {k: view.get(k) for k in ('app_id', 'name', 'type', 'rect', 'window_rect', 'geometry', 'deco_rect')}
 
     def shot(self, path):
         time.sleep(.4)

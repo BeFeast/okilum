@@ -167,6 +167,8 @@ struct Saved {
     /// (#1762); off by default, Reveal beside the breadcrumb does it on
     /// request.
     tree_auto_reveal: bool,
+    /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
+    recent_previews: bool,
     /// How a note opens in a new window (#2817): "edit" opens notes in the
     /// editor; anything else, including the absent key of older state and
     /// unknown values from a newer build, keeps Read. A value of another
@@ -264,6 +266,7 @@ impl Default for Saved {
             toolbar_labels: false,
             tree_note_titles: false,
             tree_auto_reveal: false,
+            recent_previews: true,
             note_open_mode: String::new(),
             code_soft_wrap: false,
             open_in_editor: String::new(),
@@ -318,6 +321,7 @@ struct Store {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    recent_previews_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
     open_in_editor_changed: bool,
@@ -467,6 +471,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         toolbar_labels_changed: false,
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
+        recent_previews_changed: false,
         note_open_mode_changed: false,
         code_soft_wrap_changed: false,
         open_in_editor_changed: false,
@@ -706,6 +711,7 @@ struct WriteJob {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    recent_previews_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
     open_in_editor_changed: bool,
@@ -817,6 +823,9 @@ impl WriteJob {
         }
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
+        }
+        if self.recent_previews_changed {
+            latest.recent_previews = self.saved.recent_previews;
         }
         if self.note_open_mode_changed {
             latest.note_open_mode = self.saved.note_open_mode.clone();
@@ -988,6 +997,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.toolbar_labels_changed
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
+            && !state.recent_previews_changed
             && !state.note_open_mode_changed
             && !state.vault_open_changed
             && !state.settings_section_changed
@@ -1036,6 +1046,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         toolbar_labels_changed: state.toolbar_labels_changed,
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
+        recent_previews_changed: state.recent_previews_changed,
         note_open_mode_changed: state.note_open_mode_changed,
         code_soft_wrap_changed: state.code_soft_wrap_changed,
         open_in_editor_changed: state.open_in_editor_changed,
@@ -1271,6 +1282,22 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.tree_auto_reveal = value;
     state.tree_auto_reveal_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub fn recent_previews(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_none_or(|state| state.saved.recent_previews)
+}
+
+pub fn set_recent_previews(value: bool, cx: &mut App) {
+    if !installed(cx) || recent_previews(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.recent_previews = value;
+    state.recent_previews_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2055,6 +2082,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.toolbar_labels_changed = false;
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
+        state.recent_previews_changed = false;
         state.note_open_mode_changed = false;
         state.code_soft_wrap_changed = false;
         state.open_in_editor_changed = false;
@@ -3101,6 +3129,7 @@ mod tests {
                 toolbar_labels_changed: false,
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
+                recent_previews_changed: false,
                 note_open_mode_changed: false,
                 code_soft_wrap_changed: false,
                 open_in_editor_changed: false,

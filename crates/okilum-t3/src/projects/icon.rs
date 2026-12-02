@@ -379,40 +379,60 @@ fn favicon_relative(t3_project: &crate::Project) -> Option<PathBuf> {
         && relative
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)));
-    let drawable = relative
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| LOGO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-    (inside && drawable).then(|| relative.to_owned())
+    (inside && drawable_logo(relative)).then(|| relative.to_owned())
 }
 
 /// The image kinds a logo is drawn from (GPUI's image loader). T3 also
 /// accepts `.ico`, `.icns` and `.avif`; those show the monogram.
 const LOGO_EXTENSIONS: [&str; 6] = ["svg", "png", "jpg", "jpeg", "gif", "webp"];
 
-/// T3's `faviconPath` as a file on this machine: under the vault folder
-/// when the T3 project is rooted there, or under T3's workspace root when
-/// that checkout is on this machine (the T3 host itself).
+fn drawable_logo(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| LOGO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// T3's `faviconPath` as a file on this machine. A custom absolute path
+/// can point to a shared icon outside the checkout.
 pub fn t3_logo(
     folder: &Path,
     vault_relative: &str,
     t3_project: &crate::Project,
 ) -> Option<PathBuf> {
-    let relative = favicon_relative(t3_project)?;
-    if same_folder(&t3_project.workspace_root, vault_relative) {
-        let path = folder.join(&relative);
-        if usable_logo(&path) {
-            return Some(path);
+    if let Some(relative) = favicon_relative(t3_project) {
+        if same_folder(&t3_project.workspace_root, vault_relative) {
+            let path = folder.join(&relative);
+            if usable_logo(&path) {
+                return Some(path);
+            }
+        }
+        let root = Path::new(t3_project.workspace_root.trim());
+        if root.is_absolute() {
+            let path = root.join(&relative);
+            if usable_logo(&path) {
+                return Some(path);
+            }
         }
     }
-    let root = Path::new(t3_project.workspace_root.trim());
-    if root.is_absolute() && root.is_dir() {
-        let path = root.join(&relative);
-        if usable_logo(&path) {
-            return Some(path);
-        }
+    let favicon = Path::new(t3_project.favicon_path.as_deref()?);
+    (favicon.is_absolute()
+        && !favicon
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && drawable_logo(favicon)
+        && usable_logo(favicon))
+    .then(|| favicon.to_path_buf())
+}
+
+/// Resolve a linked project's workspace-relative favicon in its mapped
+/// local folder. The linked machine's absolute paths are never opened here.
+pub fn linked_t3_logo(folder: &Path, t3_project: &crate::Project) -> Option<PathBuf> {
+    let path = folder.join(favicon_relative(t3_project)?);
+    if !usable_logo(&path) {
+        return None;
     }
-    None
+    let canonical = path.canonicalize().ok()?;
+    canonical.starts_with(folder).then_some(canonical)
 }
 
 /// Where the repository host serves T3's `faviconPath` of the default

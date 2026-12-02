@@ -1,6 +1,7 @@
 # Reply to a waiting worker. The loopback server rejects the first attempt
 # and accepts only a retry of the same command, then marks the worker running.
 # Draft a vault question in Manager and verify a second click preserves edits.
+# Open a linked project with a pending request and a separate subagent wait.
 note: '# Workspace entry'
 appearance: light
 features:
@@ -113,6 +114,7 @@ steps:
   - id: inline-draft
     click_word: Your
     type: Layout approved
+    region: [44, 270, 320, 28]
     text: Layout approved
     t3_commands: 0
   - id: unconfirmed-send
@@ -121,7 +123,8 @@ steps:
     text: Retry same action
     t3_commands: 1
   - id: retry-resumes-worker
-    click: [388, 357]
+    click_word: Retry
+    click_region: [120, 380, 170, 35]
     wait: 1
     text_order: [RUNNING NOW, Approval needed]
     text_absent: decide
@@ -158,3 +161,58 @@ steps:
   - id: manager-draft-survives
     region: [810, 38, 550, 710]
     text: Keep this answer
+  - id: leave-pine
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: linked-reply-picker
+    click: [284, 22]
+    t3_linked:
+      - id: remote-machine
+        label: Remote Machine
+        projects:
+          - {id: spruce, title: Spruce Workshop, workspaceRoot: /fixture/spruce}
+        threads:
+          - &remote-question
+            threadId: remote-question
+            projectId: spruce
+            title: Layout decision
+            status: waiting
+            model: Fixture model
+            providerInstanceId: codex
+            runtimeMode: full-access
+            updatedAt: '{now}'
+          - &remote-builder
+            threadId: remote-builder
+            projectId: spruce
+            title: Remote Builder
+            status: waiting
+            model: Fixture model
+            providerInstanceId: codex
+            runtimeMode: full-access
+            updatedAt: '{now}'
+            pendingBackgroundTasks: [{kind: subagent, taskId: builder-task, awaited: true}]
+        thread_details:
+          remote-question: {<<: *remote-question, pendingRequestCount: 1}
+          remote-builder: {<<: *remote-builder, pendingRequestCount: 0}
+    wait: 6
+    text: Spruce Workshop
+  - id: find-linked-reply-project
+    type: Spruce Workshop
+    text: Spruce Workshop
+  - id: linked-request-and-subagent-wait
+    keys: [Return]
+    wait: 2
+    region: [17, 100, 380, 120]
+    text_order: [WAITING FOR YOU, Layout decision, Open in T3]
+    text_absent: Remote Builder
+  - id: linked-subagent-stays-running
+    region: [408, 100, 380, 120]
+    text_order: [RUNNING NOW, Remote Builder]
+    text_absent: Layout decision
+  - id: open-linked-request-in-t3
+    click_word: Open
+    click_region: [300, 136, 87, 28]
+    wait: 1
+    t3_opened_url: t3code://threads/remote-machine/remote-question

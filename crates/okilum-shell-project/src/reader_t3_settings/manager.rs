@@ -73,6 +73,19 @@ pub(crate) struct Entry {
 pub(crate) struct Connections(BTreeMap<String, Entry>);
 impl Global for Connections {}
 
+struct PairingCompleted(String);
+impl Global for PairingCompleted {}
+
+pub(crate) fn observe_pairing<T: 'static>(
+    cx: &mut Context<T>,
+    mut paired: impl FnMut(&mut T, &str, &mut Context<T>) + 'static,
+) -> Subscription {
+    cx.observe_global::<PairingCompleted>(move |this, cx| {
+        let origin = cx.global::<PairingCompleted>().0.clone();
+        paired(this, &origin, cx);
+    })
+}
+
 pub(crate) fn entry(env: &Environment, cx: &App) -> Entry {
     cx.try_global::<Connections>()
         .and_then(|c| c.0.get(&env.origin()))
@@ -348,6 +361,7 @@ fn pair(env: Environment, link: PairLink, store: project::credentials::Store, cx
             if !access.allowed() || entry(&env, cx).generation != generation {
                 return;
             }
+            let paired = result.is_ok();
             edit(&env, cx, |e| match result {
                 Ok((client, expiry)) => {
                     e.stage = Stage::Connected;
@@ -360,6 +374,9 @@ fn pair(env: Environment, link: PairLink, store: project::credentials::Store, cx
                     e.error_at = Some(chrono::Local::now());
                 }
             });
+            if paired {
+                cx.set_global(PairingCompleted(env.origin()));
+            }
         });
     })
     .detach();

@@ -330,13 +330,19 @@ impl Reader {
         self.discover_source_recovery(cx);
         if !built_in {
             self.note_opened(cx);
+            self.remember_recent_document(cx);
         }
         self.pane.usable_document = true;
         self.record_usable_document(cx);
         self.refresh_link_preparation(cx);
-        self.pane.current_title = view
-            .as_ref()
-            .map_or_else(|| self.note_label(rel), |view| view.label.clone());
+        self.pane.draft_title = self
+            .current_draft()
+            .as_deref()
+            .map(reader_untitled::default_label);
+        self.pane.current_title = self.pane.draft_title.clone().unwrap_or_else(|| {
+            view.as_ref()
+                .map_or_else(|| self.note_label(rel), |view| view.label.clone())
+        });
         self.set_backlinks(self.vault.backlinks(rel), true);
         self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
         if request.history_index.is_none()

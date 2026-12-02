@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn waiting(thread: &Thread) -> bool {
-    !thread.is_settled() && thread.effective_status() == "waiting" && thread.has_pending_user_input
+    thread.needs_user()
 }
 
 pub(super) fn prune<H: Host>(host: &mut H, cx: &App) {
@@ -204,9 +204,14 @@ fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx
     }
     let project = entry.id.clone();
     let origin = directory.origin.clone();
+    let local = entry.peer.is_none() && directory.uses_local_manager();
+    let manager = directory.dashboard.manager.clone();
     let view = host.project_view().cloned();
     let mut notice = "Open the project's Manager conversation to draft an answer.";
-    if let Some(view) = view.filter(|_| entry.peer.is_none()) {
+    if let Some(chat) = manager {
+        host.show_dashboard_manager(window, cx);
+        notice = chat.update(cx, |chat, cx| chat.draft_answer(question, window, cx));
+    } else if let Some(view) = view.filter(|_| local) {
         host.show_dashboard_manager(window, cx);
         if view
             .read(cx)

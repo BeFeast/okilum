@@ -456,33 +456,75 @@ impl Reader {
         }
     }
 
-    /// The left group of the title bar: [switcher] Recent ▾ Pinned ▾.
+    /// The left group of the title bar (#3434): Recent ▾ (all vaults, top of
+    /// the hierarchy), then the Vault menu, then [switcher] and Pinned ▾.
     /// The caller adds the panel toggle before it and search after it.
     pub(super) fn render_title_nav(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let compact = available < COMPACT_BELOW;
         let mut row = header_controls();
-        if self.single_file {
-            // Files opened on their own have no project or pins, but Recent
-            // lists every file opened that way and the unsaved drafts (#1528).
-            return row.child(self.render_title_menu_button(
-                Menu::Recent,
-                "Recent",
-                brand::READER_CLOCK_ICON,
-                compact,
-                cx,
-            ));
-        }
         // Each control is built in its own frame (#2825).
+        row = row.child(self.render_title_menu_button(
+            Menu::Recent,
+            "Recent",
+            brand::READER_CLOCK_ICON,
+            compact,
+            cx,
+        ));
+        if self.single_file {
+            // Files opened on their own have no vault, project or pins, but
+            // Recent lists every file opened anywhere and the unsaved drafts (#1528, #3434).
+            return row;
+        }
+        row = row.child(self.render_title_vault(cx));
         if reader_features::enabled(reader_features::Feature::Agents, cx) {
             row = row.child(self.render_title_switcher(cx));
         }
-        for (menu, label, icon) in [
-            (Menu::Recent, "Recent", brand::READER_CLOCK_ICON),
-            (Menu::Pinned, "Pinned", brand::READER_PIN_ICON),
-        ] {
-            row = row.child(self.render_title_menu_button(menu, label, icon, compact, cx));
-        }
+        row = row.child(self.render_title_menu_button(
+            Menu::Pinned,
+            "Pinned",
+            brand::READER_PIN_ICON,
+            compact,
+            cx,
+        ));
         row
+    }
+
+    #[inline(never)]
+    fn render_title_vault(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_component::menu::DropdownMenu as _;
+        let title: SharedString = vault_name::shown(&self.vault_root, cx).into();
+        let accent = reader_ui_state::vault_color(&self.vault_root, cx);
+        let menu_reader = cx.entity().downgrade();
+        let show_hidden = self.sidebar.show_hidden;
+        let face = match accent {
+            Some(color) => Button::new("title-vault").ghost().child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(color.color(cx)),
+                    )
+                    .child(div().min_w_0().truncate().child(title)),
+            ),
+            None => Button::new("title-vault").ghost().label(title),
+        };
+        face.dropdown_caret(true)
+            .h(px(28.))
+            .max_w(px(220.))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .tooltip(vault_name::path_tooltip(&self.vault_root))
+            .debug_selector(|| "title-vault".into())
+            .dropdown_menu(move |menu, window, cx| {
+                reader_vaults::menu(menu, menu_reader.clone(), &[], show_hidden, window, cx)
+            })
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -563,6 +605,10 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selector = format!("title-{}", menu.id());
+        let tooltip = match menu {
+            Menu::Recent => "Recent (all vaults)",
+            Menu::Pinned => label,
+        };
         let button = Button::new(SharedString::from(selector.clone()))
             .ghost()
             .icon(Icon::default().path(icon))
@@ -571,7 +617,7 @@ impl Reader {
             .selected(self.title_nav.menu == Some(menu))
             .h(px(28.))
             .rounded(px(6.))
-            .tooltip(label)
+            .tooltip(tooltip)
             .debug_selector(move || selector.clone())
             .on_click(
                 cx.listener(move |this, _, window, cx| this.toggle_nav_menu(menu, window, cx)),

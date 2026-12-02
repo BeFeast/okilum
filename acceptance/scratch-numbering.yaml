@@ -1,0 +1,72 @@
+# Create three drafts by keyboard. The middle one stays empty.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Orchard Ledger
+
+  Golden pears are ready for harvest.
+region: [0, 0, 1366, 768]
+ready_text: Golden pears are ready for harvest
+rig:
+  persistent_pointer: true
+steps:
+  - id: create-first-draft
+    keys: [F7]
+    mods: [ctrl]
+    hover: [950, 300]
+    wait: 3
+    window_title: Okilum — Untitled
+  - id: type-first-draft
+    type: Lantern rehearsal
+    wait: 1.5
+    text: Lantern rehearsal
+  - id: sidebar-shows-first-draft
+    click: [709, 22]
+    wait: 0.8
+    region: [685, 92, 210, 230]
+    text: Untitled
+  - id: close-first-sidebar
+    click: [709, 22]
+  - id: create-empty-second-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 3
+    window_title: Okilum — Untitled 2
+  - id: sidebar-shows-second-draft
+    click: [709, 22]
+    wait: 0.8
+    region: [685, 92, 210, 230]
+    text: Untitled 2
+  - id: close-second-sidebar
+    click: [709, 22]
+  - id: create-third-draft
+    keys: [F7]
+    mods: [ctrl]
+    wait: 3
+    window_title: Okilum — Untitled 3
+  - id: type-third-draft
+    type: Meadow notebook
+    wait: 1.5
+    text: Meadow notebook
+  - id: sidebar-shows-third-draft
+    click: [709, 22]
+    wait: 0.8
+    region: [685, 92, 210, 230]
+    text: Untitled 3
+  - id: recent-distinguishes-drafts
+    click: [56, 22]
+    wait: 1.5
+    text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
+  - id: restart
+    restart: true
+    wait: 3
+  - id: recent-keeps-draft-names
+    click: [56, 22]
+    wait: 1.5
+    text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
+  - id: reopen-empty-second-draft
+    click_word: Untitled
+    wait: 2
+    window_title: Okilum — Untitled 2

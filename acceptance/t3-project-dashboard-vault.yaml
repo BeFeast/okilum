@@ -149,7 +149,8 @@ steps:
     text_order: [Finish recording transport, Linux 623, Confirm playback, Build pending, Approval needed, Review transport proposal, Playback plan, All project notes]
     text_absent: Unready draft
   - id: all-notes-opens-files
-    click: [768, 531]
+    click_word: Files
+    click_region: [380, 480, 400, 120]
     wait: 1
     region: [0, 110, 245, 620]
     text_order: [toroid, ops]

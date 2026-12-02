@@ -19,9 +19,13 @@ pub struct Thread {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    pub pinned_at: Option<String>,
+    pub pinned: Option<bool>,
     pub activity_run_status: Option<String>,
     #[serde(default)]
     pub has_pending_user_input: bool,
+    #[serde(default)]
+    pub has_pending_approvals: bool,
     pub activity_run_started_at: Option<String>,
     pub latest_run_started_at: Option<String>,
     pub created_at: Option<String>,
@@ -101,6 +105,10 @@ impl PullRequest {
 }
 
 impl Thread {
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.unwrap_or_else(|| self.pinned_at.is_some())
+    }
+
     pub fn parent(&self) -> Option<&str> {
         self.lineage
             .as_ref()
@@ -121,6 +129,27 @@ impl Thread {
         } else {
             &self.status
         }
+    }
+
+    /// An open thread that waits on the user: a pending user input or
+    /// approval. Waiting on subagents or background tasks is not this.
+    pub fn needs_user(&self) -> bool {
+        !self.is_settled()
+            && self.effective_status() == "waiting"
+            && (self.has_pending_user_input || self.has_pending_approvals)
+    }
+
+    /// An open thread whose run is live (or waits on its own subagents).
+    pub fn is_active(&self) -> bool {
+        !self.is_settled()
+            && matches!(
+                self.effective_status(),
+                "queued" | "preparing" | "starting" | "running" | "waiting"
+            )
+    }
+
+    pub fn is_failed(&self) -> bool {
+        !self.is_settled() && self.effective_status() == "failed"
     }
 
     pub fn is_settled(&self) -> bool {
