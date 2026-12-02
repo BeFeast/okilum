@@ -105,11 +105,7 @@ fn main() {
         return;
     }
 
-    let initial_paths: Vec<PathBuf> = args
-        .into_iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .map(PathBuf::from)
-        .collect();
+    let initial_paths = initial_paths(args);
 
     let _ = configure_library_location(LibraryLocation::new("okilum-pdf"));
 
@@ -131,4 +127,33 @@ fn main() {
         });
         cx.activate(true);
     });
+}
+
+fn initial_paths(args: Vec<String>) -> Vec<PathBuf> {
+    args.into_iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .map(PathBuf::from)
+        .map(|path| {
+            path.canonicalize()
+                .or_else(|_| std::path::absolute(&path))
+                .unwrap_or(path)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bare_cli_filename_has_an_output_parent() {
+        let file = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file.path().file_name().unwrap().to_str().unwrap();
+        let paths = super::initial_paths(vec![name.into()]);
+        crate::tools::ToolId::ExtractImages
+            .preview_output(paths.first().map(|path| path.as_path()), Default::default())
+            .unwrap();
+        assert_eq!(paths, [file.path().canonicalize().unwrap()]);
+    }
 }

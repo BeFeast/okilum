@@ -201,7 +201,9 @@ pub enum ToolError {
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("Operation cancelled."),
+            Self::Cancelled | Self::Extract(ExtractError::Cancelled) => {
+                f.write_str("Operation cancelled.")
+            }
             Self::NoDocument => f.write_str("Open a PDF file first."),
             Self::PendingCore { slice, issue } => {
                 write!(f, "Waiting for core slice {slice} (#{issue}) on main.")
@@ -254,8 +256,8 @@ fn run_extract_images(
 ) -> Result<ToolOutcome, ToolError> {
     let source = input.source_path.ok_or(ToolError::NoDocument)?;
     progress(0, 1, "Reading PDF…".into());
-    let bytes =
-        std::fs::read(&source).map_err(|e| ToolError::Io(format!("{}: {e}", source.display())))?;
+    let bytes = crate::doc_worker::read_pdf(&source)
+        .map_err(|e| ToolError::Io(format!("{}: {e}", source.display())))?;
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
@@ -264,7 +266,13 @@ fn run_extract_images(
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
-    let extracted = document.extract_images().map_err(ToolError::Extract)?;
+    let extracted = document
+        .extract_images_until(|| cancel.load(Ordering::Acquire))
+        .map_err(|error| match error {
+            ExtractError::Cancelled => ToolError::Cancelled,
+            other => ToolError::Extract(other),
+        })?;
+    drop(document);
     let total = extracted.images.len();
     if total == 0 || !input.write_images_to_folder {
         progress(total, total.max(1), format!("{total} images found"));
@@ -277,20 +285,37 @@ fn run_extract_images(
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
-    let folder = create_image_folder(&source)?;
-    let mut sink = ImageFolderSink::new(&folder).map_err(ToolError::Output)?;
+    let (parent, base) = image_folder_base(&source).map_err(ToolError::Io)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".okilum-images-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder.tempdir_in(&parent).map_err(image_folder_io)?;
+    let prepared = staging.path().join("images");
+    std::fs::create_dir(&prepared).map_err(image_folder_io)?;
+    let mut sink = ImageFolderSink::new(&prepared).map_err(ToolError::Output)?;
     for (index, image) in extracted.images.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err(ToolError::Cancelled);
         }
-        progress(index, total, format!("Saving {}…", image.name));
+        progress(index, total, format!("Preparing {}…", image.name));
         sink.write_image(image).map_err(ToolError::Output)?;
-        progress(index + 1, total, format!("Saved {}", image.name));
+        progress(index + 1, total, format!("Prepared {}", image.name));
     }
+    // Release S2 directory handles before moving the folder on Windows.
+    let staged_files = sink.into_written();
+    let folder = publish_image_folder(&prepared, &parent, &base, cancel)?;
+    let written = staged_files
+        .iter()
+        .map(|path| folder.join(path.file_name().expect("S2 wrote a named file")))
+        .collect();
     Ok(ToolOutcome::ImagesExtracted {
         folder: Some(folder),
         extracted,
-        written: sink.into_written(),
+        written,
     })
 }
 
@@ -345,27 +370,52 @@ fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
     Err("Exhausted folder collision suffixes.".into())
 }
 
-fn create_image_folder(source: &Path) -> Result<PathBuf, ToolError> {
-    let (parent, base) = image_folder_base(source).map_err(ToolError::Io)?;
+fn image_folder_io(error: std::io::Error) -> ToolError {
+    ToolError::Io(format!("Cannot save extracted images: {error}"))
+}
+
+fn publish_image_folder(
+    prepared: &Path,
+    parent: &Path,
+    base: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, ToolError> {
     for index in 1u32.. {
         let name = if index == 1 {
-            base.clone()
+            base.to_owned()
         } else {
             format!("{base} {index}")
         };
-        let candidate = parent.join(&name);
-        match std::fs::create_dir(&candidate) {
+        let candidate = parent.join(name);
+        // The rename is the commit point. Until then only our staging tree exists.
+        if cancel.load(Ordering::Acquire) {
+            return Err(ToolError::Cancelled);
+        }
+        match rename_folder_exclusive(prepared, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(ToolError::Io(format!(
-                    "Cannot create {}: {error}",
-                    candidate.display()
-                )));
-            }
+            Err(error) => return Err(image_folder_io(error)),
         }
     }
     Err(ToolError::Io("Exhausted folder collision suffixes.".into()))
+}
+
+#[cfg(unix)]
+fn rename_folder_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+
+    // A plain rename can replace an existing empty directory on Unix.
+    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_folder_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
+    okilum_safe_write::windows_files::move_no_replace(source, target).map_err(|error| {
+        error
+            .downcast::<std::io::Error>()
+            .unwrap_or_else(std::io::Error::other)
+    })
 }
 
 #[cfg(test)]
@@ -411,6 +461,69 @@ mod tests {
                 .unwrap(),
             "Output: Report (merged).pdf next to the original"
         );
+    }
+
+    #[test]
+    fn cancelled_image_extraction_leaves_no_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("Report.pdf");
+        std::fs::write(&pdf, okilum_pdf::fixture::images()).unwrap();
+        let input = || ToolInput {
+            tool: ToolId::ExtractImages,
+            source_path: Some(pdf.clone()),
+            all_paths: vec![],
+            password: None,
+            output_mode: OutputMode::NextToOriginal,
+            write_images_to_folder: true,
+        };
+        let public_name = dir.path().join("Report (images)");
+        assert!(!public_name.exists());
+        for after_last_write in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let outcome = run_tool(
+                input(),
+                &|done, total, _| {
+                    if total > 1 && done == if after_last_write { total } else { 1 } {
+                        cancel.store(true, Ordering::Release);
+                    }
+                },
+                &cancel,
+            );
+            assert!(matches!(outcome, Err(ToolError::Cancelled)), "{outcome:?}");
+            let remaining: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(remaining, [std::ffi::OsStr::new("Report.pdf")]);
+        }
+
+        // A different writer can claim even an empty folder during staging.
+        let outcome = run_tool(
+            input(),
+            &|done, total, _| {
+                if total > 1 && done == total {
+                    std::fs::create_dir(&public_name).unwrap();
+                }
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let ToolOutcome::ImagesExtracted {
+            folder: Some(folder),
+            extracted,
+            written,
+        } = outcome
+        else {
+            panic!("expected extracted images");
+        };
+        assert_eq!(folder, dir.path().join("Report (images) 2"));
+        assert_eq!(std::fs::read_dir(public_name).unwrap().count(), 0);
+        assert_eq!(written.len(), extracted.images.len());
+        assert!(written.len() > 1);
+        assert!(written
+            .iter()
+            .all(|path| path.parent() == Some(&folder) && path.is_file()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

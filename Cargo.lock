@@ -6441,6 +6441,8 @@ dependencies = [
  "image",
  "okilum-gpui",
  "okilum-pdf",
+ "okilum-safe-write",
+ "rustix",
  "secrecy",
  "serde_json",
  "tempfile",

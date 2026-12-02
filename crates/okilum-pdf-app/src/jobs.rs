@@ -33,27 +33,46 @@ struct QueuedJob {
 }
 
 pub struct JobQueue {
-    tx: mpsc::Sender<QueuedJob>,
+    tx: Option<mpsc::Sender<QueuedJob>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
     cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
     next_id: AtomicU64,
 }
 
 impl JobQueue {
     pub fn start() -> (Self, async_channel::Receiver<JobEvent>) {
+        Self::start_with(run_tool)
+    }
+
+    fn start_with(
+        run: impl Fn(
+                ToolInput,
+                &dyn Fn(usize, usize, String),
+                &AtomicBool,
+            ) -> Result<ToolOutcome, ToolError>
+            + Send
+            + 'static,
+    ) -> (Self, async_channel::Receiver<JobEvent>) {
         let (event_tx, event_rx) = async_channel::unbounded();
         let (job_tx, job_rx) = mpsc::channel::<QueuedJob>();
         let cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let worker_cancels = Arc::clone(&cancels);
-        let _ = std::thread::Builder::new()
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stopping = Arc::clone(&stopping);
+        let worker = std::thread::Builder::new()
             .name("okilum-pdf-jobs".into())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
+                    if worker_stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     let id = job.id;
                     let tool = job.input.tool;
                     let _ = event_tx.send_blocking(JobEvent::Started { id, tool });
                     let progress_tx = event_tx.clone();
-                    let result = run_tool(
+                    let result = run(
                         job.input,
                         &move |done, total, message| {
                             let _ = progress_tx.send_blocking(JobEvent::Progress {
@@ -70,10 +89,13 @@ impl JobQueue {
                     }
                     let _ = event_tx.send_blocking(JobEvent::Finished { id, result });
                 }
-            });
+            })
+            .expect("spawn PDF job worker");
         (
             Self {
-                tx: job_tx,
+                tx: Some(job_tx),
+                worker: Some(worker),
+                stopping,
                 cancels,
                 next_id: AtomicU64::new(1),
             },
@@ -87,7 +109,9 @@ impl JobQueue {
         if let Ok(mut map) = self.cancels.lock() {
             map.insert(id, Arc::clone(&cancel));
         }
-        let _ = self.tx.send(QueuedJob { id, input, cancel });
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(QueuedJob { id, input, cancel });
+        }
         id
     }
 
@@ -98,12 +122,78 @@ impl JobQueue {
             }
         }
     }
+
+    pub fn shutdown(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        {
+            let cancels = self.cancels.lock().unwrap_or_else(|err| err.into_inner());
+            for flag in cancels.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for JobQueue {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::OutputMode;
+
+    #[test]
+    fn dropping_queue_cancels_and_joins_running_work() {
+        use std::time::{Duration, Instant};
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (queue, rx) = JobQueue::start_with(move |_, _, cancel| {
+            entered_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            if cancel.load(Ordering::Acquire) {
+                Err(ToolError::Cancelled)
+            } else {
+                Err(ToolError::NoDocument)
+            }
+        });
+        let submit = || {
+            queue.submit(ToolInput {
+                tool: ToolId::ExtractImages,
+                source_path: None,
+                all_paths: vec![],
+                password: None,
+                output_mode: OutputMode::NextToOriginal,
+                write_images_to_folder: true,
+            })
+        };
+        let running = submit();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pending = submit();
+        drop(queue);
+
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            rx.is_closed(),
+            "the queue returned before its worker stopped"
+        );
+        assert!(
+            matches!(events.as_slice(), [
+            JobEvent::Started { id: first, .. },
+            JobEvent::Finished { id: second, result: Err(ToolError::Cancelled) },
+        ] if *first == running && *second == running),
+            "pending {pending:?}: {events:?}"
+        );
+    }
 
     #[test]
     fn queued_job_reports_started_and_finished_and_supports_cancel() {

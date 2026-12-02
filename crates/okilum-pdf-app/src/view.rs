@@ -9,15 +9,16 @@ use crate::password::PasswordEntry;
 use crate::tools::{OutputMode, ToolAvailability, ToolError, ToolId, ToolInput, ToolOutcome};
 use crate::APP_NAME;
 use gpui::{
-    canvas, div, img, prelude::*, px, rgb, AnyElement, Bounds, Context, ElementInputHandler,
-    EntityInputHandler, FocusHandle, ImageSource, KeyDownEvent, PathPromptOptions, Pixels, Point,
-    RenderImage, SharedString, UTF16Selection, Window,
+    canvas, div, img, prelude::*, px, rgb, uniform_list, AnyElement, Bounds, Context,
+    ElementInputHandler, EntityInputHandler, FocusHandle, ImageSource, KeyDownEvent,
+    PathPromptOptions, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Subscription,
+    UTF16Selection, UniformListScrollHandle, Window,
 };
 use okilum_pdf::{
     copy_image, EncryptionInfo, ExtractedImages, OpenError, PageSize, PublishedOutput, SecretString,
 };
 use secrecy::ExposeSecret;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,9 +28,10 @@ const DEFAULT_ZOOM_INDEX: usize = 3; // 100%
 const BASE_PREVIEW_WIDTH: f32 = 640.0;
 const THUMB_LOGICAL_WIDTH: f32 = 160.0;
 const THUMB_RENDER_WIDTH: u32 = 220;
-const MAX_INITIAL_THUMBS: usize = 24;
+const MAX_CACHED_THUMBS: usize = 24;
 
 enum DocState {
+    Idle,
     Opening,
     Ready {
         sizes: Vec<PageSize>,
@@ -51,8 +53,7 @@ struct OpenDoc {
     worker: Option<DocWorker>,
     current_page: usize,
     preview_image: Option<(usize, u32, Arc<RenderImage>)>,
-    thumbnails: HashMap<usize, Arc<RenderImage>>,
-    requested_thumbs: HashMap<usize, ()>,
+    thumbnails: VecDeque<(usize, Option<Arc<RenderImage>>)>,
 }
 
 impl OpenDoc {
@@ -67,12 +68,32 @@ impl OpenDoc {
         matches!(self.state, DocState::Locked { .. })
     }
 
+    fn store_thumbnail(
+        &mut self,
+        page: usize,
+        image: Option<Arc<RenderImage>>,
+        released: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let previous = self
+            .thumbnails
+            .iter()
+            .position(|(cached, _)| *cached == page);
+        let evicted = match previous {
+            Some(index) => self.thumbnails.remove(index),
+            None if self.thumbnails.len() == MAX_CACHED_THUMBS => self.thumbnails.pop_front(),
+            None => None,
+        };
+        if let Some((_, Some(image))) = evicted {
+            released.push(image);
+        }
+        self.thumbnails.push_back((page, image));
+    }
+
     fn release_images(&mut self, released: &mut Vec<Arc<RenderImage>>) {
         if let Some((_, _, img)) = self.preview_image.take() {
             released.push(img);
         }
-        released.extend(self.thumbnails.drain().map(|(_, img)| img));
-        self.requested_thumbs.clear();
+        released.extend(self.thumbnails.drain(..).filter_map(|(_, image)| image));
     }
 }
 
@@ -105,6 +126,8 @@ pub struct PdfAppView {
     next_doc_id: u64,
     doc_tx: async_channel::Sender<DocEvent>,
     released_images: Vec<Arc<RenderImage>>,
+    thumbnail_scroll: UniformListScrollHandle,
+    _quit: Subscription,
 
     zoom_index: usize,
 
@@ -149,12 +172,24 @@ impl PdfAppView {
         })
         .detach();
 
+        let handle = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = handle.update(cx, |view, _| view.shutdown());
+            true
+        });
+        let quit = cx.on_app_quit(|view, _| {
+            view.shutdown();
+            std::future::ready(())
+        });
+
         let mut view = Self {
             docs: Vec::new(),
             active_doc: None,
             next_doc_id: 1,
             doc_tx,
             released_images: Vec::new(),
+            thumbnail_scroll: UniformListScrollHandle::default(),
+            _quit: quit,
             zoom_index: DEFAULT_ZOOM_INDEX,
             password_entry: PasswordEntry::default(),
             password_focus: cx.focus_handle(),
@@ -170,45 +205,87 @@ impl PdfAppView {
         for path in initial_paths {
             view.add_path(path);
         }
+        view.open_active_doc();
         view
+    }
+
+    fn shutdown(&mut self) {
+        self.job_queue.shutdown();
+        if let Some(doc) = self.active_doc.and_then(|index| self.docs.get_mut(index)) {
+            doc.worker.take();
+        }
     }
 
     fn add_path(&mut self, path: PathBuf) {
         if let Some(existing) = self.docs.iter().position(|d| d.path == path) {
-            self.active_doc = Some(existing);
+            self.activate_doc(existing);
             return;
         }
-        let id = DocId(self.next_doc_id);
-        self.next_doc_id += 1;
         let display_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .map(str::to_string)
             .unwrap_or_else(|| path.display().to_string());
-        let worker = DocWorker::spawn(id, path.clone(), None, self.doc_tx.clone());
         let index = self.docs.len();
         self.docs.push(OpenDoc {
-            id,
+            id: DocId(0),
             path,
             display_name,
-            state: DocState::Opening,
+            state: DocState::Idle,
             password: None,
-            worker: Some(worker),
+            worker: None,
             current_page: 0,
             preview_image: None,
-            thumbnails: HashMap::new(),
-            requested_thumbs: HashMap::new(),
+            thumbnails: VecDeque::new(),
         });
         if self.active_doc.is_none() {
             self.active_doc = Some(index);
         }
     }
 
+    fn open_active_doc(&mut self) {
+        let Some(doc) = self.active_doc.and_then(|index| self.docs.get_mut(index)) else {
+            return;
+        };
+        if !matches!(doc.state, DocState::Idle) {
+            return;
+        }
+        let password = doc
+            .password
+            .as_ref()
+            .map(|secret| SecretString::from(secret.expose_secret()));
+        doc.id = DocId(self.next_doc_id);
+        self.next_doc_id += 1;
+        doc.state = DocState::Opening;
+        doc.worker = Some(DocWorker::spawn(
+            doc.id,
+            doc.path.clone(),
+            password,
+            self.doc_tx.clone(),
+        ));
+    }
+
+    fn activate_doc(&mut self, index: usize) {
+        if self.active_doc != Some(index) {
+            if let Some(previous) = self.active_doc.and_then(|i| self.docs.get_mut(i)) {
+                previous.worker.take();
+                previous.release_images(&mut self.released_images);
+                if matches!(previous.state, DocState::Ready { .. } | DocState::Opening) {
+                    previous.state = DocState::Idle;
+                    previous.id = DocId(0);
+                }
+            }
+            self.active_doc = Some(index);
+            self.thumbnail_scroll = UniformListScrollHandle::default();
+        }
+        self.open_active_doc();
+    }
+
     fn select_doc(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.docs.len() {
             return;
         }
-        self.active_doc = Some(index);
+        self.activate_doc(index);
         self.password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
@@ -225,12 +302,14 @@ impl PdfAppView {
             return;
         }
         let mut removed = self.docs.remove(index);
+        removed.worker.take();
         removed.release_images(&mut self.released_images);
         if self.docs.is_empty() {
             self.active_doc = None;
         } else if let Some(active) = self.active_doc {
             if active == index {
                 self.active_doc = Some(index.min(self.docs.len() - 1));
+                self.thumbnail_scroll = UniformListScrollHandle::default();
             } else if active > index {
                 self.active_doc = Some(active - 1);
             }
@@ -238,6 +317,7 @@ impl PdfAppView {
         self.password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
+        self.open_active_doc();
         self.request_active_renders();
         cx.notify();
     }
@@ -255,6 +335,7 @@ impl PdfAppView {
                     for path in paths {
                         view.add_path(path);
                     }
+                    view.open_active_doc();
                     view.request_active_renders();
                     cx.notify();
                 });
@@ -275,9 +356,12 @@ impl PdfAppView {
                 };
                 let doc = &mut self.docs[index];
                 doc.state = DocState::Ready { sizes, encryption };
-                doc.current_page = 0;
                 if self.active_doc == Some(index) {
                     self.request_active_renders();
+                    if self.docs[index].current_page > 0 {
+                        self.thumbnail_scroll
+                            .scroll_to_item(self.docs[index].current_page, ScrollStrategy::Nearest);
+                    }
                 }
                 cx.notify();
             }
@@ -333,19 +417,17 @@ impl PdfAppView {
                     }
                     return;
                 };
-                let Some(image) = image else {
-                    return;
-                };
                 match kind {
                     RenderKind::Preview => {
+                        let Some(image) = image else {
+                            return;
+                        };
                         if let Some((_, _, old)) = doc.preview_image.replace((page, width, image)) {
                             self.released_images.push(old);
                         }
                     }
                     RenderKind::Thumbnail => {
-                        if let Some(old) = doc.thumbnails.insert(page, image) {
-                            self.released_images.push(old);
-                        }
+                        doc.store_thumbnail(page, image, &mut self.released_images);
                     }
                 }
                 cx.notify();
@@ -433,18 +515,7 @@ impl PdfAppView {
             None => true,
         };
         if needs_preview {
-            worker.request(RenderKind::Preview, page, preview_width);
-        }
-        let thumb_limit = page_count.min(MAX_INITIAL_THUMBS);
-        for p in 0..thumb_limit {
-            if !doc.requested_thumbs.contains_key(&p) {
-                doc.requested_thumbs.insert(p, ());
-                worker.request(RenderKind::Thumbnail, p, THUMB_RENDER_WIDTH);
-            }
-        }
-        if page >= thumb_limit && !doc.requested_thumbs.contains_key(&page) {
-            doc.requested_thumbs.insert(page, ());
-            worker.request(RenderKind::Thumbnail, page, THUMB_RENDER_WIDTH);
+            worker.request_preview(page, preview_width);
         }
     }
 
@@ -452,6 +523,8 @@ impl PdfAppView {
         if let Some(doc) = self.active_doc.and_then(|i| self.docs.get_mut(i)) {
             if let Some(count) = doc.page_count() {
                 doc.current_page = page.min(count.saturating_sub(1));
+                self.thumbnail_scroll
+                    .scroll_to_item(doc.current_page, ScrollStrategy::Nearest);
                 self.request_active_renders();
                 cx.notify();
             }
@@ -489,15 +562,9 @@ impl PdfAppView {
         let secret = self.password_entry.submit();
         let doc = &mut self.docs[index];
         doc.release_images(&mut self.released_images);
-        let worker_pw = SecretString::from(secret.expose_secret());
         doc.password = Some(secret);
-        doc.state = DocState::Opening;
-        doc.worker = Some(DocWorker::spawn(
-            doc.id,
-            doc.path.clone(),
-            Some(worker_pw),
-            self.doc_tx.clone(),
-        ));
+        doc.state = DocState::Idle;
+        self.open_active_doc();
         cx.notify();
     }
 
@@ -732,6 +799,7 @@ impl PdfAppView {
             for (ix, doc) in self.docs.iter().enumerate() {
                 let selected = self.active_doc == Some(ix);
                 let badge = match &doc.state {
+                    DocState::Idle => String::new(),
                     DocState::Opening => "…".to_string(),
                     DocState::Ready { sizes, .. } => format!("{}p", sizes.len()),
                     DocState::Locked { .. } => "Locked".to_string(),
@@ -786,75 +854,23 @@ impl PdfAppView {
             }
         }
 
-        let mut thumbs_col = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(10.))
-            .pb(px(12.));
-        if let Some(doc) = self.active_doc.and_then(|i| self.docs.get(i)) {
-            if let DocState::Ready { sizes, .. } = &doc.state {
-                for (page_ix, page_size) in sizes.iter().enumerate() {
-                    let selected = doc.current_page == page_ix;
-                    let ratio = if page_size.width > 0.0 {
-                        page_size.height / page_size.width
-                    } else {
-                        1.3
-                    };
-                    let thumb_h = (THUMB_LOGICAL_WIDTH * ratio).clamp(70.0, 220.0);
-                    let thumb_box = if let Some(image) = doc.thumbnails.get(&page_ix) {
-                        img(ImageSource::Render(image.clone()))
-                            .w(px(THUMB_LOGICAL_WIDTH))
-                            .h(px(thumb_h))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w(px(THUMB_LOGICAL_WIDTH))
-                            .h(px(thumb_h))
-                            .bg(rgb(0xf0f3f7))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(rgb(0x57606a))
-                            .child(format!("Page {}", page_ix + 1))
-                            .into_any_element()
-                    };
-                    thumbs_col = thumbs_col.child(
-                        div()
-                            .id(("thumb", page_ix))
-                            .p(px(6.))
-                            .rounded(px(6.))
-                            .bg(if selected {
-                                rgb(0xe8f0fe)
-                            } else {
-                                rgb(0xffffff)
-                            })
-                            .border_1()
-                            .border_color(if selected {
-                                rgb(0x2563eb)
-                            } else {
-                                rgb(0xd0d7de)
-                            })
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.))
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.select_page(page_ix, cx)),
-                            )
-                            .child(thumb_box)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x1f2328))
-                                    .child(format!("Page {}", page_ix + 1)),
-                            ),
-                    );
-                }
-            }
-        }
+        let pages = self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .and_then(OpenDoc::page_count)
+            .unwrap_or(0);
+        let thumbs = uniform_list(
+            (
+                "thumbnails-list",
+                self.active_doc
+                    .and_then(|i| self.docs.get(i))
+                    .map_or(0, |doc| doc.id.0),
+            ),
+            pages,
+            cx.processor(|this, range: Range<usize>, _, cx| this.thumbnail_rows(range, cx)),
+        )
+        .track_scroll(&self.thumbnail_scroll)
+        .size_full();
 
         div()
             .w(px(240.))
@@ -903,16 +919,77 @@ impl PdfAppView {
                             .text_color(rgb(0x57606a))
                             .child("Thumbnails"),
                     )
-                    .child(
-                        div()
-                            .id("thumbnails-list")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(thumbs_col),
-                    ),
+                    .child(div().flex_1().min_h_0().child(thumbs)),
             )
             .into_any_element()
+    }
+
+    fn thumbnail_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(doc) = self.active_doc.and_then(|index| self.docs.get(index)) else {
+            return Vec::new();
+        };
+        let DocState::Ready { sizes, .. } = &doc.state else {
+            return Vec::new();
+        };
+        if let Some(worker) = &doc.worker {
+            worker.request_thumbnails(
+                range
+                    .clone()
+                    .filter(|page| !doc.thumbnails.iter().any(|(cached, _)| cached == page)),
+                THUMB_RENDER_WIDTH,
+            );
+        }
+        range
+            .filter_map(|page| {
+                let size = sizes.get(page)?;
+                let ratio = if size.width > 0.0 {
+                    size.height / size.width
+                } else {
+                    1.3
+                };
+                let height = (THUMB_LOGICAL_WIDTH * ratio).clamp(70.0, 220.0);
+                let selected = doc.current_page == page;
+                let thumb = match doc.thumbnails.iter().find(|(cached, _)| *cached == page) {
+                    Some((_, Some(image))) => img(ImageSource::Render(image.clone()))
+                        .w(px(THUMB_LOGICAL_WIDTH))
+                        .h(px(height))
+                        .into_any_element(),
+                    _ => div()
+                        .w(px(THUMB_LOGICAL_WIDTH))
+                        .h(px(height))
+                        .bg(rgb(0xf0f3f7))
+                        .into_any_element(),
+                };
+                Some(
+                    div()
+                        .h(px(260.))
+                        .pb(px(8.))
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(("thumb", page))
+                                .p(px(6.))
+                                .rounded(px(6.))
+                                .bg(rgb(if selected { 0xe8f0fe } else { 0xffffff }))
+                                .border_1()
+                                .border_color(rgb(if selected { 0x2563eb } else { 0xd0d7de }))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.select_page(page, cx)),
+                                )
+                                .child(thumb)
+                                .child(div().text_xs().child(format!("Page {}", page + 1))),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     fn render_password_prompt(
@@ -1080,7 +1157,7 @@ impl PdfAppView {
                 )
                 .into_any_element(),
             Some(doc) => match &doc.state {
-                DocState::Opening => div()
+                DocState::Idle | DocState::Opening => div()
                     .text_sm()
                     .text_color(rgb(0x57606a))
                     .child(format!("Opening {}…", doc.display_name))
@@ -1705,5 +1782,34 @@ impl Render for PdfAppView {
                     .child(self.render_preview_pane(window, cx))
                     .child(self.render_tool_panel(cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_cache_bounds_bitmaps_and_releases_evictions_to_atlas() {
+        let mut doc = OpenDoc {
+            id: DocId(0),
+            path: "test.pdf".into(),
+            display_name: "test.pdf".into(),
+            state: DocState::Opening,
+            password: None,
+            worker: None,
+            current_page: 0,
+            preview_image: None,
+            thumbnails: Default::default(),
+        };
+        let mut released = Vec::new();
+        for page in 0..MAX_CACHED_THUMBS + 10 {
+            let image = Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )]));
+            doc.store_thumbnail(page, Some(image), &mut released);
+        }
+        assert_eq!(doc.thumbnails.len(), MAX_CACHED_THUMBS);
+        assert_eq!(released.len(), 10);
     }
 }

@@ -20,8 +20,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 okilum-pdf = { path = "../okilum-pdf" }
 secrecy = "0.10"
 serde_json.workspace = true
+tempfile = "3"
 zeroize = "1.9"
 
 [dev-dependencies]
-okilum-pdf = { path = "../okilum-pdf", features = ["test-support"] }
-tempfile = "3"
+okilum-pdf = { path = "../okilum-pdf", features = ["fixture-matrix"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+okilum-safe-write = { path = "../okilum-safe-write" }

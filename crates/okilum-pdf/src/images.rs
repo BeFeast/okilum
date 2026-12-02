@@ -102,6 +102,8 @@ pub struct ExtractedImages {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractError {
+    /// The caller requested cancellation before extraction completed.
+    Cancelled,
     /// The document forbids copying content and no owner password was given.
     CopyNotAllowed,
     /// The PDFium engine is unavailable.
@@ -129,9 +131,20 @@ impl PdfDocument {
     /// Extract every image of the document, one engine job per page so
     /// viewer renders can interleave.
     pub fn extract_images(&self) -> Result<ExtractedImages, ExtractError> {
+        self.extract_images_until(|| false)
+    }
+
+    /// Extract images while checking cancellation between page scans.
+    pub fn extract_images_until(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ExtractedImages, ExtractError> {
         let mut out = ExtractedImages::default();
         let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
         for page in 0..self.sizes.len() {
+            if cancelled() {
+                return Err(ExtractError::Cancelled);
+            }
             let id = self.id;
             let found = with_engine(move |engine| match engine.allow_copy(id) {
                 None => Err(ExtractError::Engine),
@@ -179,6 +192,9 @@ impl PdfDocument {
                     pages: vec![page],
                 });
             }
+        }
+        if cancelled() {
+            return Err(ExtractError::Cancelled);
         }
         Ok(out)
     }
