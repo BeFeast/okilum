@@ -1,5 +1,7 @@
 open: Sample.pdf
 appearance: light
+rig:
+  persistent_pointer: true
 sidebar_state:
   left_mode: tree
   now_enabled: false
@@ -21,6 +23,7 @@ steps:
     region: [0, 80, 300, 550]
     text: Sample images
   - id: extracted-image-file
-    click: [21, 138]
+    click: [15, 138]
+    hover: [760, 450]
     region: [0, 112, 280, 190]
     text: page-1-image-1.png
