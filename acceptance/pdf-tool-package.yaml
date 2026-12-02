@@ -1,0 +1,13 @@
+# Run with --binary pointing to usr/bin/okilum-pdf in an extracted AppImage
+# or package root, so verify.py does not stage a development copy of PDFium.
+app: okilum-pdf
+open: [Plain.pdf]
+generate:
+  - {path: Plain.pdf, kind: pdf, variant: plain}
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: packaged-pdfium-renders-page
+    text_order:
+      - Plain.pdf
+      - Output

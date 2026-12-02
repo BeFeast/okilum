@@ -490,6 +490,22 @@ def create_vault_text(vault, spec):
         stream.write(spec['source'])
 
 
+def check_file_text(root, expected):
+    checked = []
+    for pattern, source in expected.items():
+        path = Path(pattern)
+        require(not path.is_absolute() and '..' not in path.parts,
+                f'File pattern must stay inside the fixture: {pattern}')
+        matches = [target for target in root.glob(pattern) if target.is_file()]
+        require(len(matches) == 1, f'Expected one fixture file matching: {pattern}')
+        target = matches[0]
+        require(target.resolve().is_relative_to(root), f'File leaves the fixture: {pattern}')
+        require(target.read_bytes() == source.encode('utf-8'),
+                f'File differs from the expected UTF-8 bytes: {target.relative_to(root)}')
+        checked.append(str(target.relative_to(root)))
+    return sorted(checked)
+
+
 def remove_vault_file(vault, relative):
     target = vault / relative
     require(target.resolve().is_relative_to(vault), f'Path must stay inside the vault: {relative}')
@@ -987,6 +1003,11 @@ def run(args, scenario, output, result):
                                                      if p.is_file())
                                     check[key][pattern] = matches
                                     require(len(matches) == count, check)
+                        if 'vault_text' in step:
+                            check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'trash_text' in step:
+                            trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
+                            check['trash_text'] = check_file_text(trash, step['trash_text'])
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])

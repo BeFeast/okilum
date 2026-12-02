@@ -279,7 +279,17 @@ impl Reader {
         now: u64,
         agent_files: bool,
     ) -> Vec<Entry> {
-        let folder = match self.nav_scope() {
+        self.nav_entries_in_scope(menu, now, agent_files, self.nav_scope())
+    }
+
+    pub(super) fn nav_entries_in_scope(
+        &self,
+        menu: Menu,
+        now: u64,
+        agent_files: bool,
+        scope: Option<Scope>,
+    ) -> Vec<Entry> {
+        let folder = match scope {
             Some(Scope::Project) => self.project_folder().unwrap_or_default(),
             _ => String::new(),
         };
@@ -465,7 +475,7 @@ impl Reader {
         // Each control is built in its own frame (#2825).
         row = row.child(self.render_title_menu_button(
             Menu::Recent,
-            "Recent",
+            "Recent files",
             brand::READER_CLOCK_ICON,
             compact,
             cx,

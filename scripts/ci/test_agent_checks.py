@@ -153,10 +153,10 @@ def release_shape(command, verb):
 
 
 def appimage_release_shape():
-    lines = [line for line in (ROOT / "scripts/appimage/build.sh").read_text().splitlines()
-             if line.startswith("cargo build ")]
+    lines = [line.strip() for line in (ROOT / "scripts/appimage/build.sh").read_text().splitlines()
+             if line.lstrip().startswith("cargo build ") and "okilum-shell" in line.split()]
     assert len(lines) == 1, lines
-    # The beta build: release profile, no acceptance-harness features.
+    # The Reader beta build: release profile, no acceptance-harness features.
     command = lines[0].replace('"$cargo_profile"', "release").replace('"${build_features[@]}"', "")
     return release_shape(command, "build")
 
