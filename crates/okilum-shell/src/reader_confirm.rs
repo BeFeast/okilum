@@ -22,11 +22,22 @@ pub(super) fn confirm(
     body: Body,
     confirm_label: &'static str,
 ) -> async_channel::Receiver<bool> {
+    choose(window, cx, title, body, &[(confirm_label, true)], false)
+}
+
+pub(super) fn choose<T: Copy + 'static>(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    body: Body,
+    actions: &[(&'static str, T)],
+    cancelled: T,
+) -> async_channel::Receiver<T> {
+    let actions = actions.to_vec();
     let (send, receive) = async_channel::bounded(1);
     window.open_dialog(cx, move |dialog, _, _| {
         let no = send.clone();
         let close = send.clone();
-        let footer_yes = send.clone();
         let footer_no = send.clone();
         dialog
             .title(title)
@@ -61,11 +72,11 @@ pub(super) fn confirm(
             // Enter reaches this handler; answer nothing and keep the dialog open.
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, _, _| {
-                let _ = no.try_send(false);
+                let _ = no.try_send(cancelled);
                 true
             })
             .on_close(move |_, _, _| {
-                let _ = close.try_send(false);
+                let _ = close.try_send(cancelled);
             })
             .footer(
                 h_flex()
@@ -77,20 +88,21 @@ pub(super) fn confirm(
                             .ghost()
                             .label("Cancel")
                             .on_click(move |_, window, cx| {
-                                let _ = footer_no.try_send(false);
+                                let _ = footer_no.try_send(cancelled);
                                 window.close_dialog(cx);
                             }),
                     )
-                    .child(
-                        Button::new("confirm-action")
+                    .children(actions.iter().enumerate().map(|(index, &(label, answer))| {
+                        let send = send.clone();
+                        Button::new(("confirm-action", index))
                             .debug_selector(|| "confirm-action".into())
-                            .primary()
-                            .label(confirm_label)
+                            .when(index + 1 == actions.len(), |button| button.primary())
+                            .label(label)
                             .on_click(move |_, window, cx| {
-                                let _ = footer_yes.try_send(true);
+                                let _ = send.try_send(answer);
                                 window.close_dialog(cx);
-                            }),
-                    ),
+                            })
+                    })),
             )
     });
     receive

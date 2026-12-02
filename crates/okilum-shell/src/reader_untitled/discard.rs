@@ -17,20 +17,20 @@ pub(crate) struct TestTrashDir(pub(crate) PathBuf);
 #[cfg(test)]
 impl Global for TestTrashDir {}
 
-pub(super) fn pending(file: &Path, cx: &App) -> bool {
+pub(crate) fn pending(file: &Path, cx: &App) -> bool {
     cx.try_global::<PendingDiscards>()
         .is_some_and(|pending| pending.0.contains(file))
 }
 
 #[derive(Debug)]
-struct Target {
+pub(super) struct Target {
     session: PathBuf,
-    file: PathBuf,
+    pub(super) file: PathBuf,
     meta: Meta,
 }
 
 impl Target {
-    fn verify(session: &Path, file: &Path) -> anyhow::Result<Self> {
+    pub(super) fn verify(session: &Path, file: &Path) -> anyhow::Result<Self> {
         let canonical_session = session.canonicalize()?;
         let parent = drafts_directory(&canonical_session);
         let folder = file.parent().context("Missing draft folder")?;
@@ -64,7 +64,7 @@ impl Target {
         })
     }
 
-    fn folder(&self) -> &Path {
+    pub(super) fn folder(&self) -> &Path {
         self.file.parent().expect("verified draft")
     }
 
@@ -86,6 +86,12 @@ impl Target {
         ))
     }
 
+    pub(super) fn verify_unchanged(&self) -> anyhow::Result<()> {
+        let current = Self::verify(&self.session, &self.file)?;
+        ensure!(current.meta == self.meta, "The draft changed identity");
+        Ok(())
+    }
+
     fn move_to_trash(&self) -> anyhow::Result<Option<reader_trash_fs::Trashed>> {
         self.move_with(reader_trash_fs::move_to_trash)
     }
@@ -95,8 +101,7 @@ impl Target {
         &self,
         move_folder: impl FnOnce(&Path, &Path) -> anyhow::Result<T>,
     ) -> anyhow::Result<Option<T>> {
-        let current = Self::verify(&self.session, &self.file)?;
-        ensure!(current.meta == self.meta, "The draft changed identity");
+        self.verify_unchanged()?;
         let state = recovery_directory(&self.session);
         match real_directory(&state) {
             Ok(real) => ensure!(real, "Invalid editor recovery folder"),
@@ -119,8 +124,7 @@ impl Target {
         let Some(_claim) = FileEditor::claim_idle_for_removal(&self.file, &state)? else {
             return Ok(None);
         };
-        let current = Self::verify(&self.session, &self.file)?;
-        ensure!(current.meta == self.meta, "The draft changed identity");
+        self.verify_unchanged()?;
         let root = drafts_directory(&self.session);
         let relative = self.folder().strip_prefix(&root)?;
         move_folder(&root, relative).map(Some)
@@ -145,7 +149,14 @@ pub(crate) fn confirm_from_start_screen(
     window: &mut Window,
     cx: &mut App,
 ) {
-    confirm_draft(session, file, None, None, window, cx);
+    confirm_draft(session, file, None, None, false, window, cx);
+}
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Cancel,
+    Save,
+    Discard,
 }
 
 fn confirm_draft(
@@ -153,6 +164,7 @@ fn confirm_draft(
     file: PathBuf,
     live_label: Option<String>,
     reader: Option<WeakEntity<Reader>>,
+    offer_save: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -178,24 +190,49 @@ fn confirm_draft(
             if let Some(reader) = &reader {
                 let _ = reader.update(cx, |this, cx| this.close_recent_gallery(window, cx));
             }
-            let answer = reader_confirm::confirm(
+            let answer = reader_confirm::choose(
                 window,
                 cx,
-                "Discard this draft?",
+                if offer_save {
+                    "Close this draft?"
+                } else {
+                    "Discard this draft?"
+                },
                 reader_confirm::Body {
                     intro: vec![name, format!("Draft age · {age}")],
                     items: Vec::new(),
-                    outro: vec!["The draft and its attachments will be moved to Trash.".into()],
+                    outro: vec![if offer_save {
+                        "Discard moves the draft and its attachments to Trash.".into()
+                    } else {
+                        "The draft and its attachments will be moved to Trash.".into()
+                    }],
                 },
-                "Discard",
+                if offer_save {
+                    &[("Save", Choice::Save), ("Discard", Choice::Discard)]
+                } else {
+                    &[("Discard", Choice::Discard)]
+                },
+                Choice::Cancel,
             );
             Some((target, answer))
         });
         if let Ok(Some((target, answer))) = answer {
-            if answer.recv().await == Ok(true) {
-                let _ = handle.update(cx, |_, window, cx| {
-                    discard_verified(target, reader.as_ref(), window, cx)
-                });
+            match answer.recv().await {
+                Ok(Choice::Discard) => {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        discard_verified(target, reader.as_ref(), window, cx)
+                    });
+                }
+                Ok(Choice::Save) => {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if let Some(reader) = reader {
+                            let _ = reader.update(cx, |reader, cx| {
+                                reader.save_listed_scratch(target, window, cx);
+                            });
+                        }
+                    });
+                }
+                Ok(Choice::Cancel) | Err(_) => {}
             }
         }
     })
@@ -209,6 +246,11 @@ fn discard_verified(
     cx: &mut App,
 ) {
     if pending(&target.file, cx) {
+        return;
+    }
+
+    if let Err(error) = target.verify_unchanged() {
+        reader_toast::error(format!("Cannot discard draft: {error:#}"), window, cx);
         return;
     }
 
@@ -303,6 +345,25 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_scratch_action(file, false, window, cx);
+    }
+
+    pub(crate) fn confirm_close_scratch(
+        &mut self,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_scratch_action(file, true, window, cx);
+    }
+
+    fn confirm_scratch_action(
+        &mut self,
+        file: PathBuf,
+        offer_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session_directory.clone() else {
             return;
         };
@@ -316,6 +377,7 @@ impl Reader {
             file,
             live_label,
             Some(cx.entity().downgrade()),
+            offer_save,
             window,
             cx,
         );
@@ -377,6 +439,7 @@ fn update_draft_windows(file: &Path, discarded: bool, cx: &mut App) {
                     reader.leave_discarded_draft(file, window, cx);
                 }
                 reader.refresh_recent_drafts(discarded.then_some(file), cx);
+                reader.refresh_open_drafts(discarded.then_some(file), cx);
             });
         });
     }

@@ -71,6 +71,7 @@ pub(super) enum Content {
 pub(super) struct Listed {
     pub file: PathBuf,
     pub label: String,
+    pub default_label: String,
     pub modified: u64,
 }
 
@@ -353,10 +354,21 @@ pub(super) fn first_text_line(text: &str) -> Option<&str> {
 }
 
 pub(super) fn label(text: &str) -> Option<String> {
-    let line = first_text_line(text)?;
-    let mut label: String = line.chars().take(60).collect();
-    if line.chars().count() > 60 {
+    text.lines().find_map(|line| label_from_line(line.chars()))
+}
+
+pub(super) fn label_from_line(line: impl Iterator<Item = char>) -> Option<String> {
+    let mut characters = line
+        .skip_while(|&c| c == '#')
+        .skip_while(|c| c.is_whitespace());
+    let mut label: String = characters.by_ref().take(60).collect();
+    if label.is_empty() {
+        return None;
+    }
+    if characters.any(|c| !c.is_whitespace()) {
         label.push('…');
+    } else {
+        label.truncate(label.trim_end().len());
     }
     Some(label)
 }
@@ -411,8 +423,10 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
                 Content::Text(text) => text,
                 Content::Unknown => String::new(),
             };
+            let default_label = default_label(&folder);
             Some(Listed {
-                label: label(&text).unwrap_or_else(|| default_label(&folder)),
+                label: label(&text).unwrap_or_else(|| default_label.clone()),
+                default_label,
                 modified,
                 file,
             })
@@ -1048,6 +1062,9 @@ impl Reader {
             let created = created.await;
             let _ = this.update_in_own_window(cx, |this, window, cx| match created {
                 Ok((file, session)) => {
+                    this.load_open_drafts(cx);
+                    let source = cx.entity_id();
+                    cx.defer(move |cx| reader_open_drafts::refresh_scratch_windows(source, cx));
                     if in_place {
                         this.close_recent_gallery(window, cx);
                         this.start_loading(
@@ -1134,11 +1151,113 @@ impl Reader {
         reader_open::root_open_elsewhere(folder, cx.entity_id(), cx)
     }
 
+    fn save_listed_scratch(
+        &mut self,
+        target: discard::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_directory.clone() else {
+            return;
+        };
+        let folder = target.folder();
+        if target.verify_unchanged().is_err() || !switchable(&session, folder, cx) {
+            reader_toast::error("This draft is no longer available.", window, cx);
+            return;
+        }
+        if self.current_draft().as_deref() == Some(folder) {
+            self.save_open_draft_as(Some(target), window, cx);
+            return;
+        }
+        let own = cx.entity_id();
+        if let Some(owner) = reader_open::readers(cx)
+            .into_iter()
+            .find(|reader| reader.entity_id() != own && reader.read(cx).vault_root == folder)
+        {
+            let handle = owner.read(cx).reader_window;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    owner.update(cx, |reader, cx| {
+                        if reader.current_draft().as_deref() == Some(target.folder())
+                            && target.verify_unchanged().is_ok()
+                            && !discard::pending(&target.file, cx)
+                        {
+                            window.activate_window();
+                            reader.save_open_draft_as(Some(target), window, cx);
+                        } else {
+                            reader_toast::error("Open this draft before saving it.", window, cx);
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        let contents = match content(&session, folder) {
+            Content::Text(text) => text,
+            Content::Unknown => {
+                reader_toast::error(
+                    "The draft couldn’t be read completely. It is kept.",
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let picker = prompt_draft_destination(folder, &contents, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = picker.await else {
+                return;
+            };
+            let path = markdown_destination(path);
+            let allowed = this.update_in_own_window(cx, |this, window, cx| {
+                if discard::pending(&target.file, cx)
+                    || this.current_draft().as_deref() == Some(target.folder())
+                    || this.draft_open_elsewhere(target.folder(), cx)
+                {
+                    reader_toast::error(
+                        "The draft is busy. Open it to save its latest text.",
+                        window,
+                        cx,
+                    );
+                    return false;
+                }
+                true
+            });
+            if !matches!(allowed, Ok(true)) {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { save_closed_draft(&session, &target, &path) })
+                .await;
+            let _ = this.update_in_own_window(cx, |this, window, cx| match result {
+                Ok((name, retired)) => {
+                    report_draft_saved(&name, retired, window, cx);
+                    this.load_open_drafts(cx);
+                    let source = cx.entity_id();
+                    cx.defer(move |cx| reader_open_drafts::refresh_scratch_windows(source, cx));
+                }
+                Err(error) => show_draft_save_error(error, window, cx),
+            });
+        })
+        .detach();
+    }
+
     /// Save on an untitled draft: choose its name and folder (proposed: the
     /// folder it was created from), write it and its attachments there
     /// without overwriting anything, show the saved file in this window and
     /// retire the draft once nothing in it is newer than what was saved.
     pub(super) fn save_draft_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_open_draft_as(None, window, cx);
+    }
+
+    fn save_open_draft_as(
+        &mut self,
+        target: Option<discard::Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(folder), Some(session)) = (self.current_draft(), self.session_directory.clone())
         else {
             return;
@@ -1166,33 +1285,22 @@ impl Reader {
                 }
             },
         };
-        let directory = origin(&folder)
-            .or_else(|| {
-                home().map(|home| {
-                    let documents = home.join("Documents");
-                    if documents.is_dir() {
-                        documents
-                    } else {
-                        home
-                    }
-                })
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        let name = suggested_name(&contents, &default_label(&folder));
         let root = self.vault_root.clone();
         // Without an editor, the disk as Save found it is what this window knows.
         let disk_before = std::fs::read_to_string(folder.join(FILE)).unwrap_or_default();
-        let picker = cx.prompt_for_new_path(&directory, Some(&name));
+        let picker = prompt_draft_destination(&folder, &contents, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = picker.await else {
+            let Some(path) = picker.await else {
                 return;
             };
-            if path.extension().is_none() {
-                path.set_extension("md");
-            }
+            let path = markdown_destination(path);
             let _ = this.update_in_own_window(cx, |this, window, cx| {
                 // The picker can outlive the draft on screen.
-                if this.vault_root != root || this.current_draft().is_none() {
+                if this.vault_root != root
+                    || this.current_draft().is_none()
+                    || !switchable(&session, &folder, cx)
+                    || target.as_ref().is_some_and(|target| target.verify_unchanged().is_err())
+                {
                     return;
                 }
                 if this.draft_open_elsewhere(&folder, cx) {
@@ -1209,21 +1317,10 @@ impl Reader {
                 let draft_text = this.source_text(cx).unwrap_or(contents);
                 // What this window last knew on disk, before Save changes it.
                 let expected = this.source_disk_base().unwrap_or(disk_before);
-                let fail = |error: anyhow::Error, window: &mut Window, cx: &mut Context<Reader>| {
-                    diagnostic_error!("Could not save the untitled draft: {error:#}");
-                    reader_toast::error(
-                        "The file couldn’t be saved there. Choose a new filename; existing files are never overwritten. The draft is kept.",
-                        window,
-                        cx,
-                    );
-                };
                 let Some(found) = attachments(&folder) else {
-                    fail(anyhow::anyhow!("draft attachments unreadable"), window, cx);
+                    show_draft_save_error(anyhow::anyhow!("draft attachments unreadable"), window, cx);
                     return;
                 };
-                if path.exists() {
-                    return fail(anyhow::anyhow!("destination exists"), window, cx);
-                }
                 // Attachments go to a fresh folder beside the note under their
                 // own names; links Okilum resolves to them are rewritten, and
                 // every one is resolved again from the note's new place.
@@ -1280,7 +1377,8 @@ impl Reader {
                 }
                 // The editor lock is released once its last journal write is
                 // done; retire only then, and only if nothing changed.
-                cx.spawn(async move |_, cx| {
+                let source = cx.entity_id();
+                cx.spawn(async move |this, cx| {
                     for _ in 0..50 {
                         let (at_session, at_folder, text, found) =
                             (session.clone(), folder.clone(), draft_text.clone(), found.clone());
@@ -1295,6 +1393,8 @@ impl Reader {
                                         history, &folder,
                                     );
                                 }
+                                let _ = this.update(cx, |this, cx| this.load_open_drafts(cx));
+                                cx.update(|cx| reader_open_drafts::refresh_scratch_windows(source, cx));
                                 return;
                             }
                             Ok(false) => {
@@ -1316,6 +1416,91 @@ impl Reader {
         })
         .detach();
     }
+}
+
+fn prompt_draft_destination(
+    folder: &Path,
+    contents: &str,
+    cx: &mut App,
+) -> impl std::future::Future<Output = Option<PathBuf>> {
+    let directory = origin(folder)
+        .or_else(|| {
+            home().map(|home| {
+                let documents = home.join("Documents");
+                if documents.is_dir() {
+                    documents
+                } else {
+                    home
+                }
+            })
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let name = suggested_name(contents, &default_label(folder));
+    let picker = cx.prompt_for_new_path(&directory, Some(&name));
+    async move { picker.await.ok()?.ok()? }
+}
+
+fn markdown_destination(mut path: PathBuf) -> PathBuf {
+    if path.extension().is_none() {
+        path.set_extension("md");
+    }
+    path
+}
+
+fn save_closed_draft(
+    session: &Path,
+    target: &discard::Target,
+    destination: &Path,
+) -> anyhow::Result<(String, bool)> {
+    use okilum_core::file_editor::{FileEditor, Save};
+
+    // Acquire the normal editor lock and adopt its latest recovery. The save
+    // picker may have been open while another editor modified this draft.
+    target.verify_unchanged()?;
+    let folder = target.folder();
+    let mut editor = FileEditor::open(&target.file, &recovery_directory(session))?;
+    target.verify_unchanged()?;
+    anyhow::ensure!(!retired(session, folder), "The draft was already saved");
+    let text = editor.text().to_owned();
+    let found =
+        attachments(folder).ok_or_else(|| anyhow::anyhow!("Unreadable draft attachments"))?;
+    save_draft(folder, destination, &found, &text)
+        .map_err(|Refused(reason)| anyhow::anyhow!(reason))?;
+
+    // A conflict may have another version on disk. Keep the scratch in that
+    // case, even though the chosen destination now has the recovery text.
+    let saved = matches!(editor.save(), Ok(Save::Saved));
+    drop(editor);
+    let retired = saved && retire(session, folder, &text, &found).unwrap_or(false);
+    if retired {
+        let _ = reader_history::ReadingHistory::forget_root(session, folder);
+    }
+    let name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    Ok((name.into_owned(), retired))
+}
+
+fn report_draft_saved(name: &str, retired: bool, window: &mut Window, cx: &mut App) {
+    if retired {
+        reader_toast::transient(format!("Saved as «{name}»"), window, cx);
+    } else {
+        reader_toast::error(
+            format!("Saved as «{name}». The original draft is kept."),
+            window,
+            cx,
+        );
+    }
+}
+
+fn show_draft_save_error(error: anyhow::Error, window: &mut Window, cx: &mut App) {
+    diagnostic_error!("Could not save the untitled draft: {error:#}");
+    reader_toast::error(
+        format!("Couldn’t save this file. The draft is kept. {error}"),
+        window,
+        cx,
+    );
 }
 
 #[cfg(test)]
@@ -1362,6 +1547,43 @@ mod tests {
         assert!(folder.exists(), "the window may still show it for a while");
         collect(&session, reader_sidebar::now() + SAVED_LIFETIME + 60);
         assert!(!folder.exists(), "a retired draft folder is removed later");
+    }
+
+    #[test]
+    fn sidebar_save_uses_closed_draft_recovery_and_respects_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().canonicalize().unwrap();
+        let file = create(&session, None).unwrap();
+        let folder = file.parent().unwrap();
+        let target = discard::Target::verify(&session, &file).unwrap();
+        let destination = session.join("Plan.md");
+        std::fs::write(&destination, "Existing note").unwrap();
+        {
+            let mut editor = FileEditor::open(&file, &recovery_directory(&session)).unwrap();
+            editor.set_text("Recovered text".into()).unwrap();
+        }
+
+        assert!(save_closed_draft(&session, &target, &destination).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "Existing note"
+        );
+        assert_eq!(
+            content(&session, folder),
+            Content::Text("Recovered text".into())
+        );
+        assert!(!retired(&session, folder));
+
+        let saved_copy = session.join("Recovered.md");
+        assert_eq!(
+            save_closed_draft(&session, &target, &saved_copy).unwrap(),
+            ("Recovered.md".into(), true)
+        );
+        assert_eq!(
+            std::fs::read_to_string(saved_copy).unwrap(),
+            "Recovered text"
+        );
+        assert!(retired(&session, folder));
     }
 
     #[test]
