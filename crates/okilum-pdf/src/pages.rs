@@ -29,7 +29,7 @@
 //! engine jobs of at most [`IMPORT_CHUNK_PAGES`] pages, so viewer renders can
 //! interleave on the single PDFium thread.
 
-use crate::doc::{raw_doc_has_signatures, OpenError, PdfDocument};
+use crate::doc::{inspect_signatures, OpenError, PdfDocument, SignatureStatus};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
     ink_pixels, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
@@ -213,8 +213,7 @@ pub struct Dropped {
     /// A source had an AcroForm or XFA form. Its widgets keep their
     /// appearance on the page but are no longer fillable fields.
     pub form: bool,
-    /// PDFium enumerated a signature in a source. The new document drops
-    /// source signatures, including ones PDFium does not enumerate.
+    /// The new document drops digital signatures from a source.
     pub signatures: bool,
     /// A source had embedded files.
     pub attachments: bool,
@@ -603,7 +602,11 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
-    let document = open_document(index, bytes.clone())?;
+    let signatures = inspect_signatures(&bytes, None).map_err(|error| PageOpError::Open {
+        source: index,
+        error,
+    })? != SignatureStatus::Unsigned;
+    let document = open_document(index, bytes)?;
     let probe_id = probe.id();
     let (structure, oc_properties) = with_engine(move |engine| {
         let api = engine.bindings();
@@ -620,7 +623,6 @@ fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
         }
         names.finish();
         let meta = |tag: &str| unsafe { api.FPDF_GetMetaText(handle, tag, null_mut(), 0) > 2 };
-        let signatures = raw_doc_has_signatures(api, handle, &bytes, None);
         let structure = unsafe {
             Dropped {
                 outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),

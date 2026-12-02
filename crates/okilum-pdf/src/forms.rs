@@ -10,7 +10,7 @@
 //! File writes go exclusively through the S2 safe output writer
 //! ([`crate::output::write_output`]) using create-only [`OutputTarget::NextTo`].
 
-use crate::doc::{raw_doc_has_signatures, OpenError};
+use crate::doc::{inspect_signatures, OpenError, SignatureStatus};
 use crate::engine::with_engine;
 use crate::output::{write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput};
 use crate::save::{save_as_copy, FPDF_INCREMENTAL};
@@ -168,7 +168,7 @@ impl std::fmt::Display for FormError {
             }
             Self::PermissionDenied => f.write_str("PDF permissions forbid modifying forms"),
             Self::SignedDocument => f.write_str(
-                "PDF contains digital signatures that would be invalidated by a non-incremental rewrite",
+                "The requested changes would invalidate a PDF signature or certification",
             ),
             Self::EmptyFillRequest => {
                 f.write_str("form fill request has no field values and flattening is disabled")
@@ -1146,8 +1146,11 @@ fn fill_form_with_page_count(
             !values.is_empty(),
             options.flatten,
         )?;
-        let signed = raw_doc_has_signatures(doc.api, doc.handle, bytes, password);
-        if signed && options.flatten && !options.allow_invalidate_signatures {
+        let signature_status = inspect_signatures(bytes, password)?;
+        let signed = signature_status != SignatureStatus::Unsigned;
+        if signature_status == SignatureStatus::ReadOnlyCertification
+            || (signed && options.flatten && !options.allow_invalidate_signatures)
+        {
             return Err(FormError::SignedDocument);
         }
         {
@@ -1189,7 +1192,8 @@ fn fill_form_with_page_count(
 /// - Reads back every modified field in memory before flattening or saving,
 ///   returning [`FormError::ValueMismatch`] if PDFium truncated or altered a
 ///   value (for example, due to `/MaxLen` or comb fields).
-/// - On signed PDFs, filling without flattening saves incrementally to preserve
+/// - Read-only DocMDP certification refuses changes with [`FormError::SignedDocument`].
+/// - On other signed PDFs, filling without flattening saves incrementally to preserve
 ///   the signed byte range; flattening returns [`FormError::SignedDocument`]
 ///   unless [`FormFillOptions::allow_invalidate_signatures`] is `true`.
 pub fn fill_form(

@@ -2,8 +2,9 @@
 
 use crate::engine::{close_later, with_engine};
 use crate::render::PageSize;
-use pdfium_render::prelude::{PdfiumLibraryBindings, FPDF_DOCUMENT};
+use lopdf::{Dictionary, Document, Object};
 use secrecy::{ExposeSecret, SecretString};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenError {
@@ -76,95 +77,165 @@ impl Drop for PdfDocument {
     }
 }
 
-/// Detect whether `bytes` contains digital signatures using both PDFium's
-/// signature enumeration and a structural `lopdf` scan.
-///
-/// Checks:
-/// - `FPDF_GetSignatureCount(handle) > 0`
-/// - Catalog `/Perms` dictionary (e.g. `/DocMDP`, `/UR`, `/UR3` certification
-///   or usage-rights signatures)
-/// - Any dictionary with `/Type /Sig` or `/Type /DocTimeStamp`, or a signature
-///   value dictionary carrying both `/ByteRange` and `/Contents`.
-///
-/// Shared core signal for S3 (page operations), S3b (in-place replace),
-/// S5 (form filling/flattening), and S8 (pre-flight warning before
-/// non-incremental operations).
+/// Detect digital signatures and catalog permissions in the PDF structure.
+/// An empty signature field is unsigned. Returns an error if the PDF cannot
+/// be opened or its signature status cannot be determined.
 pub fn has_signatures(bytes: &[u8], password: Option<&SecretString>) -> Result<bool, OpenError> {
     with_engine(|engine| {
-        struct CloseGuard<'a> {
-            handle: FPDF_DOCUMENT,
-            api: &'a dyn PdfiumLibraryBindings,
-        }
-        impl Drop for CloseGuard<'_> {
-            fn drop(&mut self) {
-                unsafe { self.api.FPDF_CloseDocument(self.handle) };
-            }
-        }
         let (handle, _) = engine.load_raw_document(bytes, password)?;
-        let guard = CloseGuard {
-            handle,
-            api: engine.bindings(),
-        };
-        Ok(raw_doc_has_signatures(
-            guard.api,
-            guard.handle,
-            bytes,
-            password,
-        ))
-    })?
+        unsafe { engine.bindings().FPDF_CloseDocument(handle) };
+        Ok::<(), OpenError>(())
+    })??;
+    Ok(inspect_signatures(bytes, password)? != SignatureStatus::Unsigned)
 }
 
-/// Shared signature check when a live `FPDF_DOCUMENT` handle is already open on
-/// the engine thread.
-pub(crate) fn raw_doc_has_signatures(
-    api: &dyn PdfiumLibraryBindings,
-    handle: FPDF_DOCUMENT,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignatureStatus {
+    Unsigned,
+    Signed,
+    ReadOnlyCertification,
+}
+
+pub(crate) fn inspect_signatures(
     bytes: &[u8],
     password: Option<&SecretString>,
-) -> bool {
-    if unsafe { api.FPDF_GetSignatureCount(handle) } > 0 {
-        return true;
+) -> Result<SignatureStatus, OpenError> {
+    let options = password
+        .map(|pw| lopdf::LoadOptions::with_password(pw.expose_secret()))
+        .unwrap_or_default();
+    let doc = Document::load_mem_with_options(bytes, options).map_err(|_| OpenError::Unreadable)?;
+    if doc.is_encrypted() {
+        return Err(OpenError::Unreadable);
     }
-    lopdf_has_signatures(bytes, password)
+    structural_signatures(&doc).map_err(|_| OpenError::Unreadable)
 }
 
-fn lopdf_has_signatures(bytes: &[u8], password: Option<&SecretString>) -> bool {
-    let loaded = match password {
-        Some(pw) => lopdf::Document::load_mem_with_options(
-            bytes,
-            lopdf::LoadOptions::with_password(pw.expose_secret()),
-        )
-        .or_else(|_| lopdf::Document::load_mem(bytes)),
-        None => lopdf::Document::load_mem(bytes),
-    };
-    let Ok(doc) = loaded else {
-        return false;
-    };
-    if let Ok(catalog) = doc.catalog() {
-        if let Ok(perms_obj) = catalog.get(b"Perms") {
-            if let Ok((_, resolved)) = doc.dereference(perms_obj) {
-                if resolved.as_dict().is_ok_and(|dict| !dict.is_empty()) {
-                    return true;
-                }
+fn structural_signatures(doc: &Document) -> lopdf::Result<SignatureStatus> {
+    let catalog = doc.catalog()?;
+    if catalog.has(b"Perms") {
+        let perms = catalog.get_deref(b"Perms", doc)?.as_dict()?;
+        if perms.has(b"DocMDP") {
+            let certification = perms.get_deref(b"DocMDP", doc)?.as_dict()?;
+            if forbids_changes(doc, certification)? {
+                return Ok(SignatureStatus::ReadOnlyCertification);
+            }
+        }
+        if !perms.is_empty() {
+            return Ok(SignatureStatus::Signed);
+        }
+    }
+    // PDFium counts /FT /Sig fields even if they have no signature value.
+    if signed_form_field(doc, catalog)?
+        || doc.objects.values().any(|object| {
+            object
+                .as_dict()
+                .is_ok_and(|dict| is_signature_dictionary(doc, dict))
+        })
+    {
+        return Ok(SignatureStatus::Signed);
+    }
+    Ok(SignatureStatus::Unsigned)
+}
+
+fn forbids_changes(doc: &Document, certification: &Dictionary) -> lopdf::Result<bool> {
+    if !certification.has(b"Reference") {
+        return Ok(false);
+    }
+    for reference in certification.get_deref(b"Reference", doc)?.as_array()? {
+        let entry = doc.dereference(reference)?.1.as_dict()?;
+        if entry.get_deref(b"TransformMethod", doc)?.as_name()? == b"DocMDP" {
+            let params = entry.get_deref(b"TransformParams", doc)?.as_dict()?;
+            if params.has(b"P") && params.get_deref(b"P", doc)?.as_i64()? == 1 {
+                return Ok(true);
             }
         }
     }
-    doc.objects.values().any(|obj| {
-        let Ok(dict) = obj.as_dict() else {
-            return false;
-        };
-        if let Ok(ty) = dict.get(b"Type").and_then(lopdf::Object::as_name) {
-            if ty == b"Sig" || ty == b"DocTimeStamp" {
-                return true;
-            }
+    Ok(false)
+}
+
+fn signed_form_field(doc: &Document, catalog: &Dictionary) -> lopdf::Result<bool> {
+    if !catalog.has(b"AcroForm") {
+        return Ok(false);
+    }
+    let form = catalog.get_deref(b"AcroForm", doc)?.as_dict()?;
+    if !form.has(b"Fields") {
+        return Ok(false);
+    }
+    let roots = form.get_deref(b"Fields", doc)?.as_array()?;
+    let mut pending: Vec<_> = roots.iter().map(|field| (field, false)).collect();
+    let mut visited = HashSet::new();
+    while let Some((field, inherits_sig)) = pending.pop() {
+        let (id, resolved) = doc.dereference(field)?;
+        if id.is_some_and(|id| !visited.insert((id, inherits_sig))) {
+            continue;
         }
-        dict.get(b"ByteRange")
-            .and_then(|o| doc.dereference(o).map(|(_, r)| r))
-            .and_then(lopdf::Object::as_array)
+        let dict = resolved.as_dict()?;
+        let is_sig = if dict.has(b"FT") {
+            dict.get_deref(b"FT", doc)?.as_name()? == b"Sig"
+        } else {
+            inherits_sig
+        };
+        if is_sig && dict.has(b"V") && dict.get_deref(b"V", doc)?.as_dict().is_ok() {
+            return Ok(true);
+        }
+        if dict.has(b"Kids") {
+            pending.extend(
+                dict.get_deref(b"Kids", doc)?
+                    .as_array()?
+                    .iter()
+                    .map(|kid| (kid, is_sig)),
+            );
+        }
+    }
+    Ok(false)
+}
+
+fn is_signature_dictionary(doc: &Document, dict: &Dictionary) -> bool {
+    dict.get_deref(b"Type", doc)
+        .and_then(Object::as_name)
+        .is_ok_and(|name| name == b"DocTimeStamp")
+        || (dict
+            .get_deref(b"ByteRange", doc)
+            .and_then(Object::as_array)
             .is_ok()
             && dict
-                .get(b"Contents")
-                .and_then(|o| doc.dereference(o).map(|(_, r)| r))
-                .is_ok_and(|o| matches!(o, lopdf::Object::String(..)))
-    })
+                .get_deref(b"Contents", doc)
+                .is_ok_and(|obj| matches!(obj, Object::String(..))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    #[test]
+    fn structural_parse_failure_is_unreadable() {
+        assert_eq!(
+            inspect_signatures(b"not a PDF", None),
+            Err(OpenError::Unreadable)
+        );
+    }
+
+    #[test]
+    fn nested_signature_field_can_inherit_its_type() {
+        let mut doc =
+            Document::load_mem(&crate::fixture::pdf(&[(200., 200., [1., 0., 0.])])).unwrap();
+        let signature = doc.add_object(dictionary! { "Name" => Object::string_literal("Signer") });
+        let field = doc.add_object(dictionary! { "V" => signature });
+        let root = doc.add_object(dictionary! {
+            "FT" => Object::Name(b"Sig".to_vec()),
+            "Kids" => vec![Object::Reference(field)],
+        });
+        doc.catalog_mut().unwrap().set(
+            "AcroForm",
+            dictionary! {
+                "Fields" => vec![Object::Reference(root)],
+            },
+        );
+
+        assert_eq!(
+            structural_signatures(&doc).unwrap(),
+            SignatureStatus::Signed
+        );
+    }
 }

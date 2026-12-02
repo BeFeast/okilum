@@ -620,7 +620,7 @@ fn round_trip_toggle_and_formless_pdf_behave_cleanly() {
 }
 
 /// Build a signed PDF that also has a fillable AcroForm text field `note`.
-fn signed_form_fixture() -> Vec<u8> {
+fn signed_form_fixture(doc_mdp: Option<u8>) -> Vec<u8> {
     const PLACEHOLDER: &str = "[0 0000000000 0000000000 0000000000]";
     const SIG_HEX_LEN: usize = 2 * 1024;
     let mut w = Writer::new();
@@ -628,9 +628,15 @@ fn signed_form_fixture() -> Vec<u8> {
     let pages = w.reserve();
     let page = w.reserve();
     let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let reference = doc_mdp.map_or_else(String::new, |permission| {
+        format!(
+            "/Reference [<< /Type /SigRef /TransformMethod /DocMDP \
+             /TransformParams << /Type /TransformParams /P {permission} /V /1.2 >> >>]"
+        )
+    });
     let signature = w.add(format!(
         "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached \
-         /M (D:20261201000000Z) /ByteRange {PLACEHOLDER} /Contents <{}> >>",
+         /M (D:20261201000000Z) /ByteRange {PLACEHOLDER} /Contents <{}> {reference} >>",
         "0".repeat(SIG_HEX_LEN)
     ));
     let sig_field = w.add(format!(
@@ -658,9 +664,14 @@ fn signed_form_fixture() -> Vec<u8> {
         "<< /Fields [{sig_field} 0 R {text_field} 0 R] /DA (/Helv 10 Tf 0 g) \
          /DR << /Font << /Helv {helv} 0 R >> >> /SigFlags 3 >>"
     ));
+    let perms = if doc_mdp.is_some() {
+        format!("/Perms << /DocMDP {signature} 0 R >>")
+    } else {
+        String::new()
+    };
     w.set(
         catalog,
-        format!("<< /Type /Catalog /Pages {pages} 0 R /AcroForm {acroform} 0 R >>"),
+        format!("<< /Type /Catalog /Pages {pages} 0 R /AcroForm {acroform} 0 R {perms} >>"),
     );
     let mut out = w.finish(catalog);
     let find = |haystack: &[u8], needle: &[u8]| {
@@ -848,6 +859,47 @@ fn encrypted_form_fixture(
 }
 
 #[test]
+fn empty_signature_field_does_not_block_flattening() {
+    let mut doc = Document::load_mem(&signed_form_fixture(None)).unwrap();
+    let field = doc
+        .objects
+        .values_mut()
+        .filter_map(|obj| obj.as_dict_mut().ok())
+        .find(|dict| {
+            dict.get(b"FT")
+                .and_then(Object::as_name)
+                .is_ok_and(|name| name == b"Sig")
+        })
+        .unwrap();
+    let signature_id = field.remove(b"V").unwrap().as_reference().unwrap();
+    field.set("T", Object::string_literal("SignHere"));
+    doc.objects.remove(&signature_id).unwrap();
+    let mut original = Vec::new();
+    doc.save_to(&mut original).unwrap();
+
+    let flattened = flatten_form(&original, None).unwrap();
+    assert_eq!(lopdf_page_widget_count(&flattened), 0);
+    assert!(!has_signatures(&original, None).unwrap());
+}
+
+#[test]
+fn read_only_certification_refuses_fill_before_publishing() {
+    let original = signed_form_fixture(Some(1));
+    let values = BTreeMap::from([("note".into(), FormValue::Text("Updated".into()))]);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("certified-form.pdf");
+    std::fs::write(&src, &original).unwrap();
+
+    assert!(has_signatures(&original, None).unwrap());
+    assert!(matches!(
+        fill_form_to_file(&src, None, &values, FormFillOptions::default(), None),
+        Err(FormWriteError::Form(FormError::SignedDocument))
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+}
+
+#[test]
 fn signed_pdf_detection_and_form_handling() {
     // Shared core signal detects standard signed PDF, signed form PDF, and
     // /Perms-only signed PDF, and returns false on unsigned PDFs.
@@ -868,7 +920,7 @@ fn signed_pdf_detection_and_form_handling() {
     assert!(rotated.dropped.signatures);
 
     // Signed PDF with a fillable form field.
-    let original = signed_form_fixture();
+    let original = signed_form_fixture(None);
     assert!(has_signatures(&original, None).unwrap());
 
     let dir = tempfile::tempdir().unwrap();
