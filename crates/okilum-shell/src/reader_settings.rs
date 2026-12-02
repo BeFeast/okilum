@@ -370,7 +370,11 @@ fn draft_archive_controls(cx: &App) -> impl IntoElement {
                             reader_ui_state::set_draft_archive_days(Some(days - 1), cx);
                         }),
                 )
-                .child(format!("{days} days"))
+                .child(if days == 1 {
+                    String::from("1 day")
+                } else {
+                    format!("{days} days")
+                })
                 .child(
                     Button::new("draft-archive-more-days")
                         .small()

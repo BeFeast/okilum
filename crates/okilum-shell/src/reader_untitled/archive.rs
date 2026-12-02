@@ -287,8 +287,14 @@ fn refresh(cx: &mut App) {
 
 fn open_paths(cx: &App) -> HashSet<PathBuf> {
     let windows = cx.windows();
+    // A single-file window has a Reader before its load registers it.
+    // The registry also covers Readers embedded in other views.
+    let window_readers = windows.iter().filter_map(|window| {
+        let root = window.downcast::<Root>()?;
+        root.read(cx).ok()?.view().clone().downcast::<Reader>().ok()
+    });
     let mut paths = HashSet::new();
-    for reader in reader_open::readers(cx) {
+    for reader in reader_open::readers(cx).into_iter().chain(window_readers) {
         let reader = reader.read(cx);
         if !windows.contains(&reader.reader_window) {
             continue;
@@ -309,6 +315,37 @@ fn open_paths(cx: &App) -> HashSet<PathBuf> {
         }
     }
     paths
+}
+
+fn archive_candidates(
+    session: &Path,
+    candidates: &[PathBuf],
+    startup: &[PathBuf],
+    now: u64,
+    days: u32,
+    cx: &mut App,
+) {
+    let mut open = open_paths(cx);
+    open.extend(startup.iter().cloned());
+    open.extend(reader_open::opening_draft_paths(cx));
+    let open: HashSet<_> = open
+        .into_iter()
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .collect();
+    let mut moved = false;
+    for file in candidates {
+        let folder = file.parent().expect("draft folder");
+        if open.iter().any(|path| path.starts_with(folder)) || discard::pending(file, cx) {
+            continue;
+        }
+        match archive_one(session, file, now, days) {
+            Ok(archived) => moved |= archived,
+            Err(error) => diagnostic_error!("Cannot archive draft: {error:#}"),
+        }
+    }
+    if moved {
+        refresh(cx);
+    }
 }
 
 pub(crate) fn install(opts: &Opts, cx: &mut App) {
@@ -388,29 +425,7 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
                         if reader_ui_state::draft_archive_days(cx) != Some(days) {
                             return;
                         }
-                        let mut open = open_paths(cx);
-                        open.extend(startup.iter().cloned());
-                        open.extend(reader_open::opening_draft_paths(cx));
-                        let open: HashSet<_> = open
-                            .into_iter()
-                            .map(|path| path.canonicalize().unwrap_or(path))
-                            .collect();
-                        let mut moved = false;
-                        for file in candidates {
-                            let folder = file.parent().expect("draft folder");
-                            if open.iter().any(|path| path.starts_with(folder))
-                                || discard::pending(&file, cx)
-                            {
-                                continue;
-                            }
-                            match archive_one(&session, &file, now, days) {
-                                Ok(archived) => moved |= archived,
-                                Err(error) => diagnostic_error!("Cannot archive draft: {error:#}"),
-                            }
-                        }
-                        if moved {
-                            refresh(cx);
-                        }
+                        archive_candidates(&session, &candidates, &startup, now, days, cx);
                     });
                 }
             }
@@ -440,6 +455,64 @@ mod tests {
         session
             .join(ARCHIVE)
             .join(draft.strip_prefix(drafts_directory(session)).unwrap())
+    }
+
+    #[gpui::test]
+    fn archive_skips_a_loading_single_file_draft(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().canonicalize().unwrap().join("state");
+        let file = create(&session, None).unwrap();
+        fs::write(&file, "Keep this draft").unwrap();
+        age(&file, 31);
+        let candidates = [file.clone()];
+        let now = reader_sidebar::now();
+
+        cx.update(|cx| {
+            crate::test_init(cx);
+            cx.set_reduce_motion(true);
+            let opts = reader_open::resolve_sync(
+                Opts {
+                    open_path: Some(file.clone()),
+                    single_file: true,
+                    session_directory: Some(session.clone()),
+                    index_dir: Some(temp.path().join("index")),
+                    ..Opts::default()
+                },
+                Some(session.clone()),
+            )
+            .unwrap();
+            let window = reader_open::open_reader_window(opts, None, None, None, cx).unwrap();
+            let root = window.downcast::<Root>().unwrap();
+            let reader = root
+                .read(cx)
+                .unwrap()
+                .view()
+                .clone()
+                .downcast::<Reader>()
+                .unwrap();
+            let state = reader.read(cx);
+            assert!(state.single_file && state.loading.as_ref().is_some_and(|load| load.active));
+            assert!(reader_open::readers(cx).is_empty());
+            assert!(reader_open::opening_draft_paths(cx).next().is_none());
+
+            // Run before yielding to preparation, just after path resolution
+            // handed the draft to an unregistered native window.
+            archive_candidates(&session, &candidates, &[], now, 30, cx);
+            assert!(file.is_file(), "the opening window still needs the draft");
+            assert!(!archived(&session, &file).exists());
+            root.update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+
+        cx.update(|cx| {
+            assert!(cx.windows().is_empty());
+            archive_candidates(&session, &candidates, &[], now, 30, cx);
+            assert!(!file.exists());
+            assert_eq!(
+                fs::read(archived(&session, &file)).unwrap(),
+                b"Keep this draft"
+            );
+        });
     }
 
     #[test]
