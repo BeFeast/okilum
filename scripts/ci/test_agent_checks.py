@@ -963,6 +963,59 @@ class HelperFlowTests(unittest.TestCase):
         self.assertCountEqual(seen, names)
         self.assertEqual(sum(threads), 4)
 
+    def test_workspace_doctests_run_in_dedicated_doc_partition_without_exact(self):
+        doctest_name = 'crates/okilum-pdf/src/pages.rs - pages::PageOpOutput::write (line 290)'
+        for shared in (False, True):
+            for fail_doc in (False, True):
+                with self.subTest(shared=shared, fail_doc=fail_doc):
+                    inventory_text = (
+                        'Running unittests src/lib.rs (target/debug/deps/okilum_core-abcdef)\n'
+                        'ordinary::case0: test\nordinary::case2: test\n'
+                    )
+                    if shared:
+                        inventory_text += (
+                            'Running unittests src/lib.rs (target/debug/deps/okilum_appimage-fedcba)\n'
+                            'tests::appimage: test\n'
+                        )
+                    else:
+                        inventory_text += (
+                            'reader_log::case: test\n'
+                            'platform::reveal::tests::case: test\n'
+                        )
+                    inventory_text += (
+                        'Doc-tests okilum_pdf\n'
+                        f'{doctest_name}: test\n'
+                    )
+                    inventory = subprocess.CompletedProcess([], 0, stdout=inventory_text, stderr='')
+                    calls = []
+                    lock = threading.Lock()
+
+                    def execute(name, arguments, expected, *, command=None, limit=1320):
+                        with lock:
+                            calls.append((name, arguments, expected, command, limit))
+                        if name != 'doctests':
+                            self.assertNotIn(doctest_name, arguments)
+                        return not (name == 'doctests' and fail_doc)
+
+                    with patch.object(workspace.subprocess, 'run', return_value=inventory), \
+                            patch.object(workspace, 'run', side_effect=execute), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(workspace.main(shared=shared), int(fail_doc))
+                    doc_calls = [c for c in calls if c[0] == 'doctests']
+                    self.assertEqual(len(doc_calls), 1)
+                    _, arguments, expected, command, limit = doc_calls[0]
+                    self.assertEqual(expected, 1)
+                    self.assertNotIn('--exact', arguments)
+                    self.assertEqual(arguments[:2], ['--nocapture', '--test-threads=1'])
+                    self.assertEqual(command[-2:], ['--doc', '--'])
+                    self.assertEqual(limit, 3600 if shared else 1320)
+                    if shared:
+                        self.assertEqual(arguments[2:], ['--skip', 'platform::', '--skip', 'reader_log'])
+                        self.assertEqual(command[:-2], ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast'])
+                    else:
+                        self.assertEqual(arguments[2:], [])
+                        self.assertEqual(command[:-2], workspace.COMMAND[:-1])
+
     @staticmethod
     def fake_linux_suite_root(directory):
         """Copy the real Linux suite list beside recording stubs; returns (root, scripts, fake)."""

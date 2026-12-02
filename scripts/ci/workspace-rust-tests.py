@@ -75,17 +75,23 @@ def main(*, shared=False):
         print(inventory.stdout, end="")
         return 1
     names = []
+    doc_tests = []
     serial_names = set()
     appimage = False
+    doctest = False
     for raw in inventory.stdout.splitlines():
         line = ANSI.sub("", raw).strip()
         if line.startswith(("Running unittests ", "Running tests/", "Doc-tests ")):
             appimage = bool(re.search(r'/okilum_appimage-[0-9a-f]+\)', line))
+            doctest = line.startswith("Doc-tests ")
         elif line.endswith(": test"):
             name = line[:-6]
-            names.append(name)
-            if appimage:
-                serial_names.add(name)
+            if doctest:
+                doc_tests.append(name)
+            else:
+                names.append(name)
+                if appimage:
+                    serial_names.add(name)
     assert names, "workspace test inventory must not be empty"
     # Cargo's inventory has already resolved any target/profile overrides.
     # Stage once per profile, then let every shard use the same library.
@@ -122,6 +128,7 @@ def main(*, shared=False):
     # partition too; every occurrence still runs once with the same packages.
     serial = sum(name in serial_names for name in names)
     assert not any(LOG in name or REVEAL in name for name in serial_names)
+    assert not any(LOG in name or REVEAL in name for name in doc_tests)
     ordinary = len(names) - logs - reveals - serial - frames - first_content
     assert ordinary > 0, "ordinary inventory must fire"
     if shared:
@@ -148,7 +155,7 @@ def main(*, shared=False):
             ("logs", [LOG, "--nocapture", "--test-threads=1"], logs),
             ("reveal", [REVEAL, "--nocapture", "--test-threads=1"], reveals),
         ]
-    print(f"WORKSPACE_CENSUS total={len(names)} ordinary={ordinary} logs={logs} reveal={reveals} serial={serial} native_frames={frames} first_content={first_content}",
+    print(f"WORKSPACE_CENSUS total={len(names) + len(doc_tests)} ordinary={ordinary} logs={logs} reveal={reveals} serial={serial} doctests={len(doc_tests)} native_frames={frames} first_content={first_content}",
           flush=True)
     # Separate processes retain separate Log pools. Hosted keeps four ordinary
     # threads; the existing heavy resource class can run eight. Overlap serial
@@ -158,6 +165,15 @@ def main(*, shared=False):
     execute = (lambda part: run(*part, command=command, limit=3600)) if shared else (lambda part: run(*part))
     with ThreadPoolExecutor(max_workers=len(concurrent)) as pool:
         results = list(pool.map(execute, concurrent))
+    if doc_tests:
+        # rustdoc splits each --test-args value on whitespace, so --exact
+        # cannot match doctest names ("path - item (line N)"). Run all
+        # selected doctests once through cargo test --doc with the same
+        # packages and skips.
+        doc_command = [*command[:-1], "--doc", "--"]
+        results.append(run("doctests", ["--nocapture", "--test-threads=1", *skips],
+                           len(doc_tests), command=doc_command,
+                           limit=3600 if shared else 1320))
     if first_content:
         # Keep the actual first-text/parser-ordering control outside unrelated
         # concurrent fixture work. Its original 1000 ms assertion stays intact.
