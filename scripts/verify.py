@@ -324,6 +324,12 @@ def write_fixtures(vault, specs):
                 f'Fixture path must stay inside the vault: {spec["path"]}')
         target.parent.mkdir(parents=True, exist_ok=True)
         kind = spec['kind']
+        if kind == 'symlink':
+            destination = vault / spec['target']
+            require(destination.resolve().is_relative_to(vault.resolve()) and destination.is_file(),
+                    f'Fixture symlink must point to an existing file inside the vault: {spec}')
+            target.symlink_to(os.path.relpath(destination, target.parent))
+            continue
         if kind == 'text':
             target.write_text(spec['text'], encoding='utf-8')
             continue
@@ -685,6 +691,19 @@ def run(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
+        slow_metadata_env = {}
+        if 'slow_metadata' in scenario:
+            require(app == 'okilum-pdf', 'Slow metadata fixture requires the PDF app')
+            target = (vault / scenario['slow_metadata']).resolve()
+            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+            library = root / 'slow-metadata.so'
+            command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
+                    '-o', str(library), '-ldl')
+            slow_metadata_env = {
+                'LD_PRELOAD': str(library),
+                'OKILUM_VERIFY_SLOW_METADATA': str(target),
+                'OKILUM_VERIFY_SLOW_METADATA_MARKER': str(vault / '.verify-slow-metadata-started'),
+            }
         for spec in scenario.get('generate_numbered', ()):
             write_fixtures(vault, ({'kind': 'text', 'path': path, 'text': spec['text'].format(i=i)}
                                    for i, path in enumerate(numbered_paths(spec))))
@@ -757,7 +776,8 @@ def run(args, scenario, output, result):
                         if note is not None:
                             paths = [note] if isinstance(note, str) else list(note)
                             argv.extend(str(vault / p) for p in paths)
-                        return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
+                        return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
+                                                stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore:
                         argv.extend(['--vault', str(vault)])
@@ -908,6 +928,15 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
+                        if 'vault_files' in step:
+                            check['vault_files'] = {}
+                            for pattern, count in step['vault_files'].items():
+                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = sorted(str(p.relative_to(vault)) for p in vault.glob(pattern)
+                                                 if p.is_file())
+                                check['vault_files'][pattern] = matches
+                                require(len(matches) == count, check)
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
@@ -947,6 +976,9 @@ def run(args, scenario, output, result):
                                             and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
+            if slow_metadata_env:
+                marker = Path(slow_metadata_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
+                result['slow_metadata_observed'] = marker.is_file()
             if proc is not None:
                 if not result.get('passed'):
                     try:

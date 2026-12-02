@@ -6,13 +6,15 @@
 use crate::doc_worker::{DocEvent, DocId, DocWorker, RenderKind};
 use crate::jobs::{JobEvent, JobId, JobQueue};
 use crate::password::PasswordEntry;
-use crate::tools::{OutputMode, ToolAvailability, ToolError, ToolId, ToolInput, ToolOutcome};
+use crate::tools::{
+    OutputMode, ToolAvailability, ToolError, ToolId, ToolInput, ToolOutcome, ToolSelection,
+};
 use crate::APP_NAME;
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, uniform_list, AnyElement, Bounds, Context,
     ElementInputHandler, EntityInputHandler, FocusHandle, ImageSource, KeyDownEvent,
     PathPromptOptions, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Subscription,
-    UTF16Selection, UniformListScrollHandle, Window,
+    Task, UTF16Selection, UniformListScrollHandle, Window,
 };
 use okilum_pdf::{
     copy_image, EncryptionInfo, ExtractedImages, OpenError, PageSize, PublishedOutput, SecretString,
@@ -120,6 +122,12 @@ enum LastResult {
     Error(String),
 }
 
+struct OutputPreview {
+    key: (PathBuf, ToolId, OutputMode),
+    line: Option<String>,
+    _task: Task<()>,
+}
+
 pub struct PdfAppView {
     docs: Vec<OpenDoc>,
     active_doc: Option<usize>,
@@ -135,8 +143,8 @@ pub struct PdfAppView {
     password_focus: FocusHandle,
     focus_password: bool,
 
-    selected_tool: ToolId,
-    output_mode: OutputMode,
+    tool_selection: ToolSelection,
+    output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
     active_job: Option<ActiveJob>,
     last_result: Option<LastResult>,
@@ -194,8 +202,8 @@ impl PdfAppView {
             password_entry: PasswordEntry::default(),
             password_focus: cx.focus_handle(),
             focus_password: false,
-            selected_tool: ToolId::ExtractImages,
-            output_mode: OutputMode::NextToOriginal,
+            tool_selection: ToolSelection::default(),
+            output_preview: None,
             job_queue,
             active_job: None,
             last_result: None,
@@ -267,6 +275,7 @@ impl PdfAppView {
 
     fn activate_doc(&mut self, index: usize) {
         if self.active_doc != Some(index) {
+            self.tool_selection.set_mode(OutputMode::NextToOriginal);
             if let Some(previous) = self.active_doc.and_then(|i| self.docs.get_mut(i)) {
                 previous.worker.take();
                 previous.release_images(&mut self.released_images);
@@ -318,6 +327,7 @@ impl PdfAppView {
         self.last_result = None;
         self.clipboard_notice = None;
         self.open_active_doc();
+        self.tool_selection.set_mode(OutputMode::NextToOriginal);
         self.request_active_renders();
         cx.notify();
     }
@@ -465,6 +475,8 @@ impl PdfAppView {
                 if self.active_job.as_ref().is_some_and(|j| j.id == id) {
                     self.active_job = None;
                 }
+                // A publication may have claimed the previewed filename.
+                self.output_preview = None;
                 self.last_result = Some(match result {
                     Ok(ToolOutcome::ImagesExtracted {
                         folder,
@@ -578,22 +590,24 @@ impl PdfAppView {
             .and_then(|d| d.password.as_ref())
             .map(|pw| SecretString::from(pw.expose_secret()));
         let all_paths = self.docs.iter().map(|d| d.path.clone()).collect();
+        let tool = self.tool_selection.tool();
+        let output_mode = self.tool_selection.take_mode();
         self.last_result = None;
         self.clipboard_notice = None;
         let id = self.job_queue.submit(ToolInput {
-            tool: self.selected_tool,
+            tool,
             source_path,
             all_paths,
             password,
-            output_mode: self.output_mode,
+            output_mode,
             write_images_to_folder: true,
         });
         self.active_job = Some(ActiveJob {
             id,
-            tool: self.selected_tool,
+            tool,
             done: 0,
             total: 1,
-            message: format!("Queued {}…", self.selected_tool.title()),
+            message: format!("Queued {}…", tool.title()),
             cancelling: false,
         });
         cx.notify();
@@ -1233,14 +1247,50 @@ impl PdfAppView {
             .into_any_element()
     }
 
+    fn refresh_output_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_doc.and_then(|i| self.docs.get(i)) else {
+            self.output_preview = None;
+            return;
+        };
+        let tool = self.tool_selection.tool();
+        let mode = self.tool_selection.mode();
+        if self.output_preview.as_ref().is_some_and(|preview| {
+            preview.key.0 == doc.path && preview.key.1 == tool && preview.key.2 == mode
+        }) {
+            return;
+        }
+        let key = (doc.path.clone(), tool, mode);
+        let source = doc.path.clone();
+        let lookup = cx.background_executor().spawn(async move {
+            tool.preview_output(&source, mode)
+                .unwrap_or_else(|message| message)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let line = lookup.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(preview) = &mut view.output_preview {
+                    preview.line = Some(line);
+                    cx.notify();
+                }
+            });
+        });
+        // Dropping the previous UI task discards stale results even if a
+        // filesystem call has already started on the background executor.
+        self.output_preview = Some(OutputPreview {
+            key,
+            line: None,
+            _task: task,
+        });
+    }
+
     fn render_tool_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let active_doc = self.active_doc.and_then(|i| self.docs.get(i));
-        let active_source = active_doc.map(|d| d.path.as_path());
-        let tool = self.selected_tool;
+        let tool = self.tool_selection.tool();
+        let mode = self.tool_selection.mode();
         let availability = tool.availability();
-        let output_line = match tool.preview_output(active_source, self.output_mode) {
-            Ok(line) => line,
-            Err(message) => message,
+        let output_line = match &self.output_preview {
+            Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
+            None => tool.preview_without_source(),
         };
         let can_run = matches!(availability, ToolAvailability::Ready)
             && self.active_job.is_none()
@@ -1268,8 +1318,7 @@ impl PdfAppView {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_tool = candidate;
-                        this.output_mode = OutputMode::NextToOriginal;
+                        this.tool_selection.select(candidate);
                         cx.notify();
                     }))
                     .child(candidate.short_label()),
@@ -1329,13 +1378,13 @@ impl PdfAppView {
                             .px(px(8.))
                             .py(px(4.))
                             .rounded(px(5.))
-                            .bg(if self.output_mode == OutputMode::NextToOriginal {
+                            .bg(if mode == OutputMode::NextToOriginal {
                                 rgb(0xe8f0fe)
                             } else {
                                 rgb(0xf8f9fb)
                             })
                             .border_1()
-                            .border_color(if self.output_mode == OutputMode::NextToOriginal {
+                            .border_color(if mode == OutputMode::NextToOriginal {
                                 rgb(0x2563eb)
                             } else {
                                 rgb(0xd0d7de)
@@ -1343,7 +1392,7 @@ impl PdfAppView {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.output_mode = OutputMode::NextToOriginal;
+                                this.tool_selection.set_mode(OutputMode::NextToOriginal);
                                 cx.notify();
                             }))
                             .child("New file"),
@@ -1354,13 +1403,13 @@ impl PdfAppView {
                             .px(px(8.))
                             .py(px(4.))
                             .rounded(px(5.))
-                            .bg(if self.output_mode == OutputMode::ReplaceOriginal {
+                            .bg(if mode == OutputMode::ReplaceOriginal {
                                 rgb(0xfff1e5)
                             } else {
                                 rgb(0xf8f9fb)
                             })
                             .border_1()
-                            .border_color(if self.output_mode == OutputMode::ReplaceOriginal {
+                            .border_color(if mode == OutputMode::ReplaceOriginal {
                                 rgb(0xd97706)
                             } else {
                                 rgb(0xd0d7de)
@@ -1368,7 +1417,7 @@ impl PdfAppView {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.output_mode = OutputMode::ReplaceOriginal;
+                                this.tool_selection.set_mode(OutputMode::ReplaceOriginal);
                                 cx.notify();
                             }))
                             .child("Replace original"),
@@ -1386,7 +1435,7 @@ impl PdfAppView {
                 .border_color(rgb(0xd0d7de))
                 .text_xs()
                 .text_color(rgb(0x1f2328))
-                .child(output_line),
+                .child(output_line.to_owned()),
         );
 
         if let ToolAvailability::PendingCore {
@@ -1405,7 +1454,7 @@ impl PdfAppView {
                     .text_xs()
                     .text_color(rgb(0x4d2d00))
                     .child(format!(
-                        "Core slice {slice} (#{issue}) not yet on main: {summary}."
+                        "{summary}. App integration pending ({slice}, #{issue})."
                     )),
             );
         }
@@ -1761,6 +1810,7 @@ impl EntityInputHandler for PdfAppView {
 
 impl Render for PdfAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_output_preview(cx);
         for image in self.released_images.drain(..) {
             let _ = window.drop_image(image);
         }

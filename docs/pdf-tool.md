@@ -177,6 +177,26 @@ Form XObjects (nested up to 32 levels) and inline images. It returns
 Writing to disk goes through the `ImageSink` trait (`ExtractedImages::write_to`,
 one call per distinct image). The S2 output writer implements it.
 
+In Okilum PDF, **Extract Images** creates `<opened name> (images)` beside
+the PDF path used to open the document. When that path is a symbolic link,
+images go beside the link and use the link's name. The output preview checks
+for available names in the background. The final rename reserves the name
+without replacing an existing file or directory and tries the next suffix
+when another writer claims the previewed name. If the filesystem cannot
+perform an exclusive directory rename, copy the PDF to a local folder and
+extract there.
+
+An extraction stages files in its own `.okilum-images-*` directory in the
+same parent. Cancelled and failed extractions clean up their own staging.
+A forced process kill or power loss can leave staging behind. Before cleaning
+up, close every Okilum PDF instance that can access the folder, including other
+machines using a shared folder. Inspect the individual hidden directory and
+delete it only if you recognize it as staging from the interrupted run. A
+completed `<name> (images)` folder is the published result. Run extraction
+again if you need the complete set. The app leaves existing hidden directories
+alone because a name, age, or local PID cannot establish who owns a directory
+or whether a job on another machine is still using it.
+
 `copy_image(&ExtractedImage)` decodes the image to RGBA
 (`clipboard_image`, unit-tested without a clipboard). It puts the image on
 the system clipboard through `arboard`, the crate Okilum already uses for
