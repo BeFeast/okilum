@@ -10,6 +10,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod archive;
 pub(super) mod discard;
 
 /// Below the session directory; never inside a vault or an index.
@@ -24,8 +25,6 @@ const SAVED: &str = "saved";
 const SAVED_LIFETIME: u64 = 600;
 /// Recent shows at most this many drafts.
 const LISTED: usize = 40;
-/// An empty draft nobody typed into is removed after a day.
-const EMPTY_DRAFT_LIFETIME: u64 = 86_400;
 /// A draft folder with more files than this is never classified, only kept.
 const MAX_ATTACHMENTS: usize = 512;
 
@@ -251,15 +250,8 @@ fn retired(session: &Path, folder: &Path) -> bool {
         && attachments(folder).as_ref() == Some(&manifest.attachments)
 }
 
-/// Nothing was ever put in the draft: no text, no recovery, no attachment.
-fn untouched(session: &Path, folder: &Path) -> bool {
-    content(session, folder) == Content::Text(String::new())
-        && attachments(folder).is_some_and(|found| found.is_empty())
-}
-
-/// Remove what can no longer hold anything unsaved: a draft retired for ten
-/// minutes, or one left untouched for a day. A live editor, recovery data,
-/// text, attachments or anything unreadable keeps the folder.
+/// Reclaim a Save staging copy only after its manifest proves its contents
+/// were explicitly saved elsewhere. Unsaved drafts use the recoverable archive.
 fn collect(session: &Path, now: u64) {
     let Ok(entries) = std::fs::read_dir(drafts_directory(session)) else {
         return;
@@ -283,11 +275,8 @@ fn collect(session: &Path, now: u64) {
                 .map(|t| now.saturating_sub(seconds(t)))
                 .ok()
         };
-        let expired = if folder.join(SAVED).exists() {
-            age(SAVED).is_some_and(|age| age > SAVED_LIFETIME) && retired(session, &folder)
-        } else {
-            age(FILE).is_some_and(|age| age > EMPTY_DRAFT_LIFETIME) && untouched(session, &folder)
-        };
+        let expired =
+            age(SAVED).is_some_and(|age| age > SAVED_LIFETIME) && retired(session, &folder);
         if expired {
             #[cfg(test)]
             BEFORE_REMOVAL.with(|hook| {
@@ -385,13 +374,11 @@ fn suggested_name(text: &str, fallback: &str) -> String {
     format!("{}.md", if stem.is_empty() { fallback } else { stem })
 }
 
-/// Openable drafts, newest first, bounded. Include fresh empty drafts,
-/// while omitting retired drafts and untouched drafts past their lifetime.
+/// Openable drafts, newest first, bounded. Omit drafts explicitly saved elsewhere.
 pub(super) fn list(session: &Path) -> Vec<Listed> {
     let Ok(entries) = std::fs::read_dir(drafts_directory(session)) else {
         return Vec::new();
     };
-    let now = reader_sidebar::now();
     let mut listed: Vec<Listed> = entries
         .flatten()
         .take(256)
@@ -400,11 +387,14 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
             let file = folder.join(FILE);
             let metadata = std::fs::symlink_metadata(&file).ok()?;
             let modified = metadata.modified().map(seconds).unwrap_or_default();
-            if !metadata.is_file()
-                || retired(session, &folder)
-                || (now.saturating_sub(modified) > EMPTY_DRAFT_LIFETIME
-                    && untouched(session, &folder))
-            {
+            let restored = std::fs::symlink_metadata(folder.join(archive::RESTORED))
+                .ok()
+                .filter(|meta| meta.is_file())
+                .and_then(|meta| meta.modified().ok())
+                .map(seconds)
+                .unwrap_or_default();
+            let modified = modified.max(restored);
+            if !metadata.is_file() || retired(session, &folder) {
                 return None;
             }
             let text = match content(session, &folder) {
@@ -1326,7 +1316,7 @@ mod tests {
 
     use okilum_core::file_editor::FileEditor;
 
-    const LATER: u64 = EMPTY_DRAFT_LIFETIME * 2;
+    const LATER: u64 = 172_800;
 
     #[test]
     fn draft_is_durable_listed_and_keeps_its_origin() {
@@ -1425,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn untouched_drafts_expire_but_typed_ones_stay() {
+    fn creating_a_draft_never_deletes_closed_unsaved_drafts() {
         let temp = tempfile::tempdir().unwrap();
         let session = temp.path().join("state");
         let empty = create(&session, None).unwrap();
@@ -1435,8 +1425,8 @@ mod tests {
         assert!(empty.exists(), "a fresh empty draft may still be on screen");
         collect(&session, reader_sidebar::now() + LATER);
         assert!(
-            !empty.exists(),
-            "an untouched draft is collected after a day"
+            empty.exists(),
+            "the saved-copy collector leaves empty unsaved drafts alone"
         );
         assert!(typed.exists(), "a draft with text is never collected");
     }

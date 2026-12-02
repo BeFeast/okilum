@@ -515,6 +515,20 @@ impl FileEditor {
     /// even when it is clean. Remove that redundant record with the lock held,
     /// leaving any distinct unacknowledged revision untouched.
     pub fn claim_idle_for_removal(path: &Path, state: &Path) -> Result<Option<EditorLock>> {
+        Self::claim_idle_for_relocation(path, state, false)
+    }
+
+    /// Claim an idle draft without consuming a pending journal, even when its
+    /// text already matches disk. Acknowledged records can be retired normally.
+    pub fn claim_idle_for_archive(path: &Path, state: &Path) -> Result<Option<EditorLock>> {
+        Self::claim_idle_for_relocation(path, state, true)
+    }
+
+    fn claim_idle_for_relocation(
+        path: &Path,
+        state: &Path,
+        skip_pending: bool,
+    ) -> Result<Option<EditorLock>> {
         anyhow::ensure!(path.canonicalize()? == path, "The draft path changed");
         let key = Self::resolved_journal_key(path);
         let Some(lock) = Self::claim_journal(&key, state)? else {
@@ -528,6 +542,9 @@ impl FileEditor {
         };
         anyhow::ensure!(metadata.is_file(), "Invalid editor recovery record");
         let draft: Draft = serde_json::from_slice(&fs::read(&journal)?)?;
+        if skip_pending && (draft.pending_input || draft.text != draft.base) {
+            return Ok(None);
+        }
         anyhow::ensure!(
             draft.path == path
                 && ((!draft.pending_input && draft.text == draft.base)
