@@ -763,8 +763,12 @@ pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
             );
             (identity, thread, directory.origin.clone(), web)
         };
+    // Without a desktop handler a thread link would go nowhere; the project's
+    // web page is the better fallback then.
+    let desktop = crate::project::desktop::handler_available(cx);
     match target {
-        (Some(identity), Some(thread), origin, _) => {
+        (Some(identity), Some(thread), origin, web) if desktop || web.is_none() => {
+            let _ = web;
             if let Err(error) =
                 crate::project::desktop::open_thread_at(&identity, &thread, origin.as_deref(), cx)
             {

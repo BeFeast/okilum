@@ -115,6 +115,24 @@ impl Actions {
         true
     }
 
+    /// Bring this dashboard Actions up to date with the thread's request
+    /// state; `render_dashboard` does the same before drawing its forms.
+    pub(crate) fn sync_dashboard(
+        &mut self,
+        connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Owner::Dashboard(target) = &self.owner else {
+            return false;
+        };
+        let state = target.projection.lock().unwrap().action_state();
+        let operable = target.client.can_operate();
+        self.set_enabled(connected && operable, cx);
+        self.set_state(state, window, cx);
+        self.enabled && self.state.ready && !self.busy
+    }
+
     pub(crate) fn has_display_requests(&self) -> bool {
         !self.display_requests.is_empty()
     }

@@ -55,6 +55,7 @@ impl Chat {
         let peer = directory
             .active_entry()
             .and_then(|entry| entry.peer.clone());
+        let local = peer.is_none();
         let mut chat = Self {
             linked_environment: peer.as_ref().map(|peer| peer.environment_id.clone()),
             identity: peer.or_else(|| directory.identity.clone()),
@@ -64,7 +65,11 @@ impl Chat {
             manager,
             feed: cx.new(|cx| {
                 let mut feed = Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx);
-                feed.set_standalone_client(directory.client.clone());
+                // Attachments of a linked machine's thread live in that
+                // machine's store; only local conversations fetch directly.
+                if local {
+                    feed.set_standalone_client(directory.client.clone());
+                }
                 feed
             }),
             on_back,
@@ -162,7 +167,10 @@ impl Chat {
             ));
         }
         let ready = !self.loading && self.error.is_none();
-        let requests = actions.read(cx).has_display_requests();
+        let (can_send, requests) = actions.update(cx, |actions, cx| {
+            let can_send = actions.sync_dashboard(ready, window, cx);
+            (can_send, actions.has_display_requests())
+        });
         Some(
             v_flex()
                 .px_3()
@@ -189,7 +197,7 @@ impl Chat {
                                 .small()
                                 .icon(IconName::ArrowUp)
                                 .tooltip("Send to manager")
-                                .disabled(!ready)
+                                .disabled(!can_send)
                                 .on_click(cx.listener(|chat, _, window, cx| {
                                     chat.send_composer(window, cx)
                                 })),

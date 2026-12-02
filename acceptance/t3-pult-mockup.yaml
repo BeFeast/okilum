@@ -136,6 +136,9 @@ t3_projects:
       thread: {id: manager, projectId: okilum, title: Okilum manager}
       runs: [{id: run, status: completed}]
       attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
       turnItems:
         - &said {id: said, runId: run, status: completed, threadId: manager, ordinal: 1, type: assistant_message, text: 'Landing #3392 after the CI shard. #3385 and #3387 merged, Linux 8120 is on your machine.'}
       visibleTurnItems:
@@ -178,3 +181,9 @@ steps:
     wait: 2
     text_order: [Dashboard, '#3386 first-Sync collisions', Fix the first-Sync collisions, Worked, Collisions fixed in PR 3387]
     text_absent: cargo test
+  - id: manager-composer-sends
+    click: [1070, 744]
+    type: Ship it after green Linux
+    keys_after_type: [Return]
+    wait: 2
+    t3_commands: 1
