@@ -1,8 +1,10 @@
 app: okilum-pdf
 rig:
   persistent_pointer: true
-open: [Plain.pdf, Locked.pdf]
+open: [Linked.pdf, Locked.pdf, Plain.pdf]
 generate:
+  - {path: source/Original.pdf, kind: pdf, variant: images}
+  - {path: Linked.pdf, kind: symlink, target: source/Original.pdf}
   - {path: Plain.pdf, kind: pdf, variant: plain}
   - {path: Locked.pdf, kind: pdf, variant: a}
 region: [0, 0, 1366, 768]
@@ -10,11 +12,10 @@ ready_text: Okilum sample page 1
 steps:
   - id: initial-shell
     text_order:
-      - Plain.pdf
       - Locked.pdf
       - Output
   - id: select-page-2
-    click: [120, 580]
+    click: [120, 606]
     wait: 0.8
     region: [250, 50, 770, 710]
     text: Okilum sample page 2
@@ -22,7 +23,38 @@ steps:
     click: [1196, 294]
     wait: 0.8
     region: [1026, 44, 340, 720]
+    text: images saved to Linked
+    vault_files:
+      "Linked (images)/page-1-image-1.png": 1
+      "source/Original (images)/*": 0
+  - id: select-text-only-pdf
+    click_word: Plain.pdf
+    click_region: [0, 44, 240, 210]
+    text: Plain (images)
+    region: [1026, 44, 340, 720]
+  - id: extract-text-only-pdf
+    click: [1196, 294]
     text: 0 images found
+    region: [1026, 44, 340, 720]
+    vault_files:
+      "Plain (images)/*": 0
+  - id: unlock-defaults-to-new-file
+    click: [1194, 103]
+    text: Plain (unlocked).pdf
+    region: [1026, 44, 340, 350]
+  - id: opt-in-to-replace-for-unlock
+    click: [1173, 257]
+    text: replace Plain.pdf
+    region: [1026, 44, 340, 350]
+  - id: switch-from-unlock-to-forms
+    click: [1255, 103]
+    text: Plain (filled).pdf
+    region: [1026, 44, 340, 350]
+  - id: pages-offers-new-output-only
+    click: [1133, 103]
+    text: Plain (merged).pdf
+    text_absent: Replace original
+    region: [1026, 44, 340, 350]
   - id: open-locked-pdf
     click_word: Locked.pdf
     click_region: [0, 44, 240, 210]

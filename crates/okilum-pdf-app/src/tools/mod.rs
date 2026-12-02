@@ -78,7 +78,7 @@ impl ToolId {
 
     /// Whether the tool writes a single PDF and therefore offers opt-in "Replace original".
     pub fn supports_replace(self) -> bool {
-        matches!(self, Self::PageOps | Self::RemovePassword | Self::FillForms)
+        matches!(self, Self::RemovePassword | Self::FillForms)
     }
 
     pub fn availability(self) -> ToolAvailability {
@@ -108,17 +108,7 @@ impl ToolId {
     }
 
     /// Human-readable output preview line shown before running the tool.
-    pub fn preview_output(
-        self,
-        active_source: Option<&Path>,
-        mode: OutputMode,
-    ) -> Result<String, String> {
-        let Some(source) = active_source else {
-            return match self {
-                Self::CreateFromImages => Ok("Output: Images.pdf next to the first image".into()),
-                _ => Err("Open a PDF to preview the output path.".into()),
-            };
-        };
+    pub fn preview_output(self, source: &Path, mode: OutputMode) -> Result<String, String> {
         match self {
             Self::ExtractImages => {
                 let folder = preview_image_folder(source)?;
@@ -128,7 +118,7 @@ impl ToolId {
                     .unwrap_or("images");
                 Ok(format!("Output: {name}/ next to the original"))
             }
-            Self::PageOps => preview_pdf_target(source, "merged", mode),
+            Self::PageOps => preview_pdf_target(source, "merged", OutputMode::NextToOriginal),
             Self::RemovePassword => preview_pdf_target(source, "unlocked", mode),
             Self::FillForms => preview_pdf_target(source, "filled", mode),
             Self::CreateFromImages => {
@@ -140,6 +130,13 @@ impl ToolId {
                     .unwrap_or("Images.pdf");
                 Ok(format!("Output: {name} next to the original"))
             }
+        }
+    }
+
+    pub fn preview_without_source(self) -> &'static str {
+        match self {
+            Self::CreateFromImages => "Output: Images.pdf next to the first image",
+            _ => "Open a PDF to preview the output path.",
         }
     }
 }
@@ -160,6 +157,51 @@ pub enum OutputMode {
     #[default]
     NextToOriginal,
     ReplaceOriginal,
+}
+
+pub struct ToolSelection {
+    tool: ToolId,
+    mode: OutputMode,
+}
+
+impl Default for ToolSelection {
+    fn default() -> Self {
+        Self {
+            tool: ToolId::ExtractImages,
+            mode: OutputMode::default(),
+        }
+    }
+}
+
+impl ToolSelection {
+    pub fn tool(&self) -> ToolId {
+        self.tool
+    }
+
+    pub fn mode(&self) -> OutputMode {
+        self.mode
+    }
+
+    pub fn select(&mut self, tool: ToolId) {
+        if self.tool != tool {
+            *self = Self {
+                tool,
+                mode: OutputMode::default(),
+            };
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: OutputMode) {
+        self.mode = if self.tool.supports_replace() {
+            mode
+        } else {
+            OutputMode::default()
+        };
+    }
+
+    pub fn take_mode(&mut self) -> OutputMode {
+        std::mem::take(&mut self.mode)
+    }
 }
 
 pub struct ToolInput {
@@ -307,7 +349,7 @@ fn run_extract_images(
     }
     // Release S2 directory handles before moving the folder on Windows.
     let staged_files = sink.into_written();
-    let folder = publish_image_folder(&prepared, &parent, &base, cancel)?;
+    let folder = publish_image_folder(&prepared, &parent, &base, cancel, rename_folder_exclusive)?;
     let written = staged_files
         .iter()
         .map(|path| folder.join(path.file_name().expect("S2 wrote a named file")))
@@ -356,15 +398,11 @@ fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
 
 fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
     let (parent, base) = image_folder_base(source)?;
-    for index in 1u32.. {
-        let name = if index == 1 {
-            base.clone()
-        } else {
-            format!("{base} {index}")
-        };
-        let candidate = parent.join(&name);
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+    for candidate in image_folder_candidates(&parent, &base) {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(format!("Cannot check the image output folder: {error}")),
         }
     }
     Err("Exhausted folder collision suffixes.".into())
@@ -374,26 +412,41 @@ fn image_folder_io(error: std::io::Error) -> ToolError {
     ToolError::Io(format!("Cannot save extracted images: {error}"))
 }
 
+fn image_folder_candidates<'a>(
+    parent: &'a Path,
+    base: &'a str,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(parent.join(base))
+        .chain((2..=u32::MAX).map(move |index| parent.join(format!("{base} {index}"))))
+}
+
 fn publish_image_folder(
     prepared: &Path,
     parent: &Path,
     base: &str,
     cancel: &AtomicBool,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PathBuf, ToolError> {
-    for index in 1u32.. {
-        let name = if index == 1 {
-            base.to_owned()
-        } else {
-            format!("{base} {index}")
-        };
-        let candidate = parent.join(name);
+    use std::io::ErrorKind;
+
+    for candidate in image_folder_candidates(parent, base) {
         // The rename is the commit point. Until then only our staging tree exists.
         if cancel.load(Ordering::Acquire) {
             return Err(ToolError::Cancelled);
         }
-        match rename_folder_exclusive(prepared, &candidate) {
+        match rename(prepared, &candidate) {
             Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(ToolError::Io(format!(
+                    "Cannot publish extracted images without overwriting on this filesystem ({error}). Copy the PDF to a local folder and try again."
+                )));
+            }
             Err(error) => return Err(image_folder_io(error)),
         }
     }
@@ -431,36 +484,92 @@ mod tests {
 
         assert_eq!(
             ToolId::ExtractImages
-                .preview_output(Some(&pdf), OutputMode::NextToOriginal)
+                .preview_output(&pdf, OutputMode::NextToOriginal)
                 .unwrap(),
             "Output: Report (images)/ next to the original"
         );
         std::fs::create_dir(dir.path().join("Report (images)")).unwrap();
         assert_eq!(
             ToolId::ExtractImages
-                .preview_output(Some(&pdf), OutputMode::NextToOriginal)
+                .preview_output(&pdf, OutputMode::NextToOriginal)
                 .unwrap(),
             "Output: Report (images) 2/ next to the original"
         );
 
         assert_eq!(
             ToolId::RemovePassword
-                .preview_output(Some(&pdf), OutputMode::NextToOriginal)
+                .preview_output(&pdf, OutputMode::NextToOriginal)
                 .unwrap(),
             "Output: Report (unlocked).pdf next to the original"
         );
         assert_eq!(
             ToolId::RemovePassword
-                .preview_output(Some(&pdf), OutputMode::ReplaceOriginal)
+                .preview_output(&pdf, OutputMode::ReplaceOriginal)
                 .unwrap(),
             "Output: replace Report.pdf (backup kept)"
         );
         assert_eq!(
             ToolId::PageOps
-                .preview_output(Some(&pdf), OutputMode::NextToOriginal)
+                .preview_output(&pdf, OutputMode::ReplaceOriginal)
                 .unwrap(),
             "Output: Report (merged).pdf next to the original"
         );
+    }
+
+    #[test]
+    fn replace_consent_is_consumed_by_one_run_and_bound_to_the_selected_tool() {
+        let mut selection = ToolSelection::default();
+        selection.select(ToolId::RemovePassword);
+        selection.set_mode(OutputMode::ReplaceOriginal);
+        assert_eq!(selection.take_mode(), OutputMode::ReplaceOriginal);
+        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
+
+        selection.set_mode(OutputMode::ReplaceOriginal);
+        selection.select(ToolId::FillForms);
+        assert_eq!(selection.mode(), OutputMode::NextToOriginal);
+        selection.set_mode(OutputMode::ReplaceOriginal);
+        selection.select(ToolId::RemovePassword);
+        assert_eq!(selection.mode(), OutputMode::NextToOriginal);
+
+        selection.select(ToolId::PageOps);
+        selection.set_mode(OutputMode::ReplaceOriginal);
+        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
+    }
+
+    #[test]
+    fn unsupported_exclusive_rename_preserves_existing_folder_and_gives_recovery_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let staging = tempfile::tempdir_in(parent).unwrap();
+        let prepared = staging.path().join("images");
+        std::fs::create_dir(&prepared).unwrap();
+        std::fs::write(prepared.join("new.png"), b"new").unwrap();
+        let existing = parent.join("Report (images)");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("existing.png"), b"original").unwrap();
+
+        let failure = publish_image_folder(
+            &prepared,
+            parent,
+            "Report (images)",
+            &AtomicBool::new(false),
+            |source, destination| {
+                assert_eq!(source, prepared);
+                assert_eq!(destination, existing);
+                Err(std::io::ErrorKind::InvalidInput.into())
+            },
+        )
+        .unwrap_err();
+        assert!(failure
+            .to_string()
+            .contains("Copy the PDF to a local folder"));
+        assert_eq!(
+            std::fs::read(existing.join("existing.png")).unwrap(),
+            b"original"
+        );
+        assert!(!parent.join("Report (images) 2").exists());
+        drop(staging);
+        assert!(!prepared.exists());
     }
 
     #[test]
@@ -478,6 +587,10 @@ mod tests {
         };
         let public_name = dir.path().join("Report (images)");
         assert!(!public_name.exists());
+        let existing_stage = dir.path().join(".okilum-images-existing/images");
+        std::fs::create_dir_all(&existing_stage).unwrap();
+        let unowned_file = existing_stage.join("keep.png");
+        std::fs::write(&unowned_file, b"do not sweep").unwrap();
         for after_last_write in [false, true] {
             let cancel = AtomicBool::new(false);
             let outcome = run_tool(
@@ -490,11 +603,12 @@ mod tests {
                 &cancel,
             );
             assert!(matches!(outcome, Err(ToolError::Cancelled)), "{outcome:?}");
-            let remaining: Vec<_> = std::fs::read_dir(dir.path())
+            let mut remaining: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
-            assert_eq!(remaining, [std::ffi::OsStr::new("Report.pdf")]);
+            remaining.sort();
+            assert_eq!(remaining, [".okilum-images-existing", "Report.pdf"]);
         }
 
         // A different writer can claim even an empty folder during staging.
@@ -523,7 +637,8 @@ mod tests {
         assert!(written
             .iter()
             .all(|path| path.parent() == Some(&folder) && path.is_file()));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_eq!(std::fs::read(unowned_file).unwrap(), b"do not sweep");
     }
 
     #[test]

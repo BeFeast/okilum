@@ -133,11 +133,9 @@ fn initial_paths(args: Vec<String>) -> Vec<PathBuf> {
     args.into_iter()
         .filter(|arg| !arg.starts_with('-'))
         .map(PathBuf::from)
-        .map(|path| {
-            path.canonicalize()
-                .or_else(|_| std::path::absolute(&path))
-                .unwrap_or(path)
-        })
+        // Keep the opened filename for sibling outputs and preserve the link
+        // identity for tools whose writers reject replacing a symlink.
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
         .collect()
 }
 
@@ -145,15 +143,11 @@ fn initial_paths(args: Vec<String>) -> Vec<PathBuf> {
 mod tests {
     #[test]
     fn bare_cli_filename_has_an_output_parent() {
-        let file = tempfile::Builder::new()
-            .suffix(".pdf")
-            .tempfile_in(".")
-            .unwrap();
-        let name = file.path().file_name().unwrap().to_str().unwrap();
+        let name = "Report.pdf";
         let paths = super::initial_paths(vec![name.into()]);
         crate::tools::ToolId::ExtractImages
-            .preview_output(paths.first().map(|path| path.as_path()), Default::default())
+            .preview_output(&paths[0], Default::default())
             .unwrap();
-        assert_eq!(paths, [file.path().canonicalize().unwrap()]);
+        assert_eq!(paths, [std::env::current_dir().unwrap().join(name)]);
     }
 }
