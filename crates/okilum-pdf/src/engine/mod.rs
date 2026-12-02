@@ -7,7 +7,7 @@ use pdfium_render::prelude::{
     FPDF_DOCUMENT, FPDF_PAGE, FPDF_TEXTPAGE, FS_SIZEF,
 };
 use secrecy::{ExposeSecret, SecretString};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, OsStr};
 use std::path::{Path, PathBuf};
 use std::ptr::null;
@@ -420,6 +420,70 @@ trait EngineTask: Send {
 
 type Command = Box<dyn EngineTask>;
 
+enum QueueEntry {
+    Render(Command),
+    Job(Command),
+}
+
+/// Look ahead for a render while preserving submission order within each lane.
+/// The single receiver owns all queued borrows and drops them if it shuts down.
+fn next_command(
+    receive: &mpsc::Receiver<QueueEntry>,
+    jobs: &mut VecDeque<Command>,
+) -> Option<Command> {
+    loop {
+        let entry = match receive.try_recv() {
+            Ok(entry) => entry,
+            Err(_) => {
+                if let Some(job) = jobs.pop_front() {
+                    return Some(job);
+                }
+                receive.recv().ok()?
+            }
+        };
+        match entry {
+            QueueEntry::Render(render) => return Some(render),
+            QueueEntry::Job(job) => jobs.push_back(job),
+        }
+    }
+}
+
+#[test]
+fn renders_overtake_jobs_in_submission_order() {
+    struct Record(u8, mpsc::Sender<u8>);
+
+    impl EngineTask for Record {
+        fn run(&mut self, _: &mut Engine) {
+            self.1.send(self.0).unwrap();
+        }
+    }
+
+    with_engine(|engine| {
+        let (send, receive) = mpsc::channel();
+        let (record, recorded) = mpsc::channel();
+        send.send(QueueEntry::Job(Box::new(Record(1, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Job(Box::new(Record(2, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Render(Box::new(Record(3, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Render(Box::new(Record(4, record))))
+            .ok()
+            .unwrap();
+        drop(send);
+
+        let mut jobs = VecDeque::new();
+        while let Some(mut command) = next_command(&receive, &mut jobs) {
+            command.run(engine);
+        }
+        assert_eq!(recorded.try_iter().collect::<Vec<_>>(), [3, 4, 1, 2]);
+    })
+    .unwrap();
+}
+
 struct CloseTask(u64);
 
 impl EngineTask for CloseTask {
@@ -448,19 +512,20 @@ where
     }
 }
 
-fn queue() -> Result<&'static mpsc::Sender<Command>, OpenError> {
-    static ENGINE: OnceLock<Result<mpsc::Sender<Command>, OpenError>> = OnceLock::new();
+fn queue() -> Result<&'static mpsc::Sender<QueueEntry>, OpenError> {
+    static ENGINE: OnceLock<Result<mpsc::Sender<QueueEntry>, OpenError>> = OnceLock::new();
     ENGINE
         .get_or_init(|| {
             let location = library_location();
-            let (send, receive) = mpsc::channel::<Command>();
+            let (send, receive) = mpsc::channel::<QueueEntry>();
             let (started, startup) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .name("okilum-pdfium".into())
                 .spawn(move || match Engine::start(&location) {
                     Ok(mut engine) => {
                         let _ = started.send(Ok(()));
-                        while let Ok(mut command) = receive.recv() {
+                        let mut jobs = VecDeque::new();
+                        while let Some(mut command) = next_command(&receive, &mut jobs) {
                             command.run(&mut engine);
                         }
                     }
@@ -478,12 +543,26 @@ fn queue() -> Result<&'static mpsc::Sender<Command>, OpenError> {
 
 pub(crate) fn close_later(id: u64) {
     if let Ok(sender) = queue() {
-        let _ = sender.send(Box::new(CloseTask(id)));
+        let _ = sender.send(QueueEntry::Job(Box::new(CloseTask(id))));
     }
 }
 
 /// Run a synchronous job on the process-wide PDFium engine thread.
 pub fn with_engine<R: Send>(f: impl FnOnce(&mut Engine) -> R + Send) -> Result<R, OpenError> {
+    submit(f, QueueEntry::Job)
+}
+
+/// Queue a viewer render ahead of waiting tool jobs.
+pub(crate) fn with_render_engine<R: Send>(
+    f: impl FnOnce(&mut Engine) -> R + Send,
+) -> Result<R, OpenError> {
+    submit(f, QueueEntry::Render)
+}
+
+fn submit<R: Send>(
+    f: impl FnOnce(&mut Engine) -> R + Send,
+    entry: fn(Command) -> QueueEntry,
+) -> Result<R, OpenError> {
     let sender = queue()?;
     let (done, finished) = mpsc::sync_channel::<std::thread::Result<R>>(1);
     let task: Box<dyn EngineTask + '_> = Box::new(SyncJob { job: Some(f), done });
@@ -497,7 +576,9 @@ pub fn with_engine<R: Send>(f: impl FnOnce(&mut Engine) -> R + Send) -> Result<R
     // Therefore `finished.recv()` blocks this stack frame until `job` and every borrow
     // captured by `f` have already been dropped.
     let task = unsafe { std::mem::transmute::<Box<dyn EngineTask + '_>, Command>(task) };
-    sender.send(task).map_err(|_| OpenError::Unsupported)?;
+    sender
+        .send(entry(task))
+        .map_err(|_| OpenError::Unsupported)?;
     match finished.recv().map_err(|_| OpenError::Unsupported)? {
         Ok(value) => Ok(value),
         Err(payload) => std::panic::resume_unwind(payload),

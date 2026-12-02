@@ -481,3 +481,17 @@ lopdf checks the staged trailer for encryption.
 If the encrypted PDF opens with an empty user password, lopdf also checks
 the supplied owner credential before PDFium saves anything. An absent or
 rejected credential produces no output.
+
+## Reader PDF actions (S10, #3380)
+
+The reader header's PDF tools menu and the page context menu expose image
+extraction, unlocking, rotation and page extraction. Copy image uses the
+right-click position on the page. Encrypted PDFs must first be saved as an
+unlocked copy before rotating, extracting pages or merging. The Tree's merge
+dialog lists the files in page order and identifies where it will save the copy.
+
+Reader exports use the vault's writer admission and the S2 verified writer.
+PDF copies stay next to the source, with a numbered suffix on collision.
+Image extraction creates a new sibling folder and reports skipped images.
+The PDFium engine runs waiting viewer renders before queued tool work at
+request boundaries.

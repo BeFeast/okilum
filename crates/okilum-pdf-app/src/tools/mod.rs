@@ -260,6 +260,9 @@ impl std::fmt::Display for ToolError {
                 f.write_str("This PDF restricts copying content. Unlock with the owner password.")
             }
             Self::Extract(ExtractError::Engine) => f.write_str("PDF engine is unavailable."),
+            Self::Extract(ExtractError::Image(reason)) => {
+                write!(f, "Could not extract image: {reason:?}.")
+            }
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
