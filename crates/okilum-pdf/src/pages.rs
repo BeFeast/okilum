@@ -743,8 +743,8 @@ fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
 }
 
 /// Expected output page for source page `index` turned by `turns` quarter
-/// turns, plus its internal link targets. Text and links come from
-/// the working document, ink from the probe copy.
+/// turns, plus its internal link targets. Unrotated text and links come from
+/// the working document; ink and rotated text come from the probe copy.
 fn expected_page(
     engine: &Engine,
     source: (u64, u64),
@@ -753,16 +753,43 @@ fn expected_page(
 ) -> Option<(ExpectedPage, Vec<Option<usize>>)> {
     let (id, probe) = source;
     let page = fingerprint(engine, id, index)?;
+    let rotation = (page.rotation / 90 + turns) % 4 * 90;
     let ink = page_ink_of(engine, probe, index, turns)?;
+    let text = if rotation != page.rotation {
+        rotated_text(engine, probe, index, page.rotation, rotation)?
+    } else {
+        page.text
+    };
     let links = internal_link_targets(engine, id, index, None)?;
     Some((
         ExpectedPage {
-            text: page.text,
-            rotation: (page.rotation / 90 + turns) % 4 * 90,
+            text,
+            rotation,
             ink,
         },
         links,
     ))
+}
+
+/// Text of `probe` page `index` as PDFium extracts it at `/Rotate = to`,
+/// restoring `from` on `probe` afterwards.
+///
+/// `FPDFText_LoadPage` orders multi-line text according to the page's
+/// `/Rotate`, so comparing a rotated output against unrotated source text
+/// fails even when the page content is untouched. Reading from the probe copy
+/// after setting `/Rotate` and reloading the page keeps the post-publish text
+/// check exact without mutating the source document imported from.
+fn rotated_text(engine: &Engine, probe: u64, index: usize, from: u16, to: u16) -> Option<String> {
+    engine.page(probe, index, |page, api, _| unsafe {
+        api.FPDFPage_SetRotation(page, c_int::from(to / 90));
+    })?;
+    let text = engine
+        .text(probe, index, |_, text, api, _| page_text(api, text))
+        .flatten();
+    engine.page(probe, index, |page, api, _| unsafe {
+        api.FPDFPage_SetRotation(page, c_int::from(from / 90));
+    });
+    text
 }
 
 /// Import `parts` into a new document, [`IMPORT_CHUNK_PAGES`] per engine job.
