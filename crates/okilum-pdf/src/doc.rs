@@ -57,6 +57,18 @@ impl PdfDocument {
     }
 }
 
+impl PdfDocument {
+    /// A new, empty document on the engine thread, closed when dropped.
+    pub(crate) fn create_empty() -> Option<Self> {
+        let id = with_engine(|engine| engine.create_document()).ok()??;
+        Some(Self {
+            id,
+            sizes: Vec::new(),
+            encryption: None,
+        })
+    }
+}
+
 impl Drop for PdfDocument {
     fn drop(&mut self) {
         close_later(self.id);
