@@ -155,6 +155,137 @@ pub struct PublishedOutput {
     pub pages: usize,
 }
 
+/// Identity of a file, read from an open handle: device and inode on Unix,
+/// volume serial number and the full 128-bit `FileIdInfo` identifier on
+/// Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(windows)]
+    id: safe_fs::Identity,
+}
+
+/// One read of a source PDF bound to its path, the identity of the file
+/// that was read (taken from the handle that read it), the identity of every
+/// folder above it, and the exact bytes (the revision) read.
+///
+/// In-place Replace ([`crate::replace`]) only ever writes over this path,
+/// only while the same file with these exact bytes is there, and only inside
+/// the same folder chain: a newer revision, a different file renamed onto the
+/// path (even with identical bytes) or a swapped folder is refused before
+/// anything is staged.
+#[derive(Clone)]
+pub struct BoundSource {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    identity: FileIdentity,
+    #[cfg(unix)]
+    folders: Vec<(u64, u64)>,
+    #[cfg(windows)]
+    folders: Vec<safe_fs::Identity>,
+}
+
+impl std::fmt::Debug for BoundSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundSource")
+            .field("path", &self.path)
+            .field("bytes", &self.bytes.len())
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundSource {
+    /// Read `path` through its pinned folder without following a link, and
+    /// record what was read. Symlinks and hard-linked files are refused.
+    pub fn read(path: &Path) -> Result<Self, OutputError> {
+        let (abs, parent) = resolve_source_and_parent(path)?;
+        let directory = open_directory(&parent)?;
+        let name = abs
+            .file_name()
+            .ok_or_else(|| OutputError::InvalidFileName("missing source filename".into()))?;
+        #[cfg(unix)]
+        let (bytes, identity, folders) = {
+            use std::os::unix::fs::MetadataExt;
+            let (bytes, metadata) = directory.read_bytes(name).map_err(classify_fs_error)?;
+            (
+                bytes,
+                FileIdentity {
+                    dev_ino: (metadata.dev(), metadata.ino()),
+                },
+                directory.ancestor_identities().to_vec(),
+            )
+        };
+        #[cfg(windows)]
+        let (bytes, identity, folders) = {
+            let (_guard, bytes, info) = directory.read(name).map_err(classify_fs_error)?;
+            (
+                bytes,
+                FileIdentity {
+                    id: safe_fs::identity(&info),
+                },
+                directory.identities().map_err(classify_fs_error)?,
+            )
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            bytes,
+            identity,
+            folders,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The exact bytes read: the revision Replace is bound to.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+}
+
+/// Atomically replace `source`'s file with verified `proposed` bytes, bound
+/// to the file identity, folder chain and revision of `source`.
+pub(crate) fn replace_bound(
+    source: &BoundSource,
+    proposed: &[u8],
+    check: OutputCheck<'_>,
+) -> Result<PublishedOutput, OutputError> {
+    write_output_inner(
+        &source.path,
+        &OutputTarget::Replace,
+        Some(&source.bytes),
+        proposed,
+        check,
+        Some(source),
+        WriteHooks::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn replace_bound_with_hooks(
+    source: &BoundSource,
+    proposed: &[u8],
+    check: OutputCheck<'_>,
+    hooks: TestHooks<'_>,
+) -> Result<PublishedOutput, OutputError> {
+    write_output_inner(
+        &source.path,
+        &OutputTarget::Replace,
+        Some(&source.bytes),
+        proposed,
+        check,
+        Some(source),
+        hooks,
+    )
+}
+
 /// Errors returned by [`write_output`].
 #[derive(Debug)]
 pub enum OutputError {
@@ -189,6 +320,19 @@ impl std::fmt::Display for OutputError {
 
 impl std::error::Error for OutputError {}
 
+/// Prepare found a different file than the bound read at the path.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+struct IdentityChanged;
+
+impl std::fmt::Display for IdentityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a different file is at the source path")
+    }
+}
+
+impl std::error::Error for IdentityChanged {}
+
 pub(crate) const VERIFY_RENDER_WIDTH: u32 = 200;
 const VERIFY_INK_LEVEL: u8 = 240;
 
@@ -209,14 +353,17 @@ type PublishHook<'a> = Box<dyn FnOnce() + 'a>;
 type CandidateHook<'a> = Box<dyn FnMut(&str) + 'a>;
 
 #[derive(Default)]
-struct WriteHooks<'a> {
+pub(crate) struct WriteHooks<'a> {
     #[cfg(test)]
-    after_stage: Option<StageHook<'a>>,
+    pub(crate) after_stage: Option<StageHook<'a>>,
     #[cfg(test)]
-    before_publish: Option<PublishHook<'a>>,
+    pub(crate) before_publish: Option<PublishHook<'a>>,
+    /// Runs after the bound-identity pre-check, just before prepare.
+    #[cfg(test)]
+    pub(crate) before_prepare: Option<PublishHook<'a>>,
     /// Runs after a candidate name was seen free, just before publishing.
     #[cfg(test)]
-    before_candidate: Option<CandidateHook<'a>>,
+    pub(crate) before_candidate: Option<CandidateHook<'a>>,
     #[cfg(not(test))]
     _marker: std::marker::PhantomData<&'a ()>,
 }
@@ -232,7 +379,7 @@ impl WriteHooks<'_> {
 }
 
 #[cfg(test)]
-type TestHooks<'a> = WriteHooks<'a>;
+pub(crate) type TestHooks<'a> = WriteHooks<'a>;
 
 /// Write `proposed` PDF bytes, re-open and verify them on disk before publish,
 /// and publish them according to `target`.
@@ -249,6 +396,7 @@ pub fn write_output(
         expected_source,
         proposed,
         check,
+        None,
         WriteHooks::default(),
     )
 }
@@ -262,7 +410,15 @@ fn write_output_with_hooks(
     check: OutputCheck<'_>,
     hooks: TestHooks<'_>,
 ) -> Result<PublishedOutput, OutputError> {
-    write_output_inner(source_path, target, expected_source, proposed, check, hooks)
+    write_output_inner(
+        source_path,
+        target,
+        expected_source,
+        proposed,
+        check,
+        None,
+        hooks,
+    )
 }
 
 fn validate_single_name_chars(text: &str) -> Result<(), OutputError> {
@@ -523,6 +679,7 @@ fn write_output_inner(
     expected_source: Option<&[u8]>,
     proposed: &[u8],
     check: OutputCheck<'_>,
+    bound: Option<&BoundSource>,
     #[cfg_attr(not(test), allow(unused_mut))] mut hooks: WriteHooks<'_>,
 ) -> Result<PublishedOutput, OutputError> {
     let (abs_source, parent) = resolve_source_and_parent(source_path)?;
@@ -530,6 +687,16 @@ fn write_output_inner(
     // Every later step, including the final publication, revalidates this
     // pinned chain against the supplied path.
     let directory = open_directory(&parent)?;
+    if let Some(bound) = bound {
+        // The folder chain must be the one the bound read went through.
+        #[cfg(unix)]
+        let folders = directory.ancestor_identities().to_vec();
+        #[cfg(windows)]
+        let folders = directory.identities().map_err(classify_fs_error)?;
+        if folders != bound.folders {
+            return Err(OutputError::RevisionConflict);
+        }
+    }
 
     match target {
         OutputTarget::NextTo(raw_name) => {
@@ -573,7 +740,32 @@ fn write_output_inner(
                 let identity = directory
                     .regular_file_identity(file_name)
                     .map_err(classify_fs_error)?;
-                directory.prepare_replace(&parent, file_name, identity, expected, proposed)
+                let identity = match bound {
+                    // Refuse a different file at the path before staging,
+                    // and make prepare check the handle it reads against the
+                    // handle of the bound read.
+                    Some(bound) if bound.identity.dev_ino != identity => {
+                        return Err(OutputError::RevisionConflict);
+                    }
+                    Some(bound) => bound.identity.dev_ino,
+                    None => identity,
+                };
+                #[cfg(test)]
+                if let Some(before_prepare) = hooks.before_prepare.take() {
+                    before_prepare();
+                }
+                directory
+                    .prepare_replace(&parent, file_name, identity, expected, proposed)
+                    .map_err(|error| {
+                        if bound.is_some()
+                            && format!("{error:#}")
+                                .contains("The source file changed while opening")
+                        {
+                            anyhow::Error::new(IdentityChanged)
+                        } else {
+                            error
+                        }
+                    })
             };
             #[cfg(windows)]
             let plan = {
@@ -585,11 +777,34 @@ fn write_output_inner(
                         abs_source.display()
                     )));
                 }
+                if let Some(bound) = bound {
+                    let (_guard, _, info) = directory.read(file_name).map_err(classify_fs_error)?;
+                    if safe_fs::identity(&info) != bound.identity.id {
+                        return Err(OutputError::RevisionConflict);
+                    }
+                }
+                #[cfg(test)]
+                if let Some(before_prepare) = hooks.before_prepare.take() {
+                    before_prepare();
+                }
                 directory.prepare_replace(file_name, expected, proposed)
+            };
+            let plan = match plan {
+                Err(error) if error.is::<IdentityChanged>() => {
+                    return Err(OutputError::RevisionConflict);
+                }
+                plan => plan,
             };
             let Some(plan) = plan.map_err(classify_fs_error)? else {
                 return Err(OutputError::RevisionConflict);
             };
+            // The handle prepare read the source through must be the file of
+            // the bound read (Windows; Unix prepare checks it itself).
+            #[cfg(windows)]
+            if bound.is_some_and(|bound| plan.preimage_identity() != bound.identity.id) {
+                let _ = plan.discard();
+                return Err(OutputError::RevisionConflict);
+            }
             #[cfg(test)]
             if let Some(after_stage) = hooks.after_stage.take() {
                 after_stage(plan.prepared_path());

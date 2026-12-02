@@ -14,8 +14,10 @@ pub mod ops;
 pub mod output;
 pub mod pages;
 pub mod render;
+pub mod replace;
 mod save;
 pub mod security;
+pub mod signatures;
 pub mod text;
 
 #[cfg(test)]
@@ -46,8 +48,8 @@ pub use images::{
     SkippedImage, MAX_IMAGE_PIXELS,
 };
 pub use output::{
-    write_output, ImageFolderSink, OutputCheck, OutputError, OutputTarget, PublishedOutput,
-    VerifiedPdf,
+    write_output, BoundSource, FileIdentity, ImageFolderSink, OutputCheck, OutputError,
+    OutputTarget, PublishedOutput, VerifiedPdf,
 };
 pub use pages::{
     delete, extract, merge, reorder, rotate, split, verify_pages, Dropped, ExpectedPage, OpControl,
@@ -55,7 +57,9 @@ pub use pages::{
 };
 pub use pdfium_render;
 pub use render::{bitmap_size, Bitmap, PageSize, MAX_SIDE};
+pub use replace::{prepare_replace, PageEdit, ReplaceError, ReplacePlan, ReplaceRefusal};
 pub use secrecy::SecretString;
+pub use signatures::{scan_signatures, SignatureFindings, SignatureScan};
 pub use text::{Glyph, SearchHit, TextBox};
 
 /// Whether this crate was built with its `test-support` feature.
