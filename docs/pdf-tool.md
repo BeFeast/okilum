@@ -223,37 +223,61 @@ fresh PDF. PDFium copies page content and resolves inherited `/Resources`,
 output order. Rotation adds the requested turn to the selected pages.
 
 The new catalog omits source bookmarks, named destinations, AcroForm, embedded
-files, signatures and other catalog data. Imported form widgets can retain
-their appearance. The report (`dropped`) flags omitted outlines, forms,
-attachments, tagging (structure tree), page labels and document
-information (title, author, subject, keywords), and flags signatures that
-PDFium enumerates. Its signature enumeration does not cover every form
-hierarchy or catalog usage right. XMP metadata, output intents and viewer
-preferences are omitted without a flag; none of them changes what a page
-shows.
+files, signatures and XMP metadata. Imported form widgets can retain their
+appearance. The report (`dropped`) flags omitted outlines, forms,
+attachments, tagging (structure tree), page labels, document information
+(title, author, subject, keywords) and XMP metadata (`xmp_metadata`; it
+describes the source document), and flags signatures that PDFium
+enumerates. Its signature enumeration does not cover every form hierarchy
+or catalog usage right.
 
-Optional content (layers) is the one catalog entry whose loss changes what
-a page shows: without `/OCProperties` every layer is drawn. Content can be
-hidden without any `/OFF` state, too: an optional-content membership
-dictionary (`/OCMD` with `/P /AllOff`, or a visibility expression
-`/VE [/Not …]`) hides content while every group is ON, and PDFium's page
-import does not always carry the page `/Properties` entry that ties marked
-content to it. PDFium has no API to write `/OCProperties` into the new
-catalog, so every operation refuses a source whose catalog has
-`/OCProperties` at all (`PageOpError::OptionalContent`), once per source and
-before any page is imported. A merge refuses if any source has layers and
-names that source. The check reads PDFium's own non-incremental save of
-the source, in which objects packed in object streams are written out plain
-and name escapes are decoded. A stray `/OCProperties` name elsewhere in the
-file refuses it too. Keeping layers (copying the configuration, remapping
-groups, membership dictionaries and page `/Properties`) is follow-up #3411.
+**Catalog writer (#3411).** PDFium cannot write catalog entries into the new
+document, so after its save `okilum_pdf::catalog` reads the output with
+lopdf and appends one incremental update (PDFium's bytes stay unchanged).
+It runs only when a source has layers, one of the copied catalog entries
+or a link to relink. In-place Replace (#3420) can reuse it.
 
-An explicit internal link is kept when PDFium can remap it to a page in
-the same 32-page import call. Link targets are imported first within that
-chunk. Unresolved internal link annotations are removed and counted in
-`dropped.internal_links`. This includes links to omitted pages and named
-destinations, plus links across chunks or in cycles that PDFium cannot remap.
-External URI links are retained.
+- **Layers.** Optional content (layers) is the one catalog entry whose loss
+  changes what a page shows: without `/OCProperties` every layer is drawn,
+  and content can also be hidden with every group ON, by a membership
+  dictionary (`/OCMD` with `/P /AllOff`, or `/VE [/Not …]`). The writer
+  copies the source's `/OCProperties` (groups, `/D`, `/Configs`, `/AS`).
+  Each imported page is walked next to its source page; every pair of
+  indirect objects must agree on kind, keys, `/Type` and stream bytes. This
+  maps every source group to the object PDFium imported for it. PDFium
+  copies a shared group once per 32-page import call, so the copies are
+  merged into one object. Every page `/Properties` is rebuilt from its
+  source page, because PDFium's import does not remap keys such as `/First`
+  there. Membership dictionaries are copied with their groups remapped.
+  Finally no output page may reach a group outside the copied set. A merge
+  of several layered sources gets one default configuration: `/BaseState
+  /ON`, each source's effective OFF groups, and `/Order`, `/RBGroups`,
+  `/Locked`, `/AS` and alternate `/Configs` side by side. If a step fails
+  (lopdf cannot read the source, a page does not match, or an annotation
+  uses a group the walk did not pair), the source is refused with
+  `PageOpError::OptionalContent`, as before. The check for layers still
+  reads PDFium's non-incremental save of the source, so packed
+  `/OCProperties` is found too, and a source whose catalog lopdf cannot
+  confirm is refused. The publish check renders every page against its
+  source page, so a layer that turns visible fails it.
+- **Other catalog entries.** `/Lang`, `/ViewerPreferences` and
+  `/OutputIntents` (with their ICC profiles) are copied when the output has
+  one source, or when every merged source has an equal value. Otherwise
+  `dropped.lang`, `viewer_preferences` or `output_intents` is set.
+
+An internal link whose target page is in the output is kept. Within one
+32-page import call, link targets are imported first, so PDFium can remap
+them. A link PDFium could not remap (a target in another import call, or a
+link cycle) is tagged on the PDFium side, and the catalog writer writes the
+source destination's view (`/XYZ`, `/Fit`, …) with the output page, for
+explicit, action and named destinations. It counts in
+`dropped.unmapped_links` (in-place Replace still refuses those, #3420) but
+not in `dropped.internal_links`. Links to omitted pages or to nowhere are
+removed and counted in `dropped.internal_links`. Annotations are matched to
+their source annotations by index (the import copies `/Annots` in order).
+A link with no action and no destination stays as it is; without that match
+it is removed and counted in `dropped.inert_links`. External URI links are
+retained.
 
 - **Encrypted inputs.** Page operations refuse encrypted sources, including
   owner-password-only files that open without a password. Save an unlocked
@@ -329,7 +353,8 @@ Merge and split have no in-place form.
   with no replacement, staging file or backup.
 
 Not covered yet (follow-up): keeping catalog data, named destinations and
-cross-chunk links during Replace instead of refusing (shared with #3411), and
+cross-chunk links during Replace instead of refusing (#3420, which can
+reuse the #3411 catalog writer `okilum_pdf::catalog`), and
 a native Windows run of the S3b tests (the Windows target passes clippy; the
 tests are platform-neutral and run in the `windows-native` workflow for
 `okilum-pdf`).

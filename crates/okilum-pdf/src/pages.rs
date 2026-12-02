@@ -9,16 +9,20 @@
 //! expectation before the file appears.
 //!
 //! Every operation imports pages into a fresh document. PDFium resolves
-//! inherited page attributes during import. The new catalog carries none
-//! of the source catalog's entries, including its bookmarks and forms.
-//! [`PageOpOutput::dropped`] reports these and other known losses.
+//! inherited page attributes during import. PDFium's new catalog carries
+//! none of the source catalog's entries; the catalog writer
+//! ([`crate::catalog`], #3411) then appends an incremental update that keeps
+//! layers (`/OCProperties`, with groups remapped and page `/Properties`
+//! rebuilt), relinks internal links PDFium could not remap, and keeps
+//! `/Lang`, `/ViewerPreferences` and `/OutputIntents`.
+//! [`PageOpOutput::dropped`] reports what is still lost, such as bookmarks,
+//! forms and XMP metadata.
 //!
 //! Optional content (layers) is the one catalog entry whose loss can change
 //! what a page shows: without `/OCProperties` PDFium, like other readers,
-//! draws every layer, and its page import does not reliably carry the page
-//! `/Properties` mapping either. PDFium has no API to write that entry into
-//! the new catalog, so every source with optional content is refused with
-//! [`PageOpError::OptionalContent`]. Layer support is follow-up #3411.
+//! draws every layer. A source whose layers the writer cannot keep exactly
+//! (lopdf cannot read it, or an imported page does not match its source
+//! page) is refused with [`PageOpError::OptionalContent`].
 //!
 //! Encrypted sources, including owner-password-only files that open without
 //! a password, are refused with [`PageOpError::Encrypted`]: a new document
@@ -29,6 +33,9 @@
 //! engine jobs of at most [`IMPORT_CHUNK_PAGES`] pages, so viewer renders can
 //! interleave on the single PDFium thread.
 
+use crate::catalog::{
+    self, CatalogError, CatalogPlan, PartSource, Relink, COPIED_KEYS, RELINK_KEY,
+};
 use crate::doc::{OpenError, PdfDocument};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
@@ -40,13 +47,15 @@ use crate::save::{save_as_copy, save_with, FPDF_NO_INCREMENTAL};
 use pdfium_render::prelude::{
     PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_TEXTPAGE,
 };
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_ulong};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// Pages imported per engine job. Each job is one `FPDF_ImportPagesByIndex`
 /// call; resources shared by pages of one source are copied once per call.
@@ -140,8 +149,8 @@ pub enum PageOpError {
     Encrypted {
         source: usize,
     },
-    /// Source `source` has optional content (layers). A new file cannot keep
-    /// what they hide hidden, so page operations refuse it.
+    /// Source `source` has optional content (layers) that the new file
+    /// cannot keep exactly, so page operations refuse it.
     OptionalContent {
         source: usize,
     },
@@ -182,7 +191,7 @@ impl std::fmt::Display for PageOpError {
             ),
             Self::OptionalContent { source } => write!(
                 f,
-                "file {} has layers (optional content); page operations cannot keep them yet",
+                "file {} has layers (optional content) that page operations cannot keep",
                 source + 1
             ),
             Self::PageOutOfRange {
@@ -230,14 +239,31 @@ pub struct Dropped {
     /// A source had a title, author, subject or keywords in its document
     /// information.
     pub metadata: bool,
+    /// A source had XMP metadata (catalog `/Metadata`). It describes the
+    /// source document, so a new file does not keep it.
+    pub xmp_metadata: bool,
+    /// A source's `/Lang` (natural language) was not kept: merged sources
+    /// disagree on it, or the source could not be read independently.
+    pub lang: bool,
+    /// A source's `/ViewerPreferences` were not kept (as `lang`).
+    pub viewer_preferences: bool,
+    /// A source's `/OutputIntents` (colour characterisation) were not kept
+    /// (as `lang`).
+    pub output_intents: bool,
     /// Links to a page of the same document that lead nowhere in the output:
     /// their target page is not in it, or PDFium's import could not remap
     /// them (see `docs/pdf-tool.md`).
     pub internal_links: usize,
     /// The part of `internal_links` whose target page is in the output but
     /// whose link PDFium's import could not remap (a target in another
-    /// import chunk, or a link cycle). In-place Replace refuses these.
+    /// import chunk, or a link cycle). A new file keeps such a link through
+    /// the catalog writer's relink (then it is not in `internal_links`);
+    /// in-place Replace still refuses these (#3420).
     pub unmapped_links: usize,
+    /// Link annotations with no action and no destination that could not be
+    /// matched to their source annotation and were removed. Matched ones
+    /// are kept as they are.
+    pub inert_links: usize,
 }
 
 impl Dropped {
@@ -588,11 +614,25 @@ struct Source {
     probe: PdfDocument,
     /// What the new catalog drops from this source; `internal_links` is 0.
     structure: Dropped,
+    /// The source names `/OCProperties` (and lopdf found it in the catalog).
+    layered: bool,
+    /// The source names each of [`COPIED_KEYS`] somewhere.
+    copied_names: [bool; 3],
+    bytes: Vec<u8>,
+    /// The source as lopdf reads it, parsed on first use.
+    parsed: OnceCell<Option<lopdf::Document>>,
 }
 
 impl Source {
     fn page_count(&self) -> usize {
         self.document.sizes().len()
+    }
+
+    /// The source parsed by lopdf, `None` if lopdf cannot read it.
+    fn lopdf(&self) -> Option<&lopdf::Document> {
+        self.parsed
+            .get_or_init(|| lopdf::Document::load_mem(&self.bytes).ok())
+            .as_ref()
     }
 }
 
@@ -612,9 +652,9 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
-    let document = open_document(index, bytes)?;
+    let document = open_document(index, bytes.clone())?;
     let probe_id = probe.id();
-    let (structure, oc_properties) = with_engine(move |engine| {
+    let (mut structure, names) = with_engine(move |engine| {
         let api = engine.bindings();
         let handle = engine.document_handle(probe_id)?;
         // Serialize the probe copy (never imported from) and read its names.
@@ -640,43 +680,84 @@ fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
                 metadata: ["Title", "Author", "Subject", "Keywords"]
                     .into_iter()
                     .any(meta),
-                internal_links: 0,
-                unmapped_links: 0,
+                ..Dropped::default()
             }
         };
-        Some((structure, names.oc_properties))
+        Some((structure, names.found))
     })
     .ok()
     .flatten()
     .ok_or(PageOpError::Engine)?;
-    if oc_properties {
-        return Err(PageOpError::OptionalContent { source: index });
-    }
-    Ok(Source {
+    let source = Source {
         document,
         probe,
         structure,
+        layered: names[NameScan::OC_PROPERTIES],
+        copied_names: [names[1], names[2], names[3]],
+        bytes,
+        parsed: OnceCell::new(),
+    };
+    if source.layered {
+        // The catalog writer copies the layers from lopdf's reading. A name
+        // lopdf cannot find in the catalog (unreadable file, or a stray name
+        // elsewhere) refuses the source as before: a false positive refuses
+        // a file, a false negative would change what it shows.
+        let in_catalog = source
+            .lopdf()
+            .and_then(|document| document.catalog().ok())
+            .is_some_and(|catalog| {
+                catalog
+                    .iter()
+                    .any(|(key, _)| crate::signatures::decoded(key).as_slice() == b"OCProperties")
+            });
+        if !in_catalog {
+            return Err(PageOpError::OptionalContent { source: index });
+        }
+    }
+    if names[NameScan::METADATA] {
+        // `/Metadata` also names image and page metadata streams; only the
+        // catalog entry is document XMP. Unreadable counts as present.
+        structure.xmp_metadata = source.lopdf().is_none_or(|document| {
+            document.catalog().is_ok_and(|catalog| {
+                catalog
+                    .iter()
+                    .any(|(key, _)| crate::signatures::decoded(key).as_slice() == b"Metadata")
+            })
+        });
+    }
+    Ok(Source {
+        structure,
+        ..source
     })
 }
 
-/// Whether a serialized document names `/OCProperties`, for the
-/// optional-content check.
+/// Which of [`NameScan::NAMES`] a serialized document names anywhere.
 ///
-/// Any optional content refuses the source, not only an OFF state:
-/// membership dictionaries (`/OCMD` with `/P /AllOff`, `/VE [/Not …]`) hide
-/// content with every group ON, and PDFium's page import can lose the page
-/// `/Properties` mapping that ties marked content to them (r5 review of
-/// #3406). The name anywhere in the file counts: a false positive refuses a
-/// file, a false negative would change what it shows.
+/// `/OCProperties` marks a layered source: any optional content needs the
+/// catalog writer, not only an OFF state, because membership dictionaries
+/// (`/OCMD` with `/P /AllOff`, `/VE [/Not …]`) hide content with every group
+/// ON and PDFium's page import can lose the page `/Properties` mapping that
+/// ties marked content to them (r5 review of #3406). The other names gate
+/// reading the source with lopdf for catalog entries.
 #[derive(Default)]
 struct NameScan {
     /// Length and first bytes of the name being read, after its `/`.
     name: Option<(usize, [u8; Self::LONGEST])>,
-    oc_properties: bool,
+    found: [bool; 5],
 }
 
 impl NameScan {
-    const LONGEST: usize = b"OCProperties".len();
+    const LONGEST: usize = b"ViewerPreferences".len();
+    /// `OCProperties`, then [`COPIED_KEYS`], then `Metadata`.
+    const NAMES: [&'static [u8]; 5] = [
+        b"OCProperties",
+        COPIED_KEYS[0],
+        COPIED_KEYS[1],
+        COPIED_KEYS[2],
+        b"Metadata",
+    ];
+    const OC_PROPERTIES: usize = 0;
+    const METADATA: usize = 4;
 
     fn feed(&mut self, data: &[u8]) {
         for &byte in data {
@@ -718,8 +799,10 @@ impl NameScan {
     /// End the name being read, if any (a delimiter or the end of the file).
     fn finish(&mut self) {
         if let Some((len, bytes)) = self.name.take() {
-            if bytes.get(..len) == Some(b"OCProperties".as_slice()) {
-                self.oc_properties = true;
+            if let Some(name) = bytes.get(..len) {
+                for (found, wanted) in self.found.iter_mut().zip(Self::NAMES) {
+                    *found |= name == wanted;
+                }
             }
         }
     }
@@ -743,18 +826,18 @@ fn check_pages(pages: &[usize], count: usize) -> Result<(), PageOpError> {
 }
 
 /// Expected output page for source page `index` turned by `turns` quarter
-/// turns, plus its internal link targets. Text and links come from
-/// the working document, ink from the probe copy.
+/// turns, plus what each of its annotations is as a link. Text and links
+/// come from the working document, ink from the probe copy.
 fn expected_page(
     engine: &Engine,
     source: (u64, u64),
     index: usize,
     turns: u16,
-) -> Option<(ExpectedPage, Vec<Option<usize>>)> {
+) -> Option<(ExpectedPage, Vec<LinkDestination>)> {
     let (id, probe) = source;
     let page = fingerprint(engine, id, index)?;
     let ink = page_ink_of(engine, probe, index, turns)?;
-    let links = internal_link_targets(engine, id, index, None)?;
+    let links = page_links(engine, id, index)?;
     Some((
         ExpectedPage {
             text: page.text,
@@ -765,14 +848,25 @@ fn expected_page(
     ))
 }
 
+/// Internal link targets among `links` (unresolved ones as `None`).
+fn internal_targets(links: &[LinkDestination]) -> impl Iterator<Item = Option<usize>> + '_ {
+    links.iter().filter_map(|link| match link {
+        LinkDestination::Internal(target) => Some(*target),
+        _ => None,
+    })
+}
+
 /// Import `parts` into a new document, [`IMPORT_CHUNK_PAGES`] per engine job.
 ///
 /// `FPDF_ImportPagesByIndex` maps source pages to new pages as it goes, and
 /// the mapping starts over on every call: a link whose target page was not
 /// yet imported in the same call loses its destination. Within each chunk,
 /// link targets are therefore imported before the pages that link to them,
-/// and the chunk is then moved into its intended order. Links across chunks
-/// or in a cycle can still be lost; [`Dropped::internal_links`] counts them.
+/// and the chunk is then moved into its intended order. A link that still
+/// lost its target (across chunks, or in a cycle) is tagged and relinked by
+/// the catalog writer, which writes the source destination with the output
+/// page. Links to pages outside the output are removed and counted in
+/// [`Dropped::internal_links`].
 fn assemble(
     parts: &[(&Source, Vec<usize>)],
     turns: &[u16],
@@ -784,13 +878,26 @@ fn assemble(
     let target = PdfDocument::create_empty().ok_or(PageOpError::Engine)?;
     let target_id = target.id();
     let mut pages = Vec::new();
+    let mut page_sources = Vec::new();
+    let mut relinks: Vec<Relink> = Vec::new();
     let mut dropped = Dropped::default();
     let mut source_links = 0;
     let mut output_links = 0;
+    // Links tagged for the catalog writer to relink.
+    let mut tagged_links = 0;
     // Links whose target page is part of the output (same source part).
     let mut remappable_links = 0;
-    for (source, indices) in parts {
-        let included: HashSet<usize> = indices.iter().copied().collect();
+    let mut offset = 0;
+    for (part, (source, indices)) in parts.iter().enumerate() {
+        // Source page → its output page.
+        let output_of: Arc<HashMap<usize, usize>> = Arc::new(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(position, &page)| (page, offset + position))
+                .collect(),
+        );
+        offset += indices.len();
         let source_id = source.document.id();
         let probe_id = source.probe.id();
         let structure = source.structure;
@@ -801,6 +908,8 @@ fn assemble(
         dropped.tagged |= structure.tagged;
         dropped.page_labels |= structure.page_labels;
         dropped.metadata |= structure.metadata;
+        dropped.xmp_metadata |= structure.xmp_metadata;
+        page_sources.extend(indices.iter().map(|&page| (part, page)));
         for chunk in indices.chunks(IMPORT_CHUNK_PAGES) {
             progress.check()?;
             let chunk = chunk.to_vec();
@@ -808,6 +917,8 @@ fn assemble(
                 .iter()
                 .map(|&page| turns.get(page).copied().unwrap_or(0))
                 .collect();
+            let chunk_output_of = Arc::clone(&output_of);
+            let first_relink = relinks.len();
             let imported = with_engine(move |engine| {
                 let expected = chunk
                     .iter()
@@ -817,10 +928,9 @@ fn assemble(
                 let targets: Vec<Vec<_>> = expected
                     .iter()
                     .map(|(_, links)| {
-                        links
-                            .iter()
+                        internal_targets(links)
                             .flatten()
-                            .filter_map(|target| chunk.iter().position(|page| page == target))
+                            .filter_map(|target| chunk.iter().position(|&page| page == target))
                             .collect()
                     })
                     .collect();
@@ -860,40 +970,54 @@ fn assemble(
                         return None;
                     }
                 }
-                let mut kept = 0;
-                for (offset, ((want, _), targets)) in expected.iter().zip(targets).enumerate() {
-                    let index = at as usize + offset;
+                let mut fixed = LinkFix {
+                    next_relink: first_relink,
+                    ..LinkFix::default()
+                };
+                for (position, (want, links)) in expected.iter().enumerate() {
+                    let index = at as usize + position;
                     engine.page(target_id, index, |page, api, _| unsafe {
                         let rotation = c_int::from(want.rotation / 90);
                         if api.FPDFPage_GetRotation(page) != rotation {
                             api.FPDFPage_SetRotation(page, rotation);
                         }
                     })?;
-                    let mapped: Vec<_> = targets
-                        .into_iter()
-                        .map(|position| at as usize + position)
-                        .collect();
-                    kept += internal_link_targets(engine, target_id, index, Some(&mapped))?.len();
+                    fix_links(
+                        engine,
+                        target_id,
+                        index,
+                        chunk[position],
+                        links,
+                        &chunk_output_of,
+                        &mut fixed,
+                    )?;
                 }
-                Some((expected, kept))
+                Some((expected, fixed))
             })
             .ok()
             .flatten()
             .ok_or(PageOpError::Engine)?;
-            let (expected, kept) = imported;
+            let (expected, fixed) = imported;
             progress.advance(expected.len());
-            source_links += expected.iter().map(|(_, links)| links.len()).sum::<usize>();
+            source_links += expected
+                .iter()
+                .map(|(_, links)| internal_targets(links).count())
+                .sum::<usize>();
             remappable_links += expected
                 .iter()
-                .flat_map(|(_, links)| links.iter().flatten())
-                .filter(|target| included.contains(target))
+                .flat_map(|(_, links)| internal_targets(links).flatten())
+                .filter(|target| output_of.contains_key(target))
                 .count();
-            output_links += kept;
+            output_links += fixed.kept;
+            tagged_links += fixed.relinks.len();
+            dropped.inert_links += fixed.inert_removed;
+            relinks.extend(fixed.relinks.into_iter().map(|mut relink| {
+                relink.part = part;
+                relink
+            }));
             pages.extend(expected.into_iter().map(|(page, _)| page));
         }
     }
-    dropped.internal_links = source_links.saturating_sub(output_links);
-    dropped.unmapped_links = remappable_links.saturating_sub(output_links);
     progress.check()?;
     let bytes = with_engine(move |engine| {
         let handle = engine.document_handle(target_id)?;
@@ -903,6 +1027,51 @@ fn assemble(
     .flatten()
     .ok_or(PageOpError::Engine)?;
     // A cancel raised during serialization still produces nothing.
+    progress.check()?;
+
+    // Internal links PDFium's import remapped by itself.
+    let pdfium_kept = output_links - tagged_links;
+    // The catalog writer reads a source with lopdf only when it needs it.
+    let plan = CatalogPlan {
+        parts: parts
+            .iter()
+            .enumerate()
+            .map(|(part, (source, _))| {
+                let wanted = source.layered
+                    || source.copied_names.iter().any(|&seen| seen)
+                    || relinks.iter().any(|relink| relink.part == part);
+                PartSource {
+                    document: if wanted { source.lopdf() } else { None },
+                    layered: source.layered,
+                }
+            })
+            .collect(),
+        pages: page_sources,
+        relinks,
+    };
+    let bytes = if plan.needed() {
+        let (bytes, unkept) = catalog::finish(bytes, &plan).map_err(|error| match error {
+            CatalogError::Layers(part) => PageOpError::OptionalContent { source: part },
+            CatalogError::Output => PageOpError::Engine,
+        })?;
+        output_links -= unkept.relinks;
+        dropped.lang |= unkept.keys[0];
+        dropped.viewer_preferences |= unkept.keys[1];
+        dropped.output_intents |= unkept.keys[2];
+        bytes
+    } else {
+        bytes
+    };
+    // Names seen in a source lopdf cannot read: report them as dropped.
+    for ((source, _), part) in parts.iter().zip(&plan.parts) {
+        if part.document.is_none() {
+            dropped.lang |= source.copied_names[0];
+            dropped.viewer_preferences |= source.copied_names[1];
+            dropped.output_intents |= source.copied_names[2];
+        }
+    }
+    dropped.internal_links = source_links.saturating_sub(output_links);
+    dropped.unmapped_links = remappable_links.saturating_sub(pdfium_kept);
     progress.check()?;
     Ok(PageOpOutput {
         bytes,
@@ -1002,42 +1171,137 @@ fn page_ink_of(engine: &Engine, id: u64, index: usize, turns: u16) -> Option<usi
     render_page(engine, id, index, turns, VERIFY_RENDER_WIDTH).map(|bgra| ink_pixels(&bgra))
 }
 
-/// Read internal targets, including unresolved destinations. On imported
-/// pages, remove links PDFium could not remap, including links whose Dest
-/// or GoTo action was stripped during import.
-fn internal_link_targets(
+/// What each annotation of page `index` is as a link, by annotation index.
+fn page_links(engine: &Engine, id: u64, index: usize) -> Option<Vec<LinkDestination>> {
+    let document = engine.document_handle(id)?;
+    engine.page(id, index, |page, api, _| {
+        (0..unsafe { api.FPDFPage_GetAnnotCount(page) })
+            .map(|index| unsafe {
+                let annotation = api.FPDFPage_GetAnnot(page, index);
+                if annotation.is_null() {
+                    return LinkDestination::Other;
+                }
+                let link = link_destination(api, document, annotation);
+                api.FPDFPage_CloseAnnot(annotation);
+                link
+            })
+            .collect()
+    })
+}
+
+/// Link bookkeeping for one chunk of imported pages.
+#[derive(Default)]
+struct LinkFix {
+    /// Internal links kept (remapped by PDFium, or tagged for relinking).
+    kept: usize,
+    /// Inert links removed because they could not be matched.
+    inert_removed: usize,
+    /// Links tagged for the catalog writer (`part` is filled in later).
+    relinks: Vec<Relink>,
+    /// Index of the next relink in the whole output.
+    next_relink: usize,
+}
+
+/// Settle the links of imported page `index` (source page `source_page`,
+/// whose annotations are `source`).
+///
+/// When the imported page has as many annotations as its source page (the
+/// import copies `/Annots` in order), each annotation is matched by index:
+/// an internal link to a page in the output stays if PDFium remapped it to
+/// that page and is tagged for relinking otherwise; one to a page outside
+/// the output, or to nowhere, is removed; an inert link (no action, no
+/// destination) stays. Without that match, internal links PDFium did not
+/// remap to a page their source links lead to are removed, and inert links
+/// are removed and counted.
+fn fix_links(
     engine: &Engine,
     id: u64,
     index: usize,
-    allowed: Option<&[usize]>,
-) -> Option<Vec<Option<usize>>> {
+    source_page: usize,
+    source: &[LinkDestination],
+    output_of: &HashMap<usize, usize>,
+    fixed: &mut LinkFix,
+) -> Option<()> {
     let document = engine.document_handle(id)?;
+    let wanted: Vec<usize> = internal_targets(source)
+        .flatten()
+        .filter_map(|target| output_of.get(&target).copied())
+        .collect();
     engine.page(id, index, |page, api, _| {
-        let mut targets = Vec::new();
-        for index in (0..unsafe { api.FPDFPage_GetAnnotCount(page) }).rev() {
-            let annotation = unsafe { api.FPDFPage_GetAnnot(page, index) };
+        let count = unsafe { api.FPDFPage_GetAnnotCount(page) };
+        let matched = usize::try_from(count).ok() == Some(source.len());
+        let mut inert_unmatched = false;
+        for annot in (0..count).rev() {
+            let annotation = unsafe { api.FPDFPage_GetAnnot(page, annot) };
             if annotation.is_null() {
                 continue;
             }
             let link = link_destination(api, document, annotation);
+            let keep = if matched {
+                match (&source[annot as usize], &link) {
+                    (LinkDestination::Internal(Some(target)), _) => {
+                        match output_of.get(target) {
+                            Some(&to) if matches!(link, LinkDestination::Internal(Some(t)) if t == to) => true,
+                            Some(&to) => {
+                                let tag = fixed.next_relink.to_string();
+                                let tagged = unsafe {
+                                    api.FPDFAnnot_SetStringValue_str(annotation, RELINK_KEY, &tag)
+                                } != 0;
+                                if tagged {
+                                    fixed.relinks.push(Relink {
+                                        part: 0,
+                                        page: index,
+                                        source_page,
+                                        source_annot: annot as usize,
+                                        source_target: *target,
+                                        target: to,
+                                    });
+                                    fixed.next_relink += 1;
+                                }
+                                tagged
+                            }
+                            None => false,
+                        }
+                    }
+                    (LinkDestination::Internal(None), _) => false,
+                    _ => true,
+                }
+            } else {
+                match link {
+                    LinkDestination::Internal(Some(target)) => wanted.contains(&target),
+                    LinkDestination::Internal(None) => false,
+                    LinkDestination::Inert => {
+                        inert_unmatched = true;
+                        false
+                    }
+                    LinkDestination::Other => true,
+                }
+            };
             unsafe { api.FPDFPage_CloseAnnot(annotation) };
-            match (link, allowed) {
-                (LinkDestination::Internal(target), None) => targets.push(target),
-                (LinkDestination::Internal(Some(target)), Some(allowed))
-                    if allowed.contains(&target) =>
-                {
-                    targets.push(Some(target));
+            if keep {
+                if matched {
+                    fixed.kept += usize::from(matches!(
+                        source[annot as usize],
+                        LinkDestination::Internal(Some(_))
+                    ));
+                } else {
+                    fixed.kept += usize::from(matches!(link, LinkDestination::Internal(_)));
                 }
-                (LinkDestination::Internal(_) | LinkDestination::Inert, Some(_)) => {
-                    (unsafe { api.FPDFPage_RemoveAnnot(page, index) } != 0).then_some(())?;
-                }
-                _ => {}
+            } else {
+                (unsafe { api.FPDFPage_RemoveAnnot(page, annot) } != 0).then_some(())?;
             }
         }
-        Some(targets)
+        if inert_unmatched {
+            fixed.inert_removed += source
+                .iter()
+                .filter(|link| matches!(link, LinkDestination::Inert))
+                .count();
+        }
+        Some(())
     })?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkDestination {
     Other,
     Inert,

@@ -3,6 +3,7 @@
 //! Native PDFium handles never leave the engine thread. Callers interact
 //! through [`PdfDocument`] or queue synchronous work via [`with_engine`].
 
+mod catalog;
 pub mod clipboard;
 pub mod doc;
 pub mod engine;

@@ -1061,8 +1061,11 @@ fn a_hidden_layer_never_becomes_visible_in_a_published_copy() {
         let path = folder.path().join("layers.pdf");
         let source = hidden_layer(big);
         std::fs::write(&path, &source).unwrap();
-        match extract(source.clone(), &[0], &mut none()) {
-            Err(error) => assert!(error.to_string().contains("layers"), "{error}"),
+        let published = match extract(source.clone(), &[0], &mut none()) {
+            Err(error) => {
+                assert!(error.to_string().contains("layers"), "{error}");
+                false
+            }
             Ok(output) => {
                 let same = exact_render(&source, 0) == exact_render(&output.bytes, 0);
                 let written = output.write(&path, "layers (copy).pdf");
@@ -1074,10 +1077,17 @@ fn a_hidden_layer_never_becomes_visible_in_a_published_copy() {
                     pdfium_ink(&output.bytes, 0),
                     output.dropped,
                 );
+                written.is_ok()
             }
-        }
+        };
         assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
-        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
+        // A copy exists only when it renders like its source (#3411 keeps
+        // layers; earlier, every layered source was refused).
+        let mut names = vec!["layers.pdf"];
+        if published {
+            names.insert(0, "layers (copy).pdf");
+        }
+        assert_eq!(file_names(folder.path()), names);
     }
 }
 
@@ -1137,8 +1147,11 @@ fn content_hidden_by_a_membership_dictionary_never_becomes_visible() {
         let source = membership(rule);
         assert!(pdfium_ink(&source, 0) < visible, "{rule}: stamp not hidden");
         std::fs::write(&path, &source).unwrap();
-        match extract(source.clone(), &[0], &mut none()) {
-            Err(error) => assert!(error.to_string().contains("layers"), "{rule}: {error}"),
+        let published = match extract(source.clone(), &[0], &mut none()) {
+            Err(error) => {
+                assert!(error.to_string().contains("layers"), "{rule}: {error}");
+                false
+            }
             Ok(output) => {
                 let same = exact_render(&source, 0) == exact_render(&output.bytes, 0);
                 let written = output.write(&path, "layers (copy).pdf");
@@ -1150,62 +1163,219 @@ fn content_hidden_by_a_membership_dictionary_never_becomes_visible() {
                     pdfium_ink(&output.bytes, 0),
                     output.dropped,
                 );
+                written.is_ok()
             }
-        }
+        };
         assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
-        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
+        // A copy exists only when it renders like its source (#3411 keeps
+        // layers; earlier, every layered source was refused).
+        let mut names = vec!["layers.pdf"];
+        if published {
+            names.insert(0, "layers (copy).pdf");
+        }
+        assert_eq!(file_names(folder.path()), names);
     }
 }
 
+/// Every layered fixture: hidden, membership rules, OFF base state, usage
+/// applied by `/AS`, and layers that all draw.
+fn layered_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("hidden", hidden_layer(true)),
+        ("hidden small", hidden_layer(false)),
+        ("AllOff", membership("/P /AllOff")),
+        ("VE Not", membership("/VE [/Not {ocg} 0 R]")),
+        ("AnyOn", membership("/P /AnyOn")),
+        ("BaseState OFF", layered("/BaseState /OFF", true, "")),
+        (
+            "BaseState OFF ON []",
+            layered("/BaseState /OFF /ON []", true, ""),
+        ),
+        ("all ON", layered("", true, "")),
+        ("ON listed", layered("/ON [{ocg} 0 R]", true, "")),
+        ("Unchanged", layered("/BaseState /Unchanged", true, "")),
+        (
+            "AS usage OFF",
+            with_view_usage_off(&layered(
+                "/AS [<< /Event /View /OCGs [{ocg} 0 R] /Category [/View] >>]",
+                true,
+                "",
+            )),
+        ),
+    ]
+}
+
+/// #3411 item 1: layers are kept. Fails on 2f9ea7449, where every page op
+/// refused these sources with `OptionalContent`.
 #[test]
-fn every_page_op_refuses_a_source_with_optional_content() {
-    let hidden = hidden_layer(false);
-    let refused = PageOpError::OptionalContent { source: 0 };
-    assert_eq!(extract(hidden.clone(), &[0], &mut none()), Err(refused));
-    assert_eq!(delete(hidden.clone(), &[0], &mut none()), Err(refused));
-    assert_eq!(reorder(hidden.clone(), &[0], &mut none()), Err(refused));
-    assert_eq!(
-        rotate(hidden.clone(), &[0], Rotation::Clockwise90, &mut none()),
-        Err(refused)
+fn every_page_op_keeps_layers_and_what_they_hide() {
+    // Control: the fixture's hidden and visible states render differently.
+    assert_ne!(
+        exact_render(&hidden_layer(true), 0),
+        exact_render(&layered("", true, ""), 0)
     );
-    assert_eq!(
-        split(
-            hidden.clone(),
-            &Split::Every(NonZeroUsize::MIN),
-            &mut none()
-        ),
-        Err(refused)
-    );
-    let two = merge(vec![hidden.clone(), hidden.clone()], &mut none()).unwrap_err();
-    assert_eq!(two, refused);
-    // The second of three sources: the error names it.
-    assert_eq!(
-        merge(
-            vec![plain(1, 0.1), hidden.clone(), plain(1, 0.5)],
-            &mut none()
-        ),
-        Err(PageOpError::OptionalContent { source: 1 })
-    );
-    // Every OFF state, and membership dictionaries with every group ON.
-    for source in [
-        membership("/P /AllOff"),
-        membership("/VE [/Not {ocg} 0 R]"),
-        membership("/P /AnyOn"),
-    ] {
-        assert_eq!(extract(source, &[0], &mut none()), Err(refused));
-    }
-    for config in [
-        "/BaseState /OFF",
-        "/BaseState /OFF /ON []",
-        "/AS [<< /Event /View /OCGs [{ocg} 0 R] /Category [/View] >>]",
-    ] {
-        let mut source = layered(config, false, "");
-        if config.starts_with("/AS") {
-            // The usage the /AS entry applies.
-            source = with_view_usage_off(&source);
+    for (name, source) in layered_fixtures() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("layers.pdf");
+        std::fs::write(&path, &source).unwrap();
+        let outputs = [
+            ("extract", extract(source.clone(), &[0], &mut none())),
+            ("reorder", reorder(source.clone(), &[0], &mut none())),
+            ("merge", merge(vec![source.clone()], &mut none())),
+            (
+                "split",
+                split(
+                    source.clone(),
+                    &Split::Every(NonZeroUsize::MIN),
+                    &mut none(),
+                )
+                .map(|mut parts| parts.remove(0)),
+            ),
+        ];
+        for (op, output) in outputs {
+            let output = output.unwrap_or_else(|e| panic!("{name} {op}: {e}"));
+            assert!(catalog_has(&output.bytes, b"OCProperties"), "{name} {op}");
+            assert!(
+                exact_render(&source, 0) == exact_render(&output.bytes, 0),
+                "{name} {op}: the page renders differently (ink {} -> {})",
+                pdfium_ink(&source, 0),
+                pdfium_ink(&output.bytes, 0),
+            );
+            output
+                .write(&path, "layers (copy).pdf")
+                .unwrap_or_else(|e| panic!("{name} {op}: {e}"));
         }
-        assert_eq!(extract(source, &[0], &mut none()), Err(refused), "{config}");
+        // Rotation: the safe writer's ink check of the turned page. Only for
+        // one text line: PDFium extracts two lines of a turned page in the
+        // other order, so the publish check refuses those with or without
+        // layers (an S3 limitation, not a layer one).
+        let turned = rotate(source.clone(), &[0], Rotation::Clockwise90, &mut none()).unwrap();
+        assert!(catalog_has(&turned.bytes, b"OCProperties"), "{name}");
+        if !turned.pages[0].text.contains('\n') {
+            turned.write(&path, "layers (turned).pdf").unwrap();
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            source,
+            "{name}: source untouched"
+        );
     }
+}
+
+/// `n` pages, each with its own text, a big mark in the same layer `/L1`
+/// (OFF) and its own `/Resources`.
+fn layered_pages(n: usize) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let ocg = w.add("<< /Type /OCG /Name (Draft stamp) >>");
+    let kids: Vec<usize> = (0..n)
+        .map(|index| {
+            let content = format!(
+                "BT /F1 24 Tf 0 0 0 rg 36 150 Td (Page {}) Tj ET /OC /L1 BDC 0.8 0.2 0.2 rg {} 20 120 100 re f EMC",
+                index + 1,
+                20 + (index % 5) * 30
+            );
+            let c = w.stream("", content.as_bytes());
+            w.add(format!(
+                "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
+                 /Resources << /Font << /F1 {helv} 0 R >> /Properties << /L1 {ocg} 0 R >> >> \
+                 /Contents {c} 0 R >>"
+            ))
+        })
+        .collect();
+    let kids: Vec<String> = kids.iter().map(|k| format!("{k} 0 R")).collect();
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
+    );
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R \
+             /OCProperties << /OCGs [{ocg} 0 R] /D << /Order [{ocg} 0 R] /OFF [{ocg} 0 R] >> >> >>"
+        ),
+    );
+    w.finish(catalog)
+}
+
+/// The resolved `/OCProperties` of `bytes`.
+fn oc_properties(document: &Document) -> lopdf::Dictionary {
+    let catalog = document.catalog().unwrap();
+    match catalog.get(b"OCProperties").unwrap() {
+        Object::Reference(id) => document.get_dictionary(*id).unwrap().clone(),
+        other => other.as_dict().unwrap().clone(),
+    }
+}
+
+fn resolved<'d>(document: &'d Document, object: &'d Object) -> &'d Object {
+    match object {
+        Object::Reference(id) => document.get_object(*id).unwrap(),
+        other => other,
+    }
+}
+
+/// #3411 item 1 across import chunks and merges: PDFium copies a shared
+/// group once per chunk; the output has one group per source group, and a
+/// merge keeps each source's default state. Fails on 2f9ea7449 (refused).
+#[test]
+fn layers_stay_one_group_across_chunks_and_merge_keeps_each_state() {
+    let n = IMPORT_CHUNK_PAGES * 2 + 5;
+    let source = layered_pages(n);
+    let reversed: Vec<usize> = (0..n).rev().collect();
+    let output = reorder(source.clone(), &reversed, &mut none()).unwrap();
+    let document = Document::load_mem(&output.bytes).unwrap();
+    let properties = oc_properties(&document);
+    let groups = properties.get(b"OCGs").unwrap().as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{properties:?}");
+    let group = groups[0].as_reference().unwrap();
+    for (number, &page) in document.get_pages().iter() {
+        let page = document.get_dictionary(page).unwrap();
+        let resources = resolved(&document, page.get(b"Resources").unwrap())
+            .as_dict()
+            .unwrap();
+        let props = resolved(&document, resources.get(b"Properties").unwrap())
+            .as_dict()
+            .unwrap();
+        assert_eq!(
+            props.get(b"L1").unwrap().as_reference().unwrap(),
+            group,
+            "page {number}"
+        );
+    }
+    for index in [0, IMPORT_CHUNK_PAGES, n - 1] {
+        assert!(
+            exact_render(&source, n - 1 - index) == exact_render(&output.bytes, index),
+            "page {index}"
+        );
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("layers.pdf");
+    std::fs::write(&path, &source).unwrap();
+    output.write(&path, "reversed.pdf").unwrap();
+
+    // Merge: one hidden and one visible layer, each kept as it was.
+    let hidden = hidden_layer(true);
+    let visible = layered("", true, "");
+    let merged = merge(
+        vec![hidden.clone(), plain(1, 0.4), visible.clone()],
+        &mut none(),
+    )
+    .unwrap();
+    assert!(exact_render(&hidden, 0) == exact_render(&merged.bytes, 0));
+    assert!(exact_render(&visible, 0) == exact_render(&merged.bytes, 2));
+    let document = Document::load_mem(&merged.bytes).unwrap();
+    let properties = oc_properties(&document);
+    assert_eq!(
+        properties.get(b"OCGs").unwrap().as_array().unwrap().len(),
+        2
+    );
+    let config = resolved(&document, properties.get(b"D").unwrap())
+        .as_dict()
+        .unwrap();
+    assert_eq!(config.get(b"OFF").unwrap().as_array().unwrap().len(), 1);
+    merged.write(&path, "merged.pdf").unwrap();
 }
 
 /// `bytes` with every optional content group given a `/Usage` whose view
@@ -1228,25 +1398,10 @@ fn with_view_usage_off(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Layers that all draw by default are refused too: the copy would lose the
-/// configuration and the page `/Properties` mapping (r5 review of #3406).
+/// A source without `/OCProperties` has nothing to report, even with an
+/// `/Off` name (a checkbox state).
 #[test]
-fn layers_that_are_all_visible_are_refused_too() {
-    for config in ["", "/ON [{ocg} 0 R]", "/BaseState /Unchanged"] {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("layers.pdf");
-        let source = layered(config, false, "");
-        std::fs::write(&path, &source).unwrap();
-        assert_eq!(
-            extract(source.clone(), &[0], &mut none()),
-            Err(PageOpError::OptionalContent { source: 0 }),
-            "{config}"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), source, "source untouched");
-        assert_eq!(file_names(folder.path()), ["layers.pdf"]);
-    }
-    // Control: the same page without /OCProperties is processed and has
-    // nothing to report, even with an /Off name (a checkbox state).
+fn an_unlayered_source_has_nothing_to_report() {
     let mut w = fixture::Writer::new();
     let catalog = w.reserve();
     let pages = w.reserve();
@@ -1260,6 +1415,7 @@ fn layers_that_are_all_visible_are_refused_too() {
     w.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
     let unlayered = extract(w.finish(catalog), &[0], &mut none()).unwrap();
     assert!(unlayered.dropped.is_empty(), "{:?}", unlayered.dropped);
+    assert!(!catalog_has(&unlayered.bytes, b"OCProperties"));
 }
 
 /// [`hidden_layer`] with `/OCProperties` packed in an ASCIIHex-encoded object
@@ -1339,18 +1495,23 @@ fn hidden_layer_in_object_stream() -> Vec<u8> {
     out
 }
 
+/// The packed layer is found and kept (or, if lopdf cannot read the file,
+/// the source is refused); it never becomes visible.
 #[test]
-fn a_hidden_layer_packed_in_an_object_stream_is_refused() {
+fn a_hidden_layer_packed_in_an_object_stream_stays_hidden() {
     let source = hidden_layer_in_object_stream();
     let has = |needle: &[u8]| source.windows(needle.len()).any(|w| w == needle);
     assert!(!has(b"/OCProperties") && !has(b"/OFF"));
     // The fixture opens and PDFium resolves the packed objects.
     let document = PdfDocument::open(source.clone(), None).unwrap();
     assert_eq!(document.page_text(0).unwrap().trim(), "Visible text line");
-    assert_eq!(
-        extract(source, &[0], &mut none()),
-        Err(PageOpError::OptionalContent { source: 0 })
-    );
+    match extract(source.clone(), &[0], &mut none()) {
+        Err(error) => assert_eq!(error, PageOpError::OptionalContent { source: 0 }),
+        Ok(output) => {
+            assert!(catalog_has(&output.bytes, b"OCProperties"));
+            assert!(exact_render(&source, 0) == exact_render(&output.bytes, 0));
+        }
+    }
 }
 
 #[test]
@@ -1392,4 +1553,287 @@ fn tagging_page_labels_and_document_info_are_reported_when_dropped() {
             ..Dropped::default()
         }
     );
+}
+
+// ---- #3411: cross-chunk links, inert links, catalog entries ----
+
+/// `n` pages "Page 1" … "Page n" with three internal links whose targets
+/// sit in another import chunk: page 1 → page n (`/Dest` with `/XYZ`), page
+/// n → page 1 (GoTo action, `/Fit`), page 2 → page n − 1 (named
+/// destination in the `/Names` tree, `/FitH`).
+fn far_links(n: usize) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let helv = w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let ids: Vec<usize> = (0..n).map(|_| w.reserve()).collect();
+    for (index, &id) in ids.iter().enumerate() {
+        let content = format!("BT /F1 24 Tf 36 150 Td (Page {}) Tj ET", index + 1);
+        let c = w.stream("", content.as_bytes());
+        let link = match index {
+            0 => Some(format!("/Dest [{} 0 R /XYZ 10 20 0]", ids[n - 1])),
+            1 => Some("/Dest (far)".to_string()),
+            i if i == n - 1 => Some(format!("/A << /S /GoTo /D [{} 0 R /Fit] >>", ids[0])),
+            _ => None,
+        };
+        let annots = link
+            .map(|link| {
+                let annot = w.add(format!(
+                    "<< /Type /Annot /Subtype /Link /Rect [30 140 200 180] /Border [0 0 0] {link} >>"
+                ));
+                format!("/Annots [{annot} 0 R]")
+            })
+            .unwrap_or_default();
+        w.set(
+            id,
+            format!(
+                "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
+                 /Resources << /Font << /F1 {helv} 0 R >> >> /Contents {c} 0 R {annots} >>"
+            ),
+        );
+    }
+    let kids: Vec<String> = ids.iter().map(|k| format!("{k} 0 R")).collect();
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
+    );
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R \
+             /Names << /Dests << /Names [(far) [{} 0 R /FitH 100]] >> >> >>",
+            ids[n - 2]
+        ),
+    );
+    w.finish(catalog)
+}
+
+/// The `/Dest` of the only link on 1-based page `page`, with its page
+/// reference as a 1-based page number.
+fn only_dest(bytes: &[u8], page: u32) -> (u32, Vec<Object>) {
+    let document = Document::load_mem(bytes).unwrap();
+    let pages = document.get_pages();
+    let links = link_annotations(&document, pages[&page]);
+    assert_eq!(links.len(), 1, "page {page}");
+    assert!(
+        links[0].get(b"OkilumRelink").is_err(),
+        "page {page}: relink tag left"
+    );
+    let dest = links[0]
+        .get(b"Dest")
+        .unwrap_or_else(|_| panic!("page {page}: no /Dest in {:?}", links[0]))
+        .as_array()
+        .unwrap();
+    let target = dest[0].as_reference().unwrap();
+    let number = pages.iter().find(|(_, &id)| id == target).map(|(&n, _)| n);
+    (number.unwrap(), dest[1..].to_vec())
+}
+
+/// #3411 item 2. Fails on 2f9ea7449: the three links were removed and
+/// counted in `dropped.internal_links` (3).
+#[test]
+fn links_across_import_chunks_are_relinked_in_a_new_file() {
+    let n = IMPORT_CHUNK_PAGES + 8;
+    let n32 = n as u32;
+    let source = far_links(n);
+    let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+    let all: Vec<usize> = (0..n).collect();
+    let output = extract(source.clone(), &all, &mut none()).unwrap();
+    assert_eq!(output.dropped.internal_links, 0, "{:?}", output.dropped);
+    assert_eq!(
+        only_dest(&output.bytes, 1),
+        (
+            n32,
+            vec![
+                name("XYZ"),
+                Object::Integer(10),
+                Object::Integer(20),
+                Object::Integer(0)
+            ]
+        )
+    );
+    assert_eq!(
+        only_dest(&output.bytes, 2),
+        (n32 - 1, vec![name("FitH"), Object::Integer(100)])
+    );
+    assert_eq!(only_dest(&output.bytes, n32), (1, vec![name("Fit")]));
+    // PDFium follows the written destinations too.
+    let reopened = PdfDocument::open(output.bytes.clone(), None).unwrap();
+    assert_eq!(reopened.sizes().len(), n);
+
+    // Reversed: every link follows its pages.
+    let reversed: Vec<usize> = (0..n).rev().collect();
+    let output = reorder(source.clone(), &reversed, &mut none()).unwrap();
+    assert_eq!(output.dropped.internal_links, 0, "{:?}", output.dropped);
+    assert_eq!(only_dest(&output.bytes, n32).0, 1);
+    assert_eq!(only_dest(&output.bytes, n32 - 1).0, 2);
+    assert_eq!(only_dest(&output.bytes, 1).0, n32);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("links.pdf");
+    std::fs::write(&path, &source).unwrap();
+    output.write(&path, "reversed.pdf").unwrap();
+
+    // A target outside the output is still removed and reported.
+    let part: Vec<usize> = (0..n - 1).collect();
+    let output = extract(source, &part, &mut none()).unwrap();
+    assert_eq!(output.dropped.internal_links, 1, "{:?}", output.dropped);
+    let document = Document::load_mem(&output.bytes).unwrap();
+    assert!(link_annotations(&document, document.get_pages()[&1]).is_empty());
+    assert_eq!(only_dest(&output.bytes, 2).0, n32 - 1);
+}
+
+/// Two pages; page 1 has a link with no action and no destination (drawn
+/// with a border) and a link to page 2.
+fn inert_link() -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let first = w.reserve();
+    let second = w.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] >>"
+    ));
+    let inert =
+        w.add("<< /Type /Annot /Subtype /Link /Rect [10 10 100 40] /Border [0 0 2] /C [0 0 1] >>");
+    let to_second = w.add(format!(
+        "<< /Type /Annot /Subtype /Link /Rect [10 60 100 90] /Dest [{second} 0 R /Fit] >>"
+    ));
+    w.set(
+        first,
+        format!(
+            "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] \
+             /Annots [{inert} 0 R {to_second} 0 R] >>"
+        ),
+    );
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{first} 0 R {second} 0 R] /Count 2 >>"),
+    );
+    w.set(catalog, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+    w.finish(catalog)
+}
+
+/// #3411 item 3: a link with no action and no destination is kept as it
+/// is. Fails on 2f9ea7449, which removed it without a report.
+#[test]
+fn inert_links_are_kept() {
+    let source = inert_link();
+    let output = extract(source.clone(), &[0], &mut none()).unwrap();
+    let document = Document::load_mem(&output.bytes).unwrap();
+    let links = link_annotations(&document, document.get_pages()[&1]);
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert!(links[0].get(b"Dest").is_err() && links[0].get(b"A").is_err());
+    assert_eq!(
+        links[0].get(b"Border").unwrap().as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(output.dropped.internal_links, 1);
+    // Both pages kept: both links stay.
+    let output = reorder(source, &[1, 0], &mut none()).unwrap();
+    let document = Document::load_mem(&output.bytes).unwrap();
+    assert_eq!(
+        link_annotations(&document, document.get_pages()[&2]).len(),
+        2
+    );
+    assert_eq!(output.dropped.internal_links, 0);
+}
+
+/// One page with `/Lang`, `/ViewerPreferences`, `/OutputIntents` (with an
+/// ICC profile stream) and XMP `/Metadata` in its catalog.
+fn catalog_data(lang: &str) -> Vec<u8> {
+    let mut w = fixture::Writer::new();
+    let catalog = w.reserve();
+    let pages = w.reserve();
+    let page = w.add(format!(
+        "<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 300 200] >>"
+    ));
+    let profile = w.stream("/N 3", b"fake ICC profile bytes");
+    let xmp = w.stream(
+        "/Type /Metadata /Subtype /XML",
+        b"<x:xmpmeta xmlns:x='adobe:ns:meta/'></x:xmpmeta>",
+    );
+    w.set(
+        pages,
+        format!("<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>"),
+    );
+    w.set(
+        catalog,
+        format!(
+            "<< /Type /Catalog /Pages {pages} 0 R /Lang ({lang}) \
+             /ViewerPreferences << /DisplayDocTitle true /Direction /R2L >> \
+             /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFA1 \
+             /OutputConditionIdentifier (sRGB) /DestOutputProfile {profile} 0 R >>] \
+             /Metadata {xmp} 0 R >>"
+        ),
+    );
+    w.finish(catalog)
+}
+
+/// #3411 item 4: `/Lang`, `/ViewerPreferences` and `/OutputIntents` are
+/// copied; a merge keeps them only where its sources agree. Fails on
+/// 2f9ea7449, whose new catalog had none of them.
+#[test]
+fn language_viewer_preferences_and_output_intents_are_kept() {
+    let source = catalog_data("he-IL");
+    for output in [
+        extract(source.clone(), &[0], &mut none()).unwrap(),
+        merge(vec![source.clone(), catalog_data("he-IL")], &mut none()).unwrap(),
+    ] {
+        let document = Document::load_mem(&output.bytes).unwrap();
+        let catalog = document.catalog().unwrap();
+        assert_eq!(catalog.get(b"Lang").unwrap().as_str().unwrap(), b"he-IL");
+        let prefs = resolved(&document, catalog.get(b"ViewerPreferences").unwrap())
+            .as_dict()
+            .unwrap();
+        assert_eq!(prefs.get(b"Direction").unwrap().as_name().unwrap(), b"R2L");
+        let intents = resolved(&document, catalog.get(b"OutputIntents").unwrap())
+            .as_array()
+            .unwrap();
+        let intent = resolved(&document, &intents[0]).as_dict().unwrap();
+        let profile = resolved(&document, intent.get(b"DestOutputProfile").unwrap())
+            .as_stream()
+            .unwrap();
+        assert_eq!(profile.content, b"fake ICC profile bytes");
+        // XMP describes the source document and is not copied.
+        assert!(catalog.get(b"Metadata").is_err());
+    }
+    // Sources that disagree: the entry is left out.
+    let merged = merge(vec![source, catalog_data("en-GB")], &mut none()).unwrap();
+    assert!(!catalog_has(&merged.bytes, b"Lang"));
+    assert!(catalog_has(&merged.bytes, b"ViewerPreferences"));
+}
+
+/// #3411 items 3 and 4: what is not kept is reported.
+#[test]
+fn catalog_entries_and_inert_links_not_kept_are_reported() {
+    let source = catalog_data("he-IL");
+    let output = extract(source.clone(), &[0], &mut none()).unwrap();
+    assert_eq!(
+        output.dropped,
+        Dropped {
+            xmp_metadata: true,
+            ..Dropped::default()
+        }
+    );
+    let merged = merge(vec![source, catalog_data("en-GB")], &mut none()).unwrap();
+    assert_eq!(
+        merged.dropped,
+        Dropped {
+            xmp_metadata: true,
+            lang: true,
+            ..Dropped::default()
+        }
+    );
+    let merged = merge(vec![catalog_data("he-IL"), plain(1, 0.2)], &mut none()).unwrap();
+    assert_eq!(
+        merged.dropped,
+        Dropped {
+            xmp_metadata: true,
+            lang: true,
+            viewer_preferences: true,
+            output_intents: true,
+            ..Dropped::default()
+        }
+    );
+    let kept = extract(inert_link(), &[0], &mut none()).unwrap();
+    assert_eq!(kept.dropped.inert_links, 0);
 }
