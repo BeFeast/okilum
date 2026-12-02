@@ -108,6 +108,8 @@ pub struct State {
     /// `Properties` variant, does not discard the whole state.
     #[serde(default)]
     pub properties_collapsed: bool,
+    #[serde(default)]
+    pub open_drafts_collapsed: bool,
     /// Show `_`/`.` files and folders in the tree for this root (#395).
     #[serde(default)]
     pub show_hidden: bool,

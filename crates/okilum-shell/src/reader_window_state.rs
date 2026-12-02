@@ -263,6 +263,7 @@ impl Reader {
             tree_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
             sidebar: reader_sidebar::State::default(),
+            open_drafts: Default::default(),
             sidebar_path: None,
             agents_offer: reader_agents_offer::Offer::default(),
             agent_document: None,
@@ -370,6 +371,7 @@ impl Reader {
         .detach();
         this.install_source_lifecycle(window, cx);
         this.watch_open_note(cx);
+        this.load_open_drafts(cx);
         this.start_session_records(cx);
         #[cfg(any(unix, windows))]
         if let Some(state) = &this.session_directory {
@@ -385,6 +387,7 @@ impl Reader {
     /// the reconciled baseline, including directory hints. Overflow needs reconcile.
     pub(super) fn poll_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_workbench_clock(cx);
+        self.refresh_open_drafts_clock(cx);
         if self.shared_session.is_some() {
             if !self.loading.as_ref().is_some_and(|load| load.active) {
                 self.poll_shared_session(window, cx);
