@@ -429,6 +429,9 @@ impl Reader {
         ));
         let width_label = (width_applies && !show_width).then(|| note_width_label(cx));
         let pin_reader = cx.entity().downgrade();
+        let draft_file = self
+            .current_draft()
+            .map(|folder| folder.join(reader_untitled::FILE));
         row.child(document_more_button(
             move |mut menu: gpui_component::menu::PopupMenu,
                   window: &mut Window,
@@ -568,17 +571,19 @@ impl Reader {
                 }
                 #[cfg(any(unix, windows))]
                 {
-                    let reader = reader.clone();
-                    let rel = rel.clone();
-                    menu = menu.separator().item(
+                    menu = menu.separator().item(if let Some(file) = &draft_file {
+                        reader_untitled::discard::menu_item(reader.clone(), file.clone())
+                    } else {
+                        let reader = reader.clone();
+                        let rel = rel.clone();
                         PopupMenuItem::new(platform::labels::Os::CURRENT.move_to_trash()).on_click(
                             move |_, window, cx| {
                                 let _ = reader.update(cx, |this, cx| {
                                     this.delete_path(rel.clone(), window, cx);
                                 });
                             },
-                        ),
-                    );
+                        )
+                    });
                 }
                 menu.separator().menu(
                     if is_file { "Close file" } else { "Close note" },
@@ -685,7 +690,12 @@ impl Reader {
 
     pub(super) fn render_empty_vault(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);
-        let name = super::vault_name::shown(&self.vault_root, cx);
+        let scratch = self.discarded_scratch_folder();
+        let name = if scratch {
+            "Scratch".into()
+        } else {
+            super::vault_name::shown(&self.vault_root, cx)
+        };
         let mut recent = v_flex().w_full().min_w_0().gap_1();
         let shown: Vec<(String, String)> = self
             .sidebar
@@ -784,13 +794,17 @@ impl Reader {
                                 div()
                                     .text_sm()
                                     .text_color(p.text_muted)
-                                    .child("Create a note or pick up where you left off."),
+                                    .child(if scratch {
+                                        "Open Recent or create a new scratch draft."
+                                    } else {
+                                        "Create a note or pick up where you left off."
+                                    }),
                             ),
                     ),
             )
             // A vault without notes yet is new, not broken (#1123).
             .when(
-                self.vault.notes.is_empty() && self.vault.inventory_scanned,
+                !scratch && self.vault.notes.is_empty() && self.vault.inventory_scanned,
                 |view| {
                     view.child(
                         div()
@@ -805,7 +819,16 @@ impl Reader {
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .when(cfg!(any(unix, windows)), |actions| {
+                    .when(scratch, |actions| {
+                        actions.child(empty_action(
+                            "empty-new-scratch",
+                            "New scratch",
+                            IconName::Plus,
+                            Box::new(NewUntitled),
+                            cx,
+                        ))
+                    })
+                    .when(!scratch && cfg!(any(unix, windows)), |actions| {
                         actions.child(empty_action(
                             "empty-new-note",
                             "New note",
@@ -814,7 +837,7 @@ impl Reader {
                             cx,
                         ))
                     })
-                    .when(!self.vault.notes.is_empty(), |actions| {
+                    .when(!scratch && !self.vault.notes.is_empty(), |actions| {
                         actions.child(empty_action(
                             "empty-search-notes",
                             "Search notes",

@@ -497,13 +497,47 @@ impl FileEditor {
     /// does). While the returned lock lives, no editor can take ownership of
     /// the file, so the caller may classify or remove it (#1528).
     pub fn claim_idle(path: &Path, state: &Path) -> Result<Option<EditorLock>> {
+        Self::claim_journal(&Self::journal_key(path)?, state)
+    }
+
+    fn claim_journal(key: &str, state: &Path) -> Result<Option<EditorLock>> {
         fs::create_dir_all(state).context(RECOVERY_UNAVAILABLE)?;
-        let lock = state.join(format!("{}.lock", Self::journal_key(path)?));
+        let lock = state.join(format!("{key}.lock"));
         match EditorLock::acquire(&lock) {
             Ok(lock) => Ok(Some(lock)),
             Err(error) if lock_busy(&error) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Claim a source for removal after its latest revision is on disk.
+    /// A journal can show up in Recover notes once its source goes missing,
+    /// even when it is clean. Remove that redundant record with the lock held,
+    /// leaving any distinct unacknowledged revision untouched.
+    pub fn claim_idle_for_removal(path: &Path, state: &Path) -> Result<Option<EditorLock>> {
+        anyhow::ensure!(path.canonicalize()? == path, "The draft path changed");
+        let key = Self::resolved_journal_key(path);
+        let Some(lock) = Self::claim_journal(&key, state)? else {
+            return Ok(None);
+        };
+        let journal = state.join(format!("{key}.json"));
+        let metadata = match fs::symlink_metadata(&journal) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(lock)),
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(metadata.is_file(), "Invalid editor recovery record");
+        let draft: Draft = serde_json::from_slice(&fs::read(&journal)?)?;
+        anyhow::ensure!(
+            draft.path == path
+                && ((!draft.pending_input && draft.text == draft.base)
+                    || Text::from(fs::read_to_string(path)?) == draft.text),
+            "The draft still has unacknowledged edits"
+        );
+        fs::remove_file(journal)?;
+        #[cfg(unix)]
+        File::open(state)?.sync_all()?;
+        Ok(Some(lock))
     }
 
     /// The journal name for `path`, as `has_unsaved_draft` derives it.
@@ -517,10 +551,11 @@ impl FileEditor {
                 .join(path.file_name().context("Source has no filename")?),
             Err(error) => return Err(error.into()),
         };
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(path.as_os_str().as_encoded_bytes())
-        ))
+        Ok(Self::resolved_journal_key(&path))
+    }
+
+    fn resolved_journal_key(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
     }
 
     /// Keep `path`'s unsaved recovery draft in recovery, but free the path

@@ -320,6 +320,15 @@ impl Reader {
                     }
                 },
             );
+            let discard = cx.subscribe_in(
+                &view,
+                window,
+                |this, _, draft: &gallery::DiscardDraft, window, cx| {
+                    if this.recent_switcher.gallery_open {
+                        this.confirm_discard_draft(draft.0.clone(), window, cx);
+                    }
+                },
+            );
             let observed = cx.entity();
             let lifecycle = cx.observe_in(&observed, window, |this, _, window, cx| {
                 if !this.recent_switcher.gallery_open {
@@ -347,7 +356,7 @@ impl Reader {
                 appearance: self.recent_gallery_appearance(cx),
                 focused: false,
                 navigation: self.pane.navigation.generation,
-                _subscriptions: vec![input_events, opened, lifecycle, appearance],
+                _subscriptions: vec![input_events, opened, discard, lifecycle, appearance],
             });
         }
         self.recent_switcher.gallery_open = true;
@@ -411,6 +420,25 @@ impl Reader {
         );
         entries.truncate(40);
         entries
+    }
+
+    pub(super) fn refresh_recent_drafts(
+        &mut self,
+        discarded: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(file) = discarded {
+            self.recent_switcher
+                .external
+                .retain(|entry| Path::new(&entry.path) != file);
+        }
+        if self.recent_switcher.gallery_open {
+            self.load_recent_external(cx);
+        } else {
+            self.recent_switcher.external_generation =
+                self.recent_switcher.external_generation.wrapping_add(1);
+        }
+        cx.notify();
     }
 
     /// Read drafts, cross-vault recent documents, and standalone files off the
@@ -501,8 +529,9 @@ impl Reader {
                     reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
                 for (file, at) in files {
                     // Drafts are listed above, saved or not.
-                    if reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file))
-                        .is_some()
+                    if !file.is_file()
+                        || reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file))
+                            .is_some()
                     {
                         continue;
                     }
