@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use okilum_t3::projects::{
     picker::{
-        Group, GroupKey, KindFilter, ManagerObservation, PickerModel, Problem, Row, RowKey,
+        Group, GroupKey, KindFilter, ManagerObservation, Order, PickerModel, Problem, Row, RowKey,
         RowStatus,
     },
     Discovery, Kind, Project,
@@ -55,6 +55,10 @@ pub const HYBRID_ICON: &str = "icons/project-hybrid.svg";
 pub const ACTIVITY_ICON: &str = "icons/activity.svg";
 /// The file tree's density: rows of 13 px text, no second line.
 const ROW_HEIGHT: f32 = 26.;
+/// A T3 row has two lines: the name, then «repository · vault folder».
+const T3_ROW_HEIGHT: f32 = 40.;
+/// Wide enough for the two-line T3 rows and their status words (01.12 mockup).
+const T3_POPOVER_WIDTH: f32 = 460.;
 const ICON_SLOT: f32 = 16.;
 
 /// The one picture in front of a project's name, here, in the title bar,
@@ -106,6 +110,35 @@ pub fn activity_badge(
         .into_any_element()
 }
 
+/// The row's live status at its right edge: a dot and what it means,
+/// «running», «waiting for you» or «failed», with the count when above one.
+pub fn t3_status(activity: &okilum_t3::projects::catalog::Activity, cx: &App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let count = activity.count();
+    let (color, label) = if activity.failed > 0 {
+        (theme.danger, "failed")
+    } else if activity.waiting > 0 {
+        (theme.warning, "waiting for you")
+    } else {
+        (theme.success, "running")
+    };
+    h_flex()
+        .flex_none()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .text_color(theme.muted_foreground)
+        .when(count > 0, |status| {
+            status
+                .child(div().size(px(7.)).rounded_full().bg(color))
+                .child(if count > 1 {
+                    format!("{label} · {count}")
+                } else {
+                    label.to_owned()
+                })
+        })
+        .into_any_element()
+}
+
 /// The project's kind, where a project is listed without its avatar (⌘K).
 pub fn kind_icon(project: &Project) -> Icon {
     Icon::default().path(match project.kind {
@@ -149,6 +182,10 @@ pub struct RecentsChanged(pub Vec<PathBuf>);
 /// in `Popover` while a project is active; the host leaves and dismisses.
 #[derive(Clone, Debug)]
 pub struct LeaveProject;
+/// «Open in T3» at the foot of the title-bar switcher: the host opens the
+/// active T3 project in the T3 desktop app.
+#[derive(Clone, Debug)]
+pub struct OpenInT3;
 /// A right-click on a project's row: the host offers «Change icon…» at the
 /// pointer (#1627).
 #[derive(Clone, Debug)]
@@ -182,6 +219,7 @@ pub struct ProjectsPicker {
 impl EventEmitter<Selected> for ProjectsPicker {}
 impl EventEmitter<RecentsChanged> for ProjectsPicker {}
 impl EventEmitter<LeaveProject> for ProjectsPicker {}
+impl EventEmitter<OpenInT3> for ProjectsPicker {}
 impl EventEmitter<ProjectMenu> for ProjectsPicker {}
 impl EventEmitter<NewProject> for ProjectsPicker {}
 impl EventEmitter<DismissEvent> for ProjectsPicker {}
@@ -253,6 +291,10 @@ impl ProjectsPicker {
         self.model.set_query(query.clone());
         self.input
             .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.rebuild(cx);
+    }
+    pub fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
+        self.model.set_order(order);
         self.rebuild(cx);
     }
     pub fn set_filter(&mut self, filter: KindFilter, cx: &mut Context<Self>) {
@@ -355,7 +397,12 @@ impl ProjectsPicker {
         if let Some(index) = self.items.iter().position(
             |item| matches!(item, Item::Project(r) if Some(&r.key) == self.selected.as_ref()),
         ) {
-            self.scroll.scroll_to_item(index);
+            // The first row of a section brings its header along, so the list
+            // never opens with unlabelled rows at the top.
+            let header = index
+                .checked_sub(1)
+                .filter(|above| matches!(self.items[*above], Item::Header(_)));
+            self.scroll.scroll_to_item(header.unwrap_or(index));
         }
     }
     /// Palette adapters can route their Up/Down actions here without moving focus.
@@ -411,11 +458,13 @@ impl ProjectsPicker {
     fn render_header(&self, group: &Group, index: usize, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let name = group.label.to_uppercase();
+        let t3 = self.model.is_t3();
         let label = match &group.unavailable {
             Some(reason) => format!("{name} · {reason}"),
-            None if group.key == GroupKey::Recent => name,
+            None if group.key == GroupKey::Recent || t3 => name,
             None => format!("{name} · {}", group.count),
         };
+        let count = (t3 && group.unavailable.is_none()).then(|| group.count.to_string());
         div()
             .id(("project-section", index))
             .debug_selector(move || format!("project-section-{index}"))
@@ -435,7 +484,18 @@ impl ProjectsPicker {
                 let reason = gpui::SharedString::from(reason);
                 header.tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
             })
-            .child(label)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .children(count.map(|count| {
+                        div()
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(count)
+                    })),
+            )
     }
     /// ⚠ for a project.yaml problem, the activity glyph while the manager
     /// works; the tooltip says which. Nothing otherwise.
@@ -453,7 +513,101 @@ impl ProjectsPicker {
             .child(icon.xsmall().text_color(color))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
     }
-    fn render_row(&self, row: &Row, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A T3 project (01.12 mockup): avatar, the name over a muted
+    /// «repository · vault folder» line, the live status at the right edge.
+    fn render_t3_row(
+        &self,
+        row: &Row,
+        t3: &picker::T3Entry,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let key = row.key.clone();
+        let hovered_key = key.clone();
+        let menu_project = row.project.clone();
+        let linked = t3.peer.is_some();
+        let theme = cx.theme();
+        let selected = self.selected.as_ref() == Some(&row.key);
+        let active = row.key.t3_id.is_some() && self.active_t3 == row.key.t3_id;
+        let hover = theme.list_hover;
+        let muted = theme.muted_foreground;
+        let detail = t3
+            .repository
+            .iter()
+            .map(String::as_str)
+            .chain(Some(row.location.as_str()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        h_flex()
+            .id(("project-choice", index))
+            .debug_selector(move || format!("project-choice-{index}"))
+            .w_full()
+            .min_w_0()
+            .h(px(T3_ROW_HEIGHT))
+            .flex_none()
+            .px_2()
+            .gap_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .when(selected, |r| r.bg(theme.list_active))
+            .hover(move |r| r.bg(hover))
+            .child(
+                div()
+                    .id(("project-icon", index))
+                    .debug_selector(move || format!("project-icon-{index}"))
+                    .flex_none()
+                    .child(avatar_slot(Some(row_icon(row, cx)))),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .line_height(px(18.))
+                            .child(row.project.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(muted)
+                            .child(detail),
+                    ),
+            )
+            .child(t3_status(&t3.activity, cx))
+            .when(active, |r| {
+                r.child(Icon::new(IconName::Check).small().text_color(muted))
+            })
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if this.selected.as_ref() != Some(&hovered_key) {
+                    this.selected = Some(hovered_key.clone());
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = Some(key.clone());
+                this.confirm(cx);
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |_, _, _, cx| {
+                    if !linked && !menu_project.folder.as_os_str().is_empty() {
+                        cx.stop_propagation();
+                        cx.emit(ProjectMenu(menu_project.clone()));
+                    }
+                }),
+            )
+            .into_any_element()
+    }
+    fn render_row(&self, row: &Row, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(t3) = &row.t3 {
+            return self.render_t3_row(row, t3, index, cx);
+        }
         let key = row.key.clone();
         let hovered_key = key.clone();
         let menu_project = row.project.clone();
@@ -557,6 +711,7 @@ impl ProjectsPicker {
                     }
                 }),
             )
+            .into_any_element()
     }
     /// A folder whose Project manifest cannot be read: a muted row with the
     /// same ⚠ after its name; the reason is in the tooltip.
@@ -582,6 +737,48 @@ impl ProjectsPicker {
                 index,
                 cx,
             ))
+    }
+    /// Groups / By activity, the same segmented control as the kind filter.
+    fn render_order(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (track, thumb) = (theme.muted, theme.background);
+        let (on, off) = (theme.foreground, theme.muted_foreground);
+        let current = self.model.order();
+        h_flex().w_full().child(
+            h_flex()
+                .id("project-order")
+                .debug_selector(|| "project-order".into())
+                .flex_none()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .bg(track)
+                .children(Order::ALL.into_iter().enumerate().map(|(i, order)| {
+                    let selected = current == order;
+                    div()
+                        .id(("project-order", i))
+                        .debug_selector(move || format!("project-order-{i}"))
+                        .h(px(22.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .text_color(if selected { on } else { off })
+                        .when(selected, |d| {
+                            d.bg(thumb)
+                                .shadow_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                        })
+                        .when(!selected, |d| d.hover(move |d| d.text_color(on)))
+                        .child(order.label())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_order(order, cx);
+                            this.focus_input(window, cx);
+                        }))
+                })),
+        )
     }
     /// All / Code / Knowledge / Hybrid as one compact segmented control.
     fn render_filter(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -652,7 +849,11 @@ impl Render for ProjectsPicker {
             .key_context("ProjectsPicker")
             .when(popover, |d| {
                 d.occlude()
-                    .w(px(400.))
+                    .w(px(if self.model.is_t3() {
+                        T3_POPOVER_WIDTH
+                    } else {
+                        400.
+                    }))
                     .max_w(window.viewport_size().width - px(24.))
                     .p_2()
                     .rounded_lg()
@@ -676,6 +877,9 @@ impl Render for ProjectsPicker {
             });
         if own_controls && !self.model.is_t3() {
             content = content.child(self.render_filter(cx));
+        }
+        if own_controls && self.model.is_t3() {
+            content = content.child(self.render_order(cx));
         }
         if let Some(error) = self.model.connection_error() {
             content = content.child(
@@ -724,7 +928,7 @@ impl Render for ProjectsPicker {
                 )
                 .children(self.items.iter().enumerate().map(|(i, item)| match item {
                     Item::Header(group) => self.render_header(group, i, cx).into_any_element(),
-                    Item::Project(row) => self.render_row(row, i, cx).into_any_element(),
+                    Item::Project(row) => self.render_row(row, i, cx),
                     Item::Problem(problem) => {
                         self.render_problem(problem, i, cx).into_any_element()
                     }
@@ -760,7 +964,17 @@ impl Render for ProjectsPicker {
                         )
                     })
                     .child(div().flex_1())
-                    .when(popover, |d| {
+                    .when(popover && self.active_t3.is_some(), |d| {
+                        d.child(
+                            Button::new("projects-picker-open-t3")
+                                .ghost()
+                                .small()
+                                .label("Open in T3 ↗")
+                                .debug_selector(|| "projects-picker-open-t3".into())
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenInT3))),
+                        )
+                    })
+                    .when(popover && self.active_t3.is_none(), |d| {
                         d.child(
                             div()
                                 .px_2()

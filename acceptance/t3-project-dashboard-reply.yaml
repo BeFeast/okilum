@@ -103,7 +103,7 @@ steps:
   - id: waiting-before-reply
     keys: [Up, Return]
     wait: 1
-    text_order: [Waiting for you, Approval needed]
+    text_order: [WAITING FOR YOU, Approval needed]
   - id: worker-reply-action
     text_order: [Approval needed, Reply]
   - id: inline-question
@@ -121,10 +121,10 @@ steps:
     text: Retry same action
     t3_commands: 1
   - id: retry-resumes-worker
-    click: [645, 384]
+    click: [388, 357]
     wait: 1
-    text_order: [Running now, Approval needed]
-    text_absent: Waiting for you
+    text_order: [RUNNING NOW, Approval needed]
+    text_absent: decide
     t3_commands: 2
   - id: leave-cedar
     click: [38, 22]
@@ -138,7 +138,7 @@ steps:
   - id: vault-question
     keys: [Down, Return]
     wait: 2
-    text_order: [Pine Desk, Waiting for you, Choose keyboard shortcuts, Reply]
+    text_order: [Pine Desk, WAITING FOR YOU, Choose keyboard shortcuts, Reply]
   - id: draft-in-manager
     click_word: Reply
     click_region: [200, 140, 940, 190]

@@ -71,8 +71,15 @@ fn missing_handler(cx: &App) -> anyhow::Result<bool> {
     return windows_protocol_registered().map(|registered| !registered);
     #[cfg(target_os = "macos")]
     return Ok(!macos_protocol_registered());
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    return Ok(!linux::protocol_registered());
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", not(test)))))]
     Ok(false)
+}
+
+/// Whether the `t3code://` desktop handler is installed (unknown counts as yes).
+pub fn handler_available(cx: &App) -> bool {
+    !missing_handler(cx).unwrap_or(false)
 }
 
 fn open_thread(

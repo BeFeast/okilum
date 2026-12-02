@@ -21,6 +21,8 @@ pub struct Sources {
 pub struct Blocks {
     pub goal: Option<String>,
     pub builds: Vec<String>,
+    /// The daily note the builds come from, for the «daily ↗» chip.
+    pub daily: Option<NoteRow>,
     pub questions: Option<Questions>,
     pub reviews: Vec<NoteRow>,
     pub notes: Vec<NoteRow>,
@@ -34,6 +36,8 @@ pub struct Questions {
 pub struct NoteRow {
     pub path: String,
     pub title: String,
+    /// Last modification, where the row is a recent note.
+    pub modified: Option<std::time::SystemTime>,
 }
 
 impl Sources {
@@ -87,12 +91,24 @@ impl Sources {
                 items,
             })
         });
-        let builds = self
+        let daily_path = self
             .log
             .as_ref()
-            .and_then(|log| newest_daily(&root, &log.join("daily")))
-            .and_then(|daily| read_note(&root, &daily))
+            .and_then(|log| newest_daily(&root, &log.join("daily")));
+        let builds = daily_path
+            .as_ref()
+            .and_then(|daily| read_note(&root, daily))
             .map_or_else(Vec::new, |daily| beta_builds(&daily));
+        let daily = daily_path
+            .filter(|_| !builds.is_empty())
+            .map(|path| NoteRow {
+                title: path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().chars().take(10).collect())
+                    .unwrap_or_default(),
+                path: note_path(&path),
+                modified: None,
+            });
         let reviews = match NowFeed::load(&root) {
             LoadOutcome::Ready(feed) => feed
                 .ready_to_review()
@@ -103,6 +119,7 @@ impl Sources {
                 .map(|item| NoteRow {
                     path: item.source_path.clone(),
                     title: item.title.clone(),
+                    modified: None,
                 })
                 .collect(),
             _ => Vec::new(),
@@ -110,6 +127,7 @@ impl Sources {
         Blocks {
             goal,
             builds,
+            daily,
             questions,
             reviews,
             notes: self.recent_notes(&root),
@@ -139,6 +157,7 @@ impl Sources {
                 let row = NoteRow {
                     path: note_path(path),
                     title: path.file_stem()?.to_string_lossy().into_owned(),
+                    modified: Some(modified),
                 };
                 Some((modified, row))
             })

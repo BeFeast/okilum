@@ -280,7 +280,7 @@ impl Feed {
             });
         }
     }
-    pub(in crate::project) fn set_timeline_runs(
+    pub(crate) fn set_timeline_runs(
         &mut self,
         thread: &str,
         values: &[Value],
@@ -524,24 +524,28 @@ impl Feed {
             .aria_expanded(expanded)
             // Keep disclosure buttons at the surrounding controls' tab depth.
             .key_context("ManagerWorkDisclosure")
+            .px(px(design::INSET))
+            // Left-aligned with the messages, never centered by the column.
             .child(
-                Button::new("work-group-toggle")
-                    .ghost()
-                    .icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label(label)
-                    .accessibility_label(if expanded {
-                        "Collapse work"
-                    } else {
-                        "Expand work"
-                    })
-                    .debug_selector(|| "manager-work-toggle".into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_work_group(key.clone(), window, cx)
-                    })),
+                h_flex().child(
+                    Button::new("work-group-toggle")
+                        .ghost()
+                        .icon(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(label)
+                        .accessibility_label(if expanded {
+                            "Collapse work"
+                        } else {
+                            "Expand work"
+                        })
+                        .debug_selector(|| "manager-work-toggle".into())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_work_group(key.clone(), window, cx)
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -581,19 +585,23 @@ impl Feed {
             .id(SharedString::from(format!("fold-{key:?}")))
             .aria_expanded(expanded)
             .key_context("ManagerResponseDisclosure")
+            .px(px(design::INSET))
+            // Left-aligned with the messages, never centered by the column.
             .child(
-                Button::new("completed-fold-toggle")
-                    .ghost()
-                    .icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .label(label)
-                    .debug_selector(|| "manager-fold-toggle".into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_fold(key.clone(), window, cx)
-                    })),
+                h_flex().child(
+                    Button::new("completed-fold-toggle")
+                        .ghost()
+                        .icon(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(label)
+                        .debug_selector(|| "manager-fold-toggle".into())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_fold(key.clone(), window, cx)
+                        })),
+                ),
             )
             .into_any_element()
     }
