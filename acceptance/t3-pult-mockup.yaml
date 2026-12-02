@@ -164,12 +164,13 @@ steps:
     wait: 2
     text_order: [Brain, Okilum, Scribe]
   - id: dashboard
-    type: Okilum
+    # The fixture vault path contains «okilum»: query the repository instead.
+    type: befeast/okilum
     keys_after_type: [Return]
     wait: 2
     text_order: [Okilum, Projects and Sync in daily use]
   - id: picker-popover
-    click: [100, 21]
+    click: [306, 22]
     wait: 1
     text_order: [Brain, Okilum, Scribe]
   - id: close-popover

@@ -499,7 +499,7 @@ impl ReadingHistory {
                 }
             }
         }
-        docs.sort_by(|a, b| b.at.cmp(&a.at));
+        docs.sort_by_key(|doc| std::cmp::Reverse(doc.at));
         docs.truncate(RECENT_DOCUMENTS);
         Ok(docs)
     }

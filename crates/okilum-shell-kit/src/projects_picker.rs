@@ -28,7 +28,14 @@ pub use okilum_t3::projects::picker;
 
 gpui::actions!(
     projects_picker,
-    [NextProject, PreviousProject, AcceptProject, DismissProjects]
+    [
+        NextProject,
+        PreviousProject,
+        NextProjectPage,
+        PreviousProjectPage,
+        AcceptProject,
+        DismissProjects
+    ]
 );
 struct KeysInstalled;
 impl Global for KeysInstalled {}
@@ -38,12 +45,22 @@ fn init(cx: &mut App) {
     }
     cx.set_global(KeysInstalled);
     crate::project_avatar::init(cx);
-    cx.bind_keys([
-        KeyBinding::new("down", NextProject, Some("ProjectsPicker > Input")),
-        KeyBinding::new("up", PreviousProject, Some("ProjectsPicker > Input")),
-        KeyBinding::new("enter", AcceptProject, Some("ProjectsPicker > Input")),
-        KeyBinding::new("escape", DismissProjects, Some("ProjectsPicker > Input")),
-    ]);
+    for context in ["ProjectsPicker > Input", "ProjectsPicker > ProjectList"] {
+        let context = Some(context);
+        cx.bind_keys([
+            KeyBinding::new("down", NextProject, context),
+            KeyBinding::new("up", PreviousProject, context),
+            KeyBinding::new("pagedown", NextProjectPage, context),
+            KeyBinding::new("pageup", PreviousProjectPage, context),
+            KeyBinding::new("enter", AcceptProject, context),
+            KeyBinding::new("escape", DismissProjects, context),
+        ]);
+    }
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        DismissProjects,
+        Some("ProjectsPicker"),
+    )]);
 }
 
 /// The title-bar switcher outside a project (#1519).
@@ -113,27 +130,26 @@ pub fn activity_badge(
 /// The row's live status at its right edge: a dot and what it means,
 /// «running», «waiting for you» or «failed», with the count when above one.
 pub fn t3_status(activity: &okilum_t3::projects::catalog::Activity, cx: &App) -> gpui::AnyElement {
+    use okilum_t3::projects::catalog::State;
     let theme = cx.theme();
-    let count = activity.count();
-    let (color, label) = if activity.failed > 0 {
-        (theme.danger, "failed")
-    } else if activity.waiting > 0 {
-        (theme.warning, "waiting for you")
-    } else {
-        (theme.success, "running")
+    let headline = activity.headline();
+    let color = match headline {
+        Some((State::Failed, _)) => theme.danger,
+        Some((State::Waiting, _)) => theme.warning,
+        _ => theme.success,
     };
     h_flex()
         .flex_none()
         .gap(px(6.))
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
-        .when(count > 0, |status| {
+        .when_some(headline, |status, (state, count)| {
             status
                 .child(div().size(px(7.)).rounded_full().bg(color))
                 .child(if count > 1 {
-                    format!("{label} · {count}")
+                    format!("{} · {count}", state.label())
                 } else {
-                    label.to_owned()
+                    state.label().to_owned()
                 })
         })
         .into_any_element()
@@ -173,8 +189,9 @@ pub enum Presentation {
     Page,
 }
 /// The host must revalidate and activate this project through its existing pipeline.
+/// Fields: `(project, t3_project_id, optional_thread_id)`.
 #[derive(Clone, Debug)]
-pub struct Selected(pub Project, pub Option<String>);
+pub struct Selected(pub Project, pub Option<String>, pub Option<String>);
 /// Emitted by `record_opened` only after the host confirms successful activation.
 #[derive(Clone, Debug)]
 pub struct RecentsChanged(pub Vec<PathBuf>);
@@ -195,6 +212,12 @@ pub struct ProjectMenu(pub Project);
 #[derive(Clone, Debug)]
 pub struct NewProject;
 
+pub enum ConnectionAction {
+    RetryLocal,
+    RetryLinked,
+    Settings,
+}
+
 #[derive(Clone)]
 enum Item {
     Header(Group),
@@ -212,6 +235,7 @@ pub struct ProjectsPicker {
     active: Option<PathBuf>,
     active_t3: Option<String>,
     scroll: ScrollHandle,
+    list_focus: FocusHandle,
     focus_on_mount: bool,
     loading: bool,
     _input_subscription: Subscription,
@@ -222,6 +246,7 @@ impl EventEmitter<LeaveProject> for ProjectsPicker {}
 impl EventEmitter<OpenInT3> for ProjectsPicker {}
 impl EventEmitter<ProjectMenu> for ProjectsPicker {}
 impl EventEmitter<NewProject> for ProjectsPicker {}
+impl EventEmitter<ConnectionAction> for ProjectsPicker {}
 impl EventEmitter<DismissEvent> for ProjectsPicker {}
 impl Focusable for ProjectsPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -267,6 +292,7 @@ impl ProjectsPicker {
             active: None,
             active_t3: None,
             scroll: ScrollHandle::new(),
+            list_focus: cx.focus_handle().tab_stop(true),
             focus_on_mount: presentation != Presentation::Embedded,
             loading: false,
             _input_subscription: subscription,
@@ -304,7 +330,7 @@ impl ProjectsPicker {
     pub fn update_discovery(&mut self, discovery: Discovery, cx: &mut Context<Self>) {
         self.model.refresh(discovery);
         self.loading = false;
-        self.rebuild(cx);
+        self.refresh(cx);
     }
     pub fn update_t3(
         &mut self,
@@ -317,7 +343,7 @@ impl ProjectsPicker {
     ) {
         self.model.refresh_t3(entries, recent, linked, error);
         self.loading = loading;
-        self.rebuild(cx);
+        self.refresh(cx);
     }
 
     pub fn set_active_t3(&mut self, active: Option<String>, cx: &mut Context<Self>) {
@@ -361,10 +387,23 @@ impl ProjectsPicker {
     pub fn record_opened(&mut self, folder: &Path, cx: &mut Context<Self>) {
         if self.model.record_opened(folder) {
             cx.emit(RecentsChanged(self.model.recent().to_vec()));
-            self.rebuild(cx);
+            self.refresh(cx);
         }
     }
+    /// After the user changed what the list shows (search, order, filter):
+    /// bring the selected row into view.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_items();
+        self.scroll_to_selection();
+        cx.notify();
+    }
+    /// After the data changed underneath (T3 updates, discovery, recents):
+    /// keep the user's scroll offset; only their own moves scroll (#3447).
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_items();
+        cx.notify();
+    }
+    fn rebuild_items(&mut self) {
         self.items.clear();
         for mut group in self.model.groups() {
             let rows = std::mem::take(&mut group.rows);
@@ -380,18 +419,24 @@ impl ProjectsPicker {
             .any(|item| matches!(item, Item::Project(r) if Some(&r.key) == self.selected.as_ref()))
         {
             let old_id = self.selected.as_ref().and_then(|key| key.t3_id.as_ref());
+            let old_thread = self
+                .selected
+                .as_ref()
+                .and_then(|key| key.thread_id.as_ref());
             let keys = self.items.iter().filter_map(|item| match item {
                 Item::Project(row) => Some(&row.key),
                 _ => None,
             });
             self.selected = keys
                 .clone()
-                .find(|key| old_id.is_some() && key.t3_id.as_ref() == old_id)
+                .find(|key| {
+                    old_id.is_some()
+                        && key.t3_id.as_ref() == old_id
+                        && key.thread_id.as_ref() == old_thread
+                })
                 .or_else(|| keys.into_iter().next())
                 .cloned();
         }
-        self.scroll_to_selection();
-        cx.notify();
     }
     fn scroll_to_selection(&self) {
         if let Some(index) = self.items.iter().position(
@@ -427,6 +472,16 @@ impl ProjectsPicker {
         self.scroll_to_selection();
         cx.notify();
     }
+    fn move_selection_page(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let row_height = if self.model.is_t3() {
+            T3_ROW_HEIGHT
+        } else {
+            ROW_HEIGHT
+        };
+        let visible_rows = (self.scroll.bounds().size.height / px(row_height)) as isize;
+        self.move_selection(direction * visible_rows.max(1), cx);
+    }
+
     pub fn confirm(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(selected) = &self.selected else {
             return false;
@@ -437,7 +492,11 @@ impl ProjectsPicker {
         }) else {
             return false;
         };
-        cx.emit(Selected(row.project.clone(), row.key.t3_id.clone()));
+        cx.emit(Selected(
+            row.project.clone(),
+            row.key.t3_id.clone(),
+            row.key.thread_id.clone(),
+        ));
         true
     }
     /// Esc clears an active search first, then dismisses the popover.
@@ -450,19 +509,29 @@ impl ProjectsPicker {
             self.set_query(String::new(), window, cx);
         }
     }
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle(cx).contains_focused(window, cx)
+            || self.list_focus.contains_focused(window, cx)
+    }
+
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
     /// A section label, not a row: small caps-style text over a hairline.
     /// Domains carry their project count; sections never collapse.
-    fn render_header(&self, group: &Group, index: usize, cx: &App) -> impl IntoElement {
+    fn render_header(
+        &self,
+        group: &Group,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let name = group.label.to_uppercase();
         let t3 = self.model.is_t3();
-        let label = match &group.unavailable {
-            Some(reason) => format!("{name} · {reason}"),
-            None if group.key == GroupKey::Recent || t3 => name,
-            None => format!("{name} · {}", group.count),
+        let label = if group.key == GroupKey::Recent || t3 {
+            name
+        } else {
+            format!("{name} · {}", group.count)
         };
         let count = (t3 && group.unavailable.is_none()).then(|| group.count.to_string());
         div()
@@ -496,6 +565,37 @@ impl ProjectsPicker {
                             .child(count)
                     })),
             )
+            .when_some(group.unavailable.clone(), |header, reason| {
+                header
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(reason),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("linked-retry", index))
+                                    .label("Retry")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ConnectionAction::RetryLinked)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("linked-settings", index))
+                                    .label("Settings")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ConnectionAction::Settings)
+                                    })),
+                            ),
+                    )
+            })
     }
     /// ⚠ for a project.yaml problem, the activity glyph while the manager
     /// works; the tooltip says which. Nothing otherwise.
@@ -528,16 +628,36 @@ impl ProjectsPicker {
         let linked = t3.peer.is_some();
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&row.key);
-        let active = row.key.t3_id.is_some() && self.active_t3 == row.key.t3_id;
+        let active = row.key.t3_id.is_some()
+            && row.key.thread_id.is_none()
+            && self.active_t3 == row.key.t3_id;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
-        let detail = t3
-            .repository
-            .iter()
-            .map(String::as_str)
-            .chain(Some(row.location.as_str()))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let peer_label = t3.peer.as_ref().map(|peer| peer.label.as_str());
+        let date = t3.peer.as_ref().and_then(|_| {
+            row.matched_thread
+                .as_ref()
+                .and_then(|thread| thread.last_activity_at)
+                .or(t3.activity.last_activity_at)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+        });
+        let detail = if let Some(thread) = &row.matched_thread {
+            let title = format!("Thread: {}", thread.title);
+            peer_label
+                .into_iter()
+                .chain(date.as_deref())
+                .chain(Some(title.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            peer_label
+                .into_iter()
+                .chain(date.as_deref())
+                .chain(t3.repository.iter().map(String::as_str))
+                .chain(Some(row.location.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         h_flex()
             .id(("project-choice", index))
             .debug_selector(move || format!("project-choice-{index}"))
@@ -835,6 +955,7 @@ impl Render for ProjectsPicker {
         let surface = theme.popover;
         let foreground = theme.popover_foreground;
         let muted = theme.muted_foreground;
+        let notice_background = theme.muted;
         let popover = self.presentation == Presentation::Popover;
         let page = self.presentation == Presentation::Page;
         let own_controls = popover || page;
@@ -864,8 +985,23 @@ impl Render for ProjectsPicker {
             .when(page, |d| d.size_full().max_w(px(760.)))
             .on_action(cx.listener(|this, _: &NextProject, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousProject, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &AcceptProject, _, cx| {
-                this.confirm(cx);
+            .on_action(
+                cx.listener(|this, _: &NextProjectPage, _, cx| this.move_selection_page(1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousProjectPage, _, cx| {
+                    this.move_selection_page(-1, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &AcceptProject, window, cx| {
+                if this.list_focus.is_focused(window)
+                    || this.focus_handle(cx).contains_focused(window, cx)
+                {
+                    this.confirm(cx);
+                } else {
+                    // A linked-environment Retry or Settings button can own focus.
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &DismissProjects, window, cx| this.escape(window, cx)))
             .when(own_controls, |d| {
@@ -883,12 +1019,47 @@ impl Render for ProjectsPicker {
         }
         if let Some(error) = self.model.connection_error() {
             content = content.child(
-                div()
+                v_flex()
+                    .id("projects-connection-notice")
                     .px_2()
-                    .truncate()
+                    .py_1()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .bg(notice_background)
                     .text_xs()
                     .text_color(muted)
-                    .child(format!("T3 unavailable · {error}")),
+                    .child(
+                        div()
+                            .id("projects-connection-reason")
+                            .whitespace_normal()
+                            .child(format!("T3 unavailable · {error}"))
+                            .tooltip({
+                                let error = gpui::SharedString::from(error.to_owned());
+                                move |window, cx| Tooltip::new(error.clone()).build(window, cx)
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("projects-connection-retry")
+                                    .label("Retry")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ConnectionAction::RetryLocal)
+                                    })),
+                            )
+                            .child(
+                                Button::new("projects-connection-settings")
+                                    .label("Settings")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ConnectionAction::Settings)
+                                    })),
+                            ),
+                    ),
             );
         }
         let max_height = (window.viewport_size().height - px(160.))
@@ -899,6 +1070,8 @@ impl Render for ProjectsPicker {
                 .id("projects-picker-results")
                 .debug_selector(|| "projects-picker-results".into())
                 .track_scroll(&self.scroll)
+                .track_focus(&self.list_focus)
+                .key_context("ProjectList")
                 .w_full()
                 .when(page, |d| d.flex_1().min_h_0())
                 .when(!page, |d| d.max_h(max_height))
@@ -912,20 +1085,15 @@ impl Render for ProjectsPicker {
                             .child("Loading projects…"),
                     )
                 })
-                .when(
-                    !self.loading
-                        && self.items.is_empty()
-                        && self.model.connection_error().is_none(),
-                    |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_color(muted)
-                                .child("No matching projects"),
-                        )
-                    },
-                )
+                .when(!self.loading && self.items.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_color(muted)
+                            .child("No matching projects"),
+                    )
+                })
                 .children(self.items.iter().enumerate().map(|(i, item)| match item {
                     Item::Header(group) => self.render_header(group, i, cx).into_any_element(),
                     Item::Project(row) => self.render_row(row, i, cx),

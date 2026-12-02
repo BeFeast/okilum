@@ -764,10 +764,13 @@ def run(args, scenario, output, result):
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
         t3 = None
+        t3_opened_url = None
         try:
             if 't3_projects' in scenario:
-                from verify_t3_projects import Fixture
+                from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
+                if any('t3_opened_url' in step for step in scenario['steps']):
+                    t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
@@ -847,9 +850,15 @@ def run(args, scenario, output, result):
                             if 't3_linked' in step:
                                 require(t3 is not None, 't3_linked needs a t3_projects fixture')
                                 t3.linked = t3.expand(step['t3_linked'])
+                            if 't3_linked_discovery_unsupported' in step:
+                                require(t3 is not None, 'linked discovery needs a t3_projects fixture')
+                                t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
+                            if step.get('t3_reconnect'):
+                                require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
+                                t3.reconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -862,6 +871,9 @@ def run(args, scenario, output, result):
                                 word = matches[0]
                                 rig.click((word['left'] + word['right']) // 2,
                                           (word['top'] + word['bottom']) // 2)
+                            if 'scroll' in step:
+                                # [x, y, dy]: wheel over a fixed pixel, dy > 0 scrolls down.
+                                rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
@@ -922,10 +934,22 @@ def run(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 't3_opened_url' in step:
+                            require(t3_opened_url is not None and t3_opened_url.is_file(),
+                                    'No desktop URL was opened')
+                            check['t3_opened_url'] = t3_opened_url.read_text().strip()
+                            t3_opened_url.unlink()
+                            require(check['t3_opened_url'] == step['t3_opened_url'], check)
                         if 't3_commands' in step:
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
                             require(len(check['t3_commands']) == step['t3_commands'], check)
+                        if step.get('t3_bulk_linked_threads'):
+                            require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
+                            requests = t3.observed_linked_thread_requests()
+                            check['t3_linked_thread_requests'] = requests
+                            require(requests and all(request.get('allProjects') is True and
+                                                     'projectId' not in request for request in requests), check)
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)

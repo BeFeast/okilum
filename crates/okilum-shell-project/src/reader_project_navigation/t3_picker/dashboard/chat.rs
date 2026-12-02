@@ -4,6 +4,7 @@ use crate::project::{
     feed::Feed,
     native::actions::{Actions, DashboardTarget},
 };
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use okilum_t3::{projection::Projection, stream::NativeClient};
 use std::sync::Mutex;
 
@@ -25,7 +26,7 @@ pub(super) struct Chat {
     reply: Option<(Entity<Actions>, Subscription)>,
     /// The Manager panel's composer and the actions it sends through.
     composer: Option<(Entity<Actions>, Subscription)>,
-    input: Option<Entity<gpui_component::input::InputState>>,
+    input: Option<Entity<TextareaState>>,
     input_subscription: Option<Subscription>,
     /// The text of the composer send in flight; the field keeps it until T3
     /// confirms, then clears only if it still holds exactly that text.
@@ -136,7 +137,7 @@ impl Chat {
     fn reconcile_draft(
         &mut self,
         actions: &Entity<Actions>,
-        input: &Entity<gpui_component::input::InputState>,
+        input: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -177,32 +178,96 @@ impl Chat {
         }
     }
 
+    fn composer_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        self.input
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(1, 6)
+                        .submit_on_enter(self.composer.is_some())
+                        .placeholder("Write to manager…")
+                })
+            })
+            .clone()
+    }
+
+    pub(super) fn draft_answer(
+        &mut self,
+        question: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let input = self.composer_input(window, cx);
+        if !input.read(cx).value().is_empty() {
+            return "The Manager already has a draft. Send or clear it before drafting this answer.";
+        }
+        input.update(cx, |input, cx| {
+            input.insert(crate::project::dashboard_answer_draft(question), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+        if self.composer.is_none() {
+            "Answer draft added to the Manager. Copy it to send in T3."
+        } else {
+            "Answer draft added to the Manager. Review it before sending."
+        }
+    }
+
+    pub(super) fn update_local_identity(
+        &mut self,
+        identity: &okilum_t3::ServerIdentity,
+        cx: &mut Context<Self>,
+    ) {
+        if self.linked_environment.is_none() {
+            self.identity = Some(identity.clone());
+            cx.notify();
+        }
+    }
+
     fn render_composer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.composer.is_none() {
+            let input = self.input.clone()?;
+            return Some(
+                h_flex()
+                    .px_3()
+                    .pb_3()
+                    .pt_2()
+                    .gap_2()
+                    .items_end()
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&input)))
+                    .child(
+                        Button::new("t3-manager-copy-draft")
+                            .small()
+                            .label("Copy draft")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    input.read(cx).value().to_string(),
+                                ));
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
         let (actions, _) = self.composer.as_ref()?;
         let actions = actions.clone();
-        let input = self
-            .input
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    gpui_component::input::InputState::new(window, cx)
-                        .placeholder("Write to manager…")
-                })
-            })
-            .clone();
+        let input = self.composer_input(window, cx);
         if self.input_subscription.is_none() {
-            self.input_subscription = Some(cx.subscribe_in(
-                &input,
-                window,
-                |chat, _, event: &gpui_component::input::InputEvent, window, cx| {
-                    if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
-                        chat.send_composer(window, cx);
-                    }
-                },
-            ));
+            self.input_subscription =
+                Some(
+                    cx.subscribe_in(&input, window, |chat, _, event: &InputEvent, window, cx| {
+                        if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                            chat.send_composer(window, cx);
+                        }
+                    }),
+                );
         }
         let ready = !self.loading && self.error.is_none();
         self.reconcile_draft(&actions, &input, window, cx);
@@ -230,12 +295,7 @@ impl Chat {
                     h_flex()
                         .gap_2()
                         .items_end()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(gpui_component::input::Input::new(&input).appearance(true)),
-                        )
+                        .child(div().flex_1().min_w_0().child(Textarea::new(&input)))
                         .child(
                             Button::new("t3-manager-send")
                                 .small()

@@ -1397,7 +1397,7 @@ pub fn heading_section(body: &str, target: &str) -> Option<String> {
 }
 
 /// `(level, text)` of an ATX heading line, or `None`.
-fn atx_heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn atx_heading(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start_matches(' ');
     let level = t.chars().take_while(|&c| c == '#').count();
     if level == 0 || level > 6 {

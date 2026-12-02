@@ -128,12 +128,8 @@ pub trait ManagerGateway: Send + Sync {
         })
     }
 
-    fn linked_project_threads(
-        &self,
-        environment_id: &str,
-        project_id: &str,
-    ) -> GatewayResult<Vec<ThreadSummary>> {
-        let _ = (environment_id, project_id);
+    fn linked_threads(&self, environment_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        let _ = environment_id;
         Err(GatewayError::Unsupported {
             tool: "t3_thread_list".into(),
         })
@@ -176,6 +172,11 @@ pub trait ManagerGateway: Send + Sync {
         Err(GatewayError::Protocol(
             "This T3 connection cannot create projects".into(),
         ))
+    }
+
+    /// Project picker threads with user-wait state when available.
+    fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.list_threads(project_id)
     }
 
     /// All threads of a project, subagents included.

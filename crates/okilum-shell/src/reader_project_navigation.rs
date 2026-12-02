@@ -63,6 +63,32 @@ impl Host for Reader {
         &self.vault
     }
 
+    fn open_vault_roots(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+        let mut roots = reader_open::open_vault_roots_except(Some(cx.entity_id()), cx);
+        if !self.single_file && !roots.contains(&self.vault_root) {
+            roots.push(self.vault_root.clone());
+        }
+        roots
+    }
+
+    fn open_project_vault(&mut self, root: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+        let opts = Opts {
+            vault: Some(root),
+            session_directory: self.session_directory.clone(),
+            #[cfg(test)]
+            cache_base_override: self
+                .session_directory
+                .as_ref()
+                .map(|state| state.join("cache")),
+            ..Default::default()
+        };
+        reader_open::focused(cx.entity().downgrade(), cx);
+        reader_startup::supersede(cx);
+        if let Err(error) = reader_open::open_window(opts, cx) {
+            diagnostic_error!("Cannot open project vault: {error:#}");
+        }
+    }
+
     fn session_directory(&self) -> Option<&Path> {
         self.session_directory.as_deref()
     }
@@ -362,6 +388,16 @@ impl Reader {
         t3_picker::enter_t3_project(self, id, window, cx);
     }
 
+    pub(crate) fn enter_t3_project_thread(
+        &mut self,
+        id: &str,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        t3_picker::enter_t3_project_thread(self, id, thread_id, window, cx);
+    }
+
     pub(crate) fn reset_t3_dashboard(&mut self) {
         t3_picker::reset_t3_dashboard(self);
     }
@@ -579,6 +615,8 @@ impl Reader {
                 &self.panels,
                 &self.panel_widths,
             ));
+            // The Manager composer is about to lose its place in the focus tree.
+            self.focus_handle.focus(window, cx);
         }
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         self.close_project(window, cx);

@@ -269,7 +269,7 @@ fn discard_verified(
     });
     cx.spawn(async move |cx| {
         let moved = moved.await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             cx.default_global::<PendingDiscards>().0.remove(&file);
             if moved.is_ok() {
                 update_draft_windows(&file, true, cx);
@@ -415,7 +415,7 @@ fn show_undo(trashed: reader_trash_fs::Trashed, file: PathBuf, window: &mut Wind
                     let handle = window.window_handle();
                     cx.spawn(async move |cx| {
                         let result = restored.await;
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             if result.is_ok() {
                                 update_draft_windows(&file, false, cx);
                             }
