@@ -130,11 +130,44 @@ impl Chat {
         self.composer = Some((actions, observation));
     }
 
+    /// Release the draft of a finished send: clear the field when T3
+    /// confirmed it and the field still holds that text. Runs before every
+    /// render and every send, so a confirmed text can never go out twice.
+    fn reconcile_draft(
+        &mut self,
+        actions: &Entity<Actions>,
+        input: &Entity<gpui_component::input::InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The draft stays tied to its send until T3 confirms it, through any
+        // «Retry same message»; only then is the field cleared, and only if it
+        // still holds that text. A send that never got retained releases it.
+        if let Some(text) = self.sending.clone() {
+            let state = actions.read(cx);
+            let retained = state.pending_message(&text);
+            match state.send_outcome() {
+                None => {}
+                Some(_) if retained => {}
+                Some(delivered) => {
+                    self.sending = None;
+                    if delivered && input.read(cx).value().as_str() == text {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                }
+            }
+        }
+    }
+
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some((actions, _)), Some(input)) = (&self.composer, &self.input) else {
             return;
         };
         let (actions, input) = (actions.clone(), input.clone());
+        self.reconcile_draft(&actions, &input, window, cx);
+        if self.sending.is_some() {
+            return;
+        }
         let text = input.read(cx).value().to_string();
         let sent = actions.update(cx, |actions, cx| {
             actions.dashboard_message(text.clone(), window, cx)
@@ -172,23 +205,7 @@ impl Chat {
             ));
         }
         let ready = !self.loading && self.error.is_none();
-        // The draft stays tied to its send until T3 confirms it, through any
-        // «Retry same message»; only then is the field cleared, and only if it
-        // still holds that text. A send that never got retained releases it.
-        if let Some(text) = self.sending.clone() {
-            let state = actions.read(cx);
-            let retained = state.pending_message(&text);
-            match state.send_outcome() {
-                None => {}
-                Some(_) if retained => {}
-                Some(delivered) => {
-                    self.sending = None;
-                    if delivered && input.read(cx).value().as_str() == text {
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
-                    }
-                }
-            }
-        }
+        self.reconcile_draft(&actions, &input, window, cx);
         let (can_send, requests) = actions.update(cx, |actions, cx| {
             let can_send = actions.sync_dashboard(ready, window, cx);
             (can_send, actions.has_display_requests())
