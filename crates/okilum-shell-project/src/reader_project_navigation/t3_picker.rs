@@ -9,6 +9,7 @@ use std::{
 
 mod dashboard;
 mod linked;
+mod manager;
 pub use dashboard::{
     close_t3_dashboard_chat, has_t3_dashboard_manager, open_t3_project_in_desktop,
     render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
@@ -20,6 +21,7 @@ struct Snapshot {
     entries: Vec<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
+    manager_bindings: manager::Bindings,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
 }
 
@@ -30,11 +32,14 @@ pub struct Directory {
     pub active_id: Option<String>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
+    manager_bindings: manager::Bindings,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
     linked: BTreeMap<String, linked::Machine>,
+    linked_discovery_error: Option<String>,
+    linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
     epoch: u64,
@@ -68,7 +73,9 @@ impl Directory {
         }
         self.worker.take();
         self.linked_worker.take();
+        self.linked_retry.take();
         self.linked.clear();
+        self.linked_discovery_error = None;
         self.gateway = None;
         self.client = None;
         self.identity = None;
@@ -133,11 +140,13 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let epoch = host.navigation().t3.epoch;
     let vault = host.vault_root().to_path_buf();
     let state = host.session_directory().map(Path::to_path_buf);
+    let open_vaults = host.open_vault_roots(cx);
     let access = reader_features::access(reader_features::Feature::Agents, cx);
     let worker = cx.spawn(async move |this, cx| {
+        let origin_state = state.clone();
         let origin = cx
             .background_executor()
-            .spawn(async move { picker_origin(state.as_deref()) })
+            .spawn(async move { picker_origin(origin_state.as_deref()) })
             .await;
         let result: anyhow::Result<()> = async {
             let environment = origin?;
@@ -151,6 +160,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         directory.entries.clear();
                         directory.projects.clear();
                         directory.local_managers.clear();
+                        directory.manager_bindings.clear();
                         directory.threads.clear();
                         true
                     } else {
@@ -219,6 +229,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     cx.background_executor(),
                     Some(&alias),
                     &vault,
+                    state.clone(),
+                    open_vaults.clone(),
                     &catalog,
                     None,
                 )
@@ -239,7 +251,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                             if !access.allowed() {
                                 break;
                             }
-                            for row in gateway.list_threads(&project.id).unwrap_or_default() {
+                            for row in gateway.picker_threads(&project.id).unwrap_or_default() {
                                 let thread = summary_thread(row, &project.id);
                                 threads.insert(thread.id.clone(), thread);
                             }
@@ -251,6 +263,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     cx.background_executor(),
                     Some(&alias),
                     &vault,
+                    state.clone(),
+                    open_vaults.clone(),
                     &catalog,
                     None,
                 )
@@ -316,6 +330,8 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     cx.background_executor(),
                                     Some(&alias),
                                     &vault,
+                                    state.clone(),
+                                    open_vaults.clone(),
                                     &catalog,
                                     None,
                                 )
@@ -378,8 +394,13 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 peer: None,
                 group: catalog::Group::Brain,
                 vault_folder: Some(folder.clone()),
+                vault_root: Some(vault_root.clone()),
+                vault_name: None,
+                linked_vault_issue: None,
+                workspace_root: Some(folder.to_string_lossy().into_owned()),
                 repository: None,
                 activity: Default::default(),
+                threads: Vec::new(),
                 project: Project {
                     folder,
                     name: name.to_string(),
@@ -403,6 +424,23 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
         return;
     }
+    let other_vault = {
+        let nav = host.navigation();
+        let Some(entry) = nav.t3.entry(id) else {
+            return;
+        };
+        entry
+            .vault_root
+            .as_ref()
+            .filter(|root| root.as_path() != host.vault_root())
+            .cloned()
+    };
+    if let Some(root) = other_vault {
+        host.close_project_switcher(window, cx);
+        release_picker_focus(host, window, cx);
+        host.open_project_vault(root, window, cx);
+        return;
+    }
     let project = {
         let nav = host.navigation_mut();
         let Some(entry) = nav.t3.entry(id) else {
@@ -416,6 +454,17 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
     };
     host.finish_enter_t3_project(project, window, cx);
     sync_t3_dashboard_manager(host, cx);
+}
+
+pub fn enter_t3_project_thread<H: Host>(
+    host: &mut H,
+    id: &str,
+    thread_id: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    enter_t3_project(host, id, window, cx);
+    dashboard::open_dashboard_thread(host, thread_id, cx);
 }
 
 fn publish_t3_picker<H: Host>(
@@ -435,6 +484,7 @@ fn publish_t3_picker<H: Host>(
             directory.entries = snapshot.entries;
             directory.projects = snapshot.projects;
             directory.local_managers = snapshot.local_managers;
+            directory.manager_bindings = snapshot.manager_bindings;
             directory.threads = snapshot.threads;
         } else if error.is_some() {
             for entry in &mut directory.entries {
@@ -524,6 +574,8 @@ async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
     vault: &Path,
+    state: Option<PathBuf>,
+    open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
 ) -> Snapshot {
@@ -536,33 +588,96 @@ async fn make_snapshot(
         .cloned()
         .collect::<Vec<_>>();
     let mut project_activity = catalog.activity();
+    let mut project_threads: BTreeMap<String, Vec<okilum_t3::projects::picker::T3Thread>> =
+        BTreeMap::new();
+    for thread in threads.values() {
+        let last_activity_at = [thread.updated_at.as_deref(), thread.settled_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|date| date.with_timezone(&chrono::Utc))
+            .max();
+        project_threads
+            .entry(thread.project_id.clone())
+            .or_default()
+            .push(okilum_t3::projects::picker::T3Thread {
+                id: thread.id.clone(),
+                title: thread.title.clone(),
+                status: thread.effective_status().to_owned(),
+                settled: thread.is_settled(),
+                last_activity_at,
+            });
+    }
+    for list in project_threads.values_mut() {
+        list.sort_by_cached_key(|thread| {
+            (
+                std::cmp::Reverse(thread.last_activity_at),
+                thread.settled,
+                thread.title.to_lowercase(),
+                thread.id.clone(),
+            )
+        });
+    }
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
-    let (entries, local_managers) = executor
+    let (entries, local_managers, manager_bindings) = executor
         .spawn(async move {
+            let mut known_vaults = open_vaults;
+            if let Some(dir) = state.as_deref() {
+                if let Ok(history) =
+                    okilum_shell_kit::reader_history::ReadingHistory::known_vault_roots(dir)
+                {
+                    for root in history {
+                        if !known_vaults.contains(&root) {
+                            known_vaults.push(root);
+                        }
+                    }
+                }
+            }
             let mut local_managers = BTreeSet::new();
+            let mut manager_bindings = BTreeMap::new();
             let entries = projects
                 .into_iter()
                 .map(|row| {
-                    let folder = catalog::vault_folder(&vault, &row);
-                    if let Some(folder) = folder.as_ref().filter(|_| peer.is_none()) {
-                        // Registered vault projects keep their bound Manager.
-                        if !matches!(
-                            okilum_t3::area_files::preferred_path(folder, "project"),
-                            Ok(None)
-                        ) {
-                            local_managers.insert(row.id.clone());
+                    let (resolved, linked_vault_issue) = if peer.is_none() {
+                        (catalog::resolve_vault(&vault, &known_vaults, &row), None)
+                    } else {
+                        match catalog::resolve_linked_vault(&vault, &known_vaults, &row) {
+                            Ok(resolved) => (resolved, None),
+                            Err(issue) => (None, Some(issue)),
+                        }
+                    };
+                    let folder = resolved.as_ref().map(|v| v.folder.clone());
+                    let vault_root = resolved.as_ref().map(|v| v.root.clone());
+                    let vault_name = resolved.as_ref().map(|v| v.name.clone());
+                    let in_current_vault = vault_root.as_deref() == Some(vault.as_path());
+                    if let Some(folder) = folder.as_deref() {
+                        match catalog::ManagerBinding::read(folder) {
+                            Ok(Some(binding)) => {
+                                if peer.is_none()
+                                    && in_current_vault
+                                    && manager::uses_native_view(folder, &binding)
+                                {
+                                    local_managers.insert(row.id.clone());
+                                }
+                                manager_bindings.insert(row.id.clone(), Ok(binding));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                manager_bindings.insert(row.id.clone(), Err(format!("{error:#}")));
+                            }
                         }
                     }
-                    let group = catalog::group(&vault, &row);
-                    let kind = if catalog::is_brain(&vault, &row) {
+                    let group = catalog::group_for_vault(&row, resolved.as_ref());
+                    let kind = if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
                         okilum_t3::projects::Kind::Knowledge
                     } else {
                         okilum_t3::projects::Kind::Code
                     };
                     let relative = folder
                         .as_deref()
-                        .and_then(|folder| folder.strip_prefix(&vault).ok())
+                        .zip(vault_root.as_deref())
+                        .and_then(|(folder, root)| folder.strip_prefix(root).ok())
                         .map(okilum_core::vault::note_path)
                         .unwrap_or_default();
                     let logo = if peer.is_none() && row.project_icon.is_none() {
@@ -574,8 +689,18 @@ async fn make_snapshot(
                     } else {
                         None
                     };
+                    let workspace_root = row.workspace_root.clone();
+                    let mut activity = project_activity.remove(&row.id).unwrap_or_default();
+                    if peer.is_some() && activity.last_activity_at.is_none() {
+                        activity.last_activity_at = row
+                            .updated_at
+                            .as_deref()
+                            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+                            .map(|date| date.with_timezone(&chrono::Utc));
+                    }
                     T3Entry {
-                        activity: project_activity.remove(&row.id).unwrap_or_default(),
+                        activity,
+                        threads: project_threads.remove(&row.id).unwrap_or_default(),
                         repository: row
                             .repository_identity
                             .and_then(|identity| identity.display_name),
@@ -588,6 +713,10 @@ async fn make_snapshot(
                         peer: peer.clone(),
                         group,
                         vault_folder: folder.clone(),
+                        vault_root,
+                        vault_name,
+                        linked_vault_issue,
+                        workspace_root: Some(workspace_root.clone()),
                         project: Project {
                             folder: folder.unwrap_or_default(),
                             name: row.title,
@@ -599,17 +728,18 @@ async fn make_snapshot(
                                 icon: row.project_icon,
                                 logo,
                                 executor_project: Some(row.id),
-                                source_checkout: peer.is_none().then_some(row.workspace_root),
+                                source_checkout: peer.is_none().then_some(workspace_root),
                             },
                         },
                     }
                 })
                 .collect();
-            (entries, local_managers)
+            (entries, local_managers, manager_bindings)
         })
         .await;
     Snapshot {
         local_managers,
+        manager_bindings,
         entries,
         projects: project_map,
         threads,
@@ -626,8 +756,15 @@ fn summary_thread(
         title: row.title,
         status: row.status,
         active_run_id: row.active_run_id,
+        activity_run_status: row.activity_run_status,
+        // MCP reports a combined count for requests that need the user.
+        has_pending_user_input: row.has_pending_user_input
+            || row.pending_request_count.is_some_and(|count| count > 0),
+        has_pending_approvals: row.has_pending_approvals,
+        pending_background_tasks: row.pending_background_tasks.unwrap_or_default(),
         latest_run_id: row.latest_run_id,
         settled: row.settled,
+        pinned: row.pinned,
         settled_at: row.settled_at,
         parent_thread_id: row.parent_thread_id,
         created_at: row.created_at,

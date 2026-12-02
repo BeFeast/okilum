@@ -1,0 +1,64 @@
+# Search matches project title, folder/root path segments, linked environments
+# and thread titles across both Groups and By activity tabs.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: m4-brain, title: m4 Brain, workspaceRoot: /fixture/vaults/grove}
+    - {id: karaoke, title: Karaoke, workspaceRoot: /fixture/karaoke}
+  threads:
+    - {id: sonereli, projectId: karaoke, title: 'Sonereli — Олег', status: waiting, updatedAt: '{now}'}
+  conversations:
+    sonereli:
+      thread: {id: sonereli, projectId: karaoke, title: 'Sonereli — Олег'}
+      runs: [{id: run, status: completed}]
+      attempts: []
+      turnItems:
+        - &reply {id: reply, runId: run, status: completed, threadId: sonereli, ordinal: 1, type: assistant_message, text: 'Sonereli session ready.'}
+      visibleTurnItems:
+        - {sourceThreadId: sonereli, sourceItemId: reply, visibility: local, item: *reply}
+  linked:
+    - id: maestro
+      label: Maestro
+      projects:
+        - {id: grove, title: Grove, workspaceRoot: /home/god/vaults/grove}
+      threads:
+        - {threadId: assistant, projectId: grove, title: Ассистент, status: running,
+           model: Codex Sol, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text_order: [Karaoke, m4 Brain, MAESTRO, Grove]
+  - id: search-grove
+    type: grove
+    wait: 1
+    text_order: [m4 Brain, MAESTRO, Grove]
+    text_absent: Karaoke
+  - id: clear-query
+    keys: [Escape]
+    wait: 1
+    text: Karaoke
+  - id: search-sonereli-groups
+    type: sonereli
+    wait: 1
+    text_order: [Karaoke, Sonereli]
+    text_absent: m4 Brain
+  - id: search-sonereli-activity
+    click_word: activity
+    wait: 1
+    text_order: [Karaoke, Sonereli]
+    text_absent: m4 Brain
+  - id: open-sonereli-thread
+    keys: [Return]
+    wait: 2
+    text_order: [Dashboard, Sonereli, Sonereli session ready.]

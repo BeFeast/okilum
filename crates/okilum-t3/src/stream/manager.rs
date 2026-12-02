@@ -39,6 +39,18 @@ impl NativeClient {
         Ok(identity)
     }
 
+    /// Linked peer environments advertised by this server over the native WS RPC.
+    pub fn linked_environments(&self) -> StreamResult<Vec<crate::LinkedEnvironment>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            links: Vec<crate::LinkedEnvironment>,
+        }
+        let reply = self.manager_rpc("peerLinks.list", json!({}), false)?;
+        let listed: Listed = serde_json::from_value(reply)
+            .map_err(|_| StreamError::Protocol("invalid linked environments response"))?;
+        Ok(listed.links)
+    }
+
     pub(super) fn manager_rpc(
         &self,
         method: &str,

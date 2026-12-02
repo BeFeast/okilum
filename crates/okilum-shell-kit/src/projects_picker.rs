@@ -113,27 +113,26 @@ pub fn activity_badge(
 /// The row's live status at its right edge: a dot and what it means,
 /// «running», «waiting for you» or «failed», with the count when above one.
 pub fn t3_status(activity: &okilum_t3::projects::catalog::Activity, cx: &App) -> gpui::AnyElement {
+    use okilum_t3::projects::catalog::State;
     let theme = cx.theme();
-    let count = activity.count();
-    let (color, label) = if activity.failed > 0 {
-        (theme.danger, "failed")
-    } else if activity.waiting > 0 {
-        (theme.warning, "waiting for you")
-    } else {
-        (theme.success, "running")
+    let headline = activity.headline();
+    let color = match headline {
+        Some((State::Failed, _)) => theme.danger,
+        Some((State::Waiting, _)) => theme.warning,
+        _ => theme.success,
     };
     h_flex()
         .flex_none()
         .gap(px(6.))
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
-        .when(count > 0, |status| {
+        .when_some(headline, |status, (state, count)| {
             status
                 .child(div().size(px(7.)).rounded_full().bg(color))
                 .child(if count > 1 {
-                    format!("{label} · {count}")
+                    format!("{} · {count}", state.label())
                 } else {
-                    label.to_owned()
+                    state.label().to_owned()
                 })
         })
         .into_any_element()
@@ -173,8 +172,9 @@ pub enum Presentation {
     Page,
 }
 /// The host must revalidate and activate this project through its existing pipeline.
+/// Fields: `(project, t3_project_id, optional_thread_id)`.
 #[derive(Clone, Debug)]
-pub struct Selected(pub Project, pub Option<String>);
+pub struct Selected(pub Project, pub Option<String>, pub Option<String>);
 /// Emitted by `record_opened` only after the host confirms successful activation.
 #[derive(Clone, Debug)]
 pub struct RecentsChanged(pub Vec<PathBuf>);
@@ -194,6 +194,11 @@ pub struct ProjectMenu(pub Project);
 /// folder, starting with the one selected in the tree.
 #[derive(Clone, Debug)]
 pub struct NewProject;
+
+pub enum LinkedConnectionAction {
+    Retry,
+    Settings,
+}
 
 #[derive(Clone)]
 enum Item {
@@ -222,6 +227,7 @@ impl EventEmitter<LeaveProject> for ProjectsPicker {}
 impl EventEmitter<OpenInT3> for ProjectsPicker {}
 impl EventEmitter<ProjectMenu> for ProjectsPicker {}
 impl EventEmitter<NewProject> for ProjectsPicker {}
+impl EventEmitter<LinkedConnectionAction> for ProjectsPicker {}
 impl EventEmitter<DismissEvent> for ProjectsPicker {}
 impl Focusable for ProjectsPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -380,13 +386,21 @@ impl ProjectsPicker {
             .any(|item| matches!(item, Item::Project(r) if Some(&r.key) == self.selected.as_ref()))
         {
             let old_id = self.selected.as_ref().and_then(|key| key.t3_id.as_ref());
+            let old_thread = self
+                .selected
+                .as_ref()
+                .and_then(|key| key.thread_id.as_ref());
             let keys = self.items.iter().filter_map(|item| match item {
                 Item::Project(row) => Some(&row.key),
                 _ => None,
             });
             self.selected = keys
                 .clone()
-                .find(|key| old_id.is_some() && key.t3_id.as_ref() == old_id)
+                .find(|key| {
+                    old_id.is_some()
+                        && key.t3_id.as_ref() == old_id
+                        && key.thread_id.as_ref() == old_thread
+                })
                 .or_else(|| keys.into_iter().next())
                 .cloned();
         }
@@ -437,7 +451,11 @@ impl ProjectsPicker {
         }) else {
             return false;
         };
-        cx.emit(Selected(row.project.clone(), row.key.t3_id.clone()));
+        cx.emit(Selected(
+            row.project.clone(),
+            row.key.t3_id.clone(),
+            row.key.thread_id.clone(),
+        ));
         true
     }
     /// Esc clears an active search first, then dismisses the popover.
@@ -455,14 +473,19 @@ impl ProjectsPicker {
     }
     /// A section label, not a row: small caps-style text over a hairline.
     /// Domains carry their project count; sections never collapse.
-    fn render_header(&self, group: &Group, index: usize, cx: &App) -> impl IntoElement {
+    fn render_header(
+        &self,
+        group: &Group,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let name = group.label.to_uppercase();
         let t3 = self.model.is_t3();
-        let label = match &group.unavailable {
-            Some(reason) => format!("{name} · {reason}"),
-            None if group.key == GroupKey::Recent || t3 => name,
-            None => format!("{name} · {}", group.count),
+        let label = if group.key == GroupKey::Recent || t3 {
+            name
+        } else {
+            format!("{name} · {}", group.count)
         };
         let count = (t3 && group.unavailable.is_none()).then(|| group.count.to_string());
         div()
@@ -496,6 +519,37 @@ impl ProjectsPicker {
                             .child(count)
                     })),
             )
+            .when_some(group.unavailable.clone(), |header, reason| {
+                header
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(reason),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(("linked-retry", index))
+                                    .label("Retry")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(LinkedConnectionAction::Retry)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("linked-settings", index))
+                                    .label("Settings")
+                                    .ghost()
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(LinkedConnectionAction::Settings)
+                                    })),
+                            ),
+                    )
+            })
     }
     /// ⚠ for a project.yaml problem, the activity glyph while the manager
     /// works; the tooltip says which. Nothing otherwise.
@@ -528,16 +582,36 @@ impl ProjectsPicker {
         let linked = t3.peer.is_some();
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&row.key);
-        let active = row.key.t3_id.is_some() && self.active_t3 == row.key.t3_id;
+        let active = row.key.t3_id.is_some()
+            && row.key.thread_id.is_none()
+            && self.active_t3 == row.key.t3_id;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
-        let detail = t3
-            .repository
-            .iter()
-            .map(String::as_str)
-            .chain(Some(row.location.as_str()))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let peer_label = t3.peer.as_ref().map(|peer| peer.label.as_str());
+        let date = t3.peer.as_ref().and_then(|_| {
+            row.matched_thread
+                .as_ref()
+                .and_then(|thread| thread.last_activity_at)
+                .or(t3.activity.last_activity_at)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+        });
+        let detail = if let Some(thread) = &row.matched_thread {
+            let title = format!("Thread: {}", thread.title);
+            peer_label
+                .into_iter()
+                .chain(date.as_deref())
+                .chain(Some(title.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        } else {
+            peer_label
+                .into_iter()
+                .chain(date.as_deref())
+                .chain(t3.repository.iter().map(String::as_str))
+                .chain(Some(row.location.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         h_flex()
             .id(("project-choice", index))
             .debug_selector(move || format!("project-choice-{index}"))

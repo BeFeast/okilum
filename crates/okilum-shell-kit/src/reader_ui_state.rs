@@ -1288,7 +1288,7 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
 
 pub fn recent_previews(cx: &App) -> bool {
     cx.try_global::<Store>()
-        .map_or(true, |state| state.saved.recent_previews)
+        .is_none_or(|state| state.saved.recent_previews)
 }
 
 pub fn set_recent_previews(value: bool, cx: &mut App) {

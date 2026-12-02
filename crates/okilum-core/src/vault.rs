@@ -62,6 +62,29 @@ pub fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Case-, diacritic-, and normalization-insensitive search key (Unicode NFKD,
+/// combining marks dropped, lowercased). Matches across scripts (Latin,
+/// Cyrillic, etc.), diacritics (`café`/`cafe`, `ё`/`е`), and NFD/NFC forms.
+pub fn fold_search(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfkd()
+        .filter(|ch| {
+            !matches!(
+                *ch,
+                '\u{0300}'..='\u{036F}'
+                    | '\u{1AB0}'..='\u{1AFF}'
+                    | '\u{1DC0}'..='\u{1DFF}'
+                    | '\u{20D0}'..='\u{20FF}'
+                    | '\u{FE20}'..='\u{FE2F}'
+            )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Canonical vault root. On Windows a share root (`\\server\share`, or a mapped
 /// drive resolving to one) canonicalizes to a bare UNC prefix without a root
 /// directory, so `strip_prefix` of every descendant kept a leading separator and
