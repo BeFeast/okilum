@@ -85,7 +85,7 @@ impl PasswordEntry {
 
 impl PdfViewer {
     fn accepts_password_input(&self) -> bool {
-        self.save_password_prompt || matches!(self.state, State::Locked { .. })
+        self.save_password_prompt.is_some() || matches!(self.state, State::Locked { .. })
     }
 }
 

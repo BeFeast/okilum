@@ -1,0 +1,60 @@
+open: Locked.pdf
+appearance: light
+rig:
+  persistent_pointer: true
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+generate:
+  - {path: Locked.pdf, kind: pdf, variant: a}
+  - {path: Restricted.pdf, kind: pdf, variant: b}
+region: [300, 90, 1020, 580]
+ready_text: password-protected
+steps:
+  - id: unlock-reader
+    type: user123
+    keys_after_type: [Return]
+    text: Okilum sample page 1
+  - id: open-pdf-menu
+    right_click: [620, 245]
+    text: Save unlocked copy
+  - id: preview-unencrypted-output
+    click_word: unlocked
+    click_region: [610, 245, 350, 350]
+    text_order: [without encryption, Locked (unlocked).pdf]
+  - id: cancel
+    keys: [Escape]
+    wait: 1
+    text_absent: without encryption
+  - id: no-copy-after-cancel
+    region: [0, 80, 300, 550]
+    text_absent: Locked (unlocked)
+  - id: reopen-pdf-menu
+    right_click: [620, 245]
+    text: Save unlocked copy
+  - id: preview-again
+    click_word: unlocked
+    click_region: [610, 245, 350, 350]
+    text_order: [without encryption, Locked (unlocked).pdf]
+  - id: confirm-save
+    click: [847, 221]
+    wait: 1
+    region: [0, 0, 1366, 768]
+    text: Saved Locked (unlocked).pdf
+  - id: open-owner-password-pdf
+    reopen: Restricted.pdf
+    wait: 2
+    text: Okilum sample page 1
+  - id: open-restricted-pdf-menu
+    right_click: [620, 245]
+    text: Save unlocked copy
+  - id: owner-prompt-previews-output
+    click_word: unlocked
+    click_region: [610, 245, 350, 350]
+    text_order: [Enter the owner password, without encryption, Restricted (unlocked).pdf]
+  - id: save-with-owner-password
+    type: owner123
+    keys_after_type: [Return]
+    wait: 1
+    region: [0, 0, 1366, 768]
+    text: Saved Restricted (unlocked).pdf

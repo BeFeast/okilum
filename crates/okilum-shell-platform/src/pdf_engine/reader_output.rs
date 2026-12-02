@@ -19,7 +19,14 @@ pub fn read_source_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         fs::symlink_metadata(path)?.is_file(),
         "Choose a regular PDF file"
     );
-    let file = fs::File::open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= max_bytes,
@@ -34,7 +41,7 @@ pub fn read_source_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
 pub fn next_to_name(source: &Path, tag: &str) -> Result<String> {
     match OutputTarget::tagged_next_to(source, tag)? {
         OutputTarget::NextTo(name) => Ok(name),
-        OutputTarget::Replace => unreachable!("tagged PDF outputs always have a new name"),
+        _ => unreachable!("tagged PDF outputs use a collision-safe sibling name"),
     }
 }
 
@@ -84,16 +91,29 @@ pub fn publish_pages(
     ))
 }
 
+pub fn preview_unlocked(source: &Path) -> Result<PathBuf> {
+    Ok(OutputTarget::tagged_next_to(source, "unlocked")?.preview_path(source)?)
+}
+
 pub fn save_unlocked(
     root: &Path,
     source: &Path,
+    destination: &Path,
     bytes: &[u8],
     password: &SecretString,
 ) -> Result<String> {
     let parent = output_parent(root, source)?;
+    ensure!(
+        destination.parent() == Some(parent),
+        "Choose a name beside the source PDF"
+    );
+    let filename = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("The output PDF has no UTF-8 filename")?;
     let _vault = okilum_write_authority::operation(root)?;
     let _destination = okilum_write_authority::operation_for_directory(parent)?;
-    let published = security::save_unlocked_copy(source, bytes, Some(password))?;
+    let published = security::save_unlocked_copy_at(source, filename, bytes, Some(password))?;
     Ok(format!(
         "Saved {}",
         published

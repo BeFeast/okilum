@@ -448,6 +448,42 @@ fn next_command(
     }
 }
 
+#[test]
+fn renders_overtake_jobs_in_submission_order() {
+    struct Record(u8, mpsc::Sender<u8>);
+
+    impl EngineTask for Record {
+        fn run(&mut self, _: &mut Engine) {
+            self.1.send(self.0).unwrap();
+        }
+    }
+
+    with_engine(|engine| {
+        let (send, receive) = mpsc::channel();
+        let (record, recorded) = mpsc::channel();
+        send.send(QueueEntry::Job(Box::new(Record(1, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Job(Box::new(Record(2, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Render(Box::new(Record(3, record.clone()))))
+            .ok()
+            .unwrap();
+        send.send(QueueEntry::Render(Box::new(Record(4, record))))
+            .ok()
+            .unwrap();
+        drop(send);
+
+        let mut jobs = VecDeque::new();
+        while let Some(mut command) = next_command(&receive, &mut jobs) {
+            command.run(engine);
+        }
+        assert_eq!(recorded.try_iter().collect::<Vec<_>>(), [3, 4, 1, 2]);
+    })
+    .unwrap();
+}
+
 struct CloseTask(u64);
 
 impl EngineTask for CloseTask {

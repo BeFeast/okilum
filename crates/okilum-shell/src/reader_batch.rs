@@ -97,6 +97,7 @@ impl Reader {
     pub(super) fn render_batch_selection(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let paths = self.tree.selected_paths();
         let count = paths.len();
+        let busy = self.batch.running || self.batch.pdf_merge_running;
         if count < 2 && !self.batch.running {
             return None;
         }
@@ -117,7 +118,7 @@ impl Reader {
                     .small()
                     .ghost()
                     .label(label)
-                    .disabled(self.batch.running)
+                    .disabled(busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_batch_dialog(kind, window, cx)
                     })),
@@ -129,7 +130,7 @@ impl Reader {
                     .small()
                     .ghost()
                     .label("Merge PDFs…")
-                    .disabled(self.batch.running || self.batch.pdf_merge_running)
+                    .disabled(busy)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.confirm_merge_pdfs(window, cx)),
                     ),
@@ -154,6 +155,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         if self.batch.running
+            || self.batch.pdf_merge_running
             || self.note_move_pending
             || self.trash_pending
             || self.renaming.is_some()

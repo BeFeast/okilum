@@ -31,17 +31,22 @@ impl PdfViewer {
         } else {
             cx.theme().border
         };
+        let saving = self.save_password_prompt.is_some();
+        let prompt = if let Some(copy) = &self.save_password_prompt {
+            format!(
+                "Enter the owner password to save a copy without encryption to {}",
+                copy.destination.display()
+            )
+        } else if self.owner_prompt {
+            "Enter the owner password to remove restrictions.".to_owned()
+        } else {
+            "This PDF is password-protected.".to_owned()
+        };
         v_flex()
             .id("pdf-password-prompt")
             .p_6()
             .gap_3()
-            .child(if self.save_password_prompt {
-                "Enter the owner password to save an unlocked copy."
-            } else if self.owner_prompt {
-                "Enter the owner password to remove restrictions."
-            } else {
-                "This PDF is password-protected."
-            })
+            .child(prompt)
             .when(wrong, |pane| pane.child("Incorrect password"))
             .child(
                 div()
@@ -98,7 +103,7 @@ impl PdfViewer {
                     .child(
                         Button::new("pdf-unlock")
                             .primary()
-                            .label(if self.save_password_prompt {
+                            .label(if saving {
                                 "Save unlocked copy"
                             } else {
                                 "Unlock"
@@ -114,11 +119,11 @@ impl PdfViewer {
                                 }
                             })),
                     )
-                    .when(self.owner_prompt || self.save_password_prompt, |row| {
+                    .when(self.owner_prompt || saving, |row| {
                         row.child(Button::new("pdf-cancel-owner").label("Cancel").on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.password_entry.clear();
-                                if std::mem::take(&mut this.save_password_prompt) {
+                                if this.save_password_prompt.take().is_some() {
                                     window.focus(&this.focus, cx);
                                     cx.notify();
                                 } else {
@@ -133,11 +138,13 @@ impl PdfViewer {
     }
 
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_password_prompt && !self.password_entry.is_empty() {
-            self.save_password_prompt = false;
-            let password = self.password_entry.submit();
-            window.focus(&self.focus, cx);
-            self.save_unlocked(password, window, cx);
+        if self.save_password_prompt.is_some() {
+            if !self.password_entry.is_empty() {
+                let copy = self.save_password_prompt.take().unwrap();
+                let password = self.password_entry.submit();
+                window.focus(&self.focus, cx);
+                self.save_unlocked(copy, password, window, cx);
+            }
         } else if matches!(self.state, State::Locked { .. }) {
             self.password = Some(self.password_entry.submit());
             self.open(cx);

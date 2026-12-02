@@ -19,6 +19,8 @@ pub enum OutputTarget {
     /// entry. When `<stem>.pdf` is occupied (including by a symlink), appends
     /// `" 2"`, `" 3"`, … before the `.pdf` extension.
     NextTo(String),
+    /// Publish at the exact filename the user confirmed, or fail if occupied.
+    ExactNextTo(String),
     /// Atomically replace `source_path` in place following the reader save
     /// contract: same-directory fsynced staging file, post-write PDFium
     /// verification before publish, revision check, symlink and hard-link
@@ -79,6 +81,12 @@ impl OutputTarget {
                 Err(OutputError::InvalidFileName(
                     "exhausted collision suffixes".into(),
                 ))
+            }
+            Self::ExactNextTo(raw_name) => {
+                let (stem, ext) = normalize_pdf_name(raw_name)?;
+                let (_, parent) = resolve_source_and_parent(source)?;
+                open_directory(&parent)?;
+                Ok(source_parent_for_return(source, &parent).join(format!("{stem}{ext}")))
             }
             Self::Replace => {
                 let (_, parent) = resolve_source_and_parent(source)?;
@@ -534,7 +542,7 @@ fn write_output_inner(
     let directory = open_directory(&parent)?;
 
     match target {
-        OutputTarget::NextTo(raw_name) => {
+        OutputTarget::NextTo(raw_name) | OutputTarget::ExactNextTo(raw_name) => {
             let (stem, ext) = normalize_pdf_name(raw_name)?;
             #[cfg(unix)]
             let prepared = directory.prepare_create(&parent, proposed);
@@ -553,9 +561,24 @@ fn write_output_inner(
             if let Some(before_publish) = hooks.before_publish.take() {
                 before_publish();
             }
-            let name = publish_create(&directory, prepared, &stem, &ext, |candidate| {
-                hooks.candidate(candidate)
-            })?;
+            let name = if matches!(target, OutputTarget::ExactNextTo(_)) {
+                let name = format!("{stem}{ext}");
+                match prepared.publish_no_replace(OsStr::new(&name)) {
+                    Ok(()) => name,
+                    Err(safe_fs::PublishCreateError::AlreadyExists(_)) => {
+                        return Err(OutputError::Io(anyhow::anyhow!(
+                            "The confirmed output {name} already exists."
+                        )));
+                    }
+                    Err(safe_fs::PublishCreateError::Other(err)) => {
+                        return Err(classify_fs_error(err));
+                    }
+                }
+            } else {
+                publish_create(&directory, prepared, &stem, &ext, |candidate| {
+                    hooks.candidate(candidate)
+                })?
+            };
             Ok(PublishedOutput {
                 path: return_parent.join(name),
                 displaced_backup: None,

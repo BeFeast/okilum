@@ -36,6 +36,21 @@ pub(super) struct ImagePoint {
 }
 
 impl PdfViewer {
+    pub(super) fn resolve_pdf_tool(cx: &mut Context<Self>) {
+        let lookup = cx
+            .background_executor()
+            .spawn(async { pdf_tool_executable() });
+        cx.spawn(async move |viewer, cx| {
+            if let Some(program) = lookup.await {
+                let _ = viewer.update(cx, |pdf, cx| {
+                    pdf.pdf_tool_program = Some(program);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn with_write_root(mut self, root: PathBuf) -> Self {
         self.write_root = Some(root);
         self
@@ -62,7 +77,8 @@ impl PdfViewer {
             );
         }
         if pdf.write_root.is_some() {
-            let available = pdf.is_ready() && !pdf.tool_running && !pdf.save_password_prompt;
+            let available =
+                pdf.is_ready() && !pdf.tool_running && pdf.save_password_prompt.is_none();
             let target = viewer.clone();
             menu = menu.item(
                 PopupMenuItem::new("Extract images")
@@ -98,7 +114,7 @@ impl PdfViewer {
                 );
             }
         }
-        if let Some(program) = pdf_tool_executable() {
+        if let Some(program) = pdf.pdf_tool_program.clone() {
             let source = pdf.path.clone();
             menu = menu.item(PopupMenuItem::new("Open in Okilum PDF").on_click(
                 move |_, window, cx| {
@@ -119,7 +135,8 @@ impl PdfViewer {
         viewer: &Entity<Self>,
         cx: &App,
     ) -> Option<reader_viewer_chrome::ViewerAction> {
-        if viewer.read(cx).write_root.is_none() && pdf_tool_executable().is_none() {
+        let pdf = viewer.read(cx);
+        if pdf.write_root.is_none() && pdf.pdf_tool_program.is_none() {
             return None;
         }
         let target = viewer.downgrade();
@@ -165,35 +182,114 @@ impl PdfViewer {
     }
 
     fn offer_save_unlocked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tool_source().is_none() || self.encryption.is_none() || self.tool_running {
-            return;
-        }
-        if let Some(password) = self.password.clone() {
-            self.save_unlocked(password, window, cx);
-        } else {
-            self.prompt_save_password(cx);
-        }
+        self.prepare_unlocked_copy(self.password.clone(), window, cx);
     }
 
-    fn prompt_save_password(&mut self, cx: &mut Context<Self>) {
-        self.password_entry.clear();
-        self.save_password_prompt = true;
-        self.focus_password = true;
-        cx.notify();
-    }
-
-    pub(super) fn save_unlocked(
+    fn prepare_unlocked_copy(
         &mut self,
-        password: SecretString,
+        password: Option<SecretString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(source) = self.tool_source() else {
             return;
         };
+        if self.encryption.is_none()
+            || self.tool_running
+            || self.save_password_prompt.is_some()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.tool_running = true;
+        cx.notify();
+        cx.spawn_in(window, async move |viewer, cx| {
+            let path = source.path.clone();
+            let destination = cx
+                .background_executor()
+                .spawn(async move { reader_output::preview_unlocked(&path) })
+                .await;
+            let _ = viewer.update_in(cx, |pdf, window, cx| {
+                pdf.tool_running = false;
+                cx.notify();
+                if pdf.tool_source().as_ref() != Some(&source) || window.has_active_dialog(cx) {
+                    return;
+                }
+                match destination {
+                    Ok(destination) => {
+                        let copy = UnlockedCopy {
+                            source,
+                            destination,
+                        };
+                        if let Some(password) = password {
+                            Self::confirm_unlocked_copy(copy, password, window, cx);
+                        } else {
+                            pdf.password_entry.clear();
+                            pdf.save_password_prompt = Some(copy);
+                            pdf.focus_password = true;
+                        }
+                    }
+                    Err(error) => reader_toast::error(format!("{error:#}"), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_unlocked_copy(
+        copy: UnlockedCopy,
+        password: SecretString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewer = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let dialog = dialog.title("Save unlocked copy").child(
+                v_flex()
+                    .gap_2()
+                    .child("The copy will be saved without encryption.")
+                    .child(copy.destination.display().to_string()),
+            );
+            let viewer = viewer.clone();
+            let copy = copy.clone();
+            let password = password.clone();
+            confirm_copy(dialog, "Save copy", move |window, cx| {
+                let _ = viewer.update(cx, |pdf, cx| {
+                    pdf.save_unlocked(copy.clone(), password.clone(), window, cx);
+                });
+                true
+            })
+        });
+    }
+
+    pub(super) fn save_unlocked(
+        &mut self,
+        copy: UnlockedCopy,
+        password: SecretString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let UnlockedCopy {
+            source,
+            destination,
+        } = copy;
+        if self.tool_source().as_ref() != Some(&source) {
+            reader_toast::error(
+                "The PDF changed. Choose Save unlocked copy again.",
+                window,
+                cx,
+            );
+            return;
+        }
         self.run_tool(window, cx, move || {
             let bytes = source.read()?;
-            reader_output::save_unlocked(&source.root, &source.path, &bytes, &password)
+            reader_output::save_unlocked(
+                &source.root,
+                &source.path,
+                &destination,
+                &bytes,
+                &password,
+            )
         });
     }
 
@@ -303,7 +399,7 @@ impl PdfViewer {
                                 )
                             )
                         {
-                            viewer.prompt_save_password(cx);
+                            viewer.prepare_unlocked_copy(None, window, cx);
                         }
                         reader_toast::error(format!("{error:#}"), window, cx);
                     }
@@ -351,6 +447,12 @@ struct ToolSource {
     root: PathBuf,
     path: PathBuf,
     revision: Revision,
+}
+
+#[derive(Clone)]
+pub(super) struct UnlockedCopy {
+    source: ToolSource,
+    pub(super) destination: PathBuf,
 }
 
 impl ToolSource {
