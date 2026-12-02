@@ -1,0 +1,65 @@
+# #3457: Recent lists are distinctly named and scratch drafts have one obvious
+# "Drafts" section shown first in Recent (all vaults), while the Vault menu
+# lists "Recent in <vault>" with a pointer to Drafts & Recent (all vaults).
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+open: orchard.md
+region: [0, 0, 1366, 768]
+ready_text: Crisp apples in the quiet meadow
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Crisp apples in the quiet meadow.
+  - path: cedar.md
+    kind: text
+    text: |
+      # Cedar Cabin
+
+      Warm hearth smoke in the valley.
+sidebar_state:
+  recent:
+    - [orchard.md, 1795000300]
+    - [cedar.md, 1795000200]
+steps:
+  - id: create-draft
+    keys: [n]
+    mods: [alt]
+    hover: [950, 300]
+    wait: 3
+  - id: type-draft-title
+    type: Lantern scratch note
+    wait: 2
+    text: Lantern scratch note
+  - id: open-vault-menu
+    click: [135, 22]
+    wait: 1
+  - id: vault-menu-names-and-pointer
+    region: [0, 44, 680, 520]
+    text_order: [Recent in OrchardVault, Autumn Orchard, Cedar Cabin, Drafts]
+    text: Recent (all vaults)
+    text_absent: Lantern scratch note
+  - id: pointer-opens-recent-all-vaults
+    region: [0, 44, 680, 520]
+    click_word: Drafts
+    wait: 1.5
+  - id: recent-all-vaults-shows-drafts-section
+    region: [0, 60, 680, 660]
+    text_order: [Recent (all vaults), Drafts, Lantern scratch note, Autumn Orchard]
+  - id: close-recent-overlay
+    keys: [Escape]
+    wait: 0.5
+  - id: draft-window-recent-shows-drafts-section
+    click: [739, 22]
+    wait: 1.5
+    region: [683, 60, 683, 660]
+    text_order: [Recent (all vaults), Drafts, Lantern scratch note]

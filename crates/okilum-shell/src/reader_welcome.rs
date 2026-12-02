@@ -614,11 +614,20 @@ impl Launch {
         }
     }
 
-    fn keystroke(self) -> Option<&'static str> {
+    fn shortcut(self, cx: &App) -> Option<String> {
         match self {
-            Launch::OpenFolder => Some("secondary-shift-o"),
-            Launch::OpenFile => Some("secondary-o"),
-            Launch::NewFile => Some("secondary-n"),
+            Launch::OpenFolder => super::reader_shortcuts::shortcut(&reader_open::OpenFolder, cx)
+                .or_else(|| Some(Os::CURRENT.shortcut("secondary-shift-o"))),
+            Launch::OpenFile => super::reader_shortcuts::shortcut(&reader_open::OpenFile, cx)
+                .or_else(|| Some(Os::CURRENT.shortcut("secondary-o"))),
+            Launch::NewFile => {
+                let entry = super::reader_shortcuts::shortcut(&EntryNewFile, cx)
+                    .unwrap_or_else(|| Os::CURRENT.shortcut("secondary-n"));
+                match super::reader_shortcuts::shortcut(&super::NewUntitled, cx) {
+                    Some(global) if global != entry => Some(format!("{entry} / {global}")),
+                    _ => Some(entry),
+                }
+            }
             _ => None,
         }
     }
@@ -771,12 +780,18 @@ impl Entry {
             let count = Launch::ALL.len();
             self.view.action = to(self.view.action, count).min(count - 1);
         } else {
-            let count = self.rows(cx).len();
+            let rows = self.rows(cx);
+            let count = rows.len();
             if count == 0 {
                 return;
             }
             self.view.selected = to(self.view.selected, count).min(count - 1);
-            self.view.scroll.scroll_to_item(self.view.selected);
+            let has_drafts = rows.iter().any(|row| matches!(row, Row::Draft(_)));
+            let in_vaults = matches!(rows.get(self.view.selected), Some(Row::Vault(_)));
+            let heading_offset = usize::from(has_drafts) + usize::from(in_vaults);
+            self.view
+                .scroll
+                .scroll_to_item(self.view.selected + heading_offset);
         }
         cx.notify();
     }
@@ -1172,7 +1187,7 @@ impl Entry {
         let r = brand::reader_palette(cx);
         let primary = action == Launch::OpenFolder;
         let tile = if compact { 28. } else { 34. };
-        let shortcut = action.keystroke().map(|keys| Os::CURRENT.shortcut(keys));
+        let shortcut = action.shortcut(cx);
         h_flex()
             .id(("startup-action", index))
             .debug_selector(move || format!("startup-action-{index}"))
@@ -1272,7 +1287,35 @@ impl Entry {
                     .track_scroll(&self.view.scroll)
             });
         let entity = cx.entity().downgrade();
+        let mut saw_draft_heading = false;
+        let mut saw_vault_heading = false;
+        let section_heading = |selector: &'static str, label: &'static str, top_pad: bool| {
+            div()
+                .debug_selector(move || selector.into())
+                .px_3()
+                .when(top_pad, |el| el.pt_2())
+                .pb_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .child(label)
+        };
         for (index, item) in shown.into_iter().enumerate() {
+            match &item.row {
+                Row::Draft(_) if !saw_draft_heading => {
+                    saw_draft_heading = true;
+                    list = list.child(section_heading("startup-section-drafts", "Drafts", false));
+                }
+                Row::Vault(_) if !saw_vault_heading => {
+                    saw_vault_heading = true;
+                    list = list.child(section_heading(
+                        "startup-section-vaults",
+                        "Recent vaults",
+                        saw_draft_heading,
+                    ));
+                }
+                _ => {}
+            }
             let selected = index == self.view.selected;
             list = list.child(self.recent_row(
                 index,
@@ -1701,7 +1744,9 @@ impl Entry {
     fn first_launch_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);
         let faint = brand::reader_palette(cx).text_faint;
-        let new_file_key = Os::CURRENT.shortcut("secondary-n");
+        let new_file_key = Launch::NewFile
+            .shortcut(cx)
+            .unwrap_or_else(|| Os::CURRENT.shortcut("secondary-n"));
         div()
             .id("startup-first-launch")
             .track_focus(&self.view.actions_focus)
@@ -2024,5 +2069,19 @@ mod tests {
         assert_eq!(relative_time(at(2026, 11, 17), now), "Tuesday");
         assert_eq!(relative_time(at(2026, 11, 8), now), "Nov 8");
         assert_eq!(relative_time(at(2025, 3, 2), now), "2025-03-02");
+    }
+
+    #[gpui::test]
+    fn issue3458_start_screen_shows_new_scratch_shortcut(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::reader_open::install(cx);
+        });
+        let shown = cx.read(|cx| Launch::NewFile.shortcut(cx));
+        let expected = format!(
+            "{} / {}",
+            Os::CURRENT.shortcut("secondary-n"),
+            Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY)
+        );
+        assert_eq!(shown.as_deref(), Some(expected.as_str()));
     }
 }

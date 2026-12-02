@@ -382,15 +382,21 @@ impl Gallery {
     }
     fn visible(&self) -> Vec<usize> {
         let query = self.query.to_lowercase();
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.path.to_lowercase().contains(&query)
-                    || entry.label.to_lowercase().contains(&query)
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let mut drafts = Vec::new();
+        let mut files = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.path.to_lowercase().contains(&query)
+                || entry.label.to_lowercase().contains(&query)
+            {
+                if entry.unsaved {
+                    drafts.push(index);
+                } else {
+                    files.push(index);
+                }
+            }
+        }
+        drafts.extend(files);
+        drafts
     }
     /// Caller maps arrows using the current viewport's number of card columns.
     pub(crate) fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -457,185 +463,244 @@ impl Render for Gallery {
                 }
             }
         }
+        let (drafts, files): (Vec<usize>, Vec<usize>) = visible
+            .iter()
+            .copied()
+            .partition(|&index| self.entries[index].unsaved);
+        let section_heading = |selector: &'static str, label: &'static str| {
+            div()
+                .debug_selector(move || selector.into())
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_muted)
+                .child(label)
+        };
         let body: AnyElement = if !self.show_previews {
-            v_flex()
+            let render_row = |index: usize| {
+                let entry = &self.entries[index];
+                let relative = entry.path.clone();
+                let folder = folder_line(entry);
+                h_flex()
+                    .id(("recent-gallery-row", index))
+                    .debug_selector(move || format!("recent-gallery-row-{index}"))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(self.selected.as_ref() == Some(&entry.path), |row| {
+                        row.bg(palette.selected)
+                    })
+                    .hover(|row| row.bg(palette.selected))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(entry.label.clone()),
+                    )
+                    .when(entry.unsaved, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("recent-gallery-unsaved-{index}"))
+                                .flex_none()
+                                .px_1()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("Draft"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(px(260.))
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(folder),
+                    )
+                    .when_some(entry.age.clone(), |row, age| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(age),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .visible()
+                            .into_iter()
+                            .any(|i| this.entries[i].path == relative)
+                        {
+                            this.selected = Some(relative.clone());
+                            this.accept(cx);
+                        }
+                    }))
+                    .map(|row| draft_menu(row, entry, cx))
+            };
+            let mut list = v_flex()
                 .id("recent-gallery-list")
                 .debug_selector(|| "recent-gallery-list".into())
                 .gap_1()
                 .max_h(px(max_height))
                 .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .children(visible.into_iter().map(|index| {
-                    let entry = &self.entries[index];
-                    let relative = entry.path.clone();
-                    let folder = folder_line(entry);
-                    h_flex()
-                        .id(("recent-gallery-row", index))
-                        .debug_selector(move || format!("recent-gallery-row-{index}"))
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_3()
-                        .items_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(self.selected.as_ref() == Some(&entry.path), |row| {
-                            row.bg(palette.selected)
-                        })
-                        .hover(|row| row.bg(palette.selected))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .truncate()
-                                .child(entry.label.clone()),
-                        )
-                        .when(entry.unsaved, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("recent-gallery-unsaved-{index}")
-                                    })
-                                    .flex_none()
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child("Unsaved"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .max_w(px(260.))
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(folder),
-                        )
-                        .when_some(entry.age.clone(), |row, age| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(age),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this
-                                .visible()
-                                .into_iter()
-                                .any(|i| this.entries[i].path == relative)
-                            {
-                                this.selected = Some(relative.clone());
-                                this.accept(cx);
-                            }
-                        }))
-                        .map(|row| draft_menu(row, entry, cx))
-                }))
-                .into_any_element()
+                .track_scroll(&self.scroll);
+            if !drafts.is_empty() {
+                list = list
+                    .child(section_heading("recent-gallery-section-drafts", "Drafts"))
+                    .children(drafts.iter().copied().map(&render_row));
+            }
+            if !files.is_empty() {
+                if !drafts.is_empty() {
+                    list = list.child(
+                        section_heading("recent-gallery-section-files", "Opened files").pt_2(),
+                    );
+                }
+                list = list.children(files.iter().copied().map(&render_row));
+            }
+            list.into_any_element()
         } else {
-            div()
-                .id("recent-gallery-grid")
-                .flex()
-                .flex_wrap()
-                .gap_3()
-                .max_h(px(max_height))
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .children(visible.into_iter().map(|index| {
-                    let entry = &self.entries[index];
-                    let relative = entry.path.clone();
-                    let preview = match &self.previews[index] {
-                        Preview::Loading => div().child("Loading preview…").into_any_element(),
-                        Preview::Image(image) => img(image.clone())
-                            .w_full()
-                            .h_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element(),
-                        Preview::Code(prepared) => thumb_code::render(
-                            ("recent-code-thumbnail", self.presentation_keys[&entry.path].1),
-                            prepared, 224, 144, cx,
+            let mut render_card = |index: usize| {
+                let entry = &self.entries[index];
+                let relative = entry.path.clone();
+                let preview = match &self.previews[index] {
+                    Preview::Loading => div().child("Loading preview…").into_any_element(),
+                    Preview::Image(image) => img(image.clone())
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    Preview::Code(prepared) => thumb_code::render(
+                        (
+                            "recent-code-thumbnail",
+                            self.presentation_keys[&entry.path].1,
                         ),
-                        Preview::Markdown(prepared) => thumb_markdown::render(
-                            (
-                                "recent-markdown-thumbnail",
-                                self.presentation_keys[&entry.path].1,
-                            ),
-                            prepared,
-                            224,
-                            144,
-                            cx,
+                        prepared,
+                        224,
+                        144,
+                        cx,
+                    ),
+                    Preview::Markdown(prepared) => thumb_markdown::render(
+                        (
+                            "recent-markdown-thumbnail",
+                            self.presentation_keys[&entry.path].1,
                         ),
-                        Preview::Unavailable(reason) => {
-                            let retry_path = relative.clone();
-                            v_flex().gap_2().child(div().text_xs().child(reason.clone()))
-                                .child(Button::new(("recent-preview-retry", index)).small().label("Retry preview")
+                        prepared,
+                        224,
+                        144,
+                        cx,
+                    ),
+                    Preview::Unavailable(reason) => {
+                        let retry_path = relative.clone();
+                        v_flex()
+                            .gap_2()
+                            .child(div().text_xs().child(reason.clone()))
+                            .child(
+                                Button::new(("recent-preview-retry", index))
+                                    .small()
+                                    .label("Retry preview")
                                     .debug_selector(move || format!("recent-preview-retry-{index}"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.retry(&retry_path, cx);
-                                    })))
-                                .into_any_element()
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                };
+                v_flex()
+                    .id(("recent-gallery-card", index))
+                    .debug_selector(move || format!("recent-gallery-card-{index}"))
+                    .w(px(240.))
+                    .p_2()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(self.selected.as_ref() == Some(&entry.path), |card| {
+                        card.bg(palette.selected)
+                    })
+                    .hover(|card| card.bg(palette.selected))
+                    .child(div().debug_selector(move || format!("recent-gallery-preview-{index}"))
+                        .w_full().h(px(144.)).overflow_hidden().child(preview))
+                    .when(matches!(&self.previews[index], Preview::Markdown(prepared) if prepared.partial), |card| {
+                        card.child(div().text_xs().text_color(palette.text_muted).child("Partial preview"))
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.label.clone()))
+                            .when(entry.unsaved, |row| {
+                                row.child(
+                                    div()
+                                        .debug_selector(move || format!("recent-gallery-unsaved-{index}"))
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child("Draft"),
+                                )
+                            }),
+                    )
+                    .child(div().text_xs().truncate().child(folder_line(entry)))
+                    .when_some(entry.age.clone(), |card, age| {
+                        card.child(div().text_xs().child(age))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .visible()
+                            .into_iter()
+                            .any(|i| this.entries[i].path == relative)
+                        {
+                            this.selected = Some(relative.clone());
+                            this.accept(cx);
                         }
-                    };
-                    v_flex()
-                        .id(("recent-gallery-card", index))
-                        .debug_selector(move || format!("recent-gallery-card-{index}"))
-                        .w(px(240.))
-                        .p_2()
-                        .gap_2()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(self.selected.as_ref() == Some(&entry.path), |card| {
-                            card.bg(palette.selected)
-                        })
-                        .hover(|card| card.bg(palette.selected))
-                        .child(div().debug_selector(move || format!("recent-gallery-preview-{index}"))
-                            .w_full().h(px(144.)).overflow_hidden().child(preview))
-                        .when(matches!(&self.previews[index], Preview::Markdown(prepared) if prepared.partial), |card| {
-                            card.child(div().text_xs().text_color(palette.text_muted).child("Partial preview"))
-                        })
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.label.clone()))
-                                .when(entry.unsaved, |row| {
-                                    row.child(
-                                        div()
-                                            .debug_selector(move || format!("recent-gallery-unsaved-{index}"))
-                                            .flex_none()
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(palette.border)
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child("Unsaved"),
-                                    )
-                                }),
-                        )
-                        .child(div().text_xs().truncate().child(folder_line(entry)))
-                        .when_some(entry.age.clone(), |card, age| {
-                            card.child(div().text_xs().child(age))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this
-                                .visible()
-                                .into_iter()
-                                .any(|i| this.entries[i].path == relative)
-                            {
-                                this.selected = Some(relative.clone());
-                                this.accept(cx);
-                            }
-                        }))
-                        .map(|card| draft_menu(card, entry, cx))
-                }))
-                .into_any_element()
+                    }))
+                    .map(|card| draft_menu(card, entry, cx))
+            };
+            let mut grid = v_flex()
+                .id("recent-gallery-grid")
+                .gap_3()
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll);
+            if !drafts.is_empty() {
+                grid = grid
+                    .child(section_heading("recent-gallery-section-drafts", "Drafts"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(drafts.iter().copied().map(&mut render_card)),
+                    );
+            }
+            if !files.is_empty() {
+                if !drafts.is_empty() {
+                    grid = grid.child(section_heading(
+                        "recent-gallery-section-files",
+                        "Opened files",
+                    ));
+                }
+                grid = grid.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .children(files.iter().copied().map(&mut render_card)),
+                );
+            }
+            grid.into_any_element()
         };
         v_flex()
             .id("recent-gallery")
@@ -643,11 +708,9 @@ impl Render for Gallery {
             .p_4()
             .bg(palette.surface)
             .text_color(palette.text)
-            .child(div().text_sm().child("Recent files"))
-            .when(
-                self.entries.is_empty() || self.visible().is_empty(),
-                |view| view.child("No recent files match this search."),
-            )
+            .when(self.entries.is_empty() || visible.is_empty(), |view| {
+                view.child("No recent files match this search.")
+            })
             .child(body)
     }
 }

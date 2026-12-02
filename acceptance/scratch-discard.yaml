@@ -44,7 +44,7 @@ steps:
   - id: draft-gone-from-recent
     click: [86, 23]
     wait: 1
-    text: Recent files
+    text: Recent (all vaults)
     text_absent: Golden Scratch
   - id: undo-discard
     click: [1299, 706]
@@ -88,5 +88,5 @@ steps:
   - id: autosave-does-not-bring-it-back
     click: [739, 22]
     wait: 1
-    text: Recent files
+    text: Recent (all vaults)
     text_absent: Golden Scratch

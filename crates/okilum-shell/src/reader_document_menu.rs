@@ -789,7 +789,7 @@ impl Reader {
                                     .text_2xl()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate()
-                                    .child(name),
+                                    .child(name.clone()),
                             )
                             .child(div().text_sm().text_color(p.text_muted).child(if scratch {
                                 "Open Recent or create a new scratch draft."
@@ -866,7 +866,11 @@ impl Reader {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_muted)
                                 .child(Icon::default().path(brand::READER_CLOCK_ICON).small())
-                                .child(div().flex_1().child("Recent"))
+                                .child(div().flex_1().child(if scratch {
+                                    "Recent".to_owned()
+                                } else {
+                                    format!("Recent in {name}")
+                                }))
                                 .child(
                                     Button::new("empty-recent-clear")
                                         .ghost()

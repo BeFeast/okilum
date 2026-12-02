@@ -191,8 +191,9 @@ fn catalog() -> Vec<Entry> {
         menu_entry::<reader_log::OpenLogColumns>("Log columns", View),
         menu_entry::<reader_log::OpenLogExport>("Export log rows", View),
         menu_entry::<reader_log::OpenLogFiles>("Log files", View),
-        entry::<RecentOlder>("Previous recent note", Navigation),
-        entry::<RecentNewer>("Next recent note", Navigation),
+        menu_entry::<ShowRecentFiles>("Recent (all vaults)", Navigation),
+        entry::<RecentOlder>("Previous recent in window", Navigation),
+        entry::<RecentNewer>("Next recent in window", Navigation),
         entry::<PaletteNext>("Next result", Search),
         entry::<PalettePrevious>("Previous result", Search),
         entry::<quick_open::PaletteNextSection>("Next palette section", Search),
@@ -247,15 +248,15 @@ fn catalog() -> Vec<Entry> {
         entry::<reader_settings::OpenSettings>("Settings", View),
         entry::<Dismiss>("Close or clear", View),
         entry::<DismissManagerModel>("Close model picker", View),
-        entry::<reader_welcome::EntryNext>("Next recent", StartScreen),
-        entry::<reader_welcome::EntryPrevious>("Previous recent", StartScreen),
-        entry::<reader_welcome::EntryFirst>("First recent", StartScreen),
-        entry::<reader_welcome::EntryLast>("Last recent", StartScreen),
-        entry::<reader_welcome::EntryPageDown>("Recents page down", StartScreen),
-        entry::<reader_welcome::EntryPageUp>("Recents page up", StartScreen),
-        entry::<reader_welcome::EntryOpen>("Open selected recent", StartScreen),
-        entry::<reader_welcome::OpenRecent>("Open recent by number", StartScreen),
-        entry::<reader_welcome::EntryRemove>("Remove recent from the list", StartScreen),
+        entry::<reader_welcome::EntryNext>("Next recent vault or draft", StartScreen),
+        entry::<reader_welcome::EntryPrevious>("Previous recent vault or draft", StartScreen),
+        entry::<reader_welcome::EntryFirst>("First recent vault or draft", StartScreen),
+        entry::<reader_welcome::EntryLast>("Last recent vault or draft", StartScreen),
+        entry::<reader_welcome::EntryPageDown>("Recent vaults and drafts page down", StartScreen),
+        entry::<reader_welcome::EntryPageUp>("Recent vaults and drafts page up", StartScreen),
+        entry::<reader_welcome::EntryOpen>("Open selected recent vault or draft", StartScreen),
+        entry::<reader_welcome::OpenRecent>("Open recent vault or draft by number", StartScreen),
+        entry::<reader_welcome::EntryRemove>("Remove recent vault or draft from list", StartScreen),
         entry::<reader_welcome::EntryEscape>("Clear filter or cancel", StartScreen),
         entry::<reader_welcome::EntryFocusNext>("Next start screen control", StartScreen),
         entry::<reader_welcome::EntryFocusPrevious>("Previous start screen control", StartScreen),
@@ -1126,7 +1127,10 @@ mod tests {
         assert_eq!(row("New note").keys, [Os::CURRENT.shortcut("secondary-n")]);
         assert_eq!(
             row("New scratch").keys,
-            [Os::CURRENT.shortcut("secondary-f7")]
+            [
+                Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY),
+                Os::CURRENT.shortcut("secondary-f7"),
+            ]
         );
         assert_eq!(row("New scratch").group, Group::Notes);
         // #3208: the start screen's own keys are listed under their group.
@@ -1136,7 +1140,7 @@ mod tests {
         let numbers: Vec<String> = (1..=9)
             .map(|n| Os::CURRENT.shortcut(&format!("secondary-{n}")))
             .collect();
-        assert_eq!(row("Open recent by number").keys, numbers);
+        assert_eq!(row("Open recent vault or draft by number").keys, numbers);
         assert_eq!(
             row("Copy as Markdown").keys,
             [Os::CURRENT.shortcut(reader_read_menu::COPY_MARKDOWN_KEY)]
@@ -1359,6 +1363,39 @@ mod tests {
             "# One\n\nBody\n"
         );
         let _ = std::fs::remove_dir_all(&fixture);
+    }
+
+    #[gpui::test]
+    fn new_scratch_3458_primary_shortcut_and_file_menu(cx: &mut TestAppContext) {
+        let keymap = reader_keymap(cx);
+        // Primary binding is discoverable and highest-precedence for menus,
+        // tooltips, and the start screen; secondary-f7 remains as fallback.
+        let keys = keys_for(&keymap, NewUntitled::name_for_type(), Os::CURRENT);
+        assert_eq!(
+            keys,
+            [
+                Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY),
+                Os::CURRENT.shortcut("secondary-f7"),
+            ]
+        );
+        assert_eq!(Os::Mac.shortcut("cmd-alt-n"), "⌥⌘N");
+        assert_eq!(Os::Linux.shortcut("alt-n"), "Alt+N");
+        assert_eq!(Os::Windows.shortcut("alt-n"), "Alt+N");
+        let shown = cx.read(|cx| shortcut(&NewUntitled, cx));
+        assert_eq!(
+            shown.as_deref(),
+            Some(Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY).as_str())
+        );
+        // File menu exposes NewUntitled so native menus render the live key.
+        let file_menu = reader_open::file_menu();
+        assert!(
+            file_menu.items.iter().any(|item| matches!(
+                item,
+                gpui::MenuItem::Action { action, .. }
+                    if action.name() == NewUntitled::name_for_type()
+            )),
+            "File menu must contain NewUntitled"
+        );
     }
 
     #[gpui::test]

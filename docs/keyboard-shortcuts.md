@@ -93,6 +93,44 @@ file header's Open with menu, note Document actions and the palette
 here. It is unrelated to Open terminal (Ctrl+J / Cmd+J), which opens the active
 project's terminal (docs/project-terminal.md).
 
+## New scratch draft
+
+**New scratch (#3436, #3458):** Option+Command+N (`⌥⌘N`) on macOS and `Alt+N` on
+Linux and Windows opens a new untitled scratch draft from anywhere — a vault
+window, a single-file window, another draft window, or the start screen. `Ctrl+F7`
+(`⌘F7` on macOS) remains bound as a lower-precedence secondary shortcut.
+
+Why not other `N` combinations:
+- `Ctrl/Cmd+N` stays **New note** inside a vault and sibling file creation in a
+  single-file window, while opening a new scratch draft on the start screen and
+  inside draft windows.
+- `Ctrl/Cmd+Shift+N` is already **New Window**.
+- `Ctrl+Alt+N` is not used on Linux or Windows because Windows and European
+  keyboard layouts send `Ctrl+Alt` for AltGr (for example `ń` on Polish layouts;
+  #2813 forbids new `Ctrl+Alt+letter` defaults on Linux and Windows).
+- `Option+N` is not used on macOS because it is the system tilde dead key (`˜`).
+
+The primary shortcut is shown in the File menu, the window menu, the «New
+scratch» button tooltip in Recent, the Keyboard shortcuts list, and on the start
+screen alongside `Ctrl+N` / `⌘N`. The action is `okilum::NewUntitled` (Global
+context) and can be rebound here.
+
+## Recent lists and drafts (#3457)
+
+Okilum keeps each recent list distinctly named and groups scratch drafts under a
+single **Drafts** section shown first wherever drafts appear: **Recent (all
+vaults)** holds scratch drafts (under **Drafts**) followed by recently opened
+notes and standalone files across all vaults, opened from the toolbar **Recent**
+button, **File → Recent (all vaults)…**, or the window menu (`okilum::ShowRecentFiles`);
+**Recent in `<vault>`** holds only the open vault's own recent notes with a
+**Drafts & Recent (all vaults)…** pointer to open all-vault recents and drafts,
+opened from the toolbar `<vault> ▾` menu (and shown on the empty vault page);
+the **Start screen** groups scratch drafts under **Drafts** ahead of **Recent
+vaults**, opened on launch or via **New Window**; **Recent in this window**
+cycles notes and drafts opened in the current window via `Ctrl+Tab` /
+`Ctrl+Shift+Tab`; and **Quick open → Recent** lists the current vault's recent
+notes inside `Ctrl/Cmd+P`.
+
 ## File and precedence
 
 `keymap.json` lives beside the other JSON preferences, under

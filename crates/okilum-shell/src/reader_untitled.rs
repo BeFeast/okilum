@@ -2180,6 +2180,36 @@ I named it a.png yesterday, see `![[a.png]]`.\n\
         });
     }
 
+    /// #3458: the primary New scratch shortcut works from a single-file window
+    /// (opening a draft in place) and from the start screen (app-level handler).
+    #[gpui::test]
+    fn new_scratch_shortcut_opens_draft_from_single_file_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+            reader_open::install(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let docs = docs.canonicalize().unwrap();
+        std::fs::write(docs.join("Start.md"), "# Start\n").unwrap();
+        let session = temp.path().join("state");
+        let (reader, visual) = open_single(cx, &docs.join("Start.md"), &session);
+        reader.read_with(visual, |r, _| {
+            assert!(r.single_file);
+            assert!(r.current_draft().is_none());
+        });
+        visual.simulate_keystrokes(reader_open::NEW_SCRATCH_KEY);
+        settle(
+            visual,
+            &reader,
+            "the primary New scratch shortcut opens a draft in a single-file window",
+            |r, _| r.current_draft().is_some() && r.pane.editing.is_some(),
+        );
+    }
+
     #[test]
     fn names_and_labels_come_from_the_first_line() {
         assert_eq!(label("\n\n## Plan: Q4 \nrest").as_deref(), Some("Plan: Q4"));
