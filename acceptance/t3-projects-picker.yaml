@@ -6,7 +6,7 @@ features:
   agents: true
 preferences:
   note_open_mode: read
-region: [0, 38, 1000, 725]
+region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 t3_projects:
   projects:
@@ -54,4 +54,4 @@ steps:
   - id: open-project-without-vault-folder
     keys: [Down, Return]
     wait: 1
-    text: No vault
+    text: WAITING FOR YOU

@@ -3,53 +3,11 @@
 //! a PDFium bump that changes it fails here first.
 
 use crate::fixture;
+use crate::security::{save_as_copy, FPDF_REMOVE_SECURITY};
 use crate::*;
 use ::core::prelude::v1::test;
 use lopdf::{Document, Object};
-use pdfium_render::prelude::{
-    PdfFormFieldCommon, PdfPageAnnotationType, FPDF_DOCUMENT, FPDF_FILEWRITE,
-};
-use std::ffi::{c_int, c_ulong, c_void};
-
-/// `FPDF_REMOVE_SECURITY` from `pdfium-render`'s `bindgen/pdfium_8125.rs`.
-/// The bindgen module is private, so the value is mirrored here; 3 is
-/// `FPDF_REMOVE_SECURITY_DEPRECATED` in 8125 (it was the live value in 6015).
-const FPDF_REMOVE_SECURITY: u32 = 4;
-
-#[repr(C)]
-struct Sink {
-    base: FPDF_FILEWRITE,
-    bytes: Vec<u8>,
-}
-
-unsafe extern "C" fn write_block(
-    this: *mut FPDF_FILEWRITE,
-    data: *const c_void,
-    size: c_ulong,
-) -> c_int {
-    // SAFETY: `this` is the first field of a live `Sink` (repr(C)) passed to FPDF_SaveAsCopy.
-    let sink = unsafe { &mut *this.cast::<Sink>() };
-    let data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-    sink.bytes.extend_from_slice(data);
-    1
-}
-
-/// `FPDF_SaveAsCopy(document, flags)` on the engine thread, collected in memory.
-fn save_as_copy(engine: &Engine, handle: FPDF_DOCUMENT, flags: u32) -> Option<Vec<u8>> {
-    let mut sink = Sink {
-        base: FPDF_FILEWRITE {
-            version: 1,
-            WriteBlock: Some(write_block),
-        },
-        bytes: Vec::new(),
-    };
-    let ok = unsafe {
-        engine
-            .bindings()
-            .FPDF_SaveAsCopy(handle, &mut sink.base, flags as _)
-    };
-    (ok != 0).then_some(sink.bytes)
-}
+use pdfium_render::prelude::{PdfFormFieldCommon, PdfPageAnnotationType};
 
 /// Opens through the zeroizing registry path (as the viewer does) and saves a copy.
 fn open_and_save(bytes: Vec<u8>, password: Option<&SecretString>, flags: u32) -> Vec<u8> {
@@ -73,7 +31,7 @@ fn encrypted(bytes: &[u8]) -> bool {
     raw
 }
 
-fn encrypted_matrix() -> tempfile::TempDir {
+pub(crate) fn encrypted_matrix() -> tempfile::TempDir {
     let files = tempfile::tempdir().unwrap();
     let generator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/qa/make-pdf-fixture.py");

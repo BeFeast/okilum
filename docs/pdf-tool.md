@@ -9,10 +9,9 @@ forms) build on.
 
 Fixtures are generated at test time; no PDF binaries are added to git. The
 generators live in `okilum_pdf::fixture` behind the `fixture-matrix` feature,
-which this crate's own tests always have. `lopdf`, `hayro` and
-`jpeg-encoder` are optional dependencies enabled only by that feature (and
-dev-dependencies), so they never ship in the app. `test-support` alone, which
-the shell crates enable for their tests, does not pull them in.
+which this crate's own tests always have. `hayro` and `jpeg-encoder` are
+test-only. `lopdf` also supports owner authentication and verifies the
+unlocked output in production.
 
 | Generator | Contents |
 |---|---|
@@ -117,7 +116,7 @@ then wrote a copy that:
 Control: the same save with flags 0 keeps `/Encrypt` and needs the password.
 
 The constant is not public in pdfium-render (its `bindgen` module is
-private), so `spikes.rs` mirrors it with a comment. The deprecated value 3
+private), so `security.rs` mirrors the pinned binding constant. The deprecated value 3
 must not be used.
 
 **Owner-only file b, opened with no password:** the flag also strips the
@@ -178,6 +177,26 @@ Form XObjects (nested up to 32 levels) and inline images. It returns
 Writing to disk goes through the `ImageSink` trait (`ExtractedImages::write_to`,
 one call per distinct image). The S2 output writer implements it.
 
+In Okilum PDF, **Extract Images** creates `<opened name> (images)` beside
+the PDF path used to open the document. When that path is a symbolic link,
+images go beside the link and use the link's name. The output preview checks
+for available names in the background. The final rename reserves the name
+without replacing an existing file or directory and tries the next suffix
+when another writer claims the previewed name. If the filesystem cannot
+perform an exclusive directory rename, copy the PDF to a local folder and
+extract there.
+
+An extraction stages files in its own `.okilum-images-*` directory in the
+same parent. Cancelled and failed extractions clean up their own staging.
+A forced process kill or power loss can leave staging behind. Before cleaning
+up, close every Okilum PDF instance that can access the folder, including other
+machines using a shared folder. Inspect the individual hidden directory and
+delete it only if you recognize it as staging from the interrupted run. A
+completed `<name> (images)` folder is the published result. Run extraction
+again if you need the complete set. The app leaves existing hidden directories
+alone because a name, age, or local PID cannot establish who owns a directory
+or whether a job on another machine is still using it.
+
 `copy_image(&ExtractedImage)` decodes the image to RGBA
 (`clipboard_image`, unit-tested without a clipboard). It puts the image on
 the system clipboard through `arboard`, the crate Okilum already uses for
@@ -193,6 +212,153 @@ orange image and the 8×8 inline image are found.
 
 JPX images are converted to PNG, not passed through as `.jp2`. No fixture
 covers them, and few viewers open `.jp2`.
+
+## Page operations (S3, #3373)
+
+`okilum_pdf::pages` provides merge, extract, split, reorder, rotate and
+delete. Each takes source bytes and returns an in-memory `PageOpOutput`.
+Page indices are zero-based. Every operation imports its selected pages into a
+fresh PDF. PDFium copies page content and resolves inherited `/Resources`,
+`/MediaBox`, `/CropBox` and `/Rotate` before the imported pages are put in
+output order. Rotation adds the requested turn to the selected pages.
+
+The new catalog omits source bookmarks, named destinations, AcroForm, embedded
+files, signatures and XMP metadata. Imported form widgets can retain their
+appearance. The report (`dropped`) flags omitted outlines, forms,
+attachments, tagging (structure tree), page labels, document information
+(title, author, subject, keywords) and XMP metadata (`xmp_metadata`; it
+describes the source document), and flags signatures that PDFium
+enumerates. Its signature enumeration does not cover every form hierarchy
+or catalog usage right.
+
+**Catalog writer (#3411).** PDFium cannot write catalog entries into the new
+document, so after its save `okilum_pdf::catalog` reads the output with
+lopdf and appends one incremental update (PDFium's bytes stay unchanged).
+It runs only when a source has layers, one of the copied catalog entries
+or a link to relink. In-place Replace (#3420) can reuse it.
+
+- **Layers.** Optional content (layers) is the one catalog entry whose loss
+  changes what a page shows: without `/OCProperties` every layer is drawn,
+  and content can also be hidden with every group ON, by a membership
+  dictionary (`/OCMD` with `/P /AllOff`, or `/VE [/Not …]`). The writer
+  copies the source's `/OCProperties` (groups, `/D`, `/Configs`, `/AS`).
+  Each imported page is walked next to its source page; every visited pair of
+  objects must agree on kind, keys, `/Type` and stream bytes. This
+  maps every source group to the object PDFium imported for it. PDFium
+  copies a shared group once per 32-page import call, so the copies are
+  merged into one object. Every page `/Properties` is rebuilt from its
+  source page, because PDFium's import does not remap keys such as `/First`
+  there. Membership dictionaries are copied with their groups remapped.
+  Finally no output page may reach a group outside the copied set. A merge
+  of several layered sources gets one default configuration: `/BaseState
+  /ON`, each source's effective OFF groups, and `/Order`, `/RBGroups`,
+  `/Locked`, `/AS` and alternate `/Configs` side by side. A merge requires
+  the same effective `/Intent` in each layered source (default `/View`).
+  If a step fails (lopdf cannot read the source, a page does not match, or
+  an annotation uses a group the walk did not pair), the source is refused with
+  `PageOpError::OptionalContent`, as before. The check for layers still
+  reads PDFium's non-incremental save of the source, so packed
+  `/OCProperties` is found too, and a source whose catalog lopdf cannot
+  confirm is refused. The publish check renders every page against its
+  source page, so a layer that turns visible fails it.
+- **Other catalog entries.** `/Lang`, `/ViewerPreferences` and
+  `/OutputIntents` (with their ICC profiles) are copied when the output has
+  one source, or when every merged source has an equal value. Otherwise
+  `dropped.lang`, `viewer_preferences` or `output_intents` is set.
+
+An internal link whose target page is in the output is kept. Within one
+32-page import call, link targets are imported first, so PDFium can remap
+them. A link PDFium could not remap (a target in another import call, or a
+link cycle) is tagged on the PDFium side, and the catalog writer writes the
+source destination's view (`/XYZ`, `/Fit`, …) with the output page, for
+explicit, action and named destinations. It counts in
+`dropped.unmapped_links` (in-place Replace still refuses those, #3420) but
+not in `dropped.internal_links`. Links to omitted pages or to nowhere are
+removed and counted in `dropped.internal_links`. Annotations are matched to
+their source annotations by index (the import copies `/Annots` in order).
+A link with no action and no destination stays as it is when the annotations
+match. Without a match, `dropped.inert_links` counts every inert link on the
+source page, including any dropped during import. External URI links are retained.
+
+- **Encrypted inputs.** Page operations refuse encrypted sources, including
+  owner-password-only files that open without a password. Save an unlocked
+  copy first (S4).
+- **Selection errors.** Duplicate pages, out-of-range indices, empty
+  selections, incomplete reorders and deleting every page return errors.
+- **Progress and cancellation.** `OpControl` checks cancellation between
+  jobs of up to 32 imported pages and after serialization. Progress is
+  reported on the calling thread. A cancelled operation returns no output.
+- **Verified new-file publication.** `PageOpOutput::write(path, filename)`
+  uses S2's create-only path. Occupied names get collision suffixes and
+  inputs are untouched. The staged file is reopened and checked for page
+  count and for each page's source text, expected rotation and rendered ink
+  (within 2%). Source ink comes from a separate PDFium document so rendering
+  cannot modify the pages used for import. In-place Replace is the opt-in
+  S3b path below.
+
+The page operation tests include independent-reader checks for ordering and
+rotation, and negative controls for altered text, rotation and ink. Review
+regressions cover inherited resources and boxes, including colored content
+exposed by expanding a CropBox, bookmarks and links to omitted pages, and
+create-only publication even when the requested filename matches an input.
+The write API has a compile-fail test for passing a replacement target.
+
+## In-place Replace for page operations (S3b, #3410)
+
+`okilum_pdf::replace` writes delete, reorder and rotate results over their
+source. Replace is refused by default and only allowed for a source the
+rewrite cannot damage, and only for the exact file and revision that was read.
+Merge and split have no in-place form.
+
+- **Binding.** `BoundSource::read(path)` reads through the pinned folder
+  without following links. It records the bytes, the file identity from the
+  read handle (Unix device and inode; Windows volume serial and the full
+  128-bit `FileIdInfo`) and the identities of the folder chain.
+  `prepare_replace(&source, &PageEdit, &mut OpControl)` runs the operation
+  on those bytes. `ReplacePlan::replace` writes only to that path. A newer
+  revision, a different file renamed onto the path (identical bytes
+  included) or a swapped folder returns `OutputError::RevisionConflict`
+  before staging. The handle S2 prepares through is compared with the
+  bound identity as well: Unix `prepare_replace` gets the bound device and
+  inode, and Windows checks `preimage_identity()` and discards the staging
+  file on a mismatch.
+- **Refusal before staging (`ReplaceRefusal`).**
+  - Signatures: `signatures::scan_signatures` returns anything but `Clean`.
+    This is the shared detector, for #3413 too. lopdf reads the file,
+    unpacking object streams and decoding `#xx` name escapes. The scan
+    walks AcroForm fields recursively through `/Kids` (with inherited
+    `/FT`), page signature widgets missing from the tree, signature values
+    anywhere in the file (`/Type /Sig`, `/DocTimeStamp`, `/ByteRange`),
+    catalog `/Perms` (`/DocMDP`, `/UR3`, `/UR`) and `/SigFlags`. An
+    unreadable or encrypted file is `Uncertain`.
+  - Catalog data: any catalog key other than `/Type`, `/Pages` and
+    `/Version` (attachments, layers, named destinations, outlines, forms,
+    open actions, XMP metadata, …).
+  - Document information: any key other than producer, creator and dates.
+  - Structure: anything the page operation reports in `Dropped`.
+  - Lost links: any internal link whose target page stays in the output but
+    which the import could not remap (`Dropped::unmapped_links`, for example
+    a target in another 32-page import chunk). A link to a removed page is
+    removed and counted in `Dropped::internal_links`.
+- **Verification before publish.** The staged file goes through the S3 page
+  check (text, `/Rotate`, ink). lopdf, as the independent reader, then reads
+  each page's effective inherited MediaBox, CropBox, `/Rotate` and
+  Resources, and they must match the source page (after the requested turn).
+  Each page is also rendered over its whole MediaBox (CropBox widened on a
+  render-only copy) and compared with its source page in 4×4 cells. This
+  catches a Form XObject that turns blank, changes color with the same ink
+  count, or changes only outside the CropBox.
+- **Publication.** S2 atomic exchange with a retained `.okilum-save-*`
+  backup. A refusal, a failed check or a cancel (checked between chunks and
+  again inside the staged-file check) leaves the original byte-identical,
+  with no replacement, staging file or backup.
+
+Not covered yet (follow-up): keeping catalog data, named destinations and
+cross-chunk links during Replace instead of refusing (#3420, which can
+reuse the #3411 catalog writer `okilum_pdf::catalog`), and
+a native Windows run of the S3b tests (the Windows target passes clippy; the
+tests are platform-neutral and run in the `windows-native` workflow for
+`okilum-pdf`).
 
 ## Safe output writer (S2, #3372)
 
@@ -212,7 +378,8 @@ implementation:
   Occupied names — including symlinks and dangling symlinks, and a name a
   racing creator takes between the check and the publication — advance to
   `<stem> 2.pdf`, `<stem> 3.pdf`, … without overwriting.
-- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` and
+- **`OutputTarget::Replace`:** requires `expected_source: Some(&[u8])` (page
+  operations pass the bytes they read, see S3) and
   reuses the reader save contract: refuses symlinks, dangling symlinks and hard
   links (`nlink != 1`), stages and `fsync`s `.okilum-save-*` in the same folder
   preserving permissions/DACL, verifies the staged file on disk, and publishes
@@ -266,37 +433,91 @@ implementation:
   collision suffix path. A write after the supplied path stops naming the
   pinned folder is refused.
 
-## AcroForm inspection, filling and flattening (S5, #3375)
+## AcroForm inspection, filling and flattening (S5, #3375, #3413)
 
 Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
 `flatten_form`, `fill_form_to_file`, `flatten_form_to_file`, `FormField`,
 `FormFieldKind`, `FormValue`, `FormFillOptions`, `FormError`,
-`UnsupportedFormFeature`, `FormWriteError`):
+`UnsupportedFormFeature`, `FormWriteError`) and the shared signature detector
+`okilum_pdf::has_signatures`:
 
-- **Zeroized open and XFA rejection:** documents open on the single PDFium
-  engine thread via `Engine::load_raw_document` (`FPDF_LoadMemDocument64`).
-  `FPDF_GetFormType` rejects full and foreground XFA forms with
-  `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before any edit or
-  disk write.
-- **Listing fields:** walks widget annotations across all pages inside a
-  PDFium form-fill environment, grouping multi-widget radio groups under their
-  qualified name and reporting kind, value, options, read-only, multiline,
-  multi-select and page indices. For radio widgets without `/AP` (e.g.
+- **Shared signature detection:** `okilum_pdf::has_signatures(bytes, password)`
+  combines `FPDF_GetSignatureCount` with a structural `lopdf` scan for
+  `/Type /Sig`, `/Type /DocTimeStamp`, `/ByteRange`+`/Contents` dictionaries,
+  and catalog `/Perms` entries. S3 (`Dropped::signatures`), S3b, S5, and S8
+  share this signal.
+- **Signed PDFs in S5:** filling a signed PDF without flattening saves
+  incrementally (`FPDF_INCREMENTAL`), preserving the original signed bytes as a
+  prefix. Flattening a signed PDF returns `FormError::SignedDocument` unless
+  `FormFillOptions::allow_invalidate_signatures` is explicitly enabled; the
+  signed source file is always left untouched.
+- **Zeroized open, XFA, and security-handler rejection:** documents open on the
+  single PDFium engine thread via `Engine::load_raw_document`
+  (`FPDF_LoadMemDocument64`). `FPDF_GetFormType` rejects full and foreground
+  XFA forms with `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before
+  any edit or disk write, and unsupported security handlers
+  (`OpenError::Unsupported`) map to
+  `FormError::Unsupported(UnsupportedFormFeature::SecurityHandler)` instead of
+  `FormError::Engine`.
+- **Listing fields & `/Opt` contract:** walks widget annotations across all
+  pages inside a PDFium form-fill environment, grouping multi-widget radio
+  groups under their qualified name and reporting kind, value, options,
+  read-only, multiline, multi-select and page indices. For `Combo` and `List`
+  fields, `FormField::options` and `FormValue` always use **display labels**
+  (`FPDFAnnot_GetOptionLabel`); when `/Opt` defines `[export_value display_label]`
+  pairs, PDFium writes the export value to `/V` while `list_form_fields`
+  reports the display label. For radio widgets without `/AP` (e.g.
   `/NeedAppearances true`), falls back to `/AS` so the active state is still
   reported.
-- **Filling with appearance regeneration:** drives PDFium's interactive form
-  APIs (`FORM_SetFocusedAnnot`, `FORM_SelectAllText`, `FORM_ReplaceSelection`,
-  `FORM_SetIndexSelected` for combo/list boxes, widget click + Space fallback
-  for checkboxes/radios, and `FORM_ForceToKillFocus`) so both `/V` and `/AP /N`
-  are updated and independent readers (`lopdf` and `hayro`) observe the new
-  values. Note that PDFium normalizes line breaks in multiline text fields to
-  `\r\n`.
-- **Flattening:** closes the form-fill environment and runs
-  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, removing widget
-  annotations while preserving the rendered field appearances in static page
-  content.
+- **Empty fill requests:** calling `fill_form` or `fill_form_to_file` with an
+  empty value map and `flatten: false` returns `FormError::EmptyFillRequest`
+  without publishing an unchanged copy.
+- **Filling with appearance regeneration and in-memory readback:** drives
+  PDFium's interactive form APIs (`FORM_SetFocusedAnnot`,
+  `FORM_SelectAllText`, `FORM_ReplaceSelection`, `FORM_SetIndexSelected` for
+  combo/list boxes, widget click + Space fallback for checkboxes/radios, and
+  `FORM_ForceToKillFocus`) so both `/V` and `/AP /N` are updated and
+  independent readers (`lopdf` and `hayro`) observe the new values. Immediately
+  after applying values, reads back every modified field in memory and returns
+  `FormError::ValueMismatch` (identifying the field) if PDFium truncated or
+  altered the value (for example `/MaxLen` or comb fields). Multi-select list
+  readback verifies selections as sets, independent of input order. Note that
+  PDFium normalizes line breaks in multiline text fields to `\r\n`.
+- **Flattening with metadata cleanup:** closes the form-fill environment, runs
+  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, and strips stale
+  `/AcroForm` (`/Fields` and `/NeedAppearances`) via `lopdf` (re-encrypting
+  with the original `EncryptionState` when the source was encrypted), removing
+  widget annotations and form metadata while preserving rendered field
+  appearances in static page content.
 - **Safe create-only output:** `fill_form_to_file` and `flatten_form_to_file`
   run all validation and PDFium operations in memory first (writing nothing on
   error) and publish exclusively through `output::write_output` with
   create-only `OutputTarget::NextTo` and a post-write readback check verifying
   filled field values (or zero remaining fields after flatten).
+
+## Save an unlocked copy (S4, #3374)
+
+`security::remove_security` returns the PDFium copy in memory.
+`security::save_unlocked_copy` publishes it through the safe output writer as
+`<stem> (unlocked).pdf`, with a numeric suffix on collision. The writer
+reopens the staged copy without a password, checks its page count and
+compares each page's rendered ink count with the authenticated original.
+lopdf checks the staged trailer for encryption.
+
+If the encrypted PDF opens with an empty user password, lopdf also checks
+the supplied owner credential before PDFium saves anything. An absent or
+rejected credential produces no output.
+
+## Reader PDF actions (S10, #3380)
+
+The reader header's PDF tools menu and the page context menu expose image
+extraction, unlocking, rotation and page extraction. Copy image uses the
+right-click position on the page. Encrypted PDFs must first be saved as an
+unlocked copy before rotating, extracting pages or merging. The Tree's merge
+dialog lists the files in page order and identifies where it will save the copy.
+
+Reader exports use the vault's writer admission and the S2 verified writer.
+PDF copies stay next to the source, with a numbered suffix on collision.
+Image extraction creates a new sibling folder and reports skipped images.
+The PDFium engine runs waiting viewer renders before queued tool work at
+request boundaries.

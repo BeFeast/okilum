@@ -1,7 +1,7 @@
 //! Glyph geometry and per-page text search on the engine thread.
 
 use crate::doc::PdfDocument;
-use crate::engine::with_engine;
+use crate::engine::{with_engine, with_render_engine};
 use pdfium_render::prelude::{PdfiumLibraryBindings, FPDF_PAGE};
 
 /// Box in normalized displayed-page coordinates, with the origin at top left.
@@ -26,7 +26,7 @@ pub struct SearchHit {
 impl PdfDocument {
     pub fn glyphs(&self, index: usize) -> Option<Vec<Glyph>> {
         let id = self.id;
-        with_engine(move |engine| {
+        with_render_engine(move |engine| {
             engine.text(id, index, |page, text, api, source| unsafe {
                 (0..api.FPDFText_CountChars(text))
                     .map(|index| {

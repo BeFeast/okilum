@@ -1,0 +1,33 @@
+[package]
+name = "okilum-pdf-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone Okilum PDF desktop app shell (GPUI) over `okilum-pdf` (#3378, epic #3369).
+
+[[bin]]
+name = "okilum-pdf"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel = "2"
+gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
+gpui_platform.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+okilum-pdf = { path = "../okilum-pdf" }
+secrecy = "0.10"
+serde_json.workspace = true
+tempfile = "3"
+zeroize = "1.9"
+
+[dev-dependencies]
+okilum-pdf = { path = "../okilum-pdf", features = ["fixture-matrix"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+okilum-safe-write = { path = "../okilum-safe-write" }

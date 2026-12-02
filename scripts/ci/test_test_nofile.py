@@ -4,8 +4,10 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+import yaml
 
 SCRIPT = Path(__file__).with_name('test-nofile.sh').resolve()
+ROOT = SCRIPT.parents[2]
 PROBE = '''import os
 handles = []
 try:
@@ -17,6 +19,24 @@ finally:
 
 
 class TestProcessNofile(unittest.TestCase):
+    def test_public_reader_workflow_inherits_raised_limit(self):
+        hard = subprocess.check_output(['bash', '-c', 'ulimit -Hn'], text=True).strip()
+        if hard != 'unlimited' and int(hard) < 1539:
+            self.skipTest('host hard limit cannot support the descriptor probe')
+        workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        step, = [step for step in workflow['jobs']['linux']['steps']
+                 if step.get('name') == 'Reader tests']
+        result = subprocess.run(
+            ['bash', '-e', '-o', 'pipefail', '-c',
+             'ulimit -Sn 1024\n'
+             'cargo() { test "$1" = test; "$PYTHON" -c "$PROBE"; }\n'
+             + step['run']],
+            cwd=ROOT, env=dict(os.environ, PYTHON=sys.executable, PROBE=PROBE),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('DESCRIPTOR_PROBE_PASS', result.stdout)
+
     def test_low_limit_positive_control_fails_then_helper_enables_same_probe(self):
         # Both runs are children: neither can change the parent or host limits.
         if subprocess.check_output(['bash', '-c', 'ulimit -Hn'], text=True).strip() == '1024':

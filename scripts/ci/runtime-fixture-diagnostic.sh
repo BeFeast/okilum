@@ -2,6 +2,8 @@
 # Observe the failed runtime groups after a successful original cold admission.
 set -euo pipefail
 tools=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/ci/test-nofile.sh
+source "$tools/test-nofile.sh"
 if [[ ${1:-linux} == shared ]]; then
     # The original entrypoint retains formatting, lint, every workspace target,
     # serial Log, portable reader and all Python/manifest/update gates.

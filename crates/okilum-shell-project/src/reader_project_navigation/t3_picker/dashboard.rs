@@ -88,9 +88,21 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
             return;
         }
         let weak = cx.entity().downgrade();
+        let state = host.session_directory().map(Path::to_path_buf).filter(|_| {
+            host.navigation()
+                .t3
+                .active_entry()
+                .is_some_and(|e| e.peer.is_none())
+        });
         let chat = {
             let directory = &host.navigation().t3;
-            cx.new(|cx| new_chat(thread, directory, true, weak, cx))
+            cx.new(|cx| {
+                let mut chat = new_chat(thread, directory, true, weak, cx);
+                if let Some(state) = &state {
+                    chat.enable_composer(state, cx);
+                }
+                chat
+            })
         };
         host.navigation_mut().t3.dashboard.manager = Some(chat);
         host.set_backlinks_panel_open(true);
@@ -181,22 +193,36 @@ pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement
 fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> AnyElement {
     let directory = &host.navigation().t3;
     let blocks = &directory.dashboard.vault_blocks;
+    let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let bound_manager = host.project_view().and_then(|view| {
         let binding = view.read(cx).binding.as_ref()?;
         (binding.manager.project_id.as_deref() == Some(entry.id.as_str()))
-            .then_some(binding.manager.thread_id.as_deref())
+            .then(|| binding.manager.thread_id.clone())
             .flatten()
     });
-    let manager = bound_manager.or_else(|| named_manager(entry, &threads));
+    let manager_id = bound_manager.or_else(|| named_manager(entry, &threads).map(str::to_owned));
+    let manager = manager_id.as_deref();
     let now = chrono::Local::now();
-    let (waiting, active): (Vec<_>, Vec<_>) = threads
+    // The Manager's own question is answered in the Manager panel; the block
+    // lists it under Running now, as in the mockup.
+    // Only when the Manager panel can show the request form; otherwise
+    // (linked machine, no session) the Manager stays in Waiting for you with
+    // its Open in T3 action.
+    let manager_answers_here = replies::can_reply(host, entry);
+    let (waiting, active): (Vec<_>, Vec<_>) = threads.iter().copied().partition(|thread| {
+        replies::waiting(thread) && !(manager_answers_here && Some(thread.id.as_str()) == manager)
+    });
+    let running = running_threads(&active, manager);
+    let children = |id: &str| {
+        threads
+            .iter()
+            .filter(|thread| thread.parent() == Some(id) && !thread.is_settled())
+            .count()
+    };
+    let mut done: Vec<_> = threads
         .iter()
         .copied()
-        .partition(|thread| replies::waiting(thread));
-    let running = running_threads(&active, manager);
-    let mut done: Vec<_> = threads
-        .into_iter()
         .filter(|thread| {
             thread.is_settled()
                 && thread
@@ -213,154 +239,359 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let expanded = directory.dashboard.expanded;
     let remaining = done.len().saturating_sub(DONE_PREVIEW);
     let visible = if expanded { done.len() } else { DONE_PREVIEW };
+    let has_waiting =
+        blocks.questions.is_some() || !waiting.is_empty() || !blocks.reviews.is_empty();
+
+    let waiting_card = card("Waiting for you", "questions + waiting threads", cx)
+        .when_some(blocks.questions.as_ref(), |card, questions| {
+            card.children(questions.items.iter().enumerate().map(|(index, title)| {
+                replies::question_row::<H>(index, title, &questions.path, cx)
+            }))
+        })
+        .when_some(
+            directory.dashboard.question_notice.clone(),
+            |card, notice| card.child(div().text_sm().text_color(palette.text_muted).child(notice)),
+        )
+        .children(
+            waiting
+                .into_iter()
+                .map(|thread| replies::waiting_row(host, entry, thread, now, cx)),
+        )
+        .children(
+            blocks
+                .reviews
+                .iter()
+                .enumerate()
+                .map(|(index, note)| review_row::<H>(index, &note.title, &note.path, cx)),
+        )
+        .when(!has_waiting, |card| card.child(empty(cx)));
+
+    let running_card = card("Running now", "project threads in T3", cx)
+        .children(running.iter().map(|(thread, child)| {
+            let manager_row = Some(thread.id.as_str()) == manager;
+            t3_thread_row::<H>(
+                thread,
+                RowKind::Running {
+                    child: *child,
+                    children: manager_row.then(|| children(&thread.id)),
+                },
+                now,
+                cx,
+            )
+        }))
+        .when(running.is_empty(), |card| card.child(empty(cx)));
+
+    let done_card = card("Done today", "settled threads + merged PRs", cx)
+        .children(
+            done.iter()
+                .take(visible)
+                .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
+        )
+        .when(remaining > 0, |card| {
+            card.child(
+                div()
+                    .id("t3-done-more")
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(palette.text))
+                    .child(if expanded {
+                        "Show less".to_string()
+                    } else {
+                        format!("{remaining} more finished today ▸")
+                    })
+                    .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                        let dashboard = &mut this.navigation_mut().t3.dashboard;
+                        dashboard.expanded = !dashboard.expanded;
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(done.is_empty(), |card| card.child(empty(cx)));
+
+    let notes_card = entry.vault_folder.as_deref().map(|folder| {
+        let today = now.date_naive();
+        card("Notes", "project folder + log", cx)
+            .children(blocks.notes.iter().enumerate().map(|(index, note)| {
+                let date = note.modified.map(|modified| {
+                    let date = chrono::DateTime::<chrono::Local>::from(modified).date_naive();
+                    if date == today {
+                        "today".to_string()
+                    } else if Some(date) == today.pred_opt() {
+                        "yesterday".to_string()
+                    } else {
+                        date.format("%d.%m").to_string()
+                    }
+                });
+                t3_dashboard_note_row::<H>(
+                    format!("t3-recent-{index}"),
+                    &note.title,
+                    &note.path,
+                    date,
+                    cx,
+                )
+            }))
+            .when(blocks.notes.is_empty(), |card| card.child(empty(cx)))
+            .child(h_flex().child(t3_dashboard_files(
+                host,
+                "t3-project-all-notes",
+                "All project notes → Files",
+                folder,
+                cx,
+            )))
+    });
+
     div()
         .id("t3-project-overview")
         .size_full()
         .overflow_y_scroll()
         .child(
             v_flex()
-                .max_w(px(900.))
+                .max_w(px(1040.))
                 .mx_auto()
-                .px_6()
-                .py_5()
-                .gap_6()
+                .px_5()
+                .py_4()
+                .gap_3()
                 .child(t3_project_header(host, entry, cx))
+                .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {
                     view.child(
                         div()
                             .text_sm()
-                            .text_color(okilum_shell_kit::brand::palette(cx).text_muted)
+                            .text_color(palette.text_muted)
                             .child(format!("Threads unavailable · {error}")),
                     )
                 })
                 .when_some(blocks.goal.as_ref(), |view, goal| {
                     view.child(
-                        section("Stage goal").child(div().text_ellipsis().child(goal.clone())),
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .text_ellipsis()
+                            .child(format!("Stage goal: {goal}")),
                     )
                 })
                 .when(!blocks.builds.is_empty(), |view| {
-                    view.child(
-                        section("Beta builds").child(h_flex().gap_4().flex_wrap().children(
-                            blocks.builds.iter().map(|build| div().child(build.clone())),
-                        )),
-                    )
+                    view.child(builds_row(host, blocks, cx))
                 })
-                .when(
-                    blocks.questions.is_some() || !waiting.is_empty() || !blocks.reviews.is_empty(),
-                    |view| {
-                        view.child(
-                            section("Waiting for you")
-                                .when_some(blocks.questions.as_ref(), |section, questions| {
-                                    section.children(questions.items.iter().enumerate().map(
-                                        |(index, title)| {
-                                            replies::question_row::<H>(
-                                                index,
-                                                title,
-                                                &questions.path,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                })
-                                .when_some(
-                                    directory.dashboard.question_notice.clone(),
-                                    |section, notice| {
-                                        section.child(div().px_2().text_sm().child(notice))
-                                    },
-                                )
-                                .children(waiting.into_iter().map(|thread| {
-                                    replies::waiting_row(host, entry, thread, now, cx)
-                                }))
-                                .children(blocks.reviews.iter().enumerate().map(
-                                    |(index, note)| {
-                                        t3_dashboard_note_row::<H>(
-                                            format!("t3-review-{index}"),
-                                            &note.title,
-                                            &note.path,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                        )
-                    },
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_3()
+                        .w_full()
+                        .child(waiting_card)
+                        .child(running_card)
+                        .child(done_card)
+                        .children(notes_card),
+                ),
+        )
+        .into_any_element()
+}
+
+/// One of the four dashboard blocks: a light card with an uppercase title
+/// and, on the right, where its rows come from.
+fn card<H: Host>(title: &'static str, source: &'static str, cx: &mut Context<H>) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    v_flex()
+        .min_w_0()
+        .gap_1()
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border_subtle)
+        .bg(palette.surface)
+        .child(
+            h_flex()
+                .mb_1()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(palette.text_muted)
+                        .child(title.to_uppercase()),
                 )
-                .when(!running.is_empty(), |view| {
-                    view.child(section("Running now").children(
-                        running.into_iter().map(|(thread, child)| {
-                            t3_thread_row::<H>(thread, child, false, now, cx)
-                        }),
-                    ))
-                })
-                .when(!done.is_empty(), |view| {
-                    view.child(
-                        section("Done today")
-                            .children(
-                                done.into_iter()
-                                    .take(visible)
-                                    .map(|thread| t3_thread_row::<H>(thread, false, true, now, cx)),
-                            )
-                            .when(remaining > 0, |section| {
-                                section.child(
-                                    Button::new("t3-done-more")
-                                        .ghost()
-                                        .small()
-                                        .label(if expanded {
-                                            "Show less".to_string()
-                                        } else {
-                                            format!("{remaining} more")
-                                        })
-                                        .on_click(cx.listener(|this: &mut H, _, _, cx| {
-                                            let dashboard = &mut this.navigation_mut().t3.dashboard;
-                                            dashboard.expanded = !dashboard.expanded;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                })
-                .when(!blocks.notes.is_empty(), |view| {
-                    view.child(
-                        section("Notes")
-                            .children(blocks.notes.iter().enumerate().map(|(index, note)| {
-                                t3_dashboard_note_row::<H>(
-                                    format!("t3-recent-{index}"),
-                                    &note.title,
-                                    &note.path,
-                                    cx,
-                                )
-                            }))
-                            .when_some(entry.vault_folder.as_deref(), |section, folder| {
-                                section.child(h_flex().child(t3_dashboard_files(
-                                    host,
-                                    "t3-project-all-notes",
-                                    "All notes",
-                                    folder,
-                                    cx,
-                                )))
-                            }),
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(source),
+                ),
+        )
+}
+
+fn empty<H: Host>(cx: &mut Context<H>) -> gpui::Div {
+    div()
+        .text_color(okilum_shell_kit::brand::palette(cx).text_muted)
+        .child("—")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tone {
+    Neutral,
+    Warning,
+    Success,
+    Danger,
+}
+
+/// A small rounded label: a tag, a PR or a build.
+pub(super) fn pill<H: Host>(
+    label: impl Into<SharedString>,
+    tone: Tone,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let color = match tone {
+        Tone::Neutral => palette.text_muted,
+        Tone::Warning => palette.warning,
+        Tone::Success => palette.success,
+        Tone::Danger => palette.danger,
+    };
+    div()
+        .flex_none()
+        .px(px(7.))
+        .rounded(px(4.))
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(color)
+        .bg(color.opacity(0.12))
+        .child(label.into())
+}
+
+fn builds_row<H: Host>(host: &H, blocks: &Blocks, cx: &mut Context<H>) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let chip = || {
+        h_flex()
+            .flex_none()
+            .gap_1()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(palette.border_subtle)
+            .text_size(px(13.))
+    };
+    h_flex()
+        .gap_2()
+        .flex_wrap()
+        .children(blocks.builds.iter().map(|build| {
+            let (platform, number) = build.split_once(' ').unwrap_or((build.as_str(), ""));
+            chip()
+                .child(platform.to_owned())
+                .child(div().font_semibold().child(number.to_owned()))
+                .child("beta")
+        }))
+        .when_some(blocks.daily.as_ref(), |row, daily| {
+            let path = daily.path.clone();
+            let label = chrono::NaiveDate::parse_from_str(&daily.title, "%Y-%m-%d")
+                .map(|date| format!("daily {} ↗", date.format("%d.%m")))
+                .unwrap_or_else(|_| "daily ↗".into());
+            let _ = host;
+            row.child(
+                chip()
+                    .id("t3-project-daily")
+                    .text_color(palette.text_muted)
+                    .cursor_pointer()
+                    .hover(|chip| chip.text_color(palette.text))
+                    .child(label)
+                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                        this.open_dashboard_note(&path, window, cx);
+                    })),
+            )
+        })
+}
+
+fn review_row<H: Host>(
+    index: usize,
+    title: &str,
+    path: &str,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let path = path.to_owned();
+    item_row(
+        Some(pill("try", Tone::Success, cx)),
+        title.to_owned(),
+        Some("ready to review".into()),
+        cx,
+    )
+    .child(
+        Button::new(SharedString::from(format!("t3-review-open-{index}")))
+            .small()
+            .outline()
+            .label("Open")
+            .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                this.open_dashboard_note(&path, window, cx);
+            })),
+    )
+}
+
+/// tag · title over a muted meta line · trailing action.
+pub(super) fn item_row<H: Host>(
+    tag: Option<gpui::Div>,
+    title: String,
+    meta: Option<String>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .py(px(5.))
+        .children(tag.map(|tag| div().pt(px(1.)).child(tag)))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                // Two lines at most: a long question reads in full when answered.
+                .child(div().min_w_0().line_clamp(2).child(title))
+                .when_some(meta.filter(|meta| !meta.is_empty()), |row, meta| {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(meta),
                     )
                 }),
         )
-        .into_any_element()
 }
 
 fn t3_dashboard_note_row<H: Host>(
     id: String,
     title: &str,
     path: &str,
+    date: Option<String>,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let path = path.to_owned();
     let palette = okilum_shell_kit::brand::palette(cx);
-    div()
+    h_flex()
         .id(SharedString::from(id))
         .w_full()
-        .px_2()
-        .py_1()
-        .rounded_md()
+        .gap_2()
+        .py(px(5.))
         .cursor_pointer()
-        .hover(|row| row.bg(palette.surface_raised))
-        .child(div().min_w_0().text_ellipsis().child(title.to_owned()))
+        .hover(|row| row.text_color(palette.link))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .child(title.to_owned()),
+        )
+        .children(date.map(|date| {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(date)
+        }))
         .on_click(cx.listener(move |this: &mut H, _, window, cx| {
             this.open_dashboard_note(&path, window, cx);
         }))
@@ -369,18 +600,23 @@ fn t3_dashboard_note_row<H: Host>(
 fn t3_dashboard_files<H: Host>(
     host: &H,
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     folder: &Path,
     cx: &mut Context<H>,
-) -> Button {
+) -> impl IntoElement {
     let folder = folder
         .strip_prefix(host.vault_root())
         .ok()
         .map(okilum_core::vault::note_path);
-    Button::new(id)
-        .ghost()
-        .small()
-        .label(label)
+    let palette = okilum_shell_kit::brand::palette(cx);
+    div()
+        .id(id)
+        .pt_1()
+        .text_size(px(12.))
+        .text_color(palette.text_muted)
+        .cursor_pointer()
+        .hover(|link| link.text_color(palette.link))
+        .child(label.into())
         .on_click(cx.listener(move |this: &mut H, _, window, cx| {
             this.open_project_files(
                 folder.as_deref().filter(|folder| !folder.is_empty()),
@@ -388,6 +624,28 @@ fn t3_dashboard_files<H: Host>(
                 cx,
             );
         }))
+}
+
+/// A header link: a small outlined pill.
+fn link_pill<H: Host>(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    cx: &mut Context<H>,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(palette.border_subtle)
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .text_color(palette.text_muted)
+        .cursor_pointer()
+        .hover(|pill| pill.text_color(palette.text))
+        .child(label.into())
 }
 
 fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> impl IntoElement {
@@ -399,102 +657,171 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
         .vault_folder
         .as_deref()
         .filter(|path| path.starts_with(host.vault_root()));
-    let project_url = entry
-        .peer
-        .as_ref()
-        .or(directory.identity.as_ref())
-        .zip(directory.origin.as_deref())
-        .and_then(|(identity, origin)| {
-            let mut url = url::Url::parse(origin).ok()?;
-            url.path_segments_mut()
-                .ok()?
-                .push("projects")
-                .push(&format!(
-                    "{}:{}",
-                    identity.environment_id,
-                    linked::raw_project_id(entry)
-                ));
-            Some(url.to_string())
+    let relative = folder.map(|folder| {
+        let path = folder
+            .strip_prefix(host.vault_root())
+            .map(okilum_core::vault::note_path)
+            .unwrap_or_default();
+        (
+            if path.is_empty() {
+                "vault".to_owned()
+            } else {
+                path.clone()
+            },
+            path,
+        )
+    });
+    let repo_link = repo
+        .and_then(|repo| repo.web_url.as_deref())
+        .filter(|url| okilum_t3::is_http_link(url))
+        .map(|url| {
+            (
+                repo.and_then(|repo| repo.display_name.clone())
+                    .unwrap_or_else(|| "Repository".into()),
+                url.to_owned(),
+            )
         });
-    v_flex()
-        .gap_2()
+    h_flex()
+        .gap_3()
+        .flex_wrap()
+        .child(okilum_shell_kit::projects_picker::t3_icon(
+            &entry.project,
+            30.,
+            cx,
+        ))
+        .child(
+            div()
+                .text_xl()
+                .font_semibold()
+                .child(entry.project.name.clone()),
+        )
+        .child(div().flex_1())
         .child(
             h_flex()
                 .gap_2()
                 .flex_wrap()
-                .child(okilum_shell_kit::projects_picker::t3_icon(
-                    &entry.project,
-                    26.,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_xl()
-                        .font_semibold()
-                        .child(entry.project.name.clone()),
-                )
-                .when(folder.is_none(), |view| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No vault"),
+                .when_some(repo_link, |bar, (label, url)| {
+                    bar.child(
+                        link_pill("t3-project-repo", format!("{label} ↗"), cx)
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
                     )
-                }),
-        )
-        .when(folder.is_none(), |view| {
-            view.children(folder::render_folder_offer(host, cx))
-        })
-        .child(
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .when_some(
-                    repo.and_then(|repo| repo.web_url.as_deref())
-                        .filter(|url| okilum_t3::is_http_link(url)),
-                    |bar, url| {
-                        bar.child(web_link(
-                            "t3-project-repo",
-                            repo.and_then(|repo| repo.display_name.clone())
-                                .unwrap_or_else(|| "Repository".into()),
-                            url.to_owned(),
-                        ))
-                    },
-                )
-                .when_some(folder, |bar, folder| {
-                    bar.child(t3_dashboard_files(
-                        host,
-                        "t3-project-files",
-                        "Files",
-                        folder,
-                        cx,
-                    ))
                 })
-                .when_some(project_url, |bar, url| {
-                    bar.child(web_link("t3-project-open", "Open in T3", url))
-                }),
+                .when_some(relative, |bar, (label, path)| {
+                    bar.child(
+                        link_pill("t3-project-files", label, cx).on_click(cx.listener(
+                            move |this: &mut H, _, window, cx| {
+                                this.open_project_files(
+                                    Some(path.as_str()).filter(|path| !path.is_empty()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
+                .when(folder.is_none(), |bar| {
+                    bar.child(pill("No vault", Tone::Neutral, cx))
+                })
+                .child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
+                    cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
+                )),
         )
 }
 
-fn t3_thread_row<H: Host>(
+/// «Open in T3» for the project: the T3 desktop app at the project's Manager,
+/// or its most recent top-level thread, through the `t3code://` handler. The
+/// web page is only the fallback when no thread or no desktop handler exists.
+pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let target =
+        {
+            let directory = &host.navigation().t3;
+            let Some(entry) = directory.active_entry() else {
+                return;
+            };
+            let threads: Vec<_> = directory.threads_for(entry).collect();
+            let bound = host.project_view().and_then(|view| {
+                let binding = view.read(cx).binding.as_ref()?;
+                (binding.manager.project_id.as_deref() == Some(entry.id.as_str()))
+                    .then(|| binding.manager.thread_id.clone())
+                    .flatten()
+            });
+            let thread = bound
+                .or_else(|| named_manager(entry, &threads).map(str::to_owned))
+                .or_else(|| {
+                    threads
+                        .iter()
+                        .filter(|thread| thread.parent().is_none())
+                        .max_by_key(|thread| thread.updated_at.as_deref().and_then(parse_date))
+                        .map(|thread| thread.id.clone())
+                });
+            let identity = entry.peer.as_ref().or(directory.identity.as_ref()).cloned();
+            let web = identity.as_ref().zip(directory.origin.as_deref()).and_then(
+                |(identity, origin)| {
+                    let mut url = url::Url::parse(origin).ok()?;
+                    url.path_segments_mut()
+                        .ok()?
+                        .push("projects")
+                        .push(&format!(
+                            "{}:{}",
+                            identity.environment_id,
+                            linked::raw_project_id(entry)
+                        ));
+                    Some(url.to_string())
+                },
+            );
+            (identity, thread, directory.origin.clone(), web)
+        };
+    // Without a desktop handler a thread link would go nowhere; the project's
+    // web page is the better fallback then.
+    let desktop = crate::project::desktop::handler_available(cx);
+    match target {
+        (Some(identity), Some(thread), origin, web) if desktop || web.is_none() => {
+            let _ = web;
+            if let Err(error) =
+                crate::project::desktop::open_thread_at(&identity, &thread, origin.as_deref(), cx)
+            {
+                host.set_link_notice(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+        (_, _, _, Some(web)) => cx.open_url(&web),
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RowKind {
+    Running {
+        child: bool,
+        /// The Manager row: how many of its children are still open.
+        children: Option<usize>,
+    },
+    Waiting,
+    Done,
+}
+
+pub(super) fn t3_thread_row<H: Host>(
     thread: &Thread,
-    child: bool,
-    done: bool,
+    kind: RowKind,
     now: chrono::DateTime<chrono::Local>,
     cx: &mut Context<H>,
-) -> impl IntoElement {
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     let id = thread.id.clone();
     let status = thread.effective_status();
-    let label = (!done).then_some(match status {
-        "queued" => "Queued",
-        "preparing" => "Preparing",
-        "starting" => "Starting",
-        "waiting" => "Waiting",
-        _ => "Running",
-    });
+    let done = matches!(kind, RowKind::Done);
+    let label = match kind {
+        RowKind::Done => None,
+        _ => Some(match status {
+            "queued" => "queued",
+            "preparing" => "preparing",
+            "starting" => "starting",
+            "waiting" => "waiting",
+            _ => "running",
+        }),
+    };
     let age = if done {
-        thread.settled_at.as_deref()
+        None
     } else {
         thread
             .activity_run_started_at
@@ -502,86 +829,130 @@ fn t3_thread_row<H: Host>(
             .or(thread.latest_run_started_at.as_deref())
             .or(thread.created_at.as_deref())
             .or(thread.updated_at.as_deref())
-    }
-    .and_then(parse_date)
-    .map(|date| relative_age(now.signed_duration_since(date).num_minutes()));
+            .and_then(parse_date)
+            .map(|date| relative_age(now.signed_duration_since(date).num_minutes()))
+    };
     let model = thread
         .model_selection
         .as_ref()
         .map(|model| model.model.as_str())
-        .or(thread.model.as_deref());
-    let summary = label
-        .into_iter()
-        .chain(model.filter(|model| !model.trim().is_empty()))
-        .chain(age.as_deref())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        .or(thread.model.as_deref())
+        .filter(|model| !model.trim().is_empty());
+    let children = match kind {
+        RowKind::Running {
+            children: Some(count),
+            ..
+        } if count > 0 => Some(format!(
+            "{count} {}",
+            if count == 1 { "child" } else { "children" }
+        )),
+        _ => None,
+    };
+    let meta = match (label, &children) {
+        (Some("waiting"), Some(children)) => {
+            vec![format!("waiting for {children}")]
+        }
+        // Done rows are one line in the mockup: «title — merged» + PR pill.
+        _ if done => Vec::new(),
+        _ => label
+            .map(str::to_owned)
+            .into_iter()
+            .chain(model.map(str::to_owned))
+            .chain(age)
+            .collect(),
+    }
+    .join(" · ");
     let mut seen = BTreeSet::new();
-    let prs = thread
+    let prs: Vec<_> = thread
         .pull_requests
         .iter()
         .flatten()
         .chain(thread.linked_pull_request.iter())
         .filter(|pr| seen.insert(&pr.url) && pr.source.as_deref() != Some("stack-dismissed"))
         .filter(|pr| !done || pr.state() == Some("merged"))
-        .filter(|pr| okilum_t3::is_http_link(&pr.url));
-    v_flex()
-        .when(child, |row| row.pl_4())
+        .filter(|pr| okilum_t3::is_http_link(&pr.url))
+        .collect();
+    let merged = done && !prs.is_empty();
+    let title = if merged {
+        format!("{} — merged", thread.title)
+    } else {
+        thread.title.clone()
+    };
+    let manager_row = matches!(
+        kind,
+        RowKind::Running {
+            children: Some(_),
+            ..
+        }
+    );
+    let dot_color = match kind {
+        RowKind::Done => None,
+        RowKind::Waiting => Some(palette.warning),
+        _ if status == "waiting" => Some(palette.warning),
+        _ => Some(palette.success),
+    };
+    let pills = if manager_row && prs.len() > 2 {
+        vec![pill(format!("{} PR", prs.len()), Tone::Neutral, cx).into_any_element()]
+    } else {
+        prs.iter()
+            .map(|pr| {
+                let (text, tone) = if pr.failing() {
+                    (format!("PR {} · checks failed", pr.number), Tone::Danger)
+                } else {
+                    match pr.state() {
+                        Some("merged") => (format!("PR {}", pr.number), Tone::Success),
+                        Some("closed") => (format!("PR {} · closed", pr.number), Tone::Neutral),
+                        _ => (format!("PR {}", pr.number), Tone::Neutral),
+                    }
+                };
+                let url = pr.url.clone();
+                pill(text, tone, cx)
+                    .id(SharedString::from(format!("t3-pr-{}-{url}", thread.id)))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .into_any_element()
+            })
+            .collect()
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .when(
+            matches!(kind, RowKind::Running { child: true, .. }),
+            |row| row.pl_4(),
+        )
         .child(
-            div()
+            h_flex()
                 .id(SharedString::from(format!("t3-dashboard-thread-{id}")))
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded_md()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .py(px(5.))
                 .cursor_pointer()
-                .hover(|row| row.bg(palette.surface_raised))
+                .hover(|row| row.text_color(palette.link))
+                .children(dot_color.map(|color| div().pt(px(7.)).child(dot(color))))
                 .child(
-                    h_flex()
-                        .gap_2()
+                    v_flex()
+                        .flex_1()
                         .min_w_0()
-                        .child(dot(if done {
-                            palette.success
-                        } else if status == "waiting" {
-                            palette.warning
-                        } else {
-                            palette.accent
-                        }))
-                        .child(div().min_w_0().text_ellipsis().child(thread.title.clone())),
+                        .child(div().min_w_0().line_clamp(2).child(title))
+                        .when(!meta.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(meta),
+                            )
+                        }),
                 )
-                .when(!summary.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .ml_4()
-                            .text_sm()
-                            .text_color(palette.text_muted)
-                            .child(summary),
-                    )
-                })
                 .on_click(
                     cx.listener(move |this: &mut H, _, _, cx| open_dashboard_thread(this, &id, cx)),
                 ),
         )
-        .child(h_flex().ml_5().gap_1().flex_wrap().children(prs.map(|pr| {
-            let state = match pr.state() {
-                Some("open") => " · Open",
-                Some("merged") => " · Merged",
-                Some("closed") => " · Closed",
-                _ => "",
-            };
-            let checks = if pr.failing() {
-                " · Checks failed"
-            } else {
-                ""
-            };
-            let url = pr.url.clone();
-            Button::new(SharedString::from(format!("t3-pr-{}-{url}", thread.id)))
-                .ghost()
-                .small()
-                .label(format!("#{}{state}{checks}", pr.number))
-                .when(pr.failing(), |button| button.danger())
-                .on_click(move |_, _, cx| cx.open_url(&url))
-        })))
+        .child(h_flex().flex_none().pt(px(6.)).gap_1().children(pills))
 }
 
 fn open_dashboard_thread<H: Host>(host: &mut H, id: &str, cx: &mut Context<H>) {
@@ -604,22 +975,8 @@ fn open_dashboard_thread<H: Host>(host: &mut H, id: &str, cx: &mut Context<H>) {
     cx.notify();
 }
 
-fn section(title: &'static str) -> gpui::Div {
-    v_flex()
-        .gap_1()
-        .child(div().mb_1().text_base().font_semibold().child(title))
-}
-
 fn dot(color: Hsla) -> gpui::Div {
     div().flex_shrink_0().size(px(7.)).rounded_full().bg(color)
-}
-
-fn web_link(id: &'static str, label: impl Into<SharedString>, url: String) -> Button {
-    Button::new(id)
-        .small()
-        .ghost()
-        .label(label)
-        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 fn parse_date(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {

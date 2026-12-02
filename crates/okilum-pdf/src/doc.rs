@@ -2,6 +2,7 @@
 
 use crate::engine::{close_later, with_engine};
 use crate::render::PageSize;
+use crate::signatures::{signature_status, SignatureStatus};
 use secrecy::SecretString;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +58,32 @@ impl PdfDocument {
     }
 }
 
+impl PdfDocument {
+    /// A new, empty document on the engine thread, closed when dropped.
+    pub(crate) fn create_empty() -> Option<Self> {
+        let id = with_engine(|engine| engine.create_document()).ok()??;
+        Some(Self {
+            id,
+            sizes: Vec::new(),
+            encryption: None,
+        })
+    }
+}
+
 impl Drop for PdfDocument {
     fn drop(&mut self) {
         close_later(self.id);
     }
+}
+
+/// Detect digital signatures and catalog permissions in the PDF structure.
+/// An empty signature field is unsigned. Returns an error if the PDF cannot
+/// be opened or its signature status cannot be determined.
+pub fn has_signatures(bytes: &[u8], password: Option<&SecretString>) -> Result<bool, OpenError> {
+    with_engine(|engine| {
+        let (handle, _) = engine.load_raw_document(bytes, password)?;
+        unsafe { engine.bindings().FPDF_CloseDocument(handle) };
+        Ok::<(), OpenError>(())
+    })??;
+    Ok(signature_status(bytes, password)? != SignatureStatus::Unsigned)
 }

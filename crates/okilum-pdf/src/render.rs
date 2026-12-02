@@ -1,7 +1,7 @@
 //! Page sizing and BGRA bitmap rendering on the engine thread.
 
 use crate::doc::PdfDocument;
-use crate::engine::with_engine;
+use crate::engine::{with_engine, with_render_engine, Engine};
 
 pub const MAX_SIDE: u32 = 4096;
 
@@ -20,10 +20,18 @@ pub struct Bitmap {
 
 impl PdfDocument {
     pub fn render(&self, index: usize, px_width: u32) -> Option<Bitmap> {
+        self.render_page(index, px_width, true)
+    }
+
+    pub(crate) fn render_for_verification(&self, index: usize, px_width: u32) -> Option<Bitmap> {
+        self.render_page(index, px_width, false)
+    }
+
+    fn render_page(&self, index: usize, px_width: u32, interactive: bool) -> Option<Bitmap> {
         let size = *self.sizes.get(index)?;
         let (width, height) = bitmap_size(size, px_width);
         let id = self.id;
-        with_engine(move |engine| {
+        let render = move |engine: &mut Engine| {
             engine
                 .page(id, index, |page, api, _| {
                     let (w, h) = (width as i32, height as i32);
@@ -46,7 +54,12 @@ impl PdfDocument {
                     })
                 })
                 .flatten()
-        })
+        };
+        if interactive {
+            with_render_engine(render)
+        } else {
+            with_engine(render)
+        }
         .ok()
         .flatten()
     }

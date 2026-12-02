@@ -10,9 +10,9 @@ use std::{
 mod dashboard;
 mod linked;
 pub use dashboard::{
-    close_t3_dashboard_chat, has_t3_dashboard_manager, render_t3_dashboard,
-    render_t3_dashboard_manager, reset_t3_dashboard, sync_t3_dashboard_manager,
-    sync_t3_dashboard_vault, viewing_t3_dashboard,
+    close_t3_dashboard_chat, has_t3_dashboard_manager, open_t3_project_in_desktop,
+    render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
+    sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
 };
 
 #[derive(Default, PartialEq)]

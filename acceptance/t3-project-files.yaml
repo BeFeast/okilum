@@ -30,7 +30,7 @@ steps:
   - id: dashboard-without-board
     keys: [Return]
     wait: 1
-    text: Files
+    text: Cedar Studio
     text_absent: Board
   - id: dashboard-without-decisions
     text_absent: Decisions
@@ -39,7 +39,7 @@ steps:
   - id: dashboard-without-handovers
     text_absent: Handovers
   - id: project-folder
-    click: [41, 109]
+    click: [640, 75]
     wait: 1
     region: [0, 105, 250, 595]
     text_order: [Cedar Studio, handovers, ops]

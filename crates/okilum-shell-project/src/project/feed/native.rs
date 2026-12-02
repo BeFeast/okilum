@@ -174,7 +174,12 @@ impl Feed {
         cx.notify();
     }
 
-    pub(super) fn activity(&self, position: u64, message: &Message, cx: &mut App) -> AnyElement {
+    pub(super) fn activity(
+        &self,
+        position: u64,
+        message: &Message,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(card) = self.request_cards.get(&position) {
             return div()
                 .mb_2()
@@ -190,8 +195,14 @@ impl Feed {
             MessageKind::Compact { label, collapsible } => (label.clone(), *collapsible),
             MessageKind::Chat => return div().into_any_element(),
         };
+        // The read-only thread view (dashboard) drops status-only notices
+        // with nothing to read («Subagent · completed», «Checkpoint in T3»);
+        // the Manager panel keeps them.
+        if self.parent.upgrade().is_none() && !collapsible && message.text.trim().is_empty() {
+            return div().into_any_element();
+        }
         let expanded = !collapsible || self.expanded.contains(&position);
-        let parent = self.parent.clone();
+        let feed = cx.weak_entity();
         let kind = if reasoning { "reasoning" } else { "tool" };
         v_flex()
             .id(SharedString::from(format!("project-{kind}-{position}")))
@@ -201,27 +212,29 @@ impl Feed {
             .border_l_1()
             .border_color(brand::palette(cx).border_subtle)
             .when(collapsible, |row| {
+                // Left-aligned like the surrounding prose, never centered by
+                // the column's stretch.
                 row.child(
-                    Button::new(("project-activity-toggle", position as usize))
-                        .ghost()
-                        .icon(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .label(label.clone())
-                        .tooltip(if expanded {
-                            "Hide details"
-                        } else {
-                            "Show details"
-                        })
-                        .debug_selector(move || format!("project-{kind}-toggle-{position}"))
-                        .on_click(move |_, _, cx| {
-                            let _ = parent.update(cx, |view, cx| {
-                                view.feed
-                                    .update(cx, |feed, cx| feed.toggle_activity(position, cx))
-                            });
-                        }),
+                    h_flex().child(
+                        Button::new(("project-activity-toggle", position as usize))
+                            .ghost()
+                            .icon(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(label.clone())
+                            .tooltip(if expanded {
+                                "Hide details"
+                            } else {
+                                "Show details"
+                            })
+                            .debug_selector(move || format!("project-{kind}-toggle-{position}"))
+                            .on_click(move |_, _, cx| {
+                                let _ =
+                                    feed.update(cx, |feed, cx| feed.toggle_activity(position, cx));
+                            }),
+                    ),
                 )
             })
             .when(!collapsible, |row| {

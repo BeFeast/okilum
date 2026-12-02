@@ -334,22 +334,57 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
     assert_eq!(entries[1].group, Group::Brain);
     assert_eq!(entries[2].vault_folder.as_ref(), Some(&tracked));
     let mut model = PickerModel::new(root, Discovery::default(), vec![tracked]);
-    model.refresh_t3(entries, vec!["d".into()], Vec::new(), None);
+    model.refresh_t3(entries.clone(), vec!["d".into()], Vec::new(), None);
+    let groups = model.groups();
+    // No Recent section: every project is listed once (01.12 mockup).
+    assert_eq!(
+        groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
+        ["Pinned", "Brain", "Code"]
+    );
+    assert_eq!(groups[2].rows[0].key.t3_id.as_deref(), Some("d"));
+    assert_eq!(groups[2].rows[0].location, "без vault");
+    assert_eq!(groups[2].rows[1].key.t3_id.as_deref(), Some("c"));
+    assert_eq!(groups[2].count, 2);
+    model.toggle_domain("Code");
+    assert!(model.groups()[2].collapsed);
+    model.set_query("studio work");
+    let matching = model.groups();
+    assert_eq!(matching[0].rows[0].key.t3_id.as_deref(), Some("c"));
+    assert_eq!(matching[0].rows[0].location, "Work Notes");
+    model.set_query("");
+    assert!(model.groups()[2].collapsed);
+
+    // By activity: failed, then waiting, then running, then the quiet rest.
+    let mut active = entries;
+    active[2].activity = Activity {
+        running: 1,
+        waiting: 0,
+        failed: 0,
+    };
+    active[3].activity = Activity {
+        running: 0,
+        waiting: 1,
+        failed: 0,
+    };
+    active[0].activity = Activity {
+        running: 0,
+        waiting: 0,
+        failed: 1,
+    };
+    model.refresh_t3(active, Vec::new(), Vec::new(), None);
+    model.set_order(Order::Activity);
     let groups = model.groups();
     assert_eq!(
         groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
-        ["Recent", "Pinned", "Brain", "Code"]
+        [ACTIVE_LABEL, QUIET_LABEL]
     );
-    assert_eq!(groups[0].rows[0].location, "без vault");
-    assert_eq!(groups[0].rows[0].key.t3_id.as_deref(), Some("d"));
-    assert_eq!(groups[0].rows[1].key.t3_id.as_deref(), Some("c"));
-    assert_eq!(groups[3].count, 2);
-    model.toggle_domain("Code");
-    assert!(model.groups()[3].collapsed);
-    model.set_query("studio work");
-    let matching = model.groups();
-    assert_eq!(matching[1].rows[0].key.t3_id.as_deref(), Some("c"));
-    assert_eq!(matching[1].rows[0].location, "Work Notes");
-    model.set_query("");
-    assert!(model.groups()[3].collapsed);
+    assert_eq!(
+        groups[0]
+            .rows
+            .iter()
+            .map(|r| r.key.t3_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["p", "d", "c"]
+    );
+    assert_eq!(groups[1].rows[0].key.t3_id.as_deref(), Some("b"));
 }

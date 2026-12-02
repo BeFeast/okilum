@@ -324,6 +324,12 @@ def write_fixtures(vault, specs):
                 f'Fixture path must stay inside the vault: {spec["path"]}')
         target.parent.mkdir(parents=True, exist_ok=True)
         kind = spec['kind']
+        if kind == 'symlink':
+            destination = vault / spec['target']
+            require(destination.resolve().is_relative_to(vault.resolve()) and destination.is_file(),
+                    f'Fixture symlink must point to an existing file inside the vault: {spec}')
+            target.symlink_to(os.path.relpath(destination, target.parent))
+            continue
         if kind == 'text':
             target.write_text(spec['text'], encoding='utf-8')
             continue
@@ -626,28 +632,40 @@ def run(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
 
+    app = scenario.get('app', 'okilum')
+    require(app in ('okilum', 'okilum-pdf'), f'Unknown app: {app}')
+    result['app'] = app
+
     if not args.binary:
         if not os.environ.get('CARGO_TARGET_DIR') or os.environ.get('BUILD_SLOT_PROJECT') != 'okilum':
             raise RuntimeError('Builds require a build slot (CARGO_TARGET_DIR missing)')
         start = time.monotonic()
         command('bash', 'scripts/vendor-setup.sh', cwd=ROOT)
-        command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-        result['build_seconds'] = round(time.monotonic() - start, 3)
-        if args.measure_incremental:
-            source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
-            original = source.read_bytes()
-            try:
-                needle = b'pub(crate) fn init(cx: &mut App) {\n'
-                require(original.count(needle) == 1, 'Incremental probe insertion point moved')
-                source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
-                start = time.monotonic()
-                command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-                result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
-            finally:
-                source.write_bytes(original)
-        args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        if app == 'okilum-pdf':
+            command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
+        else:
+            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            if args.measure_incremental:
+                source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
+                original = source.read_bytes()
+                try:
+                    needle = b'pub(crate) fn init(cx: &mut App) {\n'
+                    require(original.count(needle) == 1, 'Incremental probe insertion point moved')
+                    source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
+                    start = time.monotonic()
+                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+                    result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
+                finally:
+                    source.write_bytes(original)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
         pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
-        if pdfium_setup.is_file() and any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ())):
+        if pdfium_setup.is_file() and (
+            app == 'okilum-pdf'
+            or any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ()))
+        ):
             profile = Path(args.binary).parent
             platform = 'linux-arm64' if os.uname().machine == 'aarch64' else 'linux-x64'
             command(sys.executable, str(pdfium_setup), platform, str(profile),
@@ -673,6 +691,19 @@ def run(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
+        slow_metadata_env = {}
+        if 'slow_metadata' in scenario:
+            require(app == 'okilum-pdf', 'Slow metadata fixture requires the PDF app')
+            target = (vault / scenario['slow_metadata']).resolve()
+            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+            library = root / 'slow-metadata.so'
+            command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
+                    '-o', str(library), '-ldl')
+            slow_metadata_env = {
+                'LD_PRELOAD': str(library),
+                'OKILUM_VERIFY_SLOW_METADATA': str(target),
+                'OKILUM_VERIFY_SLOW_METADATA_MARKER': str(vault / '.verify-slow-metadata-started'),
+            }
         for spec in scenario.get('generate_numbered', ()):
             write_fixtures(vault, ({'kind': 'text', 'path': path, 'text': spec['text'].format(i=i)}
                                    for i, path in enumerate(numbered_paths(spec))))
@@ -740,6 +771,13 @@ def run(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
+                    if app == 'okilum-pdf':
+                        argv = [binary]
+                        if note is not None:
+                            paths = [note] if isinstance(note, str) else list(note)
+                            argv.extend(str(vault / p) for p in paths)
+                        return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
+                                                stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore:
                         argv.extend(['--vault', str(vault)])
@@ -748,7 +786,8 @@ def run(args, scenario, output, result):
                     return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
 
                 start = time.monotonic()
-                proc = launch(scenario.get('open', 'scenario.md'))
+                default_open = None if app == 'okilum-pdf' else 'scenario.md'
+                proc = launch(scenario.get('open', default_open))
                 # The app's after-first-frame diagnostic, not a sleep/window-exists proxy.
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
@@ -770,6 +809,7 @@ def run(args, scenario, output, result):
                     rig.shot(shot)
                     visible = text(shot, scenario['region'])
                     if scenario['ready_text'] in visible:
+                        result['launch_to_ready_seconds'] = round(time.monotonic() - start, 3)
                         break
                     if time.monotonic() > deadline:
                         raise AssertionError(f'Fixture content not visible: {visible!r}')
@@ -897,13 +937,13 @@ def run(args, scenario, output, result):
                             check['t3_tracked'] = t3.tracked(rule['project'])
                             check['t3_mutations'] = list(t3.mutations)
                             require(not t3.violations and check['t3_tracked'] == rule['paths'], check)
-                        if 'vault_files' in step:
-                            rule = step['vault_files']
-                            check['vault_files'] = {
+                        if 'vault_paths' in step:
+                            rule = step['vault_paths']
+                            check['vault_paths'] = {
                                 path: (vault / path).exists()
                                 for path in rule.get('present', []) + rule.get('absent', [])}
-                            require(all(check['vault_files'][p] for p in rule.get('present', []))
-                                    and not any(check['vault_files'][p] for p in rule.get('absent', [])),
+                            require(all(check['vault_paths'][p] for p in rule.get('present', []))
+                                    and not any(check['vault_paths'][p] for p in rule.get('absent', [])),
                                     check)
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
@@ -911,6 +951,15 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
+                        if 'vault_files' in step:
+                            check['vault_files'] = {}
+                            for pattern, count in step['vault_files'].items():
+                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = sorted(str(p.relative_to(vault)) for p in vault.glob(pattern)
+                                                 if p.is_file())
+                                check['vault_files'][pattern] = matches
+                                require(len(matches) == count, check)
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
@@ -950,6 +999,9 @@ def run(args, scenario, output, result):
                                             and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
+            if slow_metadata_env:
+                marker = Path(slow_metadata_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
+                result['slow_metadata_observed'] = marker.is_file()
             if proc is not None:
                 if not result.get('passed'):
                     try:

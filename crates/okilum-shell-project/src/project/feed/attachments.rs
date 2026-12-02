@@ -151,14 +151,50 @@ impl History {
     }
 }
 impl Feed {
-    pub(super) fn render_attachments(&self, position: u64, cx: &mut App) -> gpui::Div {
-        let origin = self.parent.upgrade().and_then(|parent| {
-            parent
+    fn access_origin(&self, cx: &App) -> Option<String> {
+        match self.parent.upgrade() {
+            Some(parent) => parent
                 .read(cx)
                 .environment
                 .as_ref()
-                .map(Environment::origin)
-        });
+                .map(Environment::origin),
+            None => self.standalone.as_ref().map(|client| client.origin()),
+        }
+    }
+
+    /// The client allowed to fetch for `origin` right now: the active Manager's,
+    /// or a standalone read-only Feed's own.
+    fn access_client(&self, origin: &str, cx: &App) -> Option<Arc<NativeClient>> {
+        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+            return None;
+        }
+        let client = match self.parent.upgrade() {
+            Some(parent) => {
+                let view = parent.read(cx);
+                if !view.active
+                    || view
+                        .environment
+                        .as_ref()
+                        .is_none_or(|environment| environment.origin() != origin)
+                {
+                    return None;
+                }
+                view.native.model_client()?
+            }
+            None => self.standalone.clone()?,
+        };
+        (client.access_allowed() && client.origin() == origin).then_some(client)
+    }
+
+    /// Whether `client` still holds transfer authority for `origin`.
+    fn grants(&self, origin: &str, client: &Arc<NativeClient>, cx: &App) -> bool {
+        self.access_client(origin, cx)
+            .is_some_and(|current| Arc::ptr_eq(&current, client))
+    }
+
+    pub(super) fn render_attachments(&self, position: u64, cx: &mut Context<Self>) -> gpui::Div {
+        let origin = self.access_origin(cx);
+        let feed = cx.weak_entity();
         let mut images = div().grid().grid_cols(2).gap_2().w_full().max_w(px(420.));
         let mut files = v_flex().gap_2().w_full();
         let mut image_count = 0;
@@ -207,11 +243,11 @@ impl Feed {
                         .child(attachment.metadata.name.clone())
                         .into_any_element(),
                 };
-                let parent = self.parent.clone();
+                let parent = feed.clone();
                 let reference = attachment.clone();
                 let expected_origin = origin.clone();
                 let history_lease = self.attachments.lease.clone();
-                let parent_visible = self.parent.clone();
+                let parent_visible = feed.clone();
                 let visible_reference = attachment.clone();
                 let visible_origin = origin.clone();
                 let visible_lease = history_lease.clone();
@@ -298,7 +334,7 @@ impl Feed {
                 actions.insert(0, ("Retry", Action::Thumbnail));
             }
             for (label, action) in actions {
-                let parent = self.parent.clone();
+                let parent = feed.clone();
                 let attachment = attachment.clone();
                 let origin = origin.clone();
                 let lease = self.attachments.lease.clone();
@@ -448,7 +484,7 @@ impl Feed {
                 return;
             }
             // Explicit actions retain their target while a bounded transfer is busy.
-            let parent = self.parent.clone();
+            let parent = cx.weak_entity();
             let lease = self.attachments.lease.clone();
             cx.spawn_in(window, async move |_, cx| {
                 cx.background_executor()
@@ -517,7 +553,7 @@ impl Feed {
                     cx.notify();
                     return;
                 }
-                if !current_access(&this.parent, &origin, &client, cx)
+                if !this.grants(&origin, &client, cx)
                     || !this.attachments.contains(position, &attachment)
                 {
                     this.attachments.downloads.remove(&key);
@@ -614,7 +650,7 @@ impl Feed {
 }
 
 fn request(
-    parent: &WeakEntity<ProjectView>,
+    feed: &WeakEntity<Feed>,
     target: AttachmentTarget,
     origin: Option<String>,
     lease: Arc<()>,
@@ -625,52 +661,15 @@ fn request(
     let Some(origin) = origin else {
         return;
     };
-    let _ = parent.update(cx, |view, cx| {
-        if !view.active
-            || !reader_features::enabled(reader_features::Feature::Agents, cx)
-            || view
-                .environment
-                .as_ref()
-                .is_none_or(|environment| environment.origin() != origin)
-        {
+    let _ = feed.update(cx, |feed, cx| {
+        if !Arc::ptr_eq(&feed.attachments.lease, &lease) {
             return;
         }
-        let Some(client) = view
-            .native
-            .model_client()
-            .filter(|c| c.access_allowed() && c.origin() == origin)
-        else {
+        let Some(client) = feed.access_client(&origin, cx) else {
             return;
         };
-        view.feed.update(cx, |feed, cx| {
-            if !Arc::ptr_eq(&feed.attachments.lease, &lease) {
-                return;
-            }
-            feed.download_attachment(target, origin, operation, client, window, cx);
-        });
+        feed.download_attachment(target, origin, operation, client, window, cx);
     });
-}
-fn current_access(
-    parent: &WeakEntity<ProjectView>,
-    origin: &str,
-    client: &Arc<NativeClient>,
-    cx: &App,
-) -> bool {
-    client.access_allowed()
-        && client.origin() == origin
-        && reader_features::enabled(reader_features::Feature::Agents, cx)
-        && parent.upgrade().is_some_and(|parent| {
-            let parent = parent.read(cx);
-            parent.active
-                && parent
-                    .environment
-                    .as_ref()
-                    .is_some_and(|env| env.origin() == origin)
-                && parent
-                    .native
-                    .model_client()
-                    .is_some_and(|current| Arc::ptr_eq(&current, client))
-        })
 }
 fn original_image(bytes: &[u8]) -> Option<Arc<gpui::Image>> {
     let format = match image::guess_format(bytes).ok()? {
@@ -956,7 +955,7 @@ mod tests {
             assert_eq!(original.id(), gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.clone()).id());
             let parent = feed.parent.upgrade().unwrap();
             let client = parent.read(cx).native.model_client().unwrap();
-            assert!(current_access(&feed.parent, &environment.origin(), &client, cx));
+            assert!(feed.grants(&environment.origin(), &client, cx));
         });
         // Refresh hitboxes after download-driven remeasurement before choosing
         // the click point. A started fetch is not a completed/painted thumbnail.
@@ -1067,12 +1066,10 @@ mod tests {
         );
         let active = view.read_with(visual, |view, cx| {
             let client = view.native.model_client().unwrap();
-            assert!(current_access(
-                &view.feed.read(cx).parent,
-                &environment.origin(),
-                &client,
-                cx
-            ));
+            assert!(view
+                .feed
+                .read(cx)
+                .grants(&environment.origin(), &client, cx));
             client
         });
         view.update(visual, |view, _| {
@@ -1080,7 +1077,7 @@ mod tests {
         });
         feed.read_with(visual, |feed, cx| {
             assert!(
-                !current_access(&feed.parent, &environment.origin(), &active, cx),
+                !feed.grants(&environment.origin(), &active, cx),
                 "a late reply from the old origin cannot enter the new view"
             );
         });
@@ -1089,7 +1086,7 @@ mod tests {
         });
         feed.read_with(visual, |feed, cx| {
             assert!(
-                !current_access(&feed.parent, &environment.origin(), &active, cx),
+                !feed.grants(&environment.origin(), &active, cx),
                 "feature-off revokes attachment visibility and transfer authority"
             );
         });

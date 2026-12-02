@@ -6,7 +6,7 @@ features:
   agents: true
 preferences:
   note_open_mode: read
-region: [0, 38, 1000, 725]
+region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 generate:
   - {path: Research/Fieldwork.md, kind: markdown, bytes: 256, first_line: Fieldwork, last_line: End}
@@ -49,10 +49,10 @@ steps:
   - id: remote-dashboard
     keys: [Down, Return]
     wait: 6
-    text_order: [Remote Studio, No vault, Running now, Remote Builder]
+    text_order: [Remote Studio, RUNNING NOW, Remote Builder]
     text_absent: Local Builder
   - id: read-remote-thread
-    click: [307, 184]
+    click_word: Builder
     wait: 1
     text_order: [Dashboard, Remote Builder, Assistant, Remote build complete.]
   - id: leave-dashboard
@@ -99,10 +99,11 @@ steps:
   - id: show-linked-files
     keys: [Return]
     wait: 1
-    text_order: [Remote Workshop, Files, Stage goal, Verify peer readiness.]
+    text_order: [Remote Workshop, Stage goal, Verify peer readiness.]
     text_absent: No vault
   - id: reveal-linked-folder
-    click: [273, 108]
+    click_word: Research
+    click_region: [600, 55, 766, 45]
     wait: 1
     region: [10, 118, 230, 90]
     text_order: [Research, Fieldwork]

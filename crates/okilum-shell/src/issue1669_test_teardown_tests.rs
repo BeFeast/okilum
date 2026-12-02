@@ -90,6 +90,23 @@ async fn issue1669_probe_wrapped_async(cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+#[gpui::test]
+fn issue1669_probe_panicking_window(cx: &mut TestAppContext) {
+    let cleanup_panics = PROBE.with(|probe| {
+        probe
+            .borrow()
+            .as_ref()
+            .map(|probe| !probe.apps.len().is_multiple_of(2))
+    });
+    if let Some(cleanup_panics) = cleanup_panics {
+        open_probe_window(cx);
+        if cleanup_panics {
+            cx.on_quit(|| panic!("intentional shutdown panic"));
+        }
+        panic!("intentional test body panic");
+    }
+}
+
 /// A window-less app: gpui-pre's teardown dropped it and ran the detector.
 #[gpui::test]
 fn issue1669_probe_windowless_leak(cx: &mut TestAppContext) {
@@ -161,6 +178,25 @@ fn issue1669_gpui_test_ends_each_app_and_closes_its_descriptors() {
     assert_eq!(probe.apps.len(), 2 * CYCLES, "every probe opened a window");
     assert_eq!(live_apps(&probe), 0, "test apps outlived their tests");
     assert_eq!(probe.released.get(), 2 * CYCLES, "window roots not dropped");
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_descriptors(&probe), 0, "probe descriptors still open");
+}
+
+#[test]
+fn issue1669_gpui_test_closes_windows_after_a_body_panic() {
+    let (probe, _directory) = observe(|| {
+        for _ in 0..CYCLES {
+            let panic = std::panic::catch_unwind(issue1669_probe_panicking_window)
+                .expect_err("the test body panic must reach the harness");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"intentional test body panic")
+            );
+        }
+    });
+    assert_eq!(probe.apps.len(), CYCLES, "every probe opened a window");
+    assert_eq!(live_apps(&probe), 0, "panicking tests retained their apps");
+    assert_eq!(probe.released.get(), CYCLES, "window roots not dropped");
     #[cfg(target_os = "linux")]
     assert_eq!(open_descriptors(&probe), 0, "probe descriptors still open");
 }

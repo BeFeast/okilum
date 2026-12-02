@@ -12,9 +12,9 @@
 //!
 //! The replacement attribute keeps gpui-pre's macro and adds, for every
 //! `&mut TestAppContext` argument, a guard that settles pending work and
-//! calls `TestAppContext::quit` when the test body returns. GPUI itself is
-//! not patched. A panicking test keeps its app: quitting during unwinding
-//! could panic again and abort the whole test binary.
+//! calls `TestAppContext::quit` when the test body returns. During unwinding
+//! it quits without running pending test work and preserves the original panic
+//! if a shutdown callback also panics. GPUI itself is not patched.
 //!
 //! GPUI's entity leak detector runs when a test app is dropped. Under
 //! gpui-pre's teardown it therefore ran only for apps without a
@@ -37,6 +37,7 @@ pub use gpui::test as upstream_test;
 #[doc(hidden)]
 pub mod __test_support {
     use gpui::TestAppContext;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
 
     /// Ends a test app when the test body that received it returns.
     pub struct QuitOnTestEnd(TestAppContext);
@@ -50,12 +51,22 @@ pub mod __test_support {
     impl Drop for QuitOnTestEnd {
         fn drop(&mut self) {
             if std::thread::panicking() {
+                cleanup_during_unwind(|| self.0.quit());
+                // The upstream macro drains this queue after a normal return.
+                cleanup_during_unwind(|| self.0.dispatcher.drain_tasks());
                 return;
             }
             // Same order as GPUI's own teardown: let queued work finish while
             // windows still exist, then free the test contexts and shut down.
             self.0.run_until_parked();
             self.0.quit();
+        }
+    }
+
+    fn cleanup_during_unwind(cleanup: impl FnOnce()) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(cleanup)) {
+            // A custom payload can panic in Drop too.
+            std::mem::forget(payload);
         }
     }
 }

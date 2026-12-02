@@ -39,6 +39,26 @@ impl KindFilter {
             )
     }
 }
+/// How the T3 picker lists projects (01.12 mockup): by group, or with every
+/// project that has running, waiting or failed threads first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Groups,
+    Activity,
+}
+impl Order {
+    pub const ALL: [Self; 2] = [Self::Groups, Self::Activity];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Groups => "Groups",
+            Self::Activity => "By activity",
+        }
+    }
+}
+pub const ACTIVE_LABEL: &str = "Something happening";
+pub const QUIET_LABEL: &str = "Quiet";
+
 pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Code => "code",
@@ -104,6 +124,8 @@ pub enum GroupKey {
     Recent,
     Domain(String),
     Linked(String),
+    /// `Order::Activity`: `true` for projects with activity, `false` for quiet.
+    Activity(bool),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowKey {
@@ -190,6 +212,7 @@ pub struct PickerModel {
     errors: Vec<(PathBuf, String)>,
     query: String,
     filter: KindFilter,
+    order: Order,
     collapsed: BTreeSet<String>,
     recent: Vec<PathBuf>,
     observations: BTreeMap<PathBuf, ManagerObservation>,
@@ -219,6 +242,7 @@ impl PickerModel {
             errors: Vec::new(),
             query: String::new(),
             filter: KindFilter::All,
+            order: Order::Groups,
             collapsed: BTreeSet::new(),
             recent,
             observations: BTreeMap::new(),
@@ -324,34 +348,11 @@ impl PickerModel {
             manager: ManagerIndicator::NotStarted,
             manager_detail: None,
         };
-        let mut seen = BTreeSet::new();
-        let recent: Vec<_> = self
-            .recent_t3
-            .iter()
-            .filter_map(|id| entries.iter().find(|entry| &entry.id == id))
-            .chain(self.recent.iter().filter_map(|folder| {
-                // Existing history is folder-based. Only migrate an unambiguous match.
-                let mut matching = entries.iter().filter(|entry| {
-                    entry.peer.is_none() && entry.vault_folder.as_ref() == Some(folder)
-                });
-                let entry = matching.next()?;
-                matching.next().is_none().then_some(entry)
-            }))
-            .filter(|entry| entry.peer.is_none() && seen.insert(&entry.id) && matches(entry))
-            .take(RECENT_LIMIT)
-            .map(|entry| row(entry, GroupKey::Recent))
-            .collect();
+        // The title-bar popover lists every project once (01.12 mockup):
+        // no Recent section that repeats Pinned rows.
         let mut groups = Vec::new();
-        if !recent.is_empty() {
-            groups.push(Group {
-                key: GroupKey::Recent,
-                label: "Recent".into(),
-                count: recent.len(),
-                collapsed: false,
-                rows: recent,
-                problems: Vec::new(),
-                unavailable: None,
-            });
+        if self.order == Order::Activity {
+            return self.activity_groups(entries, &matches, &row);
         }
         for group in catalog::Group::ALL {
             let label = group.label();
@@ -404,6 +405,55 @@ impl PickerModel {
             }
         }
         groups
+    }
+
+    fn activity_groups(
+        &self,
+        entries: &[T3Entry],
+        matches: &dyn Fn(&T3Entry) -> bool,
+        row: &dyn Fn(&T3Entry, GroupKey) -> Row,
+    ) -> Vec<Group> {
+        let rank = |entry: &T3Entry| {
+            let activity = &entry.activity;
+            if activity.failed > 0 {
+                0
+            } else if activity.waiting > 0 {
+                1
+            } else if activity.running > 0 {
+                2
+            } else {
+                3
+            }
+        };
+        let mut matching: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
+        matching.sort_by_cached_key(|entry| (rank(entry), entry.project.name.to_lowercase()));
+        [(true, ACTIVE_LABEL), (false, QUIET_LABEL)]
+            .into_iter()
+            .filter_map(|(active, label)| {
+                let key = GroupKey::Activity(active);
+                let rows: Vec<_> = matching
+                    .iter()
+                    .filter(|entry| (entry.activity.count() > 0) == active)
+                    .map(|entry| row(entry, key.clone()))
+                    .collect();
+                (!rows.is_empty()).then(|| Group {
+                    key,
+                    label: label.into(),
+                    count: rows.len(),
+                    collapsed: false,
+                    rows,
+                    problems: Vec::new(),
+                    unavailable: None,
+                })
+            })
+            .collect()
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+    pub fn set_order(&mut self, order: Order) {
+        self.order = order;
     }
 
     pub fn query(&self) -> &str {

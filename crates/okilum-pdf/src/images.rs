@@ -102,10 +102,14 @@ pub struct ExtractedImages {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractError {
+    /// The caller requested cancellation before extraction completed.
+    Cancelled,
     /// The document forbids copying content and no owner password was given.
     CopyNotAllowed,
     /// The PDFium engine is unavailable.
     Engine,
+    /// The image under the pointer could not be extracted.
+    Image(SkipReason),
 }
 
 /// Destination for extracted images. The S2 output writer implements it;
@@ -129,9 +133,72 @@ impl PdfDocument {
     /// Extract every image of the document, one engine job per page so
     /// viewer renders can interleave.
     pub fn extract_images(&self) -> Result<ExtractedImages, ExtractError> {
+        self.extract_images_until(|| false)
+    }
+
+    /// Extract the topmost image at normalized displayed-page coordinates.
+    /// Only the hit image is decoded, even on a page with many images.
+    pub fn image_at(
+        &self,
+        index: usize,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<ExtractedImage>, ExtractError> {
+        if !(0. ..=1.).contains(&x) || !(0. ..=1.).contains(&y) {
+            return Ok(None);
+        }
+        let id = self.id;
+        with_engine(move |engine| match engine.allow_copy(id) {
+            None => Err(ExtractError::Engine),
+            Some(false) => Err(ExtractError::CopyNotAllowed),
+            Some(true) => engine
+                .page(id, index, |page, api, source| {
+                    const GRID: i32 = 1_000_000;
+                    let (mut px, mut py) = (0., 0.);
+                    let ok = unsafe {
+                        api.FPDF_DeviceToPage(
+                            page,
+                            0,
+                            0,
+                            GRID,
+                            GRID,
+                            0,
+                            (x * GRID as f32).round() as i32,
+                            (y * GRID as f32).round() as i32,
+                            &mut px,
+                            &mut py,
+                        )
+                    };
+                    if ok == 0 {
+                        return Err(ExtractError::Engine);
+                    }
+                    let point = (px as f32, py as f32);
+                    for i in (0..unsafe { api.FPDFPage_CountObjects(page) }).rev() {
+                        let object = unsafe { api.FPDFPage_GetObject(page, i) };
+                        if let Some(image) = hit_image(api, object, point, 0) {
+                            let image = extract(api, source.handle, page, image)
+                                .map_err(ExtractError::Image)?;
+                            return Ok(Some(image.named(index, 1)));
+                        }
+                    }
+                    Ok(None)
+                })
+                .ok_or(ExtractError::Engine)?,
+        })
+        .map_err(|_| ExtractError::Engine)?
+    }
+
+    /// Extract images while checking cancellation between page scans.
+    pub fn extract_images_until(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ExtractedImages, ExtractError> {
         let mut out = ExtractedImages::default();
         let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
         for page in 0..self.sizes.len() {
+            if cancelled() {
+                return Err(ExtractError::Cancelled);
+            }
             let id = self.id;
             let found = with_engine(move |engine| match engine.allow_copy(id) {
                 None => Err(ExtractError::Engine),
@@ -165,20 +232,11 @@ impl PdfDocument {
                 }
                 on_page += 1;
                 same.push(out.images.len());
-                out.images.push(ExtractedImage {
-                    name: format!(
-                        "page-{}-image-{on_page}.{}",
-                        page + 1,
-                        image.format.extension()
-                    ),
-                    format: image.format,
-                    width: image.width,
-                    height: image.height,
-                    has_alpha: image.has_alpha,
-                    bytes: image.bytes,
-                    pages: vec![page],
-                });
+                out.images.push(image.named(page, on_page));
             }
+        }
+        if cancelled() {
+            return Err(ExtractError::Cancelled);
         }
         Ok(out)
     }
@@ -190,6 +248,67 @@ struct PageImage {
     height: u32,
     has_alpha: bool,
     bytes: Vec<u8>,
+}
+
+impl PageImage {
+    fn named(self, page: usize, number: usize) -> ExtractedImage {
+        ExtractedImage {
+            name: format!(
+                "page-{}-image-{number}.{}",
+                page + 1,
+                self.format.extension()
+            ),
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            has_alpha: self.has_alpha,
+            bytes: self.bytes,
+            pages: vec![page],
+        }
+    }
+}
+
+fn hit_image(
+    api: &dyn PdfiumLibraryBindings,
+    object: FPDF_PAGEOBJECT,
+    (x, y): (f32, f32),
+    depth: usize,
+) -> Option<FPDF_PAGEOBJECT> {
+    if object.is_null() || depth > MAX_FORM_DEPTH {
+        return None;
+    }
+    let kind = unsafe { api.FPDFPageObj_GetType(object) };
+    if kind != FPDF_PAGEOBJ_IMAGE as i32 && kind != FPDF_PAGEOBJ_FORM as i32 {
+        return None;
+    }
+    let mut matrix = FS_MATRIX {
+        a: 0.,
+        b: 0.,
+        c: 0.,
+        d: 0.,
+        e: 0.,
+        f: 0.,
+    };
+    if unsafe { api.FPDFPageObj_GetMatrix(object, &mut matrix) } == 0 {
+        return None;
+    }
+    // Map the point into this object's local space. Image objects occupy the
+    // unit square, and children of a form use their own local transforms.
+    let FS_MATRIX { a, b, c, d, e, f } = matrix;
+    let det = a * d - b * c;
+    if det == 0. || !det.is_finite() {
+        return None;
+    }
+    let u = (d * (x - e) - c * (y - f)) / det;
+    let v = (a * (y - f) - b * (x - e)) / det;
+    if kind == FPDF_PAGEOBJ_IMAGE as i32 {
+        return ((0. ..=1.).contains(&u) && (0. ..=1.).contains(&v)).then_some(object);
+    }
+    let count = unsafe { api.FPDFFormObj_CountObjects(object) };
+    (0..count).rev().find_map(|index| {
+        let child = unsafe { api.FPDFFormObj_GetObject(object, index as _) };
+        hit_image(api, child, (u, v), depth + 1)
+    })
 }
 
 fn page_images(

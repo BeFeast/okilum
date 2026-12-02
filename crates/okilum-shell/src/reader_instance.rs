@@ -291,6 +291,66 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
 
+    struct PrimaryFixture {
+        _lock: std::fs::File,
+        requests: async_channel::Receiver<Request>,
+        endpoint: Endpoint,
+    }
+
+    impl PrimaryFixture {
+        fn start(opts: &Opts, reservation: Option<StartupReservation>) -> Self {
+            let Instance::Primary(lock, requests) = connect_reserved(opts, reservation).unwrap()
+            else {
+                panic!("fixture must own its listener");
+            };
+            let directory = opts.session_directory.as_ref().unwrap();
+            let endpoint = serde_json::from_slice(
+                &std::fs::read(directory.join("reader-instance.json")).unwrap(),
+            )
+            .unwrap();
+            Self {
+                _lock: lock,
+                requests,
+                endpoint,
+            }
+        }
+
+        fn wake_listener(&self) -> anyhow::Result<()> {
+            let address = (std::net::Ipv4Addr::LOCALHOST, self.endpoint.port).into();
+            let timeout = Duration::from_secs(2);
+            let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            stream.set_write_timeout(Some(timeout))?;
+            // A valid request wakes accept. The closed channel makes the
+            // listener exit before it can acknowledge or dispatch the request.
+            serde_json::to_writer(
+                &mut stream,
+                &serde_json::json!({
+                    "nonce": self.endpoint.nonce,
+                    "use_html": false,
+                    "copy_source": false,
+                    "jump": false,
+                }),
+            )?;
+            stream.write_all(b"\n")?;
+            anyhow::ensure!(
+                stream.read(&mut [0; 1])? == 0,
+                "closed fixture acknowledged a request"
+            );
+            Ok(())
+        }
+    }
+
+    impl Drop for PrimaryFixture {
+        fn drop(&mut self) {
+            self.requests.close();
+            let result = self.wake_listener();
+            if !std::thread::panicking() {
+                result.expect("stop fixture listener");
+            }
+        }
+    }
+
     #[test]
     fn windows_startup_reservation_remains_owned_until_primary_handoff() {
         let fixture = tempfile::tempdir().unwrap();
@@ -310,10 +370,7 @@ mod tests {
             session_directory: Some(directory.clone()),
             ..Default::default()
         };
-        let Instance::Primary(lock, requests) = connect_reserved(&opts, Some(first)).unwrap()
-        else {
-            panic!("reservation must transfer without reacquiring its own Windows lock");
-        };
+        let primary = PrimaryFixture::start(&opts, Some(first));
         assert!(!StartupReservation::reserve(directory.clone())
             .unwrap()
             .allows_auto_apply());
@@ -321,8 +378,8 @@ mod tests {
             connect_reserved(&opts, Some(competing)).unwrap(),
             Instance::Forwarded
         ));
-        requests.try_recv().unwrap();
-        drop(lock);
+        primary.requests.try_recv().unwrap();
+        drop(primary);
         assert!(
             StartupReservation::reserve(directory)
                 .unwrap()
@@ -353,13 +410,7 @@ mod tests {
             session_directory: Some(directory),
             ..Default::default()
         };
-        assert!(
-            matches!(
-                connect_reserved(&opts, Some(waiting)).unwrap(),
-                Instance::Primary(_, _)
-            ),
-            "owner exit lets the non-updating contender become primary"
-        );
+        let _primary = PrimaryFixture::start(&opts, Some(waiting));
     }
 
     #[test]
@@ -371,11 +422,9 @@ mod tests {
             note: Some("note.md".into()),
             ..Default::default()
         };
-        let Instance::Primary(_lock, requests) = connect(&opts).unwrap() else {
-            panic!("first launch must own endpoint");
-        };
+        let primary = PrimaryFixture::start(&opts, None);
         assert!(matches!(connect(&opts).unwrap(), Instance::Forwarded));
-        let request = requests.try_recv().unwrap();
+        let request = primary.requests.try_recv().unwrap();
         assert_eq!(
             request.vault,
             Some(std::env::current_dir().unwrap().join("relative vault"))
@@ -383,17 +432,14 @@ mod tests {
         assert_eq!(request.note.as_deref(), Some("note.md"));
         assert_eq!(request.session_directory, opts.session_directory);
         assert!(
-            requests.try_recv().is_err(),
+            primary.requests.try_recv().is_err(),
             "one launch creates one request"
         );
         let different = Opts {
             session_directory: Some(fixture.path().join("isolated-state")),
             ..Default::default()
         };
-        assert!(
-            matches!(connect(&different).unwrap(), Instance::Primary(_, _)),
-            "isolated profiles remain independent"
-        );
+        let _isolated = PrimaryFixture::start(&different, None);
     }
 
     #[test]
@@ -404,9 +450,7 @@ mod tests {
             session_directory: Some(state.clone()),
             ..Default::default()
         };
-        let Instance::Primary(_lock, requests) = connect(&primary).unwrap() else {
-            panic!("first launch must own endpoint");
-        };
+        let primary = PrimaryFixture::start(&primary, None);
         let single = Opts {
             session_directory: Some(state),
             open_path: Some(PathBuf::from("vault/Beta.md")),
@@ -414,12 +458,77 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(connect(&single).unwrap(), Instance::Forwarded));
-        let request = requests.try_recv().unwrap();
+        let request = primary.requests.try_recv().unwrap();
         assert!(request.single_file);
         assert_eq!(
             request.path,
             Some(std::env::current_dir().unwrap().join("vault/Beta.md"))
         );
         assert!(request.vault.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixture_closes_its_listener_fds() {
+        const PROBE: &str = "OKILUM_INSTANCE_FD_PROBE";
+        const NAME: &str = "reader_instance::tests::fixture_closes_its_listener_fds";
+        const CYCLES: usize = 16;
+        if std::env::var_os(PROBE).is_none() {
+            // A dedicated process keeps other tests' sockets out of the census.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("Listener descriptor probe passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+            return;
+        }
+
+        fn socket_count() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| {
+                    target
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(b"socket:[")
+                })
+                .count()
+        }
+
+        let baseline = socket_count();
+        let fixture = tempfile::tempdir().unwrap();
+        for cycle in 0..CYCLES {
+            let opts = Opts {
+                session_directory: Some(fixture.path().join(cycle.to_string())),
+                ..Default::default()
+            };
+            let primary = PrimaryFixture::start(&opts, None);
+            if cycle == 0 {
+                assert_eq!(
+                    socket_count(),
+                    baseline + 1,
+                    "positive control: the fixture's live listener occupies one socket fd"
+                );
+            }
+            drop(primary);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while socket_count() > baseline && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            socket_count(),
+            baseline,
+            "listener fds survived {CYCLES} fixture teardowns"
+        );
+        println!("Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}");
     }
 }

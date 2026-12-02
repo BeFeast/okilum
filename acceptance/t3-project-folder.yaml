@@ -12,7 +12,7 @@ preferences:
 sidebar_state:
   left_mode: tree
   now_enabled: false
-region: [0, 38, 785, 710]
+region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 rig:
   persistent_pointer: true
@@ -52,19 +52,20 @@ steps:
   - id: offer
     keys: [Up, Return]
     wait: 1
-    text_order: [Harbor Tools, No vault, Create project folder, Dev, state/dev/harbor-tools]
-    vault_files:
+    text_order: [Harbor Tools, vault, Create project folder, Dev, state/dev/harbor-tools]
+    vault_paths:
       absent: [state/dev/harbor-tools]
   - id: create
-    click: [320, 108]
+    click_word: Create
+    click_region: [0, 85, 1366, 75]
     wait: 2
     region: [0, 38, 1366, 740]
-    text_order: [Harbor Tools, Files, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
-    text_absent: No vault
+    text_order: [Harbor Tools, state/dev/harbor-tools, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
+    text_absent: Novault
     t3_tracked:
       project: harbor
       paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
-    vault_files:
+    vault_paths:
       present: [state/dev/harbor-tools/@index.md]
       contains:
         state/dev/harbor-tools/@index.md: "type: area-inventory"
@@ -72,12 +73,12 @@ steps:
     click: [1298, 705]
     wait: 2
     region: [0, 38, 1366, 740]
-    text_order: [Harbor Tools, Files, Folder and T3 tracking kept]
-    text_absent: No vault
+    text_order: [Harbor Tools, state/dev/harbor-tools, Folder and T3 tracking kept]
+    text_absent: Novault
     t3_tracked:
       project: harbor
       paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
-    vault_files:
+    vault_paths:
       present: [state/dev/harbor-tools/@index.md, state/dev/research-desk/Plan.md]
   - id: leave-harbor
     keys: [p]
@@ -96,16 +97,17 @@ steps:
   - id: existing-folder-is-offered-for-linking
     keys: [Return]
     wait: 2
-    text_order: [Research Desk, No vault, Link existing folder, state/dev/research-desk]
+    text_order: [Research Desk, vault, Link existing folder, state/dev/research-desk]
   - id: link-keeps-the-folder-as-it-is
-    click: [320, 108]
+    click_word: Link
+    click_region: [0, 85, 1366, 75]
     wait: 2
-    text_order: [Research Desk, Files]
-    text_absent: No vault
+    text_order: [Research Desk, state/dev/research-desk]
+    text_absent: Novault
     t3_tracked:
       project: research
       paths: ['{vault}/state/dev/research-desk']
-    vault_files:
+    vault_paths:
       present: [state/dev/research-desk/Plan.md]
       absent: [state/dev/research-desk/@index.md]
       contains:
@@ -114,10 +116,10 @@ steps:
     click: [1298, 705]
     wait: 2
     region: [0, 38, 1366, 740]
-    text_order: [Research Desk, No vault, Link existing folder, T3 no longer tracks]
+    text_order: [Research Desk, vault, Link existing folder, T3 no longer tracks]
     t3_tracked:
       project: research
       paths: []
-    vault_files:
+    vault_paths:
       present: [state/dev/research-desk/Plan.md]
       absent: [state/dev/research-desk/@index.md]

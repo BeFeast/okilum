@@ -7,7 +7,7 @@ features:
   agents: true
 preferences:
   note_open_mode: read
-region: [0, 38, 1000, 725]
+region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 generate:
   - {path: Research/Fieldwork.md, kind: markdown, bytes: 256, first_line: Fieldwork, last_line: End}
@@ -65,7 +65,7 @@ steps:
   - id: dashboard
     keys: [Up, Return]
     wait: 1
-    text_order: [Cedar Studio, No vault, studio/cedar, Running now, Cedar Studio Manager, Waiting, Build Worker, Codex Sol, Open]
+    text_order: [Cedar Studio, studio/cedar, RUNNING NOW, Cedar Studio Manager, waiting, Build Worker, PR 42, Codex Sol]
     text_absent: Done today
   - id: checks-fail-live
     t3_events:
@@ -78,10 +78,10 @@ steps:
             - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: open, checksState: failing}}
     wait: 1
     pixels:
-      region: [35, 260, 240, 45]
+      region: [600, 195, 185, 30]
       expression: 'r>0.5 && g<0.35 && b<0.55 && r-g>0.40 ? 1 : 0'
-      min: 600
-      max: 8000
+      min: 60
+      max: 4000
   - id: worker-settles-live
     t3_events:
       - kind: thread.updated
@@ -95,10 +95,10 @@ steps:
           pullRequests:
             - {number: 42, url: 'https://example.com/studio/cedar/pulls/42', snapshot: {state: merged}}
     wait: 1
-    text_order: [Running now, Cedar Studio Manager, Done today, Build Worker, Merged]
+    text_order: [RUNNING NOW, Cedar Studio Manager, DONE TODAY, Build Worker, merged]
     text_absent: Older work
   - id: open-thread
-    click: [124, 282]
+    click_word: Worker
     wait: 1
     region: [0, 38, 785, 710]
     text_order: [Dashboard, Build Worker, Assistant, Cedar build complete.]
@@ -106,7 +106,7 @@ steps:
   - id: back-to-dashboard
     click: [55, 65]
     wait: 1
-    text: Done today
+    text: DONE TODAY
   - id: settled-preview
     t3_events:
       - kind: thread.updated
@@ -127,13 +127,13 @@ steps:
         thread: {<<: *finished, id: delta, title: Delta work}
     wait: 1
     region: [0, 38, 785, 710]
-    text_order: [Done today, Alpha work, Delta work, 1 more]
+    text_order: [DONE TODAY, Alpha work, Delta work, 1 more]
     text_absent: Build Worker
   - id: expand-settled
-    click: [405, 486]
+    click_word: more
     wait: 1
     region: [0, 38, 785, 710]
-    text_order: [Done today, Delta work, Build Worker, Show less]
+    text_order: [DONE TODAY, Delta work, Worker, Show less]
   - id: leave-project
     keys: [p]
     mods: [ctrl, alt]
@@ -147,12 +147,13 @@ steps:
   - id: empty-dashboard
     keys: [Down, Return]
     wait: 1
-    text_order: [Research Desk, Files]
-    text_absent: Running now
+    text_order: [Research Desk, Research]
+    text_absent: Cedar Studio Manager
   - id: empty-omits-done
-    text_absent: Done today
+    text_absent: Alpha work
   - id: reveal-project-folder
-    click: [274, 108]
+    click_word: Research
+    click_region: [600, 55, 766, 45]
     wait: 1
     region: [10, 118, 230, 90]
     text_order: [Research, Fieldwork]
