@@ -257,7 +257,7 @@ pub fn approval_banner(cx: &mut App) -> AnyElement {
                 .w_full()
                 .flex_shrink_0()
                 .child(view.render_health(cx))
-                .child(view.render_approval(cx))
+                .children(view.render_approval(cx))
                 .into_any_element()
         })
     })

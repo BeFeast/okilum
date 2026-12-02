@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "generated_at": "2026-11-29T18:05:00Z",
+  "items": [
+    {
+      "id": "calendar",
+      "title": "Calendar sketch",
+      "source_path": "state/lab/intake/ideas/calendar.md",
+      "area": "lab",
+      "score": 41,
+      "score_parts": {"fit": 0.3, "market": 0.4, "effort": 0.4, "recurrence": 0.4},
+      "evidence": [],
+      "status": "proposed",
+      "proposed_actions": []
+    },
+    {
+      "id": "studio",
+      "title": "Studio booking",
+      "source_path": "state/lab/intake/ideas/studio.md",
+      "area": "lab",
+      "project": "cedar",
+      "score": 87,
+      "score_parts": {"fit": 0.9, "market": 0.8, "effort": 0.1, "recurrence": 0.875},
+      "evidence": ["state/lab/intake/ideas/calendar.md"],
+      "status": "proposed",
+      "proposed_actions": [
+        {"kind": "deep-research", "label": "Research demand"},
+        {"kind": "issue", "label": "File a tracking issue"}
+      ]
+    }
+  ]
+}

@@ -20,7 +20,6 @@ pub mod board;
 pub mod chat;
 pub mod chat_drafts;
 pub mod connection;
-pub mod draft_handoff;
 mod environment;
 pub mod executors;
 mod gateway;
@@ -34,7 +33,6 @@ pub mod oauth;
 pub mod projection;
 pub mod projects;
 pub mod reconnect;
-pub mod records;
 pub mod rotation;
 pub mod service_layout;
 mod session;
@@ -53,10 +51,11 @@ pub use session::{
 };
 pub use token::{StoredToken, TokenFreshness, EXPIRES_SOON_SECS};
 pub use types::{
-    is_http_link, Capabilities, ModelCapabilities, ModelInfo, ModelOption, ModelOptionDescriptor,
-    ModelOptionValue, ModelSelection, OutgoingMessage, PendingOption, PendingQuestion, Project,
-    ProviderCapability, RepositoryIdentity, SendMode, SendReceipt, ServerIdentity,
-    ThreadConfiguration, ThreadDetail, ThreadPage, ThreadQuery, ThreadSummary, TimelineItem,
+    is_http_link, Capabilities, LinkStatus, LinkedEnvironment, ModelCapabilities, ModelInfo,
+    ModelOption, ModelOptionDescriptor, ModelOptionValue, ModelSelection, OutgoingMessage,
+    PendingOption, PendingQuestion, Project, ProviderCapability, RepositoryIdentity, SendMode,
+    SendReceipt, ServerIdentity, ThreadConfiguration, ThreadDetail, ThreadPage, ThreadQuery,
+    ThreadSummary, TimelineItem,
 };
 
 /// Seconds since the Unix epoch, the clock tokens are compared against.

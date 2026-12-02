@@ -21,10 +21,11 @@ const GROUP_TITLES: [&str; 5] = [
     "Available",
     "Waiting on others",
 ];
+const REVIEW_SUBGROUP: &str = "review";
 const SUBGROUPS: [(&str, &str); 4] = [
     ("intent", "Intentions"),
     ("soon", "Due soon"),
-    ("review", "Ready to review"),
+    (REVIEW_SUBGROUP, "Ready to review"),
     ("profile", "Profile checks"),
 ];
 
@@ -261,6 +262,13 @@ impl NowFeed {
         self.groups.iter().find(|group| group.id == id)
     }
 
+    pub fn ready_to_review(&self) -> impl Iterator<Item = &FeedItem> {
+        self.group("available")
+            .into_iter()
+            .flat_map(|group| group.items.iter().chain(&group.hidden_items))
+            .filter(|item| item.subgroup.as_deref() == Some(REVIEW_SUBGROUP))
+    }
+
     /// Presentation-only overlay until the generator publishes its next snapshot.
     pub fn without_answered_cases(
         &self,
@@ -288,7 +296,10 @@ impl NowFeed {
 }
 
 pub fn load_presentation(vault_root: &Path) -> LoadedSnapshot {
-    let outcome = NowFeed::load(vault_root);
+    let mut outcome = NowFeed::load(vault_root);
+    if let LoadOutcome::Ready(feed) = &mut outcome {
+        crate::ai_digest::fold_into_feed(feed, vault_root);
+    }
     let areas = match crate::vault_descriptor::LayoutState::load(vault_root) {
         crate::vault_descriptor::LayoutState::Managed(layout) => layout
             .domains
@@ -333,6 +344,7 @@ pub fn snapshot_changed(changes: &crate::watch::Changes) -> bool {
             .iter()
             .chain(changes.removed.iter())
             .any(|path| path == SNAPSHOT_PATH || path == PEOPLE_PATH)
+        || crate::ai_digest::index_changed(changes)
 }
 
 pub fn area_label(area: &str, names: &BTreeMap<String, String>) -> String {
@@ -700,36 +712,43 @@ fn capitalize(word: &str) -> String {
 }
 
 fn read_snapshot(vault_root: &Path) -> Result<LoadOutcome, String> {
+    match read_output(vault_root, "now.json")? {
+        Some(bytes) => parse_snapshot(&bytes),
+        None => Ok(LoadOutcome::Absent),
+    }
+}
+
+pub(crate) fn read_output(vault_root: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     let views = vault_root.join("@views");
     let out = views.join("out");
-    let file = out.join("now.json");
+    let file = out.join(name);
     if !exists_dir(&views, "@views")? || !exists_dir(&out, "@views/out")? {
-        return Ok(LoadOutcome::Absent);
+        return Ok(None);
     }
     let meta = match std::fs::symlink_metadata(&file) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err("symlink: @views/out/now.json".into());
+            return Err(format!("symlink: @views/out/{name}"));
         }
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LoadOutcome::Absent);
+            return Ok(None);
         }
         Err(error) => return Err(one_line(&error)),
     };
     if !meta.is_file() {
-        return Err("now.json is not a file".into());
+        return Err(format!("{name} is not a file"));
     }
     if meta.len() > MAX_BYTES as u64 {
-        return Err("now.json exceeds 2 MiB".into());
+        return Err(format!("{name} exceeds 2 MiB"));
     }
     let mut bytes = Vec::new();
     File::open(&file)
         .and_then(|handle| handle.take((MAX_BYTES as u64) + 1).read_to_end(&mut bytes))
         .map_err(|error| one_line(&error))?;
     if bytes.len() > MAX_BYTES {
-        return Err("now.json exceeds 2 MiB".into());
+        return Err(format!("{name} exceeds 2 MiB"));
     }
-    parse_snapshot(&bytes)
+    Ok(Some(bytes))
 }
 
 fn exists_dir(path: &Path, label: &str) -> Result<bool, String> {

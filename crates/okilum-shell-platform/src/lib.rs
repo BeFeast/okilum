@@ -22,6 +22,7 @@ pub mod open_in;
 #[cfg(any(windows, test, feature = "test-support"))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod own_window_capture;
+pub mod path_resolution;
 pub mod pdf_engine;
 pub mod platform;
 pub mod reader_capture;
@@ -35,6 +36,9 @@ pub mod reader_trash_fs;
 pub mod reader_trash_fs;
 #[cfg(windows)]
 pub mod url_protocol;
+#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod windows_uninstall;
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -47,7 +51,7 @@ use okilum_shell_kit::test_support::init as test_init;
 
 /// Whether this build has the platform crate's `test-support` feature: true
 /// only in test builds. `okilum --build-info` reports it (#1043, #3234).
-pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support") || okilum_pdf::TEST_SUPPORT;
 
 /// Linux Sprint credential key prefix, mirroring `linux_sprint::credential_key`.
 pub(crate) fn credential_key(key: &str) -> String {

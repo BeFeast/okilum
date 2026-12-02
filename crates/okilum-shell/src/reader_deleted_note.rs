@@ -182,6 +182,10 @@ impl Reader {
         if self.is_bound_domain_view() && self.pane.editing.is_none() {
             return true;
         }
+        // The generated AI digest has no file of its own (#3354).
+        if self.is_generated_ai_digest() {
+            return false;
+        }
         if self.pane.current_rel.is_empty()
             || self.pane.file_preview.is_some()
             || !self.document_ready()
@@ -222,6 +226,9 @@ impl Reader {
         let editing = self.pane.editing.is_some();
         if self.is_bound_domain_view() && !editing {
             return true;
+        }
+        if self.is_generated_ai_digest() {
+            return false;
         }
         let retained = self.source_text(cx);
         let mut returned = false;

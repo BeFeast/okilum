@@ -1,0 +1,57 @@
+# A loopback T3 directory lists pinned, Brain and code projects. Pinning and
+# renaming arrive while the picker is open, and a disconnect keeps its rows.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: /fixture/cedar
+      pinnedAt: '2026-01-01T00:00:00Z'
+      projectIcon: {kind: lucide, name: hammer, color: blue}
+    - id: desk
+      title: Research Desk
+      workspaceRoot: '{vault}'
+    - id: harbor
+      title: Harbor Tools
+      workspaceRoot: /fixture/harbor
+      repositoryIdentity: {displayName: studio/harbor}
+    - id: archived
+      title: Archive Control
+      workspaceRoot: /fixture/archive
+      archivedAt: '2026-02-01T00:00:00Z'
+  threads:
+    - {id: worker, projectId: cedar, title: Build, status: running}
+    - {id: review, projectId: cedar, title: Review, status: waiting}
+steps:
+  - id: t3-groups
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [PINNED, Cedar Studio, vault, BRAIN, Research Desk, CODE, Harbor Tools, studio/harbor]
+    text_absent: Archive Control
+  - id: pin-and-rename-live
+    t3_events:
+      - kind: project.updated
+        sequence: 2
+        project: {id: desk, title: Notebook Desk, workspaceRoot: '{vault}', pinnedAt: '2026-03-01T00:00:00Z'}
+      - kind: project.updated
+        sequence: 3
+        project: {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
+    wait: 1
+    text_order: [PINNED, Notebook Desk, CODE, Cedar Studio, Harbor Tools]
+    text_absent: Research Desk
+  - id: offline-keeps-projects
+    t3_disconnect: true
+    wait: 1
+    text_order: [T3 unavailable, Notebook Desk, Cedar Studio, Harbor Tools]
+  - id: open-project-without-vault-folder
+    keys: [Down, Return]
+    wait: 1
+    text: WAITING FOR YOU

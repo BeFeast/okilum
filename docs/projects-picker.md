@@ -1,70 +1,87 @@
-# Shared Projects picker (#1520)
+# Projects picker (#1520, #3394)
 
-`okilum_shell_kit::projects_picker` is the mountable GPUI component. It depends on
-`okilum_t3::projects::picker::PickerModel`, which consumes the existing #1481
-`Discovery`/`Project`/`Kind` types; there is no second manifest parser or scanner.
-The component does not depend on Reader, main.rs, or manager/right-panel code.
+The Projects page, title-bar switcher and command palette share the
+`okilum_shell_kit::projects_picker` component and its picker model. The
+directory belongs to the window's vault and uses the app's T3 connection.
 
-## Projects section (wired)
+- **Pinned** contains projects pinned in T3.
+- **Brain** contains the other projects whose workspace root is inside the open vault.
+- **Code** contains the remaining projects. Archived and deleted projects are excluded.
+- **Groups / By activity** (#3428): the second order lists projects with
+  failed, waiting or running threads first («Something happening»), the rest
+  under «Quiet». Every project is listed once; there is no Recent section in
+  the T3 picker (the title bar keeps its own Recent menu).
 
-The Projects app section (`reader_project_navigation.rs`) renders this picker
-with `Presentation::Page`: own search and kind filter, left-aligned (max 760 px),
-filling the section. `Selected` goes through `enter_vault_project`; a successful
-entry records the folder in the per-vault sidebar state (`recent_projects`,
-vault-relative) and calls `record_opened`, so recents survive relaunch. Live
-statuses from `projects::statuses` are fed through `update_statuses`; the dot
-tooltip carries the live reason (for example "not connected to T3").
+The row (two lines, 01.12 mockup) shows T3's icon and title, under it the
+repository display name and the vault folder, and at the right edge the live
+status: a dot with «running», «waiting for you» or «failed» and the count when
+above one. The switcher's foot offers «Open in T3 ↗» for the active project. Brain projects use their workspace root in the vault. Code projects use
+the first tracked folder available in the vault. A project with no folder shows **без vault**
+and opens by its T3 project ID. Opening it creates no folder. Search matches
+the title, repository, vault path and group. Search reveals matching rows
+inside collapsed groups.
 
-The section header carries a **Help** button beside the title (#2356). It opens
-the bundled Projects guide (`docs/help/projects/`) in the shared contextual Help
-sheet, also before the first project exists; reading it writes no vault files.
+The initial listing comes from the T3 project gateway. The authenticated
+`orchestration.subscribeShell` snapshot and its project and thread events keep
+the listing current while the picker is open. The activity dot and count cover
+running, waiting and failed threads from the same environment. The subscription
+rejects events older than its applied sequence. A connection failure leaves the
+last project list visible, clears the live counts and shows a muted reason.
+Rendering and selection use the in-memory directory.
 
-Manifest problems never print raw red text: a folder whose `ops/project.toml` (legacy `ops/project.yaml` while TOML is absent)
-cannot be read is a muted row with a small warning sign inside its domain, the
-reason in a tooltip (hidden under a kind filter, since its kind is unknown). A
-manifest whose `kind` is not a project kind (`operating-area` in Dev intake) is
-skipped quietly by discovery. Manager ids are any path-safe T3 thread id: both
-`mcp:<id>` and the plain UUIDs created in the T3 UI.
+Vault manifests and Board files remain local records. A manifest whose project
+is absent from T3 does not appear in the picker.
 
-For the #1519 title-bar switcher:
+Run `scripts/verify t3-projects-picker` for the isolated loopback T3 scenario.
+It exercises the real project and WebSocket transports with synthetic records.
 
-1. Reuse `projects::discover(vault)` on the existing background executor. Construct
-   `PickerModel::new(vault, discovery, recent_folders)`; history is most-recent-first
-   and scoped to that vault. Create `ProjectsPicker::new(model, Presentation::Popover,
-   window, cx)` in an Entity.
-2. Render `mount(entity, switcher_left_bottom_in_window_coordinates)`. It anchors
-   left, fits the viewport, focuses search, and supplies kind filters, collapsible
-   domains, arrows/Enter, clearable search and Escape/outside-dismiss events.
-3. Subscribe to `Selected(Project)` and call the existing revalidating project
-   activation pipeline. Only after successful entry call `record_opened(folder,cx)`;
-   persist `RecentsChanged(Vec<PathBuf>)` in the host's UI state, per vault. Failed
-   or cancelled entry must not become recent. Set the current check with `set_active`.
-4. Subscribe to `DismissEvent`, remove the transient component and restore the
-   host's native focus. Recreate it for a different vault; do not reuse old discovery
-   or status work across vault generations.
+## Dashboard vault blocks (#3396)
 
-For #1518's Projects palette section, use the same component with
-`Presentation::Embedded`. It renders the same grouped rows without stealing the
-palette's search/focus or adding a second search field. Feed the palette query
-through `set_query`; kind filtering uses `set_filter`. Route arrows to
-`move_selection` and Enter to `confirm` when that section owns the palette selection.
+The stage goal comes from the goal heading or goal line in the tracked
+folder's `@index.md`. The first prose line is the fallback. A tracked
+`state/<domain>/<context>` folder pairs with `log/<domain>/<context>`.
+Beta build numbers come from the newest `YYYY-MM-DD.md` or
+`YYYY-MM-DD-daily.md` in that log folder's `daily/`.
 
-The host delivers live manager readings using `update_statuses`, with a
-`ManagerObservation { manager, status }` tied to the pointer used for the listing.
-A rotated manager invalidates the old green dot. Not-started, idle, unreachable and
-checking are distinct; a manifest pointer alone never means running. No new network
-or launch operation happens when rendering or choosing a row.
+Waiting for you combines the Open list in `ops/oleg-questions.md`, waiting
+T3 threads with pending user input, and project entries from the Now feed's
+Ready to review section. Notes shows the three most recently modified
+Markdown files in the project folders. All notes opens Files at the tracked
+folder. The dashboard reads its vault sources on a background worker and
+updates in response to the vault watcher.
 
-Five confirmed recents appear first, also remaining in their alphabetic domain
-groups, as in the approved #1508 mockup. Domain is the first vault-relative
-component of the discovered manifest's project folder: Music/Areas and
-Music/Projects both belong to Music. A vault-root manifest uses Vault. Search
-matches name, vault-relative location and kind across all groups; empty groups
-vanish. Search reveals matches inside collapsed groups and clearing it restores
-collapse choices. Problem rows stay in their domain, apart from healthy rows.
+## Linked T3 environments
 
-Unit tests exercise real discovery/manifest defaults, domains, recency/order,
-search/filter, collapse and stale-manager protection. GPUI component tests cover
-left anchoring, real search/arrow/Enter/Escape events, activation history and a
-palette refresh that removes the selection. These are regression evidence;
-ordinary native/visual acceptance remains human QA on a concrete beta build.
+The picker appends one section per linked machine after the connected T3's
+Pinned, Brain and Code sections. Okilum uses its existing MCP sign-in for
+`t3_environment_links` and the environment-scoped `t3_project_list`. Project and
+thread IDs are scoped to their machine. A failed peer read leaves a muted
+section line with T3's reason.
+
+The installed T3 protocol streams the local directory and can relay individual
+linked conversations. It exposes linked catalogs through listing tools. Okilum
+refreshes those lists while Projects, the project switcher, the command palette
+or a linked dashboard is visible. Selecting a linked project opens its T3
+dashboard. Files and vault blocks appear when the tracked folder exists in the
+open vault.
+
+## Dashboard layout (#3428)
+
+The dashboard follows the approved 01.12 mockup (variant A): the header with
+the project's pill links (repository ↗, vault folder → Files, Open in T3 ↗),
+the stage goal as one muted line, beta builds as chips with a «daily ↗» chip,
+then four cards in a 2×2 grid: Waiting for you, Running now, Done today, Notes.
+Empty cards show «—». The Manager thread is listed under Running now and
+answered in the Manager panel, which has a «Write to manager…» composer; it
+sends through the same retained journal as dashboard answers.
+
+«Open in T3» opens the T3 desktop app with `t3code://threads/<env>/<thread>`
+(the Manager, else the newest top-level thread). The web page is only the
+fallback where no desktop handler is registered.
+
+A thread opened from the dashboard is one centered reading column. Tool
+calls, checkpoints and subagents fold into one «Worked for …» line per run,
+as in the Manager panel. Images in messages load inline through the
+dashboard's own T3 client; Open and Save… work there too.
+
+`scripts/verify t3-pult-mockup` rebuilds the mockup with its own data.

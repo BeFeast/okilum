@@ -1,0 +1,34 @@
+# #3430: the PDF outline (/Outlines) is a collapsible sidebar; entries jump to
+# their page through an explicit /Dest, a named destination and a /GoTo action.
+# A PDF without an outline shows no outline panel.
+open: Book.pdf
+rig:
+  persistent_pointer: true
+generate:
+  - {path: Book.pdf, kind: pdf, variant: outline}
+  - {path: Plain.pdf, kind: pdf, variant: plain}
+region: [282, 90, 800, 580]
+ready_text: Okilum sample page 1
+steps:
+  - id: outline-visible
+    wait: 1
+    text_order: [Outline, Preface, Foundations, Appendix Zulu]
+    text_absent: Chapter Bravo
+  - id: expand-part
+    click_word: Foundations
+    text_order: [Preface, Chapter Alpha, Chapter Bravo, Appendix Zulu]
+    text: Okilum sample page 2
+  - id: named-destination
+    click_word: Bravo
+    text: Okilum sample page 3
+  - id: goto-action
+    click_word: Alpha
+    text: Okilum sample page 2
+  - id: explicit-destination
+    click_word: Zulu
+    text: Okilum sample page 4
+  - id: no-outline-panel
+    reopen: Plain.pdf
+    wait: 2
+    text: Okilum sample page 1
+    text_absent: Outline

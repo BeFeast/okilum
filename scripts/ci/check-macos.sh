@@ -39,6 +39,11 @@ if [[ "$mode" != tests && "${GITHUB_ACTIONS:-}" == true && "${GITHUB_SERVER_URL:
     python3 scripts/ci/sparkle-freshness/run.py "$archive"
 fi
 cargo_args=(test --release --locked --target aarch64-apple-darwin)
+if [[ "$mode" != production ]]; then
+    profile="$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
+    python3 scripts/pdfium-setup.py mac-arm64 "$profile" "$profile/pdfium-licenses"
+    export OKILUM_PDFIUM_TEST_LIBRARY="$profile/libpdfium.dylib"
+fi
 # Keep the workspace selection for filtered core/shell runs too. Selecting only
 # that pair drops features from other members' dev-dependencies (e.g. Brain's
 # TLS-enabled tungstenite), rebuilding the enormous shell test binary again.
@@ -49,7 +54,7 @@ run_tests() {
     local package="$1" target="$2" filter="$3"
     shift 3
     local selection=(-p "$package")
-    case "$package" in okilum-core|okilum-shell|okilum-shell-kit|okilum-shell-platform|okilum-shell-text|okilum-shell-viewers|okilum-shell-logs|okilum-shell-sync|okilum-shell-project|okilum-shell-brain) selection=("${SHARED[@]}") ;; esac
+    case "$package" in okilum-core|okilum-pdf|okilum-shell|okilum-shell-kit|okilum-shell-platform|okilum-shell-text|okilum-shell-viewers|okilum-shell-logs|okilum-shell-sync|okilum-shell-project|okilum-shell-brain) selection=("${SHARED[@]}") ;; esac
     # Positive control: a renamed/removed filter must not silently run zero tests.
     if ! cargo "${cargo_args[@]}" "${selection[@]}" "$target" "$filter" -- --list "$@" \
         | tee "${RUNNER_TEMP}/macos-test-list.txt"; then
@@ -101,7 +106,7 @@ run_tests okilum-t3 --lib stream::tests::pairing_reports_build_target_os --exact
 # #2517: compile and execute every native Manager module, including GPUI tests.
 # Each filter has its own positive control and libtest passed/failed counts.
 manager_skip=()
-for module in attachments composer discuss_handoff drafts feed message_types native rotation threads; do
+for module in attachments composer drafts feed message_types native rotation threads; do
     run_tests okilum-shell-project --lib "project::${module}::"
     manager_skip+=(--skip "project::${module}::")
 done

@@ -1,0 +1,35 @@
+# New Note from a T3 project dashboard opens Files with the project as destination.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+vault: tests/fixtures/project-record-views
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: '{vault}/Cedar Studio'
+region: [0, 38, 790, 170]
+ready_text: Workspace entry
+steps:
+  - id: open-project-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text_order: [Projects, Cedar Studio]
+    region: [285, 53, 390, 165]
+  - id: enter-project-dashboard
+    keys: [Return]
+    wait: 1
+    text: Files
+  - id: create-in-project-folder
+    keys: [n]
+    mods: [ctrl]
+    wait: 1
+    region: [0, 100, 550, 500]
+    text: 'in: Cedar Studio'

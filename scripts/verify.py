@@ -250,9 +250,17 @@ def generate_markdown(spec):
 
 
 def generate_json(spec):
-    """Exactly N ASCII bytes of one JSON array, one record per line. `valid: false`
-    puts a trailing comma (error_at: end) or a bare word (error_at: middle) in it."""
+    """Exactly N ASCII bytes of a JSON array. The default uses one record per
+    line. `numeric_line` makes a valid, space-free row. For record fixtures,
+    `valid: false` inserts a trailing comma or a bare word (`error_at: middle`)."""
     size = fixture_size(spec)
+    if spec.get('numeric_line'):
+        # A long row with no whitespace boundaries for incremental shaping.
+        opener = b'["latencyprobe",'
+        remaining = size - len(opener) - len(b']\n')
+        require(remaining > 0, f'Fixture {spec["path"]} too small')
+        pairs, odd = divmod(remaining - 1, 2)
+        return opener + b'1,' * pairs + (b'10' if odd else b'1') + b']\n'
     valid = spec.get('valid', True)
     if spec.get('single_line'):
         sep, opener = ',', '['
@@ -316,8 +324,18 @@ def write_fixtures(vault, specs):
                 f'Fixture path must stay inside the vault: {spec["path"]}')
         target.parent.mkdir(parents=True, exist_ok=True)
         kind = spec['kind']
+        if kind == 'symlink':
+            destination = vault / spec['target']
+            require(destination.resolve().is_relative_to(vault.resolve()) and destination.is_file(),
+                    f'Fixture symlink must point to an existing file inside the vault: {spec}')
+            target.symlink_to(os.path.relpath(destination, target.parent))
+            continue
         if kind == 'text':
             target.write_text(spec['text'], encoding='utf-8')
+            continue
+        if kind == 'pdf':
+            command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
+                    spec['variant'], str(target))
             continue
         if kind == 'tar_gz':
             target.write_bytes(generate_tar_gz(spec))
@@ -614,26 +632,44 @@ def run(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
 
+    app = scenario.get('app', 'okilum')
+    require(app in ('okilum', 'okilum-pdf'), f'Unknown app: {app}')
+    result['app'] = app
+
     if not args.binary:
         if not os.environ.get('CARGO_TARGET_DIR') or os.environ.get('BUILD_SLOT_PROJECT') != 'okilum':
             raise RuntimeError('Builds require a build slot (CARGO_TARGET_DIR missing)')
         start = time.monotonic()
         command('bash', 'scripts/vendor-setup.sh', cwd=ROOT)
-        command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-        result['build_seconds'] = round(time.monotonic() - start, 3)
-        if args.measure_incremental:
-            source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
-            original = source.read_bytes()
-            try:
-                needle = b'pub(crate) fn init(cx: &mut App) {\n'
-                require(original.count(needle) == 1, 'Incremental probe insertion point moved')
-                source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
-                start = time.monotonic()
-                command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
-                result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
-            finally:
-                source.write_bytes(original)
-        args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        if app == 'okilum-pdf':
+            command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
+        else:
+            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            if args.measure_incremental:
+                source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
+                original = source.read_bytes()
+                try:
+                    needle = b'pub(crate) fn init(cx: &mut App) {\n'
+                    require(original.count(needle) == 1, 'Incremental probe insertion point moved')
+                    source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
+                    start = time.monotonic()
+                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+                    result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
+                finally:
+                    source.write_bytes(original)
+            args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+        pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
+        if pdfium_setup.is_file() and (
+            app == 'okilum-pdf'
+            or any(spec['kind'] == 'pdf' for spec in scenario.get('generate', ()))
+        ):
+            profile = Path(args.binary).parent
+            platform = 'linux-arm64' if os.uname().machine == 'aarch64' else 'linux-x64'
+            command(sys.executable, str(pdfium_setup), platform, str(profile),
+                    str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
     try:
         require_app_binary(binary)
@@ -655,6 +691,19 @@ def run(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
+        slow_metadata_env = {}
+        if 'slow_metadata' in scenario:
+            require(app == 'okilum-pdf', 'Slow metadata fixture requires the PDF app')
+            target = (vault / scenario['slow_metadata']).resolve()
+            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+            library = root / 'slow-metadata.so'
+            command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
+                    '-o', str(library), '-ldl')
+            slow_metadata_env = {
+                'LD_PRELOAD': str(library),
+                'OKILUM_VERIFY_SLOW_METADATA': str(target),
+                'OKILUM_VERIFY_SLOW_METADATA_MARKER': str(vault / '.verify-slow-metadata-started'),
+            }
         for spec in scenario.get('generate_numbered', ()):
             write_fixtures(vault, ({'kind': 'text', 'path': path, 'text': spec['text'].format(i=i)}
                                    for i, path in enumerate(numbered_paths(spec))))
@@ -714,9 +763,21 @@ def run(args, scenario, output, result):
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
+        t3 = None
         try:
+            if 't3_projects' in scenario:
+                from verify_t3_projects import Fixture
+                t3 = Fixture(scenario['t3_projects'], vault, state)
+                rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
+                    if app == 'okilum-pdf':
+                        argv = [binary]
+                        if note is not None:
+                            paths = [note] if isinstance(note, str) else list(note)
+                            argv.extend(str(vault / p) for p in paths)
+                        return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
+                                                stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore:
                         argv.extend(['--vault', str(vault)])
@@ -725,7 +786,8 @@ def run(args, scenario, output, result):
                     return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
 
                 start = time.monotonic()
-                proc = launch(scenario.get('open', 'scenario.md'))
+                default_open = None if app == 'okilum-pdf' else 'scenario.md'
+                proc = launch(scenario.get('open', default_open))
                 # The app's after-first-frame diagnostic, not a sleep/window-exists proxy.
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
@@ -747,6 +809,7 @@ def run(args, scenario, output, result):
                     rig.shot(shot)
                     visible = text(shot, scenario['region'])
                     if scenario['ready_text'] in visible:
+                        result['launch_to_ready_seconds'] = round(time.monotonic() - start, 3)
                         break
                     if time.monotonic() > deadline:
                         raise AssertionError(f'Fixture content not visible: {visible!r}')
@@ -778,10 +841,27 @@ def run(args, scenario, output, result):
                                     for a in step['open_args']
                                 ]
                                 command(binary, *argv, env=rig.env, stdout=log, stderr=log, timeout=15)
+                            if 't3_events' in step:
+                                require(t3 is not None, 't3_events needs a t3_projects fixture')
+                                t3.publish(step['t3_events'])
+                            if 't3_linked' in step:
+                                require(t3 is not None, 't3_linked needs a t3_projects fixture')
+                                t3.linked = t3.expand(step['t3_linked'])
+                            if step.get('t3_disconnect'):
+                                require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
+                                t3.disconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'click_word' in step:
+                                rig.shot(shot)
+                                found = words(shot, step.get('click_region', step.get('region', scenario['region'])))
+                                matches = [word for word in found if word['text'] == step['click_word']]
+                                require(len(matches) == 1, {'click_word': step['click_word'], 'words': found})
+                                word = matches[0]
+                                rig.click((word['left'] + word['right']) // 2,
+                                          (word['top'] + word['bottom']) // 2)
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
@@ -791,6 +871,8 @@ def run(args, scenario, output, result):
                                 # Feed the whole literal query through a closed pipe.
                                 command('wtype', '-', input=step['type'], text=True,
                                         env=rig.env, timeout=10)
+                            if 'keys_after_type' in step:
+                                rig.keys(*step['keys_after_type'])
                             if 'vault_replace' in step:
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
@@ -840,9 +922,22 @@ def run(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 't3_commands' in step:
+                            require(t3 is not None, 't3_commands needs a t3_projects fixture')
+                            check['t3_commands'] = t3.observed_commands()
+                            require(len(check['t3_commands']) == step['t3_commands'], check)
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
+                        if 'vault_files' in step:
+                            check['vault_files'] = {}
+                            for pattern, count in step['vault_files'].items():
+                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = sorted(str(p.relative_to(vault)) for p in vault.glob(pattern)
+                                                 if p.is_file())
+                                check['vault_files'][pattern] = matches
+                                require(len(matches) == count, check)
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
@@ -871,14 +966,20 @@ def run(args, scenario, output, result):
                                 box = {k: v - earlier[k] for k, v in box.items()}
                                 check['window_delta'] = box
                             require(all(abs(box.get(k, float('nan')) - v) <= 1 for k, v in rule.items()), check)
-                        if 'ui_scale' in step:
-                            scales = [e['details']['scale']['ui_zoom'] for e in trace_events(root)
-                                      if e.get('phase') == 'ui_scale']
-                            check['ui_scale'] = scales[-1] if scales else None
-                            require(check['ui_scale'] is not None
-                                    and abs(check['ui_scale'] - step['ui_scale']) < 1e-6, check)
+                        scale_fields = {'ui_scale': 'ui_zoom', 'render_scale': 'render_scale'}
+                        if step.keys() & scale_fields.keys():
+                            scale = next((e['details']['scale'] for e in reversed(trace_events(root))
+                                          if e.get('phase') == 'ui_scale'), {})
+                            for field, diagnostic in scale_fields.items():
+                                if field in step:
+                                    check[field] = scale.get(diagnostic)
+                                    require(check[field] is not None
+                                            and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
+            if slow_metadata_env:
+                marker = Path(slow_metadata_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
+                result['slow_metadata_observed'] = marker.is_file()
             if proc is not None:
                 if not result.get('passed'):
                     try:
@@ -892,6 +993,8 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if t3 is not None:
+                t3.close()
             for path in (root / 'home').rglob('reader-diagnostic.log'):
                 shutil.copy2(path, output / 'reader-diagnostic.log')
             rig.close()

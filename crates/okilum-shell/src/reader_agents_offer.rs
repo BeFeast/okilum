@@ -5,7 +5,6 @@ use super::*;
 pub(super) struct Offer {
     root: Option<PathBuf>,
     relevant: bool,
-    busy: bool,
     generation: u64,
     rules: Option<RulesUi>,
 }
@@ -97,10 +96,10 @@ impl Reader {
                     .min_w_0()
                     .text_size(px(11.))
                     .truncate()
-                    .child("Board + Manager?")
+                    .child("Enable Agents?")
                     .tooltip(|window, cx| {
                         gpui_component::tooltip::Tooltip::new(
-                            "This looks like a project. Enable Board and Manager?",
+                            "This looks like a project. Enable Projects and Manager?",
                         )
                         .build(window, cx)
                     }),
@@ -111,7 +110,6 @@ impl Reader {
                     .ghost()
                     .small()
                     .label("Enable")
-                    .disabled(self.agents_offer.busy)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.enable_agents_offer(window, cx)),
                     ),
@@ -122,7 +120,6 @@ impl Reader {
                     .ghost()
                     .small()
                     .label("Not now")
-                    .disabled(self.agents_offer.busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar.agents_offer_answered = true;
                         this.save_sidebar(cx);
@@ -367,7 +364,7 @@ impl Reader {
     }
 
     fn enable_agents_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_agents_offer(cx) || self.agents_offer.busy {
+        if !self.show_agents_offer(cx) {
             return;
         }
         reader_features::set_enabled(reader_features::Feature::Agents, true, cx);
@@ -381,41 +378,6 @@ impl Reader {
         }
         self.sidebar.agents_offer_answered = true;
         self.save_sidebar(cx);
-        self.agents_offer.busy = true;
-        let root = self.vault_root.clone();
-        let generation = self.agents_offer.generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let folder = root.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { reader_agents_context::open_local_board(&folder) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.vault_root != root || this.agents_offer.generation != generation {
-                    return;
-                }
-                this.agents_offer.busy = false;
-                match result {
-                    Ok(project)
-                        if reader_features::enabled(reader_features::Feature::Agents, cx) =>
-                    {
-                        this.enter_vault_project(project, window, cx)
-                    }
-                    Ok(_) => reader_toast::transient(
-                        "Board saved locally. Enable Agents in Settings → Features to open it.",
-                        window,
-                        cx,
-                    ),
-                    Err(error) => reader_toast::error(
-                        format!("Could not open the local Board: {error:#}"),
-                        window,
-                        cx,
-                    ),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
         cx.notify();
     }
 }
@@ -540,13 +502,9 @@ mod tests {
                 )),
                 accept
             );
-            if accept {
-                assert!(root.join(".okilum/board.toml").is_file());
-                assert!(
-                    reader.read_with(visual, |reader, _| reader.project_navigation.board_visible)
-                );
-            } else {
-                assert!(!root.join("ops").exists());
+            assert!(!root.join(".okilum").exists());
+            assert!(!root.join("ops").exists());
+            if !accept {
                 assert_eq!(
                     visual.debug_bounds("sidebar-tree-body"),
                     Some(before),

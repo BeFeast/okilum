@@ -96,6 +96,10 @@ fn identity(path: &Path) -> Result<Identity> {
 pub fn account_directory() -> Result<PathBuf> {
     #[cfg(any(test, feature = "test-isolation"))]
     test_isolation::ensure_linked();
+    #[cfg(all(windows, any(test, feature = "test-isolation")))]
+    if let Some(state) = test_isolation::state_directory() {
+        return Ok(state.join("okilum").join("local-writers-v1"));
+    }
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
         .map(|p| PathBuf::from(p).join("Library/Application Support/com.befeast.okilum"));
@@ -158,14 +162,27 @@ fn exclusive(f: &File) -> Result<()> {
     })
 }
 fn read<T: for<'a> Deserialize<'a>>(p: &Path) -> Result<T> {
+    const MAX_RECORD: usize = 64 * 1024;
+    let metadata = fs::symlink_metadata(p)?;
     ensure!(
-        fs::symlink_metadata(p)?.is_file(),
+        metadata.is_file(),
         "Writer authority record is not a regular file"
     );
-    let mut bytes = Vec::new();
-    File::open(p)?.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    // Reserve for the usual full read and EOF check. Metadata only sizes
+    // the buffer; the complete bounded contents still decide every read.
+    let capacity = metadata.len().min(MAX_RECORD as u64) as usize + 1;
+    #[cfg(test)]
+    let capacity = if account_scale_tests::RESERVE_RECORD.with(|reserve| reserve.get()) {
+        capacity
+    } else {
+        0
+    };
+    let mut bytes = Vec::with_capacity(capacity);
+    File::open(p)?
+        .take(MAX_RECORD as u64 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= 64 * 1024,
+        bytes.len() <= MAX_RECORD,
         "Writer authority record is oversized"
     );
     serde_json::from_slice(&bytes).context("Invalid writer authority; explicit recovery required")
@@ -294,12 +311,19 @@ pub struct Token {
 }
 #[derive(Clone, Debug)]
 pub struct Authority {
-    requested: Option<PathBuf>,
+    requested: Option<RequestedTarget>,
     account: PathBuf,
     binding_path: PathBuf,
     directory: PathBuf,
     binding: Binding,
 }
+#[derive(Clone, Debug)]
+struct RequestedTarget {
+    path: PathBuf,
+    canonical: PathBuf,
+    scopes: Vec<Authority>,
+}
+
 /// Durable operational reference for autonomous publishers. Reopening never
 /// registers a root or repairs a missing/replaced authority. Keep outside the
 /// vault and disposable indexes, alongside the consumer's own identity binding.
@@ -394,9 +418,33 @@ impl Authority {
     }
     fn open_in(account: &Path, root: &Path) -> Result<Self> {
         let canonical = root.canonicalize()?;
-        let mut authority = Self::open_canonical(account, canonical)?;
-        authority.requested = Some(std::path::absolute(root)?);
+        let mut authority = Self::open_canonical(account, canonical.clone())?;
+        authority.set_requested(std::path::absolute(root)?, &canonical)?;
         Ok(authority)
+    }
+    fn set_requested(&mut self, path: PathBuf, canonical: &Path) -> Result<()> {
+        let mut scopes = Vec::new();
+        // Promotion changes which scope controls admission. Any registered
+        // child on the destination path still binds its physical folder.
+        for ancestor in canonical
+            .ancestors()
+            .take_while(|path| *path != self.root())
+        {
+            if let Some(scope) = Self::binding_at(&self.account, ancestor)? {
+                // A deleted child folder stays re-creatable through the
+                // controlling scope, as before promotion fenced children.
+                if !scope.root_absent()? {
+                    scope.validate()?;
+                }
+                scopes.push(scope);
+            }
+        }
+        self.requested = Some(RequestedTarget {
+            path,
+            canonical: canonical.to_owned(),
+            scopes,
+        });
+        Ok(())
     }
     fn open_canonical(account: &Path, root: PathBuf) -> Result<Self> {
         ensure!(root.is_dir(), "Writer authority root is not a directory");
@@ -566,8 +614,10 @@ impl Authority {
                     // A removed inactive vault's inode may be reused for an
                     // unrelated new folder. An unfinished hold still fences a
                     // moved physical root even after its old path disappears.
-                    ensure!(a.state()?.phase == Phase::Open,
-                        "Physical vault identity has an unfinished hold at another root; explicit recovery required");
+                    ensure!(
+                        a.state()?.phase == Phase::Open,
+                        "Physical vault identity has an unfinished hold at another root; explicit recovery required"
+                    );
                 }
                 if b.root.starts_with(root) && b.root != root {
                     let child = Self {
@@ -587,8 +637,10 @@ impl Authority {
                     } else {
                         child.validate_binding()?;
                     }
-                    ensure!(child.state()?.phase == Phase::Open,
-                        "Enclosed folder has an unfinished writer hold; release or recover it before opening the enclosing vault");
+                    ensure!(
+                        child.state()?.phase == Phase::Open,
+                        "Enclosed folder has an unfinished writer hold; release or recover it before opening the enclosing vault"
+                    );
                     let writers = file(&child.directory.join("writers.lock"), false)?;
                     writers.try_lock().context("Enclosed folder is publishing; retry opening the enclosing vault after it finishes")?;
                     enclosed.push(Enclosed {
@@ -601,24 +653,38 @@ impl Authority {
         }
         Ok(Scan::Enclosed(enclosed))
     }
+    /// Nothing is at the bound path. Any other lookup failure stays an error.
+    fn root_absent(&self) -> Result<bool> {
+        match fs::symlink_metadata(self.root()) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn binding_at(account: &Path, root: &Path) -> Result<Option<Self>> {
+        let stem = key(root);
+        let binding_path = account.join(format!("{stem}.json"));
+        if !binding_path.try_exists()? {
+            return Ok(None);
+        }
+        let binding: Binding = read(&binding_path)?;
+        ensure!(
+            binding.root == root,
+            "Writer authority root binding mismatch"
+        );
+        Ok(Some(Self {
+            requested: None,
+            directory: account.join(stem),
+            account: account.to_owned(),
+            binding_path,
+            binding,
+        }))
+    }
     fn existing(account: &Path, root: &Path) -> Result<Option<Self>> {
         for ancestor in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let binding_path = account.join(format!("{}.json", key(ancestor)));
-            if binding_path.try_exists()? {
-                let binding: Binding = read(&binding_path)?;
-                ensure!(
-                    binding.root == ancestor,
-                    "Writer authority root binding mismatch"
-                );
-                let a = Self {
-                    requested: None,
-                    directory: account.join(key(ancestor)),
-                    account: account.to_owned(),
-                    binding_path,
-                    binding,
-                };
-                a.validate()?;
-                return Ok(Some(a));
+            if let Some(authority) = Self::binding_at(account, ancestor)? {
+                authority.validate()?;
+                return Ok(Some(authority));
             }
         }
         Ok(None)
@@ -648,6 +714,12 @@ impl Authority {
         Self::rebind_in(&account_directory()?, root)
     }
     fn rebind_in(account: &Path, root: &Path) -> Result<Self> {
+        Self::rebind_checked(account, root, None)
+    }
+    /// With `created`, re-register only the folder whose identity the create
+    /// step read from its own handle; any other folder at the path (a
+    /// replacement made after the create) is refused as [`RootReplaced`].
+    fn rebind_checked(account: &Path, root: &Path, created: Option<&Identity>) -> Result<Self> {
         // Check before open_in: a symlinked path must not even register its target.
         plain_folder(root)?;
         let bound = match Self::open_in(account, root) {
@@ -693,17 +765,29 @@ impl Authority {
         writers
             .try_lock()
             .context("A writer still uses the replaced vault folder; retry after it finishes")?;
-        // Never mint a second authority for one physical folder, as open_in.
+        // Never bind a second authority to one physical folder. Carry the
+        // checked identity through publication, even if the path changes.
         let ancestors = bound
             .ancestors()
             .map(identity)
             .collect::<Result<Vec<_>>>()?;
+        if created.is_some_and(|created| *created != ancestors[0]) {
+            return Err(RootReplaced { root: bound }.into());
+        }
         for entry in fs::read_dir(&old.account)? {
             let p = entry?.path();
             if p == old.binding_path || p.extension().is_none_or(|e| e != "json") {
                 continue;
             }
             let b: Binding = read(&p)?;
+            // An already promoted parent can control the child's writers.
+            // An alias of the replacement folder itself still blocks Retry.
+            if bound.starts_with(&b.root)
+                && !physical_candidate(&ancestors[..1], &b.root_identity)
+                && identity(&b.root).is_ok_and(|current| current == b.root_identity)
+            {
+                continue;
+            }
             if physical_candidate(&ancestors, &b.root_identity) {
                 ensure!(
                     !identity(&b.root)
@@ -717,13 +801,26 @@ impl Authority {
                     binding_path: p,
                     binding: b,
                 };
-                ensure!(other.state()?.phase == Phase::Open,
-                    "Physical vault identity has an unfinished hold at another root; explicit recovery required");
+                ensure!(
+                    other.state()?.phase == Phase::Open,
+                    "Physical vault identity has an unfinished hold at another root; explicit recovery required"
+                );
             }
+        }
+        #[cfg(test)]
+        REBIND_BEFORE_PUBLISH.with(|hook| {
+            if let Some(hook) = hook.take() {
+                hook(&bound);
+            }
+        });
+        if !bound.canonicalize().is_ok_and(|path| path == bound)
+            || !identity(&bound).is_ok_and(|current| current == ancestors[0])
+        {
+            return Err(RootReplaced { root: bound }.into());
         }
         let binding = Binding {
             schema: BINDING_SCHEMA,
-            root_identity: identity(&bound)?,
+            root_identity: ancestors.into_iter().next().context("Missing bound root")?,
             directory: identity(&old.directory)?,
             admission: identity(&old.directory.join("admission.lock"))?,
             writers: identity(&old.directory.join("writers.lock"))?,
@@ -854,10 +951,6 @@ impl Authority {
         Ok(s)
     }
     pub fn admit(&self) -> Result<WriterLease> {
-        let target = WriteTarget::check(
-            self.requested.as_deref().unwrap_or_else(|| self.root()),
-            self.root(),
-        )?;
         if let Some(lease) = ACTIVE.with(|a| {
             a.borrow()
                 .iter()
@@ -869,15 +962,22 @@ impl Authority {
                 .cloned()
         }) {
             lease.validate()?;
+            let target = WriteTarget::check(self, &lease.0.authority, lease.1)?;
             return Ok(WriterLease(lease.0, Some(target)));
         }
         let (authority, _l) = self.locked()?;
         let s = authority.state()?;
-        ensure!(s.phase == Phase::Open, "Canonical publication deferred by local writer hold {:?} (operation {:?}); draft and recovery must be retained", s.phase, s.operation_id);
+        ensure!(
+            s.phase == Phase::Open,
+            "Canonical publication deferred by local writer hold {:?} (operation {:?}); draft and recovery must be retained",
+            s.phase,
+            s.operation_id
+        );
         let writers = file(&authority.directory.join("writers.lock"), false)?;
         writers
             .try_lock_shared()
             .context("Local writer drain is active; retain draft and retry")?;
+        let target = WriteTarget::check(self, &authority, None)?;
 
         Ok(WriterLease(
             Arc::new(LeaseInner {
@@ -1028,14 +1128,58 @@ pub struct WriterLease(Arc<LeaseInner>, Option<Arc<WriteTarget>>);
 struct WriteTarget {
     path: PathBuf,
     canonical: PathBuf,
+    scopes: Vec<(Authority, File)>,
+    /// Registered child scopes whose folder was absent at admission. This
+    /// operation may create them; see `create_folders_in_operation`.
+    absent: Vec<Authority>,
+    inherited: Option<Arc<WriteTarget>>,
 }
 
 impl WriteTarget {
-    fn check(path: &Path, authority: &Path) -> Result<Arc<Self>> {
-        let canonical = Self::checked_path(path, authority)?;
+    fn check(
+        requested: &Authority,
+        authority: &Authority,
+        inherited: Option<Arc<Self>>,
+    ) -> Result<Arc<Self>> {
+        let (path, nested) = requested
+            .requested
+            .as_ref()
+            .map_or((requested.root(), &[][..]), |target| {
+                (target.path.as_path(), target.scopes.as_slice())
+            });
+        let canonical = Self::checked_path(path, requested.root())?;
+        ensure!(
+            requested
+                .requested
+                .as_ref()
+                .is_none_or(|target| target.canonical == canonical),
+            "The writer destination changed; reopen it before writing"
+        );
+        let mut scopes = Vec::new();
+        let mut absent = Vec::new();
+        for scope in std::iter::once(requested).chain(nested) {
+            if scope.binding == authority.binding {
+                continue;
+            }
+            if scope.root_absent()? {
+                absent.push(scope.clone());
+                continue;
+            }
+            // The enclosing writer lock controls a drain, while each child's
+            // lock prevents Retry from rebinding it during publication.
+            let guard = file(&scope.directory.join("writers.lock"), false)?;
+            guard
+                .try_lock_shared()
+                .context("Child writer scope is busy; retain draft and retry")?;
+            scope.validate()?;
+            scopes.push((scope.clone(), guard));
+        }
         Ok(Arc::new(Self {
             path: path.to_owned(),
             canonical,
+            scopes,
+            absent,
+            inherited,
         }))
     }
 
@@ -1057,6 +1201,12 @@ impl WriteTarget {
             Self::checked_path(&self.path, authority)? == self.canonical,
             "The writer destination changed; reopen it before writing"
         );
+        for (scope, _) in &self.scopes {
+            scope.validate()?;
+        }
+        if let Some(inherited) = &self.inherited {
+            inherited.validate(authority)?;
+        }
         Ok(())
     }
 }
@@ -1127,6 +1277,164 @@ impl WriterLease {
             _thread: std::marker::PhantomData,
         }
     }
+}
+/// Identity of a folder read from an open handle of that folder, so it names
+/// the folder object itself rather than whatever is at its path later.
+#[derive(Clone, Debug)]
+pub struct FolderIdentity(Identity);
+impl FolderIdentity {
+    /// Read from `folder`, a handle opened on the folder without following
+    /// links (Unix: `O_DIRECTORY | O_NOFOLLOW`; Windows: backup semantics and
+    /// open-reparse-point).
+    pub fn from_file(folder: &File) -> Result<Self> {
+        identity_from_file(folder).map(Self)
+    }
+}
+fn identity_from_file(file: &File) -> Result<Identity> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        filesystem_identity::from_file(file)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Identity(
+            meta.dev(),
+            meta.ino(),
+            meta.created()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|time| u64::try_from(time.as_nanos()).ok()),
+        ))
+    }
+}
+fn open_folder(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Folders that a create step itself made, each with the identity read from
+/// a handle of the folder that create made. Record a folder only after a
+/// non-recursive create returned success; a folder found already present is
+/// never recorded. The identity, not the path, decides re-registration: a
+/// folder put at the same path after the create is not the one recorded.
+#[derive(Default)]
+pub struct CreatedFolders(Vec<(PathBuf, Identity)>);
+impl CreatedFolders {
+    /// Record `path` as made by this create step, with `identity` read from
+    /// a handle of that folder. Call it only after the create of that exact
+    /// folder succeeded.
+    pub fn record(&mut self, path: &Path, identity: FolderIdentity) {
+        self.0.push((path.to_owned(), identity.0));
+    }
+    /// Create one missing level with `fs::create_dir` and record it when that
+    /// call succeeded. Returns false when the folder already existed. The
+    /// identity is read right after the create; when it cannot be read the
+    /// folder is not recorded, so it is never re-registered automatically.
+    pub fn create_dir(&mut self, path: &Path) -> std::io::Result<bool> {
+        match fs::create_dir(path) {
+            Ok(()) => {
+                if let Ok(identity) = open_folder(path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|folder| FolderIdentity::from_file(&folder))
+                {
+                    self.record(path, identity);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    /// Create every missing level of `path`, one non-recursive create each.
+    pub fn create_dir_all(&mut self, path: &Path) -> std::io::Result<()> {
+        let missing: Vec<&Path> = path
+            .ancestors()
+            .take_while(|level| !level.as_os_str().is_empty() && !level.is_dir())
+            .collect();
+        for level in missing.into_iter().rev() {
+            if !self.create_dir(level)? && !level.is_dir() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        Ok(())
+    }
+    /// The identity this step recorded for the folder at `root`, if it made one.
+    fn made(&self, root: &Path) -> Option<&Identity> {
+        self.0.iter().find_map(|(path, identity)| {
+            let same = path == root
+                || match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) => parent
+                        .canonicalize()
+                        .is_ok_and(|parent| parent.join(name) == root),
+                    _ => false,
+                };
+            same.then_some(identity)
+        })
+    }
+}
+
+/// Run `create` for the entered operation and re-register each deleted
+/// registered child folder that `create` itself made, as the user's Retry
+/// would, so a folder the app made is not reported as replaced.
+///
+/// The decision follows the result of the app's own create call: `create`
+/// records each folder whose non-recursive create succeeded in
+/// [`CreatedFolders`] with the identity read from that folder's own handle,
+/// and only a scope that an entered lease on this thread admitted as absent,
+/// whose folder was recorded and is still at its path, is re-registered. A
+/// folder that replaced the created one at the same path, even before the
+/// first identity read here, keeps the old record and asks for Retry. A folder
+/// that already existed when the create ran (`AlreadyExists`), including one
+/// another program made between an earlier check and the create, keeps its old
+/// record and the next request reports `RootReplaced`. Retry's checks still
+/// apply; when one refuses, the record stays unchanged and Retry stays
+/// available. The result of `create` is returned unchanged.
+pub fn create_folders_in_operation<T>(
+    create: impl FnOnce(&mut CreatedFolders) -> Result<T>,
+) -> Result<T> {
+    let absent: Vec<Authority> = ACTIVE.with(|active| {
+        let mut absent = Vec::<Authority>::new();
+        for lease in active.borrow().iter() {
+            for scope in lease.1.iter().flat_map(|target| &target.absent) {
+                if !absent
+                    .iter()
+                    .any(|seen| seen.binding_path == scope.binding_path)
+                {
+                    absent.push(scope.clone());
+                }
+            }
+        }
+        absent
+    });
+    let mut made = CreatedFolders::default();
+    let created = create(&mut made)?;
+    for scope in absent {
+        let Some(created) = made.made(scope.root()) else {
+            continue;
+        };
+        if let Err(error) = Authority::rebind_checked(&scope.account, scope.root(), Some(created)) {
+            eprintln!(
+                "okilum: re-created folder keeps its earlier writer record; Retry required: {error:#}"
+            );
+        }
+    }
+    Ok(created)
 }
 pub fn operation(root: &Path) -> Result<OperationGuard> {
     Authority::for_root(root)?.operation()
@@ -1505,9 +1813,16 @@ impl std::fmt::Debug for WriterLease {
 /// Keep the admission alive through a delayed publication/rollback even when its
 /// destination folder has not been created yet.
 pub fn admit_directory(directory: &Path) -> Result<WriterLease> {
+    admit_directory_in(&account_directory()?, directory)
+}
+fn admit_directory_in(account: &Path, directory: &Path) -> Result<WriterLease> {
     let directory = std::path::absolute(directory)?;
-    let mut authority = Authority::for_root(existing_directory(&directory)?)?;
-    authority.requested = Some(directory);
+    let existing = existing_directory(&directory)?;
+    let mut authority = Authority::open_in(account, existing)?;
+    let canonical = existing
+        .canonicalize()?
+        .join(directory.strip_prefix(existing)?);
+    authority.set_requested(directory, &canonical)?;
     authority.admit()
 }
 
@@ -1677,5 +1992,327 @@ mod root_rebind_tests {
         assert_eq!(registered(), before, "a symlinked path registers nothing");
         assert_eq!(fs::read(&a.binding_path).unwrap(), binding);
         assert!(a.admit().is_err());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REBIND_BEFORE_PUBLISH: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod promoted_scope_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, Authority) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("note.md"), "same base").unwrap();
+        let quick = Authority::open_in(&temp.path().join("account"), &child).unwrap();
+        (temp, root, quick)
+    }
+
+    fn replace(quick: &Authority) {
+        fs::rename(quick.root(), quick.root().with_extension("away")).unwrap();
+        fs::create_dir(quick.root()).unwrap();
+        fs::write(quick.root().join("note.md"), "same base").unwrap();
+    }
+
+    #[test]
+    fn existing_parent_cannot_open_replaced_child_for_same_base_save() {
+        let (_temp, root, quick) = fixture();
+        fs::rename(quick.root(), quick.root().with_extension("away")).unwrap();
+        let parent = Authority::open_in(&quick.account, &root).unwrap();
+        fs::create_dir(quick.root()).unwrap();
+        let note = quick.root().join("note.md");
+        fs::write(&note, "same base").unwrap();
+        let result = Authority::open_in(&quick.account, quick.root()).and_then(|authority| {
+            assert_eq!(authority.root(), parent.root());
+            let _operation = authority.operation()?;
+            if fs::read_to_string(&note)? == "same base" {
+                fs::write(&note, "recovered draft")?;
+            }
+            Ok(())
+        });
+        assert_eq!(fs::read_to_string(&note).unwrap(), "same base");
+        assert_eq!(
+            replaced_root(&result.unwrap_err()).as_deref(),
+            Some(quick.root())
+        );
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        Authority::open_in(&quick.account, quick.root())
+            .unwrap()
+            .operation()
+            .unwrap();
+    }
+
+    #[test]
+    fn delayed_promoted_child_and_inherited_leases_keep_the_child_fence() {
+        let (_temp, root, quick) = fixture();
+        let parent = Authority::open_in(&quick.account, &root).unwrap();
+        let reopened = Authority::open_in(&quick.account, quick.root()).unwrap();
+        let delay = quick.admit().unwrap();
+        let reopened_delay = reopened.admit().unwrap();
+        let inherited = {
+            let _operation = parent.operation().unwrap();
+            quick.admit().unwrap()
+        };
+        let inherited_parent = {
+            let _operation = inherited.enter().unwrap();
+            parent.admit().unwrap()
+        };
+        for lease in [&delay, &reopened_delay, &inherited, &inherited_parent] {
+            lease.enter().unwrap();
+        }
+        replace(&quick);
+        for lease in [&delay, &reopened_delay, &inherited, &inherited_parent] {
+            assert!(
+                lease.enter().is_err(),
+                "lease entered a replaced child scope"
+            );
+        }
+        assert!(Authority::rebind_in(&quick.account, quick.root()).is_err());
+        drop((delay, reopened_delay, inherited, inherited_parent));
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        assert!(quick.admit().is_err(), "stale handle entered after Retry");
+        assert!(
+            reopened.admit().is_err(),
+            "stale resolved handle entered after Retry"
+        );
+        parent.operation().unwrap();
+    }
+    #[test]
+    fn retry_cannot_publish_a_folder_swapped_after_the_identity_check() {
+        let (_temp, _root, quick) = fixture();
+        replace(&quick);
+        REBIND_BEFORE_PUBLISH.with(|hook| {
+            hook.set(Some(|root| {
+                fs::rename(root, root.with_extension("approved")).unwrap();
+                fs::create_dir(root).unwrap();
+            }));
+        });
+        let error = Authority::rebind_in(&quick.account, quick.root()).unwrap_err();
+        assert_eq!(replaced_root(&error).as_deref(), Some(quick.root()));
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert!(Authority::open_in(&quick.account, quick.root()).is_err());
+        Authority::rebind_in(&quick.account, quick.root())
+            .unwrap()
+            .operation()
+            .unwrap();
+    }
+
+    #[test]
+    fn deleted_promoted_child_is_recreated_through_its_parent() {
+        let (temp, root, quick) = fixture();
+        let parent = Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        // New note in the folder, recycle-bin restore into it, and a delayed
+        // paste all admit the deleted folder's path before creating it.
+        let delayed = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = admit_directory_in(&quick.account, &quick.root().join("new"))
+                .unwrap()
+                .enter()
+                .unwrap();
+            create_folders_in_operation(|made| Ok(made.create_dir_all(&quick.root().join("new"))?))
+                .unwrap();
+            fs::write(quick.root().join("new/note.md"), "created").unwrap();
+        }
+        delayed.enter().unwrap();
+        drop(delayed);
+        // The folder the app made is the child's folder now, not a replacement.
+        let reopened = Authority::open_in(&quick.account, quick.root()).unwrap();
+        assert_eq!(reopened.root(), parent.root());
+        reopened.operation().unwrap();
+        admit_directory_in(&quick.account, &quick.root().join("new"))
+            .unwrap()
+            .enter()
+            .unwrap();
+        assert!(quick.admit().is_err(), "deleted folder's handle entered");
+        // The re-created child keeps its own fence against a later swap.
+        replace(&quick);
+        assert_eq!(
+            replaced_root(&Authority::open_in(&quick.account, quick.root()).unwrap_err())
+                .as_deref(),
+            Some(quick.root())
+        );
+    }
+
+    #[test]
+    fn deleted_child_replaced_outside_the_app_still_requires_retry() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        // Admitting without creating the folder re-establishes nothing.
+        drop(admit_directory_in(&quick.account, quick.root()).unwrap());
+        fs::create_dir(quick.root()).unwrap();
+        fs::write(quick.root().join("note.md"), "same base").unwrap();
+        let error = admit_directory_in(&quick.account, quick.root()).unwrap_err();
+        assert_eq!(replaced_root(&error).as_deref(), Some(quick.root()));
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    fn assert_replaced(quick: &Authority) {
+        let error = admit_directory_in(&quick.account, quick.root()).unwrap_err();
+        assert_eq!(replaced_root(&error).as_deref(), Some(quick.root()));
+    }
+
+    #[test]
+    fn lease_dropped_without_enter_does_not_adopt_an_outside_folder() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        // Another program puts a folder at the deleted child's path while the
+        // admitted operation still waits; the operation never writes.
+        fs::create_dir(quick.root()).unwrap();
+        fs::write(quick.root().join("note.md"), "same base").unwrap();
+        drop(lease);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    #[test]
+    fn entered_operation_does_not_adopt_a_folder_it_did_not_create() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            // The folder reappears outside the app before the create step,
+            // which then finds it already present.
+            fs::create_dir(quick.root()).unwrap();
+            create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
+        }
+        drop(lease);
+        assert_replaced(&quick);
+    }
+
+    #[test]
+    fn folder_made_between_the_check_and_the_create_is_not_adopted() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|made| {
+                // The folder is still absent when the create step starts;
+                // another program makes it just before the app's own create,
+                // which then finds it present. The note is still created.
+                assert!(quick.root_absent().unwrap());
+                fs::create_dir(quick.root()).unwrap();
+                assert!(!made.create_dir(quick.root())?);
+                fs::write(quick.root().join("note.md"), "created")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(lease);
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    #[test]
+    fn folder_replaced_after_the_create_is_not_adopted() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|made| {
+                // The app's own create succeeds. Sync then replaces that
+                // folder at the same path before the re-register step reads
+                // anything; the create handles are already closed.
+                assert!(made.create_dir(quick.root())?);
+                fs::rename(quick.root(), temp.path().join("created-child"))?;
+                fs::create_dir(quick.root())?;
+                fs::write(quick.root().join("note.md"), "same base")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        drop(lease);
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+        admit_directory_in(&quick.account, quick.root())
+            .unwrap()
+            .enter()
+            .unwrap();
+    }
+
+    #[test]
+    fn create_step_without_an_entered_operation_adopts_nothing() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
+        drop(lease);
+        assert_replaced(&quick);
+    }
+
+    #[test]
+    fn refused_adoption_leaves_the_record_for_retry() {
+        let (temp, root, quick) = fixture();
+        Authority::open_in(&quick.account, &root).unwrap();
+        fs::rename(quick.root(), temp.path().join("deleted-child")).unwrap();
+        let lease = admit_directory_in(&quick.account, quick.root()).unwrap();
+        // A second admitted lease on the child's writers makes Retry refuse.
+        let busy = file(&quick.directory.join("writers.lock"), false).unwrap();
+        busy.try_lock_shared().unwrap();
+        {
+            let _operation = lease.enter().unwrap();
+            create_folders_in_operation(|made| Ok(made.create_dir_all(quick.root())?)).unwrap();
+        }
+        drop((lease, busy));
+        assert_eq!(read::<Binding>(&quick.binding_path).unwrap(), quick.binding);
+        assert_replaced(&quick);
+        Authority::rebind_in(&quick.account, quick.root()).unwrap();
+    }
+
+    #[test]
+    fn registration_preserves_an_absent_scopes_schema_two_durable_reference() {
+        let (_temp, root, quick) = fixture();
+        // Schema-2 clients can issue this reference without recognizing any
+        // newer eligibility marker, even after another client promotes the root.
+        let reference = DurableBinding {
+            account: quick.account.clone(),
+            binding: quick.binding.clone(),
+        };
+        fs::write(
+            quick.directory.join("retirable"),
+            serde_json::to_vec(&serde_json::json!({ "parent": identity(&root).unwrap() })).unwrap(),
+        )
+        .unwrap();
+        replace(&quick);
+        fs::remove_dir_all(quick.root()).unwrap();
+        let unrelated = root.with_extension("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        Authority::open_in(&quick.account, &unrelated).unwrap();
+        reference.admit_without_root().unwrap();
+        fs::create_dir(quick.root()).unwrap();
+        assert!(
+            replaced_root(&Authority::open_in(&quick.account, quick.root()).unwrap_err()).is_some()
+        );
     }
 }

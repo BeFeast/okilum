@@ -361,7 +361,12 @@ impl VaultWatcher {
             if matches!(ev.kind, EventKind::Access(_)) {
                 continue;
             }
-            let removing = matches!(ev.kind, EventKind::Remove(_));
+            // A typed removal (including a polling diff) can describe the
+            // retired spelling of a case-only rename. An untyped Windows
+            // removal can also be a notification for a replaced file.
+            let removing = matches!(ev.kind, EventKind::Remove(_))
+                && !(cfg!(windows)
+                    && matches!(ev.kind, EventKind::Remove(notify::event::RemoveKind::Any)));
             for p in &ev.paths {
                 let Some(relative) = p.strip_prefix(&self.root).ok() else {
                     continue;
@@ -412,6 +417,8 @@ impl VaultWatcher {
                     || relative.extension().is_some_and(|ext| ext == "jsonl")
                     || crate::vault::note_path(relative) == crate::now_feed::SNAPSHOT_PATH
                     || crate::vault::note_path(relative) == crate::now_feed::PEOPLE_PATH
+                    || crate::vault::note_path(relative) == crate::ai_digest::INDEX_PATH
+                    || crate::vault::note_path(relative) == crate::ideas_ranked::SNAPSHOT_PATH
                 {
                     let parent = relative.parent().unwrap_or(Path::new(""));
                     self.pending
@@ -420,6 +427,8 @@ impl VaultWatcher {
                     let noted = crate::vault::note_path(relative);
                     if noted == crate::now_feed::SNAPSHOT_PATH
                         || noted == crate::now_feed::PEOPLE_PATH
+                        || noted == crate::ai_digest::INDEX_PATH
+                        || noted == crate::ideas_ranked::SNAPSHOT_PATH
                     {
                         self.pending.directories.insert(noted);
                     }
@@ -430,7 +439,16 @@ impl VaultWatcher {
                 // A rename source may already be gone, so its file type cannot
                 // be recovered with stat. Known Markdown endpoints use a source
                 // batch; moved trees report both directory scopes.
-                if p.is_dir()
+                // ReadDirectoryChangesW uses Modify(Any) for directory
+                // attribute updates, including access-time changes from reads.
+                let directory = p.is_dir();
+                if directory
+                    && cfg!(windows)
+                    && matches!(ev.kind, EventKind::Modify(notify::event::ModifyKind::Any))
+                {
+                    continue;
+                }
+                if directory
                     // Windows removes entries without their old type. Once
                     // gone, stat and the extension cannot identify a folder.
                     || matches!(
@@ -475,9 +493,6 @@ impl VaultWatcher {
                     continue;
                 };
                 relevant = true;
-                // Existence on disk is the truth, not the event kind: a
-                // rename delivers Remove for the old name and Create for the
-                // new, and an editor's atomic save can look like either.
                 if removing || !p.is_file() {
                     self.pending.changed.remove(&rel);
                     self.pending.removed.insert(rel);
@@ -674,9 +689,25 @@ mod service_metadata_tests {
                 "fixture must become quiet"
             );
         }
-        // Control: another YAML file in the same folder stays silent.
+        // Windows may also report a parent directory event for the write.
+        // Neither that hint nor the file itself is a language-policy edit.
         std::fs::write(root.join("@Schema/other.yaml"), "x: 1\n").unwrap();
-        assert!(watcher.wait(Duration::from_secs(2)).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Some(changes) = watcher.wait(deadline.saturating_duration_since(Instant::now())) {
+            assert!(
+                !changes.language_policy
+                    && changes.changed.is_empty()
+                    && changes.removed.is_empty(),
+                "{changes:?}"
+            );
+            assert!(
+                changes.directories.iter().all(|path| path == "@Schema"),
+                "{changes:?}"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         // #2847: an `_Schema` copy is an ordinary file, not the policy.
         std::fs::write(root.join("_Schema/language.yaml"), "backlog: [x]\n").unwrap();
         let ordinary = watcher.wait(Duration::from_secs(5));
@@ -691,11 +722,27 @@ mod service_metadata_tests {
             "backlog:\n  - pattern: 'x'\n    good: y\n",
         )
         .unwrap();
-        let changes = watcher
-            .wait(Duration::from_secs(5))
-            .expect("a policy-only write must be delivered");
-        assert!(changes.language_policy, "{changes:?}");
-        assert!(changes.notes_empty() && changes.metadata.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let changes = loop {
+            let changes = watcher
+                .wait(deadline.saturating_duration_since(Instant::now()))
+                .expect("a policy-only write must be delivered");
+            if changes.language_policy {
+                break changes;
+            }
+            assert!(Instant::now() < deadline, "{changes:?}");
+        };
+        assert!(
+            changes.changed.is_empty()
+                && changes.removed.is_empty()
+                && !changes.rescan
+                && changes.metadata.is_empty(),
+            "{changes:?}"
+        );
+        assert!(
+            changes.directories.iter().all(|path| path == "@Schema"),
+            "{changes:?}"
+        );
         assert!(!changes.is_empty());
         assert!(is_language_policy(Path::new("@Schema/language.yaml")));
         assert!(!is_language_policy(Path::new("@Schema")));

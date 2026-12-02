@@ -301,7 +301,8 @@ impl Reader {
         if rel != self.reminder_prefs.note {
             self.reminders_view = false;
         }
-        self.project_navigation.board_visible = false; // Accepted note; all existing save/navigation guards have passed.
+        self.project_navigation.dashboard_visible = false; // Accepted note; all existing save/navigation guards have passed.
+        self.close_t3_dashboard_chat();
         self.pane.current_rel = rel.to_string();
         self.pane.file_preview = if okilum_core::excalidraw::is_drawing(rel) {
             reader_files::FilePreview::load(&self.vault_root, rel)
@@ -382,6 +383,11 @@ impl Reader {
     }
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pdf) = self.pdf_viewer().cloned() {
+            pdf.update(cx, |pdf, cx| pdf.open_find(window, cx));
+            return;
+        }
+
         if self.pane.editing.is_none() || self.pane.file_preview.is_some() {
             if let Some(target) = self.viewer_find_target(cx) {
                 target.focus(window, cx);

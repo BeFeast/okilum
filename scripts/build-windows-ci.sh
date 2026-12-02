@@ -34,6 +34,7 @@ cp "${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/windows-diagnostic/okilum
 python3 scripts/windows/pe.py gui "$output/okilum-sync-supervisor.exe"
 python3 scripts/syncthing/windows_bundle.py stage --payload "$output"
 python3 scripts/third-party-notices.py --stage "$output"
+python3 scripts/pdfium-setup.py win-x64 "$output" "$output/licenses/PDFium"
 cp docs/windows-diagnostic.md "$output/README.md"
 cargo metadata --locked --format-version 1 > "$output/metadata.json"
 python3 - "$output" <<'PY'

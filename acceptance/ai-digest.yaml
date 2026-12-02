@@ -1,0 +1,116 @@
+# AI digest (#3354). The gardener's @views/out/digests.json v2 adds one
+# "AI digest" report row to Now; one click opens the generated read-only
+# digest: this week's items newest first, then earlier weeks by period.
+# Rewriting the index shows a new item without reopening anything.
+note: |
+  # Digest fixture
+
+  The editor shows this note until the feed row is clicked.
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+  now_collapsed: [changes, pins]
+generate:
+  - path: sources/agent-loops.md
+    kind: text
+    text: |
+      # Agent loops talk
+
+      Synthetic source note.
+  - path: sources/eval-harness.md
+    kind: text
+    text: |
+      # Eval harness talk
+
+      Synthetic source note.
+  - path: digests/2026-W48.md
+    kind: text
+    text: |
+      # Week 48 rolling
+
+      Synthetic rolling weekly note.
+  - path: digests/2026-W47.md
+    kind: text
+    text: |
+      # Week 47 final
+
+      Synthetic final weekly note.
+  - path: digests/2026-W46.md
+    kind: text
+    text: |
+      # Week 46 final
+
+      Synthetic final weekly note.
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-29T10:00:00Z",
+        "warnings": [],
+        "groups": [
+          {"id": "urgent", "items": []},
+          {"id": "answer", "items": []},
+          {"id": "hands", "items": []},
+          {"id": "available", "items": []},
+          {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+        ]
+      }
+  - path: "@views/out/digests.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-29T10:00:00Z",
+        "current": {
+          "period": "2026-W48",
+          "path": "digests/2026-W48.md",
+          "items": [
+            {"id": "i1", "at": "2026-11-24T08:00:00Z", "published_at": "2026-11-24T07:00:00Z",
+             "title": "Agent loops talk", "line": "Older summary line.",
+             "source_path": "sources/agent-loops.md", "channel": "Alpha Channel"},
+            {"id": "i2", "at": "2026-11-27T08:00:00Z", "published_at": "2026-11-27T07:00:00Z",
+             "title": "Eval harness talk", "line": "Newer summary line.",
+             "source_path": "sources/eval-harness.md", "channel": "Beta Channel"}
+          ]
+        },
+        "items": [
+          {"id": "w48", "kind": "weekly", "period": "2026-W48", "title": "Rolling week",
+           "path": "digests/2026-W48.md", "status": "rolling", "generated_at": "2026-11-29T10:00:00Z",
+           "sources_count": 2, "practice_updates": 0},
+          {"id": "w46", "kind": "weekly", "period": "2026-W46", "title": "Quiet week",
+           "path": "digests/2026-W46.md", "status": "final", "generated_at": "2026-11-23T03:00:00Z",
+           "sources_count": 3, "practice_updates": 0},
+          {"id": "w47", "kind": "weekly", "period": "2026-W47", "title": "Busy week",
+           "path": "digests/2026-W47.md", "status": "final", "generated_at": "2026-11-23T03:00:00Z",
+           "sources_count": 9, "practice_updates": 1}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [290, 90, 790, 670]
+ready_text: Digest fixture
+steps:
+  - id: feed-row
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: "digest: Rolling week"
+  - id: digest-open
+    click: [80, 268]
+    wait: 1.5
+    text: This week so far
+    text_order: [This week so far, Eval harness talk, Agent loops talk, Earlier weeks, 2026-W47, 2026-W46]
+  - id: digest-live-refresh
+    vault_replace:
+      path: "@views/out/digests.json"
+      before: '{"id": "i1", "at"'
+      after: '{"id": "i3", "at": "2026-11-29T09:00:00Z", "title": "Fresh video today", "line": "Same-day summary.", "source_path": "sources/agent-loops.md", "channel": "Gamma Channel"}, {"id": "i1", "at"'
+    text: Fresh video today
+    text_order: [This week so far, Fresh video today, Eval harness talk, Agent loops talk]
+  - id: archive-week-opens
+    click: [440, 510]
+    wait: 1.5
+    text: Week 47 final

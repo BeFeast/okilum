@@ -476,7 +476,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if okilum_core::now_feed::snapshot_changed(&changes) {
+        self.sync_t3_dashboard_vault(Some(&changes), cx);
+        if okilum_core::now_feed::snapshot_changed(&changes)
+            || self.now_feed.ideas.changed(&changes)
+        {
             self.refresh_now_feed(cx);
         }
         if !changes.metadata.is_empty() && self.shared_session.is_none() {
@@ -495,6 +498,11 @@ impl Reader {
                 .navigation
                 .reconciliation_generation
                 .wrapping_add(1);
+        }
+        // The generated AI digest follows its index, which is not a note (#3354).
+        // After the revocation above, so this refresh is the current one.
+        if self.is_generated_ai_digest() && okilum_core::ai_digest::index_changed(&changes) {
+            self.reconcile_document_source(None, window, cx);
         }
         if self.shared_session.is_some() {
             self.deferred_vault_changes

@@ -517,15 +517,28 @@ fn scan_directory(
             }
         };
         let source = entry.path().join("SKILL.md");
-        if let Err(error) = fs::symlink_metadata(&source) {
-            if error.kind() != std::io::ErrorKind::NotFound
-                && error.kind() != std::io::ErrorKind::NotADirectory
+        match fs::symlink_metadata(&source) {
+            #[cfg(windows)]
+            Ok(meta)
+                if !meta.file_type().is_symlink()
+                    && source
+                        .canonicalize()
+                        .is_ok_and(|actual| actual.file_name() != source.file_name()) =>
             {
-                result
-                    .diagnostics
-                    .push(format!("{}: {error}", source.display()));
+                // Case-insensitive lookup can find a differently spelled filename.
+                continue;
             }
-            continue;
+            Ok(_) => {}
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound
+                    && error.kind() != std::io::ErrorKind::NotADirectory
+                {
+                    result
+                        .diagnostics
+                        .push(format!("{}: {error}", source.display()));
+                }
+                continue;
+            }
         }
         let relative = source
             .strip_prefix(root)
@@ -1053,12 +1066,12 @@ mod tests {
             .iter()
             .map(|s| {
                 (
-                    s.source.to_string_lossy().into_owned(),
+                    crate::vault::note_path(&s.source),
                     s.provider,
                     s.availability.clone(),
                     s.paired
                         .as_ref()
-                        .map(|p| p.source.to_string_lossy().into_owned()),
+                        .map(|p| crate::vault::note_path(&p.source)),
                     s.claude_command.clone(),
                 )
             })

@@ -4,7 +4,7 @@ use super::*;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub id: String,
@@ -19,6 +19,114 @@ pub struct Thread {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    pub activity_run_status: Option<String>,
+    #[serde(default)]
+    pub has_pending_user_input: bool,
+    pub activity_run_started_at: Option<String>,
+    pub latest_run_started_at: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub settled_at: Option<String>,
+    pub settled_override: Option<String>,
+    #[serde(default)]
+    pub settled: bool,
+    pub parent_thread_id: Option<String>,
+    pub lineage: Option<Lineage>,
+    pub model_selection: Option<crate::ModelSelection>,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub pending_background_tasks: Vec<BackgroundTask>,
+    pub pull_requests: Option<Vec<PullRequest>>,
+    pub linked_pull_request: Option<PullRequest>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Lineage {
+    pub parent_thread_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub kind: Option<String>,
+    pub awaited: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequest {
+    pub url: String,
+    pub number: u64,
+    pub source: Option<String>,
+    pub state: Option<String>,
+    pub snapshot: Option<PullRequestSnapshot>,
+    pub watch: Option<PullRequestWatch>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestSnapshot {
+    pub state: Option<String>,
+    pub checks_state: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestWatch {
+    #[serde(default)]
+    pub failed_checks: Vec<String>,
+}
+
+impl PullRequest {
+    pub fn state(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.state.as_deref())
+            .or(self.state.as_deref())
+    }
+
+    pub fn failing(&self) -> bool {
+        match self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.checks_state.as_deref())
+        {
+            Some(state) => state == "failing",
+            None => self
+                .watch
+                .as_ref()
+                .is_some_and(|watch| !watch.failed_checks.is_empty()),
+        }
+    }
+}
+
+impl Thread {
+    pub fn parent(&self) -> Option<&str> {
+        self.lineage
+            .as_ref()
+            .and_then(|lineage| lineage.parent_thread_id.as_deref())
+            .or(self.parent_thread_id.as_deref())
+    }
+
+    pub fn effective_status(&self) -> &str {
+        if let Some(status) = &self.activity_run_status {
+            status
+        } else if self.status != "failed"
+            && self.pending_background_tasks.iter().any(|task| {
+                task.awaited == Some(true)
+                    || matches!(task.kind.as_deref(), Some("subagent" | "background_task"))
+            })
+        {
+            "waiting"
+        } else {
+            &self.status
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled_override.as_deref() == Some("settled")
+            || (self.settled_override.is_none() && (self.settled || self.settled_at.is_some()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -26,9 +134,12 @@ pub enum Update {
     Snapshot(Vec<Thread>),
     /// The server's requested completion marker, distinct from directory data.
     Synchronized,
-    Thread(Thread, bool),
+    Thread(Box<Thread>, bool),
     RemoveThread(String),
     RemoveProject(String),
+    Projects(Vec<crate::Project>),
+    Project(Box<crate::Project>),
+    RepositoryIdentities(Vec<crate::Project>),
     Unchanged,
 }
 
@@ -67,6 +178,7 @@ impl Directory {
                     self.synchronized = true;
                 }
                 Update::Thread(thread, active) => {
+                    let thread = thread.as_ref();
                     if *active && self.visible(thread) {
                         if self.threads.get(&thread.id) != Some(thread) {
                             self.threads.insert(thread.id.clone(), thread.clone());
@@ -85,7 +197,11 @@ impl Directory {
                 // Snapshot application already makes the directory usable.
                 // The wire marker is exposed for completion-sensitive clients
                 // without changing existing UI readiness or causing a redraw.
-                Update::Synchronized | Update::Unchanged => {}
+                Update::Synchronized
+                | Update::Unchanged
+                | Update::Projects(_)
+                | Update::Project(_)
+                | Update::RepositoryIdentities(_) => {}
             }
         }
         changed
@@ -116,6 +232,30 @@ fn thread(value: &Value) -> StreamResult<Thread> {
     }
     Ok(row)
 }
+fn project(value: &Value) -> StreamResult<crate::Project> {
+    let row: crate::Project = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    if row.id.trim().is_empty() || row.workspace_root.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
+fn projects(value: &Value) -> StreamResult<Vec<crate::Project>> {
+    let mut seen = BTreeSet::new();
+    value
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|value| {
+            let row = project(value)?;
+            if !seen.insert(row.id.clone()) {
+                return Err(invalid());
+            }
+            Ok(row)
+        })
+        .collect()
+}
+
 fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, Option<u64>)> {
     let values = value["values"]
         .as_array()
@@ -137,7 +277,9 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                 {
                     return Err(invalid());
                 }
-                updates.push(Update::Unchanged);
+                if let Some(rows) = snapshot.get("projects") {
+                    updates.push(Update::RepositoryIdentities(projects(rows)?));
+                }
                 continue;
             }
             let rows = snapshot["threads"].as_array().ok_or_else(invalid)?;
@@ -151,6 +293,9 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                 threads.push(row);
             }
             updates.push(Update::Snapshot(threads));
+            if let Some(rows) = snapshot.get("projects") {
+                updates.push(Update::Projects(projects(rows)?));
+            }
             cursor = Some(next);
             continue;
         }
@@ -172,14 +317,11 @@ fn decode(value: &Value, mut cursor: Option<u64>) -> StreamResult<(Vec<Update>, 
                     Some("archive") => false,
                     _ => return Err(invalid()),
                 };
-                Update::Thread(thread(&value["thread"])?, active)
+                Update::Thread(Box::new(thread(&value["thread"])?), active)
             }
             Some("thread.removed") => Update::RemoveThread(id(value, "threadId")?),
             Some("project.removed") => Update::RemoveProject(id(value, "projectId")?),
-            Some("project.updated") => {
-                id(&value["project"], "id")?;
-                Update::Unchanged
-            }
+            Some("project.updated") => Update::Project(Box::new(project(&value["project"])?)),
             _ => return Err(invalid()),
         };
         updates.push(update);
@@ -318,6 +460,50 @@ mod tests {
         assert!(
             decode(&json!({"values":[{"kind":"synchronized"}]}), None).is_err(),
             "a completion marker cannot stand in for the initial snapshot"
+        );
+    }
+
+    #[test]
+    fn project_stream_cannot_revive_stale_status_or_rename() {
+        use crate::projects::catalog::Catalog;
+        let project = |id: &str, title: &str| {
+            json!({
+                "id": id, "title": title, "workspaceRoot": "/fixture",
+            })
+        };
+        let mut thread = row("worker", "first");
+        thread["status"] = json!("failed");
+        let batch = json!({"values":[
+            {"kind":"snapshot","snapshot":{"snapshotSequence":12,
+              "projects":[project("first", "Before"), project("other", "Same folder")],
+              "threads":[thread.clone()]}},
+            {"kind":"project.updated","sequence":13,"project":project("first", "Renamed")},
+            {"kind":"thread.removed","sequence":14,"threadId":"worker"},
+            {"kind":"thread.updated","sequence":13,"location":"active","thread":thread.clone()},
+            {"kind":"project.updated","sequence":12,"project":project("first", "Before")}
+        ]});
+        let (updates, cursor) = decode(&batch, None).unwrap();
+        let mut catalog = Catalog::default();
+        assert!(catalog.apply(updates));
+        assert_eq!(catalog.projects["first"].title, "Renamed");
+        assert!(catalog.activity().is_empty());
+        let batch = json!({"values":[
+            {"kind":"thread.updated","sequence":15,"location":"active","thread":thread}
+        ]});
+        let (updates, cursor) = decode(&batch, cursor).unwrap();
+        assert!(catalog.apply(updates));
+        assert_eq!(catalog.activity()["first"].failed, 1);
+        assert_eq!(catalog.activity()["first"].count(), 1);
+        assert!(!catalog.activity().contains_key("other"));
+        let batch = json!({"values":[
+            {"kind":"project.removed","sequence":16,"projectId":"first"}
+        ]});
+        let (updates, _) = decode(&batch, cursor).unwrap();
+        assert!(catalog.apply(updates));
+        assert!(catalog.activity().is_empty());
+        assert_eq!(
+            catalog.projects.keys().collect::<Vec<_>>(),
+            [&"other".to_owned()]
         );
     }
 

@@ -894,6 +894,16 @@ impl Reader {
             self.focus_handle.focus(window, cx);
             return;
         }
+        if self.is_generated_ai_digest() {
+            if self.ui_state.opening_by_default {
+                return;
+            }
+            self.link_notice = Some(
+                "The AI digest is generated from @views/out/digests.json and is read-only.".into(),
+            );
+            cx.notify();
+            return;
+        }
         if (self.pane.current_rel.is_empty() && !plain_file)
             || self
                 .loading

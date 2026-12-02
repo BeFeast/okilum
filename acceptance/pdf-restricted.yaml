@@ -1,0 +1,9 @@
+open: Restricted.pdf
+generate:
+  - {path: Restricted.pdf, kind: pdf, variant: b}
+region: [300, 90, 1020, 580]
+ready_text: Okilum sample page 1
+steps:
+  - id: copy-restriction
+    text: printing, copying
+    text_absent: Unlock

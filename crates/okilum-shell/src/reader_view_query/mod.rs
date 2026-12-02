@@ -81,6 +81,13 @@ impl Reader {
             && self.pane.navigation.view_bindings().is_some()
     }
 
+    /// The read-only AI digest document generated from the gardener's index.
+    pub(super) fn is_generated_ai_digest(&self) -> bool {
+        self.pane.built_in_document
+            && self.pane.file_preview.is_none()
+            && self.pane.current_rel == okilum_core::ai_digest::VIEW_PATH
+    }
+
     pub(super) fn publish_view_query(&mut self, index: Index, cx: &App) {
         let retired = self.view_query_index.replace(index);
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
