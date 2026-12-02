@@ -215,7 +215,7 @@ fn windows_name(build: Option<&str>, release: Option<&str>) -> String {
 
 #[cfg(windows)]
 fn windows_value(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let value = wide(name);
