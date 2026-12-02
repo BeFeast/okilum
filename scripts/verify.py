@@ -641,12 +641,19 @@ def run(args, scenario, output, result):
             raise RuntimeError('Builds require a build slot (CARGO_TARGET_DIR missing)')
         start = time.monotonic()
         command('bash', 'scripts/vendor-setup.sh', cwd=ROOT)
+        build_env = os.environ.copy()
+        if 'build_version' in scenario:
+            version = scenario['build_version']
+            require(app == 'okilum' and type(version) is int and 0 < version < 2**64,
+                    'build_version requires a positive Okilum build number')
+            build_env['OKILUM_BUILD_VERSION'] = str(version)
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)
             args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
         else:
-            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT,
+                    env=build_env)
             result['build_seconds'] = round(time.monotonic() - start, 3)
             if args.measure_incremental:
                 source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'
@@ -656,7 +663,8 @@ def run(args, scenario, output, result):
                     require(original.count(needle) == 1, 'Incremental probe insertion point moved')
                     source.write_bytes(original.replace(needle, needle + b'    std::hint::black_box(());\n'))
                     start = time.monotonic()
-                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT)
+                    command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT,
+                            env=build_env)
                     result['one_line_incremental_seconds'] = round(time.monotonic() - start, 3)
                 finally:
                     source.write_bytes(original)
