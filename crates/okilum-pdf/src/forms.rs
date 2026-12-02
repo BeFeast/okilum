@@ -10,10 +10,11 @@
 //! File writes go exclusively through the S2 safe output writer
 //! ([`crate::output::write_output`]) using create-only [`OutputTarget::NextTo`].
 
-use crate::doc::{inspect_signatures, OpenError, SignatureStatus};
+use crate::doc::OpenError;
 use crate::engine::with_engine;
 use crate::output::{write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput};
 use crate::save::{save_as_copy, FPDF_INCREMENTAL};
+use crate::signatures::{signature_status, SignatureStatus};
 use pdfium_render::prelude::{
     PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FORMFILLINFO, FPDF_FORMHANDLE,
     FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
@@ -1147,7 +1148,7 @@ fn fill_form_with_page_count(
             !values.is_empty(),
             options.flatten,
         )?;
-        let signature_status = inspect_signatures(bytes, password)?;
+        let signature_status = signature_status(bytes, password)?;
         let signed = signature_status != SignatureStatus::Unsigned;
         if signature_status == SignatureStatus::ReadOnlyCertification
             || (signed && options.flatten && !options.allow_invalidate_signatures)
