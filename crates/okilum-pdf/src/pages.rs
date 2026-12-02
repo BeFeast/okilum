@@ -109,7 +109,12 @@ impl<'a> OpControl<'a> {
         self
     }
 
-    fn check(&self) -> Result<(), PageOpError> {
+    /// The cancel flag, for checks that run outside an engine job.
+    pub(crate) fn cancel_flag(&self) -> Option<&'a AtomicBool> {
+        self.cancel
+    }
+
+    pub(crate) fn check(&self) -> Result<(), PageOpError> {
         match self.cancel {
             Some(flag) if flag.load(Ordering::Relaxed) => Err(PageOpError::Cancelled),
             _ => Ok(()),
@@ -229,6 +234,10 @@ pub struct Dropped {
     /// their target page is not in it, or PDFium's import could not remap
     /// them (see `docs/pdf-tool.md`).
     pub internal_links: usize,
+    /// The part of `internal_links` whose target page is in the output but
+    /// whose link PDFium's import could not remap (a target in another
+    /// import chunk, or a link cycle). In-place Replace refuses these.
+    pub unmapped_links: usize,
 }
 
 impl Dropped {
@@ -312,7 +321,7 @@ pub fn verify_pages(document: &PdfDocument, expected: &[ExpectedPage]) -> Result
     check_pages_against(document, None, expected)
 }
 
-fn check_pages_against(
+pub(crate) fn check_pages_against(
     document: &PdfDocument,
     page_ink: Option<&[usize]>,
     expected: &[ExpectedPage],
@@ -632,6 +641,7 @@ fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
                     .into_iter()
                     .any(meta),
                 internal_links: 0,
+                unmapped_links: 0,
             }
         };
         Some((structure, names.oc_properties))
@@ -777,7 +787,10 @@ fn assemble(
     let mut dropped = Dropped::default();
     let mut source_links = 0;
     let mut output_links = 0;
+    // Links whose target page is part of the output (same source part).
+    let mut remappable_links = 0;
     for (source, indices) in parts {
+        let included: HashSet<usize> = indices.iter().copied().collect();
         let source_id = source.document.id();
         let probe_id = source.probe.id();
         let structure = source.structure;
@@ -870,11 +883,17 @@ fn assemble(
             let (expected, kept) = imported;
             progress.advance(expected.len());
             source_links += expected.iter().map(|(_, links)| links.len()).sum::<usize>();
+            remappable_links += expected
+                .iter()
+                .flat_map(|(_, links)| links.iter().flatten())
+                .filter(|target| included.contains(target))
+                .count();
             output_links += kept;
             pages.extend(expected.into_iter().map(|(page, _)| page));
         }
     }
     dropped.internal_links = source_links.saturating_sub(output_links);
+    dropped.unmapped_links = remappable_links.saturating_sub(output_links);
     progress.check()?;
     let bytes = with_engine(move |engine| {
         let handle = engine.document_handle(target_id)?;
@@ -922,6 +941,17 @@ fn links_first(targets: &[Vec<usize>]) -> Vec<usize> {
 /// A BGRA render of page `index`, `width` pixels wide, with `turns` extra
 /// clockwise quarter turns and annotations drawn (as `PdfDocument::render`).
 fn render_page(engine: &Engine, id: u64, index: usize, turns: u16, width: u32) -> Option<Vec<u8>> {
+    render_page_sized(engine, id, index, turns, width).map(|(_, _, bgra)| bgra)
+}
+
+/// [`render_page`] with the bitmap width and height.
+pub(crate) fn render_page_sized(
+    engine: &Engine,
+    id: u64,
+    index: usize,
+    turns: u16,
+    width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
     engine
         .page(id, index, |page, api, _| unsafe {
             let (w, h) = (api.FPDF_GetPageWidthF(page), api.FPDF_GetPageHeightF(page));
@@ -960,7 +990,7 @@ fn render_page(engine: &Engine, id: u64, index: usize, turns: u16, width: u32) -
                 1,
             );
             api.FPDFBitmap_Destroy(bitmap);
-            Some(bgra)
+            Some((w, h, bgra))
         })
         .flatten()
 }
