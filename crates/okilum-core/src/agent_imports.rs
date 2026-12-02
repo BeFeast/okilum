@@ -929,14 +929,19 @@ impl<S: Source> State<'_, S> {
 mod tests {
     use super::*;
     use std::{cell::RefCell, collections::BTreeMap};
+    #[cfg(windows)]
+    const ROOT: &str = "C:/vault";
+    #[cfg(not(windows))]
+    const ROOT: &str = "/vault";
+
     struct Mock {
         files: BTreeMap<PathBuf, String>,
         reads: RefCell<Vec<PathBuf>>,
     }
     impl Source for Mock {
         fn canonicalize(&self, path: &Path) -> Result<PathBuf, Failure> {
-            if path == Path::new("/vault/escape") {
-                return Ok("/outside/secret".into());
+            if path == Path::new(ROOT).join("escape") {
+                return Ok(Path::new(ROOT).with_file_name("outside").join("secret"));
             }
             normalize(path)
         }
@@ -985,13 +990,13 @@ mod tests {
         );
         // Expansion never reads an ignored target.
         let store = Mock {
-            files: [("/vault/@AgentContract.md".into(), "rules".into())].into(),
+            files: [(Path::new(ROOT).join("@AgentContract.md"), "rules".into())].into(),
             reads: RefCell::new(vec![]),
         };
         let nodes = expand(
             &store,
-            Path::new("/vault"),
-            Path::new("/vault/AGENTS.md"),
+            Path::new(ROOT),
+            &Path::new(ROOT).join("AGENTS.md"),
             "@@AgentContract.md\n",
             Limits::default(),
         )
@@ -1057,33 +1062,36 @@ mod tests {
     #[test]
     fn nested_context_cycle_and_escape_never_read_outside() {
         let store = Mock {
-            files: [("/vault/sub/a", "@../root\n"), ("/vault/root", "@sub/a\n")]
-                .into_iter()
-                .map(|(p, t)| (p.into(), t.into()))
-                .collect(),
+            files: [
+                (Path::new(ROOT).join("sub/a"), "@../root\n"),
+                (Path::new(ROOT).join("root"), "@sub/a\n"),
+            ]
+            .into_iter()
+            .map(|(p, t)| (p, t.into()))
+            .collect(),
             reads: RefCell::new(vec![]),
         };
         let nodes = expand(
             &store,
-            Path::new("/vault"),
-            Path::new("/vault/root"),
+            Path::new(ROOT),
+            &Path::new(ROOT).join("root"),
             "@sub/a\n@escape\n@../secret",
             Limits::default(),
         )
         .unwrap();
         let a = nodes[0].result.as_ref().unwrap();
-        assert_eq!(a.path, Path::new("/vault/sub/a"));
+        assert_eq!(a.path, Path::new(ROOT).join("sub/a"));
         assert_eq!(a.children[0].result, Err(Failure::Cycle));
         assert_eq!(nodes[1].result, Err(Failure::OutsideRoot));
         assert_eq!(nodes[2].result, Err(Failure::OutsideRoot));
-        assert_eq!(*store.reads.borrow(), vec![PathBuf::from("/vault/sub/a")]);
+        assert_eq!(*store.reads.borrow(), vec![Path::new(ROOT).join("sub/a")]);
     }
     #[test]
     fn depth_and_shared_byte_and_import_budgets() {
         let store = Mock {
             files: [
-                ("/vault/a".into(), "@b".into()),
-                ("/vault/b".into(), "ok".into()),
+                (Path::new(ROOT).join("a"), "@b".into()),
+                (Path::new(ROOT).join("b"), "ok".into()),
             ]
             .into(),
             reads: RefCell::new(vec![]),
@@ -1091,8 +1099,8 @@ mod tests {
         let run = |limits| {
             expand(
                 &store,
-                Path::new("/vault"),
-                Path::new("/vault/root"),
+                Path::new(ROOT),
+                &Path::new(ROOT).join("root"),
                 "@a\n@a\n@a",
                 limits,
             )

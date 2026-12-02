@@ -195,9 +195,14 @@ pub fn is_real_directory(path: &Path) -> Result<bool> {
         && real_directory(tag.FileAttributes, tag.ReparseTag))
 }
 pub fn open_regular(path: &Path) -> Result<(File, Information)> {
+    open_regular_with_access(path, false)
+}
+
+fn open_regular_with_access(path: &Path, write: bool) -> Result<(File, Information)> {
     let file = retry(|| {
         OpenOptions::new()
             .read(true)
+            .write(write)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
@@ -441,6 +446,10 @@ impl Directory {
     }
     pub fn open_file(&self, name: &OsStr) -> Result<File> {
         Ok(open_regular(&self.child(name)?)?.0)
+    }
+    /// Open a checked ordinary file with the write access required by FlushFileBuffers.
+    pub fn open_file_for_flush(&self, name: &OsStr) -> Result<File> {
+        Ok(open_regular_with_access(&self.child(name)?, true)?.0)
     }
     pub fn entry_exists(&self, name: &OsStr) -> Result<bool> {
         let child = self.child(name)?;
@@ -699,7 +708,17 @@ impl Directory {
     }
     /// Publishes a complete new file without replacing a concurrent creator.
     pub fn create(&self, name: &OsStr, bytes: &[u8]) -> Result<()> {
-        self.create_preserving(name, bytes, None)
+        self.child(name)?;
+        match self.prepare_create(bytes)?.publish_no_replace(name) {
+            Ok(()) => Ok(()),
+            Err(PublishCreateError::AlreadyExists(_)) => {
+                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                    .context("Publish new file without overwrite")
+            }
+            Err(PublishCreateError::Other(error)) => {
+                Err(error).context("Publish new file without overwrite")
+            }
+        }
     }
     /// First Sync can retain a displaced inode under an ignored recovery name
     /// and publish into the now-absent canonical name with that original DACL

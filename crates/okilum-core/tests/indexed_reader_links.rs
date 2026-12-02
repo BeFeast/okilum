@@ -218,7 +218,7 @@ fn single_file_sibling_verification_keeps_the_original_rendered_url_actionable()
     std::fs::write(root.path().join("note.md"), "# Start").unwrap();
     std::fs::write(root.path().join("sibling.md"), "# Sibling").unwrap();
     let mut vault = Vault::from_note_paths(["note.md".to_owned()]);
-    vault.root = root.path().to_owned();
+    vault.root = okilum_core::vault::canonical_root(root.path()).unwrap();
     vault.single_file = true;
     // Complete within the currently browsed quick scope; sibling is not in
     // that snapshot. Live verification may discover it, rendering may not.
@@ -301,10 +301,11 @@ fn nested_boundary_stops_source_reads_links_projection_and_incremental_updates(
     fs::write(root.join("Unit/Attachment.txt"), "Opaque bytes")?;
     fs::write(root.join("Unit/Events.jsonl"), "{\"event\":\"nested\"}\n")?;
     fs::write(root.join("Events.jsonl"), "{\"event\":\"outer\"}\n")?;
+    let canonical = root.canonicalize()?;
     let (vault, snapshot, _) =
         warm::reconcile_with_reader(&root, None, false, &mut |_, _| Ok(()), &mut |path| {
             assert!(
-                path == root.join("Control.md") || path == root.join("Service/Note.md"),
+                path == canonical.join("Control.md") || path == canonical.join("Service/Note.md"),
                 "unexpected read of {}",
                 path.display()
             );

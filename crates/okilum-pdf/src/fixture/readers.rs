@@ -149,6 +149,14 @@ fn hayro_ink(bytes: &[u8]) -> Result<Vec<usize>, String> {
 /// Opens `bytes` in PDFium, lopdf and hayro. `Err` names the first reader
 /// that failed, a page-count disagreement, or a page without ink.
 pub fn readable_everywhere(bytes: &[u8]) -> Result<Readback, String> {
+    readable_everywhere_with_blank_pages(bytes, &[])
+}
+
+/// Like [`readable_everywhere`], with explicit zero-based pages that must render without ink.
+pub fn readable_everywhere_with_blank_pages(
+    bytes: &[u8],
+    blank_pages: &[usize],
+) -> Result<Readback, String> {
     let pdfium_ink = pdfium_ink(bytes)?;
     let lopdf_pages = lopdf_pages(bytes)?;
     let hayro_ink = hayro_ink(bytes)?;
@@ -159,9 +167,24 @@ pub fn readable_everywhere(bytes: &[u8]) -> Result<Readback, String> {
             hayro_ink.len()
         ));
     }
+    if let Some(index) = blank_pages.iter().find(|&&index| index >= pages) {
+        return Err(format!(
+            "expected blank page {} is missing",
+            index.saturating_add(1)
+        ));
+    }
     for (reader, ink) in [("PDFium", &pdfium_ink), ("hayro", &hayro_ink)] {
-        if let Some(index) = ink.iter().position(|&count| count == 0) {
-            return Err(format!("{reader} renders page {} blank", index + 1));
+        for (index, &count) in ink.iter().enumerate() {
+            match (count == 0, blank_pages.contains(&index)) {
+                (true, false) => return Err(format!("{reader} renders page {} blank", index + 1)),
+                (false, true) => {
+                    return Err(format!(
+                        "{reader} renders ink on expected blank page {}",
+                        index + 1
+                    ))
+                }
+                _ => {}
+            }
         }
     }
     Ok(Readback {
