@@ -12,6 +12,24 @@ pub struct ServerIdentity {
     pub label: String,
 }
 
+/// The peer's label and reachability, as reported by the connected server.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedEnvironment {
+    #[serde(flatten)]
+    pub identity: ServerIdentity,
+    pub status: LinkStatus,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkStatus {
+    Reachable,
+    Unreachable,
+    Expired,
+}
+
 impl ServerIdentity {
     pub fn thread_url(&self, thread_id: &str) -> String {
         // Upstream promptLinkAppPath accepts the threads host. Encode each ID
@@ -86,6 +104,10 @@ pub struct Project {
     pub title: String,
     pub workspace_root: String,
     pub default_model_selection: Option<ModelSelection>,
+    pub archived_at: Option<String>,
+    pub deleted_at: Option<String>,
+    pub pinned_at: Option<String>,
+    pub tracked_folders: Option<Vec<TrackedFolder>>,
     /// The logo T3 found in the workspace, relative to `workspace_root`.
     #[serde(default)]
     pub favicon_path: Option<String>,
@@ -99,10 +121,16 @@ pub struct Project {
     pub repository_identity: Option<RepositoryIdentity>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct TrackedFolder {
+    pub path: String,
+}
+
 /// The part of T3's `repositoryIdentity` Okilum reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryIdentity {
+    pub display_name: Option<String>,
     #[serde(default)]
     pub web_url: Option<String>,
     /// `github`, `forgejo`, `gitea`, `gitlab`, … as T3 names the host.
@@ -197,6 +225,8 @@ pub struct ThreadSummary {
     pub pull_requests: Option<Vec<Value>>,
     #[serde(default)]
     pub settled: bool,
+    pub settled_at: Option<String>,
+    pub created_at: Option<String>,
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub item_count: u64,

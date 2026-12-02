@@ -9,16 +9,21 @@ impl Authority {
         requested: &Path,
         reads: &mut registry_reads::HoldReads,
     ) -> Result<Option<File>> {
-        // Normal admissions must not take the account-wide registration lock.
-        // The outermost existing scope is the one existing() will select.
-        for ancestor in requested.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        // A current parent can already cover a legacy child. That child's
+        // binding still fences its path and must migrate when requested.
+        let mut current = false;
+        for ancestor in requested.ancestors() {
             let path = account.join(format!("{}.json", key(ancestor)));
             if path.try_exists()? {
-                if read::<Binding>(&path)?.schema == BINDING_SCHEMA {
-                    return Ok(None);
+                if read::<Binding>(&path)?.schema != BINDING_SCHEMA {
+                    current = false;
+                    break;
                 }
-                break;
+                current = true;
             }
+        }
+        if current {
+            return Ok(None);
         }
         let registry = file(&account.join("registry.lock"), true)?;
         registry
@@ -28,8 +33,14 @@ impl Authority {
             let Some((path, binding)) = Self::legacy_record(&entry?, reads)? else {
                 continue;
             };
-            let relevant =
-                requested.starts_with(&binding.root) || binding.root.starts_with(requested);
+            // A deleted folder inside the requested one cannot be migrated
+            // yet. It keeps its legacy record and migrates when it returns.
+            let absent_inside = binding.root != requested
+                && binding.root.starts_with(requested)
+                && matches!(fs::symlink_metadata(&binding.root),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+            let relevant = !absent_inside
+                && (requested.starts_with(&binding.root) || binding.root.starts_with(requested));
             let authority = Self {
                 requested: None,
                 directory: account.join(key(&binding.root)),

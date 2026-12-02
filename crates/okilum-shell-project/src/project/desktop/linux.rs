@@ -26,6 +26,29 @@ fn single_t3_window(tree: &Value) -> Option<u64> {
     (windows.len() == 1).then(|| windows[0]).flatten()
 }
 
+/// Whether a desktop entry handles `t3code://` (xdg default). An unreadable
+/// answer counts as registered, so the desktop route stays the default.
+#[cfg(not(test))]
+pub(super) fn protocol_registered() -> bool {
+    let Ok(output) = Command::new("timeout")
+        .args([
+            "1",
+            "xdg-mime",
+            "query",
+            "default",
+            "x-scheme-handler/t3code",
+        ])
+        .output()
+    else {
+        return true;
+    };
+    handler_named(output.status.success(), &output.stdout)
+}
+
+fn handler_named(success: bool, stdout: &[u8]) -> bool {
+    !success || !String::from_utf8_lossy(stdout).trim().is_empty()
+}
+
 /// Best effort: other desktops keep their normal URI-handler activation path.
 /// Both IPC commands have a one-second bound and run off the GPUI thread.
 #[cfg(not(test))]
@@ -58,6 +81,16 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use serde_json::json;
+
+    #[test]
+    fn an_empty_xdg_answer_means_no_t3_handler() {
+        assert!(handler_named(true, b"com.t3tools.T3Code.desktop\n"));
+        assert!(!handler_named(true, b"\n"));
+        assert!(
+            handler_named(false, b""),
+            "an unreadable answer keeps the desktop route"
+        );
+    }
 
     #[test]
     fn focuses_only_one_exact_t3_application_including_floating_windows() {

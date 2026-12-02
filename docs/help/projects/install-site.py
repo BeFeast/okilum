@@ -9,8 +9,7 @@ import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parent
-FILES = ("assets/Manrope.ttf", "assets/OFL.txt", "index.html", "captions.vtt", "assets/projects-tutorial.mp4", "assets/projects-board.png")
-# Same hook text as docs/help/board/install-site.py: one copy step serves every guide.
+FILES = ("assets/Manrope.ttf", "assets/OFL.txt", "index.html")
 HOOK = "\n# Canonical product Help, installed from the Okilum repository.\nif (SRC / 'help').is_dir():\n    shutil.copytree(SRC / 'help', OUT / 'help', dirs_exist_ok=True)\n"
 MARKER = '<nav class="footer-links" aria-label="Footer navigation">'
 LINK = '<a href="/help/projects/">Projects help</a>'
@@ -32,7 +31,7 @@ def install(site):
     if HOOK not in source:
         build.write_text(source + HOOK)
     # Both templates have a footer navigation; install once, preserving every
-    # existing link (including Board help) and all download/release settings.
+    # existing link and all download/release settings.
     for path in templates:
         text = path.read_text()
         if LINK not in text:

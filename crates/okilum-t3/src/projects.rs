@@ -1,5 +1,6 @@
 //! Vault-wide project discovery. Manifests and role registries remain canonical;
 //! discovery never creates a thread or writes to the vault.
+pub mod catalog;
 pub mod create;
 pub mod icon;
 pub mod local_binding;
@@ -25,7 +26,7 @@ pub enum Manager {
     Thread(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
     pub folder: PathBuf,
     pub name: String,

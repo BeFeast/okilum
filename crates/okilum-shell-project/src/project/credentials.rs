@@ -9,6 +9,31 @@ pub struct Store {
     pub test: Option<Arc<std::sync::Mutex<TestStore>>>,
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn verify_native_secret(environment: &Environment) -> Option<Vec<u8>> {
+    let origin = std::env::var("OKILUM_VERIFY_T3_ORIGIN").ok()?;
+    if environment.host() != "127.0.0.1" || environment.origin() != origin {
+        return None;
+    }
+    Some(
+        serde_json::to_vec(&serde_json::json!({
+            "origin": origin, "access_token": "verify-fixture",
+            "expires_at": 4_000_000_000u64, "scope": "orchestration:read orchestration:operate",
+        }))
+        .expect("synthetic credential serializes"),
+    )
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn verify_mcp_token() -> okilum_t3::StoredToken {
+    okilum_t3::StoredToken {
+        access_token: "verify-fixture".into(),
+        expires_at: 4_000_000_000,
+        scope: "orchestration:read".into(),
+        client_id: "fixture".into(),
+    }
+}
+
 impl Store {
     pub fn read(&self, key: &str, cx: &App) -> Task<anyhow::Result<Saved>> {
         #[cfg(any(test, feature = "test-support"))]
@@ -18,6 +43,14 @@ impl Store {
             return Task::ready(Ok(store.entries.get(key).cloned()));
         }
         cx.read_credentials(key)
+    }
+
+    pub(super) fn read_native(&self, env: &Environment, cx: &App) -> Task<anyhow::Result<Saved>> {
+        #[cfg(debug_assertions)]
+        if let Some(secret) = verify_native_secret(env) {
+            return Task::ready(Ok(Some(("verify-fixture".into(), secret))));
+        }
+        self.read(&okilum_t3::stream::NativeToken::credential_key(env), cx)
     }
 
     #[cfg(native_manager)]
@@ -87,12 +120,25 @@ impl Store {
             return Task::ready(Err(anyhow::anyhow!("Agents is disabled")));
         }
         let saved_mcp = if mcp.is_none() {
-            self.read(&env.credential_url(), cx)
+            let fixture = {
+                #[cfg(debug_assertions)]
+                {
+                    verify_native_secret(&env).map(|_| verify_mcp_token().to_secret())
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    None
+                }
+            };
+            match fixture {
+                Some(secret) => Task::ready(Ok(Some(("verify-fixture".into(), secret)))),
+                None => self.read(&env.credential_url(), cx),
+            }
         } else {
             Task::ready(Ok(None))
         };
         let saved_native = if cfg!(native_manager) {
-            self.read(&okilum_t3::stream::NativeToken::credential_key(&env), cx)
+            self.read_native(&env, cx)
         } else {
             Task::ready(Ok(None))
         };

@@ -1646,7 +1646,17 @@ impl FileEditor {
             }
         }
         match committed? {
-            crate::windows_files::Replacement::Conflict => return Ok(Save::Conflict),
+            crate::windows_files::Replacement::Conflict
+            | crate::windows_files::Replacement::ConflictWithBackup { .. }
+            | crate::windows_files::Replacement::ConflictAfterRestore { .. } => {
+                return Ok(Save::Conflict);
+            }
+            crate::windows_files::Replacement::ForeignFileRecovered { recovery } => {
+                anyhow::bail!(
+                    "The save conflicted and restored the displaced note. Another version is at {}",
+                    recovery.display()
+                );
+            }
             crate::windows_files::Replacement::Saved { .. } => {}
         }
         if self.raw_transaction.is_some() {
@@ -2423,6 +2433,39 @@ mod windows_editor_tests {
         assert!(!reopened.has_pending_revision());
     }
     #[test]
+    fn windows_editor_later_rename_keeps_newer_markdown_at_note_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let note = root.join("Note.md");
+        let state = fixture.path().join("drafts");
+        fs::write(&note, "base\r\n").unwrap();
+        let mut editor = FileEditor::open(&note, &state).unwrap();
+        editor.set_text("my draft\r\n".into()).unwrap();
+        okilum_safe_write::windows_files::after_replace_for_test(
+            note.file_name().unwrap(),
+            |note| {
+                let edit = note.with_extension("edit");
+                fs::write(&edit, "newer external revision\r\n").unwrap();
+                fs::rename(edit, note).unwrap();
+            },
+        );
+        let outcome = editor.save();
+        assert_eq!(fs::read(&note).unwrap(), b"newer external revision\r\n");
+        assert_eq!(outcome.unwrap(), Save::Conflict);
+        drop(editor);
+        let recovered = FileEditor::open(&note, &state).unwrap();
+        assert_eq!(recovered.text(), "my draft\r\n");
+        assert!(recovered.dirty());
+        assert!(crate::source_history::list(&state, &root)
+            .unwrap()
+            .versions
+            .iter()
+            .any(|v| v.text == "base\r\n" && v.protected));
+    }
+
+    #[test]
     fn windows_editor_racing_save_keeps_disk_draft_and_prepared_recovery() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("vault");
@@ -2466,90 +2509,9 @@ mod windows_editor_tests {
 }
 
 #[cfg(unix)]
-fn with_cleanup(error: anyhow::Error, cleanup: Result<()>) -> anyhow::Error {
-    match cleanup {
-        Ok(()) => error,
-        Err(cleanup) => error.context(format!("Save cleanup needs attention: {cleanup:#}")),
-    }
-}
-
-#[cfg(unix)]
-fn clean_owned_temp(directory: &File, name: &std::ffi::OsStr, temp: &File) -> Result<()> {
-    use rustix::fs::{statat, unlinkat, AtFlags};
-    let metadata = temp.metadata()?;
-    let current = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(current) => current,
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(
-        crate::unix_publish::same_identity(&current, &metadata),
-        "Temporary save replaced; retained for inspection"
-    );
-    unlinkat(directory, name, AtFlags::empty())?;
-    directory.sync_all()?;
-    Ok(())
-}
-
-#[cfg(unix)]
-/// After a failed compatible save, link the captured original back to an empty
-/// public name. `false`: the name is occupied (perhaps by our own unconfirmed
-/// publication), so nothing is touched. Create-only; never clobbers.
-fn restore_captured_note(
-    directory: &File,
-    captured: &std::ffi::OsStr,
-    note: &std::ffi::OsStr,
-) -> Result<bool> {
-    use rustix::fs::{linkat, statat, unlinkat, AtFlags};
-    match statat(directory, note, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => return Ok(false),
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(error) => return Err(error.into()),
-    }
-    match linkat(directory, captured, directory, note, AtFlags::empty()) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::EXIST) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    }
-    directory.sync_all()?;
-    // The public name now owns the captured inode; drop the private alias so
-    // the note keeps a single link.
-    unlinkat(directory, captured, AtFlags::empty())
-        .context("The original note is back, but its private copy could not be removed")?;
-    directory.sync_all()?;
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn clean_recovery_file(directory: &File, name: &std::ffi::OsStr, expected: &[u8]) -> Result<()> {
-    use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
-    let fd = match openat(
-        directory,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut file = File::from(fd);
-    let metadata = file.metadata()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        metadata.is_file() && bytes == expected,
-        "Recovery file changed; retained for inspection"
-    );
-    let current = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    anyhow::ensure!(
-        crate::unix_publish::same_identity(&current, &metadata),
-        "Recovery file replaced; retained for inspection"
-    );
-    unlinkat(directory, name, AtFlags::empty())?;
-    directory.sync_all()?;
-    Ok(())
-}
+use okilum_safe_write::unix_files::{
+    clean_owned_temp, clean_recovery_file, restore_captured_note, with_cleanup,
+};
 
 #[cfg(all(test, unix))]
 mod network_save_tests {

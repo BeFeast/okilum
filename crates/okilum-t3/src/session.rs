@@ -398,6 +398,22 @@ impl ManagerGateway for SessionGateway {
             .map_err(|error| GatewayError::Unreachable(format!("{error:#}")))
     }
 
+    fn project_stream_client(
+        &self,
+    ) -> crate::stream::StreamResult<Option<crate::stream::NativeClient>> {
+        let Some(Some(token)) = &self.native else {
+            return Ok(None);
+        };
+        Ok(Some(
+            crate::stream::NativeClient::new(
+                self.env.clone(),
+                token.clone(),
+                Duration::from_secs(60),
+            )?
+            .with_access(self.access.clone()),
+        ))
+    }
+
     fn list_projects(&self) -> GatewayResult<Vec<Project>> {
         self.projects()
     }
@@ -605,6 +621,47 @@ impl ManagerGateway for PairedGateway {
             return self.session.server_identity();
         }
         self.mcp.server_identity()
+    }
+
+    fn picker_projects(&self) -> GatewayResult<Vec<Project>> {
+        // Read t3_project_list when an MCP session is available. A native-only
+        // pairing can read the same project service with its own audience.
+        if self
+            .mcp
+            .token_expires_at()
+            .is_some_and(|expiry| expiry > crate::unix_now())
+        {
+            return self.mcp.list_projects().or_else(|error| {
+                if matches!(self.session.native, Some(Some(_))) {
+                    self.session.list_projects()
+                } else {
+                    Err(error)
+                }
+            });
+        }
+        self.list_projects()
+    }
+
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        self.mcp.linked_environments()
+    }
+
+    fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {
+        self.mcp.linked_projects(environment_id)
+    }
+
+    fn linked_project_threads(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+    ) -> GatewayResult<Vec<ThreadSummary>> {
+        self.mcp.linked_project_threads(environment_id, project_id)
+    }
+
+    fn project_stream_client(
+        &self,
+    ) -> crate::stream::StreamResult<Option<crate::stream::NativeClient>> {
+        self.session.project_stream_client()
     }
 
     fn list_projects(&self) -> GatewayResult<Vec<Project>> {

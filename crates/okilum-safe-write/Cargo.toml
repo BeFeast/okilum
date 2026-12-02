@@ -1,0 +1,36 @@
+[package]
+name = "okilum-safe-write"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# GPUI-free, vault-free filesystem save and exclusive-publication primitives
+# shared by okilum-core and okilum-pdf (#3372).
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+okilum-write-authority = { path = "../okilum-write-authority" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemServices",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -375,9 +375,12 @@ fn wiki_targets_keep_literal_entities_and_backslash_bytes() {
         .prefix("okilum-wiki-literal-")
         .tempdir()
         .unwrap();
-    for path in ["a&amp;b.md", "a&b.md", "a\\&b.md"] {
+    for path in ["a&amp;b.md", "a&b.md"] {
         std::fs::write(temp.path().join(path), "# Literal").unwrap();
     }
+    // A backslash is a filename byte on Unix and a path separator on Windows.
+    #[cfg(unix)]
+    std::fs::write(temp.path().join("a\\&b.md"), "# Literal backslash").unwrap();
     let vault = Vault::scan(temp.path()).unwrap();
     for (source, path) in [
         ("[[a&amp;b.md]]", "a&amp;b.md"),
@@ -386,10 +389,13 @@ fn wiki_targets_keep_literal_entities_and_backslash_bytes() {
         let parsed = links::parse(source);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].target, path);
-        assert_eq!(
-            links::resolve(&parsed[0].target, true, &vault, "start.md").candidates,
-            [path]
-        );
+        let link = links::resolve(&parsed[0].target, true, &vault, "start.md");
+        if cfg!(windows) && path.contains('\\') {
+            assert_eq!(link.status, "unresolved");
+            assert!(link.candidates.is_empty());
+        } else {
+            assert_eq!(link.candidates, [path]);
+        }
     }
 }
 

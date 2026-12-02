@@ -31,6 +31,14 @@ pub(crate) fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
                     Replacement::Conflict => {
                         anyhow::bail!("Application state changed during a write")
                     }
+                    Replacement::ConflictWithBackup { preimage }
+                    | Replacement::ConflictAfterRestore { recovery: preimage }
+                    | Replacement::ForeignFileRecovered { recovery: preimage } => {
+                        anyhow::bail!(
+                            "Application state changed during a write. A recovery copy is at {}",
+                            preimage.display()
+                        );
+                    }
                 }
             }
             Err(error)

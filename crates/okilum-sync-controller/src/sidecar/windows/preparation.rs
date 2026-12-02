@@ -778,6 +778,11 @@ pub(super) mod tests {
         };
         let state = super::super::bootstrap::active_state_directory()?;
         let first = prepare(&state, &sources, Instant::now() + Duration::from_secs(60))?;
+        let stage = state.join("identity-staging");
+        assert!(
+            fs::read_dir(&stage)?.next().is_none(),
+            "staging must be empty after publishing generated identity"
+        );
         let config = state.join("config");
         let original =
             ["config.xml", "cert.pem", "key.pem"].map(|name| fs::read(config.join(name)).unwrap());
@@ -827,14 +832,44 @@ pub(super) mod tests {
         interrupted.launch = None;
         interrupted.configured = None;
         save(&state, &interrupted)?;
+        for foreign_name in ["foreign.txt", ".syncthing.tmp.foreign"] {
+            let foreign_path = stage.join(foreign_name);
+            fs::write(&foreign_path, b"foreign")?;
+            let refused_foreign =
+                prepare(&state, &sources, Instant::now() + Duration::from_secs(30))
+                    .err()
+                    .context("foreign preparation file unexpectedly accepted")?;
+            assert!(
+                format!("{refused_foreign:#}").contains("foreign Sync preparation file refused"),
+                "{foreign_name}: {refused_foreign:#}"
+            );
+            assert_eq!(fs::read(&foreign_path)?, b"foreign");
+            fs::remove_file(&foreign_path)?;
+        }
         fs::remove_file(config.join("key.pem"))?;
         let error = prepare(&state, &sources, Instant::now() + Duration::from_secs(30))
             .err()
             .context("uncertain generation unexpectedly succeeded")?;
-        assert!(format!("{error:#}").contains("no identity was regenerated"));
+        assert!(
+            format!("{error:#}").contains("no identity was regenerated"),
+            "{error:#}"
+        );
         assert!(!config.join("key.pem").exists());
         assert_eq!(fs::read(config.join("cert.pem"))?, original[1]);
         assert_eq!(fs::read(config.join("config.xml"))?, original[0]);
+        fs::remove_file(state.join("prepared-identity.json"))?;
+        fs::remove_file(config.join(crate::sidecar::windows_preparation::IDENTITY_MARKER))?;
+        let unpublished_foreign = stage.join("foreign-unpublished.txt");
+        fs::write(&unpublished_foreign, b"foreign")?;
+        let refused_unpublished =
+            prepare(&state, &sources, Instant::now() + Duration::from_secs(30))
+                .err()
+                .context("unpublished foreign preparation file unexpectedly accepted")?;
+        assert!(
+            format!("{refused_unpublished:#}").contains("foreign Sync preparation file refused"),
+            "{refused_unpublished:#}"
+        );
+        assert_eq!(fs::read(&unpublished_foreign)?, b"foreign");
         Ok(())
     }
 }

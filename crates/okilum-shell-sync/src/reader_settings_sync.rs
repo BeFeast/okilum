@@ -1185,7 +1185,11 @@ impl Admission {
     pub fn close(&self) {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(windows)]
+    pub fn try_close(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     pub fn reopen(&self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1209,7 +1213,7 @@ pub static ADMISSION: Admission = Admission::open();
 
 /// Uninstall only: the action lock regardless of admission, held across the
 /// helper's stop and the purge (#588).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn serial_actions() -> std::sync::MutexGuard<'static, ()> {
     ACTIONS
         .lock()
@@ -1835,6 +1839,31 @@ mod ignore_editor;
 mod health;
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
 pub use health::{capture_helper_before_update, relocate_moved_app, restart_replaced_helper};
+
+#[cfg(all(target_os = "macos", not(test), feature = "test-support"))]
+pub use isolated_helper_lifecycle::{
+    capture_helper_before_update, relocate_moved_app, restart_replaced_helper,
+};
+
+// Cargo can unify dev-dependency features into the regular app binary when
+// building all targets. That binary still imports these entry points, but an
+// isolated test-support build must never touch the account's Sync helper.
+#[cfg(all(target_os = "macos", not(test), feature = "test-support"))]
+mod isolated_helper_lifecycle {
+    use okilum_sync_controller::sidecar::macos::{relocation, replaced};
+
+    pub fn capture_helper_before_update() -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn relocate_moved_app() -> anyhow::Result<Option<relocation::Outcome>> {
+        Ok(None)
+    }
+
+    pub fn restart_replaced_helper() -> anyhow::Result<Option<replaced::Outcome>> {
+        Ok(None)
+    }
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {

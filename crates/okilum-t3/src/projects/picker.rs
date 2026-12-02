@@ -1,5 +1,6 @@
 //! Shared presentation model for the title-bar picker and command palette.
 //! Discovery, manifest parsing and live manager checks stay in `projects`.
+use super::catalog;
 use super::{Discovery, Kind, Manager, Project, Status};
 use okilum_core::vault_conventions::Folders;
 use std::sync::Arc;
@@ -38,6 +39,26 @@ impl KindFilter {
             )
     }
 }
+/// How the T3 picker lists projects (01.12 mockup): by group, or with every
+/// project that has running, waiting or failed threads first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Groups,
+    Activity,
+}
+impl Order {
+    pub const ALL: [Self; 2] = [Self::Groups, Self::Activity];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Groups => "Groups",
+            Self::Activity => "By activity",
+        }
+    }
+}
+pub const ACTIVE_LABEL: &str = "Something happening";
+pub const QUIET_LABEL: &str = "Quiet";
+
 pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Code => "code",
@@ -102,16 +123,21 @@ pub struct ManagerObservation {
 pub enum GroupKey {
     Recent,
     Domain(String),
+    Linked(String),
+    /// `Order::Activity`: `true` for projects with activity, `false` for quiet.
+    Activity(bool),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowKey {
     pub group: GroupKey,
     pub folder: PathBuf,
+    pub t3_id: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Row {
     pub key: RowKey,
     pub project: Project,
+    pub t3: Option<T3Entry>,
     pub domain: String,
     /// Human breadcrumbs distinguish identical names without exposing absolute paths.
     pub location: String,
@@ -150,6 +176,33 @@ pub struct Group {
     pub collapsed: bool,
     pub rows: Vec<Row>,
     pub problems: Vec<Problem>,
+    pub unavailable: Option<String>,
+}
+
+/// A picker entry projected from the T3 catalog in the context of this vault.
+#[derive(Clone, Debug, PartialEq)]
+pub struct T3Entry {
+    pub id: String,
+    pub peer: Option<crate::ServerIdentity>,
+    pub group: catalog::Group,
+    pub vault_folder: Option<PathBuf>,
+    pub repository: Option<String>,
+    pub project: Project,
+    pub activity: catalog::Activity,
+}
+
+impl T3Entry {
+    pub fn group_label(&self) -> &str {
+        self.peer
+            .as_ref()
+            .map_or(self.group.label(), |peer| &peer.label)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkedGroup {
+    pub identity: crate::ServerIdentity,
+    pub error: Option<String>,
 }
 
 pub struct PickerModel {
@@ -159,9 +212,14 @@ pub struct PickerModel {
     errors: Vec<(PathBuf, String)>,
     query: String,
     filter: KindFilter,
+    order: Order,
     collapsed: BTreeSet<String>,
     recent: Vec<PathBuf>,
     observations: BTreeMap<PathBuf, ManagerObservation>,
+    t3: Option<Vec<T3Entry>>,
+    recent_t3: Vec<String>,
+    linked: Vec<LinkedGroup>,
+    connection_error: Option<String>,
 }
 impl PickerModel {
     /// `recent` is most-recent-first, scoped to this vault. It records confirmed
@@ -184,9 +242,14 @@ impl PickerModel {
             errors: Vec::new(),
             query: String::new(),
             filter: KindFilter::All,
+            order: Order::Groups,
             collapsed: BTreeSet::new(),
             recent,
             observations: BTreeMap::new(),
+            t3: None,
+            recent_t3: Vec::new(),
+            linked: Vec::new(),
+            connection_error: None,
         };
         model.refresh(discovery);
         model
@@ -210,6 +273,189 @@ impl PickerModel {
                 .then(a.folder.cmp(&b.folder))
         });
     }
+    pub fn refresh_t3(
+        &mut self,
+        mut entries: Vec<T3Entry>,
+        recent: Vec<String>,
+        mut linked: Vec<LinkedGroup>,
+        error: Option<String>,
+    ) {
+        entries.sort_by_cached_key(|entry| (entry.project.name.to_lowercase(), entry.id.clone()));
+        self.t3 = Some(entries);
+        self.recent_t3 = recent;
+        linked.sort_by_cached_key(|group| {
+            (
+                group.identity.label.to_lowercase(),
+                group.identity.environment_id.clone(),
+            )
+        });
+        self.linked = linked;
+        self.connection_error = error;
+    }
+
+    pub fn is_t3(&self) -> bool {
+        self.t3.is_some()
+    }
+
+    pub fn connection_error(&self) -> Option<&str> {
+        self.connection_error.as_deref()
+    }
+
+    fn t3_groups(&self, entries: &[T3Entry]) -> Vec<Group> {
+        let matches = |entry: &T3Entry| {
+            let location = entry
+                .vault_folder
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&self.vault).ok());
+            let location = location
+                .map(|path| path.to_string_lossy())
+                .unwrap_or_default();
+            let haystack = format!(
+                "{} {} {} {}",
+                entry.project.name,
+                location,
+                entry.repository.as_deref().unwrap_or_default(),
+                entry.group_label()
+            )
+            .to_lowercase();
+            self.filter.matches(entry.project.kind)
+                && self
+                    .query
+                    .split_whitespace()
+                    .all(|word| haystack.contains(&word.to_lowercase()))
+        };
+        let row = |entry: &T3Entry, group| Row {
+            key: RowKey {
+                group,
+                folder: PathBuf::new(),
+                t3_id: Some(entry.id.clone()),
+            },
+            project: entry.project.clone(),
+            t3: Some(entry.clone()),
+            domain: entry.group_label().into(),
+            location: entry
+                .vault_folder
+                .as_deref()
+                .and_then(|path| path.strip_prefix(&self.vault).ok())
+                .map(|path| {
+                    if path.as_os_str().is_empty() {
+                        "Vault".into()
+                    } else {
+                        okilum_core::vault::note_path(path)
+                    }
+                })
+                .unwrap_or_else(|| "без vault".into()),
+            manager: ManagerIndicator::NotStarted,
+            manager_detail: None,
+        };
+        // The title-bar popover lists every project once (01.12 mockup):
+        // no Recent section that repeats Pinned rows.
+        let mut groups = Vec::new();
+        if self.order == Order::Activity {
+            return self.activity_groups(entries, &matches, &row);
+        }
+        for group in catalog::Group::ALL {
+            let label = group.label();
+            let key = GroupKey::Domain(label.into());
+            let collapsed = self.query.trim().is_empty() && self.collapsed.contains(label);
+            let matching = entries
+                .iter()
+                .filter(|entry| entry.peer.is_none() && entry.group == group && matches(entry));
+            let count = matching.clone().count();
+            if count > 0 {
+                groups.push(Group {
+                    key: key.clone(),
+                    label: label.into(),
+                    count,
+                    collapsed,
+                    rows: if collapsed {
+                        Vec::new()
+                    } else {
+                        matching.map(|entry| row(entry, key.clone())).collect()
+                    },
+                    problems: Vec::new(),
+                    unavailable: None,
+                });
+            }
+        }
+        for linked in &self.linked {
+            let identity = &linked.identity;
+            let key = GroupKey::Linked(identity.environment_id.clone());
+            let rows: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.peer.as_ref() == Some(identity) && matches(entry))
+                .map(|entry| row(entry, key.clone()))
+                .collect();
+            let unreachable_matches = linked.error.is_some()
+                && self
+                    .query
+                    .split_whitespace()
+                    .all(|word| identity.label.to_lowercase().contains(&word.to_lowercase()));
+            let unfiltered = self.query.trim().is_empty() && self.filter == KindFilter::All;
+            if !rows.is_empty() || unreachable_matches || unfiltered {
+                groups.push(Group {
+                    key,
+                    label: identity.label.clone(),
+                    count: rows.len(),
+                    collapsed: false,
+                    rows,
+                    problems: Vec::new(),
+                    unavailable: linked.error.clone(),
+                });
+            }
+        }
+        groups
+    }
+
+    fn activity_groups(
+        &self,
+        entries: &[T3Entry],
+        matches: &dyn Fn(&T3Entry) -> bool,
+        row: &dyn Fn(&T3Entry, GroupKey) -> Row,
+    ) -> Vec<Group> {
+        let rank = |entry: &T3Entry| {
+            let activity = &entry.activity;
+            if activity.failed > 0 {
+                0
+            } else if activity.waiting > 0 {
+                1
+            } else if activity.running > 0 {
+                2
+            } else {
+                3
+            }
+        };
+        let mut matching: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
+        matching.sort_by_cached_key(|entry| (rank(entry), entry.project.name.to_lowercase()));
+        [(true, ACTIVE_LABEL), (false, QUIET_LABEL)]
+            .into_iter()
+            .filter_map(|(active, label)| {
+                let key = GroupKey::Activity(active);
+                let rows: Vec<_> = matching
+                    .iter()
+                    .filter(|entry| (entry.activity.count() > 0) == active)
+                    .map(|entry| row(entry, key.clone()))
+                    .collect();
+                (!rows.is_empty()).then(|| Group {
+                    key,
+                    label: label.into(),
+                    count: rows.len(),
+                    collapsed: false,
+                    rows,
+                    problems: Vec::new(),
+                    unavailable: None,
+                })
+            })
+            .collect()
+    }
+
+    pub fn order(&self) -> Order {
+        self.order
+    }
+    pub fn set_order(&mut self, order: Order) {
+        self.order = order;
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -370,8 +616,10 @@ impl PickerModel {
             key: RowKey {
                 group,
                 folder: project.folder.clone(),
+                t3_id: None,
             },
             project: project.clone(),
+            t3: None,
             domain: domain(&self.vault, &self.folders, &project.folder).expect("validated project"),
             location,
             manager: self.indicator(project),
@@ -379,6 +627,9 @@ impl PickerModel {
         }
     }
     pub fn groups(&self) -> Vec<Group> {
+        if let Some(entries) = &self.t3 {
+            return self.t3_groups(entries);
+        }
         let mut groups = Vec::new();
         let mut seen = BTreeSet::new();
         let recent: Vec<_> = self
@@ -398,6 +649,7 @@ impl PickerModel {
                 collapsed: false,
                 rows: recent,
                 problems: Vec::new(),
+                unavailable: None,
             });
         }
         let mut domains = BTreeMap::<String, Vec<&Project>>::new();
@@ -423,6 +675,7 @@ impl PickerModel {
                 key: key.clone(),
                 count: projects.len() + problems.len(),
                 problems: if collapsed { Vec::new() } else { problems },
+                unavailable: None,
                 collapsed,
                 rows: if collapsed {
                     Vec::new()

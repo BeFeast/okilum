@@ -339,12 +339,7 @@ fn rotation_policy_1473_explicit_save_review_and_restart_keep_authority_and_unse
     let mut owner = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let project = cx.new(|cx| {
-            discuss_handoff::native_tests::view_with_draft(
-                state.path(),
-                "Keep authored 🧠\r\n",
-                window,
-                cx,
-            )
+            draft_fixture::view_with_draft(state.path(), "Keep authored 🧠\r\n", window, cx)
         });
         let composer = project.read(cx).composer.clone();
         owner = Some(project);
@@ -444,7 +439,7 @@ fn rotation_policy_1473_stale_open_menu_refuses_same_entity_rebind_and_client_re
     let state = tempfile::tempdir().unwrap();
     let mut owner = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let project = cx.new(|cx| discuss_handoff::native_tests::view(state.path(), window, cx));
+        let project = cx.new(|cx| draft_fixture::view(state.path(), window, cx));
         let composer = project.read(cx).composer.clone();
         owner = Some(project);
         Root::new(composer, window, cx)
@@ -456,13 +451,12 @@ fn rotation_policy_1473_stale_open_menu_refuses_same_entity_rebind_and_client_re
         let ticket = MenuTicket::capture(view, cx).unwrap();
         view.draft_handoff_connection_changing();
         view.generation += 1;
-        view.draft_handoff_connection_ready(cx);
         ticket.open(view, window, cx);
         assert!(view.rotation_policy.form.is_none());
         assert!(view.rotation_notice.is_some());
         assert!(!state.path().join("manager-rotation-v1").exists());
         let ticket = MenuTicket::capture(view, cx).unwrap();
-        let replacement = discuss_handoff::native_tests::client(
+        let replacement = draft_fixture::client(
             view.environment.as_ref().unwrap(),
             okilum_t3::NetworkAccess::new(true),
         );
@@ -496,12 +490,7 @@ fn rotation_policy_1473_close_hide_and_rebind_cancel_queued_save_and_preserve_dr
         let mut owner = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
             let project = cx.new(|cx| {
-                discuss_handoff::native_tests::view_with_draft(
-                    state.path(),
-                    "Retained draft\n",
-                    window,
-                    cx,
-                )
+                draft_fixture::view_with_draft(state.path(), "Retained draft\n", window, cx)
             });
             let composer = project.read(cx).composer.clone();
             owner = Some(project);

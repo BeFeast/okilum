@@ -2135,6 +2135,10 @@ impl Reader {
             self.reconcile_deleted_source_in_background(window, cx);
             return;
         }
+        if self.is_generated_ai_digest() {
+            self.reconcile_document_source(None, window, cx);
+            return;
+        }
         // A deleted note stays on screen with its own notice (#1986).
         if self.track_deleted_note(sources, cx) {
             self.refresh_link_preparation(cx);
@@ -2196,7 +2200,7 @@ impl Reader {
             .pending_landing
             .or_else(|| {
                 self.project_navigation
-                    .board_visible
+                    .dashboard_visible
                     .then(|| {
                         self.pane
                             .navigation
@@ -2267,9 +2271,13 @@ impl Reader {
                     // immutable bytes with equality checks and rendering. A
                     // graph-only publication must keep authored-link identity,
                     // document selection and history when source is unchanged.
-                    let (raw, encoding_damaged) = match raw {
-                        Some(raw) => (raw, vault.note_encoding_damaged(&target)),
-                        None => {
+                    let generated = (target == okilum_core::ai_digest::VIEW_PATH)
+                        .then(|| okilum_core::ai_digest::view_source(&vault.root))
+                        .flatten();
+                    let (raw, encoding_damaged) = match (raw, generated.as_ref()) {
+                        (_, Some(source)) => (Arc::<str>::from(source.as_str()), false),
+                        (Some(raw), None) => (raw, vault.note_encoding_damaged(&target)),
+                        (None, None) => {
                             anyhow::ensure!(
                                 vault.root.canonicalize()? == vault.root,
                                 "The opened folder has been redirected"
@@ -2298,6 +2306,7 @@ impl Reader {
                             .into()
                     };
                     document.encoding_damaged = encoding_damaged;
+                    document.built_in = generated.is_some();
                     if document.canonical_source == previous_canonical
                         && document.encoding_damaged == previous_damaged
                         && Some(document.source.as_str()) == previous_rendered.as_deref()
@@ -2349,12 +2358,12 @@ impl Reader {
                         restore_position: Some(position),
                     };
                     // A watcher refresh updates the retained document, not the
-                    // user's project surface. Explicit note navigation still leaves Board.
-                    let board_visible = this.project_navigation.board_visible;
+                    // user's project surface. Explicit note navigation still leaves the dashboard.
+                    let dashboard_visible = this.project_navigation.dashboard_visible;
                     this.accept_prepared_document(request, result, window, cx);
-                    this.project_navigation.board_visible = board_visible;
-                    if board_visible {
-                        // Its TextView is unmounted behind Board. Keep the reading
+                    this.project_navigation.dashboard_visible = dashboard_visible;
+                    if dashboard_visible {
+                        // Its TextView is unmounted behind the dashboard. Keep the reading
                         // place for an explicit return without polling an invisible layout.
                         this.pane.navigation.places.insert(
                             (this.vault_root.clone(), this.pane.current_rel.clone()),
@@ -4641,6 +4650,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("locked.md"), "# Locked\n\ndeniedcontent").unwrap();
         let before = source_manifest(&root);
+        let locked = root.canonicalize().unwrap().join("locked.md");
         let mut denied = 0;
         let mut watch_attempted = false;
         let (send, _receive) = async_channel::unbounded();
@@ -4662,7 +4672,7 @@ mod tests {
             &Cancellation::default(),
             &send,
             &mut |path| {
-                if path == root.join("locked.md") {
+                if path == locked {
                     denied += 1;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -4691,7 +4701,7 @@ mod tests {
         assert!(vault.inventory_scanned);
         assert!(!vault.inventory_complete);
         assert_eq!(vault.unreadable.len(), 1);
-        assert_eq!(vault.unreadable[0].path, root.join("locked.md"));
+        assert_eq!(vault.unreadable[0].path, locked);
         assert_eq!(vault.unreadable[0].operation, "read note");
         // The only preparation warning is the stubbed watcher; no search
         // cache warning means disk search was validated, built and persisted.

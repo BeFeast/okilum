@@ -1,0 +1,28 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Fast.pdf, Slow.pdf]
+generate:
+  - {path: Fast.pdf, kind: pdf, variant: plain}
+  - {path: Slow.pdf, kind: pdf, variant: plain}
+slow_metadata: Slow (images)
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: select-slow-pdf
+    click: [80, 132]
+    region: [430, 0, 400, 44]
+    text: Slow.pdf
+    max_ms: 1000
+    probe:
+      after_ms: 250
+      click: [1300, 21]
+      region: [1200, 0, 166, 44]
+      text: 125%
+      max_ms: 800
+    vault_files:
+      .verify-slow-metadata-started: 1
+  - id: delayed-output-preview
+    wait: 4
+    region: [1026, 44, 340, 350]
+    text: Slow (images)

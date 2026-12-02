@@ -1,0 +1,20 @@
+# #3430: a 600-page PDF with a 630-entry outline opens as fast as before
+# (compare result.json launch_to_ready_seconds with the same scenario on the
+# base commit) and its outline is usable.
+open: Large.pdf
+rig:
+  persistent_pointer: true
+generate:
+  - {path: Large.pdf, kind: pdf, variant: outline-large}
+region: [282, 90, 800, 580]
+ready_text: Okilum sample page 1
+steps:
+  - id: large-outline-visible
+    wait: 1
+    text_order: [Outline, Part 02, Part 04, Part 06]
+  - id: expand-part
+    click_word: '03'
+    text: Okilum sample page 41
+  - id: jump-to-section
+    click_word: '03.05'
+    text: Okilum sample page 45

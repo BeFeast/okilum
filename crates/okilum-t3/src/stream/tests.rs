@@ -1262,7 +1262,8 @@ fn shell_directory_accepts_a_bounded_snapshot_larger_than_the_default_frame_limi
         chunk(
             &mut socket,
             vec![json!({"kind":"snapshot","snapshot":{
-                "snapshotSequence":3,"projects":[{"description":"x".repeat(17 * 1024 * 1024)}],
+                "snapshotSequence":3,"projects":[{"id":"other","title":"Foreign","workspaceRoot":"/fixture/other",
+                    "description":"x".repeat(17 * 1024 * 1024)}],
                 "threads":[{"id":"manager","projectId":"bound","title":"Manager","status":"idle"},
                     {"id":"foreign","projectId":"other","title":"Foreign","status":"idle"}]
             }})],

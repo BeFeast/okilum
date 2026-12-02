@@ -1,9 +1,12 @@
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import urllib.error
+import urllib.request
 
 spec = importlib.util.spec_from_file_location('health', Path(__file__).with_name('main-health.py'))
 health = importlib.util.module_from_spec(spec)
@@ -136,17 +139,17 @@ class MainHealthTests(unittest.TestCase):
         self.assertEqual(health.classify('2026Z Run Main checkout\n2026Z Job failed\n')[0], 'infra')
         self.assertEqual(health.classify('2026Z    Compiling x\n2026Z Job failed\n')[0], 'unknown')
         history = [('c3c3c3c3', "Merge pull request 'a' (#3) from x into main"), ('c0c0c0c0', 'm0')]
-        saved = health.first_parents, health.tip, health.lane_log
+        saved = health.first_parents, health.tip, health.classify_lane
         health.first_parents = lambda sha, limit: history
         health.tip = lambda: 'c3c3c3c3'
         try:
-            health.lane_log = lambda api, run_id: '2026Z Job failed\n'
+            health.classify_lane = lambda api, run_id: health.classify('2026Z Job failed\n')
             api = FakeApi(green={'c0c0c0c0'}, authors={3: 'ana'})
             health.red(api, 'c3c3c3c3', 'run/1', run_id=7)
             self.assertEqual([w[1] for w in api.writes], ['/issues'])
             self.assertIn('looks like infrastructure', api.writes[0][2]['body'])
             # One failing test: the first red waits for confirmation and wakes nobody.
-            health.lane_log = lambda api, run_id: cargo
+            health.classify_lane = lambda api, run_id: health.classify(cargo)
             api = FakeApi(green={'c0c0c0c0'}, authors={3: 'ana'})
             health.red(api, 'c3c3c3c3', 'run/2', run_id=8)
             self.assertEqual([w[1] for w in api.writes], ['/issues'])
@@ -158,15 +161,16 @@ class MainHealthTests(unittest.TestCase):
             health.red(api, 'c3c3c3c3', 'run/3', run_id=9)
             self.assertIn('/issues/3/comments', [w[1] for w in api.writes])
             # A compile error is deterministic and blames at once.
-            health.lane_log = lambda api, run_id: '2026Z    Compiling x\n2026Z error[E0308]: mismatched types\n'
+            health.classify_lane = lambda api, run_id: health.classify(
+                '2026Z    Compiling x\n2026Z error[E0308]: mismatched types\n')
             api = FakeApi(green={'c0c0c0c0'}, authors={3: 'ana'})
             health.red(api, 'c3c3c3c3', 'run/4', run_id=10)
             self.assertIn('/issues/3/comments', [w[1] for w in api.writes])
         finally:
-            health.first_parents, health.tip, health.lane_log = saved
+            health.first_parents, health.tip, health.classify_lane = saved
 
     def red_reading(self, actions):
-        """red() for c3 (merge #3 by ana; c0 is the last green) with the real lane_log."""
+        """red() for c3 (merge #3 by ana; c0 is the last green) with real lane classification."""
         history = [('c3c3c3c3', "Merge pull request 'a' (#3) from x into main"), ('c0c0c0c0', 'm0')]
         saved = health.first_parents, health.tip
         health.first_parents = lambda sha, limit: history
@@ -205,16 +209,93 @@ class MainHealthTests(unittest.TestCase):
         api, out = self.red_reading({'/actions/runs/7/jobs': jobs})
         self.assert_merges_blamed(api, out, 'LookupError: no failed Linux lane job in run 7')
 
-    def test_a_failed_hosted_waiter_log_is_infrastructure(self):
-        # Since 14.11 the daily full set's only Linux lane is linux-github; its log
-        # is the hosted waiter's, so it never blames a merge from cargo output.
-        jobs = {'jobs': [{'name': 'linux', 'status': 'failure', 'id': 1},
-                         {'name': 'linux-github', 'status': 'failure', 'id': 42}]}
-        log = '2026Z Hosted Linux unavailable; no fallback success: queue timeout\n'
-        api, out = self.red_reading({'/actions/runs/7/jobs': jobs, '/actions/jobs/42/logs': log})
-        self.assertEqual(out, '', 'the log was read')
+    GITHUB_RUN = 'https://github.com/BeFeast/okilum/actions/runs/46806753739'
+    BRIDGE_FAILURE = f'2026Z GitHub native gate: failure — {GITHUB_RUN}\n'
+    BRIDGE_TERMINATED = '2026-12-02T04:25:48.3289977Z ⚙️ [runner]: RUN signal: terminated\n'
+
+    def red_on_bridge(self, log, jobs=None, logs=None, status='failure'):
+        bridge = {'jobs': [{'name': 'linux', 'status': 'failure', 'id': 1},
+                           {'name': 'linux-github', 'status': status, 'id': 42}]}
+        actions = {'/actions/runs/7/jobs': bridge, '/actions/jobs/42/logs': log}
+        base = 'https://api.github.com/repos/BeFeast/okilum/actions/'
+
+        def github_response(request, **kwargs):
+            url = request.full_url.split('?')[0]
+            self.assertTrue(url.startswith(base), url)
+            path = url.removeprefix(base)
+            if path == 'runs/46806753739/jobs' and jobs is not None:
+                return io.BytesIO(json.dumps({'jobs': jobs}).encode())
+            if path in (logs or {}):
+                return io.BytesIO(logs[path].encode())
+            error = urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO())
+            self.addCleanup(error.close)
+            raise error
+
+        with patch.dict('os.environ', {'MIRROR_TOKEN': 'fixture-token'}, clear=True), \
+             patch.object(urllib.request, 'urlopen', side_effect=github_response) as request, \
+             patch.object(urllib.request, 'build_opener') as opener:
+            opener.return_value.open.side_effect = github_response
+            api, out = self.red_reading(actions)
+            if jobs is not None:
+                self.assertTrue(request.called, 'GitHub jobs were read')
+        body = next(w[2]['body'] for w in api.writes if w[1] == '/issues')
+        return api, body, out
+
+    def test_failed_hosted_matrix_job_names_failing_tests_and_blames_merges(self):
+        jobs = [{'name': 'linux', 'conclusion': 'failure', 'id': 111},
+                {'name': 'linux-checks (checks)', 'conclusion': 'success', 'id': 112},
+                {'name': 'linux-checks (workspace)', 'conclusion': 'failure', 'id': 113}]
+        logs = {'jobs/113/logs': '2026Z    \x1b[1;32mRunning\x1b[0m unittests fixture\n'
+                                '2026Z ---- module::test_first stdout ----\n'
+                                '2026Z ---- module::test_second stdout ----\n'
+                                '2026Z test result: FAILED. 817 passed; 2 failed\n'}
+        api, body, _ = self.red_on_bridge(self.BRIDGE_FAILURE, jobs, logs)
+        self.assert_blamed(api, body)
+        self.assertIn('- `module::test_first`\n- `module::test_second`', body)
+
+    def test_hosted_census_failure_wins_over_a_sibling_cancellation(self):
+        jobs = [{'name': 'linux', 'conclusion': 'failure', 'id': 111},
+                {'name': 'linux-checks (checks)', 'conclusion': 'cancelled', 'id': 112},
+                {'name': 'linux-checks (workspace)', 'conclusion': 'failure', 'id': 113}]
+        logs = {'jobs/112/logs': '2026Z ##[error]The operation was canceled.\n',
+                'jobs/113/logs': '2026Z    \x1b[1;32mRunning\x1b[0m unittests fixture\n'
+                                 '2026Z WORKSPACE_CENSUS_END part=ordinary expected=2774 observed=2773 '
+                                 'completed=2700 status=0\n'}
+        log = self.BRIDGE_TERMINATED + f'2026Z Hosted cancellation outcome=accepted run={self.GITHUB_RUN} ref=forgejo-linux-pr/fixture\n'
+        api, body, _ = self.red_on_bridge(log, jobs, logs)
+        self.assert_blamed(api, body)
+
+    def test_sigterm_before_a_hosted_run_was_observed_is_infrastructure(self):
+        api, body, _ = self.red_on_bridge(self.BRIDGE_TERMINATED, status='cancelled')
         self.assertEqual([w[1] for w in api.writes], ['/issues'], 'no merge is blamed')
-        self.assertIn('looks like infrastructure', api.writes[0][2]['body'])
+        self.assertIn('looks like infrastructure', body)
+        self.assertIn('RUN signal: terminated', body)
+
+    def test_hosted_cancellation_without_build_output_is_infrastructure(self):
+        jobs = [{'name': 'linux', 'conclusion': 'cancelled', 'id': 111},
+                {'name': 'linux-checks (checks)', 'conclusion': 'cancelled', 'id': 112}]
+        logs = {'jobs/112/logs': '2026Z ##[error]The operation was canceled.\n'}
+        bridge = f'2026Z GitHub native gate: cancelled — {self.GITHUB_RUN}\n'
+        api, body, _ = self.red_on_bridge(bridge, jobs, logs)
+        self.assertEqual([w[1] for w in api.writes], ['/issues'], 'no merge is blamed')
+        self.assertIn('looks like infrastructure', body)
+
+    def test_unread_hosted_job_is_not_cleared_by_a_sibling_cancellation(self):
+        jobs = [{'name': 'linux-checks (checks)', 'conclusion': 'cancelled', 'id': 112},
+                {'name': 'linux-checks (workspace)', 'conclusion': 'failure', 'id': 113}]
+        logs = {'jobs/112/logs': '2026Z ##[error]The operation was canceled.\n'}
+        api, body, _ = self.red_on_bridge(self.BRIDGE_FAILURE, jobs, logs)
+        self.assert_blamed(api, body)
+        self.assertIn('unknown (bridge not followed)', body)
+        self.assertIn('GitHub job 113', body)
+
+    def test_unfollowed_bridge_is_explicitly_unknown(self):
+        for log in ('2026Z Hosted Linux unavailable; no fallback success: queue timeout\n', self.BRIDGE_FAILURE):
+            with self.subTest(log=log):
+                api, body, out = self.red_on_bridge(log)
+                self.assert_blamed(api, body)
+                self.assertIn('unknown (bridge not followed)', body)
+                self.assertIn('unknown (bridge not followed)', out)
 
     def test_an_expired_job_log_blames_the_merges(self):
         jobs = {'jobs': [{'name': 'linux-local', 'status': 'failure', 'id': 41}]}

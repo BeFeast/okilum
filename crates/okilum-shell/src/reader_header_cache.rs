@@ -65,9 +65,8 @@ impl Render for Header {
     }
 }
 impl Reader {
-    pub(super) fn board_manager_header_cache(&self, available: f32) -> bool {
+    pub(super) fn project_manager_header_cache(&self, available: f32) -> bool {
         self.project_navigation.active.is_some()
-            && self.project_navigation.board_visible
             && self
                 .panels
                 .visible(reader_layout::Panel::Backlinks, available)

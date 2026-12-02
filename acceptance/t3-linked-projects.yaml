@@ -1,0 +1,109 @@
+# Open Projects with a local and a linked machine, select the linked project,
+# then see its renamed entry and the machine's offline status in the picker.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+generate:
+  - {path: Research/Fieldwork.md, kind: markdown, bytes: 256, first_line: Fieldwork, last_line: End}
+  - path: Research/@index.md
+    kind: text
+    text: |
+      # Research
+      ## Stage goal
+      Verify peer readiness.
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: studio, title: Local Studio, workspaceRoot: /fixture/local, pinnedAt: '2026-01-01T00:00:00Z'}
+  threads:
+    - {id: worker, projectId: studio, title: Local Builder, status: running}
+  linked:
+    - id: mac
+      label: Mac Studio
+      projects:
+        - {id: studio, title: Remote Studio, workspaceRoot: /fixture/remote}
+      threads:
+        - {threadId: worker, projectId: studio, title: Remote Builder, status: running,
+           model: Codex Sol, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+      conversations:
+        worker:
+          thread: {id: worker, projectId: studio, title: Remote Builder}
+          runs: [{id: run, status: completed}]
+          attempts: []
+          turnItems:
+            - &reply {id: reply, runId: run, status: completed, threadId: worker, ordinal: 1, type: assistant_message, text: 'Remote build complete.'}
+          visibleTurnItems:
+            - {sourceThreadId: worker, sourceItemId: reply, visibility: local, item: *reply}
+steps:
+  - id: linked-projects
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text_order: [PINNED, Local Studio, MAC STUDIO, Remote Studio]
+  - id: remote-dashboard
+    keys: [Down, Return]
+    wait: 6
+    text_order: [Remote Studio, RUNNING NOW, Remote Builder]
+    text_absent: Local Builder
+  - id: read-remote-thread
+    click_word: Builder
+    wait: 1
+    text_order: [Dashboard, Remote Builder, Assistant, Remote build complete.]
+  - id: leave-dashboard
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Remote Studio
+  - id: remote-rename
+    t3_linked:
+      - id: mac
+        label: Mac Studio
+        projects:
+          - {id: studio, title: Remote Workshop, workspaceRoot: /fixture/remote}
+    wait: 7
+    text_order: [Local Studio, MAC STUDIO, Remote Workshop]
+    text_absent: Remote Studio
+  - id: remote-offline
+    t3_linked:
+      - {id: mac, label: Mac Studio, error: Machine offline}
+    wait: 7
+    text_order: [Local Studio, MAC STUDIO, Machine offline]
+    text_absent: Remote Workshop
+  - id: remote-recovers
+    t3_linked:
+      - id: mac
+        label: Mac Studio
+        projects:
+          - id: studio
+            title: Remote Workshop
+            workspaceRoot: /fixture/remote
+            trackedFolders: [{path: '{vault}/Research'}]
+    wait: 7
+    text_order: [Local Studio, MAC STUDIO, Remote Workshop, Research]
+    text_absent: Machine offline
+  - id: linked-dashboard-with-files
+    type: Remote Workshop
+    wait: 1
+    text: Remote Workshop
+  - id: show-linked-files
+    keys: [Return]
+    wait: 1
+    text_order: [Remote Workshop, Stage goal, Verify peer readiness.]
+    text_absent: No vault
+  - id: reveal-linked-folder
+    click_word: Research
+    click_region: [600, 55, 766, 45]
+    wait: 1
+    region: [10, 118, 230, 90]
+    text_order: [Research, Fieldwork]

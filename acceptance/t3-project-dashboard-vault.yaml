@@ -1,0 +1,155 @@
+# Open two tracked projects, check their own vault blocks, and edit an open
+# question from disk while the first dashboard stays open.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: state/dev/okilum/@index.md
+    kind: text
+    text: |
+      # Okilum
+      ## Stage goal
+      Finish reader navigation.
+  - path: state/dev/toroid/@index.md
+    kind: text
+    text: |
+      # Toroid
+
+      Finish recording transport.
+  - path: state/dev/okilum/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Choose reader colors.
+      ## Closed
+      - Archive only.
+  - path: state/dev/toroid/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Confirm playback.
+  - path: log/dev/okilum/daily/2026-11-30.md
+    kind: text
+    text: |
+      # Earlier snapshot
+      - Beta Linux 8000 / Mac 40000 / Windows 40001
+  - path: log/dev/okilum/daily/2026-12-01.md
+    kind: text
+    text: |
+      # Daily snapshot
+      ## Beta
+      - **Linux 8120**, current.
+      - **Mac 40642**, current.
+      - **Windows 40643**, current.
+      ## Changes
+      Yesterday's beta Linux 8000.
+  - path: log/dev/okilum/daily/2026-12-02-owners.md
+    kind: text
+    text: |
+      # Owner reports
+      - Beta Linux 9999
+  - path: log/dev/toroid/daily/2026-12-01-daily.md
+    kind: text
+    text: |
+      # Toroid snapshot
+      - Latest beta: Linux 623
+  - path: state/dev/okilum/Reader plan.md
+    kind: text
+    text: '# Reader plan'
+  - path: log/dev/okilum/specs/Reader report.md
+    kind: text
+    text: '# Reader report'
+  - path: log/dev/toroid/specs/Playback plan.md
+    kind: text
+    text: '# Playback plan'
+  - path: '@views/out/now.json'
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-12-01T08:00:00Z",
+        "groups": [{
+          "id": "available",
+          "items": [
+            {"id":"recording","group":"available","subgroup":"review","kind":"note","title":"Review transport proposal","area":"dev","project":"toroid","source_path":"log/dev/toroid/specs/Playback plan.md","overdue":false},
+            {"id":"draft","group":"available","subgroup":"soon","kind":"note","title":"Unready draft","area":"dev","project":"toroid","source_path":"log/dev/toroid/specs/Playback plan.md","overdue":false}
+          ]
+        }]
+      }
+mtime:
+  state/dev/okilum/Reader plan.md: 0
+  log/dev/okilum/specs/Reader report.md: 0
+  log/dev/toroid/specs/Playback plan.md: 0
+  log/dev/okilum/daily/2026-11-30.md: 1
+  log/dev/okilum/daily/2026-12-01.md: 2
+  log/dev/okilum/daily/2026-12-02-owners.md: 4
+  log/dev/toroid/daily/2026-12-01-daily.md: 2
+  state/dev/okilum/@index.md: 3
+  state/dev/toroid/@index.md: 3
+  state/dev/okilum/ops/oleg-questions.md: 3
+  state/dev/toroid/ops/oleg-questions.md: 3
+t3_projects:
+  projects:
+    - id: okilum
+      title: Okilum
+      workspaceRoot: /fixture/okilum
+      trackedFolders: [{path: '{vault}/state/dev/okilum'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+    - id: toroid
+      title: Toroid
+      workspaceRoot: /fixture/toroid
+      trackedFolders: [{path: '{vault}/state/dev/toroid'}]
+  threads:
+    - {id: review-worker, projectId: toroid, title: Approval needed, status: waiting, hasPendingUserInput: true}
+    - {id: build-worker, projectId: toroid, title: Build pending, status: waiting, hasPendingUserInput: false}
+steps:
+  - id: choose-okilum
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Toroid
+  - id: okilum-vault-blocks
+    keys: [Up, Return]
+    wait: 1
+    text_order: [Finish reader navigation, Linux 8120, Mac 40642, Windows 40643, Choose reader colors, Reader report, Reader plan, All project notes]
+    text_absent: Archive only
+  - id: waiting-updates-in-place
+    vault_replace:
+      path: state/dev/okilum/ops/oleg-questions.md
+      before: Choose reader colors.
+      after: Approve reader layout.
+    wait: 3
+    text: Approve reader layout
+    text_absent: Choose reader colors
+  - id: leave-okilum
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: choose-toroid
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Toroid
+  - id: toroid-vault-blocks
+    keys: [Down, Return]
+    wait: 1
+    text_order: [Finish recording transport, Linux 623, Confirm playback, Build pending, Approval needed, Review transport proposal, Playback plan, All project notes]
+    text_absent: Unready draft
+  - id: all-notes-opens-files
+    click: [768, 531]
+    wait: 1
+    region: [0, 110, 245, 620]
+    text_order: [toroid, ops]

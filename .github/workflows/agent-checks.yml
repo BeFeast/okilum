@@ -110,6 +110,9 @@ jobs:
         run: |
           python scripts/ci/windows-sync-identity-check.py
           exit $LASTEXITCODE
+      - name: Run Windows uninstall cleanup controls
+        shell: pwsh
+        run: cargo test --locked -p okilum-shell-platform --lib windows_cleanup_powershell_behavior -- --ignored --nocapture
       - name: Run native Windows delta console controls
         shell: pwsh
         run: |
@@ -314,7 +317,6 @@ jobs:
       - name: Verify bundled Sync Help and brand
         run: |
           python3 docs/help/sync/check.py
-          python3 docs/help/board/check.py
           python3 docs/help/projects/check.py
           python3 scripts/rebrand/check_brand.py
       - name: Lint every workspace target offline
@@ -329,7 +331,20 @@ jobs:
           source scripts/ci/test-nofile.sh
           python3 scripts/ci/fetch-ci-dependency.py syncthing "${XDG_CACHE_HOME:-$HOME/.cache}/okilum-sync-fixture/syncthing-linux-amd64-v2.1.6.tar.gz"
           tini -s -- bash scripts/ci/test-group.sh agent-sync-sharing 600 bash scripts/ci/sync-source-sharing.sh --runs 2 --parallel 2
-      - name: Verify managed launch and configuration admission
+      # Run the three disjoint admission parts (#3391) under each part's
+      # unchanged 600 s deadline; remaining-0 runs last so its source-mutating
+      # negative controls do not invalidate the compiled binary for remaining-1.
+      - name: Verify managed launch and configuration admission (crash)
+        env:
+          OKILUM_ADMISSION_PART: crash
+        run: bash scripts/ci/sync-managed-admission.sh
+      - name: Verify managed launch and configuration admission (remaining-1)
+        env:
+          OKILUM_ADMISSION_PART: remaining-1
+        run: bash scripts/ci/sync-managed-admission.sh
+      - name: Verify managed launch and configuration admission (remaining-0)
+        env:
+          OKILUM_ADMISSION_PART: remaining-0
         run: bash scripts/ci/sync-managed-admission.sh
       - name: Verify real disk-full Sync transfer and first merge
         run: bash scripts/ci/test-group.sh agent-sync-disk-full 600 bash scripts/ci/sync-disk-full.sh

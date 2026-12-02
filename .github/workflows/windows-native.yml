@@ -26,7 +26,7 @@ jobs:
           if-no-files-found: error
   native:
     needs: icon
-    if: startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && inputs.package != 'okilum-http-health'
+    if: startsWith(github.ref, 'refs/heads/') && (github.ref != 'refs/heads/main' || inputs.package == 'okilum-core') && inputs.package != 'okilum-http-health'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -55,11 +55,24 @@ jobs:
           $icon = Join-Path $env:RUNNER_TEMP 'windows-native-icon/okilum.ico'
           "OKILUM_WINDOWS_ICON=$icon" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: bash scripts/vendor-setup.sh
+      - name: Stage the pinned signed Sync client fixture
+        if: inputs.package == 'okilum-sync-controller'
+        shell: pwsh
+        run: |
+          python scripts/ci/windows-sync-identity-check.py --stage (Join-Path $env:RUNNER_TEMP 'okilum-signed-fixture')
+          exit $LASTEXITCODE
+      - name: Stage the pinned PDFium test runtime
+        if: inputs.package == 'okilum-pdf' || inputs.package == 'okilum-shell-platform' || inputs.package == 'okilum-shell-viewers' || inputs.package == 'okilum-shell'
+        shell: pwsh
+        run: |
+          python scripts/pdfium-setup.py win-x64 target/debug target/debug/pdfium-licenses
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "OKILUM_PDFIUM_TEST_LIBRARY=$((Resolve-Path target/debug/pdfium.dll).Path)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - shell: pwsh
         env: {PKG: '${{ inputs.package }}', FEATURES: '${{ inputs.features }}', FILTER: '${{ inputs.test-filter }}'}
         run: |
           Get-Content rust-toolchain.toml; rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }; rustc -Vv; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $a = @('test', '--locked', '-p', $env:PKG); if ($env:FEATURES) { $a += @('--features', $env:FEATURES) }; if ($env:FILTER) { $a += $env:FILTER }; $a += @('--', '--nocapture', '--test-threads=1'); & cargo @a; exit $LASTEXITCODE
+          $a = @('test', '--locked', '--no-fail-fast', '-p', $env:PKG); if ($env:FEATURES) { $a += @('--features', $env:FEATURES) }; if ($env:FILTER) { $a += $env:FILTER }; $a += @('--', '--nocapture', '--test-threads=1'); & cargo @a; exit $LASTEXITCODE
       - name: NTFS and ReFS mutation and recovery controls
         if: inputs.package == 'okilum-core'
         shell: pwsh
@@ -70,8 +83,8 @@ jobs:
         with:
           name: windows-filesystem-tests-${{ github.sha }}
           path: |
-            target/debug/deps/okilum_core-*.exe
-            target/debug/deps/okilum_write_authority-*.exe
+            target/debug/build/okilum-core/*/out/okilum_core-*.exe
+            target/debug/build/okilum-write-authority/*/out/okilum_write_authority-*.exe
           retention-days: 3
           if-no-files-found: error
       - name: Build the Windows network regression companion

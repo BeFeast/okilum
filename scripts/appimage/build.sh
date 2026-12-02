@@ -129,6 +129,7 @@ python3 ../../scripts/appimage/check-elf.py AppDir/usr/bin/okilum \
     2>&1 | tee evidence/elf-after-deploy.log
 install -Dm644 ../../LICENSE AppDir/usr/share/licenses/okilum/LICENSE
 install -Dm644 ../../THIRD_PARTY_NOTICES.md AppDir/usr/share/licenses/okilum/THIRD_PARTY_NOTICES.md
+python3 ../../scripts/pdfium-setup.py linux-x64 AppDir/usr/lib AppDir/usr/share/licenses/okilum/PDFium
 printf '%s\n' "$source_sha" > AppDir/SOURCE_SHA
 # Stage after linuxdeploy stripping so the checksum-pinned Go ELF stays exact.
 # An explicit local archive supports offline fixture/build inputs with the same pins.

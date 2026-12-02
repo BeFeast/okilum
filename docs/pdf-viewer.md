@@ -7,13 +7,12 @@ decisions slice 1 made.
 
 ## Shape
 
-- `crates/okilum-shell-platform/src/pdf_engine.rs` is the only module that knows hayro.
-  It opens a document, reports page sizes and renders one page to a BGRA bitmap.
-  A panic inside the engine becomes "unreadable" or a failed page, never a crash.
+- `crates/okilum-pdf` (re-exported by `crates/okilum-shell-platform/src/pdf_engine.rs`)
+  opens documents, reads page sizes and renders BGRA bitmaps through PDFium.
 - `crates/okilum-shell-viewers/src/reader_pdf.rs` is the GPUI viewer:
   - every page slot is sized from the page dimensions as soon as the document
     opens, so the scrollbar is right before any bitmap exists;
-  - one worker thread per open document renders the visible pages first, then
+  - one worker per open viewer requests the visible pages first, then
     one page of margin on each side. Its queue is replaced on every frame that
     changes what is wanted, so a fast scroll never builds a backlog;
   - bitmaps live in a least-recently-used cache of 128 MB (CPU bytes; the GPU
@@ -38,13 +37,49 @@ decisions slice 1 made.
   (tiles are slice 5).
 - The page and zoom of each PDF are kept for the session, so returning to a
   document lands where reading stopped.
-- Password-protected and unreadable files show an inline message; Quick Look
-  (macOS) and **Open with default app** stay in the header throughout.
-
-Not in this slice: find, text selection, links, outline, embeds.
 
 ## Not verified here
 
 The tests run headless on Linux. Native GUI behaviour, frame pacing during a
 fast scroll and the acceptance timings belong to the owner's Mac and the 24
 linked PDFs (research doc, "Acceptance gates for slice 1").
+
+## PDFium and protected files (#3368)
+
+The viewer and Tree Quick Look use the same PDFium engine. All native PDF
+handles stay on one worker thread. The reader keeps its visible-page-first
+queue and bounded bitmap cache. Opening and reading PDFium text never adds
+the PDF body to the vault index.
+
+An encrypted PDF opens inline after entering its user or owner password.
+Okilum keeps the successful password in zeroizing viewer memory so it can
+reopen the current file on change. Reopening after leaving the viewer or
+restarting Okilum requires the password again. The tested AES-256 revision 6
+file with a nonempty user password and an empty owner password prompts for
+the user password, as PDFium 8125 rejects an implicit empty credential.
+
+Owner-only files with an empty user password open immediately. The pane
+shows the applicable restrictions. **Use owner password** lets an owner grant
+the viewer full permissions for the current session. **Open with default
+app** hands the original file path to the OS.
+
+Open **Find** in the pane or press Command/Ctrl+F. The viewer highlights
+matches and supports Previous, Next, Enter and Shift+Enter. Drag across text
+on a page to select it. **Copy** and Command/Ctrl+C honor the PDF copy flag.
+The PDFium worker returns only bounding boxes for restricted documents,
+so their text never reaches the selection clipboard code.
+
+The pinned PDFium binaries live in `Contents/Frameworks` on macOS,
+`usr/lib` in the AppImage, `usr/lib/okilum` in the Arch package and next to
+the executable on Windows. Standalone test binaries load the same library
+from their Cargo profile directory. Stage it using
+`scripts/pdfium-setup.py <platform> <profile-dir> <notices-dir>` before
+running the PDF unit tests. If a runner relocates the test binary, set
+`OKILUM_PDFIUM_TEST_LIBRARY` to the absolute path of the staged library
+for the test process. The encrypted matrix is generated at test time
+from a synthetic three-page document with pikepdf.
+
+Okilum wipes its password entry, retained credential, and temporary C string.
+The upstream PDFium parser retains its own password bytes while the native
+document is open and does not guarantee that its allocator wipes them on
+release.

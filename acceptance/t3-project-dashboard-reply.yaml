@@ -1,0 +1,160 @@
+# Reply to a waiting worker. The loopback server rejects the first attempt
+# and accepts only a retry of the same command, then marks the worker running.
+# Draft a vault question in Manager and verify a second click preserves edits.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+vault_read_only: true
+generate:
+  - path: state/dev/pine/ops/project.yaml
+    kind: text
+    text: |
+      name: Pine Desk
+      kind: knowledge
+      t3:
+        schema_version: 1
+        environment: app
+        manager: {project_id: pine, thread_id: pine-manager, workspace_mode: local}
+  - path: state/dev/pine/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Choose keyboard shortcuts.
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: /fixture/cedar
+      pinnedAt: '2026-01-01T00:00:00Z'
+    - id: pine
+      title: Pine Desk
+      workspaceRoot: '{vault}/state/dev/pine'
+  threads:
+    - id: pine-manager
+      projectId: pine
+      title: Pine Desk Manager
+      status: completed
+      modelSelection: &model {instanceId: codex, model: Fixture model}
+      runtimeMode: full-access
+      updatedAt: '{now}'
+    - id: waiting-worker
+      projectId: cedar
+      title: Approval needed
+      status: waiting
+      modelSelection: *model
+      runtimeMode: full-access
+      updatedAt: '{now}'
+      hasPendingUserInput: true
+  conversations:
+    pine-manager:
+      thread: {id: pine-manager, projectId: pine, title: Pine Desk Manager}
+      runs: []
+      attempts: []
+      providerThreads: []
+      providerSessions: []
+      runtimeRequests: []
+      turnItems: []
+      visibleTurnItems: []
+    waiting-worker:
+      thread: {id: waiting-worker, projectId: cedar, title: Approval needed}
+      runs: [{id: run, status: waiting}]
+      attempts: []
+      providerThreads: []
+      providerSessions: []
+      runtimeRequests:
+        - {id: approval-question, kind: user_input, status: pending, responseCapability: {type: live}}
+      turnItems:
+        - &prompt
+          id: prompt
+          threadId: waiting-worker
+          runId: run
+          ordinal: 1
+          type: user_input_request
+          status: pending
+          requestId: approval-question
+          questions:
+            - {id: confirmation, question: 'Approve reader layout?', options: []}
+      visibleTurnItems:
+        - {sourceThreadId: waiting-worker, sourceItemId: prompt, visibility: local, item: *prompt}
+  reply:
+    attempts: 2
+    command:
+      type: runtime-request.respond
+      threadId: waiting-worker
+      requestId: approval-question
+      answers: {confirmation: Layout approved}
+steps:
+  - id: choose-cedar
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cedar Studio
+  - id: waiting-before-reply
+    keys: [Up, Return]
+    wait: 1
+    text_order: [WAITING FOR YOU, Approval needed]
+  - id: worker-reply-action
+    text_order: [Approval needed, Reply]
+  - id: inline-question
+    click_word: Reply
+    wait: 1
+    text_order: [Approval needed, Approve reader layout, Submit answer]
+  - id: inline-draft
+    click_word: Your
+    type: Layout approved
+    text: Layout approved
+    t3_commands: 0
+  - id: unconfirmed-send
+    click_word: Submit
+    wait: 1
+    text: Retry same action
+    t3_commands: 1
+  - id: retry-resumes-worker
+    click: [388, 357]
+    wait: 1
+    text_order: [RUNNING NOW, Approval needed]
+    text_absent: decide
+    t3_commands: 2
+  - id: leave-cedar
+    click: [38, 22]
+    wait: 1
+    text: Workspace entry
+  - id: choose-pine
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Pine Desk
+  - id: vault-question
+    keys: [Down, Return]
+    wait: 2
+    text_order: [Pine Desk, WAITING FOR YOU, Choose keyboard shortcuts, Reply]
+  - id: draft-in-manager
+    click_word: Reply
+    click_region: [200, 140, 940, 190]
+    wait: 1
+    region: [810, 38, 550, 710]
+    text_order: [Choose keyboard shortcuts, My answer]
+    t3_commands: 2
+  - id: add-manager-text
+    type: Keep this answer
+    region: [810, 38, 550, 710]
+    text: Keep this answer
+  - id: refuse-to-overwrite-draft
+    click_word: Reply
+    click_region: [200, 140, 940, 190]
+    text: already has a draft
+    t3_commands: 2
+  - id: manager-draft-survives
+    region: [810, 38, 550, 710]
+    text: Keep this answer

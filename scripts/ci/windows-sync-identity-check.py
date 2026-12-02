@@ -12,14 +12,12 @@ TESTS = {
     "filesystem_identity::tests::windows_identity_refuses_reparse_points_from_the_open_handle",
 }
 
-def main():
-    if sys.platform != "win32":
-        raise RuntimeError("Windows Sync identity controls require Windows")
+def stage_fixture(resource_root):
+    """Stage the pinned signed Sync client and its notices under resource_root."""
     # A catalog-signed system file is not an embedded-signature positive control.
     # Stage the signed upstream PE only after both pinned archive/executable
     # checks. Never execute an unverified download or select arbitrary fixtures.
-    resources = tempfile.TemporaryDirectory(prefix="okilum-signed-fixture-")
-    resource_root = Path(resources.name)
+    resource_root = Path(resource_root)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "syncthing"))
     import windows_bundle
     archive = resource_root / windows_bundle.NAME
@@ -36,6 +34,28 @@ def main():
     for name in ["release-key.asc", "sha256sum-v2.1.6.txt.asc"]:
         (notices / name).write_bytes((windows_bundle.bundle.ROOT / name).read_bytes())
     (notices / "provenance.json").write_text('{"fixture":"pinned upstream Windows runtime"}')
+    return client, notices
+
+def stage_for_workflow(root):
+    """`--stage DIR`: stage the fixture and export it to later workflow steps."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=False)
+    client, notices = stage_fixture(root)
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        env.write(f"OKILUM_SYNC_WINDOWS_CLIENT={client.resolve()}\n")
+        env.write(f"OKILUM_SYNC_WINDOWS_RESOURCES={notices.resolve()}\n")
+    print(f"staged pinned Sync client fixture: {client.resolve()}")
+    return 0
+
+def main():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows Sync identity controls require Windows")
+    if len(sys.argv) == 3 and sys.argv[1] == "--stage":
+        return stage_for_workflow(sys.argv[2])
+    if len(sys.argv) != 1:
+        raise RuntimeError("usage: windows-sync-identity-check.py [--stage DIR]")
+    resources = tempfile.TemporaryDirectory(prefix="okilum-signed-fixture-")
+    client, notices = stage_fixture(resources.name)
     command = ["cargo", "test", "--locked", "-p", "okilum-write-authority", "filesystem_identity::tests::"]
     listing = subprocess.run([*command, "--", "--list"], text=True, stdout=subprocess.PIPE, check=True).stdout
     if {line.removesuffix(": test") for line in listing.splitlines() if line.endswith(": test")} != TESTS:

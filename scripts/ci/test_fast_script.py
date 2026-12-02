@@ -218,6 +218,10 @@ class ShellFullScript(unittest.TestCase):
         (root / 'scripts/ci').mkdir(parents=True)
         (root / 'crates/okilum-shell').mkdir(parents=True)
         (root / 'bin').mkdir()
+        (root / 'scripts/pdfium-setup.py').write_text(
+            'import sys\nfrom pathlib import Path\n'
+            'Path(sys.argv[2], "libpdfium.so").touch()\n'
+        )
         for name in ['shell-full.sh', 'test-nofile.sh', 'test-group.sh', 'test-group.py']:
             (root / 'scripts/ci' / name).write_text((ROOT / 'scripts/ci' / name).read_text())
         vendor = root / 'scripts/vendor-setup.sh'

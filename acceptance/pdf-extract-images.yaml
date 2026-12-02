@@ -1,0 +1,29 @@
+open: Sample.pdf
+appearance: light
+rig:
+  persistent_pointer: true
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+generate:
+  - {path: Sample.pdf, kind: pdf, variant: images}
+region: [300, 90, 1020, 580]
+ready_text: Okilum sample page 1
+steps:
+  - id: pdf-context-menu
+    right_click: [620, 245]
+    text: Extract images
+  - id: extract-images
+    click_word: images
+    click_region: [610, 245, 350, 300]
+    region: [0, 0, 1366, 768]
+    wait: 1
+    text: 1 image saved
+  - id: extracted-folder
+    region: [0, 80, 300, 550]
+    text: Sample images
+  - id: extracted-image-file
+    click: [15, 138]
+    hover: [760, 450]
+    region: [0, 112, 280, 190]
+    text: page-1-image-1.png

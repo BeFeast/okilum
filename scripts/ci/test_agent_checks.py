@@ -6,6 +6,7 @@ import io
 import os
 import re
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -41,7 +42,9 @@ def receipt():
                 "Verify agent helper controls", "Stress private reveal bus (20 runs)",
                 "Run CI, releases and updater Python suites", "Verify per-user AppImage runtime",
                 "Verify pinned Sync fixture lifecycle, source sharing and remote inspection",
-                "Verify managed launch and configuration admission",
+                "Verify managed launch and configuration admission (crash)",
+                "Verify managed launch and configuration admission (remaining-1)",
+                "Verify managed launch and configuration admission (remaining-0)",
                 "Verify real disk-full Sync transfer and first merge",
                 "Reject and reap surviving agent fixture daemons", "Verify additive vault regression controls")]},
         {"name": "windows-recovery", "conclusion": "success", "steps": [
@@ -641,6 +644,126 @@ class VerdictTests(unittest.TestCase):
             info["jobs"][0]["steps"][-1]["conclusion"] = verdict
             self.assertEqual(helper.verdict(info, SHA), 75)
 
+    def test_linux_managed_admission_parts_are_required_and_preserve_inventory(self):
+        self.assertEqual(helper.verdict(receipt(), SHA), 0)
+        expected_parts = ("crash", "remaining-1", "remaining-0")
+        step_names = [f"Verify managed launch and configuration admission ({part})"
+                      for part in expected_parts]
+        for step_name in step_names:
+            with self.subTest(step=step_name):
+                for state in ("skipped", "failure"):
+                    data = receipt()
+                    step = next(s for s in data["jobs"][0]["steps"] if s["name"] == step_name)
+                    step["conclusion"] = state
+                    self.assertEqual(helper.verdict(data, SHA), 75)
+                missing = receipt()
+                missing["jobs"][0]["steps"] = [s for s in missing["jobs"][0]["steps"]
+                                               if s["name"] != step_name]
+                self.assertEqual(helper.verdict(missing, SHA), 75)
+                failed = receipt()
+                failed["conclusion"] = "failure"
+                failed["jobs"][0]["conclusion"] = "failure"
+                next(s for s in failed["jobs"][0]["steps"] if s["name"] == step_name)["conclusion"] = "failure"
+                self.assertEqual(helper.verdict(failed, SHA), 1)
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/agent-checks.yml").read_text())
+        linux_steps = workflow["jobs"]["linux"]["steps"]
+        admission_steps = [s for s in linux_steps
+                           if "sync-managed-admission.sh" in str(s.get("run", ""))]
+        self.assertEqual([s.get("name") for s in admission_steps], step_names)
+        self.assertEqual([(s.get("env") or {}).get("OKILUM_ADMISSION_PART") for s in admission_steps],
+                         list(expected_parts))
+        for step in admission_steps:
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            self.assertEqual(step["run"].strip(), "bash scripts/ci/sync-managed-admission.sh")
+        indices = [linux_steps.index(s) for s in admission_steps]
+        self.assertEqual(indices, sorted(indices))
+        disk_full = next(i for i, s in enumerate(linux_steps)
+                         if s.get("name") == "Verify real disk-full Sync transfer and first merge")
+        reap = next(i for i, s in enumerate(linux_steps)
+                    if s.get("name") == "Reject and reap surviving agent fixture daemons")
+        self.assertLess(indices[-1], disk_full)
+        self.assertLess(disk_full, reap)
+
+        runs_source = (ROOT / "scripts/ci/sync-managed-admission-runs.py").read_text()
+        self.assertIn("deadline = time.monotonic() + 600", runs_source)
+        runs = runpy.run_path(str(ROOT / "scripts/ci/sync-managed-admission-runs.py"), run_name="admission")
+        seen_non_crash = []
+        seen_checkpoints = []
+        alone_discovery = []
+        for part in expected_parts:
+            for group_name, checkpoints, selected, alone in runs["groups_of"](runs["select"](part)):
+                if checkpoints:
+                    self.assertEqual(selected, [runs["CRASH_TEST"]])
+                    seen_checkpoints.extend(checkpoints)
+                else:
+                    self.assertTrue(selected, (part, group_name))
+                    seen_non_crash.extend(selected)
+                    if alone:
+                        alone_discovery.extend(selected)
+        self.assertCountEqual(seen_checkpoints, runs["CHECKPOINTS"])
+        self.assertEqual(len(seen_non_crash), len(set(seen_non_crash)))
+        self.assertEqual(set(seen_non_crash) | {runs["CRASH_TEST"]}, runs["TESTS"])
+        self.assertEqual(set(alone_discovery), runs["HOST_DISCOVERY"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts/ci"
+            scripts.mkdir(parents=True)
+            for name in ("sync-managed-admission.sh", "test-nofile.sh"):
+                shutil.copy2(ROOT / "scripts/ci" / name, scripts / name)
+            (scripts / "sync-fixture-stage.py").write_text(
+                f"print({str(root / 'syncthing')!r})\n")
+            (scripts / "sync-managed-admission-runs.py").write_text(
+                "import os, pathlib, sys\n"
+                "with open(os.environ['CALL_LOG'], 'a') as f:\n"
+                "    f.write(f\"runs:{os.environ.get('OKILUM_ADMISSION_PART')}:{pathlib.Path(sys.argv[1]).name}\\n\")\n")
+            for neg in ("sync-first-merge-negative-control.py",
+                        "sync-first-merge-expiry-negative-control.py",
+                        "sync-managed-admission-negative-control.py"):
+                (scripts / neg).write_text(
+                    "import os\n"
+                    f"with open(os.environ['CALL_LOG'], 'a') as f: f.write('neg:{neg}\\n')\n")
+            fake = root / "bin"
+            fake.mkdir()
+            cargo = fake / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \" $* \" == *\" --no-run \"* ]]; then\n"
+                "  printf '{\"reason\":\"compiler-artifact\",\"executable\":\"%s/managed_launch\",\"target\":{\"name\":\"managed_launch\"}}\\n' \"$PWD\"\n"
+                "else\n"
+                "  printf 'cargo:%s:%s\\n' \"${OKILUM_ADMISSION_PART:-unset}\" \"$*\" >> \"$CALL_LOG\"\n"
+                "  echo 'test result: ok. 1 passed; 0 failed;'\n"
+                "fi\n")
+            cargo.chmod(0o755)
+
+            def run_part(env_extra):
+                log = root / ("calls-" + (env_extra.get("OKILUM_ADMISSION_PART") or "default"))
+                res = subprocess.run(
+                    ["bash", "scripts/ci/sync-managed-admission.sh"], cwd=root,
+                    env={**os.environ, "PATH": str(fake) + os.pathsep + os.environ["PATH"],
+                         "CALL_LOG": str(log), **env_extra},
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                return log.read_text().splitlines()
+
+            env_clean = {k: v for k, v in os.environ.items() if k != "OKILUM_ADMISSION_PART"}
+            with patch.dict(os.environ, env_clean, clear=True):
+                all_calls = run_part({})
+                part_calls = [call for part in expected_parts
+                              for call in run_part({"OKILUM_ADMISSION_PART": part})]
+            all_libs = [c.split(":", 2)[2] for c in all_calls if c.startswith("cargo:")]
+            part_libs = [c.split(":", 2)[2] for c in part_calls if c.startswith("cargo:")]
+            self.assertEqual(len(all_libs), 3)
+            self.assertEqual(part_libs, all_libs)
+            all_negs = [c for c in all_calls if c.startswith("neg:")]
+            part_negs = [c for c in part_calls if c.startswith("neg:")]
+            self.assertEqual(len(all_negs), 3)
+            self.assertEqual(part_negs, all_negs)
+            # Negative controls run only in the final part (remaining-0), after remaining-1.
+            self.assertEqual(part_calls[-3:], all_negs)
+
     def test_worker_lane_has_no_secrets_or_publication(self):
         workflow = (ROOT / ".github/workflows/agent-checks.yml").read_text()
         self.assertNotIn("secrets.", workflow)
@@ -759,7 +882,7 @@ class HelperFlowTests(unittest.TestCase):
         self.assertEqual(workspace.COMMAND[:3], ["cargo", "test", "--locked"])
         self.assertEqual([workspace.COMMAND[i + 1] for i, arg in enumerate(workspace.COMMAND)
                           if arg == "-p"],
-                         ["okilum-core", "okilum-shell", "okilum-shell-kit", "okilum-shell-platform", "okilum-shell-text", "okilum-shell-viewers", "okilum-shell-logs", "okilum-shell-sync", "okilum-shell-project", "okilum-shell-brain", "okilum-sync", "okilum-t3"])
+                         ["okilum-core", "okilum-pdf", "okilum-shell", "okilum-shell-kit", "okilum-shell-platform", "okilum-shell-text", "okilum-shell-viewers", "okilum-shell-logs", "okilum-shell-sync", "okilum-shell-project", "okilum-shell-brain", "okilum-sync", "okilum-t3"])
         self.assertEqual(workspace.COMMAND[-2:], ["--no-fail-fast", "--"])
 
     def test_workspace_census_rejects_missing_failed_and_unfired_controls(self):
@@ -840,6 +963,59 @@ class HelperFlowTests(unittest.TestCase):
         self.assertCountEqual(seen, names)
         self.assertEqual(sum(threads), 4)
 
+    def test_workspace_doctests_run_in_dedicated_doc_partition_without_exact(self):
+        doctest_name = 'crates/okilum-pdf/src/pages.rs - pages::PageOpOutput::write (line 290)'
+        for shared in (False, True):
+            for fail_doc in (False, True):
+                with self.subTest(shared=shared, fail_doc=fail_doc):
+                    inventory_text = (
+                        'Running unittests src/lib.rs (target/debug/deps/okilum_core-abcdef)\n'
+                        'ordinary::case0: test\nordinary::case2: test\n'
+                    )
+                    if shared:
+                        inventory_text += (
+                            'Running unittests src/lib.rs (target/debug/deps/okilum_appimage-fedcba)\n'
+                            'tests::appimage: test\n'
+                        )
+                    else:
+                        inventory_text += (
+                            'reader_log::case: test\n'
+                            'platform::reveal::tests::case: test\n'
+                        )
+                    inventory_text += (
+                        'Doc-tests okilum_pdf\n'
+                        f'{doctest_name}: test\n'
+                    )
+                    inventory = subprocess.CompletedProcess([], 0, stdout=inventory_text, stderr='')
+                    calls = []
+                    lock = threading.Lock()
+
+                    def execute(name, arguments, expected, *, command=None, limit=1320):
+                        with lock:
+                            calls.append((name, arguments, expected, command, limit))
+                        if name != 'doctests':
+                            self.assertNotIn(doctest_name, arguments)
+                        return not (name == 'doctests' and fail_doc)
+
+                    with patch.object(workspace.subprocess, 'run', return_value=inventory), \
+                            patch.object(workspace, 'run', side_effect=execute), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(workspace.main(shared=shared), int(fail_doc))
+                    doc_calls = [c for c in calls if c[0] == 'doctests']
+                    self.assertEqual(len(doc_calls), 1)
+                    _, arguments, expected, command, limit = doc_calls[0]
+                    self.assertEqual(expected, 1)
+                    self.assertNotIn('--exact', arguments)
+                    self.assertEqual(arguments[:2], ['--nocapture', '--test-threads=1'])
+                    self.assertEqual(command[-2:], ['--doc', '--'])
+                    self.assertEqual(limit, 3600 if shared else 1320)
+                    if shared:
+                        self.assertEqual(arguments[2:], ['--skip', 'platform::', '--skip', 'reader_log'])
+                        self.assertEqual(command[:-2], ['cargo', 'test', '--workspace', '--locked', '--no-fail-fast'])
+                    else:
+                        self.assertEqual(arguments[2:], [])
+                        self.assertEqual(command[:-2], workspace.COMMAND[:-1])
+
     @staticmethod
     def fake_linux_suite_root(directory):
         """Copy the real Linux suite list beside recording stubs; returns (root, scripts, fake)."""
@@ -868,7 +1044,7 @@ class HelperFlowTests(unittest.TestCase):
                          'if [[ "$FAIL_FIRST" = 1 && ! -e "$FAIL_MARKER" ]]; then\n'
                          '  touch "$FAIL_MARKER"; exit 7\n'
                          'fi\n'
-                         'if [[ " $* " == *" -p okilum-core -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3 "* ]]; then\n'
+                         'if [[ " $* " == *" -p okilum-core -p okilum-pdf -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3 "* ]]; then\n'
                          '  if [[ " $* " == *" --list "* ]]; then\n'
                          '    printf "ordinary::case0: test\\nordinary::case2: test\\nreader_log::sample: test\\nplatform::reveal::tests::sample: test\\n"\n'
                          '  else\n'
@@ -920,7 +1096,7 @@ class HelperFlowTests(unittest.TestCase):
                 self.assertIn('sidecar::macos::preparation::', calls[-1])
                 wrapped = groups.read_text().splitlines()
                 workspace_calls = [call for call in calls if
-                                   '-p okilum-core -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3' in call]
+                                   '-p okilum-core -p okilum-pdf -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3' in call]
                 self.assertEqual(len(workspace_calls), 5)  # census + four disjoint runs
                 self.assertIn('--list', workspace_calls[0])
                 ordinary_calls = [call for call in workspace_calls if '--exact' in call]
@@ -968,7 +1144,7 @@ class HelperFlowTests(unittest.TestCase):
             self.assertEqual([group for group in everything if group.startswith('workspace-')], workspace)
             # The census selection is compiled before the census deadline starts.
             self.assertIn('--no-run', workspace_calls[0])
-            self.assertIn('-p okilum-core -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3', workspace_calls[0])
+            self.assertIn('-p okilum-core -p okilum-pdf -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-sync -p okilum-t3', workspace_calls[0])
             self.assertFalse(any('--no-run' in call for call in calls + checks_calls))
             result, calls, groups = run('bogus')
             self.assertEqual((result.returncode, calls, groups), (2, [], []))

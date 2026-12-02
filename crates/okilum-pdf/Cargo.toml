@@ -1,0 +1,43 @@
+[package]
+name = "okilum-pdf"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Synchronous, GPUI-free PDF core over a single process-wide PDFium thread (#3370, epic #3369).
+
+[features]
+default = []
+test-support = []
+# Fixture matrix (forms, images, structure, signed) and the independent-reader
+# check (#3371). Hayro and the fixture generators are test-only.
+fixture-matrix = ["test-support", "dep:hayro", "dep:jpeg-encoder"]
+
+[dependencies]
+anyhow.workspace = true
+# Okilum's clipboard crate, already locked by okilum-shell-platform; `image-data`
+# adds image copy (#3376).
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libloading = "0.8"
+lopdf = { version = "=0.47.0", default-features = false }
+okilum-safe-write = { path = "../okilum-safe-write" }
+pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025"] }
+secrecy = "0.10"
+zeroize = "1.9"
+# Optional, enabled only by `fixture-matrix` (test builds).
+hayro = { version = "=0.8.0", optional = true }
+jpeg-encoder = { version = "=0.7.1", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]
+hayro = "=0.8.0"
+jpeg-encoder = { version = "=0.7.1", default-features = false, features = ["std"] }
+okilum-safe-write = { path = "../okilum-safe-write", features = ["test-support"] }
+tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -37,9 +37,7 @@ impl Feature {
             return "This module is not available on this platform yet.";
         }
         match self {
-            Self::Agents => {
-                "Projects, Board, Manager and T3. Set up a connection when you first use it."
-            }
+            Self::Agents => "Projects, Manager and T3. Set up a connection when you first use it.",
             Self::SecondBrain => {
                 "Open a managed workspace. Your notes remain available in the editor."
             }
@@ -275,13 +273,9 @@ impl Reader {
             self.release_picker_focus(window, cx);
             self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
             self.project_navigation.loading = false;
-            self.project_navigation.board_visible = false;
-            for board in self.project_navigation.boards.values() {
-                board.update(cx, |board, cx| board.set_visible(false, window, cx));
-            }
-            for records in self.project_navigation.records.values() {
-                records.update(cx, |records, cx| records.set_visible(false, cx));
-            }
+            self.project_navigation.t3.stop();
+            self.project_navigation.t3.entries.clear();
+            self.sync_projects_picker(cx);
             self.project_navigation.discovered = false;
             self.project_navigation.discovery = Default::default();
             self.project_navigation.t3_gateways.clear();

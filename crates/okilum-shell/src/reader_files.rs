@@ -587,7 +587,10 @@ impl Reader {
                 }
                 if reader_pdf::is_pdf(rel) {
                     let path = preview.path.clone();
-                    let viewer = cx.new(|cx| reader_pdf::PdfViewer::new(path, window, cx));
+                    let root = self.vault_root.clone();
+                    let viewer = cx.new(|cx| {
+                        reader_pdf::PdfViewer::new(path, window, cx).with_write_root(root)
+                    });
                     cx.subscribe(&viewer, |_, _, _: &reader_pdf::AvailabilityChanged, cx| {
                         cx.notify()
                     })
@@ -846,6 +849,7 @@ impl Reader {
                 .child(div().p_6().child(reader_media::video_card(
                     &self.vault_root,
                     &preview.path,
+                    window,
                     cx,
                 )))
                 .into_any_element();

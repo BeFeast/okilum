@@ -13,11 +13,12 @@ group's live fixture runtime would fail it (#3069). On a build-slot pool slot
 (pid-namespace.py, needs passwordless sudo), after a positive control shows a
 same-uid decoy Syncthing outside is invisible inside (#3186 review).
 
-OKILUM_ADMISSION_PART selects the processes (default all). The pool gate runs
-`crash` (both checkpoint halves), `remaining-0` and `remaining-1` (the other
-parent tests, split by sorted name) on three shards, so no process waits behind
-another. Each part keeps the unchanged 600 s deadline, and every part checks
-the complete compiled inventory before it selects its own tests.
+OKILUM_ADMISSION_PART selects the processes (default all). Hosted agent-checks
+runs `crash` (both checkpoint halves), `remaining-1` and `remaining-0` (the
+other parent tests, split by sorted name) as separate steps, and the pool gate
+runs them on three shards, so no process waits behind the full set. Each part
+keeps the unchanged 600 s deadline, and every part checks the complete compiled
+inventory before it selects its own tests.
 """
 import os
 from pathlib import Path
@@ -49,12 +50,14 @@ TESTS = {
     'issue2043_scoped_hold_blocks_real_transfer_and_recovers_across_restart',
     'issue2504_reader_writers_and_pinned_transport_share_one_restart_safe_hold',
     'issue2508_scoped_receipt_refuses_unproven_states_and_recovers_each_boundary',
+    'issue2508_incomplete_resume_fences_restart_and_controller',
     CRASH_TEST,
     'issue2043_two_managed_instances_preview_union_preservation_and_bidirectional_handoff',
     'issue3079_removed_computer_rejoins_and_a_stale_removal_cannot_remove_it_again',
     'issue3079_rejoin_through_another_computer_reuses_the_kept_copy',
     'issue3079_offline_removal_then_rejoin_through_another_computer',
     'issue3105_receiver_shares_onward_then_refreshes_and_removes_that_computer',
+    'writer_admission_tests_use_a_private_writer_state',
 }
 # linux_bootstrap::connect_with repeats complete host discovery
 # (direct::configuration_paths) before taking lifecycle authority.

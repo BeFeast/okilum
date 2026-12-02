@@ -6,7 +6,7 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-CRATES = ("okilum-core", "okilum-shell")
+CRATES = ("okilum-core", "okilum-shell", "okilum-shell-project")
 
 # Fixtures live under tests/; inline #[cfg(test)] modules are skipped below.
 # Exact non-vault strings, keyed by filename.
@@ -33,6 +33,8 @@ ALLOW = {
     "kubernetes_workspace/harness.rs": {"resources"},
     "kubernetes_workspace/inspector.rs": {"RESOURCES"},
     "reader_project_navigation.rs": {"Projects"},
+    "projects/dashboard.rs": {"daily"},
+    "t3_picker/dashboard.rs": {"projects"},  # Stable UI element ID.
     "records/note.rs": {"archive", "daily"},
     "view/builtin/mod.rs": {"ops/daily"},
 }

@@ -1,5 +1,4 @@
-//! Local-only relevance and explicit Board setup for the Agents offer (#2093).
-use anyhow::Result;
+//! Local-only relevance for the Agents offer (#2093).
 use std::path::Path;
 
 pub fn project_folder(root: &Path) -> bool {
@@ -73,25 +72,6 @@ pub fn local_t3_running() -> bool {
     })
 }
 
-/// Explicit Enable may create the local project and Board; it never enrolls T3.
-/// Existing manifests, Boards and notes remain authoritative.
-pub fn open_local_board(root: &Path) -> Result<okilum_t3::projects::Project> {
-    use okilum_t3::{
-        board::manage::{Change, Session},
-        projects::{create, Project},
-    };
-    let project = if create::is_project(root) {
-        Project::read(root)?
-    } else {
-        create::create(root, root, &create::Draft::for_folder(root))?.project
-    };
-    let session = Session::load(root)?;
-    if session.document.is_none() {
-        session.save(&Change::Details(session.details()))?;
-    }
-    Ok(project)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,32 +97,5 @@ mod tests {
         for name in ["node", "code", "my-t3-code-helper", "t3-code-notes.md"] {
             assert!(!t3_name(name.as_ref()));
         }
-    }
-    #[test]
-    fn explicit_enable_creates_an_empty_board_and_preserves_existing_note_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let note = temp.path().join("note.md");
-        let original = b"# Exact\r\nsource bytes\r\n";
-        std::fs::write(&note, original).unwrap();
-        let project = open_local_board(temp.path()).unwrap();
-        assert_eq!(project.folder, temp.path());
-        let session = okilum_t3::board::manage::Session::load(temp.path()).unwrap();
-        assert!(session.document.is_some());
-        assert!(session.cards().is_empty());
-        assert!(session.details().repository.is_empty());
-        assert!(session.details().stage_note.is_empty());
-        let manifest =
-            std::fs::read(temp.path().join(okilum_t3::projects::create::MANIFEST)).unwrap();
-        let board = std::fs::read(temp.path().join(".okilum/board.toml")).unwrap();
-        open_local_board(temp.path()).unwrap();
-        assert_eq!(std::fs::read(&note).unwrap(), original);
-        assert_eq!(
-            std::fs::read(temp.path().join(okilum_t3::projects::create::MANIFEST)).unwrap(),
-            manifest
-        );
-        assert_eq!(
-            std::fs::read(temp.path().join(".okilum/board.toml")).unwrap(),
-            board
-        );
     }
 }
