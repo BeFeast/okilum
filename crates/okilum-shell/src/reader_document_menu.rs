@@ -790,16 +790,11 @@ impl Reader {
                                     .truncate()
                                     .child(name),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.text_muted)
-                                    .child(if scratch {
-                                        "Open Recent or create a new scratch draft."
-                                    } else {
-                                        "Create a note or pick up where you left off."
-                                    }),
-                            ),
+                            .child(div().text_sm().text_color(p.text_muted).child(if scratch {
+                                "Open Recent or create a new scratch draft."
+                            } else {
+                                "Create a note or pick up where you left off."
+                            })),
                     ),
             )
             // A vault without notes yet is new, not broken (#1123).
