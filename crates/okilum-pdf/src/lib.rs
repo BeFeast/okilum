@@ -11,6 +11,7 @@ pub mod fixture;
 pub mod forms;
 pub mod images;
 pub mod ops;
+pub mod outline;
 pub mod output;
 pub mod pages;
 pub mod render;
@@ -47,6 +48,7 @@ pub use images::{
     ExtractError, ExtractedImage, ExtractedImages, ImageFormat, ImageSink, SkipReason,
     SkippedImage, MAX_IMAGE_PIXELS,
 };
+pub use outline::{OutlineEntry, MAX_OUTLINE_DEPTH, MAX_OUTLINE_ENTRIES};
 pub use output::{
     write_output, BoundSource, FileIdentity, ImageFolderSink, OutputCheck, OutputError,
     OutputTarget, PublishedOutput, VerifiedPdf,

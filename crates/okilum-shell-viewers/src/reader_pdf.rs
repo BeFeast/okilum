@@ -10,6 +10,7 @@ use crate::pdf_engine::{
     self, EncryptionInfo, Glyph, OpenError, PageSize, PdfDocument, SearchHit, SecretString, TextBox,
 };
 mod interaction;
+mod outline;
 mod password;
 mod tools;
 use crate::prelude::*;
@@ -484,6 +485,7 @@ pub struct PdfViewer {
     glyphs: HashMap<usize, Arc<[Glyph]>>,
     selection: Option<(usize, usize, usize)>,
     dragging: bool,
+    outline: outline::Outline,
 }
 
 impl PdfViewer {
@@ -546,6 +548,7 @@ impl PdfViewer {
             glyphs: HashMap::new(),
             selection: None,
             dragging: false,
+            outline: outline::Outline::new(),
         };
         Self::resolve_pdf_tool(cx);
         this.open(cx);
@@ -569,6 +572,7 @@ impl PdfViewer {
         self.glyphs.clear();
         self.selection = None;
         self.dragging = false;
+        self.outline.clear();
         match Worker::start(self.path.clone(), self.password.clone()) {
             Ok((worker, events)) => {
                 self.worker = Some(worker);
@@ -672,6 +676,7 @@ impl PdfViewer {
         self.matches.clear();
         self.glyphs.clear();
         self.selection = None;
+        self.outline.clear();
         self.state = State::Unreadable;
         cx.emit(AvailabilityChanged);
         cx.notify();
@@ -697,7 +702,8 @@ impl PdfViewer {
                 if self.encryption.is_none() {
                     self.password = None;
                 }
-                self.document = Some(document);
+                self.document = Some(document.clone());
+                self.load_outline(document, cx);
                 self.owner_prompt = false;
                 self.revision = Some(revision);
                 self.pane.list =
@@ -1007,11 +1013,20 @@ impl Render for PdfViewer {
                     }))
                     .child(self.render_controls(cx))
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(self.render_pages(sizes, window, cx)),
+                            .when(self.outline_visible(), |row| {
+                                row.child(self.render_outline(cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(self.render_pages(sizes, window, cx)),
+                            ),
                     )
                     .into_any_element()
             }
