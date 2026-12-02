@@ -183,13 +183,15 @@ pub(crate) fn list_archived(session: &Path) -> Vec<Listed> {
                 .unwrap_or_default();
             use std::io::Read as _;
             let mut text = Vec::new();
+            let default_label = fallback_label(target.folder(), target.meta.number);
             let label = fs::File::open(&file)
                 .and_then(|file| file.take(8192).read_to_end(&mut text))
                 .ok()
                 .and_then(|_| label(&String::from_utf8_lossy(&text)))
-                .unwrap_or_else(|| fallback_label(target.folder(), target.meta.number));
+                .unwrap_or_else(|| default_label.clone());
             Some(Listed {
                 label,
+                default_label,
                 modified,
                 file,
             })
@@ -275,10 +277,28 @@ pub(crate) fn changed(cx: &App) -> bool {
     cx.has_global::<ArchiveChanged>()
 }
 
+fn live_readers(cx: &App) -> Vec<Entity<Reader>> {
+    // A single-file window has a Reader before its load registers it.
+    // The registry also covers Readers embedded in other views.
+    let mut seen = HashSet::new();
+    let window_readers = cx.windows().into_iter().filter_map(|window| {
+        let root = window.downcast::<Root>()?;
+        root.read(cx).ok()?.view().clone().downcast::<Reader>().ok()
+    });
+    reader_open::readers(cx)
+        .into_iter()
+        .chain(window_readers)
+        .filter(|reader| seen.insert(reader.entity_id()))
+        .collect()
+}
+
 fn refresh(cx: &mut App) {
     cx.set_global(ArchiveChanged);
-    for reader in reader_open::readers(cx) {
-        reader.update(cx, |reader, cx| reader.refresh_recent_drafts(None, cx));
+    for reader in live_readers(cx) {
+        reader.update(cx, |reader, cx| {
+            reader.refresh_recent_drafts(None, cx);
+            reader.refresh_open_drafts(None, cx);
+        });
     }
     if let Some(entry) = reader_startup::entry_entity(cx) {
         entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
@@ -287,14 +307,8 @@ fn refresh(cx: &mut App) {
 
 fn open_paths(cx: &App) -> HashSet<PathBuf> {
     let windows = cx.windows();
-    // A single-file window has a Reader before its load registers it.
-    // The registry also covers Readers embedded in other views.
-    let window_readers = windows.iter().filter_map(|window| {
-        let root = window.downcast::<Root>()?;
-        root.read(cx).ok()?.view().clone().downcast::<Reader>().ok()
-    });
     let mut paths = HashSet::new();
-    for reader in reader_open::readers(cx).into_iter().chain(window_readers) {
+    for reader in live_readers(cx) {
         let reader = reader.read(cx);
         if !windows.contains(&reader.reader_window) {
             continue;
@@ -543,7 +557,20 @@ mod tests {
         assert!(archive_one(&session, &stale, now, 30).unwrap());
         assert!(!archive_one(&session, &fresh, now, 30).unwrap());
         assert!(!empty.exists() && !stale.exists() && fresh.is_file());
-        assert_eq!(list_archived(&session).len(), 2);
+        let archived_list = list_archived(&session);
+        assert_eq!(archived_list.len(), 2);
+        let empty_listed = archived_list
+            .iter()
+            .find(|item| item.file == archived(&session, &empty))
+            .expect("empty draft listed");
+        assert_eq!(empty_listed.label, "Untitled");
+        assert_eq!(empty_listed.default_label, "Untitled");
+        let stale_listed = archived_list
+            .iter()
+            .find(|item| item.file == archived(&session, &stale))
+            .expect("stale draft listed");
+        assert_eq!(stale_listed.label, "Stale scratch");
+        assert_eq!(stale_listed.default_label, "Untitled 2");
         for draft in [&empty, &stale] {
             restore(&session, &archived(&session, draft)).unwrap();
             assert!(draft.is_file());
