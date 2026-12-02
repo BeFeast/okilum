@@ -837,6 +837,14 @@ impl Reader {
                             .p_4()
                             .pb_0()
                             .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .debug_selector(|| "recent-gallery-title".into())
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Recent (all vaults)"),
+                            )
                             .when_some(self.nav_scope(), |row, scope| {
                                 row.child(self.render_recent_gallery_scope(scope, cx))
                             })
@@ -1168,7 +1176,7 @@ impl Reader {
                             .py_1()
                             .text_size(px(12.))
                             .text_color(palette.text_muted)
-                            .child("Recent notes"),
+                            .child("Recent in this window"),
                     )
                     .child(
                         v_flex()

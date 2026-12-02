@@ -605,6 +605,10 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selector = format!("title-{}", menu.id());
+        let tooltip = match menu {
+            Menu::Recent => "Recent (all vaults)",
+            Menu::Pinned => label,
+        };
         let button = Button::new(SharedString::from(selector.clone()))
             .ghost()
             .icon(Icon::default().path(icon))
@@ -613,7 +617,7 @@ impl Reader {
             .selected(self.title_nav.menu == Some(menu))
             .h(px(28.))
             .rounded(px(6.))
-            .tooltip(label)
+            .tooltip(tooltip)
             .debug_selector(move || selector.clone())
             .on_click(
                 cx.listener(move |this, _, window, cx| this.toggle_nav_menu(menu, window, cx)),

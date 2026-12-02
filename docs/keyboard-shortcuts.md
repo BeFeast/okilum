@@ -115,6 +115,22 @@ scratch» button tooltip in Recent, the Keyboard shortcuts list, and on the star
 screen alongside `Ctrl+N` / `⌘N`. The action is `okilum::NewUntitled` (Global
 context) and can be rebound here.
 
+## Recent lists and drafts (#3457)
+
+Okilum keeps each recent list distinctly named and groups scratch drafts under a
+single **Drafts** section shown first wherever drafts appear: **Recent (all
+vaults)** holds scratch drafts (under **Drafts**) followed by recently opened
+notes and standalone files across all vaults, opened from the toolbar **Recent**
+button, **File → Recent (all vaults)…**, or the window menu (`okilum::ShowRecentFiles`);
+**Recent in `<vault>`** holds only the open vault's own recent notes with a
+**Drafts & Recent (all vaults)…** pointer to open all-vault recents and drafts,
+opened from the toolbar `<vault> ▾` menu (and shown on the empty vault page);
+the **Start screen** groups scratch drafts under **Drafts** ahead of **Recent
+vaults**, opened on launch or via **New Window**; **Recent in this window**
+cycles notes and drafts opened in the current window via `Ctrl+Tab` /
+`Ctrl+Shift+Tab`; and **Quick open → Recent** lists the current vault's recent
+notes inside `Ctrl/Cmd+P`.
+
 ## File and precedence
 
 `keymap.json` lives beside the other JSON preferences, under

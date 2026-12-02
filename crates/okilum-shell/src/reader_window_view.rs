@@ -157,7 +157,7 @@ pub(super) fn reader_more_menu(
                     .menu("Recover link moves…", Box::new(RecoverLinkMoves))
             })
             .separator()
-            .menu("Recent files…", Box::new(ShowRecentFiles))
+            .menu("Recent (all vaults)…", Box::new(ShowRecentFiles))
             .menu("Open file…", Box::new(reader_open::OpenFile))
             .menu("Open folder…", Box::new(reader_open::OpenFolder))
             .menu(mode_label, Box::new(SwitchWindowMode))

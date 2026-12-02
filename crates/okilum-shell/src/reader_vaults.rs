@@ -196,7 +196,20 @@ fn populate(
                 }),
             );
         }
-        menu = menu.separator();
+    }
+    if !single_file {
+        let open_all = reader.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new("Drafts & Recent (all vaults)…").on_click(
+                    move |_, window, cx| {
+                        let _ = open_all.update(cx, |this, cx| {
+                            this.toggle_recent_gallery(window, cx);
+                        });
+                    },
+                ),
+            )
+            .separator();
     }
     menu = menu.label("Known vaults");
     if !state.loaded {

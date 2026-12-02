@@ -780,12 +780,18 @@ impl Entry {
             let count = Launch::ALL.len();
             self.view.action = to(self.view.action, count).min(count - 1);
         } else {
-            let count = self.rows(cx).len();
+            let rows = self.rows(cx);
+            let count = rows.len();
             if count == 0 {
                 return;
             }
             self.view.selected = to(self.view.selected, count).min(count - 1);
-            self.view.scroll.scroll_to_item(self.view.selected);
+            let has_drafts = rows.iter().any(|row| matches!(row, Row::Draft(_)));
+            let in_vaults = matches!(rows.get(self.view.selected), Some(Row::Vault(_)));
+            let heading_offset = usize::from(has_drafts) + usize::from(in_vaults);
+            self.view
+                .scroll
+                .scroll_to_item(self.view.selected + heading_offset);
         }
         cx.notify();
     }
@@ -1281,7 +1287,35 @@ impl Entry {
                     .track_scroll(&self.view.scroll)
             });
         let entity = cx.entity().downgrade();
+        let mut saw_draft_heading = false;
+        let mut saw_vault_heading = false;
+        let section_heading = |selector: &'static str, label: &'static str, top_pad: bool| {
+            div()
+                .debug_selector(move || selector.into())
+                .px_3()
+                .when(top_pad, |el| el.pt_2())
+                .pb_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .child(label)
+        };
         for (index, item) in shown.into_iter().enumerate() {
+            match &item.row {
+                Row::Draft(_) if !saw_draft_heading => {
+                    saw_draft_heading = true;
+                    list = list.child(section_heading("startup-section-drafts", "Drafts", false));
+                }
+                Row::Vault(_) if !saw_vault_heading => {
+                    saw_vault_heading = true;
+                    list = list.child(section_heading(
+                        "startup-section-vaults",
+                        "Recent vaults",
+                        saw_draft_heading,
+                    ));
+                }
+                _ => {}
+            }
             let selected = index == self.view.selected;
             list = list.child(self.recent_row(
                 index,
