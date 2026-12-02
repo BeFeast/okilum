@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
+pub use tools::confirm_copy;
 
 /// Space between pages and above the first one.
 const PAGE_GAP: f32 = 12.;

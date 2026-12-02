@@ -1,9 +1,6 @@
 //! Reader glue for inline PDF viewer (#477, #3238).
 use super::*;
-use gpui_component::{
-    dialog::{DialogAction, DialogClose, DialogFooter},
-    WindowExt as _,
-};
+use gpui_component::WindowExt as _;
 pub(crate) use okilum_shell_viewers::reader_pdf::*;
 use pdf_engine::{pages, reader_output};
 
@@ -48,7 +45,7 @@ impl Reader {
             let root = root.clone();
             let paths = paths.clone();
             let reader = reader.clone();
-            dialog
+            let dialog = dialog
                 .title("Merge selected PDFs")
                 .width(px(520.))
                 .child(
@@ -63,13 +60,8 @@ impl Reader {
                                 .children(paths.iter().map(|path| div().child(path.clone()))),
                         )
                         .child("Pages follow the list order. The copy may omit bookmarks, interactive forms, attachments and signatures."),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().child(Button::new("cancel-pdf-merge").label("Cancel")))
-                        .child(DialogAction::new().child(Button::new("save-pdf-merge").primary().label("Save merged copy"))),
-                )
-                .on_ok(move |_, window, cx| {
+                );
+            confirm_copy(dialog, "Save merged copy", move |window, cx| {
                     let _ = reader.update(cx, |reader, cx| {
                         if reader.vault_root == root && !reader.batch.running && !reader.batch.pdf_merge_running {
                             reader.merge_pdfs(root.clone(), paths.clone(), filename.clone(), window, cx);

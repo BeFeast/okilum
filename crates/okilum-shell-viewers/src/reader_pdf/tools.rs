@@ -2,7 +2,7 @@
 use super::*;
 use crate::reader_toast;
 use gpui_component::{
-    dialog::{DialogAction, DialogClose, DialogFooter},
+    dialog::{Dialog, DialogFooter},
     menu::{PopupMenu, PopupMenuItem},
 };
 use pdf_engine::{
@@ -220,7 +220,7 @@ impl PdfViewer {
             let target = viewer.clone();
             let path = path.clone();
             let source = source.clone();
-            dialog
+            let dialog = dialog
                 .title(edit.title())
                 .child(
                     v_flex()
@@ -229,13 +229,8 @@ impl PdfViewer {
                         .child(Input::new(&input))
                         .child(format!("Save a new PDF beside {}.", path.file_name().unwrap_or_default().to_string_lossy()))
                         .child("The copy may omit bookmarks, interactive forms, attachments and signatures."),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().child(Button::new("cancel-pdf-pages").label("Cancel")))
-                        .child(DialogAction::new().child(Button::new("save-pdf-pages").primary().label("Save copy"))),
-                )
-                .on_ok(move |_, window, cx| {
+                );
+            confirm_copy(dialog, "Save copy", move |window, cx| {
                     let pages = match parse_pages(input.read(cx).value().as_ref(), count) {
                         Ok(pages) => pages,
                         Err(error) => {
@@ -318,6 +313,37 @@ impl PdfViewer {
         })
         .detach();
     }
+}
+
+/// Bind the dialog's keyboard confirmation and visible button to the same
+/// validation and dispatch. Only a successful submission closes the dialog.
+pub fn confirm_copy(
+    dialog: Dialog,
+    label: &'static str,
+    submit: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) -> Dialog {
+    let submit = Rc::new(submit);
+    let click_submit = submit.clone();
+    dialog
+        .on_ok(move |_, window, cx| submit(window, cx))
+        .footer(
+            DialogFooter::new()
+                .child(
+                    Button::new("cancel-pdf-copy")
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(
+                    Button::new("save-pdf-copy")
+                        .primary()
+                        .label(label)
+                        .on_click(move |_, window, cx| {
+                            if click_submit(window, cx) {
+                                window.close_dialog(cx);
+                            }
+                        }),
+                ),
+        )
 }
 
 #[derive(Clone, PartialEq)]
