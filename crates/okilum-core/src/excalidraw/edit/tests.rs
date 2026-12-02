@@ -320,7 +320,7 @@ fn save_as_copy_keeps_the_edit_beside_an_untouched_original() {
 
 #[test]
 fn conflict_copies_stay_drawings() {
-    let name = |rel: &str| conflict_copy(Path::new(rel)).to_string_lossy().into_owned();
+    let name = |rel: &str| crate::vault::note_path(&conflict_copy(Path::new(rel)));
     let plain = name("a/Plan.excalidraw");
     assert!(plain.starts_with("a/Plan.okilum-conflict-") && plain.ends_with(".excalidraw"));
     let upper = name("Plan.Excalidraw.MD");

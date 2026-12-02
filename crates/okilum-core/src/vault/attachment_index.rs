@@ -209,7 +209,7 @@ mod tests {
 
     fn project(files: usize) -> Vault {
         let mut vault = Vault::from_note_paths(["notes/message.md".into()]);
-        vault.root = std::path::PathBuf::from("/vault");
+        vault.root = std::path::absolute("synthetic-vault").unwrap();
         vault.inventory_scanned = true;
         vault.inventory_complete = true;
         for i in 0..files {
@@ -245,7 +245,8 @@ mod tests {
             1,
             "positive control: the first file-link render builds the index"
         );
-        assert!(first.contains("/vault/assets/diagram.png"), "{first}");
+        let image = url::Url::from_file_path(vault.root.join("assets/diagram.png")).unwrap();
+        assert!(first.contains(image.as_str()), "{first}");
         for _ in 0..20 {
             assert_eq!(render(&vault), first, "cached index resolves identically");
         }
@@ -337,8 +338,7 @@ mod tests {
     #[test]
     fn inventory_mutations_rebuild_the_index_from_current_identities() {
         let mut vault = project(10);
-        vault.warm_attachment_index();
-        let stale = vault.attachment_index_identity();
+        let stale = vault.attachment_index();
         vault.set_attachment_identity("assets/new.png", true);
         assert!(
             !vault.attachment_index_ready(),
@@ -347,14 +347,15 @@ mod tests {
         let rendered =
             crate::render::reader_document_from_source(&vault, "notes/message.md", "![](new.png)")
                 .rendered;
-        assert!(rendered.contains("/vault/assets/new.png"), "{rendered}");
-        assert_ne!(vault.attachment_index_identity(), stale);
+        let image = url::Url::from_file_path(vault.root.join("assets/new.png")).unwrap();
+        assert!(rendered.contains(image.as_str()), "{rendered}");
+        assert!(!Arc::ptr_eq(&vault.attachment_index(), &stale));
 
         vault.set_attachment_identity("assets/new.png", false);
         let rendered =
             crate::render::reader_document_from_source(&vault, "notes/message.md", "![](new.png)")
                 .rendered;
-        assert!(!rendered.contains("/vault/assets/new.png"), "{rendered}");
+        assert!(!rendered.contains(image.as_str()), "{rendered}");
 
         vault.warm_attachment_index();
         vault.register_created_note("notes/other.md");

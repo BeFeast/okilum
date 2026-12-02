@@ -1337,7 +1337,24 @@ mod tests {
     fn yaml_quotes_cannot_escape_into_properties() {
         let dir = fixture();
         let root = dir.path().canonicalize().unwrap();
-        let p = Preview::prepare(&root, "Old/Заметка 🧠.md", "New/Quote\".md").unwrap();
+        let preview = Preview::prepare(&root, "Old/Заметка 🧠.md", "New/Quote\".md");
+        if cfg!(windows) {
+            assert!(preview
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Invalid Windows filename"));
+            let source = "---\nrelated: \"[[Old]]\"\n---\n";
+            let range = syntax::targets(source).pop().unwrap().range;
+            assert!(
+                syntax::validate_frontmatter_replacement(source, range, "Quote\"")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("YAML escaping")
+            );
+            return;
+        }
+        let p = preview.unwrap();
         let original = fs::read_to_string(root.join("Refs/Входящие.md")).unwrap();
         let rewritten = p.rewritten("Refs/Входящие.md").unwrap();
         assert_eq!(
