@@ -167,3 +167,15 @@ Acceptance also covers light/dark Linux before/after, duplicate geometry near
 screen edges and on a secondary display, explicit note versus an older empty
 selection, global preference refresh in both windows, and independent history
 and scroll after duplication.
+
+## Opened files and drafts (#3457)
+
+| Entry point | Display label | What it shows | Where the list lives |
+| --- | --- | --- | --- |
+| Reader toolbar | **Recent files** | Files opened across vaults and on their own, with scratch drafts first under **Drafts** | Opens the shared **Recent (all vaults)** gallery |
+| Vault menu | `Opened files in <vault>…` | Opened files from the current vault, with the gallery's **Drafts** section above them | The former menu rows are folded into the same gallery with the vault filter selected. **All vaults** returns to the global view. |
+| File menu (More on Linux) and Keyboard shortcuts | **Recent (all vaults)** | The same file history and **Drafts** section as the toolbar | Opens the same gallery. **New scratch** is available here and through the existing shortcut. |
+| Start screen | **Recent vaults** and **Drafts** | Vault folders and scratch drafts available for recovery at launch | Keeps the vault picker and the startup **Drafts** section. Opened file history is available from a Reader window. |
+
+The two gallery entry points for all vaults open the same view. The vault
+menu selects a filter without changing the saved project navigation scope.
