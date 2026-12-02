@@ -10,6 +10,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod discard;
+
 /// Below the session directory; never inside a vault or an index.
 const DIRECTORY: &str = "untitled";
 /// The one document of a draft folder.
@@ -1026,6 +1028,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if discard::pending(&file, cx) {
+            return;
+        }
         if self.single_file && self.vault_root.join(&self.pane.current_rel) == file {
             return;
         }
@@ -1039,16 +1044,20 @@ impl Reader {
                 window,
                 cx,
             );
-        } else if let Err(error) = reader_open::open_window(
-            Opts {
+        } else {
+            let opts = Opts {
                 open_path: Some(file),
                 single_file: true,
                 session_directory: self.session_directory.clone(),
                 ..Default::default()
-            },
-            cx,
-        ) {
-            reader_open::show_error(error, cx);
+            };
+            // Window reuse inspects all Readers, including this one once its
+            // current update has ended.
+            cx.defer(move |cx| {
+                if let Err(error) = reader_open::open_window(opts, cx) {
+                    reader_open::show_error(error, cx);
+                }
+            });
         }
     }
 

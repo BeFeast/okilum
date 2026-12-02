@@ -48,6 +48,33 @@ pub(crate) struct OpenFile {
 }
 impl EventEmitter<OpenFile> for Gallery {}
 
+pub(super) struct DiscardDraft(pub PathBuf);
+impl EventEmitter<DiscardDraft> for Gallery {}
+
+fn draft_menu(
+    row: Stateful<Div>,
+    entry: &reader_title_nav::Entry,
+    cx: &Context<Gallery>,
+) -> AnyElement {
+    if !entry.unsaved {
+        return row.into_any_element();
+    }
+    let file = PathBuf::from(&entry.path);
+    let gallery = cx.weak_entity();
+    row.context_menu(move |menu, _, _| {
+        let file = file.clone();
+        let gallery = gallery.clone();
+        menu.item(
+            gpui_component::menu::PopupMenuItem::new(reader_untitled::discard::LABEL).on_click(
+                move |_, _, cx| {
+                    let _ = gallery.update(cx, |_, cx| cx.emit(DiscardDraft(file.clone())));
+                },
+            ),
+        )
+    })
+    .into_any_element()
+}
+
 #[derive(Clone)]
 enum Preview {
     Loading,
@@ -507,6 +534,7 @@ impl Render for Gallery {
                                 this.accept(cx);
                             }
                         }))
+                        .map(|row| draft_menu(row, entry, cx))
                 }))
                 .into_any_element()
         } else {
@@ -605,6 +633,7 @@ impl Render for Gallery {
                                 this.accept(cx);
                             }
                         }))
+                        .map(|card| draft_menu(card, entry, cx))
                 }))
                 .into_any_element()
         };
