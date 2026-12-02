@@ -752,6 +752,11 @@ fn reusable_roots(cx: &App) -> Vec<PathBuf> {
 
 actions!(reader_open, [OpenFile, OpenFolder, NewVault, NewWindow]);
 
+#[cfg(target_os = "macos")]
+pub(crate) const NEW_SCRATCH_KEY: &str = "cmd-alt-n";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const NEW_SCRATCH_KEY: &str = "alt-n";
+
 pub(crate) fn install(cx: &mut App) {
     cx.set_global(Readers::default());
     cx.set_global(super::reader_startup::Startup::default());
@@ -762,7 +767,10 @@ pub(crate) fn install(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(file_key, OpenFile, None),
         KeyBinding::new(folder_key, OpenFolder, None),
+        // Secondary fallback from #3436; bound first so NEW_SCRATCH_KEY
+        // has highest precedence in menus, tooltips and hints (#3458).
         KeyBinding::new("secondary-f7", super::NewUntitled, None),
+        KeyBinding::new(NEW_SCRATCH_KEY, super::NewUntitled, None),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-shift-n", NewWindow, None)]);

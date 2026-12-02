@@ -1126,7 +1126,10 @@ mod tests {
         assert_eq!(row("New note").keys, [Os::CURRENT.shortcut("secondary-n")]);
         assert_eq!(
             row("New scratch").keys,
-            [Os::CURRENT.shortcut("secondary-f7")]
+            [
+                Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY),
+                Os::CURRENT.shortcut("secondary-f7"),
+            ]
         );
         assert_eq!(row("New scratch").group, Group::Notes);
         // #3208: the start screen's own keys are listed under their group.
@@ -1359,6 +1362,39 @@ mod tests {
             "# One\n\nBody\n"
         );
         let _ = std::fs::remove_dir_all(&fixture);
+    }
+
+    #[gpui::test]
+    fn new_scratch_3458_primary_shortcut_and_file_menu(cx: &mut TestAppContext) {
+        let keymap = reader_keymap(cx);
+        // Primary binding is discoverable and highest-precedence for menus,
+        // tooltips, and the start screen; secondary-f7 remains as fallback.
+        let keys = keys_for(&keymap, NewUntitled::name_for_type(), Os::CURRENT);
+        assert_eq!(
+            keys,
+            [
+                Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY),
+                Os::CURRENT.shortcut("secondary-f7"),
+            ]
+        );
+        assert_eq!(Os::Mac.shortcut("cmd-alt-n"), "⌥⌘N");
+        assert_eq!(Os::Linux.shortcut("alt-n"), "Alt+N");
+        assert_eq!(Os::Windows.shortcut("alt-n"), "Alt+N");
+        let shown = cx.read(|cx| shortcut(&NewUntitled, cx));
+        assert_eq!(
+            shown.as_deref(),
+            Some(Os::CURRENT.shortcut(reader_open::NEW_SCRATCH_KEY).as_str())
+        );
+        // File menu exposes NewUntitled so native menus render the live key.
+        let file_menu = reader_open::file_menu();
+        assert!(
+            file_menu.items.iter().any(|item| matches!(
+                item,
+                gpui::MenuItem::Action { action, .. }
+                    if action.name() == NewUntitled::name_for_type()
+            )),
+            "File menu must contain NewUntitled"
+        );
     }
 
     #[gpui::test]
