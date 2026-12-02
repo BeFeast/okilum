@@ -60,7 +60,7 @@ steps:
     click_region: [0, 85, 1366, 75]
     wait: 2
     region: [0, 38, 1366, 740]
-    text_order: [Harbor Tools, state/dev/harbor-tools, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
+    text_order: [Harbor Tools, harbor-tools, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
     text_absent: Novault
     t3_tracked:
       project: harbor
@@ -73,7 +73,7 @@ steps:
     click: [1298, 705]
     wait: 2
     region: [0, 38, 1366, 740]
-    text_order: [Harbor Tools, state/dev/harbor-tools, Folder and T3 tracking kept]
+    text_order: [Harbor Tools, harbor-tools, Folder and T3 tracking kept]
     text_absent: Novault
     t3_tracked:
       project: harbor
@@ -102,7 +102,7 @@ steps:
     click_word: Link
     click_region: [0, 85, 1366, 75]
     wait: 2
-    text_order: [Research Desk, state/dev/research-desk]
+    text_order: [Research Desk, research-desk]
     text_absent: Novault
     t3_tracked:
       project: research
