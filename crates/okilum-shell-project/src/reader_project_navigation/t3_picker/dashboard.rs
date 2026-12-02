@@ -385,7 +385,13 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .enumerate()
                 .map(|(index, note)| review_row::<H>(index, &note.title, &note.path, cx)),
         )
-        .when(!has_waiting, |card| card.child(empty(cx)));
+        .when(!has_waiting, |card| {
+            card.child(empty(
+                "Nothing is waiting for you.",
+                "Open questions from ops/oleg-questions.md and T3 threads that ask for your input appear here.",
+                cx,
+            ))
+        });
 
     let running_card = card("Running now", "project threads in T3", cx)
         .children(running.iter().map(|(thread, child)| {
@@ -400,9 +406,6 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 cx,
             )
         }))
-        .when(running.is_empty() && open.is_empty(), |card| {
-            card.child(empty(cx))
-        })
         .when(!open.is_empty(), |card| {
             let open_expanded = directory.dashboard.open_expanded;
             card.child(
@@ -429,7 +432,40 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                         .map(|thread| t3_thread_row::<H>(thread, RowKind::Open, now, cx)),
                 )
             })
-        });
+        })
+        .when(!done.is_empty(), |card| {
+            card.child(
+                h_flex()
+                    .id("t3-running-finished")
+                    .gap_2()
+                    .pt_1()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(palette.text))
+                    .child(dot(palette.border_subtle))
+                    .child(format!(
+                        "{} {} finished today ▸",
+                        done.len(),
+                        if done.len() == 1 { "thread" } else { "threads" }
+                    ))
+                    .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                        let dashboard = &mut this.navigation_mut().t3.dashboard;
+                        dashboard.expanded = !dashboard.expanded;
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(
+            running.is_empty() && open.is_empty() && done.is_empty(),
+            |card| {
+                card.child(empty(
+                    "No threads are running.",
+                    "Threads this project runs in T3 appear here with their PRs and checks.",
+                    cx,
+                ))
+            },
+        );
 
     let done_card = card("Done today", "settled threads + merged PRs", cx)
         .children(
@@ -457,9 +493,15 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                     })),
             )
         })
-        .when(done.is_empty(), |card| card.child(empty(cx)));
+        .when(done.is_empty(), |card| {
+            card.child(empty(
+                "Nothing finished today yet.",
+                "Threads settled today and their merged PRs appear here.",
+                cx,
+            ))
+        });
 
-    let notes_card = entry.vault_folder.as_deref().map(|folder| {
+    let notes_card = if let Some(folder) = entry.vault_folder.as_deref() {
         let today = now.date_naive();
         card("Notes", "project folder + log", cx)
             .children(blocks.notes.iter().enumerate().map(|(index, note)| {
@@ -481,7 +523,13 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                     cx,
                 )
             }))
-            .when(blocks.notes.is_empty(), |card| card.child(empty(cx)))
+            .when(blocks.notes.is_empty(), |card| {
+                card.child(empty(
+                    "No notes yet.",
+                    "Notes from the project's vault folder and its log appear here, newest first.",
+                    cx,
+                ))
+            })
             .child(h_flex().child(t3_dashboard_files(
                 host,
                 "t3-project-all-notes",
@@ -489,18 +537,43 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 folder,
                 cx,
             )))
-    });
+    } else {
+        // A T3 project without a vault folder: say why the vault blocks are
+        // missing and where to fix it, instead of an empty card.
+        card("Notes", "project folder + log", cx)
+            .child(empty(
+                "No vault folder for this project.",
+                "Notes, questions, the stage goal and builds come from the project's folder in the vault. Add that folder to the project's tracked folders in T3.",
+                cx,
+            ))
+            .child(
+                h_flex().pt_1().child(
+                    Button::new("t3-notes-open-in-t3")
+                        .small()
+                        .outline()
+                        .label("Open in T3 ↗")
+                        .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                            open_t3_project_in_desktop(this, cx);
+                        })),
+                ),
+            )
+    };
+    // Without T3 threads the thread blocks have no source: the error line
+    // above explains it, so they are hidden instead of shown empty.
+    let threads_available = directory.thread_error(entry).is_none();
 
     div()
         .id("t3-project-overview")
         .size_full()
         .overflow_y_scroll()
         .child(
+            // The mockup fills the space left of the Manager pane; the cap only
+            // keeps lines readable on very wide windows.
             v_flex()
-                .max_w(px(1040.))
-                .mx_auto()
-                .px_5()
-                .py_4()
+                .w_full()
+                .max_w(px(1600.))
+                .px_6()
+                .py_5()
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
                 .when_some(directory.thread_error(entry), |view, error| {
@@ -517,7 +590,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                             .text_sm()
                             .text_color(palette.text_muted)
                             .text_ellipsis()
-                            .child(format!("Stage goal: {goal}")),
+                            .child(format!("Stage goal (from @index.md): {goal}")),
                     )
                 })
                 .when(!blocks.builds.is_empty(), |view| {
@@ -529,10 +602,13 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                         .grid_cols(2)
                         .gap_3()
                         .w_full()
-                        .child(waiting_card)
-                        .child(running_card)
-                        .child(done_card)
-                        .children(notes_card),
+                        .when(threads_available || has_waiting, |grid| {
+                            grid.child(waiting_card)
+                        })
+                        .when(threads_available, |grid| {
+                            grid.child(running_card).child(done_card)
+                        })
+                        .child(notes_card),
                 ),
         )
         .into_any_element()
@@ -574,10 +650,19 @@ fn card<H: Host>(title: &'static str, source: &'static str, cx: &mut Context<H>)
         )
 }
 
-fn empty<H: Host>(cx: &mut Context<H>) -> gpui::Div {
-    div()
-        .text_color(okilum_shell_kit::brand::palette(cx).text_muted)
-        .child("—")
+/// A designed empty state: what is missing, then where it comes from.
+fn empty<H: Host>(title: &'static str, detail: &'static str, cx: &mut Context<H>) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    v_flex()
+        .gap_1()
+        .py(px(5.))
+        .child(div().text_sm().child(title))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(detail),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -835,13 +920,13 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
         .flex_wrap()
         .child(okilum_shell_kit::projects_picker::t3_icon(
             &entry.project,
-            30.,
+            40.,
             cx,
         ))
         .child(
             div()
-                .text_xl()
-                .font_semibold()
+                .text_2xl()
+                .font_bold()
                 .child(entry.project.name.clone()),
         )
         .child(div().flex_1())
