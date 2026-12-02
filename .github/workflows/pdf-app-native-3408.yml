@@ -1,0 +1,46 @@
+name: PDF app native clippy (PR 3408)
+on:
+  push:
+    branches: ['pdf-app-native-checks/3408-840f34990']
+permissions:
+  contents: read
+jobs:
+  clippy:
+    name: PDF app clippy (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve vendor patch line endings
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v4
+        with:
+          ref: 840f3499010f205bd1c35f766e4d9ec23ff7fa52
+          persist-credentials: false
+      - name: Verify checked-out PR head
+        env:
+          EXPECTED_ARCH: ${{ runner.os == 'macOS' && 'arm64' || 'x86_64' }}
+        run: |
+          git log -1 --format=%H
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test "$(git rev-parse HEAD)" = 840f3499010f205bd1c35f766e4d9ec23ff7fa52
+      - name: Prepare and verify vendored dependencies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/vendor-setup.sh
+          bash scripts/vendor-setup.sh --verify
+      - name: Compile PDF crates and native publication paths
+        run: cargo check --locked -p okilum-pdf -p okilum-pdf-app --all-targets
