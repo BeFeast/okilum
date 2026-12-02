@@ -354,6 +354,49 @@ fn image_quality_stepper(cx: &App) -> impl IntoElement {
         )
 }
 
+fn draft_archive_controls(cx: &App) -> impl IntoElement {
+    let days = reader_ui_state::draft_archive_days(cx);
+    h_flex()
+        .gap_2()
+        .when_some(days, |controls, days| {
+            controls
+                .child(
+                    Button::new("draft-archive-fewer-days")
+                        .small()
+                        .label("−")
+                        .tooltip("Archive sooner")
+                        .disabled(days <= 1)
+                        .on_click(move |_, _, cx| {
+                            reader_ui_state::set_draft_archive_days(Some(days - 1), cx);
+                        }),
+                )
+                .child(format!("{days} days"))
+                .child(
+                    Button::new("draft-archive-more-days")
+                        .small()
+                        .label("+")
+                        .tooltip("Archive later")
+                        .disabled(days >= reader_ui_state::MAX_DRAFT_ARCHIVE_DAYS)
+                        .on_click(move |_, _, cx| {
+                            reader_ui_state::set_draft_archive_days(Some(days + 1), cx);
+                        }),
+                )
+        })
+        .child(
+            Button::new("draft-archive-toggle")
+                .small()
+                .label(if days.is_some() { "Never" } else { "Enable" })
+                .on_click(move |_, _, cx| {
+                    reader_ui_state::set_draft_archive_days(
+                        days.is_none()
+                            .then_some(reader_ui_state::DEFAULT_DRAFT_ARCHIVE_DAYS),
+                        cx,
+                    );
+                }),
+        )
+        .when(days.is_none(), |controls| controls.child("Never"))
+}
+
 fn image_import_settings(cx: &App) -> impl IntoElement {
     let options = reader_ui_state::image_import_options(cx);
     v_flex().gap_4()
@@ -1692,6 +1735,12 @@ impl Settings {
             Section::Keyboard => content.children(self.keyboard.clone()).into_any_element(),
             Section::Editor => content
                 .child(note_open_mode_setting(cx))
+                .child(setting_row(
+                    "Archive closed scratch drafts",
+                    "Move empty or inactive scratch drafts to Archived drafts in Recent. Restore them at any time.",
+                    draft_archive_controls(cx),
+                    cx,
+                ))
                 .child(image_import_settings(cx))
                 .child(setting_row(
                     "Ask before copying files larger than",

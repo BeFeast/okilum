@@ -1348,6 +1348,24 @@ impl Entry {
             })
             .bg(p.sidebar)
             .child(filter)
+            .when_some(
+                self.state
+                    .directory
+                    .clone()
+                    .filter(|_| !self.state.listing.archived_drafts.is_empty()),
+                |pane, session| {
+                    pane.child(
+                        div()
+                            .px_3()
+                            .pb_2()
+                            .child(super::reader_untitled::archive::menu(
+                                Button::new("startup-archived-drafts").small().ghost(),
+                                session,
+                                &self.state.listing.archived_drafts,
+                            )),
+                    )
+                },
+            )
             .children(self.state.notice.as_ref().map(|notice| {
                 div()
                     .px_4()

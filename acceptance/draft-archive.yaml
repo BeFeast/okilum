@@ -1,0 +1,74 @@
+# Launch with a stale draft on screen. Recent archives only the closed empty
+# and stale drafts, and restores both with one action each.
+appearance: light
+region: [0, 0, 1366, 768]
+ready_text: Open Indigo Scratch
+open_state: untitled/40000000-0000-4000-8000-000000000000/Untitled.md
+rig:
+  persistent_pointer: true
+preferences:
+  recent_previews: false
+  draft_archive_days: 30
+generate:
+  - path: Vault Control.md
+    kind: text
+    text: "Vault content stays put"
+state_files:
+  - path: untitled/10000000-0000-4000-8000-000000000000/draft.json
+    text: '{"created": 1795000000, "number": 17}'
+  - path: untitled/10000000-0000-4000-8000-000000000000/Untitled.md
+    text: ""
+  - path: untitled/20000000-0000-4000-8000-000000000000/draft.json
+    text: '{"created": 1795000000, "number": 18}'
+  - path: untitled/20000000-0000-4000-8000-000000000000/Untitled.md
+    text: "Amber Archive Scratch"
+  - path: untitled/30000000-0000-4000-8000-000000000000/draft.json
+    text: '{"created": 1795000000, "number": 19}'
+  - path: untitled/30000000-0000-4000-8000-000000000000/Untitled.md
+    text: "Green Recent Scratch"
+  - path: untitled/40000000-0000-4000-8000-000000000000/draft.json
+    text: '{"created": 1795000000, "number": 20}'
+  - path: untitled/40000000-0000-4000-8000-000000000000/Untitled.md
+    text: "Open Indigo Scratch"
+state_mtime:
+  untitled/10000000-0000-4000-8000-000000000000/Untitled.md: 1
+  untitled/20000000-0000-4000-8000-000000000000/Untitled.md: 31
+  untitled/30000000-0000-4000-8000-000000000000/Untitled.md: 29
+  untitled/40000000-0000-4000-8000-000000000000/Untitled.md: 31
+steps:
+  - id: archive-count
+    click: [86, 23]
+    wait: 1.5
+    text: Archived drafts (2)
+    text_absent: Amber Archive Scratch
+    state_files:
+      drafts-archive/*/Untitled.md: 2
+      untitled/30000000-0000-4000-8000-000000000000/Untitled.md: 1
+      untitled/40000000-0000-4000-8000-000000000000/Untitled.md: 1
+    vault_files:
+      "Vault Control.md": 1
+      "**/*.md": 1
+  - id: archive-list
+    click: [365, 88]
+    wait: 0.5
+    region: [299, 105, 198, 54]
+    text_order: [Restore Untitled 17, Restore Amber Archive Scratch]
+  - id: restore-empty
+    click: [370, 118]
+    wait: 0.5
+    text: Archived drafts (1)
+    state_files:
+      untitled/10000000-0000-4000-8000-000000000000/Untitled.md: 1
+  - id: reopen-archive
+    click: [365, 88]
+    wait: 0.5
+    text: Restore Amber Archive Scratch
+  - id: restore-stale
+    click: [380, 118]
+    wait: 0.5
+    text: Amber Archive Scratch
+    state_files:
+      drafts-archive/*/Untitled.md: 0
+      untitled/20000000-0000-4000-8000-000000000000/Untitled.md: 1
+    vault_files:
+      "**/*.md": 1
