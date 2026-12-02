@@ -136,7 +136,11 @@ impl Actions {
     /// Under the Manager composer: the last send error and «Retry same
     /// message» for each retained message T3 has not confirmed. Shown with or
     /// without pending requests, so a failed send never blocks silently.
-    pub(crate) fn render_composer_status(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_composer_status(
+        &mut self,
+        show_error: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let pending: Vec<_> = self
             .records
             .iter()
@@ -145,7 +149,8 @@ impl Actions {
             })
             .cloned()
             .collect();
-        if pending.is_empty() && self.error.is_none() {
+        let error = self.error.clone().filter(|_| show_error);
+        if pending.is_empty() && error.is_none() {
             return None;
         }
         let mut status = v_flex().gap_1().min_w_0().text_sm();
@@ -191,18 +196,15 @@ impl Actions {
         }
         Some(
             status
-                .when_some(self.error.clone(), |status, error| status.child(error))
+                .when_some(error, |status, error| status.child(error))
                 .into_any_element(),
         )
     }
 
-    /// A send failed before T3 or the journal kept the message.
-    pub(crate) fn message_lost(&self) -> bool {
-        self.error.is_some()
-            && !self.busy
-            && !self.records.iter().any(|record| {
-                record.sequence.is_none() && matches!(record.command.intent, Intent::Message { .. })
-            })
+    /// The composer's send finished: `Some(true)` delivered, `Some(false)`
+    /// failed (the draft stays), `None` still sending.
+    pub(crate) fn send_outcome(&self) -> Option<bool> {
+        (!self.busy).then(|| self.error.is_none())
     }
 
     pub(crate) fn has_display_requests(&self) -> bool {
@@ -225,20 +227,29 @@ impl Actions {
                 .get(&submission.request)
                 .is_some_and(|progress| progress.same_submission(submission))
         });
-        let eligible = intent
-            .as_ref()
-            .or_else(|| retry.as_ref().map(|record| &record.command.intent))
-            .is_some_and(|intent| {
-                // Respond answers a waiting item; Message is the Manager
-                // panel's composer. Nothing else is sent from the dashboard.
-                matches!(intent, Intent::Respond { .. } | Intent::Message { .. })
-                    && target
-                        .projection
-                        .lock()
-                        .unwrap()
-                        .action_state()
-                        .allows(intent)
-            });
+        let allows = |intent: &Intent| {
+            target
+                .projection
+                .lock()
+                .unwrap()
+                .action_state()
+                .allows(intent)
+        };
+        // Respond answers a waiting item; Message is the Manager panel's
+        // composer. Nothing else is sent from the dashboard. A retained
+        // message is retried as the same immutable command (`retry_allowed`),
+        // not re-checked as a new send against the run state.
+        let eligible = match (&intent, &retry) {
+            (Some(intent), _) => {
+                matches!(intent, Intent::Respond { .. } | Intent::Message { .. }) && allows(intent)
+            }
+            (None, Some(record)) => match &record.command.intent {
+                Intent::Message { .. } => self.retry_allowed(record),
+                intent @ Intent::Respond { .. } => allows(intent),
+                _ => false,
+            },
+            (None, None) => false,
+        };
         if self.busy || !self.enabled || !submitted || !eligible || !target.client.can_operate() {
             if let Some(submission) = &submission {
                 self.finish_question_submission(submission);
