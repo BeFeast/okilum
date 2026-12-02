@@ -68,20 +68,18 @@ RESTRICTED = Permissions(
 def write_fixture(target, variant):
     with pikepdf.Pdf.new() as pdf:
         font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
-        image = None
-        if variant == 'images':
-            image = pdf.make_stream(bytes([15, 120, 230] * 4))
-            image.update(Dictionary(
-                Type=Name.XObject, Subtype=Name.Image, Width=2, Height=2,
-                ColorSpace=Name.DeviceRGB, BitsPerComponent=8,
-            ))
         for page_no in range(1, 4):
-            commands = f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'
             resources = Dictionary(Font=Dictionary(F1=font))
-            if image is not None:
-                resources.XObject = Dictionary(Im0=image)
-                commands += ' q 100 0 0 100 72 550 cm /Im0 Do Q'
-            content = pdf.make_stream(commands.encode())
+            image_draw = b''
+            if variant == 'images' and page_no == 1:
+                image = pdf.make_stream(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]),
+                                        Type=Name.XObject, Subtype=Name.Image, Width=2, Height=2,
+                                        ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
+                resources.XObject = Dictionary(Im1=image)
+                image_draw = b'\nq 80 0 0 80 72 580 cm /Im1 Do Q'
+            content = pdf.make_stream(
+                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode() + image_draw
+            )
             pdf.pages.append(pikepdf.Page(Dictionary(
                 Type=Name.Page, MediaBox=Array([0, 0, 612, 792]),
                 Resources=resources, Contents=content,

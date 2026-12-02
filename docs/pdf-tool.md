@@ -177,6 +177,26 @@ Form XObjects (nested up to 32 levels) and inline images. It returns
 Writing to disk goes through the `ImageSink` trait (`ExtractedImages::write_to`,
 one call per distinct image). The S2 output writer implements it.
 
+In Okilum PDF, **Extract Images** creates `<opened name> (images)` beside
+the PDF path used to open the document. When that path is a symbolic link,
+images go beside the link and use the link's name. The output preview checks
+for available names in the background. The final rename reserves the name
+without replacing an existing file or directory and tries the next suffix
+when another writer claims the previewed name. If the filesystem cannot
+perform an exclusive directory rename, copy the PDF to a local folder and
+extract there.
+
+An extraction stages files in its own `.okilum-images-*` directory in the
+same parent. Cancelled and failed extractions clean up their own staging.
+A forced process kill or power loss can leave staging behind. Before cleaning
+up, close every Okilum PDF instance that can access the folder, including other
+machines using a shared folder. Inspect the individual hidden directory and
+delete it only if you recognize it as staging from the interrupted run. A
+completed `<name> (images)` folder is the published result. Run extraction
+again if you need the complete set. The app leaves existing hidden directories
+alone because a name, age, or local PID cannot establish who owns a directory
+or whether a job on another machine is still using it.
+
 `copy_image(&ExtractedImage)` decodes the image to RGBA
 (`clipboard_image`, unit-tested without a clipboard). It puts the image on
 the system clipboard through `arboard`, the crate Okilum already uses for
@@ -248,8 +268,8 @@ External URI links are retained.
   inputs are untouched. The staged file is reopened and checked for page
   count and for each page's source text, expected rotation and rendered ink
   (within 2%). Source ink comes from a separate PDFium document so rendering
-  cannot modify the pages used for import. In-place page operations are
-  tracked separately in #3410.
+  cannot modify the pages used for import. In-place Replace is the opt-in
+  S3b path below.
 
 The page operation tests include independent-reader checks for ordering and
 rotation, and negative controls for altered text, rotation and ink. Review
@@ -257,6 +277,62 @@ regressions cover inherited resources and boxes, including colored content
 exposed by expanding a CropBox, bookmarks and links to omitted pages, and
 create-only publication even when the requested filename matches an input.
 The write API has a compile-fail test for passing a replacement target.
+
+## In-place Replace for page operations (S3b, #3410)
+
+`okilum_pdf::replace` writes delete, reorder and rotate results over their
+source. Replace is refused by default and only allowed for a source the
+rewrite cannot damage, and only for the exact file and revision that was read.
+Merge and split have no in-place form.
+
+- **Binding.** `BoundSource::read(path)` reads through the pinned folder
+  without following links. It records the bytes, the file identity from the
+  read handle (Unix device and inode; Windows volume serial and the full
+  128-bit `FileIdInfo`) and the identities of the folder chain.
+  `prepare_replace(&source, &PageEdit, &mut OpControl)` runs the operation
+  on those bytes. `ReplacePlan::replace` writes only to that path. A newer
+  revision, a different file renamed onto the path (identical bytes
+  included) or a swapped folder returns `OutputError::RevisionConflict`
+  before staging. The handle S2 prepares through is compared with the
+  bound identity as well: Unix `prepare_replace` gets the bound device and
+  inode, and Windows checks `preimage_identity()` and discards the staging
+  file on a mismatch.
+- **Refusal before staging (`ReplaceRefusal`).**
+  - Signatures: `signatures::scan_signatures` returns anything but `Clean`.
+    This is the shared detector, for #3413 too. lopdf reads the file,
+    unpacking object streams and decoding `#xx` name escapes. The scan
+    walks AcroForm fields recursively through `/Kids` (with inherited
+    `/FT`), page signature widgets missing from the tree, signature values
+    anywhere in the file (`/Type /Sig`, `/DocTimeStamp`, `/ByteRange`),
+    catalog `/Perms` (`/DocMDP`, `/UR3`, `/UR`) and `/SigFlags`. An
+    unreadable or encrypted file is `Uncertain`.
+  - Catalog data: any catalog key other than `/Type`, `/Pages` and
+    `/Version` (attachments, layers, named destinations, outlines, forms,
+    open actions, XMP metadata, …).
+  - Document information: any key other than producer, creator and dates.
+  - Structure: anything the page operation reports in `Dropped`.
+  - Lost links: any internal link whose target page stays in the output but
+    which the import could not remap (`Dropped::unmapped_links`, for example
+    a target in another 32-page import chunk). A link to a removed page is
+    removed and counted in `Dropped::internal_links`.
+- **Verification before publish.** The staged file goes through the S3 page
+  check (text, `/Rotate`, ink). lopdf, as the independent reader, then reads
+  each page's effective inherited MediaBox, CropBox, `/Rotate` and
+  Resources, and they must match the source page (after the requested turn).
+  Each page is also rendered over its whole MediaBox (CropBox widened on a
+  render-only copy) and compared with its source page in 4×4 cells. This
+  catches a Form XObject that turns blank, changes color with the same ink
+  count, or changes only outside the CropBox.
+- **Publication.** S2 atomic exchange with a retained `.okilum-save-*`
+  backup. A refusal, a failed check or a cancel (checked between chunks and
+  again inside the staged-file check) leaves the original byte-identical,
+  with no replacement, staging file or backup.
+
+Not covered yet (follow-up): keeping catalog data, named destinations and
+cross-chunk links during Replace instead of refusing (shared with #3411), and
+a native Windows run of the S3b tests (the Windows target passes clippy; the
+tests are platform-neutral and run in the `windows-native` workflow for
+`okilum-pdf`).
 
 ## Safe output writer (S2, #3372)
 
