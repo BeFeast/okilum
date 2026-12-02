@@ -545,7 +545,8 @@ pub(super) fn item_row<H: Host>(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().min_w_0().child(title))
+                // Two lines at most: a long question reads in full when answered.
+                .child(div().min_w_0().line_clamp(2).child(title))
                 .when_some(meta.filter(|meta| !meta.is_empty()), |row, meta| {
                     row.child(
                         div()
@@ -931,7 +932,7 @@ pub(super) fn t3_thread_row<H: Host>(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().min_w_0().child(title))
+                        .child(div().min_w_0().line_clamp(2).child(title))
                         .when(!meta.is_empty(), |row| {
                             row.child(
                                 div()

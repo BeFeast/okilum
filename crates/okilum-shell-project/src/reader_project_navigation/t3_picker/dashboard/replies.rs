@@ -159,7 +159,8 @@ fn question_parts(title: &str) -> (String, Vec<String>) {
             text = &text[..open];
         }
     }
-    (text.to_owned(), meta)
+    // Inline code marks are markdown, not part of the question.
+    (text.replace('`', ""), meta)
 }
 
 pub(super) fn question_row<H: Host>(
@@ -239,6 +240,10 @@ mod question_tests {
         assert_eq!(
             question_parts("Plain question"),
             ("Plain question".into(), vec![])
+        );
+        assert_eq!(
+            question_parts("Ship `okilum-pdf` (#3416)"),
+            ("Ship okilum-pdf".into(), vec!["#3416".into()])
         );
         assert_eq!(
             question_parts("Keep (#notes) as text"),
