@@ -316,6 +316,52 @@ impl Engine {
         Some(id)
     }
 
+    /// Open a raw `FPDF_DOCUMENT` handle on the engine thread using the
+    /// zeroizing password loader. The caller owns `handle` and must close it
+    /// with `FPDF_CloseDocument` while `bytes` remains alive and unmoved.
+    pub(crate) fn load_raw_document(
+        &self,
+        bytes: &[u8],
+        password: Option<&SecretString>,
+    ) -> Result<(FPDF_DOCUMENT, bool), OpenError> {
+        let password = password
+            .map(|secret| {
+                let bytes = secret.expose_secret().as_bytes();
+                if bytes.contains(&0) {
+                    return Err(OpenError::WrongPassword);
+                }
+                let mut terminated = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
+                terminated.extend_from_slice(bytes);
+                terminated.push(0);
+                Ok(terminated)
+            })
+            .transpose()?;
+        let api = self.pdfium.bindings();
+        let handle = unsafe {
+            (self.load_document)(
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                password.as_ref().map_or(null(), |p| p.as_ptr().cast()),
+            )
+        };
+        if handle.is_null() {
+            let code = unsafe { api.FPDF_GetLastError() } as isize;
+            return Err(if code == PdfiumInternalError::PasswordError as isize {
+                if password.is_some() {
+                    OpenError::WrongPassword
+                } else {
+                    OpenError::NeedsPassword
+                }
+            } else if code == PdfiumInternalError::SecurityError as isize {
+                OpenError::Unsupported
+            } else {
+                OpenError::Unreadable
+            });
+        }
+        let has_nonempty_password = password.as_ref().is_some_and(|p| p.len() > 1);
+        Ok((handle, has_nonempty_password))
+    }
+
     pub(crate) fn close_document(&mut self, id: u64) {
         if let Some(source) = self.documents.remove(&id) {
             unsafe { self.pdfium.bindings().FPDF_CloseDocument(source.handle) };

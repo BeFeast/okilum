@@ -331,3 +331,38 @@ implementation:
   folder through the create-only staging + read-back byte verification + `" 2"`
   collision suffix path. A write after the supplied path stops naming the
   pinned folder is refused.
+
+## AcroForm inspection, filling and flattening (S5, #3375)
+
+Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
+`flatten_form`, `fill_form_to_file`, `flatten_form_to_file`, `FormField`,
+`FormFieldKind`, `FormValue`, `FormFillOptions`, `FormError`,
+`UnsupportedFormFeature`, `FormWriteError`):
+
+- **Zeroized open and XFA rejection:** documents open on the single PDFium
+  engine thread via `Engine::load_raw_document` (`FPDF_LoadMemDocument64`).
+  `FPDF_GetFormType` rejects full and foreground XFA forms with
+  `FormError::Unsupported(UnsupportedFormFeature::Xfa)` before any edit or
+  disk write.
+- **Listing fields:** walks widget annotations across all pages inside a
+  PDFium form-fill environment, grouping multi-widget radio groups under their
+  qualified name and reporting kind, value, options, read-only, multiline,
+  multi-select and page indices. For radio widgets without `/AP` (e.g.
+  `/NeedAppearances true`), falls back to `/AS` so the active state is still
+  reported.
+- **Filling with appearance regeneration:** drives PDFium's interactive form
+  APIs (`FORM_SetFocusedAnnot`, `FORM_SelectAllText`, `FORM_ReplaceSelection`,
+  `FORM_SetIndexSelected` for combo/list boxes, widget click + Space fallback
+  for checkboxes/radios, and `FORM_ForceToKillFocus`) so both `/V` and `/AP /N`
+  are updated and independent readers (`lopdf` and `hayro`) observe the new
+  values. Note that PDFium normalizes line breaks in multiline text fields to
+  `\r\n`.
+- **Flattening:** closes the form-fill environment and runs
+  `FPDFPage_Flatten(page, FLAT_PRINT)` on every page, removing widget
+  annotations while preserving the rendered field appearances in static page
+  content.
+- **Safe create-only output:** `fill_form_to_file` and `flatten_form_to_file`
+  run all validation and PDFium operations in memory first (writing nothing on
+  error) and publish exclusively through `output::write_output` with
+  create-only `OutputTarget::NextTo` and a post-write readback check verifying
+  filled field values (or zero remaining fields after flatten).

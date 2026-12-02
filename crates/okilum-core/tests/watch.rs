@@ -234,7 +234,7 @@ fn note_rename_atomic_save_and_directory_move_report_incremental_hints() {
 }
 
 /// #8: a file another application creates or deletes changes the listed
-/// inventory, Markdown or not. The watcher reports its folder.
+/// inventory, Markdown or not. An untyped removal may name the file itself.
 #[test]
 fn an_attachment_created_or_deleted_reports_its_folder() {
     let root = fresh("attachment");
@@ -252,7 +252,11 @@ fn an_attachment_created_or_deleted_reports_its_folder() {
     let removed = w.wait(WAIT).expect("an attachment removal must arrive");
     assert_eq!(
         removed.directories.iter().collect::<Vec<_>>(),
-        vec!["notes"]
+        if cfg!(windows) {
+            vec!["notes/report.pdf"]
+        } else {
+            vec!["notes"]
+        }
     );
     assert!(removed.changed.is_empty() && removed.removed.is_empty() && !removed.rescan);
 }

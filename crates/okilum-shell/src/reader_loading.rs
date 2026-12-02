@@ -4650,6 +4650,7 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("locked.md"), "# Locked\n\ndeniedcontent").unwrap();
         let before = source_manifest(&root);
+        let locked = root.canonicalize().unwrap().join("locked.md");
         let mut denied = 0;
         let mut watch_attempted = false;
         let (send, _receive) = async_channel::unbounded();
@@ -4671,7 +4672,7 @@ mod tests {
             &Cancellation::default(),
             &send,
             &mut |path| {
-                if path == root.join("locked.md") {
+                if path == locked {
                     denied += 1;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -4700,7 +4701,7 @@ mod tests {
         assert!(vault.inventory_scanned);
         assert!(!vault.inventory_complete);
         assert_eq!(vault.unreadable.len(), 1);
-        assert_eq!(vault.unreadable[0].path, root.join("locked.md"));
+        assert_eq!(vault.unreadable[0].path, locked);
         assert_eq!(vault.unreadable[0].operation, "read note");
         // The only preparation warning is the stubbed watcher; no search
         // cache warning means disk search was validated, built and persisted.
