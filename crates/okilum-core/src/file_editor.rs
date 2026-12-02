@@ -531,7 +531,7 @@ impl FileEditor {
         anyhow::ensure!(
             draft.path == path
                 && ((!draft.pending_input && draft.text == draft.base)
-                    || Text::from(fs::read_to_string(path)?) == draft.text),
+                    || draft.text == fs::read_to_string(path)?),
             "The draft still has unacknowledged edits"
         );
         fs::remove_file(journal)?;
