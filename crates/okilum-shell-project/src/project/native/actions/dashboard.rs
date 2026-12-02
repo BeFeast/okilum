@@ -112,7 +112,18 @@ impl Actions {
             return false;
         }
         self.dashboard_send(Some(intent), None, None, window, cx);
-        true
+        // `dashboard_send` re-reads the run state and may decline; only a
+        // dispatch that actually started (busy) counts as sent.
+        self.busy
+    }
+
+    /// A retained message with this text that T3 has not confirmed yet.
+    pub(crate) fn pending_message(&self, text: &str) -> bool {
+        let text = text.trim();
+        self.records.iter().any(|record| {
+            record.sequence.is_none()
+                && matches!(&record.command.intent, Intent::Message { text: sent, .. } if sent == text)
+        })
     }
 
     /// Bring this dashboard Actions up to date with the thread's request

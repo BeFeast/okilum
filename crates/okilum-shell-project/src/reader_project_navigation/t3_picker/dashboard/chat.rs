@@ -172,11 +172,20 @@ impl Chat {
             ));
         }
         let ready = !self.loading && self.error.is_none();
-        if self.sending.is_some() {
-            if let Some(delivered) = actions.read(cx).send_outcome() {
-                let text = self.sending.take().unwrap_or_default();
-                if delivered && input.read(cx).value().as_str() == text {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+        // The draft stays tied to its send until T3 confirms it, through any
+        // «Retry same message»; only then is the field cleared, and only if it
+        // still holds that text. A send that never got retained releases it.
+        if let Some(text) = self.sending.clone() {
+            let state = actions.read(cx);
+            let retained = state.pending_message(&text);
+            match state.send_outcome() {
+                None => {}
+                Some(_) if retained => {}
+                Some(delivered) => {
+                    self.sending = None;
+                    if delivered && input.read(cx).value().as_str() == text {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
                 }
             }
         }
