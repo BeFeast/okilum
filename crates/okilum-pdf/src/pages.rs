@@ -29,7 +29,7 @@
 //! engine jobs of at most [`IMPORT_CHUNK_PAGES`] pages, so viewer renders can
 //! interleave on the single PDFium thread.
 
-use crate::doc::{OpenError, PdfDocument};
+use crate::doc::{inspect_signatures, OpenError, PdfDocument, SignatureStatus};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
     ink_pixels, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
@@ -218,8 +218,7 @@ pub struct Dropped {
     /// A source had an AcroForm or XFA form. Its widgets keep their
     /// appearance on the page but are no longer fillable fields.
     pub form: bool,
-    /// PDFium enumerated a signature in a source. The new document drops
-    /// source signatures, including ones PDFium does not enumerate.
+    /// The new document may drop digital signatures from a source.
     pub signatures: bool,
     /// A source had embedded files.
     pub attachments: bool,
@@ -612,6 +611,10 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
+    let signatures = !matches!(
+        inspect_signatures(&bytes, None),
+        Ok(SignatureStatus::Unsigned)
+    );
     let document = open_document(index, bytes)?;
     let probe_id = probe.id();
     let (structure, oc_properties) = with_engine(move |engine| {
@@ -634,7 +637,7 @@ fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
                 outlines: !api.FPDFBookmark_GetFirstChild(handle, null_mut()).is_null(),
                 form: api.FPDF_GetFormType(handle) != 0,
                 attachments: api.FPDFDoc_GetAttachmentCount(handle) > 0,
-                signatures: api.FPDF_GetSignatureCount(handle) > 0,
+                signatures,
                 tagged: api.FPDFCatalog_IsTagged(handle) != 0,
                 page_labels: api.FPDF_GetPageLabel(handle, 0, null_mut(), 0) > 0,
                 metadata: ["Title", "Author", "Subject", "Keywords"]
