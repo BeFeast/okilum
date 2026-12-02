@@ -9,6 +9,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct State {
     pub running: bool,
+    pub pdf_merge_running: bool,
     pub dispatching: bool,
     completion: RefCell<Option<async_channel::Sender<Result<(), String>>>>,
     cancel: Rc<Cell<bool>>,
@@ -94,7 +95,8 @@ impl Reader {
     }
 
     pub(super) fn render_batch_selection(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let count = self.tree.selected_paths().len();
+        let paths = self.tree.selected_paths();
+        let count = paths.len();
         if count < 2 && !self.batch.running {
             return None;
         }
@@ -119,6 +121,18 @@ impl Reader {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_batch_dialog(kind, window, cx)
                     })),
+            );
+        }
+        if self.can_merge_pdfs(&paths) {
+            bar = bar.child(
+                Button::new("batch-merge-pdfs")
+                    .small()
+                    .ghost()
+                    .label("Merge PDFs…")
+                    .disabled(self.batch.running || self.batch.pdf_merge_running)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_merge_pdfs(window, cx)),
+                    ),
             );
         }
         if self.batch.running {

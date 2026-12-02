@@ -505,9 +505,11 @@ fn verify_staged_pdf(
 }
 
 pub(crate) fn verification_ink(document: &PdfDocument, index: usize) -> Result<usize, OutputError> {
-    let bitmap = document.render(index, VERIFY_RENDER_WIDTH).ok_or_else(|| {
-        OutputError::VerificationFailed(format!("PDFium could not render page {}", index + 1))
-    })?;
+    let bitmap = document
+        .render_for_verification(index, VERIFY_RENDER_WIDTH)
+        .ok_or_else(|| {
+            OutputError::VerificationFailed(format!("PDFium could not render page {}", index + 1))
+        })?;
     if bitmap.width == 0 || bitmap.height == 0 {
         return Err(OutputError::VerificationFailed(format!(
             "page {} rendered with empty dimensions",

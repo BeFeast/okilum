@@ -11,6 +11,7 @@ use crate::pdf_engine::{
 };
 mod interaction;
 mod password;
+mod tools;
 use crate::prelude::*;
 use password::PasswordEntry;
 use std::cell::Cell;
@@ -29,7 +30,7 @@ const MARGIN_PAGES: usize = 1;
 /// Pages the viewport needs are kept even when they alone exceed it.
 const CACHE_BUDGET: usize = 128 << 20;
 /// Larger files are not read into memory.
-const MAX_FILE_BYTES: u64 = 512 << 20;
+const MAX_FILE_BYTES: u64 = pdf_engine::reader_output::MAX_FILE_BYTES;
 /// Zoom relative to fit width.
 const ZOOM_STEPS: [f32; 12] = [
     0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -445,6 +446,9 @@ impl gpui_base::ScrollbarHandle for Pane {
 
 pub struct PdfViewer {
     path: PathBuf,
+    write_root: Option<PathBuf>,
+    tool_running: bool,
+    save_password_prompt: bool,
     state: State,
     revision: Option<Revision>,
     pane: Pane,
@@ -504,6 +508,9 @@ impl PdfViewer {
             });
         let mut this = Self {
             path,
+            write_root: None,
+            tool_running: false,
+            save_password_prompt: false,
             state: State::Opening,
             revision: None,
             pane: Pane {
@@ -542,6 +549,9 @@ impl PdfViewer {
     }
 
     fn open(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.save_password_prompt) {
+            self.password_entry.clear();
+        }
         self.released.extend(self.cache.clear());
         self.failed.clear();
         self.requested.clear();
@@ -575,13 +585,10 @@ impl PdfViewer {
         cx.notify();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code)]
     fn is_ready(&self) -> bool {
         matches!(self.state, State::Ready(_))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn page_count(&self) -> Option<usize> {
         match &self.state {
             State::Ready(sizes) => Some(sizes.len()),
@@ -655,6 +662,7 @@ impl PdfViewer {
         self.revision = None;
         self.password = None;
         self.password_entry.clear();
+        self.save_password_prompt = false;
         self.document = None;
         self.search = None;
         self.matches.clear();
@@ -905,9 +913,11 @@ impl PdfViewer {
                         .child(Icon::new(IconName::File).size(px(32.))),
                 );
             }
-            if let Some(entity) = viewer.upgrade() {
-                page = entity.read(cx).decorate_page(ix, page, viewer.clone());
-            }
+            let page = if let Some(entity) = viewer.upgrade() {
+                entity.read(cx).decorate_page(ix, page, viewer.clone())
+            } else {
+                page.into_any_element()
+            };
             h_flex()
                 .w_full()
                 .justify_center()
@@ -955,6 +965,7 @@ impl Render for PdfViewer {
         }
         let content = match &self.state {
             State::Opening => div().into_any_element(),
+            State::Ready(_) if self.save_password_prompt => self.render_password(false, window, cx),
             State::Ready(sizes) => {
                 let sizes = sizes.clone();
                 v_flex()
@@ -1030,7 +1041,7 @@ pub fn chrome(viewer: &Entity<PdfViewer>, cx: &App) -> reader_viewer_chrome::Vie
     if !viewer.read(cx).is_available() {
         return ViewerChrome::default();
     }
-    let actions = [
+    let mut actions: Vec<_> = [
         (
             "pdf-zoom-out",
             Icon::new(IconName::Minus),
@@ -1083,6 +1094,7 @@ pub fn chrome(viewer: &Entity<PdfViewer>, cx: &App) -> reader_viewer_chrome::Vie
         }
     })
     .collect();
+    actions.extend(PdfViewer::tools_action(viewer, cx));
     ViewerChrome {
         actions,
         ..Default::default()

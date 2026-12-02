@@ -68,13 +68,23 @@ RESTRICTED = Permissions(
 def write_fixture(target, variant):
     with pikepdf.Pdf.new() as pdf:
         font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+        image = None
+        if variant == 'images':
+            image = pdf.make_stream(bytes([15, 120, 230] * 4))
+            image.update(Dictionary(
+                Type=Name.XObject, Subtype=Name.Image, Width=2, Height=2,
+                ColorSpace=Name.DeviceRGB, BitsPerComponent=8,
+            ))
         for page_no in range(1, 4):
-            content = pdf.make_stream(
-                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode()
-            )
+            commands = f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'
+            resources = Dictionary(Font=Dictionary(F1=font))
+            if image is not None:
+                resources.XObject = Dictionary(Im0=image)
+                commands += ' q 100 0 0 100 72 550 cm /Im0 Do Q'
+            content = pdf.make_stream(commands.encode())
             pdf.pages.append(pikepdf.Page(Dictionary(
                 Type=Name.Page, MediaBox=Array([0, 0, 612, 792]),
-                Resources=Dictionary(Font=Dictionary(F1=font)), Contents=content,
+                Resources=resources, Contents=content,
             )))
         settings = {
             'a': dict(R=6),
@@ -87,7 +97,7 @@ def write_fixture(target, variant):
         options = dict(user='user123', owner='owner123')
         options.update(settings.get(variant, {}))
         pdf.save(
-            target, encryption=False if variant == 'plain' else Encryption(**options),
+            target, encryption=False if variant in ('plain', 'images') else Encryption(**options),
             object_stream_mode=pikepdf.ObjectStreamMode.disable,
         )
     if variant == 'e':
@@ -100,7 +110,7 @@ def write_fixture(target, variant):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('variant', choices=['plain', *'abcdef', 'matrix'])
+    cli.add_argument('variant', choices=['plain', 'images', *'abcdef', 'matrix'])
     cli.add_argument('target', type=Path)
     args = cli.parse_args()
     if args.variant == 'matrix':
