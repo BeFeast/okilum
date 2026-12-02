@@ -133,7 +133,7 @@ impl PdfViewer {
     }
 
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.save_password_prompt && !self.password_entry.display().is_empty() {
+        if self.save_password_prompt && !self.password_entry.is_empty() {
             self.save_password_prompt = false;
             let password = self.password_entry.submit();
             window.focus(&self.focus, cx);

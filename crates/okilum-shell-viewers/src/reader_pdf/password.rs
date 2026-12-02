@@ -19,6 +19,10 @@ impl PasswordEntry {
         secret
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
     pub fn display(&self) -> String {
         "•".repeat(self.value.chars().count())
     }
@@ -79,6 +83,12 @@ impl PasswordEntry {
     }
 }
 
+impl PdfViewer {
+    fn accepts_password_input(&self) -> bool {
+        self.save_password_prompt || matches!(self.state, State::Locked { .. })
+    }
+}
+
 impl EntityInputHandler for PdfViewer {
     fn text_for_range(
         &mut self,
@@ -96,7 +106,7 @@ impl EntityInputHandler for PdfViewer {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        matches!(self.state, State::Locked { .. }).then(|| UTF16Selection {
+        self.accepts_password_input().then(|| UTF16Selection {
             range: self.password_entry.selected.clone(),
             reversed: false,
         })
@@ -117,7 +127,7 @@ impl EntityInputHandler for PdfViewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.state, State::Locked { .. }) {
+        if self.accepts_password_input() {
             self.password_entry.replace(range, text);
             cx.notify();
         }
@@ -131,7 +141,7 @@ impl EntityInputHandler for PdfViewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.state, State::Locked { .. }) {
+        if self.accepts_password_input() {
             if let Some(inserted) = self.password_entry.replace(range, text) {
                 if let Some(selected) = selected {
                     let len = inserted.len();
