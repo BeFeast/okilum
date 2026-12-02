@@ -61,7 +61,7 @@ fn log_first_frame(window: &Window) {
         return;
     };
     let path = PathBuf::from(state_dir).join("reader-diagnostic.log");
-    let scale = f32::from(window.scale_factor()) as f64;
+    let scale = window.scale_factor() as f64;
     let zoom = window.ui_scale() as f64;
     let line = serde_json::json!({
         "phase": "ui_scale",
