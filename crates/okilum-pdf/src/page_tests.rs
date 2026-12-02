@@ -1011,7 +1011,7 @@ fn r3_subsets_drop_bookmarks_and_links_to_omitted_pages() {
 /// `/OCProperties` uses `config` as the default configuration `/D`; `big`
 /// makes the mark large enough for the ink check to see it. From the r4
 /// review of #3406.
-fn layered(config: &str, big: bool, catalog_extra: &str) -> Vec<u8> {
+pub(crate) fn layered(config: &str, big: bool, catalog_extra: &str) -> Vec<u8> {
     let mut w = fixture::Writer::new();
     let catalog = w.reserve();
     let pages = w.reserve();

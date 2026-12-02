@@ -15,11 +15,10 @@
 //!    output is never bound to one source.
 //! 2. **Refusal before staging.** A signature, signature field, usage right
 //!    or uncertain signed status ([`crate::signatures::scan_signatures`]),
-//!    any catalog entry besides `/Type`, `/Pages` and `/Version`, document
-//!    information besides producer, creator and dates, any structure the new
-//!    catalog drops ([`Dropped`]), and any internal link whose target page
-//!    stays but which the import could not remap, refuse the plan. Links to
-//!    removed pages are removed and reported in [`Dropped::internal_links`].
+//!    unsupported catalog entries, document information besides producer,
+//!    creator and dates, dropped structure ([`Dropped`]), and internal links
+//!    that cannot be remapped refuse the plan. Links to removed pages are
+//!    removed and reported in [`Dropped::internal_links`].
 //! 3. **Verification before publish.** The staged file is reopened by PDFium
 //!    and by lopdf (independent parser). Every page must keep its text,
 //!    `/Rotate`, ink, effective (inherited) MediaBox, CropBox and Resources,
@@ -29,6 +28,7 @@
 //!    `.okilum-save-*` backup. A refusal, failed check or cancel leaves the
 //!    original byte-identical and creates no replacement or backup.
 
+use crate::catalog::{self, replacement};
 use crate::engine::{with_engine, Engine};
 use crate::output::{replace_bound, BoundSource, OutputCheck, OutputError, PublishedOutput};
 use crate::pages::{
@@ -191,11 +191,21 @@ pub fn prepare_replace<'s>(
     let source_attrs = page_attrs(&document)
         .map_err(|why| ReplaceError::Refused(ReplaceRefusal::Unreadable(why)))?;
 
-    let output = match edit {
+    let mut output = match edit {
         PageEdit::Delete(pages) => delete(bytes.to_vec(), pages, control)?,
         PageEdit::Reorder(order) => reorder(bytes.to_vec(), order, control)?,
         PageEdit::Rotate(pages, rotation) => rotate(bytes.to_vec(), pages, *rotation, control)?,
     };
+    let map = page_map(edit, source_attrs.len());
+    let order: Vec<_> = map.iter().map(|&(page, _)| page).collect();
+    output.bytes = replacement::finish(&document, output.bytes, &order)
+        .map_err(|key| catalog_refusal(vec![String::from_utf8_lossy(key).into_owned()]))?;
+    let catalog = document.catalog().map_err(unreadable)?;
+    let names = value(&document, catalog, b"Names").and_then(|object| object.as_dict().ok());
+    // Clear a PDFium drop report only after the corresponding lopdf entry was restored.
+    output.dropped.outlines &= !catalog.has(b"Outlines");
+    output.dropped.attachments &= !names.is_some_and(|names| names.has(b"EmbeddedFiles"));
+    output.dropped.xmp_metadata &= !catalog.has(b"Metadata");
     let structure = Dropped {
         internal_links: 0,
         unmapped_links: 0,
@@ -212,7 +222,18 @@ pub fn prepare_replace<'s>(
         )));
     }
 
-    let map = page_map(edit, source_attrs.len());
+    let rebuilt = Document::load_mem(&output.bytes).map_err(unreadable)?;
+    let rebuilt_catalog = rebuilt.catalog().map_err(unreadable)?;
+    let missing: Vec<_> = catalog
+        .iter()
+        .filter(|(key, _)| !rebuilt_catalog.has(key))
+        .map(|(key, _)| String::from_utf8_lossy(key).into_owned())
+        .collect();
+    if !missing.is_empty() {
+        return Err(catalog_refusal(missing));
+    }
+    replacement::check_links(&document, &rebuilt, &order, output.dropped.internal_links)
+        .map_err(unreadable)?;
     let scratch = scratch_document(bytes)?;
     if map.len() != output.pages.len() || source_attrs.len() != scratch.sizes().len() {
         return Err(ReplaceError::Refused(ReplaceRefusal::Unreadable(
@@ -295,40 +316,55 @@ fn is_set(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-/// Catalog keys a rewritten file keeps (the new catalog has its own
-/// `/Pages`; `/Version` only raises the header version).
-const KEPT_CATALOG_KEYS: [&[u8]; 3] = [b"Type", b"Pages", b"Version"];
 /// Document information that is allowed to be regenerated.
 const REGENERATED_INFO_KEYS: [&[u8]; 4] = [b"Producer", b"Creator", b"CreationDate", b"ModDate"];
 
+fn unreadable(why: impl ToString) -> ReplaceError {
+    ReplaceError::Refused(ReplaceRefusal::Unreadable(why.to_string()))
+}
+
+fn catalog_refusal(keys: Vec<String>) -> ReplaceError {
+    ReplaceError::Refused(ReplaceRefusal::CatalogData(keys))
+}
+
 fn refuse_catalog_data(document: &Document) -> Result<(), ReplaceError> {
-    let catalog = document
-        .catalog()
-        .map_err(|error| ReplaceError::Refused(ReplaceRefusal::Unreadable(error.to_string())))?;
-    let extra = extra_keys(catalog, &KEPT_CATALOG_KEYS);
+    let catalog = document.catalog().map_err(unreadable)?;
+    let mut extra: Vec<_> = catalog
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(key.as_slice(), b"Type" | b"Pages" | b"OCProperties")
+                && !catalog::COPIED_KEYS.contains(&key.as_slice())
+                && !replacement::KEPT_KEYS.contains(&key.as_slice())
+        })
+        .map(|(key, _)| String::from_utf8_lossy(&decoded(key)).into_owned())
+        .collect();
+    if let Ok(preferences) = catalog.get(b"ViewerPreferences") {
+        let preferences = resolve(document, preferences)
+            .and_then(|o| o.as_dict().ok())
+            .ok_or_else(|| catalog_refusal(vec!["ViewerPreferences".into()]))?;
+        if preferences.has(b"PrintPageRange") {
+            extra.push("ViewerPreferences/PrintPageRange".into());
+        }
+    }
     if !extra.is_empty() {
-        return Err(ReplaceError::Refused(ReplaceRefusal::CatalogData(extra)));
+        extra.sort();
+        return Err(catalog_refusal(extra));
     }
     if let Ok(info) = document.trailer.get(b"Info") {
-        if let Some(info) = resolve(document, info).and_then(|o| o.as_dict().ok()) {
-            let extra = extra_keys(info, &REGENERATED_INFO_KEYS);
-            if !extra.is_empty() {
-                return Err(ReplaceError::Refused(ReplaceRefusal::DocumentInfo(extra)));
-            }
+        let info = resolve(document, info)
+            .and_then(|o| o.as_dict().ok())
+            .ok_or_else(|| unreadable("invalid document information dictionary"))?;
+        let mut extra: Vec<_> = info
+            .iter()
+            .filter(|(key, _)| !REGENERATED_INFO_KEYS.contains(&key.as_slice()))
+            .map(|(key, _)| String::from_utf8_lossy(&decoded(key)).into_owned())
+            .collect();
+        if !extra.is_empty() {
+            extra.sort();
+            return Err(ReplaceError::Refused(ReplaceRefusal::DocumentInfo(extra)));
         }
     }
     Ok(())
-}
-
-fn extra_keys(dict: &Dictionary, kept: &[&[u8]]) -> Vec<String> {
-    let mut keys: Vec<String> = dict
-        .iter()
-        .map(|(key, _)| decoded(key))
-        .filter(|key| !kept.contains(&key.as_slice()))
-        .map(|key| String::from_utf8_lossy(&key).into_owned())
-        .collect();
-    keys.sort();
-    keys
 }
 
 /// `(source page, extra quarter turns)` for every output page of `edit`.

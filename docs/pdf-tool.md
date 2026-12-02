@@ -271,9 +271,8 @@ An internal link whose target page is in the output is kept. Within one
 them. A link PDFium could not remap (a target in another import call, or a
 link cycle) is tagged on the PDFium side, and the catalog writer writes the
 source destination's view (`/XYZ`, `/Fit`, …) with the output page, for
-explicit, action and named destinations. It counts in
-`dropped.unmapped_links` (in-place Replace still refuses those, #3420) but
-not in `dropped.internal_links`. Links to omitted pages or to nowhere are
+explicit, action and named destinations. `dropped.unmapped_links` counts
+links whose target is retained but which could not be repaired. Links to omitted pages or to nowhere are
 removed and counted in `dropped.internal_links`. Annotations are matched to
 their source annotations by index (the import copies `/Annots` in order).
 A link with no action and no destination stays as it is when the annotations
@@ -331,14 +330,20 @@ Merge and split have no in-place form.
     anywhere in the file (`/Type /Sig`, `/DocTimeStamp`, `/ByteRange`),
     catalog `/Perms` (`/DocMDP`, `/UR3`, `/UR`) and `/SigFlags`. An
     unreadable or encrypted file is `Uncertain`.
-  - Catalog data: any catalog key other than `/Type`, `/Pages` and
-    `/Version` (attachments, layers, named destinations, outlines, forms,
-    open actions, XMP metadata, …).
+  - Catalog data: unsupported entries, including forms, open actions, tags,
+    page labels, name trees other than destinations and embedded files, and
+    viewer print ranges. Replace keeps layers, XMP, embedded files, outlines,
+    named destinations, `/Lang`, `/ViewerPreferences`, `/OutputIntents` and
+    `/Version` when they can be copied safely.
+  - Navigation follows surviving pages. Deleting a target removes its named
+    destinations and leaves its bookmark title and children in the outline
+    with no local action. Unsupported destination structures refuse Replace.
   - Document information: any key other than producer, creator and dates.
   - Structure: anything the page operation reports in `Dropped`.
-  - Lost links: any internal link whose target page stays in the output but
-    which the import could not remap (`Dropped::unmapped_links`, for example
-    a target in another 32-page import chunk). A link to a removed page is
+  - Lost links: Replace refuses if the catalog writer cannot repair a link
+    to a surviving page, including across import chunks or in a cycle.
+    lopdf independently compares surviving links' rectangles and resolved
+    destinations or actions before staging. A link to a removed page is
     removed and counted in `Dropped::internal_links`.
 - **Verification before publish.** The staged file goes through the S3 page
   check (text, `/Rotate`, ink). lopdf, as the independent reader, then reads
@@ -353,12 +358,9 @@ Merge and split have no in-place form.
   again inside the staged-file check) leaves the original byte-identical,
   with no replacement, staging file or backup.
 
-Not covered yet (follow-up): keeping catalog data, named destinations and
-cross-chunk links during Replace instead of refusing (#3420, which can
-reuse the #3411 catalog writer `okilum_pdf::catalog`), and
-a native Windows run of the S3b tests (the Windows target passes clippy; the
-tests are platform-neutral and run in the `windows-native` workflow for
-`okilum-pdf`).
+Replace continues to refuse PDF forms. Independent validation of signed PDF
+controls that carry forms belongs with the form-preserving replacement work
+(#3413).
 
 ## Safe output writer (S2, #3372)
 

@@ -22,7 +22,9 @@
 //!   when the output has one source, or when every merged source has an
 //!   equal value.
 //!
-//! #3420 (catalog data during in-place Replace) can reuse [`finish`].
+//! In-place Replace also restores single-source assets and navigation.
+
+pub(crate) mod replacement;
 
 use crate::signatures::{decoded, resolve, value};
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
@@ -175,7 +177,7 @@ pub(crate) fn finish(
             Agreed::Disagree => unkept.keys[slot] = true,
             Agreed::Value(part, raw) => {
                 let document = plan.parts[part].document.ok_or(CatalogError::Output)?;
-                let mut copier = Copier::new(document);
+                let mut copier = Copier::strict(document);
                 match copier.copy(&mut out, raw, 0) {
                     Some(object) => catalog_entries.push((key, object)),
                     None => unkept.keys[slot] = true,
@@ -227,6 +229,10 @@ impl Out {
     fn get_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
         self.inc.opt_clone_object_to_new_document(id).ok()?;
         self.inc.new_document.objects.get_mut(&id)
+    }
+
+    fn add(&mut self, object: Object) -> ObjectId {
+        self.inc.new_document.add_object(object)
     }
 
     fn reserve(&mut self) -> ObjectId {
@@ -299,6 +305,7 @@ struct Copier<'s> {
     source: &'s Document,
     memo: HashMap<ObjectId, ObjectId>,
     budget: usize,
+    strict: bool,
 }
 
 impl<'s> Copier<'s> {
@@ -307,6 +314,14 @@ impl<'s> Copier<'s> {
             source,
             memo: HashMap::new(),
             budget: COPY_BUDGET,
+            strict: false,
+        }
+    }
+
+    fn strict(source: &'s Document) -> Self {
+        Self {
+            strict: true,
+            ..Self::new(source)
         }
     }
 
@@ -359,7 +374,8 @@ impl<'s> Copier<'s> {
         // A dangling reference is null (ISO 32000-1, 7.3.10).
         let copied = match self.source.get_object(id) {
             Ok(object) => self.copy(out, object, depth + 1)?,
-            Err(_) => Object::Null,
+            Err(_) if !self.strict => Object::Null,
+            Err(_) => return None,
         };
         out.set(new, copied);
         Some(new)
@@ -992,7 +1008,7 @@ fn explicit_dest<'d>(
         Object::Name(name) => {
             let catalog = source.catalog().ok()?;
             let dests = value(source, catalog, b"Dests")?.as_dict().ok()?;
-            explicit_dest(source, value(source, dests, &decoded(name))?, depth + 1)
+            explicit_dest(source, dests.get(name).ok()?, depth + 1)
         }
         Object::String(name, _) => {
             let catalog = source.catalog().ok()?;

@@ -9,6 +9,7 @@ use crate::output::TestHooks;
 use crate::signatures::SignatureFindings;
 use crate::{verify_pages, PdfDocument};
 use ::core::prelude::v1::test;
+use lopdf::dictionary;
 use std::fs;
 use std::path::Path;
 
@@ -325,7 +326,7 @@ fn lost_inherited_boxes_fail_the_attribute_check() {
 // ---- Links ----
 
 #[test]
-fn links_are_remapped_removed_with_their_page_or_refused_when_lost() {
+fn local_links_are_remapped_or_removed_with_their_target() {
     let dir = tempfile::tempdir().unwrap();
     // Within one chunk: the link follows its page.
     let path = write_source(dir.path(), "near.pdf", &linked(3, 3));
@@ -335,27 +336,10 @@ fn links_are_remapped_removed_with_their_page_or_refused_when_lost() {
     plan.replace(&mut none()).unwrap();
     assert_eq!(link_count(&fs::read(&path).unwrap(), 2), 1);
 
-    // Across chunks: the import cannot remap it; Replace refuses.
-    let n = IMPORT_CHUNK_PAGES + 8;
-    let far = linked(n, n);
-    let path = write_source(dir.path(), "far.pdf", &far);
-    let source = BoundSource::read(&path).unwrap();
-    let error = prepare_replace(
-        &source,
-        &PageEdit::Rotate(vec![1], Rotation::Rotate180),
-        &mut none(),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ReplaceError::Refused(ReplaceRefusal::UnmappedLinks(1))
-        ),
-        "{error:?}"
-    );
-    assert_eq!(fs::read(&path).unwrap(), far);
-
     // Target page deleted: the link is removed and reported.
+    let n = IMPORT_CHUNK_PAGES + 8;
+    let path = write_source(dir.path(), "removed.pdf", &linked(n, n));
+    let source = BoundSource::read(&path).unwrap();
     let plan = prepare_replace(&source, &PageEdit::Delete(vec![n - 1]), &mut none()).unwrap();
     assert_eq!(plan.output().dropped.internal_links, 1);
     assert_eq!(plan.output().dropped.unmapped_links, 0);
@@ -363,6 +347,43 @@ fn links_are_remapped_removed_with_their_page_or_refused_when_lost() {
     let after = fs::read(&path).unwrap();
     assert_eq!(texts(&after).len(), n - 1);
     assert_eq!(link_count(&after, 1), 0);
+}
+
+#[test]
+fn replace_relinks_cross_chunk_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = IMPORT_CHUNK_PAGES + 2;
+    let mut fixture = Document::load_mem(&linked(n, n)).unwrap();
+    let before = fixture.get_pages();
+    let back_to_first = fixture.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Link",
+        "Rect" => vec![0.into(), 0.into(), 80.into(), 80.into()],
+        "Border" => vec![0.into(), 0.into(), 0.into()],
+        "Dest" => vec![Object::Reference(before[&1]), Object::Name(b"Fit".to_vec())],
+    });
+    fixture
+        .get_dictionary_mut(before[&(n as u32)])
+        .unwrap()
+        .set("Annots", vec![Object::Reference(back_to_first)]);
+    let mut bytes = Vec::new();
+    fixture.save_to(&mut bytes).unwrap();
+    let path = write_source(dir.path(), "cross-chunk.pdf", &bytes);
+    let source = BoundSource::read(&path).unwrap();
+    let mut order: Vec<_> = (0..n).collect();
+    order.swap(n - 2, n - 1);
+    let plan = prepare_replace(&source, &PageEdit::Reorder(order), &mut none()).unwrap();
+    assert!(plan.output().dropped.is_empty());
+    plan.replace(&mut none()).unwrap();
+    let doc = Document::load(&path).unwrap();
+    let pages = doc.get_pages();
+    let last = n as u32 - 1;
+    for (from, to) in [(1, last), (last, 1)] {
+        let page = doc.get_dictionary(pages[&from]).unwrap();
+        let annots = value(&doc, page, b"Annots").unwrap().as_array().unwrap();
+        let link = resolve(&doc, &annots[0]).unwrap().as_dict().unwrap();
+        let dest = value(&doc, link, b"Dest").unwrap().as_array().unwrap();
+        assert_eq!(dest[0].as_reference().unwrap(), pages[&to]);
+    }
 }
 
 // ---- Signatures and usage rights ----
@@ -621,6 +642,203 @@ fn signed_or_uncertain_sources_are_refused_before_staging() {
 
 // ---- Catalog data ----
 
+/// A retained bookmark and a removed bookmark share the same outline list.
+fn catalog_with_navigation() -> Vec<u8> {
+    let mut doc = Document::load_mem(&linked(3, 3)).unwrap();
+    let pages = doc.get_pages();
+    let first_page = doc.get_dictionary(pages[&1]).unwrap();
+    let annots = first_page.get(b"Annots").unwrap().as_array().unwrap();
+    let link = annots[0].as_reference().unwrap();
+    doc.get_dictionary_mut(link)
+        .unwrap()
+        .set("Dest", Object::string_literal("keep"));
+    let dest = |page| Object::Array(vec![pages[&page].into(), Object::Name(b"Fit".to_vec())]);
+    let embedded = doc.add_object(lopdf::Stream::new(
+        dictionary! { "Type" => "EmbeddedFile" },
+        b"embedded payload".to_vec(),
+    ));
+    let spec = doc.add_object(dictionary! {
+        "Type" => "Filespec", "F" => Object::string_literal("data.txt"),
+        "EF" => dictionary! { "F" => embedded },
+    });
+    let metadata = doc.add_object(lopdf::Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        b"<record>source</record>".to_vec(),
+    ));
+    let outline = doc.new_object_id();
+    let first = doc.new_object_id();
+    let second = doc.new_object_id();
+    doc.set_object(
+        outline,
+        dictionary! {
+            "Type" => "Outlines", "First" => first, "Last" => second, "Count" => 2,
+        },
+    );
+    doc.set_object(
+        first,
+        dictionary! {
+            "Title" => Object::string_literal("Keep"), "Next" => second, "Parent" => outline,
+            "Dest" => Object::string_literal("keep"),
+        },
+    );
+    doc.set_object(second, dictionary! {
+        "Title" => Object::string_literal("Remove target"), "Prev" => first, "Parent" => outline,
+        "A" => dictionary! { "S" => "GoTo", "D" => dest(2) },
+    });
+    let node = doc.add_object(dictionary! {
+        "Names" => vec![Object::string_literal("keep"), dest(3), Object::string_literal("remove"), dest(2)],
+        "Limits" => vec![Object::string_literal("keep"), Object::string_literal("remove")],
+    });
+    let catalog = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog = doc.get_dictionary_mut(catalog).unwrap();
+    catalog.set("Names", dictionary! {
+        "Dests" => dictionary! { "Kids" => vec![Object::Reference(node)] },
+        "EmbeddedFiles" => dictionary! { "Names" => vec![Object::string_literal("data.txt"), spec.into()] },
+    });
+    catalog.set("Dests", dictionary! { "legacy" => dest(3) });
+    catalog.set("Outlines", outline);
+    catalog.set("Metadata", metadata);
+    catalog.set("Lang", Object::string_literal("en"));
+    catalog.set("Version", Object::Name(b"1.7".to_vec()));
+    catalog.set("ViewerPreferences", dictionary! { "HideToolbar" => true });
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn replace_keeps_catalog_assets_and_remaps_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = catalog_with_navigation();
+    let path = write_source(dir.path(), "catalog.pdf", &original);
+    for (edit, keep, removed) in [
+        (PageEdit::Reorder(vec![2, 0, 1]), 1, false),
+        (PageEdit::Delete(vec![2]), 1, true),
+    ] {
+        let source = BoundSource::read(&path).unwrap();
+        let plan = prepare_replace(&source, &edit, &mut none()).unwrap();
+        assert!(plan.output().dropped.is_empty());
+        let result = plan.replace(&mut none()).unwrap();
+        assert_eq!(
+            fs::read(result.displaced_backup.unwrap()).unwrap(),
+            source.bytes()
+        );
+        let doc = Document::load(&path).unwrap();
+        let catalog = doc.catalog().unwrap();
+        let dict = |dict, key: &[u8]| value(&doc, dict, key).unwrap().as_dict().unwrap();
+        assert_eq!(catalog.get(b"Lang").unwrap().as_str().unwrap(), b"en");
+        assert_eq!(catalog.get(b"Version").unwrap().as_name().unwrap(), b"1.7");
+        assert_eq!(link_count(&fs::read(&path).unwrap(), 2), 1);
+        assert_eq!(
+            dict(catalog, b"ViewerPreferences")
+                .get(b"HideToolbar")
+                .unwrap()
+                .to_owned(),
+            Object::Boolean(true)
+        );
+        assert_eq!(
+            value(&doc, catalog, b"Metadata")
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .content,
+            b"<record>source</record>"
+        );
+        let names = dict(catalog, b"Names");
+        let files = dict(names, b"EmbeddedFiles")
+            .get(b"Names")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let filespec = resolve(&doc, &files[1]).unwrap().as_dict().unwrap();
+        let stream = value(&doc, dict(filespec, b"EF"), b"F")
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(stream.content, b"embedded payload");
+        let dests = dict(names, b"Dests");
+        let kids = dests.get(b"Kids").unwrap().as_array().unwrap();
+        let leaf = resolve(&doc, &kids[0]).unwrap().as_dict().unwrap();
+        let pairs = leaf.get(b"Names").unwrap().as_array().unwrap();
+        assert_eq!(pairs.len(), if removed { 2 } else { 4 });
+        assert_eq!(pairs[0].as_str().unwrap(), b"keep");
+        assert_eq!(
+            pairs[1].as_array().unwrap()[0].as_reference().unwrap(),
+            doc.get_pages()[&keep]
+        );
+        assert_eq!(
+            dict(catalog, b"Dests")
+                .get(b"legacy")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_reference()
+                .unwrap(),
+            doc.get_pages()[&keep]
+        );
+        let outline = dict(catalog, b"Outlines");
+        let first = dict(outline, b"First");
+        assert_eq!(first.get(b"Dest").unwrap().as_str().unwrap(), b"keep");
+        let second = dict(first, b"Next");
+        assert_eq!(
+            second.get(b"Title").unwrap().as_str().unwrap(),
+            b"Remove target"
+        );
+        if removed {
+            assert!(second.get(b"A").is_err());
+            assert_eq!(
+                leaf.get(b"Limits").unwrap().as_array().unwrap()[1]
+                    .as_str()
+                    .unwrap(),
+                b"keep"
+            );
+        } else {
+            assert_eq!(
+                dict(second, b"A").get(b"D").unwrap().as_array().unwrap()[0]
+                    .as_reference()
+                    .unwrap(),
+                doc.get_pages()[&3]
+            );
+        }
+    }
+}
+
+#[test]
+fn replace_keeps_layers_alongside_catalog_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = crate::page_tests::layered("/OFF [{ocg} 0 R]", true, "/Version /1.7");
+    let original = Document::load_mem(&bytes).unwrap();
+    let path = write_source(dir.path(), "layered.pdf", &bytes);
+    let source = BoundSource::read(&path).unwrap();
+    let plan = prepare_replace(
+        &source,
+        &PageEdit::Rotate(vec![0], Rotation::Clockwise90),
+        &mut none(),
+    )
+    .unwrap();
+    plan.replace(&mut none()).unwrap();
+    let result = Document::load(&path).unwrap();
+    let check = |doc: &Document| {
+        let catalog = doc.catalog().unwrap();
+        let props = value(doc, catalog, b"OCProperties")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let defaults = value(doc, props, b"D").unwrap().as_dict().unwrap();
+        let groups = value(doc, props, b"OCGs").unwrap().as_array().unwrap();
+        let off = value(doc, defaults, b"OFF").unwrap().as_array().unwrap();
+        assert_eq!(groups, off);
+        assert_eq!(groups.len(), 1);
+        let group = resolve(doc, &groups[0]).unwrap().as_dict().unwrap();
+        assert_eq!(
+            group.get(b"Name").unwrap().as_str().unwrap(),
+            b"Draft stamp"
+        );
+    };
+    check(&original);
+    check(&result);
+}
+
 #[test]
 fn catalog_data_and_document_properties_refuse_replace() {
     let set_catalog = |key: &str, value: Object| {
@@ -653,24 +871,30 @@ fn catalog_data_and_document_properties_refuse_replace() {
     let empty = || Object::Dictionary(lopdf::Dictionary::new());
     let cases: Vec<(&str, Vec<u8>, ReplaceRefusal)> = vec![
         (
-            "attachments",
-            set_catalog("Names", empty()),
+            "unsupported-name-tree",
+            set_catalog(
+                "Names",
+                Object::Dictionary(dictionary! { "JavaScript" => empty() }),
+            ),
             ReplaceRefusal::CatalogData(vec!["Names".into()]),
         ),
         (
-            "layers",
-            set_catalog("OCProperties", empty()),
-            ReplaceRefusal::CatalogData(vec!["OCProperties".into()]),
-        ),
-        (
-            "named-dests",
-            set_catalog("Dests", empty()),
+            "invalid-destination",
+            set_catalog(
+                "Dests",
+                Object::Dictionary(dictionary! { "bad" => Object::Null }),
+            ),
             ReplaceRefusal::CatalogData(vec!["Dests".into()]),
         ),
         (
-            "outlines",
-            set_catalog("Outlines", empty()),
-            ReplaceRefusal::CatalogData(vec!["Outlines".into()]),
+            "print-page-range",
+            set_catalog(
+                "ViewerPreferences",
+                Object::Dictionary(
+                    dictionary! { "PrintPageRange" => vec![Object::Integer(1), Object::Integer(2)] },
+                ),
+            ),
+            ReplaceRefusal::CatalogData(vec!["ViewerPreferences/PrintPageRange".into()]),
         ),
         (
             "escaped-name",
