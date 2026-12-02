@@ -350,11 +350,17 @@ impl<'s> Copier<'s> {
 
     fn copy_dict(&mut self, out: &mut Out, dict: &Dictionary, depth: usize) -> Option<Dictionary> {
         // Catalog data never needs pages or the page tree; copying one would
-        // drag the source document along.
-        let page_like = raw(dict, b"Type")
+        // drag the source document along. Strict copies also have no layer
+        // remap, so they must never clone an optional content group or
+        // membership dictionary into an orphaned object.
+        let forbidden_type = value(self.source, dict, b"Type")
             .and_then(|t| t.as_name().ok())
-            .is_some_and(|t| matches!(decoded(t).as_slice(), b"Page" | b"Pages" | b"Catalog"));
-        if page_like || has(dict, b"Parent") {
+            .is_some_and(|t| {
+                let name = decoded(t);
+                matches!(name.as_slice(), b"Page" | b"Pages" | b"Catalog")
+                    || (self.strict && matches!(name.as_slice(), b"OCG" | b"OCMD"))
+            });
+        if forbidden_type || has(dict, b"Parent") {
             return None;
         }
         let mut copy = Dictionary::new();

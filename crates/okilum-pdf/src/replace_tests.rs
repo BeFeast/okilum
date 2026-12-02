@@ -839,6 +839,291 @@ fn replace_keeps_layers_alongside_catalog_assets() {
     check(&result);
 }
 
+fn with_outline_action(base: &[u8], action: Object) -> Vec<u8> {
+    let mut doc = Document::load_mem(base).unwrap();
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let outline_root = doc.new_object_id();
+    let item = doc.add_object(dictionary! {
+        "Title" => Object::string_literal("Action bookmark"),
+        "Parent" => Object::Reference(outline_root),
+        "A" => action,
+    });
+    doc.objects.insert(
+        outline_root,
+        Object::Dictionary(dictionary! {
+            "Type" => "Outlines",
+            "First" => Object::Reference(item),
+            "Last" => Object::Reference(item),
+            "Count" => 1,
+        }),
+    );
+    doc.get_object_mut(root)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Outlines", Object::Reference(outline_root));
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn replace_refuses_set_ocg_state_outline_in_layered_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let layered = crate::page_tests::layered("/OFF [{ocg} 0 R]", true, "/Version /1.7");
+    let parsed = Document::load_mem(&layered).unwrap();
+    let catalog = parsed.catalog().unwrap();
+    let props = value(&parsed, catalog, b"OCProperties")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let ocg = value(&parsed, props, b"OCGs").unwrap().as_array().unwrap()[0]
+        .as_reference()
+        .unwrap();
+    let bytes = with_outline_action(
+        &layered,
+        Object::Dictionary(dictionary! {
+            "Type" => "Action",
+            "S" => "SetOCGState",
+            "State" => vec![Object::Name(b"OFF".to_vec()), Object::Reference(ocg)],
+        }),
+    );
+    let path = write_source(dir.path(), "layered-ocg-outline.pdf", &bytes);
+    let source = BoundSource::read(&path).unwrap();
+    let error = prepare_replace(
+        &source,
+        &PageEdit::Rotate(vec![0], Rotation::Clockwise90),
+        &mut none(),
+    )
+    .unwrap_err();
+    match error {
+        ReplaceError::Refused(ReplaceRefusal::CatalogData(keys)) => {
+            assert_eq!(keys, vec!["Outlines"]);
+        }
+        other => panic!("expected Outlines refusal, got {other:?}"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn replace_refuses_unsupported_outline_actions_and_next_chains() {
+    let base = plain(2);
+    let parsed = Document::load_mem(&base).unwrap();
+    let page1 = parsed.get_pages()[&1];
+
+    // Cyclic /Next action chain: action -> /Next -> action.
+    let cyclic_bytes = {
+        let mut doc = Document::load_mem(&base).unwrap();
+        let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let action_id = doc.new_object_id();
+        doc.objects.insert(
+            action_id,
+            Object::Dictionary(dictionary! {
+                "S" => "URI",
+                "URI" => Object::string_literal("https://example.com"),
+                "Next" => Object::Reference(action_id),
+            }),
+        );
+        let outline_root = doc.new_object_id();
+        let item = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Cyclic"),
+            "Parent" => Object::Reference(outline_root),
+            "A" => Object::Reference(action_id),
+        });
+        doc.objects.insert(
+            outline_root,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(item),
+                "Last" => Object::Reference(item),
+                "Count" => 1,
+            }),
+        );
+        doc.get_object_mut(root)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Outlines", Object::Reference(outline_root));
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "javascript",
+            with_outline_action(
+                &base,
+                Object::Dictionary(dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::string_literal("app.alert('hi')"),
+                }),
+            ),
+        ),
+        (
+            "gotoe",
+            with_outline_action(
+                &base,
+                Object::Dictionary(dictionary! {
+                    "S" => "GoToE",
+                    "D" => vec![Object::Integer(0), Object::Name(b"Fit".to_vec())],
+                }),
+            ),
+        ),
+        (
+            "hide",
+            with_outline_action(
+                &base,
+                Object::Dictionary(dictionary! {
+                    "S" => "Hide",
+                    "T" => Object::string_literal("field1"),
+                }),
+            ),
+        ),
+        (
+            "uri-next-javascript",
+            with_outline_action(
+                &base,
+                Object::Dictionary(dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal("https://example.com"),
+                    "Next" => Object::Dictionary(dictionary! {
+                        "S" => "JavaScript",
+                        "JS" => Object::string_literal("1"),
+                    }),
+                }),
+            ),
+        ),
+        (
+            "uri-next-array-goto",
+            with_outline_action(
+                &base,
+                Object::Dictionary(dictionary! {
+                    "S" => "URI",
+                    "URI" => Object::string_literal("https://example.com"),
+                    "Next" => vec![Object::Dictionary(dictionary! {
+                        "S" => "GoTo",
+                        "D" => vec![Object::Reference(page1), Object::Name(b"Fit".to_vec())],
+                    })],
+                }),
+            ),
+        ),
+        ("uri-next-cycle", cyclic_bytes),
+    ];
+
+    for (label, bytes) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_source(dir.path(), "action.pdf", &bytes);
+        let source = BoundSource::read(&path).unwrap();
+        let error =
+            prepare_replace(&source, &PageEdit::Reorder(vec![1, 0]), &mut none()).unwrap_err();
+        match error {
+            ReplaceError::Refused(ReplaceRefusal::CatalogData(keys)) => {
+                assert_eq!(keys, vec!["Outlines"], "{label}");
+            }
+            other => panic!("{label}: expected Outlines refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{label}");
+    }
+}
+
+#[test]
+fn replace_keeps_stateless_outline_actions_and_next_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = with_outline_action(
+        &plain(2),
+        Object::Dictionary(dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("https://example.com"),
+            "Next" => Object::Dictionary(dictionary! {
+                "S" => "Named",
+                "N" => "NextPage",
+            }),
+        }),
+    );
+    let path = write_source(dir.path(), "uri-outline.pdf", &bytes);
+    let source = BoundSource::read(&path).unwrap();
+    let plan = prepare_replace(&source, &PageEdit::Reorder(vec![1, 0]), &mut none()).unwrap();
+    plan.replace(&mut none()).unwrap();
+    let result = Document::load(&path).unwrap();
+    let catalog = result.catalog().unwrap();
+    let outlines = value(&result, catalog, b"Outlines")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let first = value(&result, outlines, b"First")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let action = value(&result, first, b"A").unwrap().as_dict().unwrap();
+    assert_eq!(action.get(b"S").unwrap().as_name().unwrap(), b"URI");
+    assert_eq!(
+        action.get(b"URI").unwrap().as_str().unwrap(),
+        b"https://example.com"
+    );
+    let next = value(&result, action, b"Next").unwrap().as_dict().unwrap();
+    assert_eq!(next.get(b"S").unwrap().as_name().unwrap(), b"Named");
+    assert_eq!(next.get(b"N").unwrap().as_name().unwrap(), b"NextPage");
+}
+
+#[test]
+fn strict_copier_refuses_unmapped_ocg_and_ocmd() {
+    let layered = crate::page_tests::layered("/OFF [{ocg} 0 R]", true, "/Version /1.7");
+    let parsed = Document::load_mem(&layered).unwrap();
+    let catalog = parsed.catalog().unwrap();
+    let props = value(&parsed, catalog, b"OCProperties")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let ocg = value(&parsed, props, b"OCGs").unwrap().as_array().unwrap()[0]
+        .as_reference()
+        .unwrap();
+
+    // Case 1: outline with allowed URI action smuggling a reference to an /OCG.
+    let ocg_bytes = with_outline_action(
+        &layered,
+        Object::Dictionary(dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("https://example.com"),
+            "Extra" => Object::Reference(ocg),
+        }),
+    );
+    // Case 2: outline with allowed URI action smuggling an /OCMD dictionary.
+    let ocmd_bytes = with_outline_action(
+        &layered,
+        Object::Dictionary(dictionary! {
+            "S" => "URI",
+            "URI" => Object::string_literal("https://example.com"),
+            "Extra" => Object::Dictionary(dictionary! {
+                "Type" => "OCMD",
+                "OCGs" => vec![Object::Reference(ocg)],
+            }),
+        }),
+    );
+
+    for (label, bytes) in [("ocg", ocg_bytes), ("ocmd", ocmd_bytes)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_source(dir.path(), "smuggled-oc.pdf", &bytes);
+        let source = BoundSource::read(&path).unwrap();
+        let error = prepare_replace(
+            &source,
+            &PageEdit::Rotate(vec![0], Rotation::Clockwise90),
+            &mut none(),
+        )
+        .unwrap_err();
+        match error {
+            ReplaceError::Refused(ReplaceRefusal::CatalogData(keys)) => {
+                assert_eq!(keys, vec!["Outlines"], "{label}");
+            }
+            other => panic!("{label}: expected Outlines refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{label}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{label}");
+    }
+}
+
 #[test]
 fn catalog_data_and_document_properties_refuse_replace() {
     let set_catalog = |key: &str, value: Object| {

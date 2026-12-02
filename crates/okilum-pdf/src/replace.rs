@@ -332,6 +332,7 @@ fn refuse_catalog_data(document: &Document) -> Result<(), ReplaceError> {
     let mut extra: Vec<_> = catalog
         .iter()
         .filter(|(key, _)| {
+            let key = decoded(key);
             !matches!(key.as_slice(), b"Type" | b"Pages" | b"OCProperties")
                 && !catalog::COPIED_KEYS.contains(&key.as_slice())
                 && !replacement::KEPT_KEYS.contains(&key.as_slice())
@@ -356,7 +357,7 @@ fn refuse_catalog_data(document: &Document) -> Result<(), ReplaceError> {
             .ok_or_else(|| unreadable("invalid document information dictionary"))?;
         let mut extra: Vec<_> = info
             .iter()
-            .filter(|(key, _)| !REGENERATED_INFO_KEYS.contains(&key.as_slice()))
+            .filter(|(key, _)| !REGENERATED_INFO_KEYS.contains(&decoded(key).as_slice()))
             .map(|(key, _)| String::from_utf8_lossy(&decoded(key)).into_owned())
             .collect();
         if !extra.is_empty() {

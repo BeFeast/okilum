@@ -1,7 +1,7 @@
 //! Single-source catalog data whose page references have to follow Replace.
 
-use super::{deep_eq, explicit_dest, Copier, Out, MAX_DEPTH};
-use crate::signatures::resolve;
+use super::{deep_eq, explicit_dest, raw, Copier, Out, MAX_DEPTH};
+use crate::signatures::{decoded, resolve, value};
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId};
 use std::collections::{HashMap, HashSet};
 
@@ -314,13 +314,13 @@ impl Navigation<'_> {
     ) -> Option<()> {
         let (raw, action) = match (source.get(b"Dest"), source.get(b"A")) {
             (Ok(dest), Err(_)) => (dest, None),
-            (Err(_), Ok(raw)) => {
-                let action = resolve(self.source, raw)?.as_dict().ok()?;
-                if !local_action(self.source, action)? {
-                    copy.set("A", self.copier.copy(out, raw, 0)?);
+            (Err(_), Ok(action_raw)) => {
+                let action = resolve(self.source, action_raw)?.as_dict().ok()?;
+                if !local_action(self.source, action_raw)? {
+                    copy.set("A", self.copier.copy(out, action_raw, 0)?);
                     return Some(());
                 }
-                (action.get(b"D").ok()?, Some(action))
+                (raw(action, b"D")?, Some(action))
             }
             (Err(_), Err(_)) => return Some(()),
             _ => return None,
@@ -362,19 +362,73 @@ fn extend_limits(limits: &mut Option<[Object; 2]>, first: &Object, last: &Object
     Some(())
 }
 
-/// Accept simple local actions. Chained actions can contain more destinations.
-fn local_action(doc: &Document, action: &Dictionary) -> Option<bool> {
-    if action.has(b"Next") {
+/// Action subtypes that do not reference local pages, optional content groups,
+/// annotations or scripts, and therefore survive page operations unchanged.
+const STATELESS_ACTION_SUBTYPES: [&[u8]; 4] = [b"URI", b"GoToR", b"Launch", b"Named"];
+
+/// Classify an outline or link action:
+/// - `Some(true)`: a simple local `/GoTo` action (no `/Next`) whose `/D` must be remapped;
+/// - `Some(false)`: an allowlisted stateless/external action (including any `/Next` chain);
+/// - `None`: any other action (such as `/SetOCGState`, `/GoToE`, `/Hide`, `/Rendition`,
+///   `/GoTo3DView`, `/JavaScript`, or an invalid/cyclic `/Next` chain), which refuses Replace.
+fn local_action(doc: &Document, raw_action: &Object) -> Option<bool> {
+    let mut seen = HashSet::new();
+    let action = resolve_unseen(doc, raw_action, &mut seen)?.as_dict().ok()?;
+    let subtype = decoded(value(doc, action, b"S")?.as_name().ok()?);
+    if subtype.as_slice() == b"GoTo" {
+        return action
+            .iter()
+            .all(|(key, _)| matches!(decoded(key).as_slice(), b"Type" | b"S" | b"D"))
+            .then_some(true);
+    }
+    stateless_action(doc, action, 0, &mut seen).map(|()| false)
+}
+
+fn stateless_action(
+    doc: &Document,
+    action: &Dictionary,
+    depth: usize,
+    seen: &mut HashSet<ObjectId>,
+) -> Option<()> {
+    if depth > MAX_DEPTH {
         return None;
     }
-    let subtype = resolve(doc, action.get(b"S").ok()?)?.as_name().ok()?;
-    if subtype != b"GoTo" {
-        return Some(false);
+    let subtype = decoded(value(doc, action, b"S")?.as_name().ok()?);
+    if !STATELESS_ACTION_SUBTYPES.contains(&subtype.as_slice()) {
+        return None;
     }
-    action
-        .iter()
-        .all(|(key, _)| matches!(key.as_slice(), b"Type" | b"S" | b"D"))
-        .then_some(true)
+    if let Some(next) = raw(action, b"Next") {
+        match resolve_unseen(doc, next, seen)? {
+            Object::Dictionary(dict) => stateless_action(doc, dict, depth + 1, seen)?,
+            Object::Array(items) => {
+                for item in items {
+                    let dict = resolve_unseen(doc, item, seen)?.as_dict().ok()?;
+                    stateless_action(doc, dict, depth + 1, seen)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+fn resolve_unseen<'d>(
+    doc: &'d Document,
+    mut object: &'d Object,
+    seen: &mut HashSet<ObjectId>,
+) -> Option<&'d Object> {
+    for _ in 0..32 {
+        match object {
+            Object::Reference(id) => {
+                if seen.len() >= super::COPY_BUDGET || !seen.insert(*id) {
+                    return None;
+                }
+                object = doc.get_object(*id).ok()?;
+            }
+            other => return Some(other),
+        }
+    }
+    None
 }
 
 /// Check independently that each retained page has the same local link
@@ -464,16 +518,16 @@ fn local_links<'d>(
         let rect = annot.get(b"Rect").ok()?;
         let dest = match (annot.get(b"Dest"), annot.get(b"A")) {
             (Ok(dest), Err(_)) => dest,
-            (Err(_), Ok(raw)) => {
-                let action = resolve(doc, raw)?.as_dict().ok()?;
-                if !local_action(doc, action)? {
+            (Err(_), Ok(action_raw)) => {
+                let action = resolve(doc, action_raw)?.as_dict().ok()?;
+                if !local_action(doc, action_raw)? {
                     links.push(Link {
                         rect,
-                        target: LinkTarget::Action(raw),
+                        target: LinkTarget::Action(action_raw),
                     });
                     continue;
                 }
-                action.get(b"D").ok()?
+                super::raw(action, b"D")?
             }
             (Err(_), Err(_)) => {
                 links.push(Link {
