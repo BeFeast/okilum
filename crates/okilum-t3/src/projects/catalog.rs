@@ -530,7 +530,7 @@ mod linked_vault_tests {
         }]);
         let other_vault = scratch.path().join("other");
         std::fs::create_dir_all(&other_vault).unwrap();
-        let resolved = resolve_linked_vault(&other_vault, &[vault.clone()], &project)
+        let resolved = resolve_linked_vault(&other_vault, std::slice::from_ref(&vault), &project)
             .unwrap()
             .unwrap();
         assert_eq!(resolved.folder, folder.canonicalize().unwrap());
