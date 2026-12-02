@@ -16,13 +16,16 @@ the runner's own lines, never in test or script output. A job that hit its time 
 with a test still running hung in that test, which is code. Forgejo has no API to re-run a job,
 so a human re-runs it or the next merge retests. For real failures the failing
 tests are listed. A lane log that cannot be read proves nothing: the merges are blamed
-and the issue says why the log was not read.
+and the issue says why the log was not read. The Linux bridge is classified from
+the underlying GitHub jobs. GitHub credentials use the same configuration as the bridge.
 
 Environment: FORGEJO_URL, REPOSITORY, FORGEJO_TOKEN, SHA, RUN_URL, RUN_ID, and an optional
 DRY_RUN=1 that prints instead of writing.
 """
+import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -39,6 +42,10 @@ MAX_SUSPECTS = 20
 AWAITING = 'Awaiting confirmation'
 RED_SHA = re.compile(r'failed on main at ([0-9a-f]{7,40})')
 PR_SUBJECT = re.compile(r"^Merge pull request '.*' \(#(\d+)\) from ")
+
+spec = importlib.util.spec_from_file_location('github_bridge', Path(__file__).with_name('github-macos.py'))
+github_bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(github_bridge)
 
 
 class Api:
@@ -88,10 +95,22 @@ RUNNER_LINE = re.compile(r'^⚙️ \[runner\]: .*$|^Error occurred running final
 FAILED_TEST = re.compile(r'^---- (\S+) stdout ----$', re.M)
 SLOW_TEST = re.compile(r'^test (\S+) has been running for over 60 seconds$', re.M)
 LOG_PREFIX = re.compile(r'^\S+Z ', re.M)
+ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+# The waiter reports the URL in its verdict or queue progress. The cancellation
+# hook also prints the owned run URL if the waiter itself is terminated (#844).
+BRIDGE_RUN = re.compile(
+    r'^(?:GitHub |Hosted Linux unavailable; |Waiting for a GitHub runner, |Hosted cancellation outcome=)'
+    rf'[^\n]*?https://github\.com/{re.escape(github_bridge.REPOSITORY)}/actions/runs/([1-9][0-9]*)\b', re.M)
+BRIDGE_TERMINATED = re.compile(r'^⚙️ \[runner\]: (RUN signal: terminated)$', re.M)
 # unittest's header for a failed or errored test: 'FAIL: test_x (module.Class.test_x)'. Python
 # before 3.11 names only the class in the parentheses; a subTest appends its parameters.
 PYTHON_FAILURE = re.compile(r'^(?:FAIL|ERROR): (\S+) \(([^()\s]+)\)', re.M)
 PYTHON_FAILED = re.compile(r'^FAILED \(', re.M)
+BUILD_OUTPUT = re.compile(
+    r'^(?:[ \t]*(?:Compiling|Checking|Finished|Running|Doc-tests) |'
+    r'running \d+ tests?$|test result: |nofile before: )', re.M)
+CENSUS_END = re.compile(
+    r'^WORKSPACE_CENSUS_END part=\S+ expected=(\d+) observed=(\d+) completed=(\d+) status=0$', re.M)
 
 
 def python_failures(text):
@@ -120,7 +139,7 @@ def classify(log):
     """('code', failing tests), ('infra', reason) or ('unknown', []) for a failed lane log."""
     if log is None:  # not read: only a log that was read can clear the merges
         return 'unknown', []
-    text = LOG_PREFIX.sub('', log)
+    text = ANSI.sub('', LOG_PREFIX.sub('', log))
     tests = FAILED_TEST.findall(text)
     if tests or 'test result: FAILED' in text:
         return 'code', tests
@@ -130,6 +149,10 @@ def classify(log):
     # suite's output may print the same shape.
     if PYTHON_FAILED.search(text):
         return 'code', python_failures(text)
+    # A successful cargo invocation can still have dropped cases from its partition.
+    if any(expected != observed or completed == '0'
+           for expected, observed, completed in CENSUS_END.findall(text)):
+        return 'code', []
     # check-linux.sh runs cargo fmt --check and check_brand.py before the first compile (#1966).
     if re.search(r'^(Diff in |\S+ brand assets remain:$)', text, re.M):
         return 'code', []
@@ -140,21 +163,70 @@ def classify(log):
                 # slow test finished, the job was still making progress and the host was slow.
                 hung = unfinished_tests(text) if marker == DEADLINE else []
                 return ('code', hung) if hung else ('infra', marker)
-    if not re.search(r'^(\s*(Compiling|Checking|Finished|Running)|nofile before:) ', text, re.M):
+    if not BUILD_OUTPUT.search(text):
         return 'infra', 'the job ended before any build or test output'
     return 'unknown', []
 
 
-def lane_log(api, run_id):
-    """The failed Linux lane's log in this run; raises when it cannot be read."""
+class BridgeNotFollowed(Exception):
+    """The bridge did not provide enough hosted evidence to classify the failure."""
+
+
+def classify_bridge(log):
+    text = LOG_PREFIX.sub('', log)
+    runs = set(BRIDGE_RUN.findall(text))
+    if not runs:
+        signal = BRIDGE_TERMINATED.search(text)
+        if signal:
+            return 'infra', signal[1]
+        raise BridgeNotFollowed('no GitHub run URL in the bridge log')
+    if len(runs) != 1:
+        raise BridgeNotFollowed('ambiguous GitHub run URLs in the bridge log')
+    run_id = runs.pop()
+    try:
+        github = github_bridge.GitHub()
+        jobs = github.request(f'actions/runs/{run_id}/jobs?per_page=100')['jobs']
+        # `linux` only checks the results of linux-checks and appimage. Its own
+        # log has no build output. A failed aggregate alone leaves the cause open.
+        producers = [job for job in jobs if job['name'] != 'linux']
+        failed = [job for job in producers if job['conclusion'] in
+                  ('failure', 'cancelled', 'timed_out', 'startup_failure')]
+    except Exception as error:
+        raise BridgeNotFollowed(f'GitHub run {run_id}: {error_line(error)}') from error
+
+    if not failed:
+        raise BridgeNotFollowed(f'no failed or cancelled GitHub producer jobs in run {run_id}')
+    results, unread = [], []
+    for job in failed:
+        try:
+            log = github.job_log(job['id']).decode('utf-8', 'replace')
+        except Exception as error:
+            unread.append(f"GitHub job {job['id']}: {error_line(error)}")
+            continue
+        results.append(classify(log))
+    # Real failures take precedence over a sibling that never started or was cancelled.
+    code = [tests for kind, tests in results if kind == 'code']
+    if code:
+        if [] in code:
+            return 'code', []  # a compiler or census failure needs no flake confirmation
+        return 'code', list(dict.fromkeys(test for tests in code for test in tests))
+    if unread:
+        raise BridgeNotFollowed(unread[0])
+    if any(job['conclusion'] is None for job in producers):
+        raise BridgeNotFollowed(f'GitHub producer jobs are still running in run {run_id}')
+    return next((result for result in results if result[0] == 'unknown'), results[0])
+
+
+def classify_lane(api, run_id):
+    """Classify the failed Linux lane using the logs from where its checks ran."""
     jobs = api.call('GET', f'/actions/runs/{run_id}/jobs')
     jobs = jobs if isinstance(jobs, list) else jobs.get('jobs', [])
-    # linux-github (the only lane since 14.11) logs the hosted waiter, which has no
-    # cargo output, so classify() reports it as infrastructure and blames no merge.
-    job = next((j for j in jobs if j['name'] in ('linux-local', 'linux-github') and j['status'] == 'failure'), None)
+    job = next((j for j in jobs if (j['name'], j['status']) in (
+        ('linux-local', 'failure'), ('linux-github', 'failure'), ('linux-github', 'cancelled'))), None)
     if job is None:
         raise LookupError(f'no failed Linux lane job in run {run_id}')
-    return api.text(f"/actions/jobs/{job['id']}/logs")
+    log = api.text(f"/actions/jobs/{job['id']}/logs")
+    return classify_bridge(log) if job['name'] == 'linux-github' else classify(log)
 
 
 def error_line(error):
@@ -225,14 +297,18 @@ def red(api, sha, run_url, run_id=None):
     if superseded(api, sha):
         print(f'{sha[:8]} is red, but a newer main commit containing it is green')
         return
-    log = unread = None
+    kind, detail = 'unknown', []
+    diagnostic = ''
     if run_id:
         try:
-            log = lane_log(api, run_id)
+            kind, detail = classify_lane(api, run_id)
+        except BridgeNotFollowed as error:
+            diagnostic = f'Classified as unknown (bridge not followed): `{error}`.\n\n'
+            print(diagnostic.strip())
         except Exception as error:  # a missing permission or log must not hide the red main
             unread = error_line(error)
             print(f'Cannot read the lane log: {unread}')
-    kind, detail = classify(log)
+            diagnostic = f'Lane log unreadable: `{unread}`; classified as unknown.\n\n'
     if kind == 'infra':
         body = (f'The Linux gate failed on main at {sha[:8]}: {run_url}\n\n'
                 f'**This looks like infrastructure, not a merge**: {detail}. No merge is blamed. '
@@ -280,7 +356,7 @@ def red(api, sha, run_url, run_id=None):
             f'{marker}\n@{author} main is red at {sha[:8]} ({run_url}). This merge landed after the '
             f'last green main ({episode[:8]}), so it is a suspect.\n\n{RULE}')})
     body = (f'The Linux gate failed on main at {sha[:8]}: {run_url}\n\n'
-            + (f'Lane log unreadable: `{unread}`; classified as unknown.\n\n' if unread else '')
+            + diagnostic
             + (f'Failing tests:{failing}' if failing else '') +
             f'Last green main: {episode[:8]}. Merges since then:\n' + '\n'.join(lines) + f'\n\n{RULE}\n'
             'This issue closes itself when main is green again.')

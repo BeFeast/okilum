@@ -234,6 +234,9 @@ impl PdfViewer {
 
     pub(super) fn render_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut row = h_flex().px_3().py_1().gap_2().flex_none();
+        if let Some(toggle) = self.render_outline_toggle(cx) {
+            row = row.child(toggle);
+        }
         if self.find_open {
             let text: SharedString = if self.search.is_some() {
                 "Searching…".into()

@@ -5,8 +5,8 @@ pub mod reader_output;
 pub use okilum_pdf::{
     bitmap_size, configure_library_location, copy_image, library_location, pages, pdfium_render,
     security, with_engine, Bitmap, EncryptionInfo, Engine, ExtractError, ExtractedImages, Glyph,
-    ImageFolderSink, LibraryLocation, OpenError, OutputTarget, PageSize, PdfDocument, Permissions,
-    SearchHit, SecretString, TextBox, MAX_SIDE,
+    ImageFolderSink, LibraryLocation, OpenError, OutlineEntry, OutputTarget, PageSize, PdfDocument,
+    Permissions, SearchHit, SecretString, TextBox, MAX_SIDE,
 };
 
 #[cfg(any(test, feature = "test-support"))]

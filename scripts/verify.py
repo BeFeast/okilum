@@ -809,6 +809,7 @@ def run(args, scenario, output, result):
                     rig.shot(shot)
                     visible = text(shot, scenario['region'])
                     if scenario['ready_text'] in visible:
+                        result['launch_to_ready_seconds'] = round(time.monotonic() - start, 3)
                         break
                     if time.monotonic() > deadline:
                         raise AssertionError(f'Fixture content not visible: {visible!r}')
