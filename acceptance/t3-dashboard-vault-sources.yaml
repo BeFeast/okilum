@@ -1,0 +1,119 @@
+# Open a vault-root project, a domain and a nested project. Each gets its
+# own log notes, and Stage goal comes from the index intro or a named goal.
+note: '# Source fixture entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Source fixture entry
+generate:
+  - path: '@index.md'
+    kind: text
+    text: |
+      # Workspace
+      Organize the sample archive.
+      ## Waiting
+      - Archive approval pending.
+  - path: log/Archive journal.md
+    kind: text
+    text: '# Archive journal'
+  - path: state/garden/@index.md
+    kind: text
+    text: |
+      # Garden
+      ## Waiting
+      - Confirm seed delivery.
+  - path: log/garden/Planting journal.md
+    kind: text
+    text: '# Planting journal'
+  - path: state/work/ceramics/@index.md
+    kind: text
+    text: |
+      # Ceramics
+      ## Waiting
+      - Confirm kiln delivery.
+      ## Stage goal
+      Fire the sample tiles.
+  - path: log/work/ceramics/Firing journal.md
+    kind: text
+    text: '# Firing journal'
+mtime:
+  '@index.md': 3
+  state/garden/@index.md: 3
+  state/work/ceramics/@index.md: 3
+  log/Archive journal.md: 0
+  log/garden/Planting journal.md: 1
+  log/work/ceramics/Firing journal.md: 2
+t3_projects:
+  projects:
+    - id: root
+      title: Archive Desk
+      workspaceRoot: '{vault}'
+    - id: domain
+      title: Garden Bench
+      workspaceRoot: /fixture/garden
+      trackedFolders: [{path: '{vault}/state/garden'}]
+    - id: nested
+      title: Ceramics Studio
+      workspaceRoot: /fixture/ceramics
+      trackedFolders: [{path: '{vault}/state/work/ceramics'}]
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Archive Desk
+  - id: root-dashboard
+    type: Archive Desk
+    keys_after_type: [Return]
+    wait: 2
+    text_order: [Archive Desk, Organize the sample archive, Archive journal]
+  - id: leave-root
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Source fixture entry
+  - id: picker-domain
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: By activity
+  - id: domain-dashboard
+    keys: [a]
+    mods: [ctrl]
+    type: Garden Bench
+    keys_after_type: [Return]
+    wait: 2
+    text_order: [Garden Bench, Planting journal]
+    text_absent: Confirm seed delivery
+  - id: leave-domain
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Source fixture entry
+  - id: picker-nested
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: By activity
+  - id: nested-dashboard
+    keys: [a]
+    mods: [ctrl]
+    type: Ceramics Studio
+    keys_after_type: [Return]
+    wait: 2
+    text_order: [Ceramics Studio, Fire the sample tiles, Firing journal]
+    text_absent: Confirm kiln delivery
+  - id: nested-without-goal
+    vault_replace:
+      path: state/work/ceramics/@index.md
+      before: "## Stage goal\nFire the sample tiles."
+      after: ""
+    wait: 2
+    text: Firing journal
+    text_absent: Confirm kiln delivery
