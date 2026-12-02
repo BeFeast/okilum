@@ -832,7 +832,9 @@ fn path_work(
         }
     }
     let group = catalog::group_for_vault(row, resolved.as_ref());
-    let kind = if resolved.as_ref().is_some_and(|v| v.from_workspace_root) {
+    let kind = if group == catalog::Group::Brain
+        || resolved.as_ref().is_some_and(|v| v.from_workspace_root)
+    {
         okilum_t3::projects::Kind::Knowledge
     } else {
         okilum_t3::projects::Kind::Code
@@ -843,14 +845,19 @@ fn path_work(
         .and_then(|(folder, root)| folder.strip_prefix(root).ok())
         .map(okilum_core::vault::note_path)
         .unwrap_or_default();
-    let logo = if peer.is_none() && row.project_icon.is_none() {
+    let logo = if row.project_icon.is_some() {
+        None
+    } else if peer.is_some() {
+        resolved
+            .as_ref()
+            .filter(|vault| vault.from_workspace_root)
+            .and_then(|vault| okilum_t3::projects::icon::linked_t3_logo(&vault.folder, row))
+    } else {
         okilum_t3::projects::icon::t3_logo(
             folder.as_deref().unwrap_or(Path::new(&row.workspace_root)),
             &relative,
             row,
         )
-    } else {
-        None
     };
     let row = row.clone();
     let workspace_root = row.workspace_root.clone();

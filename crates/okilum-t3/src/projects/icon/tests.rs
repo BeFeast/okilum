@@ -561,6 +561,24 @@ fn a_t3_logo_in_a_checkout_on_this_machine_is_drawn() {
 }
 
 #[test]
+fn a_t3_logo_can_be_a_shared_absolute_file_outside_the_checkout() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("checkout");
+    let logo = scratch.path().join("shared.svg");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&logo, "<svg/>").unwrap();
+    let project = repo_project(
+        root.to_str().unwrap(),
+        logo.to_str().unwrap(),
+        "https://github.com/BeFeast/okilum",
+        "github",
+    );
+
+    assert_eq!(t3_logo(&root, "", &project), Some(logo));
+    assert!(remote_logo_url(&project).is_none());
+}
+
+#[test]
 fn a_remote_logo_is_read_from_the_repository_host() {
     let forgejo = repo_project(
         "/srv/t3-host/okilum",

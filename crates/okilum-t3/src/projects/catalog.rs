@@ -348,7 +348,9 @@ pub fn group(vault: &Path, project: &Project) -> Group {
 pub fn group_for_vault(project: &Project, vault: Option<&ProjectVault>) -> Group {
     if project.pinned_at.is_some() {
         Group::Pinned
-    } else if vault.is_some_and(|resolved| resolved.from_workspace_root) {
+    } else if vault.is_some_and(|resolved| resolved.from_workspace_root)
+        || obsidian_icloud_root(Path::new(&project.workspace_root)).is_some()
+    {
         Group::Brain
     } else {
         Group::Code
@@ -368,7 +370,8 @@ pub fn vault_folder(vault: &Path, project: &Project) -> Option<PathBuf> {
 /// Checks `project.workspace_root` first, then `project.tracked_folders`.
 /// A path belongs to a vault when it is (or is inside) `current_vault`, any
 /// vault in `known_vaults`, or an ancestor directory with `.okilum/` or
-/// `.obsidian/` markers. Never reads note content or scans subdirectories.
+/// `.obsidian/` markers, or when it is inside Obsidian’s iCloud container.
+/// Never reads note content or scans subdirectories.
 pub fn resolve_vault(
     current_vault: &Path,
     known_vaults: &[PathBuf],
@@ -419,10 +422,25 @@ fn resolve_path_vault(known: &[PathBuf], candidate: &Path) -> Option<(PathBuf, P
     {
         return Some((root.clone(), folder));
     }
-    folder
+    let root = folder
         .ancestors()
         .find(|dir| has_vault_marker(dir))
-        .map(|root| (root.to_path_buf(), folder.clone()))
+        .or_else(|| obsidian_icloud_root(candidate))?
+        .canonicalize()
+        .ok()?;
+    inside(&root, &folder).then_some((root, folder))
+}
+
+/// Obsidian uses one directory per vault beneath this iCloud container.
+fn obsidian_icloud_root(path: &Path) -> Option<&Path> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    path.ancestors().find(|ancestor| {
+        ancestor.parent().is_some_and(|parent| {
+            parent.ends_with("Library/Mobile Documents/iCloud~md~obsidian/Documents")
+        })
+    })
 }
 
 fn has_vault_marker(dir: &Path) -> bool {
@@ -462,6 +480,33 @@ mod linked_vault_tests {
     use crate::types::TrackedFolder;
 
     #[test]
+    fn obsidian_icloud_workspace_is_brain_even_without_a_local_marker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = scratch.path().join("vault");
+        let icloud = scratch
+            .path()
+            .join("Library/Mobile Documents/iCloud~md~obsidian/Documents/Old Notebook");
+        let area = icloud.join("Music");
+        std::fs::create_dir_all(&area).unwrap();
+        let mut project = Project {
+            workspace_root: area.display().to_string(),
+            ..Default::default()
+        };
+
+        let resolved = resolve_vault(&vault, &[], &project).unwrap();
+        assert_eq!(resolved.root, icloud.canonicalize().unwrap());
+        assert!(resolved.from_workspace_root);
+        assert_eq!(group_for_vault(&project, Some(&resolved)), Group::Brain);
+
+        project.workspace_root = icloud.join("Unhydrated").display().to_string();
+        assert!(resolve_vault(&vault, &[], &project).is_none());
+        assert_eq!(group_for_vault(&project, None), Group::Brain);
+
+        project.workspace_root = scratch.path().join("code").display().to_string();
+        assert_eq!(group_for_vault(&project, None), Group::Code);
+    }
+
+    #[test]
     fn linked_vault_maps_workspace_roots_and_tracked_folders_between_hosts() {
         let scratch = tempfile::tempdir().unwrap();
         let vault = scratch.path().join("Users/fixture/vaults/grove");
@@ -485,7 +530,7 @@ mod linked_vault_tests {
         }]);
         let other_vault = scratch.path().join("other");
         std::fs::create_dir_all(&other_vault).unwrap();
-        let resolved = resolve_linked_vault(&other_vault, &[vault.clone()], &project)
+        let resolved = resolve_linked_vault(&other_vault, std::slice::from_ref(&vault), &project)
             .unwrap()
             .unwrap();
         assert_eq!(resolved.folder, folder.canonicalize().unwrap());

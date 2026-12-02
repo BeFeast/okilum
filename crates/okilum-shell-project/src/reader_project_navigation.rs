@@ -3,7 +3,7 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, LeaveProject, LinkedConnectionAction, NewProject, OpenInT3, Presentation,
+    picker::PickerModel, ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation,
     ProjectMenu, ProjectsPicker, Selected,
 };
 use okilum_shell_kit::reader_sidebar;
@@ -988,9 +988,9 @@ pub fn pickers<H: Host>(host: &H) -> Vec<Entity<ProjectsPicker>> {
 
 /// The hidden picker's search must not keep keyboard focus from the note.
 pub fn release_picker_focus<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
-    let focused = pickers(host).iter().any(|picker| {
-        gpui::Focusable::focus_handle(picker.read(cx), cx).contains_focused(window, cx)
-    });
+    let focused = pickers(host)
+        .iter()
+        .any(|picker| picker.read(cx).contains_focus(window, cx));
     if focused {
         host.restore_document_focus(window, cx);
     }
@@ -1072,13 +1072,14 @@ fn new_projects_picker<H: Host>(
     cx.subscribe_in(
         &picker,
         window,
-        |this: &mut H, _, action: &LinkedConnectionAction, window, cx| match action {
-            LinkedConnectionAction::Retry => {
+        |this: &mut H, _, action: &ConnectionAction, window, cx| match action {
+            ConnectionAction::RetryLocal => t3_picker::retry_t3_picker(this, cx),
+            ConnectionAction::RetryLinked => {
                 if !this.navigation_mut().t3.retry_linked() {
                     t3_picker::retry_t3_picker(this, cx);
                 }
             }
-            LinkedConnectionAction::Settings => {
+            ConnectionAction::Settings => {
                 this.close_project_switcher(window, cx);
                 this.open_t3_settings(cx);
             }
