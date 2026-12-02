@@ -242,8 +242,8 @@ or a link to relink. In-place Replace (#3420) can reuse it.
   and content can also be hidden with every group ON, by a membership
   dictionary (`/OCMD` with `/P /AllOff`, or `/VE [/Not …]`). The writer
   copies the source's `/OCProperties` (groups, `/D`, `/Configs`, `/AS`).
-  Each imported page is walked next to its source page; every pair of
-  indirect objects must agree on kind, keys, `/Type` and stream bytes. This
+  Each imported page is walked next to its source page; every visited pair of
+  objects must agree on kind, keys, `/Type` and stream bytes. This
   maps every source group to the object PDFium imported for it. PDFium
   copies a shared group once per 32-page import call, so the copies are
   merged into one object. Every page `/Properties` is rebuilt from its
@@ -252,9 +252,10 @@ or a link to relink. In-place Replace (#3420) can reuse it.
   Finally no output page may reach a group outside the copied set. A merge
   of several layered sources gets one default configuration: `/BaseState
   /ON`, each source's effective OFF groups, and `/Order`, `/RBGroups`,
-  `/Locked`, `/AS` and alternate `/Configs` side by side. If a step fails
-  (lopdf cannot read the source, a page does not match, or an annotation
-  uses a group the walk did not pair), the source is refused with
+  `/Locked`, `/AS` and alternate `/Configs` side by side. A merge requires
+  the same effective `/Intent` in each layered source (default `/View`).
+  If a step fails (lopdf cannot read the source, a page does not match, or
+  an annotation uses a group the walk did not pair), the source is refused with
   `PageOpError::OptionalContent`, as before. The check for layers still
   reads PDFium's non-incremental save of the source, so packed
   `/OCProperties` is found too, and a source whose catalog lopdf cannot
@@ -275,9 +276,9 @@ explicit, action and named destinations. It counts in
 not in `dropped.internal_links`. Links to omitted pages or to nowhere are
 removed and counted in `dropped.internal_links`. Annotations are matched to
 their source annotations by index (the import copies `/Annots` in order).
-A link with no action and no destination stays as it is; without that match
-it is removed and counted in `dropped.inert_links`. External URI links are
-retained.
+A link with no action and no destination stays as it is when the annotations
+match. Without a match, `dropped.inert_links` counts every inert link on the
+source page, including any dropped during import. External URI links are retained.
 
 - **Encrypted inputs.** Page operations refuse encrypted sources, including
   owner-password-only files that open without a password. Save an unlocked

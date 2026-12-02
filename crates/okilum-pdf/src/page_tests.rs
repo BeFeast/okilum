@@ -1378,6 +1378,100 @@ fn layers_stay_one_group_across_chunks_and_merge_keeps_each_state() {
     merged.write(&path, "merged.pdf").unwrap();
 }
 
+#[test]
+fn review_fix_merge_rejects_different_effective_layer_intents() {
+    let design = layered("/Intent /Design", true, "");
+    let implicit_view = hidden_layer(true);
+    assert_eq!(
+        merge(vec![design, implicit_view.clone()], &mut none()).err(),
+        Some(PageOpError::OptionalContent { source: 1 })
+    );
+
+    let explicit_view = layered("/Intent [/View /#56iew]", true, "");
+    merge(vec![implicit_view.clone(), explicit_view], &mut none()).unwrap();
+
+    let literally_escaped_name = layered("/Intent /#2356iew", true, "");
+    assert_eq!(
+        merge(vec![implicit_view, literally_escaped_name], &mut none()).err(),
+        Some(PageOpError::OptionalContent { source: 1 })
+    );
+}
+
+#[test]
+fn review_fix_layer_walk_rejects_changed_form_properties() {
+    use crate::catalog::{finish, CatalogError, CatalogPlan, PartSource};
+    use lopdf::{dictionary, Stream};
+
+    let mut source = Document::load_mem(&hidden_layer(true)).unwrap();
+    let page = source.get_pages()[&1];
+    let properties = source
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"Properties")
+        .unwrap()
+        .clone();
+    let form = source.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 300.into(), 200.into()],
+            "Resources" => dictionary! { "Properties" => properties },
+        },
+        b"/OC /L1 BDC 20 20 260 100 re f EMC".to_vec(),
+    ));
+    source
+        .get_object_mut(page)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .get_mut(b"Resources")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("XObject", dictionary! { "Mark" => Object::Reference(form) });
+    let mut source_bytes = Vec::new();
+    source.save_to(&mut source_bytes).unwrap();
+
+    let plan = CatalogPlan {
+        parts: vec![PartSource {
+            document: Some(&source),
+            layered: true,
+        }],
+        pages: vec![(0, 0)],
+        relinks: Vec::new(),
+    };
+    finish(source_bytes.clone(), &plan).unwrap();
+
+    for (label, replacement) in [
+        ("missing key", Object::Dictionary(dictionary! {})),
+        ("wrong kind", Object::Name(b"Properties".to_vec())),
+    ] {
+        let mut imported = Document::load_mem(&source_bytes).unwrap();
+        let resources = imported
+            .get_object_mut(form)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .get_mut(b"Resources")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap();
+        resources.set("Properties", replacement);
+        let mut bytes = Vec::new();
+        imported.save_to(&mut bytes).unwrap();
+        assert_eq!(
+            finish(bytes, &plan).err(),
+            Some(CatalogError::Layers(0)),
+            "{label}"
+        );
+    }
+}
+
 /// `bytes` with every optional content group given a `/Usage` whose view
 /// state is OFF.
 fn with_view_usage_off(bytes: &[u8]) -> Vec<u8> {

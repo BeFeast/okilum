@@ -1230,7 +1230,6 @@ fn fix_links(
     engine.page(id, index, |page, api, _| {
         let count = unsafe { api.FPDFPage_GetAnnotCount(page) };
         let matched = usize::try_from(count).ok() == Some(source.len());
-        let mut inert_unmatched = false;
         for annot in (0..count).rev() {
             let annotation = unsafe { api.FPDFPage_GetAnnot(page, annot) };
             if annotation.is_null() {
@@ -1269,11 +1268,7 @@ fn fix_links(
             } else {
                 match link {
                     LinkDestination::Internal(Some(target)) => wanted.contains(&target),
-                    LinkDestination::Internal(None) => false,
-                    LinkDestination::Inert => {
-                        inert_unmatched = true;
-                        false
-                    }
+                    LinkDestination::Internal(None) | LinkDestination::Inert => false,
                     LinkDestination::Other => true,
                 }
             };
@@ -1291,7 +1286,7 @@ fn fix_links(
                 (unsafe { api.FPDFPage_RemoveAnnot(page, annot) } != 0).then_some(())?;
             }
         }
-        if inert_unmatched {
+        if !matched {
             fixed.inert_removed += source
                 .iter()
                 .filter(|link| matches!(link, LinkDestination::Inert))
@@ -1380,4 +1375,32 @@ fn page_text(api: &dyn PdfiumLibraryBindings, text: FPDF_TEXTPAGE) -> Option<Str
     }
     buffer.truncate((written as usize - 1).min(count as usize));
     Some(String::from_utf16_lossy(&buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_fix_counts_inert_link_already_missing_from_import() {
+        let bytes = crate::fixture::pdf(&[(300., 200., [0.4, 0.8, 0.9])]);
+        let imported = PdfDocument::open(bytes, None).unwrap();
+        let id = imported.id();
+        let mut fixed = LinkFix::default();
+        with_engine(|engine| {
+            assert_eq!(page_links(engine, id, 0).unwrap(), []);
+            fix_links(
+                engine,
+                id,
+                0,
+                0,
+                &[LinkDestination::Inert],
+                &HashMap::new(),
+                &mut fixed,
+            )
+            .unwrap();
+        })
+        .unwrap();
+        assert_eq!(fixed.inert_removed, 1);
+    }
 }

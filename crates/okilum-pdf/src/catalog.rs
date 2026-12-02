@@ -8,7 +8,7 @@
 //! - **keeps layers**: copies each layered source's `/OCProperties` and
 //!   remaps its optional content groups to the objects PDFium imported. The
 //!   imported pages are walked next to their source pages; every pair of
-//!   indirect objects must agree shallowly (kind, keys, `/Type`, stream
+//!   visited objects must agree shallowly (kind, keys, `/Type`, stream
 //!   bytes). A group PDFium copied once per import chunk is merged into one
 //!   object, and every page `/Properties` is rebuilt from its source page
 //!   (PDFium's import does not remap keys such as `/First`). A merge combines
@@ -131,19 +131,17 @@ pub(crate) fn finish(
         layer_parts.push((part, copied));
     }
     if !layer_parts.is_empty() {
-        let first_part = layer_parts[0].0;
         let mut allowed = HashSet::new();
         let mut properties = Vec::new();
         for (part, layers) in layer_parts {
             allowed.extend(layers.groups.iter().copied());
             properties.push((part, layers.properties));
         }
-        let combined = if properties.len() == 1 {
-            properties.pop().map(|(_, dict)| dict)
+        let combined = if let [(_, dict)] = properties.as_slice() {
+            dict.clone()
         } else {
-            combine(&out, properties.iter().map(|(_, dict)| dict))
+            combine(&out, properties.iter().map(|(part, dict)| (*part, dict)))?
         };
-        let combined = combined.ok_or(CatalogError::Layers(first_part))?;
         if let Some(part) = reaches_foreign_group(&out, &pages, &allowed, plan) {
             return Err(CatalogError::Layers(part));
         }
@@ -599,10 +597,13 @@ impl<'s> Walk<'s> {
     fn page(&mut self, out: &Out, source: &Dictionary, imported: &Dictionary) {
         for (key, item) in source.iter() {
             let key = decoded(key);
-            if matches!(key.as_slice(), b"Parent" | b"Annots" | b"Resources") {
+            if matches!(
+                key.as_slice(),
+                b"Parent" | b"Annots" | b"Resources" | b"Rotate"
+            ) {
                 continue;
             }
-            if let Ok(other) = imported.get(&key) {
+            if let Some(other) = raw(imported, &key) {
                 self.object(out, item, other, 0);
             }
         }
@@ -615,12 +616,13 @@ impl<'s> Walk<'s> {
         match (resources, imported_resources) {
             (Some(resources), Some(imported_resources)) => {
                 for (key, item) in resources.iter() {
-                    if decoded(key).as_slice() == b"Properties" {
+                    let key = decoded(key);
+                    if key.as_slice() == b"Properties" {
                         continue;
                     }
-                    match imported_resources.get(key) {
-                        Ok(other) => self.object(out, item, other, 0),
-                        Err(_) => self.ok = false,
+                    match raw(imported_resources, &key) {
+                        Some(other) => self.object(out, item, other, 0),
+                        None => self.ok = false,
                     }
                 }
             }
@@ -640,13 +642,13 @@ impl<'s> Walk<'s> {
         let doc: &'s Document = self.source;
         let source_id = source.as_reference().ok();
         let imported_id = imported.as_reference().ok();
-        let source_object = match source_id {
-            Some(id) => match doc.get_object(id) {
-                Ok(object) => object,
-                // Dangling in the source: nothing to pair.
-                Err(_) => return,
-            },
-            None => source,
+        if source_id.is_some() && imported_id.is_none() {
+            self.ok = false;
+            return;
+        }
+        let Some(source_object) = resolve(doc, source) else {
+            self.ok = false;
+            return;
         };
         let Some(imported_object) = (match imported_id {
             Some(id) => out.get(id),
@@ -659,68 +661,68 @@ impl<'s> Walk<'s> {
             if !self.seen.insert((source_id, imported_id)) {
                 return;
             }
-            if !shallow_same(source_object, imported_object) {
-                self.ok = false;
-                return;
-            }
             self.map.entry(source_id).or_default().insert(imported_id);
         }
-        let (source_dict, imported_dict) = match (source_object, imported_object) {
-            (Object::Dictionary(a), Object::Dictionary(b)) => (a, b),
-            (Object::Stream(a), Object::Stream(b)) => (&a.dict, &b.dict),
+        if !shallow_same(source_object, imported_object) {
+            self.ok = false;
+            return;
+        }
+        let (source_dict, imported_dict, stream) = match (source_object, imported_object) {
+            (Object::Dictionary(a), Object::Dictionary(b)) => (a, b, false),
+            (Object::Stream(a), Object::Stream(b)) => (&a.dict, &b.dict, true),
             (Object::Array(a), Object::Array(b)) => {
-                if a.len() != b.len() {
-                    self.ok = false;
-                    return;
-                }
-                let a = a.clone();
-                let b = b.clone();
-                for (x, y) in a.iter().zip(b.iter()) {
+                for (x, y) in a.iter().zip(b) {
                     self.object(out, x, y, depth + 1);
                 }
                 return;
             }
             _ => return,
         };
-        let pairs: Vec<(Object, Object)> = source_dict
-            .iter()
-            .filter(|(key, _)| decoded(key).as_slice() != b"Parent")
-            .filter_map(|(key, item)| Some((item.clone(), imported_dict.get(key).ok()?.clone())))
-            .collect();
-        for (x, y) in pairs {
-            self.object(out, &x, &y, depth + 1);
+        for (key, item) in source_dict.iter() {
+            let key = decoded(key);
+            if !walk_key(&key, stream) {
+                continue;
+            }
+            let Some(other) = raw(imported_dict, &key) else {
+                self.ok = false;
+                return;
+            };
+            self.object(out, item, other, depth + 1);
         }
     }
 }
 
-/// Two indirect objects agree: kind, keys, `/Type`, stream bytes and
+/// Stream encoding may change on save. Page-tree backlinks are outside the walk.
+fn walk_key(key: &[u8], stream: bool) -> bool {
+    key != b"Parent" && !(stream && matches!(key, b"Length" | b"Filter" | b"DecodeParms"))
+}
+
+/// Two objects agree: kind, keys, `/Type`, stream bytes and
 /// direct values.
 fn shallow_same(a: &Object, b: &Object) -> bool {
-    let keys = |dict: &Dictionary| -> BTreeSet<Vec<u8>> {
+    let keys = |dict: &Dictionary, stream: bool| -> BTreeSet<Vec<u8>> {
         dict.iter()
             .map(|(k, _)| decoded(k))
-            .filter(|k| k.as_slice() != b"Length")
+            .filter(|k| walk_key(k, stream))
             .collect()
     };
     match (a, b) {
         (Object::Dictionary(x), Object::Dictionary(y)) => {
-            keys(x) == keys(y) && type_of(a) == type_of(b)
+            keys(x, false) == keys(y, false) && type_of(a) == type_of(b)
         }
         (Object::Stream(x), Object::Stream(y)) => {
             // PDFium's save Flate-encodes unfiltered streams: compare the
             // decoded bytes when the encoding differs.
-            let stream_keys = |dict: &Dictionary| -> BTreeSet<Vec<u8>> {
-                keys(dict)
-                    .into_iter()
-                    .filter(|k| !matches!(k.as_slice(), b"Filter" | b"DecodeParms"))
-                    .collect()
-            };
-            stream_keys(&x.dict) == stream_keys(&y.dict)
+            keys(&x.dict, true) == keys(&y.dict, true)
                 && type_of(a) == type_of(b)
-                && (x.content == y.content || {
-                    let plain = |s: &Stream| s.get_plain_content_with_limit(MAX_STREAM_BYTES).ok();
-                    plain(x).is_some_and(|px| plain(y).is_some_and(|py| px == py))
-                })
+                && ((x.content == y.content
+                    && raw(&x.dict, b"Filter") == raw(&y.dict, b"Filter")
+                    && raw(&x.dict, b"DecodeParms") == raw(&y.dict, b"DecodeParms"))
+                    || {
+                        let plain =
+                            |s: &Stream| s.get_plain_content_with_limit(MAX_STREAM_BYTES).ok();
+                        plain(x).is_some_and(|px| plain(y).is_some_and(|py| px == py))
+                    })
         }
         (Object::Array(x), Object::Array(y)) => x.len() == y.len(),
         (Object::Reference(_), _) | (_, Object::Reference(_)) => false,
@@ -785,22 +787,30 @@ fn refs(out: &Out, dict: &Dictionary, key: &[u8]) -> Vec<Object> {
 
 /// The default configurations of several parts as one: every part's
 /// effective OFF groups stay OFF under `/BaseState /ON`; `/Order`,
-/// `/RBGroups`, `/Locked` and `/AS` are concatenated, `/Intent` is the union
-/// of names, and alternate `/Configs` are kept side by side. Each part's
-/// `/OCProperties` is already copied into `out` (its groups are output ids).
-fn combine<'a>(out: &Out, parts: impl Iterator<Item = &'a Dictionary>) -> Option<Dictionary> {
+/// `/RBGroups`, `/Locked` and `/AS` are concatenated. All parts must have
+/// the same effective `/Intent`. Alternate `/Configs` are kept side by side.
+/// Each part's `/OCProperties` is already copied into `out` (its groups are output ids).
+fn combine<'a>(
+    out: &Out,
+    parts: impl Iterator<Item = (usize, &'a Dictionary)>,
+) -> Result<Dictionary, CatalogError> {
     let mut groups = Vec::new();
     let mut off = Vec::new();
     let mut order = Vec::new();
     let mut rb_groups = Vec::new();
     let mut locked = Vec::new();
     let mut usage = Vec::new();
-    let mut intents: Vec<Object> = Vec::new();
+    let mut intents = None;
     let mut configs = Vec::new();
-    for properties in parts {
+    for (part, properties) in parts {
+        let error = CatalogError::Layers(part);
         let mine = refs(out, properties, b"OCGs");
         let config = match raw(properties, b"D") {
-            Some(object) => out.resolve(object)?.as_dict().ok()?.clone(),
+            Some(object) => out
+                .resolve(object)
+                .and_then(|o| o.as_dict().ok())
+                .ok_or(error)?
+                .clone(),
             None => Dictionary::new(),
         };
         let base = raw(&config, b"BaseState")
@@ -818,15 +828,16 @@ fn combine<'a>(out: &Out, parts: impl Iterator<Item = &'a Dictionary>) -> Option
         rb_groups.extend(refs(out, &config, b"RBGroups"));
         locked.extend(refs(out, &config, b"Locked"));
         usage.extend(refs(out, &config, b"AS"));
-        match raw(&config, b"Intent").and_then(|item| out.resolve(item)) {
-            Some(Object::Name(name)) => intents.push(Object::Name(name.clone())),
-            Some(Object::Array(names)) => intents.extend(names.iter().cloned()),
-            _ => {}
+        let part_intents = effective_intents(out, &config).ok_or(error)?;
+        if intents
+            .as_ref()
+            .is_some_and(|expected| *expected != part_intents)
+        {
+            return Err(error);
         }
+        intents = Some(part_intents);
         configs.extend(refs(out, properties, b"Configs"));
     }
-    let mut seen = HashSet::new();
-    intents.retain(|intent| seen.insert(format!("{intent:?}")));
     let mut config = Dictionary::new();
     config.set("BaseState", Object::Name(b"ON".to_vec()));
     let mut put = |key: &str, items: Vec<Object>| {
@@ -839,14 +850,35 @@ fn combine<'a>(out: &Out, parts: impl Iterator<Item = &'a Dictionary>) -> Option
     put("RBGroups", rb_groups);
     put("Locked", locked);
     put("AS", usage);
-    put("Intent", intents);
+    if let Some(intents) = intents {
+        config.set(
+            "Intent",
+            Object::Array(intents.into_iter().map(Object::Name).collect()),
+        );
+    }
     let mut combined = Dictionary::new();
     combined.set("OCGs", Object::Array(groups));
     combined.set("D", Object::Dictionary(config));
     if !configs.is_empty() {
         combined.set("Configs", Object::Array(configs));
     }
-    Some(combined)
+    Ok(combined)
+}
+
+/// The configuration's intent defaults to View (ISO 32000-1, Table 100).
+fn effective_intents(out: &Out, config: &Dictionary) -> Option<BTreeSet<Vec<u8>>> {
+    let Some(intent) = raw(config, b"Intent") else {
+        return Some(BTreeSet::from([b"View".to_vec()]));
+    };
+    match out.resolve(intent)? {
+        // lopdf already decodes name escapes. Preserve literal '#' bytes.
+        Object::Name(name) => Some(BTreeSet::from([name.clone()])),
+        Object::Array(names) => names
+            .iter()
+            .map(|item| Some(out.resolve(item)?.as_name().ok()?.to_vec()))
+            .collect(),
+        _ => None,
+    }
 }
 
 /// Write `dest` on the tagged link (`None`: remove the link instead).
