@@ -28,19 +28,49 @@ impl Activity {
             .map(|date| date.with_timezone(&Utc))
             .max();
         self.last_activity_at = self.last_activity_at.max(latest);
-        if thread.is_settled() {
-            return;
-        }
-        match thread.effective_status() {
-            "running" => self.running += 1,
-            "waiting" => self.waiting += 1,
-            "failed" => self.failed += 1,
-            _ => {}
+        // The same predicates as the project dashboard: «waiting» means a
+        // pending user input or approval; a thread waiting on its subagents
+        // is running, and subagent threads are not counted as running.
+        if thread.needs_user() {
+            self.waiting += 1;
+        } else if thread.is_failed() {
+            self.failed += 1;
+        } else if thread.is_active() && thread.parent().is_none() {
+            self.running += 1;
         }
     }
 
     pub fn count(&self) -> usize {
         self.running + self.waiting + self.failed
+    }
+
+    /// The one state a project row shows, with the number of threads in that
+    /// state, so the label and the number agree.
+    pub fn headline(&self) -> Option<(State, usize)> {
+        [
+            (State::Failed, self.failed),
+            (State::Waiting, self.waiting),
+            (State::Running, self.running),
+        ]
+        .into_iter()
+        .find(|(_, count)| *count > 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Failed,
+    Waiting,
+    Running,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Waiting => "waiting for you",
+            Self::Running => "running",
+        }
     }
 }
 
@@ -278,4 +308,79 @@ fn inside(vault: &Path, path: &Path) -> bool {
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     })
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::{Activity, State, Thread};
+    use crate::stream::shell::BackgroundTask;
+
+    fn thread(id: &str, status: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            project_id: "p".into(),
+            title: id.into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    fn activity(threads: &[Thread]) -> Activity {
+        let mut activity = Activity::default();
+        for thread in threads {
+            activity.record(thread);
+        }
+        activity
+    }
+
+    #[test]
+    fn manager_waiting_on_subagents_is_running_not_waiting_for_you() {
+        let mut manager = thread("manager", "running");
+        manager.pending_background_tasks = vec![BackgroundTask {
+            kind: Some("subagent".into()),
+            awaited: Some(true),
+        }];
+        assert_eq!(manager.effective_status(), "waiting", "control");
+        let mut child = thread("child", "running");
+        child.parent_thread_id = Some("manager".into());
+        let activity = activity(&[manager, child]);
+        assert_eq!(activity.waiting, 0);
+        assert_eq!(activity.running, 1, "the subagent thread is not counted");
+        assert_eq!(activity.headline(), Some((State::Running, 1)));
+    }
+
+    #[test]
+    fn waiting_for_you_counts_only_user_input_or_approval() {
+        let mut input = thread("input", "waiting");
+        input.has_pending_user_input = true;
+        let mut approval = thread("approval", "waiting");
+        approval.has_pending_approvals = true;
+        let activity = activity(&[
+            input,
+            approval,
+            thread("busy", "running"),
+            thread("queued", "queued"),
+            thread("done", "completed"),
+        ]);
+        assert_eq!((activity.waiting, activity.running), (2, 2));
+        assert_eq!(
+            activity.headline(),
+            Some((State::Waiting, 2)),
+            "the number is the number of threads waiting, not of all live ones"
+        );
+    }
+
+    #[test]
+    fn failed_headline_counts_failed_threads_only() {
+        let mut settled = thread("old", "failed");
+        settled.settled = true;
+        let activity = activity(&[
+            thread("a", "failed"),
+            thread("b", "failed"),
+            thread("busy", "running"),
+            settled,
+        ]);
+        assert_eq!(activity.headline(), Some((State::Failed, 2)));
+        assert_eq!(Activity::default().headline(), None);
+    }
 }

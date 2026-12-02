@@ -15,6 +15,7 @@ const DONE_PREVIEW: usize = 4;
 #[derive(Default)]
 pub(super) struct Dashboard {
     expanded: bool,
+    open_expanded: bool,
     chat: Option<Entity<Chat>>,
     reply: Option<Entity<Chat>>,
     question_notice: Option<String>,
@@ -327,10 +328,12 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     // (linked machine, no session) the Manager stays in Waiting for you with
     // its Open in T3 action.
     let manager_answers_here = replies::can_reply(host, entry);
-    let (waiting, active): (Vec<_>, Vec<_>) = threads.iter().copied().partition(|thread| {
-        replies::waiting(thread) && !(manager_answers_here && Some(thread.id.as_str()) == manager)
-    });
-    let running = running_threads(&active, manager);
+    let Buckets {
+        waiting,
+        failed,
+        running,
+        open,
+    } = buckets(&threads, manager, manager_answers_here);
     let children = |id: &str| {
         threads
             .iter()
@@ -356,8 +359,10 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let expanded = directory.dashboard.expanded;
     let remaining = done.len().saturating_sub(DONE_PREVIEW);
     let visible = if expanded { done.len() } else { DONE_PREVIEW };
-    let has_waiting =
-        blocks.questions.is_some() || !waiting.is_empty() || !blocks.reviews.is_empty();
+    let has_waiting = blocks.questions.is_some()
+        || !waiting.is_empty()
+        || !failed.is_empty()
+        || !blocks.reviews.is_empty();
 
     let waiting_card = card("Waiting for you", "questions + waiting threads", cx)
         .when_some(blocks.questions.as_ref(), |card, questions| {
@@ -373,6 +378,11 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
             waiting
                 .into_iter()
                 .map(|thread| replies::waiting_row(host, entry, thread, now, cx)),
+        )
+        .children(
+            failed
+                .into_iter()
+                .map(|thread| failed_row::<H>(thread, now, cx)),
         )
         .children(
             blocks
@@ -396,7 +406,36 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 cx,
             )
         }))
-        .when(running.is_empty(), |card| card.child(empty(cx)));
+        .when(running.is_empty() && open.is_empty(), |card| {
+            card.child(empty(cx))
+        })
+        .when(!open.is_empty(), |card| {
+            let open_expanded = directory.dashboard.open_expanded;
+            card.child(
+                div()
+                    .id("t3-open-threads")
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(palette.text))
+                    .child(format!(
+                        "Open threads ({}) {}",
+                        open.len(),
+                        if open_expanded { "▾" } else { "▸" }
+                    ))
+                    .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                        let dashboard = &mut this.navigation_mut().t3.dashboard;
+                        dashboard.open_expanded = !dashboard.open_expanded;
+                        cx.notify();
+                    })),
+            )
+            .when(open_expanded, |card| {
+                card.children(
+                    open.iter()
+                        .map(|thread| t3_thread_row::<H>(thread, RowKind::Open, now, cx)),
+                )
+            })
+        });
 
     let done_card = card("Done today", "settled threads + merged PRs", cx)
         .children(
@@ -913,6 +952,10 @@ pub(super) enum RowKind {
         children: Option<usize>,
     },
     Waiting,
+    /// An unsettled failed thread, listed under Waiting for you.
+    Failed,
+    /// An unsettled thread with no live run: idle, completed, interrupted.
+    Open,
     Done,
 }
 
@@ -933,6 +976,8 @@ pub(super) fn t3_thread_row<H: Host>(
             "preparing" => "preparing",
             "starting" => "starting",
             "waiting" => "waiting",
+            _ if matches!(kind, RowKind::Failed) => "failed",
+            _ if matches!(kind, RowKind::Open) => status,
             _ => "running",
         }),
     };
@@ -1002,8 +1047,9 @@ pub(super) fn t3_thread_row<H: Host>(
         }
     );
     let dot_color = match kind {
-        RowKind::Done => None,
+        RowKind::Done | RowKind::Open => None,
         RowKind::Waiting => Some(palette.warning),
+        RowKind::Failed => Some(palette.danger),
         _ if status == "waiting" => Some(palette.warning),
         _ => Some(palette.success),
     };
@@ -1166,18 +1212,90 @@ fn named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) -> Option<&'a str>
     }
 }
 
-fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'a Thread, bool)> {
-    let active = |thread: &Thread| {
-        !thread.is_settled()
-            && matches!(
-                thread.effective_status(),
-                "queued" | "preparing" | "starting" | "running" | "waiting"
-            )
+/// Every unsettled thread lands in exactly one block, with the same
+/// predicates as the picker's activity (`okilum_t3::projects::catalog`).
+struct Buckets<'a> {
+    waiting: Vec<&'a Thread>,
+    failed: Vec<&'a Thread>,
+    running: Vec<(&'a Thread, bool)>,
+    /// Idle, completed or interrupted threads not yet settled, newest first.
+    open: Vec<&'a Thread>,
+}
+
+fn buckets<'a>(
+    threads: &[&'a Thread],
+    manager: Option<&str>,
+    manager_answers_here: bool,
+) -> Buckets<'a> {
+    let mut waiting = Vec::new();
+    let mut failed = Vec::new();
+    let mut active = Vec::new();
+    let mut open = Vec::new();
+    for &thread in threads.iter().filter(|thread| !thread.is_settled()) {
+        let answered_in_manager = manager_answers_here && Some(thread.id.as_str()) == manager;
+        if replies::waiting(thread) && !answered_in_manager {
+            waiting.push(thread);
+        } else if thread.is_failed() {
+            failed.push(thread);
+        } else if thread.is_active() {
+            active.push(thread);
+        } else {
+            open.push(thread);
+        }
+    }
+    let newest_first = |thread: &&Thread| {
+        (
+            std::cmp::Reverse(thread.updated_at.as_deref().and_then(parse_date)),
+            thread.id.clone(),
+        )
     };
+    failed.sort_by_key(newest_first);
+    open.sort_by_key(newest_first);
+    Buckets {
+        waiting,
+        failed,
+        running: running_threads(&active, manager),
+        open,
+    }
+}
+
+/// An unsettled failed thread: «failed — decide» with an Open action.
+fn failed_row<H: Host>(
+    thread: &Thread,
+    now: chrono::DateTime<chrono::Local>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let id = thread.id.clone();
+    h_flex()
+        .items_start()
+        .gap_2()
+        .child(
+            div()
+                .pt(px(6.))
+                .child(pill("failed — decide", Tone::Danger, cx)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(t3_thread_row::<H>(thread, RowKind::Failed, now, cx)),
+        )
+        .child(
+            Button::new(SharedString::from(format!("t3-failed-open-{id}")))
+                .outline()
+                .small()
+                .label("Open")
+                .on_click(
+                    cx.listener(move |host: &mut H, _, _, cx| open_dashboard_thread(host, &id, cx)),
+                ),
+        )
+}
+
+fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'a Thread, bool)> {
     let mut rows: Vec<_> = threads
         .iter()
         .copied()
-        .filter(|thread| active(thread))
+        .filter(|thread| thread.is_active())
         .collect();
     rows.sort_by_key(|thread| {
         (
@@ -1212,7 +1330,9 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 
 #[cfg(test)]
 mod tests {
-    use super::{catalog, find_named_manager, ManagerMatch, PathBuf, Project, T3Entry, Thread};
+    use super::{
+        buckets, catalog, find_named_manager, ManagerMatch, PathBuf, Project, T3Entry, Thread,
+    };
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -1275,5 +1395,76 @@ mod tests {
             find_named_manager(&health, &[&leaf_owner, &dup]),
             ManagerMatch::Ambiguous
         );
+    }
+
+    fn with_status(id: &str, status: &str, updated: &str) -> Thread {
+        Thread {
+            status: status.into(),
+            updated_at: Some(updated.into()),
+            ..thread(id, id, false)
+        }
+    }
+
+    #[test]
+    fn failed_and_idle_open_threads_reach_the_dashboard() {
+        // SAP Engineering on 02.12: 2 failed + idle/completed/interrupted.
+        let threads = [
+            with_status("f1", "failed", "2026-12-01T10:00:00Z"),
+            with_status("f2", "failed", "2026-12-02T10:00:00Z"),
+            with_status("manager", "idle", "2026-12-02T09:00:00Z"),
+            with_status("main", "completed", "2026-12-02T11:00:00Z"),
+            with_status("review", "interrupted", "2026-11-30T08:00:00Z"),
+            Thread {
+                settled: true,
+                ..with_status("gone", "completed", "2026-12-02T12:00:00Z")
+            },
+        ];
+        let refs: Vec<_> = threads.iter().collect();
+        let blocks = buckets(&refs, Some("manager"), true);
+        let ids = |rows: &[&Thread]| rows.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&blocks.failed), ["f2", "f1"]);
+        assert_eq!(ids(&blocks.open), ["main", "manager", "review"]);
+        assert!(blocks.waiting.is_empty() && blocks.running.is_empty());
+
+        let projection = catalog::Catalog {
+            threads: threads.iter().map(|t| (t.id.clone(), t.clone())).collect(),
+            ..Default::default()
+        };
+        let activity = projection.activity()["p1"].clone();
+        assert_eq!(
+            activity.headline(),
+            Some((catalog::State::Failed, blocks.failed.len())),
+            "picker «failed · N» matches the dashboard's failed rows"
+        );
+    }
+
+    #[test]
+    fn subagent_wait_is_running_and_user_input_is_waiting() {
+        let manager = Thread {
+            pending_background_tasks: vec![okilum_t3::stream::shell::BackgroundTask {
+                kind: Some("subagent".into()),
+                awaited: Some(true),
+            }],
+            ..with_status("manager", "running", "2026-12-02T10:00:00Z")
+        };
+        let child = Thread {
+            parent_thread_id: Some("manager".into()),
+            ..with_status("child", "running", "2026-12-02T10:00:00Z")
+        };
+        let asking = Thread {
+            has_pending_user_input: true,
+            ..with_status("asking", "waiting", "2026-12-02T10:00:00Z")
+        };
+        let refs = [&manager, &child, &asking];
+        let blocks = buckets(&refs, Some("manager"), false);
+        assert_eq!(
+            blocks
+                .waiting
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["asking"]
+        );
+        assert_eq!(blocks.running.len(), 2);
     }
 }

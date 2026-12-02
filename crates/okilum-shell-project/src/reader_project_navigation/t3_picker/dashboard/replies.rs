@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn waiting(thread: &Thread) -> bool {
-    !thread.is_settled() && thread.effective_status() == "waiting" && thread.has_pending_user_input
+    thread.needs_user()
 }
 
 pub(super) fn prune<H: Host>(host: &mut H, cx: &App) {

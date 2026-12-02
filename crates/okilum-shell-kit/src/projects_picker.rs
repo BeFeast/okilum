@@ -113,27 +113,26 @@ pub fn activity_badge(
 /// The row's live status at its right edge: a dot and what it means,
 /// «running», «waiting for you» or «failed», with the count when above one.
 pub fn t3_status(activity: &okilum_t3::projects::catalog::Activity, cx: &App) -> gpui::AnyElement {
+    use okilum_t3::projects::catalog::State;
     let theme = cx.theme();
-    let count = activity.count();
-    let (color, label) = if activity.failed > 0 {
-        (theme.danger, "failed")
-    } else if activity.waiting > 0 {
-        (theme.warning, "waiting for you")
-    } else {
-        (theme.success, "running")
+    let headline = activity.headline();
+    let color = match headline {
+        Some((State::Failed, _)) => theme.danger,
+        Some((State::Waiting, _)) => theme.warning,
+        _ => theme.success,
     };
     h_flex()
         .flex_none()
         .gap(px(6.))
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
-        .when(count > 0, |status| {
+        .when_some(headline, |status, (state, count)| {
             status
                 .child(div().size(px(7.)).rounded_full().bg(color))
                 .child(if count > 1 {
-                    format!("{label} · {count}")
+                    format!("{} · {count}", state.label())
                 } else {
-                    label.to_owned()
+                    state.label().to_owned()
                 })
         })
         .into_any_element()
