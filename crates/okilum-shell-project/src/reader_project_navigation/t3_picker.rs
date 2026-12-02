@@ -432,7 +432,12 @@ fn publish_t3_picker<H: Host>(
             directory.local_managers = snapshot.local_managers;
             directory.threads = snapshot.threads;
         } else if error.is_some() {
-            directory.clear_activity();
+            for entry in &mut directory.entries {
+                entry.activity = catalog::Activity {
+                    last_activity_at: entry.activity.last_activity_at,
+                    ..Default::default()
+                };
+            }
         }
         directory.error = error;
     }
@@ -525,7 +530,7 @@ async fn make_snapshot(
         .filter(|project| catalog::visible(project))
         .cloned()
         .collect::<Vec<_>>();
-    let mut counts = catalog.activity();
+    let mut project_activity = catalog.activity();
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
     let (entries, local_managers) = executor
@@ -565,7 +570,7 @@ async fn make_snapshot(
                         None
                     };
                     T3Entry {
-                        activity: counts.remove(&row.id).unwrap_or_default(),
+                        activity: project_activity.remove(&row.id).unwrap_or_default(),
                         repository: row
                             .repository_identity
                             .and_then(|identity| identity.display_name),

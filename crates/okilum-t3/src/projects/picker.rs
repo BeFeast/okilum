@@ -5,6 +5,7 @@ use super::{Discovery, Kind, Manager, Project, Status};
 use okilum_core::vault_conventions::Folders;
 use std::sync::Arc;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
@@ -39,8 +40,7 @@ impl KindFilter {
             )
     }
 }
-/// How the T3 picker lists projects (01.12 mockup): by group, or with every
-/// project that has running, waiting or failed threads first.
+/// How the T3 picker lists projects: by group or by most recent activity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Order {
     #[default]
@@ -56,9 +56,6 @@ impl Order {
         }
     }
 }
-pub const ACTIVE_LABEL: &str = "Something happening";
-pub const QUIET_LABEL: &str = "Quiet";
-
 pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Code => "code",
@@ -124,7 +121,7 @@ pub enum GroupKey {
     Recent,
     Domain(String),
     Linked(String),
-    /// `Order::Activity`: `true` for projects with activity, `false` for quiet.
+    /// `Order::Activity`: `true` for dated projects, `false` for undated.
     Activity(bool),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,27 +410,20 @@ impl PickerModel {
         matches: &dyn Fn(&T3Entry) -> bool,
         row: &dyn Fn(&T3Entry, GroupKey) -> Row,
     ) -> Vec<Group> {
-        let rank = |entry: &T3Entry| {
-            let activity = &entry.activity;
-            if activity.failed > 0 {
-                0
-            } else if activity.waiting > 0 {
-                1
-            } else if activity.running > 0 {
-                2
-            } else {
-                3
-            }
-        };
         let mut matching: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
-        matching.sort_by_cached_key(|entry| (rank(entry), entry.project.name.to_lowercase()));
-        [(true, ACTIVE_LABEL), (false, QUIET_LABEL)]
+        matching.sort_by_cached_key(|entry| {
+            (
+                Reverse(entry.activity.last_activity_at),
+                entry.project.name.to_lowercase(),
+            )
+        });
+        [(true, "Recent activity"), (false, "No activity date")]
             .into_iter()
-            .filter_map(|(active, label)| {
-                let key = GroupKey::Activity(active);
+            .filter_map(|(dated, label)| {
+                let key = GroupKey::Activity(dated);
                 let rows: Vec<_> = matching
                     .iter()
-                    .filter(|entry| (entry.activity.count() > 0) == active)
+                    .filter(|entry| entry.activity.last_activity_at.is_some() == dated)
                     .map(|entry| row(entry, key.clone()))
                     .collect();
                 (!rows.is_empty()).then(|| Group {

@@ -3,6 +3,7 @@ use crate::{
     stream::shell::{Thread, Update},
     Project,
 };
+use chrono::{DateTime, Utc};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -13,11 +14,24 @@ pub struct Activity {
     pub running: usize,
     pub waiting: usize,
     pub failed: usize,
+    pub last_activity_at: Option<DateTime<Utc>>,
 }
 
 impl Activity {
-    pub fn record(&mut self, status: &str) {
-        match status {
+    fn record(&mut self, thread: &Thread) {
+        // T3 updates updatedAt on new messages. A settled thread still
+        // contributes to recency even though it no longer has a live status.
+        let latest = [thread.updated_at.as_deref(), thread.settled_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|date| date.with_timezone(&Utc))
+            .max();
+        self.last_activity_at = self.last_activity_at.max(latest);
+        if thread.is_settled() {
+            return;
+        }
+        match thread.effective_status() {
             "running" => self.running += 1,
             "waiting" => self.waiting += 1,
             "failed" => self.failed += 1,
@@ -95,14 +109,14 @@ impl Catalog {
     }
 
     pub fn activity(&self) -> BTreeMap<String, Activity> {
-        let mut counts: BTreeMap<String, Activity> = BTreeMap::new();
-        for thread in self.threads.values().filter(|thread| !thread.is_settled()) {
-            counts
+        let mut activity: BTreeMap<String, Activity> = BTreeMap::new();
+        for thread in self.threads.values() {
+            activity
                 .entry(thread.project_id.clone())
                 .or_default()
-                .record(thread.effective_status());
+                .record(thread);
         }
-        counts
+        activity
     }
 }
 

@@ -1,0 +1,37 @@
+# Open Projects, switch to By activity, and read newest work first.
+# A recently settled thread outranks an older failure; undated projects go last.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cutroom, title: Cutroom, workspaceRoot: /fixture/cutroom}
+    - {id: music, title: Music Studio, workspaceRoot: /fixture/music}
+    - {id: research, title: Research Desk, workspaceRoot: /fixture/research}
+    - {id: archive, title: Archive Workshop, workspaceRoot: /fixture/archive}
+  threads:
+    - {id: old, projectId: cutroom, title: Old failure, status: failed, updatedAt: '2026-11-20T10:00:00Z'}
+    - {id: running, projectId: music, title: Active work, status: running, updatedAt: '2026-12-02T09:00:00Z'}
+    - {id: done, projectId: research, title: Finished work, status: completed, updatedAt: '2026-12-02T08:00:00Z', settledAt: '2026-12-02T10:00:00Z'}
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text_order: [Archive Workshop, Cutroom, Music Studio, Research Desk]
+  - id: newest-work-first
+    click_word: activity
+    wait: 1
+    text_order: [Research Desk, Music Studio, Cutroom, Archive Workshop]
+  - id: offline-keeps-order
+    t3_disconnect: true
+    wait: 1
+    text: T3 unavailable
+    text_order: [Research Desk, Music Studio, Cutroom, Archive Workshop]

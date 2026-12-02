@@ -354,37 +354,43 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
     model.set_query("");
     assert!(model.groups()[2].collapsed);
 
-    // By activity: failed, then waiting, then running, then the quiet rest.
+    // By activity: settled work can be newest, and old failures stay dated.
+    let threads = serde_json::from_value(json!([
+        {"id":"old", "projectId":"p", "title":"Cutroom work", "status":"failed",
+         "updatedAt":"2026-11-20T10:00:00Z"},
+        {"id":"running", "projectId":"c", "title":"Active work", "status":"running",
+         "updatedAt":"2026-12-02T09:00:00.500Z"},
+        {"id":"finished", "projectId":"b", "title":"Finished work", "status":"completed",
+         "updatedAt":"2026-12-02T08:00:00Z", "settledAt":"2026-12-02T12:00:00+02:00"},
+        {"id":"earlier", "projectId":"b", "title":"Earlier work", "status":"completed",
+         "updatedAt":"2026-12-02T07:00:00Z"},
+        {"id":"unknown", "projectId":"d", "title":"Unknown date", "status":"waiting",
+         "updatedAt":"invalid"}
+    ]))
+    .unwrap();
+    let mut catalog = catalog::Catalog::default();
+    catalog.apply(vec![crate::stream::shell::Update::Snapshot(threads)]);
+    let mut activity = catalog.activity();
     let mut active = entries;
-    active[2].activity = Activity {
-        running: 1,
-        waiting: 0,
-        failed: 0,
-    };
-    active[3].activity = Activity {
-        running: 0,
-        waiting: 1,
-        failed: 0,
-    };
-    active[0].activity = Activity {
-        running: 0,
-        waiting: 0,
-        failed: 1,
-    };
+    active[0].project.name = "Cutroom".into();
+    for entry in &mut active {
+        entry.activity = activity.remove(&entry.id).unwrap_or_default();
+    }
+    let mut undated = active[3].clone();
+    undated.id = "a".into();
+    undated.project.name = "archive".into();
+    undated.activity = Activity::default();
+    active.push(undated);
+
     model.refresh_t3(active, Vec::new(), Vec::new(), None);
     model.set_order(Order::Activity);
-    let groups = model.groups();
     assert_eq!(
-        groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(),
-        [ACTIVE_LABEL, QUIET_LABEL]
-    );
-    assert_eq!(
-        groups[0]
-            .rows
-            .iter()
-            .map(|r| r.key.t3_id.as_deref().unwrap())
+        model
+            .groups()
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .map(|row| row.key.t3_id.unwrap())
             .collect::<Vec<_>>(),
-        ["p", "d", "c"]
+        ["b", "c", "p", "a", "d"]
     );
-    assert_eq!(groups[1].rows[0].key.t3_id.as_deref(), Some("b"));
 }
