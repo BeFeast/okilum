@@ -29,7 +29,7 @@
 //! engine jobs of at most [`IMPORT_CHUNK_PAGES`] pages, so viewer renders can
 //! interleave on the single PDFium thread.
 
-use crate::doc::{inspect_signatures, OpenError, PdfDocument, SignatureStatus};
+use crate::doc::{OpenError, PdfDocument};
 use crate::engine::{with_engine, Engine};
 use crate::output::{
     ink_pixels, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
@@ -37,6 +37,7 @@ use crate::output::{
 };
 use crate::render::{bitmap_size, PageSize};
 use crate::save::{save_as_copy, save_with, FPDF_NO_INCREMENTAL};
+use crate::signatures::{signature_status, SignatureStatus};
 use pdfium_render::prelude::{
     PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_TEXTPAGE,
 };
@@ -612,7 +613,7 @@ fn open_document(index: usize, bytes: Vec<u8>) -> Result<PdfDocument, PageOpErro
 fn open_source(index: usize, bytes: Vec<u8>) -> Result<Source, PageOpError> {
     let probe = open_document(index, bytes.clone())?;
     let signatures = !matches!(
-        inspect_signatures(&bytes, None),
+        signature_status(&bytes, None),
         Ok(SignatureStatus::Unsigned)
     );
     let document = open_document(index, bytes)?;
