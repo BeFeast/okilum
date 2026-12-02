@@ -320,3 +320,134 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn signature_detector_edge_cases() {
+    use crate::signatures::scan_signatures;
+    use lopdf::dictionary;
+
+    // (case, AcroForm Fields, catalog Perms, orphan object, replace-safe, write status)
+    let missing = Object::Reference((99999, 0));
+    let cert = |include_method| {
+        let mut entry = dictionary! { "TransformParams" => dictionary! { "P" => 1 } };
+        if include_method {
+            entry.set("TransformMethod", Object::Name(b"DocMDP".to_vec()));
+        }
+        dictionary! {
+            "DocMDP" => dictionary! {
+                "Reference" => vec![Object::Null, missing.clone(), Object::Dictionary(entry)],
+            },
+        }
+    };
+    let sig_field = |value| dictionary! { "FT" => Object::Name(b"Sig".to_vec()), "V" => value };
+    let cases = [
+        (
+            "null Fields and Perms",
+            Object::Null,
+            Object::Null,
+            None,
+            true,
+            SignatureStatus::Unsigned,
+        ),
+        (
+            "dangling /V and null /Kids entry",
+            vec![Object::Dictionary(dictionary! {
+                "Kids" => vec![Object::Null, Object::Dictionary(dictionary! {
+                    "T" => Object::string_literal("Signer"),
+                    "FT" => Object::Name(b"Sig".to_vec()),
+                    "V" => missing.clone(),
+                })],
+            })]
+            .into(),
+            Object::Null,
+            None,
+            false,
+            SignatureStatus::Unsigned,
+        ),
+        (
+            "null /Kids and a signed nameless child",
+            vec![Object::Dictionary(dictionary! {
+                "FT" => Object::Name(b"Sig".to_vec()),
+                "Kids" => vec![Object::Null, Object::Dictionary(dictionary! {
+                    "V" => dictionary! { "Name" => Object::string_literal("Signer") },
+                })],
+            })]
+            .into(),
+            Object::Null,
+            None,
+            false,
+            SignatureStatus::Signed,
+        ),
+        (
+            "null /V and null /Reference",
+            vec![Object::Dictionary(sig_field(Object::Null))].into(),
+            dictionary! { "DocMDP" => dictionary! { "Reference" => Object::Null } }.into(),
+            None,
+            false,
+            SignatureStatus::Signed,
+        ),
+        (
+            "dangling DocMDP",
+            Object::Null,
+            dictionary! { "DocMDP" => missing.clone() }.into(),
+            None,
+            false,
+            SignatureStatus::Signed,
+        ),
+        (
+            "DocMDP P=1",
+            Object::Null,
+            cert(true).into(),
+            None,
+            false,
+            SignatureStatus::ReadOnlyCertification,
+        ),
+        (
+            "DocMDP P=1 without TransformMethod",
+            Object::Null,
+            cert(false).into(),
+            None,
+            false,
+            SignatureStatus::ReadOnlyCertification,
+        ),
+        (
+            "orphan /Type /Sig without ByteRange",
+            Object::Null,
+            Object::Null,
+            Some(dictionary! { "Type" => Object::Name(b"Sig".to_vec()) }),
+            false,
+            SignatureStatus::Signed,
+        ),
+        (
+            "live permission with unrecognized key",
+            Object::Null,
+            dictionary! { "Custom" => dictionary! {} }.into(),
+            None,
+            false,
+            SignatureStatus::Signed,
+        ),
+    ];
+    let mut disagreements = Vec::new();
+    for (name, fields, perms, orphan, clean, status) in cases {
+        let mut doc =
+            Document::load_mem(&crate::fixture::pdf(&[(200., 200., [1., 0., 0.])])).unwrap();
+        let catalog = doc.catalog_mut().unwrap();
+        catalog.set("AcroForm", dictionary! { "Fields" => fields });
+        catalog.set("Perms", perms);
+        if let Some(orphan) = orphan {
+            doc.add_object(orphan);
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let actual = (
+            scan_signatures(&bytes).is_clean(),
+            inspect_signatures(&bytes, None),
+        );
+        let expected = (clean, Ok(status));
+        if actual != expected {
+            disagreements.push(format!("{name}: got {actual:?}, expected {expected:?}"));
+        }
+    }
+    assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
+}
