@@ -416,6 +416,67 @@ impl McpGateway {
             "{tool}: listing exceeds {MAX_PAGES} pages"
         )))
     }
+
+    fn picker_thread_states(
+        &self,
+        project_id: &str,
+        environment_id: Option<&str>,
+    ) -> GatewayResult<Vec<ThreadSummary>> {
+        #[derive(Deserialize)]
+        struct Read {
+            thread: WaitState,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WaitState {
+            thread_id: String,
+            project_id: String,
+            status: String,
+            pending_request_count: u64,
+        }
+
+        let mut list_args = json!({ "projectId": project_id, "includeSubagents": true });
+        if let Some(environment_id) = environment_id {
+            list_args["environmentId"] = environment_id.into();
+        }
+        let mut rows: Vec<ThreadSummary> = self.paginate("t3_thread_list", list_args, "threads")?;
+        for row in &mut rows {
+            if row.activity_run_status.as_deref().unwrap_or(&row.status) != "waiting"
+                || row.settled
+                || row.settled_at.is_some()
+                || row.pending_request_count.is_some()
+                || row.has_pending_user_input
+                || row.has_pending_approvals
+                || !self.access.allowed()
+            {
+                continue;
+            }
+            // Read metadata beyond the end of the timeline. Returning a child's
+            // final message can mark its result delivered in T3.
+            const MAX_SAFE_POSITION: u64 = (1 << 53) - 1;
+            let mut args = json!({
+                "threadId": row.thread_id,
+                "afterPosition": MAX_SAFE_POSITION,
+                "limit": 1,
+                "maxCharsPerItem": 1,
+                "runLimit": 1,
+            });
+            if let Some(environment_id) = environment_id {
+                args["environmentId"] = environment_id.into();
+            }
+            let Ok(Read { thread }) = self.call("t3_thread_read", args) else {
+                continue;
+            };
+            if thread.thread_id == row.thread_id
+                && thread.project_id == project_id
+                && thread.status == "waiting"
+            {
+                row.pending_request_count = Some(thread.pending_request_count);
+            }
+        }
+        Ok(rows)
+    }
 }
 
 impl ManagerGateway for McpGateway {
@@ -504,11 +565,7 @@ impl ManagerGateway for McpGateway {
         environment_id: &str,
         project_id: &str,
     ) -> GatewayResult<Vec<ThreadSummary>> {
-        self.paginate(
-            "t3_thread_list",
-            json!({ "environmentId": environment_id, "projectId": project_id, "includeSubagents": true }),
-            "threads",
-        )
+        self.picker_thread_states(project_id, Some(environment_id))
     }
 
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
@@ -549,6 +606,10 @@ impl ManagerGateway for McpGateway {
             .ok_or_else(|| {
                 GatewayError::Protocol(format!("T3 does not list a project at {workspace_root}"))
             })
+    }
+
+    fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.picker_thread_states(project_id, None)
     }
 
     fn list_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {

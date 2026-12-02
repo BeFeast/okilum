@@ -723,6 +723,13 @@ impl ManagerGateway for PairedGateway {
         )
     }
 
+    fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.projects_call(
+            |s| s.picker_threads(project_id),
+            |m| m.picker_threads(project_id),
+        )
+    }
+
     fn list_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
         self.projects_call(
             |s| s.list_threads(project_id),

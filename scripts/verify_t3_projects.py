@@ -10,6 +10,24 @@ import threading
 import uuid
 
 
+def capture_open_url(rig, root):
+    """Record desktop URL handoffs inside the isolated acceptance rig."""
+    handlers = root / "t3-handlers"
+    handlers.mkdir()
+    opened = root / "t3-opened-url"
+    scripts = {
+        "xdg-mime": "printf '%s\\n' verify-t3.desktop",
+        "xdg-open": "printf '%s\\n' \"$1\" > \"$OKILUM_VERIFY_T3_OPENED_URL\"",
+    }
+    for name, body in scripts.items():
+        script = handlers / name
+        script.write_text(f"#!/bin/sh\n{body}\n")
+        script.chmod(0o700)
+    rig.env["PATH"] = f'{handlers}:{rig.env["PATH"]}'
+    rig.env["OKILUM_VERIFY_T3_OPENED_URL"] = str(opened)
+    return opened
+
+
 class Fixture:
     def __init__(self, spec, vault, state):
         now = datetime.now(timezone.utc).isoformat()
@@ -87,6 +105,8 @@ class Fixture:
                                 value = {"threads": [thread for thread in peer.get("threads", [])
                                                      if thread["projectId"] == args["projectId"]],
                                          "nextCursor": None}
+                            elif name == "t3_thread_read":
+                                value = {"thread": peer["thread_details"][args["threadId"]]}
                             else:
                                 raise AssertionError(f"Unexpected tool: {name}")
                         result = {"structuredContent": value}

@@ -764,10 +764,13 @@ def run(args, scenario, output, result):
         rig.env['OKILUM_STATE_DIR'] = str(state)
         proc = None
         t3 = None
+        t3_opened_url = None
         try:
             if 't3_projects' in scenario:
-                from verify_t3_projects import Fixture
+                from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
+                if any('t3_opened_url' in step for step in scenario['steps']):
+                    t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
@@ -922,6 +925,12 @@ def run(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 't3_opened_url' in step:
+                            require(t3_opened_url is not None and t3_opened_url.is_file(),
+                                    'No desktop URL was opened')
+                            check['t3_opened_url'] = t3_opened_url.read_text().strip()
+                            t3_opened_url.unlink()
+                            require(check['t3_opened_url'] == step['t3_opened_url'], check)
                         if 't3_commands' in step:
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()

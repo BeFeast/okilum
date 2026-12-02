@@ -247,7 +247,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                             if !access.allowed() {
                                 break;
                             }
-                            for row in gateway.list_threads(&project.id).unwrap_or_default() {
+                            for row in gateway.picker_threads(&project.id).unwrap_or_default() {
                                 let thread = summary_thread(row, &project.id);
                                 threads.insert(thread.id.clone(), thread);
                             }
@@ -744,6 +744,12 @@ fn summary_thread(
         title: row.title,
         status: row.status,
         active_run_id: row.active_run_id,
+        activity_run_status: row.activity_run_status,
+        // MCP reports a combined count for requests that need the user.
+        has_pending_user_input: row.has_pending_user_input
+            || row.pending_request_count.is_some_and(|count| count > 0),
+        has_pending_approvals: row.has_pending_approvals,
+        pending_background_tasks: row.pending_background_tasks.unwrap_or_default(),
         latest_run_id: row.latest_run_id,
         settled: row.settled,
         pinned: row.pinned,

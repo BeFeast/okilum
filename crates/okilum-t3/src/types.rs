@@ -218,6 +218,13 @@ pub struct ThreadSummary {
     pub latest_run_id: Option<String>,
     #[serde(default)]
     pub active_run_id: Option<String>,
+    pub pending_request_count: Option<u64>,
+    #[serde(default)]
+    pub has_pending_user_input: bool,
+    #[serde(default)]
+    pub has_pending_approvals: bool,
+    pub activity_run_status: Option<String>,
+    pub pending_background_tasks: Option<Vec<crate::stream::shell::BackgroundTask>>,
     pub provider_instance_id: String,
     pub model: String,
     pub runtime_mode: String,

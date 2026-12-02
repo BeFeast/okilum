@@ -178,6 +178,11 @@ pub trait ManagerGateway: Send + Sync {
         ))
     }
 
+    /// Project picker threads with user-wait state when available.
+    fn picker_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>> {
+        self.list_threads(project_id)
+    }
+
     /// All threads of a project, subagents included.
     fn list_threads(&self, project_id: &str) -> GatewayResult<Vec<ThreadSummary>>;
 
