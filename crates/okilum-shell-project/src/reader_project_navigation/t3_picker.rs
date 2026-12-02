@@ -9,6 +9,7 @@ use std::{
 
 mod dashboard;
 mod linked;
+mod manager;
 pub use dashboard::{
     close_t3_dashboard_chat, has_t3_dashboard_manager, open_t3_project_in_desktop,
     render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
@@ -20,6 +21,7 @@ struct Snapshot {
     entries: Vec<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
+    manager_bindings: manager::Bindings,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
 }
 
@@ -30,6 +32,7 @@ pub struct Directory {
     pub active_id: Option<String>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
+    manager_bindings: manager::Bindings,
     threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
@@ -153,6 +156,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         directory.entries.clear();
                         directory.projects.clear();
                         directory.local_managers.clear();
+                        directory.manager_bindings.clear();
                         directory.threads.clear();
                         true
                     } else {
@@ -388,6 +392,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_folder: Some(folder.clone()),
                 vault_root: Some(vault_root.clone()),
                 vault_name: None,
+                linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
                 repository: None,
                 activity: Default::default(),
@@ -423,7 +428,7 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
         entry
             .vault_root
             .as_ref()
-            .filter(|root| entry.peer.is_none() && root.as_path() != host.vault_root())
+            .filter(|root| root.as_path() != host.vault_root())
             .cloned()
     };
     if let Some(root) = other_vault {
@@ -475,6 +480,7 @@ fn publish_t3_picker<H: Host>(
             directory.entries = snapshot.entries;
             directory.projects = snapshot.projects;
             directory.local_managers = snapshot.local_managers;
+            directory.manager_bindings = snapshot.manager_bindings;
             directory.threads = snapshot.threads;
         } else if error.is_some() {
             for entry in &mut directory.entries {
@@ -610,49 +616,52 @@ async fn make_snapshot(
     }
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
-    let (entries, local_managers) = executor
+    let (entries, local_managers, manager_bindings) = executor
         .spawn(async move {
-            let mut known_vaults = if peer.is_none() {
-                open_vaults
-            } else {
-                Vec::new()
-            };
-            if peer.is_none() {
-                if let Some(dir) = state.as_deref() {
-                    if let Ok(history) =
-                        okilum_shell_kit::reader_history::ReadingHistory::known_vault_roots(dir)
-                    {
-                        for root in history {
-                            if !known_vaults.contains(&root) {
-                                known_vaults.push(root);
-                            }
+            let mut known_vaults = open_vaults;
+            if let Some(dir) = state.as_deref() {
+                if let Ok(history) =
+                    okilum_shell_kit::reader_history::ReadingHistory::known_vault_roots(dir)
+                {
+                    for root in history {
+                        if !known_vaults.contains(&root) {
+                            known_vaults.push(root);
                         }
                     }
                 }
             }
             let mut local_managers = BTreeSet::new();
+            let mut manager_bindings = BTreeMap::new();
             let entries = projects
                 .into_iter()
                 .map(|row| {
-                    let resolved = if peer.is_none() {
-                        catalog::resolve_vault(&vault, &known_vaults, &row)
+                    let (resolved, linked_vault_issue) = if peer.is_none() {
+                        (catalog::resolve_vault(&vault, &known_vaults, &row), None)
                     } else {
-                        None
+                        match catalog::resolve_linked_vault(&vault, &known_vaults, &row) {
+                            Ok(resolved) => (resolved, None),
+                            Err(issue) => (None, Some(issue)),
+                        }
                     };
                     let folder = resolved.as_ref().map(|v| v.folder.clone());
                     let vault_root = resolved.as_ref().map(|v| v.root.clone());
                     let vault_name = resolved.as_ref().map(|v| v.name.clone());
                     let in_current_vault = vault_root.as_deref() == Some(vault.as_path());
-                    if let Some(folder) = folder
-                        .as_ref()
-                        .filter(|_| peer.is_none() && in_current_vault)
-                    {
-                        // Registered vault projects keep their bound Manager.
-                        if !matches!(
-                            okilum_t3::area_files::preferred_path(folder, "project"),
-                            Ok(None)
-                        ) {
-                            local_managers.insert(row.id.clone());
+                    if let Some(folder) = folder.as_deref() {
+                        match catalog::ManagerBinding::read(folder) {
+                            Ok(Some(binding)) => {
+                                if peer.is_none()
+                                    && in_current_vault
+                                    && manager::uses_native_view(folder, &binding)
+                                {
+                                    local_managers.insert(row.id.clone());
+                                }
+                                manager_bindings.insert(row.id.clone(), Ok(binding));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                manager_bindings.insert(row.id.clone(), Err(format!("{error:#}")));
+                            }
                         }
                     }
                     let group = catalog::group_for_vault(&row, resolved.as_ref());
@@ -694,6 +703,7 @@ async fn make_snapshot(
                         vault_folder: folder.clone(),
                         vault_root,
                         vault_name,
+                        linked_vault_issue,
                         workspace_root: Some(workspace_root.clone()),
                         project: Project {
                             folder: folder.unwrap_or_default(),
@@ -712,11 +722,12 @@ async fn make_snapshot(
                     }
                 })
                 .collect();
-            (entries, local_managers)
+            (entries, local_managers, manager_bindings)
         })
         .await;
     Snapshot {
         local_managers,
+        manager_bindings,
         entries,
         projects: project_map,
         threads,
@@ -735,6 +746,7 @@ fn summary_thread(
         active_run_id: row.active_run_id,
         latest_run_id: row.latest_run_id,
         settled: row.settled,
+        pinned: row.pinned,
         settled_at: row.settled_at,
         parent_thread_id: row.parent_thread_id,
         created_at: row.created_at,

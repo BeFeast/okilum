@@ -199,6 +199,7 @@ pub struct T3Entry {
     pub vault_folder: Option<PathBuf>,
     pub vault_root: Option<PathBuf>,
     pub vault_name: Option<String>,
+    pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
     pub workspace_root: Option<String>,
     pub repository: Option<String>,
     pub project: Project,
@@ -434,6 +435,7 @@ impl PickerModel {
             domain: entry.group_label().into(),
             location: entry
                 .vault_location(&self.vault)
+                .or_else(|| entry.linked_vault_issue.map(|issue| issue.label().into()))
                 .unwrap_or_else(|| "без vault".into()),
             manager: ManagerIndicator::NotStarted,
             manager_detail: None,

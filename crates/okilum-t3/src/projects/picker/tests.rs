@@ -317,6 +317,7 @@ fn t3_picker_groups_by_pin_and_root_and_searches_repository_and_vault_path() {
                 vault_folder: folder.clone(),
                 vault_root: resolved.as_ref().map(|v| v.root.clone()),
                 vault_name: resolved.as_ref().map(|v| v.name.clone()),
+                linked_vault_issue: None,
                 workspace_root: Some(row.workspace_root.clone()),
                 threads: Vec::new(),
                 project: Project {
@@ -462,6 +463,7 @@ fn t3_picker_recognizes_known_and_marked_vaults() {
                 vault_folder: folder.clone(),
                 vault_root: resolved.as_ref().map(|v| v.root.clone()),
                 vault_name: resolved.as_ref().map(|v| v.name.clone()),
+                linked_vault_issue: None,
                 workspace_root: Some(row.workspace_root.clone()),
                 threads: Vec::new(),
                 project: Project {
@@ -548,6 +550,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_folder: Some(vault.clone()),
         vault_root: Some(vault.clone()),
         vault_name: None,
+        linked_vault_issue: None,
         workspace_root: Some(vault.to_string_lossy().into_owned()),
         repository: None,
         activity: Activity::default(),
@@ -569,6 +572,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_folder: None,
         vault_root: None,
         vault_name: None,
+        linked_vault_issue: None,
         workspace_root: Some("/Users/oleg/work/Проекты/Ёлка".into()),
         repository: None,
         activity: Activity::default(),
@@ -590,6 +594,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_folder: None,
         vault_root: None,
         vault_name: None,
+        linked_vault_issue: None,
         workspace_root: Some("/home/god/vaults/grove".into()),
         repository: None,
         activity: Activity {
@@ -621,6 +626,7 @@ fn t3_search_matches_folder_vault_root_segments_diacritics_threads_and_linked_en
         vault_folder: None,
         vault_root: None,
         vault_name: None,
+        linked_vault_issue: None,
         workspace_root: Some("/home/god/Developer/src/karaoke".into()),
         repository: None,
         activity: Activity {

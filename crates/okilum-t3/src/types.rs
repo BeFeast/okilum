@@ -223,6 +223,7 @@ pub struct ThreadSummary {
     pub runtime_mode: String,
     pub linked_pull_request: Option<Value>,
     pub pull_requests: Option<Vec<Value>>,
+    pub pinned: Option<bool>,
     #[serde(default)]
     pub settled: bool,
     pub settled_at: Option<String>,

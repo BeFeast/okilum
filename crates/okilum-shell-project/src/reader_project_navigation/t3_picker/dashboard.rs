@@ -1,4 +1,5 @@
 //! The project dashboard and its read-only T3 conversation view.
+use super::manager::ManagerMatch;
 use super::*;
 use gpui::{Hsla, WeakEntity};
 use gpui_component::StyledExt as _;
@@ -61,18 +62,12 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     replies::prune(host, cx);
     let candidate = {
         let directory = &host.navigation().t3;
-        // A vault Manager keeps its existing binding, credentials and draft.
-        // A project without a vault can still show its named Manager as chat.
         directory
             .active_entry()
             .filter(|_| !directory.uses_local_manager())
-            .and_then(|entry| {
-                let threads: Vec<_> = directory.threads_for(entry).collect();
-                let manager = named_manager(entry, &threads)?;
-                threads
-                    .into_iter()
-                    .find(|thread| thread.id == manager)
-                    .cloned()
+            .and_then(|entry| match directory.manager_for(entry) {
+                ManagerMatch::Found(thread) => Some(thread.clone()),
+                _ => None,
             })
     };
     if let Some(thread) = candidate {
@@ -202,9 +197,15 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
             "Pair Okilum with T3 to load the manager thread.".to_owned(),
         )
     } else if let Some(entry) = entry {
-        let threads: Vec<_> = directory.threads_for(entry).collect();
         show_open_in_t3 = true;
-        match find_named_manager(entry, &threads) {
+        match directory.manager_for(entry) {
+            ManagerMatch::Unavailable(id) => (
+                "Bound manager unavailable".to_owned(),
+                format!("T3 did not list the bound thread {id}."),
+            ),
+            ManagerMatch::InvalidBinding(error) => {
+                ("Invalid manager binding".to_owned(), error.to_owned())
+            }
             ManagerMatch::Ambiguous => (
                 "Multiple manager threads".to_owned(),
                 format!(
@@ -313,14 +314,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
-    let bound_manager = host.project_view().and_then(|view| {
-        let binding = view.read(cx).binding.as_ref()?;
-        (binding.manager.project_id.as_deref() == Some(entry.id.as_str()))
-            .then(|| binding.manager.thread_id.clone())
-            .flatten()
-    });
-    let manager_id = bound_manager.or_else(|| named_manager(entry, &threads).map(str::to_owned));
-    let manager = manager_id.as_deref();
+    let manager = directory.manager_for(entry).thread_id();
     let now = chrono::Local::now();
     // The Manager's own question is answered in the Manager panel; the block
     // lists it under Running now, as in the mockup.
@@ -875,7 +869,10 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
                     )
                 })
                 .when(folder.is_none(), |bar| {
-                    bar.child(pill("No vault", Tone::Neutral, cx))
+                    let label = entry
+                        .linked_vault_issue
+                        .map_or("No vault", |issue| issue.label());
+                    bar.child(pill(label, Tone::Neutral, cx))
                 })
                 .child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
                     cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
@@ -894,14 +891,10 @@ pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 return;
             };
             let threads: Vec<_> = directory.threads_for(entry).collect();
-            let bound = host.project_view().and_then(|view| {
-                let binding = view.read(cx).binding.as_ref()?;
-                (binding.manager.project_id.as_deref() == Some(entry.id.as_str()))
-                    .then(|| binding.manager.thread_id.clone())
-                    .flatten()
-            });
-            let thread = bound
-                .or_else(|| named_manager(entry, &threads).map(str::to_owned))
+            let thread = directory
+                .manager_for(entry)
+                .thread_id()
+                .map(str::to_owned)
                 .or_else(|| {
                     threads
                         .iter()
@@ -1154,64 +1147,6 @@ fn relative_age(minutes: i64) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManagerMatch<'a> {
-    Found(&'a Thread),
-    None,
-    Ambiguous,
-}
-
-fn match_unique_thread<'a>(
-    threads: &[&'a Thread],
-    predicate: impl Fn(&Thread) -> bool,
-) -> ManagerMatch<'a> {
-    let mut candidates = threads
-        .iter()
-        .copied()
-        .filter(|thread| !thread.is_settled() && predicate(thread));
-    let Some(first) = candidates.next() else {
-        return ManagerMatch::None;
-    };
-    if candidates.next().is_some() {
-        ManagerMatch::Ambiguous
-    } else {
-        ManagerMatch::Found(first)
-    }
-}
-
-fn find_named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) -> ManagerMatch<'a> {
-    let match_name = |name: &str| {
-        let owner = format!("{name} — Олег");
-        let manager = format!("{name} manager");
-        match_unique_thread(threads, |thread| {
-            thread.title == owner || thread.title.eq_ignore_ascii_case(&manager)
-        })
-    };
-    match match_name(&entry.project.name) {
-        ManagerMatch::None => {}
-        found_or_ambiguous => return found_or_ambiguous,
-    }
-    if let Some((_, leaf)) = entry.project.name.rsplit_once(" · ") {
-        let leaf = leaf.trim();
-        if !leaf.is_empty() {
-            match match_name(leaf) {
-                ManagerMatch::None => {}
-                found_or_ambiguous => return found_or_ambiguous,
-            }
-        }
-    }
-    match_unique_thread(threads, |thread| {
-        thread.title.eq_ignore_ascii_case("manager")
-    })
-}
-
-fn named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) -> Option<&'a str> {
-    match find_named_manager(entry, threads) {
-        ManagerMatch::Found(thread) => Some(thread.id.as_str()),
-        ManagerMatch::None | ManagerMatch::Ambiguous => None,
-    }
-}
-
 /// Every unsettled thread lands in exactly one block, with the same
 /// predicates as the picker's activity (`okilum_t3::projects::catalog`).
 struct Buckets<'a> {
@@ -1330,9 +1265,8 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        buckets, catalog, find_named_manager, ManagerMatch, PathBuf, Project, T3Entry, Thread,
-    };
+    use super::super::manager::find_named_manager;
+    use super::{buckets, catalog, ManagerMatch, PathBuf, Project, T3Entry, Thread};
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -1342,6 +1276,7 @@ mod tests {
             vault_folder: None,
             vault_root: None,
             vault_name: None,
+            linked_vault_issue: None,
             workspace_root: None,
             repository: None,
             activity: Default::default(),

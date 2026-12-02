@@ -154,6 +154,40 @@ fn visible_thread(thread: &Thread) -> bool {
     thread.archived_at.is_none() && thread.deleted_at.is_none()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagerBinding {
+    pub thread_id: String,
+    pub project_id: Option<String>,
+}
+
+impl ManagerBinding {
+    /// Dashboards need only the explicit Manager pointer, including knowledge
+    /// areas without the executor settings required by the legacy native view.
+    pub fn read(folder: &Path) -> anyhow::Result<Option<Self>> {
+        let Some(document) = crate::area_files::read(folder, "project")? else {
+            return Ok(None);
+        };
+        let manager = &document.value["t3"]["manager"];
+        let thread = &manager["thread_id"];
+        if thread.is_null() || thread.as_str().is_some_and(|id| id.trim().is_empty()) {
+            return Ok(None);
+        }
+        let thread_id = crate::projects::thread_id(
+            thread
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Manager thread id must be a string"))?,
+        )?;
+        let project_id = manager["project_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned);
+        Ok(Some(Self {
+            thread_id,
+            project_id,
+        }))
+    }
+}
+
 pub fn visible(project: &Project) -> bool {
     project.archived_at.is_none() && project.deleted_at.is_none()
 }
@@ -185,6 +219,118 @@ pub struct ProjectVault {
     pub name: String,
     pub folder: PathBuf,
     pub from_workspace_root: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkedVaultIssue {
+    MissingCopy,
+    AmbiguousCopy,
+}
+
+impl LinkedVaultIssue {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MissingCopy => "No local vault copy",
+            Self::AmbiguousCopy => "Multiple local vault copies",
+        }
+    }
+}
+
+/// Linked T3 catalogs supply absolute workspace and tracked paths, but do
+/// not send a vault ID. Match the vault directory name and the entire path
+/// inside it, without trying to open the linked machine's absolute path.
+pub fn resolve_linked_vault(
+    current_vault: &Path,
+    known_vaults: &[PathBuf],
+    project: &Project,
+) -> Result<Option<ProjectVault>, LinkedVaultIssue> {
+    let known = canonical_known_vaults(current_vault, known_vaults);
+    let candidates = std::iter::once((project.workspace_root.as_str(), true)).chain(
+        project
+            .tracked_folders
+            .iter()
+            .flatten()
+            .map(|tracked| (tracked.path.as_str(), false)),
+    );
+    let mut missing = false;
+    for (candidate, from_workspace_root) in candidates {
+        let candidate = candidate.replace('\\', "/");
+        if candidate.split('/').any(|part| matches!(part, "." | "..")) {
+            continue;
+        }
+        let path = Path::new(&candidate);
+        // Accept an exact path only inside an already known local vault.
+        if let Some((root, relative)) = known
+            .iter()
+            .filter_map(|root| {
+                path.strip_prefix(root)
+                    .ok()
+                    .map(|relative| (root, relative))
+            })
+            .max_by_key(|(root, _)| root.as_os_str().len())
+        {
+            if let Some(folder) = local_linked_folder(root, relative) {
+                return Ok(Some(ProjectVault {
+                    name: vault_display_name(root),
+                    root: root.clone(),
+                    folder,
+                    from_workspace_root,
+                }));
+            }
+            missing = true;
+        }
+        // A recognized vaults/<name> prefix also lets a remote-only
+        // project distinguish a missing local copy from an ordinary repo.
+        let absolute = candidate.starts_with('/')
+            || (candidate
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && candidate.get(1..3) == Some(":/"));
+        let Some((_, tail)) = candidate.split_once("/vaults/").filter(|_| absolute) else {
+            continue;
+        };
+        let tail = tail.trim_end_matches('/');
+        let (name, relative) = tail.split_once('/').unwrap_or((tail, ""));
+        if name.is_empty() {
+            continue;
+        }
+        missing = true;
+        let relative = Path::new(relative);
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            continue;
+        }
+        let mut matches = known
+            .iter()
+            .filter(|root| root.file_name().is_some_and(|base| base == name))
+            .filter_map(|root| local_linked_folder(root, relative).map(|folder| (root, folder)));
+        if let Some((root, folder)) = matches.next() {
+            if matches.next().is_some() {
+                return Err(LinkedVaultIssue::AmbiguousCopy);
+            }
+            return Ok(Some(ProjectVault {
+                name: vault_display_name(root),
+                root: root.clone(),
+                folder,
+                from_workspace_root,
+            }));
+        }
+    }
+    if missing {
+        return Err(LinkedVaultIssue::MissingCopy);
+    }
+    Ok(None)
+}
+
+fn local_linked_folder(root: &Path, relative: &Path) -> Option<PathBuf> {
+    if !inside(Path::new(""), relative) {
+        return None;
+    }
+    let folder = root.join(relative).canonicalize().ok()?;
+    (inside(root, &folder) && folder.is_dir()).then_some(folder)
 }
 
 /// Classification follows the workspace root. A Code project can still
@@ -308,6 +454,76 @@ fn inside(vault: &Path, path: &Path) -> bool {
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
     })
+}
+
+#[cfg(test)]
+mod linked_vault_tests {
+    use super::*;
+    use crate::types::TrackedFolder;
+
+    #[test]
+    fn linked_vault_maps_workspace_roots_and_tracked_folders_between_hosts() {
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = scratch.path().join("Users/fixture/vaults/grove");
+        let folder = vault.join("state/dev/karaoke");
+        std::fs::create_dir_all(&folder).unwrap();
+        let peer_root = "/home/fixture/vaults/grove/state/dev/karaoke";
+        let mut project = Project {
+            workspace_root: peer_root.into(),
+            ..Default::default()
+        };
+        assert!(resolve_vault(&vault, &[], &project).is_none());
+        let resolved = resolve_linked_vault(&vault, &[], &project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.folder, folder.canonicalize().unwrap());
+        assert!(resolved.from_workspace_root);
+
+        project.workspace_root = "/home/fixture/src/karaoke".into();
+        project.tracked_folders = Some(vec![TrackedFolder {
+            path: peer_root.into(),
+        }]);
+        let other_vault = scratch.path().join("other");
+        std::fs::create_dir_all(&other_vault).unwrap();
+        let resolved = resolve_linked_vault(&other_vault, &[vault.clone()], &project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.folder, folder.canonicalize().unwrap());
+        assert!(!resolved.from_workspace_root);
+        assert_eq!(
+            resolve_linked_vault(&other_vault, &[], &project),
+            Err(LinkedVaultIssue::MissingCopy)
+        );
+
+        let second_copy = scratch.path().join("backup/grove");
+        std::fs::create_dir_all(second_copy.join("state/dev/karaoke")).unwrap();
+        assert_eq!(
+            resolve_linked_vault(&vault, &[second_copy], &project),
+            Err(LinkedVaultIssue::AmbiguousCopy)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_vault_paths_cannot_follow_a_local_symlink_outside_the_vault() {
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = scratch.path().join("grove");
+        std::fs::create_dir(&vault).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), vault.join("outside")).unwrap();
+        for path in [
+            vault.join("outside").to_string_lossy().into_owned(),
+            "/home/fixture/vaults/grove/outside".into(),
+        ] {
+            let project = Project {
+                workspace_root: path,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_linked_vault(&vault, &[], &project),
+                Err(LinkedVaultIssue::MissingCopy)
+            );
+        }
+    }
 }
 
 #[cfg(test)]

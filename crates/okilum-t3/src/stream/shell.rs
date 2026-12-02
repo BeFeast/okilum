@@ -19,6 +19,8 @@ pub struct Thread {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    pub pinned_at: Option<String>,
+    pub pinned: Option<bool>,
     pub activity_run_status: Option<String>,
     #[serde(default)]
     pub has_pending_user_input: bool,
@@ -103,6 +105,10 @@ impl PullRequest {
 }
 
 impl Thread {
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.unwrap_or_else(|| self.pinned_at.is_some())
+    }
+
     pub fn parent(&self) -> Option<&str> {
         self.lineage
             .as_ref()

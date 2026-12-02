@@ -79,6 +79,31 @@ impl Directory {
             .map(|machine| &machine.snapshot)
     }
 
+    pub(super) fn manager_binding(
+        &self,
+        entry: &T3Entry,
+    ) -> Option<&Result<catalog::ManagerBinding, String>> {
+        let bindings = if entry.peer.is_some() {
+            &self.peer_snapshot(entry)?.manager_bindings
+        } else {
+            &self.manager_bindings
+        };
+        bindings.get(raw_project_id(entry))
+    }
+
+    pub(super) fn thread_for(
+        &self,
+        entry: &T3Entry,
+        thread_id: &str,
+    ) -> Option<&okilum_t3::stream::shell::Thread> {
+        let threads = if entry.peer.is_some() {
+            &self.peer_snapshot(entry)?.threads
+        } else {
+            &self.threads
+        };
+        threads.get(thread_id)
+    }
+
     pub(super) fn project_for(&self, entry: &T3Entry) -> Option<&okilum_t3::Project> {
         self.peer_snapshot(entry)
             .map_or(&self.projects, |snapshot| &snapshot.projects)
@@ -106,6 +131,13 @@ pub(super) fn raw_project_id(entry: &T3Entry) -> &str {
         .unwrap_or(&entry.id)
 }
 
+#[derive(Clone)]
+struct Vaults {
+    current: PathBuf,
+    state: Option<PathBuf>,
+    open: Vec<PathBuf>,
+}
+
 pub(super) fn start_linked_picker<H: Host>(
     host: &mut H,
     epoch: u64,
@@ -113,7 +145,11 @@ pub(super) fn start_linked_picker<H: Host>(
     access: NetworkAccess,
     cx: &mut Context<H>,
 ) {
-    let vault = host.vault_root().to_path_buf();
+    let vaults = Vaults {
+        current: host.vault_root().to_path_buf(),
+        state: host.session_directory().map(Path::to_path_buf),
+        open: host.open_vault_roots(cx),
+    };
     let worker = cx.spawn(async move |this, cx| {
         let executor = cx.background_executor().clone();
         let mut initial = true;
@@ -156,11 +192,11 @@ pub(super) fn start_linked_picker<H: Host>(
                             .as_ref()
                             .filter(|(id, _)| id == &link.identity.environment_id)
                             .map(|(_, id)| id.clone());
-                        let vault = vault.clone();
+                        let vaults = vaults.clone();
                         let executor = executor.clone();
                         let access = access.clone();
                         pending.push(async move {
-                            read_machine(&executor, source, link, selected, &vault, &access).await
+                            read_machine(&executor, source, link, selected, vaults, &access).await
                         });
                     }
                     let mut machines = BTreeMap::new();
@@ -213,7 +249,7 @@ async fn read_machine(
     gateway: Arc<dyn ManagerGateway>,
     link: LinkedEnvironment,
     selected: Option<String>,
-    vault: &Path,
+    vaults: Vaults,
     access: &NetworkAccess,
 ) -> Machine {
     let identity = link.identity;
@@ -275,9 +311,9 @@ async fn read_machine(
             let snapshot = make_snapshot(
                 executor,
                 None,
-                vault,
-                None,
-                Vec::new(),
+                &vaults.current,
+                vaults.state,
+                vaults.open,
                 &catalog,
                 Some(identity.clone()),
             )
