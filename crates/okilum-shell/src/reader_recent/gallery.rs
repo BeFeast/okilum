@@ -108,7 +108,11 @@ pub(super) fn capture_arrow<A: gpui::Action>(
     key: &'static str,
 ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
-        let columns = super::lifecycle::columns(f32::from(window.viewport_size().width));
+        let columns = if gallery.read(cx).show_previews {
+            super::lifecycle::columns(f32::from(window.viewport_size().width))
+        } else {
+            1
+        };
         let delta = super::lifecycle::step(key, columns).expect("registered gallery arrow");
         gallery.update(cx, |view, cx| {
             if !view.suspended {
@@ -131,6 +135,7 @@ pub(crate) struct Gallery {
     scroll: ScrollHandle,
     generation: u64,
     theme_revision: u64,
+    show_previews: bool,
     suspended: bool,
     requests: async_channel::Sender<Work>,
     pending: async_channel::Receiver<Work>,
@@ -148,6 +153,7 @@ impl Gallery {
     ) -> Self {
         let (requests, pending) = async_channel::bounded(1);
         let task = Self::worker(root.clone(), pending.clone(), cx);
+        let show_previews = reader_ui_state::recent_previews(cx);
         let mut this = Self {
             root,
             selected: None,
@@ -160,6 +166,7 @@ impl Gallery {
             query: String::new(),
             generation: 0,
             theme_revision: 0,
+            show_previews,
             suspended: false,
             requests,
             pending,
@@ -169,6 +176,24 @@ impl Gallery {
         };
         this.refresh(entries, &[], cx);
         this
+    }
+
+    pub(crate) fn set_show_previews(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_previews == show {
+            return;
+        }
+        self.show_previews = show;
+        if show && !self.suspended {
+            self.refresh(self.entries.clone(), &[], cx);
+        } else {
+            self.generation = self.generation.wrapping_add(1);
+            while self.pending.try_recv().is_ok() {}
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn shows_previews(&self) -> bool {
+        self.show_previews
     }
 
     /// Call after watcher/inventory changes and whenever the overlay is reopened.
@@ -208,15 +233,17 @@ impl Gallery {
             .retain(|path, _| self.entries.iter().any(|entry| &entry.path == path));
         // No stale image is presented as current while background revision checks run.
         self.previews = self.entries.iter().map(|_| Preview::Loading).collect();
-        let jobs: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| (entry.path.clone(), self.cache.get(&entry.path).cloned()))
-            .collect();
-        // A single long-lived worker and a one-request mailbox coalesce refreshes.
-        // Replacing an active CPU decode would allow overlapping cancelled workers.
         while self.pending.try_recv().is_ok() {}
-        let _ = self.requests.try_send(Work { generation, jobs });
+        if self.show_previews {
+            let jobs: Vec<_> = self
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), self.cache.get(&entry.path).cloned()))
+                .collect();
+            // A single long-lived worker and a one-request mailbox coalesce refreshes.
+            // Replacing an active CPU decode would allow overlapping cancelled workers.
+            let _ = self.requests.try_send(Work { generation, jobs });
+        }
         cx.notify();
     }
 
@@ -375,33 +402,212 @@ impl Render for Gallery {
         let max_height = (f32::from(window.viewport_size().height) - 224.).clamp(80., 640.);
         let palette = brand::palette(cx);
         let visible = self.visible();
-        for &index in &visible {
-            let key = match &self.previews[index] {
-                Preview::Markdown(prepared) => Some(PresentationKey::Markdown(prepared.key(
-                    224,
-                    self.theme_revision,
-                    cx,
-                ))),
-                Preview::Code(prepared) => Some(PresentationKey::Code(prepared.key(
-                    224,
-                    self.theme_revision,
-                    cx,
-                ))),
-                _ => None,
-            };
-            if let Some(key) = key {
-                let path = &self.entries[index].path;
-                if !self
-                    .presentation_keys
-                    .get(path)
-                    .is_some_and(|(old, _)| *old == key)
-                {
-                    self.layout_epoch = self.layout_epoch.wrapping_add(1);
-                    self.presentation_keys
-                        .insert(path.clone(), (key, self.layout_epoch));
+        if self.show_previews {
+            for &index in &visible {
+                let key =
+                    match &self.previews[index] {
+                        Preview::Markdown(prepared) => Some(PresentationKey::Markdown(
+                            prepared.key(224, self.theme_revision, cx),
+                        )),
+                        Preview::Code(prepared) => Some(PresentationKey::Code(prepared.key(
+                            224,
+                            self.theme_revision,
+                            cx,
+                        ))),
+                        _ => None,
+                    };
+                if let Some(key) = key {
+                    let path = &self.entries[index].path;
+                    if !self
+                        .presentation_keys
+                        .get(path)
+                        .is_some_and(|(old, _)| *old == key)
+                    {
+                        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+                        self.presentation_keys
+                            .insert(path.clone(), (key, self.layout_epoch));
+                    }
                 }
             }
         }
+        let body: AnyElement = if !self.show_previews {
+            v_flex()
+                .id("recent-gallery-list")
+                .debug_selector(|| "recent-gallery-list".into())
+                .gap_1()
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(visible.into_iter().map(|index| {
+                    let entry = &self.entries[index];
+                    let relative = entry.path.clone();
+                    let folder = folder_line(entry);
+                    h_flex()
+                        .id(("recent-gallery-row", index))
+                        .debug_selector(move || format!("recent-gallery-row-{index}"))
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(self.selected.as_ref() == Some(&entry.path), |row| {
+                            row.bg(palette.selected)
+                        })
+                        .hover(|row| row.bg(palette.selected))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .truncate()
+                                .child(entry.label.clone()),
+                        )
+                        .when(entry.unsaved, |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(move || {
+                                        format!("recent-gallery-unsaved-{index}")
+                                    })
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("Unsaved"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .max_w(px(260.))
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(folder),
+                        )
+                        .when_some(entry.age.clone(), |row, age| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(age),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .visible()
+                                .into_iter()
+                                .any(|i| this.entries[i].path == relative)
+                            {
+                                this.selected = Some(relative.clone());
+                                this.accept(cx);
+                            }
+                        }))
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .id("recent-gallery-grid")
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .max_h(px(max_height))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(visible.into_iter().map(|index| {
+                    let entry = &self.entries[index];
+                    let relative = entry.path.clone();
+                    let preview = match &self.previews[index] {
+                        Preview::Loading => div().child("Loading preview…").into_any_element(),
+                        Preview::Image(image) => img(image.clone())
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        Preview::Code(prepared) => thumb_code::render(
+                            ("recent-code-thumbnail", self.presentation_keys[&entry.path].1),
+                            prepared, 224, 144, cx,
+                        ),
+                        Preview::Markdown(prepared) => thumb_markdown::render(
+                            (
+                                "recent-markdown-thumbnail",
+                                self.presentation_keys[&entry.path].1,
+                            ),
+                            prepared,
+                            224,
+                            144,
+                            cx,
+                        ),
+                        Preview::Unavailable(reason) => {
+                            let retry_path = relative.clone();
+                            v_flex().gap_2().child(div().text_xs().child(reason.clone()))
+                                .child(Button::new(("recent-preview-retry", index)).small().label("Retry preview")
+                                    .debug_selector(move || format!("recent-preview-retry-{index}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.retry(&retry_path, cx);
+                                    })))
+                                .into_any_element()
+                        }
+                    };
+                    v_flex()
+                        .id(("recent-gallery-card", index))
+                        .debug_selector(move || format!("recent-gallery-card-{index}"))
+                        .w(px(240.))
+                        .p_2()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(self.selected.as_ref() == Some(&entry.path), |card| {
+                            card.bg(palette.selected)
+                        })
+                        .hover(|card| card.bg(palette.selected))
+                        .child(div().debug_selector(move || format!("recent-gallery-preview-{index}"))
+                            .w_full().h(px(144.)).overflow_hidden().child(preview))
+                        .when(matches!(&self.previews[index], Preview::Markdown(prepared) if prepared.partial), |card| {
+                            card.child(div().text_xs().text_color(palette.text_muted).child("Partial preview"))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .min_w_0()
+                                .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.label.clone()))
+                                .when(entry.unsaved, |row| {
+                                    row.child(
+                                        div()
+                                            .debug_selector(move || format!("recent-gallery-unsaved-{index}"))
+                                            .flex_none()
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("Unsaved"),
+                                    )
+                                }),
+                        )
+                        .child(div().text_xs().truncate().child(folder_line(entry)))
+                        .when_some(entry.age.clone(), |card, age| {
+                            card.child(div().text_xs().child(age))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this
+                                .visible()
+                                .into_iter()
+                                .any(|i| this.entries[i].path == relative)
+                            {
+                                this.selected = Some(relative.clone());
+                                this.accept(cx);
+                            }
+                        }))
+                }))
+                .into_any_element()
+        };
         v_flex()
             .id("recent-gallery")
             .gap_3()
@@ -409,107 +615,11 @@ impl Render for Gallery {
             .bg(palette.surface)
             .text_color(palette.text)
             .child(div().text_sm().child("Recent files"))
-            .when(visible.is_empty(), |view| {
-                view.child("No recent files match this search.")
-            })
-            .child(
-                div()
-                    .id("recent-gallery-grid")
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .max_h(px(max_height))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(visible.into_iter().map(|index| {
-                        let entry = &self.entries[index];
-                        let relative = entry.path.clone();
-                        let preview = match &self.previews[index] {
-                            Preview::Loading => div().child("Loading preview…").into_any_element(),
-                            Preview::Image(image) => img(image.clone())
-                                .w_full()
-                                .h_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element(),
-                            Preview::Code(prepared) => thumb_code::render(
-                                ("recent-code-thumbnail", self.presentation_keys[&entry.path].1),
-                                prepared, 224, 144, cx,
-                            ),
-                            Preview::Markdown(prepared) => thumb_markdown::render(
-                                (
-                                    "recent-markdown-thumbnail",
-                                    self.presentation_keys[&entry.path].1,
-                                ),
-                                prepared,
-                                224,
-                                144,
-                                cx,
-                            ),
-                            Preview::Unavailable(reason) => {
-                                let retry_path = relative.clone();
-                                v_flex().gap_2().child(div().text_xs().child(reason.clone()))
-                                    .child(Button::new(("recent-preview-retry", index)).small().label("Retry preview")
-                                        .debug_selector(move || format!("recent-preview-retry-{index}"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.retry(&retry_path, cx);
-                                        })))
-                                    .into_any_element()
-                            }
-                        };
-                        v_flex()
-                            .id(("recent-gallery-card", index))
-                            .debug_selector(move || format!("recent-gallery-card-{index}"))
-                            .w(px(240.))
-                            .p_2()
-                            .gap_2()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(self.selected.as_ref() == Some(&entry.path), |card| {
-                                card.bg(palette.selected)
-                            })
-                            .hover(|card| card.bg(palette.selected))
-                            .child(div().debug_selector(move || format!("recent-gallery-preview-{index}"))
-                                .w_full().h(px(144.)).overflow_hidden().child(preview))
-                            .when(matches!(&self.previews[index], Preview::Markdown(prepared) if prepared.partial), |card| {
-                                card.child(div().text_xs().text_color(palette.text_muted).child("Partial preview"))
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.label.clone()))
-                                    .when(entry.unsaved, |row| {
-                                        row.child(
-                                            div()
-                                                .debug_selector(move || format!("recent-gallery-unsaved-{index}"))
-                                                .flex_none()
-                                                .px_1()
-                                                .rounded(px(4.))
-                                                .border_1()
-                                                .border_color(palette.border)
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("Unsaved"),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_xs().truncate().child(folder_line(entry)))
-                            .when_some(entry.age.clone(), |card, age| {
-                                card.child(div().text_xs().child(age))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this
-                                    .visible()
-                                    .into_iter()
-                                    .any(|i| this.entries[i].path == relative)
-                                {
-                                    this.selected = Some(relative.clone());
-                                    this.accept(cx);
-                                }
-                            }))
-                    })),
+            .when(
+                self.entries.is_empty() || self.visible().is_empty(),
+                |view| view.child("No recent files match this search."),
             )
+            .child(body)
     }
 }
 
@@ -535,6 +645,9 @@ fn folder_line(entry: &reader_title_nav::Entry) -> String {
     }
     if !file.is_absolute() {
         return entry.path.clone();
+    }
+    if let Some(location) = &entry.location {
+        return location.clone();
     }
     let parent = file.parent().unwrap_or(file);
     match reader_untitled::home()

@@ -259,12 +259,13 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     });
     visual.run_until_parked();
 
-    // Variant A: panel toggle, switcher, Recent, Pinned, search; no
-    // «name · Leave project» text button on the right.
+    // #3434: panel toggle, Recent (all vaults), Vault, switcher, Pinned, search;
+    // no «name · Leave project» text button on the right.
     let order: Vec<_> = [
         "reader-notes",
-        "title-switcher",
         "title-recent",
+        "title-vault",
+        "title-switcher",
         "title-pinned",
         "sidebar-search",
     ]

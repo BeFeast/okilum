@@ -123,6 +123,16 @@ fn validate_document(root: &Path, document: &str) -> Result<()> {
     Ok(())
 }
 
+/// A file recently opened in any vault or on its own (#3434).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentDocument {
+    pub root: PathBuf,
+    pub path: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_file: bool,
+}
+
 /// Older builds stored extra restart fields in the same file; serde ignores them.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReadingHistory {
@@ -143,6 +153,9 @@ pub struct ReadingHistory {
     /// a single-file window lists them across folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     quick_files: Vec<(PathBuf, u64)>,
+    /// Files opened across all vaults and on their own, newest first (#3434).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_documents: Vec<RecentDocument>,
     /// Vaults that were on a network volume when last opened (#3208), so an
     /// unmounted share is named a network volume on the start screen.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -155,6 +168,9 @@ const STORED_VAULTS: usize = 30;
 
 /// Recent of single-file windows lists at most this many files.
 const QUICK_FILES: usize = 40;
+
+/// Cross-vault recent list keeps at most this many documents (#3434).
+const RECENT_DOCUMENTS: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownVault {
@@ -283,6 +299,9 @@ impl ReadingHistory {
             .retain(|root, _| history.last_documents.contains_key(root));
         history.quick_files.retain(|(file, _)| file.is_absolute());
         history
+            .recent_documents
+            .retain(|doc| !doc.path.is_empty() && validate_document(&doc.root, &doc.path).is_ok());
+        history
             .network_roots
             .retain(|root| history.last_documents.contains_key(root));
         if history.default_root.as_ref().is_some_and(|root| {
@@ -378,6 +397,7 @@ impl ReadingHistory {
             last_opened: Default::default(),
             default_root: None,
             quick_files: Vec::new(),
+            recent_documents: Vec::new(),
             network_roots: Default::default(),
         });
         if unchosen {
@@ -408,6 +428,22 @@ impl ReadingHistory {
         state
             .last_documents
             .insert(root.to_path_buf(), document.into());
+        if !document.is_empty() {
+            let at = opened_at.unwrap_or_else(crate::clock::now);
+            state
+                .recent_documents
+                .retain(|old| !(old.root == root && old.path == document));
+            state.recent_documents.insert(
+                0,
+                RecentDocument {
+                    root: root.to_path_buf(),
+                    path: document.into(),
+                    at,
+                    single_file,
+                },
+            );
+            state.recent_documents.truncate(RECENT_DOCUMENTS);
+        }
         state.recent_roots.retain(|old| old != root);
         state.recent_roots.insert(0, root.to_path_buf());
         if !single_file {
@@ -427,6 +463,45 @@ impl ReadingHistory {
     /// Files opened on their own, newest first, with when they were opened.
     pub fn quick_files(directory: &Path) -> Result<Vec<(PathBuf, u64)>> {
         Ok(Self::load(directory)?.map_or_else(Vec::new, |state| state.quick_files))
+    }
+
+    /// Files opened across all vaults and on their own, newest first (#3434).
+    /// Falls back to legacy `quick_files` + per-vault `last_documents` when
+    /// reading history written by an older build.
+    pub fn recent_documents(directory: &Path) -> Result<Vec<RecentDocument>> {
+        let Some(state) = Self::load(directory)? else {
+            return Ok(Vec::new());
+        };
+        if !state.recent_documents.is_empty() {
+            return Ok(state.recent_documents);
+        }
+        let mut docs = Vec::new();
+        for (file, at) in &state.quick_files {
+            if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
+                docs.push(RecentDocument {
+                    root: parent.to_path_buf(),
+                    path: name.to_string_lossy().into_owned(),
+                    at: *at,
+                    single_file: true,
+                });
+            }
+        }
+        for root in &state.recent_roots {
+            if let Some(path) = state.last_documents.get(root) {
+                if !path.is_empty() {
+                    let at = state.last_opened.get(root).copied().unwrap_or(0);
+                    docs.push(RecentDocument {
+                        root: root.clone(),
+                        path: path.clone(),
+                        at,
+                        single_file: state.quick_roots.contains(root),
+                    });
+                }
+            }
+        }
+        docs.sort_by(|a, b| b.at.cmp(&a.at));
+        docs.truncate(RECENT_DOCUMENTS);
+        Ok(docs)
     }
 
     /// Older history has no ordering: only a single root can be restored without guessing.
@@ -474,6 +549,7 @@ impl ReadingHistory {
             self.default_root = None;
         }
         self.recent_roots.retain(|old| old != root);
+        self.recent_documents.retain(|doc| doc.root != root);
     }
 
     /// Vaults last seen on a network volume (#3208).

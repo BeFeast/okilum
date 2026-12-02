@@ -275,12 +275,13 @@ pub(crate) fn render(
     } else {
         "text"
     };
+    let base = (reader_ui_state::font_size(cx) * 0.55).clamp(9.0, 10.5);
     let view = TextView::markdown(id, fenced(&prepared.text, language))
         .code_block_language(reader_code_language::resolver())
         .code_block_actions(|_, _, _| div().into_any_element())
         .style(reader_fonts::text_style(cx))
         .font_family(reader_fonts::code(cx))
-        .text_size(px(reader_ui_state::font_size(cx)))
+        .text_size(px(base))
         .text_color(cx.theme().foreground)
         .selectable(false)
         .scrollable(false)
@@ -289,6 +290,7 @@ pub(crate) fn render(
     div()
         .w(px(width as f32))
         .h(px(height as f32))
+        .p(px(6.))
         .flex()
         .flex_col()
         .overflow_hidden()
