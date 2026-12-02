@@ -3,20 +3,11 @@
 //! a PDFium bump that changes it fails here first.
 
 use crate::fixture;
+use crate::security::{save_as_copy, FPDF_REMOVE_SECURITY};
 use crate::*;
 use ::core::prelude::v1::test;
 use lopdf::{Document, Object};
-use pdfium_render::prelude::{PdfFormFieldCommon, PdfPageAnnotationType, FPDF_DOCUMENT};
-
-/// `FPDF_REMOVE_SECURITY` from `pdfium-render`'s `bindgen/pdfium_8125.rs`.
-/// The bindgen module is private, so the value is mirrored here; 3 is
-/// `FPDF_REMOVE_SECURITY_DEPRECATED` in 8125 (it was the live value in 6015).
-const FPDF_REMOVE_SECURITY: u32 = 4;
-
-/// `FPDF_SaveAsCopy(document, flags)` on the engine thread, collected in memory.
-fn save_as_copy(engine: &Engine, handle: FPDF_DOCUMENT, flags: u32) -> Option<Vec<u8>> {
-    crate::save::save_as_copy(engine.bindings(), handle, flags)
-}
+use pdfium_render::prelude::{PdfFormFieldCommon, PdfPageAnnotationType};
 
 /// Opens through the zeroizing registry path (as the viewer does) and saves a copy.
 fn open_and_save(bytes: Vec<u8>, password: Option<&SecretString>, flags: u32) -> Vec<u8> {

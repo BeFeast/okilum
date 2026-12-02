@@ -476,16 +476,7 @@ fn verify_staged_pdf(
     }
     let mut page_ink = Vec::with_capacity(pages);
     for index in 0..pages {
-        let bitmap = document.render(index, VERIFY_RENDER_WIDTH).ok_or_else(|| {
-            OutputError::VerificationFailed(format!("PDFium could not render page {}", index + 1))
-        })?;
-        if bitmap.width == 0 || bitmap.height == 0 {
-            return Err(OutputError::VerificationFailed(format!(
-                "page {} rendered with empty dimensions",
-                index + 1
-            )));
-        }
-        let ink = ink_pixels(&bitmap.bgra);
+        let ink = verification_ink(&document, index)?;
         if check.require_ink_every_page && ink == 0 {
             return Err(OutputError::VerificationFailed(format!(
                 "page {} rendered with zero ink pixels",
@@ -511,6 +502,19 @@ fn verify_staged_pdf(
         post_condition(&verified).map_err(OutputError::VerificationFailed)?;
     }
     Ok(pages)
+}
+
+pub(crate) fn verification_ink(document: &PdfDocument, index: usize) -> Result<usize, OutputError> {
+    let bitmap = document.render(index, VERIFY_RENDER_WIDTH).ok_or_else(|| {
+        OutputError::VerificationFailed(format!("PDFium could not render page {}", index + 1))
+    })?;
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return Err(OutputError::VerificationFailed(format!(
+            "page {} rendered with empty dimensions",
+            index + 1
+        )));
+    }
+    Ok(ink_pixels(&bitmap.bgra))
 }
 
 fn write_output_inner(

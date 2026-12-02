@@ -15,6 +15,7 @@ pub mod output;
 pub mod pages;
 pub mod render;
 mod save;
+pub mod security;
 pub mod text;
 
 #[cfg(test)]

@@ -9,10 +9,9 @@ forms) build on.
 
 Fixtures are generated at test time; no PDF binaries are added to git. The
 generators live in `okilum_pdf::fixture` behind the `fixture-matrix` feature,
-which this crate's own tests always have. `lopdf`, `hayro` and
-`jpeg-encoder` are optional dependencies enabled only by that feature (and
-dev-dependencies), so they never ship in the app. `test-support` alone, which
-the shell crates enable for their tests, does not pull them in.
+which this crate's own tests always have. `hayro` and `jpeg-encoder` are
+test-only. `lopdf` also supports owner authentication and verifies the
+unlocked output in production.
 
 | Generator | Contents |
 |---|---|
@@ -117,7 +116,7 @@ then wrote a copy that:
 Control: the same save with flags 0 keeps `/Encrypt` and needs the password.
 
 The constant is not public in pdfium-render (its `bindgen` module is
-private), so `spikes.rs` mirrors it with a comment. The deprecated value 3
+private), so `security.rs` mirrors the pinned binding constant. The deprecated value 3
 must not be used.
 
 **Owner-only file b, opened with no password:** the flag also strips the
@@ -366,3 +365,16 @@ Slice S5 adds `okilum_pdf::forms` (`list_form_fields`, `fill_form`,
   error) and publish exclusively through `output::write_output` with
   create-only `OutputTarget::NextTo` and a post-write readback check verifying
   filled field values (or zero remaining fields after flatten).
+
+## Save an unlocked copy (S4, #3374)
+
+`security::remove_security` returns the PDFium copy in memory.
+`security::save_unlocked_copy` publishes it through the safe output writer as
+`<stem> (unlocked).pdf`, with a numeric suffix on collision. The writer
+reopens the staged copy without a password, checks its page count and
+compares each page's rendered ink count with the authenticated original.
+lopdf checks the staged trailer for encryption.
+
+If the encrypted PDF opens with an empty user password, lopdf also checks
+the supplied owner credential before PDFium saves anything. An absent or
+rejected credential produces no output.
