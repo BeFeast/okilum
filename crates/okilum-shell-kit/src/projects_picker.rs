@@ -172,8 +172,9 @@ pub enum Presentation {
     Page,
 }
 /// The host must revalidate and activate this project through its existing pipeline.
+/// Fields: `(project, t3_project_id, optional_thread_id)`.
 #[derive(Clone, Debug)]
-pub struct Selected(pub Project, pub Option<String>);
+pub struct Selected(pub Project, pub Option<String>, pub Option<String>);
 /// Emitted by `record_opened` only after the host confirms successful activation.
 #[derive(Clone, Debug)]
 pub struct RecentsChanged(pub Vec<PathBuf>);
@@ -379,13 +380,21 @@ impl ProjectsPicker {
             .any(|item| matches!(item, Item::Project(r) if Some(&r.key) == self.selected.as_ref()))
         {
             let old_id = self.selected.as_ref().and_then(|key| key.t3_id.as_ref());
+            let old_thread = self
+                .selected
+                .as_ref()
+                .and_then(|key| key.thread_id.as_ref());
             let keys = self.items.iter().filter_map(|item| match item {
                 Item::Project(row) => Some(&row.key),
                 _ => None,
             });
             self.selected = keys
                 .clone()
-                .find(|key| old_id.is_some() && key.t3_id.as_ref() == old_id)
+                .find(|key| {
+                    old_id.is_some()
+                        && key.t3_id.as_ref() == old_id
+                        && key.thread_id.as_ref() == old_thread
+                })
                 .or_else(|| keys.into_iter().next())
                 .cloned();
         }
@@ -436,7 +445,11 @@ impl ProjectsPicker {
         }) else {
             return false;
         };
-        cx.emit(Selected(row.project.clone(), row.key.t3_id.clone()));
+        cx.emit(Selected(
+            row.project.clone(),
+            row.key.t3_id.clone(),
+            row.key.thread_id.clone(),
+        ));
         true
     }
     /// Esc clears an active search first, then dismisses the popover.
@@ -527,16 +540,29 @@ impl ProjectsPicker {
         let linked = t3.peer.is_some();
         let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&row.key);
-        let active = row.key.t3_id.is_some() && self.active_t3 == row.key.t3_id;
+        let active = row.key.t3_id.is_some()
+            && row.key.thread_id.is_none()
+            && self.active_t3 == row.key.t3_id;
         let hover = theme.list_hover;
         let muted = theme.muted_foreground;
-        let detail = t3
-            .repository
-            .iter()
-            .map(String::as_str)
-            .chain(Some(row.location.as_str()))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let in_activity = matches!(row.key.group, GroupKey::Activity(_));
+        let peer_label = in_activity
+            .then(|| t3.peer.as_ref().map(|peer| peer.label.as_str()))
+            .flatten();
+        let detail = if let Some(thread) = &row.matched_thread {
+            let mut parts = vec![format!("Thread: {}", thread.title)];
+            if let Some(peer) = peer_label {
+                parts.push(peer.to_owned());
+            }
+            parts.join(" · ")
+        } else {
+            peer_label
+                .into_iter()
+                .chain(t3.repository.iter().map(String::as_str))
+                .chain(Some(row.location.as_str()))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
         h_flex()
             .id(("project-choice", index))
             .debug_selector(move || format!("project-choice-{index}"))

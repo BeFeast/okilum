@@ -116,6 +116,7 @@ pub(super) fn start_linked_picker<H: Host>(
     let vault = host.vault_root().to_path_buf();
     let worker = cx.spawn(async move |this, cx| {
         let executor = cx.background_executor().clone();
+        let mut initial = true;
         while access.allowed() {
             let Ok(visible) = this.update(cx, |host, _| {
                 host.navigation().section == Section::Projects
@@ -124,10 +125,11 @@ pub(super) fn start_linked_picker<H: Host>(
             }) else {
                 return;
             };
-            if !visible {
+            if !visible && !initial {
                 executor.timer(REFRESH_INTERVAL).await;
                 continue;
             }
+            initial = false;
             let source = gateway.clone();
             let links = executor
                 .spawn(async move { source.linked_environments() })
@@ -156,8 +158,9 @@ pub(super) fn start_linked_picker<H: Host>(
                             .map(|(_, id)| id.clone());
                         let vault = vault.clone();
                         let executor = executor.clone();
+                        let access = access.clone();
                         pending.push(async move {
-                            read_machine(&executor, source, link, selected, &vault).await
+                            read_machine(&executor, source, link, selected, &vault, &access).await
                         });
                     }
                     let mut machines = BTreeMap::new();
@@ -211,33 +214,54 @@ async fn read_machine(
     link: LinkedEnvironment,
     selected: Option<String>,
     vault: &Path,
+    access: &NetworkAccess,
 ) -> Machine {
     let identity = link.identity;
     let result = if link.status == LinkStatus::Reachable {
         let id = identity.environment_id.clone();
+        let access = access.clone();
         executor
             .spawn(async move {
                 let projects = gateway.linked_projects(&id)?;
                 let mut catalog = catalog::Catalog::default();
                 catalog.replace_projects(projects);
                 let mut thread_error = None;
-                if let Some(project) =
-                    selected.filter(|project| catalog.projects.contains_key(project))
-                {
-                    match gateway.linked_project_threads(&id, &project) {
+                let project_ids: Vec<String> = catalog
+                    .projects
+                    .values()
+                    .filter(|project| catalog::visible(project))
+                    .map(|project| project.id.clone())
+                    .collect();
+                for project_id in project_ids {
+                    if !access.allowed() {
+                        break;
+                    }
+                    match gateway.linked_project_threads(&id, &project_id) {
                         Ok(rows) => {
                             for row in rows {
-                                let thread = summary_thread(row, &project);
+                                let thread = summary_thread(row, &project_id);
                                 catalog.threads.insert(thread.id.clone(), thread);
                             }
                         }
-                        Err(error) => thread_error = Some(error.to_string()),
+                        Err(error) => {
+                            if selected.as_deref() == Some(project_id.as_str()) {
+                                thread_error = Some(error.to_string());
+                            }
+                        }
                     }
                 }
                 Ok((catalog, thread_error))
             })
             .await
-            .map_err(|error: GatewayError| error.to_string())
+            .map_err(|error: GatewayError| match error {
+                GatewayError::NotConnected
+                | GatewayError::NotPaired { .. }
+                | GatewayError::Expired
+                | GatewayError::Revoked => {
+                    "Sign in to T3 MCP in Settings to load linked projects".into()
+                }
+                other => other.to_string(),
+            })
     } else if link.status == LinkStatus::Expired {
         Err("Link expired".into())
     } else {

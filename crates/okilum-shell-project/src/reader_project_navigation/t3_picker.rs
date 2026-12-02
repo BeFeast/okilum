@@ -388,8 +388,10 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_folder: Some(folder.clone()),
                 vault_root: Some(vault_root.clone()),
                 vault_name: None,
+                workspace_root: Some(folder.to_string_lossy().into_owned()),
                 repository: None,
                 activity: Default::default(),
+                threads: Vec::new(),
                 project: Project {
                     folder,
                     name: name.to_string(),
@@ -443,6 +445,17 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
     };
     host.finish_enter_t3_project(project, window, cx);
     sync_t3_dashboard_manager(host, cx);
+}
+
+pub fn enter_t3_project_thread<H: Host>(
+    host: &mut H,
+    id: &str,
+    thread_id: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    enter_t3_project(host, id, window, cx);
+    dashboard::open_dashboard_thread(host, thread_id, cx);
 }
 
 fn publish_t3_picker<H: Host>(
@@ -565,6 +578,36 @@ async fn make_snapshot(
         .cloned()
         .collect::<Vec<_>>();
     let mut project_activity = catalog.activity();
+    let mut project_threads: BTreeMap<String, Vec<okilum_t3::projects::picker::T3Thread>> =
+        BTreeMap::new();
+    for thread in threads.values() {
+        let last_activity_at = [thread.updated_at.as_deref(), thread.settled_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|date| date.with_timezone(&chrono::Utc))
+            .max();
+        project_threads
+            .entry(thread.project_id.clone())
+            .or_default()
+            .push(okilum_t3::projects::picker::T3Thread {
+                id: thread.id.clone(),
+                title: thread.title.clone(),
+                status: thread.effective_status().to_owned(),
+                settled: thread.is_settled(),
+                last_activity_at,
+            });
+    }
+    for list in project_threads.values_mut() {
+        list.sort_by_cached_key(|thread| {
+            (
+                std::cmp::Reverse(thread.last_activity_at),
+                thread.settled,
+                thread.title.to_lowercase(),
+                thread.id.clone(),
+            )
+        });
+    }
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
     let (entries, local_managers) = executor
@@ -633,8 +676,10 @@ async fn make_snapshot(
                     } else {
                         None
                     };
+                    let workspace_root = row.workspace_root.clone();
                     T3Entry {
                         activity: project_activity.remove(&row.id).unwrap_or_default(),
+                        threads: project_threads.remove(&row.id).unwrap_or_default(),
                         repository: row
                             .repository_identity
                             .and_then(|identity| identity.display_name),
@@ -649,6 +694,7 @@ async fn make_snapshot(
                         vault_folder: folder.clone(),
                         vault_root,
                         vault_name,
+                        workspace_root: Some(workspace_root.clone()),
                         project: Project {
                             folder: folder.unwrap_or_default(),
                             name: row.title,
@@ -660,7 +706,7 @@ async fn make_snapshot(
                                 icon: row.project_icon,
                                 logo,
                                 executor_project: Some(row.id),
-                                source_checkout: peer.is_none().then_some(row.workspace_root),
+                                source_checkout: peer.is_none().then_some(workspace_root),
                             },
                         },
                     }

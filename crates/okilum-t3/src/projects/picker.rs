@@ -129,12 +129,16 @@ pub struct RowKey {
     pub group: GroupKey,
     pub folder: PathBuf,
     pub t3_id: Option<String>,
+    pub thread_id: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Row {
     pub key: RowKey,
     pub project: Project,
     pub t3: Option<T3Entry>,
+    /// Present when this row matched a thread title during search; selecting it
+    /// opens the project directly to this thread.
+    pub matched_thread: Option<T3Thread>,
     pub domain: String,
     /// Human breadcrumbs distinguish identical names without exposing absolute paths.
     pub location: String,
@@ -176,6 +180,16 @@ pub struct Group {
     pub unavailable: Option<String>,
 }
 
+/// A T3 thread belonging to a project, used for thread-title search in the picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T3Thread {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub settled: bool,
+    pub last_activity_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// A picker entry projected from the T3 catalog in the context of this vault.
 #[derive(Clone, Debug, PartialEq)]
 pub struct T3Entry {
@@ -185,9 +199,11 @@ pub struct T3Entry {
     pub vault_folder: Option<PathBuf>,
     pub vault_root: Option<PathBuf>,
     pub vault_name: Option<String>,
+    pub workspace_root: Option<String>,
     pub repository: Option<String>,
     pub project: Project,
     pub activity: catalog::Activity,
+    pub threads: Vec<T3Thread>,
 }
 
 impl T3Entry {
@@ -340,63 +356,119 @@ impl PickerModel {
         self.connection_error.as_deref()
     }
 
-    fn t3_groups(&self, entries: &[T3Entry]) -> Vec<Group> {
-        let matches = |entry: &T3Entry| {
-            let location = entry.vault_location(&self.vault).unwrap_or_default();
-            let haystack = format!(
-                "{} {} {} {}",
-                entry.project.name,
-                location,
-                entry.repository.as_deref().unwrap_or_default(),
-                entry.group_label()
-            )
-            .to_lowercase();
-            self.filter.matches(entry.project.kind)
-                && self
-                    .query
-                    .split_whitespace()
-                    .all(|word| haystack.contains(&word.to_lowercase()))
-        };
-        let row = |entry: &T3Entry, group| Row {
+    fn t3_project_haystack(&self, entry: &T3Entry) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(10);
+        parts.push(entry.project.name.clone());
+        if let Some(location) = entry.vault_location(&self.vault) {
+            parts.push(location);
+        }
+        if let Some(vault_name) = entry.vault_name.as_deref() {
+            parts.push(vault_name.to_owned());
+        }
+        if let Some(folder) = entry.vault_folder.as_deref() {
+            if let Ok(relative) = folder.strip_prefix(&self.vault) {
+                if !relative.as_os_str().is_empty() {
+                    parts.push(relative.to_string_lossy().into_owned());
+                }
+                if let Some(vault_name) = self.vault.file_name() {
+                    parts.push(vault_name.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(folder_name) = folder.file_name() {
+                parts.push(folder_name.to_string_lossy().into_owned());
+            }
+        }
+        let root = entry.workspace_root.as_deref().or(entry
+            .project
+            .appearance
+            .source_checkout
+            .as_deref());
+        if let Some(root) = root {
+            parts.push(root.to_owned());
+            parts.push(path_segments(root));
+        }
+        if let Some(repository) = entry.repository.as_deref() {
+            parts.push(repository.to_owned());
+        }
+        parts.push(entry.group_label().to_owned());
+        okilum_core::vault::fold_search(&parts.join(" "))
+    }
+
+    fn t3_matches(&self, entry: &T3Entry, words: &[String]) -> Vec<Option<T3Thread>> {
+        if !self.filter.matches(entry.project.kind) {
+            return Vec::new();
+        }
+        if words.is_empty() {
+            return vec![None];
+        }
+        let project_haystack = self.t3_project_haystack(entry);
+        if words.iter().all(|word| project_haystack.contains(word)) {
+            return vec![None];
+        }
+        entry
+            .threads
+            .iter()
+            .filter(|thread| {
+                let title = okilum_core::vault::fold_search(&thread.title);
+                words
+                    .iter()
+                    .all(|word| title.contains(word) || project_haystack.contains(word))
+                    && words.iter().any(|word| title.contains(word))
+            })
+            .cloned()
+            .map(Some)
+            .collect()
+    }
+
+    fn t3_row(&self, entry: &T3Entry, group: GroupKey, matched_thread: Option<T3Thread>) -> Row {
+        Row {
             key: RowKey {
                 group,
                 folder: PathBuf::new(),
                 t3_id: Some(entry.id.clone()),
+                thread_id: matched_thread.as_ref().map(|thread| thread.id.clone()),
             },
             project: entry.project.clone(),
             t3: Some(entry.clone()),
+            matched_thread,
             domain: entry.group_label().into(),
             location: entry
                 .vault_location(&self.vault)
                 .unwrap_or_else(|| "без vault".into()),
             manager: ManagerIndicator::NotStarted,
             manager_detail: None,
-        };
+        }
+    }
+
+    fn t3_groups(&self, entries: &[T3Entry]) -> Vec<Group> {
+        let words = query_words(&self.query);
         // The title-bar popover lists every project once (01.12 mockup):
         // no Recent section that repeats Pinned rows.
         let mut groups = Vec::new();
         if self.order == Order::Activity {
-            return self.activity_groups(entries, &matches, &row);
+            return self.activity_groups(entries, &words);
         }
         for group in catalog::Group::ALL {
             let label = group.label();
             let key = GroupKey::Domain(label.into());
-            let collapsed = self.query.trim().is_empty() && self.collapsed.contains(label);
-            let matching = entries
+            let collapsed = words.is_empty() && self.collapsed.contains(label);
+            let rows: Vec<Row> = entries
                 .iter()
-                .filter(|entry| entry.peer.is_none() && entry.group == group && matches(entry));
-            let count = matching.clone().count();
+                .filter(|entry| entry.peer.is_none() && entry.group == group)
+                .flat_map(|entry| {
+                    self.t3_matches(entry, &words)
+                        .into_iter()
+                        .map(|matched_thread| self.t3_row(entry, key.clone(), matched_thread))
+                })
+                .collect();
+            let count = rows.len();
             if count > 0 {
                 groups.push(Group {
-                    key: key.clone(),
+                    key,
                     label: label.into(),
                     count,
                     collapsed,
-                    rows: if collapsed {
-                        Vec::new()
-                    } else {
-                        matching.map(|entry| row(entry, key.clone())).collect()
-                    },
+                    rows: if collapsed { Vec::new() } else { rows },
                     problems: Vec::new(),
                     unavailable: None,
                 });
@@ -407,15 +479,17 @@ impl PickerModel {
             let key = GroupKey::Linked(identity.environment_id.clone());
             let rows: Vec<_> = entries
                 .iter()
-                .filter(|entry| entry.peer.as_ref() == Some(identity) && matches(entry))
-                .map(|entry| row(entry, key.clone()))
+                .filter(|entry| entry.peer.as_ref() == Some(identity))
+                .flat_map(|entry| {
+                    self.t3_matches(entry, &words)
+                        .into_iter()
+                        .map(|matched_thread| self.t3_row(entry, key.clone(), matched_thread))
+                })
                 .collect();
-            let unreachable_matches = linked.error.is_some()
-                && self
-                    .query
-                    .split_whitespace()
-                    .all(|word| identity.label.to_lowercase().contains(&word.to_lowercase()));
-            let unfiltered = self.query.trim().is_empty() && self.filter == KindFilter::All;
+            let label_folded = okilum_core::vault::fold_search(&identity.label);
+            let unreachable_matches =
+                linked.error.is_some() && words.iter().all(|word| label_folded.contains(word));
+            let unfiltered = words.is_empty() && self.filter == KindFilter::All;
             if !rows.is_empty() || unreachable_matches || unfiltered {
                 groups.push(Group {
                     key,
@@ -431,17 +505,29 @@ impl PickerModel {
         groups
     }
 
-    fn activity_groups(
-        &self,
-        entries: &[T3Entry],
-        matches: &dyn Fn(&T3Entry) -> bool,
-        row: &dyn Fn(&T3Entry, GroupKey) -> Row,
-    ) -> Vec<Group> {
-        let mut matching: Vec<_> = entries.iter().filter(|entry| matches(entry)).collect();
-        matching.sort_by_cached_key(|entry| {
+    fn activity_groups(&self, entries: &[T3Entry], words: &[String]) -> Vec<Group> {
+        let mut matching: Vec<(&T3Entry, Option<T3Thread>)> = entries
+            .iter()
+            .flat_map(|entry| {
+                self.t3_matches(entry, words)
+                    .into_iter()
+                    .map(move |matched_thread| (entry, matched_thread))
+            })
+            .collect();
+        let activity_at = |entry: &T3Entry, matched_thread: &Option<T3Thread>| {
+            matched_thread
+                .as_ref()
+                .and_then(|thread| thread.last_activity_at)
+                .or(entry.activity.last_activity_at)
+        };
+        matching.sort_by_cached_key(|(entry, matched_thread)| {
             (
-                Reverse(entry.activity.last_activity_at),
+                Reverse(activity_at(entry, matched_thread)),
                 entry.project.name.to_lowercase(),
+                matched_thread
+                    .as_ref()
+                    .map(|thread| thread.title.to_lowercase())
+                    .unwrap_or_default(),
             )
         });
         [(true, "Recent activity"), (false, "No activity date")]
@@ -450,8 +536,12 @@ impl PickerModel {
                 let key = GroupKey::Activity(dated);
                 let rows: Vec<_> = matching
                     .iter()
-                    .filter(|entry| entry.activity.last_activity_at.is_some() == dated)
-                    .map(|entry| row(entry, key.clone()))
+                    .filter(|(entry, matched_thread)| {
+                        activity_at(entry, matched_thread).is_some() == dated
+                    })
+                    .map(|(entry, matched_thread)| {
+                        self.t3_row(entry, key.clone(), matched_thread.clone())
+                    })
                     .collect();
                 (!rows.is_empty()).then(|| Group {
                     key,
@@ -560,20 +650,33 @@ impl PickerModel {
         if !self.filter.matches(project.kind) {
             return false;
         }
+        let words = query_words(&self.query);
+        if words.is_empty() {
+            return true;
+        }
         let relative = project
             .folder
             .strip_prefix(&self.vault)
             .unwrap_or(Path::new(""));
-        let haystack = format!(
-            "{} {} {}",
+        let folder_name = project
+            .folder
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let vault_name = self
+            .vault
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let haystack = okilum_core::vault::fold_search(&format!(
+            "{} {} {} {} {}",
             project.name,
             relative.display(),
+            folder_name,
+            vault_name,
             kind_label(project.kind)
-        )
-        .to_lowercase();
-        self.query
-            .split_whitespace()
-            .all(|word| haystack.contains(&word.to_lowercase()))
+        ));
+        words.iter().all(|word| haystack.contains(word))
     }
     fn location(&self, folder: &Path) -> String {
         folder
@@ -607,12 +710,10 @@ impl PickerModel {
                 .into_owned();
             let location = self.location(folder);
             let relative = folder.strip_prefix(&self.vault).unwrap_or(folder);
-            let haystack = format!("{name} {}", relative.display()).to_lowercase();
-            if !self
-                .query
-                .split_whitespace()
-                .all(|word| haystack.contains(&word.to_lowercase()))
-            {
+            let haystack =
+                okilum_core::vault::fold_search(&format!("{name} {}", relative.display()));
+            let words = query_words(&self.query);
+            if !words.iter().all(|word| haystack.contains(word)) {
                 continue;
             }
             result
@@ -634,9 +735,11 @@ impl PickerModel {
                 group,
                 folder: project.folder.clone(),
                 t3_id: None,
+                thread_id: None,
             },
             project: project.clone(),
             t3: None,
+            matched_thread: None,
             domain: domain(&self.vault, &self.folders, &project.folder).expect("validated project"),
             location,
             manager: self.indicator(project),
@@ -733,6 +836,21 @@ fn domain(vault: &Path, folders: &Folders, folder: &Path) -> Option<String> {
         None => Some("Vault".into()),
         _ => None,
     }
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(okilum_core::vault::fold_search)
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn path_segments(path: &str) -> String {
+    path.split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

@@ -418,6 +418,27 @@ impl ManagerGateway for SessionGateway {
         self.projects()
     }
 
+    fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
+        let Some(client) = self.project_stream_client().map_err(|error| match error {
+            crate::stream::StreamError::Expired => GatewayError::Expired,
+            crate::stream::StreamError::PairingRequired => self.not_paired(),
+            other => GatewayError::Unreachable(other.to_string()),
+        })?
+        else {
+            return Err(GatewayError::Unsupported {
+                tool: "t3_environment_links".into(),
+            });
+        };
+        client.linked_environments().map_err(|error| match error {
+            crate::stream::StreamError::Expired => GatewayError::Expired,
+            crate::stream::StreamError::PairingRequired => self.not_paired(),
+            crate::stream::StreamError::Rejected => GatewayError::Unsupported {
+                tool: "peerLinks.list".into(),
+            },
+            other => GatewayError::Unreachable(other.to_string()),
+        })
+    }
+
     fn read_project(&self, project_id: &str) -> GatewayResult<Project> {
         self.projects()?
             .into_iter()
@@ -643,7 +664,16 @@ impl ManagerGateway for PairedGateway {
     }
 
     fn linked_environments(&self) -> GatewayResult<Vec<crate::LinkedEnvironment>> {
-        self.mcp.linked_environments()
+        match self.mcp.linked_environments() {
+            Ok(links) => Ok(links),
+            Err(
+                GatewayError::NotConnected
+                | GatewayError::NotPaired { .. }
+                | GatewayError::Expired
+                | GatewayError::Revoked,
+            ) if matches!(self.session.native, Some(Some(_))) => self.session.linked_environments(),
+            Err(error) => Err(error),
+        }
     }
 
     fn linked_projects(&self, environment_id: &str) -> GatewayResult<Vec<Project>> {

@@ -63,8 +63,8 @@ impl Host for Reader {
         &self.vault
     }
 
-    fn open_vault_roots(&self, cx: &App) -> Vec<PathBuf> {
-        let mut roots = reader_open::open_vault_roots_except(None, cx);
+    fn open_vault_roots(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+        let mut roots = reader_open::open_vault_roots_except(Some(cx.entity_id()), cx);
         if !self.single_file && !roots.contains(&self.vault_root) {
             roots.push(self.vault_root.clone());
         }
@@ -386,6 +386,16 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         t3_picker::enter_t3_project(self, id, window, cx);
+    }
+
+    pub(crate) fn enter_t3_project_thread(
+        &mut self,
+        id: &str,
+        thread_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        t3_picker::enter_t3_project_thread(self, id, thread_id, window, cx);
     }
 
     pub(crate) fn reset_t3_dashboard(&mut self) {

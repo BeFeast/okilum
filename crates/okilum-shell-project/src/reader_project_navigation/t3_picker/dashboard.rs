@@ -1117,7 +1117,7 @@ pub(super) fn t3_thread_row<H: Host>(
         .child(h_flex().flex_none().pt(px(6.)).gap_1().children(pills))
 }
 
-fn open_dashboard_thread<H: Host>(host: &mut H, id: &str, cx: &mut Context<H>) {
+pub(super) fn open_dashboard_thread<H: Host>(host: &mut H, id: &str, cx: &mut Context<H>) {
     let thread = {
         let directory = &host.navigation().t3;
         directory
@@ -1342,8 +1342,10 @@ mod tests {
             vault_folder: None,
             vault_root: None,
             vault_name: None,
+            workspace_root: None,
             repository: None,
             activity: Default::default(),
+            threads: Vec::new(),
             project: Project {
                 folder: PathBuf::new(),
                 name: name.into(),

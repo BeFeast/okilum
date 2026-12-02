@@ -338,7 +338,7 @@ pub trait Host: Sized + 'static {
     fn is_single_file(&self) -> bool;
     fn vault_root(&self) -> &Path;
     fn vault(&self) -> &Arc<Vault>;
-    fn open_vault_roots(&self, cx: &App) -> Vec<PathBuf>;
+    fn open_vault_roots(&self, cx: &Context<Self>) -> Vec<PathBuf>;
     fn open_project_vault(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>);
     fn session_directory(&self) -> Option<&Path>;
     fn project_request(&self) -> u64;
@@ -1077,7 +1077,11 @@ fn new_projects_picker<H: Host>(
         |this: &mut H, _, event: &Selected, window, cx| {
             this.close_project_switcher(window, cx);
             if let Some(id) = &event.1 {
-                t3_picker::enter_t3_project(this, id, window, cx);
+                if let Some(thread_id) = &event.2 {
+                    t3_picker::enter_t3_project_thread(this, id, thread_id, window, cx);
+                } else {
+                    t3_picker::enter_t3_project(this, id, window, cx);
+                }
             }
         },
     )
