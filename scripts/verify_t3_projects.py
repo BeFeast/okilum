@@ -54,7 +54,7 @@ class Fixture:
         self.subscriptions = set()
         self.lock = threading.Lock()
         self.ready = threading.Event()
-        self.offline = False
+        self.offline = spec.get("offline", False)
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -126,7 +126,8 @@ class Fixture:
 
             def do_GET(self):
                 if self.path == "/.well-known/t3/environment":
-                    self.json_response({"environmentId": "fixture", "label": "T3 fixture"})
+                    self.json_response({"environmentId": "fixture", "label": "T3 fixture"},
+                                       503 if fixture.offline else 200)
                     return
                 if self.path == "/api/orchestration/shell":
                     self.json_response(fixture.snapshot)
@@ -254,6 +255,9 @@ class Fixture:
                     subscriber.connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
+
+    def reconnect(self):
+        self.offline = False
 
     def close(self):
         self.disconnect()

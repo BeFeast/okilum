@@ -302,30 +302,6 @@ impl Directory {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{discovery_retry, Directory, Duration, GatewayError, REFRESH_INTERVAL};
-
-    #[test]
-    fn not_connected_publishes_a_first_discovery_error_and_keeps_retrying() {
-        let mut directory = Directory::default();
-        let mut backoff = REFRESH_INTERVAL;
-        for expected_seconds in [4, 8, 16, 32, 60, 60] {
-            assert_eq!(
-                directory.fail_linked_discovery(GatewayError::NotConnected),
-                expected_seconds == 4,
-            );
-            let groups = directory.linked_groups();
-            assert_eq!(groups.len(), 1);
-            assert_eq!(groups[0].identity.label, "Linked environments");
-            assert!(groups[0].error.as_deref().unwrap().contains("Sign in"));
-            let delay;
-            (delay, backoff) = discovery_retry(backoff);
-            assert_eq!(delay, Duration::from_secs(expected_seconds));
-        }
-    }
-}
-
 fn failure_reason(error: GatewayError) -> String {
     match error {
         GatewayError::NotConnected
@@ -480,4 +456,28 @@ async fn refresh_machine<H: Host>(
     };
     let final_snapshot = snapshot(&catalog).await;
     let _ = publish(final_snapshot, BTreeSet::new(), error, &mut cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discovery_retry, Directory, Duration, GatewayError, REFRESH_INTERVAL};
+
+    #[test]
+    fn not_connected_publishes_a_first_discovery_error_and_keeps_retrying() {
+        let mut directory = Directory::default();
+        let mut backoff = REFRESH_INTERVAL;
+        for expected_seconds in [4, 8, 16, 32, 60, 60] {
+            assert_eq!(
+                directory.fail_linked_discovery(GatewayError::NotConnected),
+                expected_seconds == 4,
+            );
+            let groups = directory.linked_groups();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].identity.label, "Linked environments");
+            assert!(groups[0].error.as_deref().unwrap().contains("Sign in"));
+            let delay;
+            (delay, backoff) = discovery_retry(backoff);
+            assert_eq!(delay, Duration::from_secs(expected_seconds));
+        }
+    }
 }

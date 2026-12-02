@@ -1,7 +1,7 @@
 //! Read-only dashboard projection for the selected project folder.
 use crate::note_templates::{open_folder, read_file};
 use crate::now_feed::{LoadOutcome, NowFeed};
-use crate::render::{heading_section, strip_inline_markdown, without_frontmatter};
+use crate::render::{atx_heading, heading_section, strip_inline_markdown, without_frontmatter};
 use crate::vault::note_path;
 use regex::Regex;
 use std::cmp::Reverse;
@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use walkdir::WalkDir;
 
 const RECENT_NOTES: usize = 3;
+const QUESTIONS_PATH: &str = "ops/oleg-questions.md";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources {
@@ -43,16 +44,20 @@ pub struct NoteRow {
 impl Sources {
     pub fn new(root: &Path, folder: &Path) -> Option<Self> {
         let state = folder.strip_prefix(root).ok()?;
-        if state.as_os_str().is_empty()
-            || state
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
+        if state
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
         {
             return None;
         }
-        let log = state.strip_prefix("state").ok().and_then(|context| {
-            (context.components().count() == 2).then(|| Path::new("log").join(context))
-        });
+        let log = if state.as_os_str().is_empty() {
+            Some(PathBuf::from("log"))
+        } else {
+            state.strip_prefix("state").ok().and_then(|context| {
+                matches!(context.components().count(), 1 | 2)
+                    .then(|| Path::new("log").join(context))
+            })
+        };
         Some(Self {
             state: state.to_owned(),
             log,
@@ -63,16 +68,29 @@ impl Sources {
         std::iter::once(self.state.as_path()).chain(self.log.as_deref())
     }
 
+    fn contains_note(&self, path: &Path) -> bool {
+        self.folders().any(|folder| {
+            if folder.as_os_str().is_empty() {
+                path.components().count() == 1
+            } else {
+                path.starts_with(folder)
+            }
+        })
+    }
+
     pub fn changed(&self, changes: &crate::Changes) -> bool {
+        let questions = self.state.join(QUESTIONS_PATH);
         crate::now_feed::snapshot_changed(changes)
             || changes.changed.iter().chain(&changes.removed).any(|path| {
-                self.folders()
-                    .any(|folder| Path::new(path).starts_with(folder))
+                let path = Path::new(path);
+                self.contains_note(path) || path == questions
             })
             || changes.directories.iter().any(|path| {
                 let path = Path::new(path);
-                self.folders()
-                    .any(|folder| path.starts_with(folder) || folder.starts_with(path))
+                self.folders().any(|folder| {
+                    folder.starts_with(path)
+                        || (!folder.as_os_str().is_empty() && path.starts_with(folder))
+                }) || questions.starts_with(path)
             })
     }
 
@@ -83,7 +101,7 @@ impl Sources {
         let goal = read_note(&root, &self.state.join("@index.md"))
             .as_deref()
             .and_then(stage_goal);
-        let question_file = self.state.join("ops/oleg-questions.md");
+        let question_file = self.state.join(QUESTIONS_PATH);
         let questions = read_note(&root, &question_file).and_then(|source| {
             let items = open_questions(&source);
             (!items.is_empty()).then(|| Questions {
@@ -112,10 +130,7 @@ impl Sources {
         let reviews = match NowFeed::load(&root) {
             LoadOutcome::Ready(feed) => feed
                 .ready_to_review()
-                .filter(|item| {
-                    self.folders()
-                        .any(|folder| Path::new(&item.source_path).starts_with(folder))
-                })
+                .filter(|item| self.contains_note(Path::new(&item.source_path)))
                 .map(|item| NoteRow {
                     path: item.source_path.clone(),
                     title: item.title.clone(),
@@ -137,14 +152,18 @@ impl Sources {
     fn recent_notes(&self, root: &Path) -> Vec<NoteRow> {
         let mut notes: Vec<_> = self
             .folders()
-            .filter_map(|folder| local_dir(root, folder))
-            .flat_map(|folder| {
-                WalkDir::new(folder)
-                    .follow_root_links(false)
-                    .into_iter()
-                    .filter_entry(|entry| {
-                        entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-                    })
+            .filter_map(|folder| {
+                let mut walk = WalkDir::new(local_dir(root, folder)?).follow_root_links(false);
+                // At the vault root, include its own notes and walk log separately.
+                if folder.as_os_str().is_empty() {
+                    walk = walk.max_depth(1);
+                }
+                Some(walk)
+            })
+            .flat_map(|walk| {
+                walk.into_iter().filter_entry(|entry| {
+                    entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                })
             })
             .filter_map(|entry| {
                 let entry = entry.ok()?;
@@ -238,12 +257,18 @@ fn stage_goal(source: &str) -> Option<String> {
         }
     }
     let mut intro = None;
-    for line in prose_lines(body).filter_map(prose_text) {
-        if let Some(goal) = GOAL.captures(&line) {
-            return Some(first_sentence(goal[1].trim()).to_owned());
+    let mut in_intro = true;
+    for line in prose_lines(body) {
+        if atx_heading(line).is_some_and(|(level, _)| level == 2) {
+            in_intro = false;
         }
-        if intro.is_none() {
-            intro = Some(first_sentence(&line).to_owned());
+        if let Some(text) = prose_text(line) {
+            if let Some(goal) = GOAL.captures(&text) {
+                return Some(first_sentence(goal[1].trim()).to_owned());
+            }
+            if in_intro && intro.is_none() {
+                intro = Some(first_sentence(&text).to_owned());
+            }
         }
     }
     intro

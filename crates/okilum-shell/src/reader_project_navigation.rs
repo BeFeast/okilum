@@ -615,6 +615,8 @@ impl Reader {
                 &self.panels,
                 &self.panel_widths,
             ));
+            // The Manager composer is about to lose its place in the focus tree.
+            self.focus_handle.focus(window, cx);
         }
         self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         self.close_project(window, cx);

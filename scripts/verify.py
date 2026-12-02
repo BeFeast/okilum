@@ -856,6 +856,9 @@ def run(args, scenario, output, result):
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
+                            if step.get('t3_reconnect'):
+                                require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
+                                t3.reconnect()
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -868,6 +871,9 @@ def run(args, scenario, output, result):
                                 word = matches[0]
                                 rig.click((word['left'] + word['right']) // 2,
                                           (word['top'] + word['bottom']) // 2)
+                            if 'scroll' in step:
+                                # [x, y, dy]: wheel over a fixed pixel, dy > 0 scrolls down.
+                                rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
