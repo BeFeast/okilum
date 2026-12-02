@@ -194,8 +194,8 @@ machines using a shared folder. Inspect the individual hidden directory and
 delete it only if you recognize it as staging from the interrupted run. A
 completed `<name> (images)` folder is the published result. Run extraction
 again if you need the complete set. The app leaves existing hidden directories
-alone: a name, age, or local PID cannot establish who owns a directory or
-whether a job on another machine is still using it.
+alone because a name, age, or local PID cannot establish who owns a directory
+or whether a job on another machine is still using it.
 
 `copy_image(&ExtractedImage)` decodes the image to RGBA
 (`clipboard_image`, unit-tested without a clipboard). It puts the image on
