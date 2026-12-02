@@ -195,6 +195,12 @@ impl Feed {
             MessageKind::Compact { label, collapsible } => (label.clone(), *collapsible),
             MessageKind::Chat => return div().into_any_element(),
         };
+        // The read-only thread view (dashboard) drops status-only notices
+        // with nothing to read («Subagent · completed», «Checkpoint in T3»);
+        // the Manager panel keeps them.
+        if self.parent.upgrade().is_none() && !collapsible && message.text.trim().is_empty() {
+            return div().into_any_element();
+        }
         let expanded = !collapsible || self.expanded.contains(&position);
         let feed = cx.weak_entity();
         let kind = if reasoning { "reasoning" } else { "tool" };
