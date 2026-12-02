@@ -1,0 +1,43 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Plain.pdf, Locked.pdf]
+generate:
+  - {path: Plain.pdf, kind: pdf, variant: plain}
+  - {path: Locked.pdf, kind: pdf, variant: a}
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: initial-shell
+    text_order:
+      - Plain.pdf
+      - Locked.pdf
+      - Output
+  - id: select-page-2
+    click: [120, 580]
+    wait: 0.8
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 2
+  - id: run-extract-images
+    click: [1196, 294]
+    wait: 0.8
+    region: [1026, 44, 340, 720]
+    text: 0 images found
+  - id: open-locked-pdf
+    click_word: Locked.pdf
+    click_region: [0, 44, 240, 210]
+    wait: 0.6
+    region: [250, 50, 770, 710]
+    text: password-protected
+  - id: wrong-password
+    type: wrong
+    keys_after_type: [Return]
+    wait: 0.6
+    region: [250, 50, 770, 710]
+    text: Incorrect password
+  - id: unlock-locked-pdf
+    type: user123
+    keys_after_type: [Return]
+    wait: 0.8
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1

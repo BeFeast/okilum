@@ -6432,6 +6432,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "okilum-pdf-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "gpui-pre-platform",
+ "image",
+ "okilum-gpui",
+ "okilum-pdf",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "okilum-safe-write"
 version = "0.1.0"
 dependencies = [
