@@ -19,7 +19,7 @@ anyhow.workspace = true
 # Okilum's clipboard crate, already locked by okilum-shell-platform; `image-data`
 # adds image copy (#3376).
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 libloading = "0.8"
 lopdf = { version = "=0.47.0", default-features = false }
 okilum-safe-write = { path = "../okilum-safe-write" }

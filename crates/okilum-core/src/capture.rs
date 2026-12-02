@@ -1376,17 +1376,22 @@ fn read_destination_guarded(
             &root.join(relative.parent().context("Missing capture folder")?),
         )?;
         use std::io::Read;
-        let mut file =
-            match folder.open_file(relative.file_name().context("Missing capture filename")?) {
-                Ok(file) => file,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    return Ok(None)
-                }
-                Err(e) => return Err(e),
-            };
+        let name = relative.file_name().context("Missing capture filename")?;
+        let opened = if flush {
+            folder.open_file_for_flush(name)
+        } else {
+            folder.open_file(name)
+        };
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(e),
+        };
         let mut bytes = Vec::new();
         (&mut file)
             .take(max.saturating_add(1) as u64)

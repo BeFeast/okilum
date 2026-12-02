@@ -183,7 +183,7 @@ impl State {
             if !path.is_empty()
                 && known
                     .get(&path)
-                    .is_none_or(|kind| *kind == EntryKind::Attachment)
+                    .is_none_or(|kind| *kind != EntryKind::Directory)
             {
                 match std::fs::symlink_metadata(&absolute) {
                     Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
@@ -1107,7 +1107,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vault");
         std::fs::create_dir(&root).unwrap();
-        let path = root.join("Pending.md");
+        let canonical = root.canonicalize().unwrap();
+        let path = canonical.join("Pending.md");
         std::fs::write(&path, "# Materialized").unwrap();
         // Simulate a metadata-admitted note becoming dataless immediately before
         // the guarded source read. No bytes are opened or downloaded yet.
@@ -1156,7 +1157,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vault");
         std::fs::create_dir(&root).unwrap();
-        let stub = root.join(".Pending.md.icloud");
+        let canonical = root.canonicalize().unwrap();
+        let stub = canonical.join(".Pending.md.icloud");
         std::fs::write(&stub, "synthetic unavailable source").unwrap();
         let (vault, snapshot, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         assert!(vault.unreadable.is_empty());
@@ -1168,7 +1170,7 @@ mod tests {
         save_provisional(&snapshot, &vault, &cache, None).unwrap();
         let mut state = State::new(vault, snapshot);
         std::fs::remove_file(stub).unwrap();
-        let logical = root.join("Pending.md");
+        let logical = canonical.join("Pending.md");
         std::fs::write(&logical, "# Materialized from legacy stub").unwrap();
         let mut reads = Vec::new();
         let changes = crate::Changes {
@@ -1438,7 +1440,10 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("Case-only"));
-        std::fs::create_dir(state.vault.root.join("DIR")).unwrap();
+        let before_rename = state.vault.root.join("dir");
+        let intermediate = state.vault.root.join("dir-staging");
+        std::fs::rename(before_rename, &intermediate).unwrap();
+        std::fs::rename(intermediate, state.vault.root.join("DIR")).unwrap();
         let error = state
             .apply_with_reader(
                 &crate::Changes {

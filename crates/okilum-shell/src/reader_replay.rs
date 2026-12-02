@@ -123,13 +123,14 @@ mod tests {
         );
         std::fs::write(root.join("Folder/Added.md"), "new inventory entry").unwrap();
         let mut reads = Vec::new();
+        let canonical = root.canonicalize().unwrap();
         let (vault, current, stats) = warm::reconcile_with_reader(
             &root,
             Some(&previous),
             false,
             &mut |_, _| Ok(()),
             &mut |path| {
-                reads.push(path.strip_prefix(&root).unwrap().to_path_buf());
+                reads.push(path.strip_prefix(&canonical).unwrap().to_path_buf());
                 std::fs::read(path)
             },
         )

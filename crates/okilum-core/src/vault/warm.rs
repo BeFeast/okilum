@@ -313,7 +313,7 @@ struct PrimarySnapshot {
 /// independent of reconcile publication, which may finish after a newer open.
 pub fn remember_primary(base: &Path, root: &Path, path: &str) -> Result<()> {
     ensure!(relative(path), "Invalid cached primary path");
-    let root = root.canonicalize()?;
+    let root = super::canonical_root(root)?;
     let file_path = root.join(path);
     ensure!(
         file_path.canonicalize()?.starts_with(&root),
@@ -548,7 +548,7 @@ impl StartupSnapshot {
         );
         let mut snapshot: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            snapshot.schema == SCHEMA && snapshot.root == root.canonicalize()?,
+            snapshot.schema == SCHEMA && snapshot.root == super::canonical_root(root)?,
             "Reader startup cache schema/root mismatch"
         );
         let delta = incremental::Delta::load(base, &snapshot.root, snapshot.source_id.as_deref())?;
@@ -776,7 +776,7 @@ impl Snapshot {
             "Reader source bank schema mismatch"
         );
         ensure!(
-            snapshot.root == root.canonicalize()?,
+            snapshot.root == super::canonical_root(root)?,
             "Reader source bank root mismatch"
         );
         if let Some(delta) = incremental::Delta::load(base, &snapshot.root, Some(&snapshot.id))? {
@@ -951,6 +951,7 @@ pub fn reconcile(
 }
 
 /// Reconcile with a caller-owned source reader, retaining per-entry I/O failures.
+/// Source paths are rooted at the canonical vault directory.
 pub fn reconcile_with_reader(
     root: &Path,
     previous: Option<&Snapshot>,
@@ -971,7 +972,7 @@ pub fn reconcile_with_reader(
         checkpoint("Checking notes", count)?;
         bank.insert(
             &note.path,
-            check_source(root, &note.path, previous, force_read, read),
+            check_source(&canonical, &note.path, previous, force_read, read),
         );
     }
     vault.unreadable.extend(bank.unreadable);
@@ -1066,6 +1067,7 @@ fn reconcile_parallel_prioritized_with_reader(
     let mut bank = CheckedSources::default();
     std::thread::scope(|scope| -> Result<()> {
         let (send, receive) = mpsc::sync_channel(SOURCE_READ_WORKERS * 2);
+        let root = &canonical;
         for _ in 0..SOURCE_READ_WORKERS.min(notes.len()) {
             let send = send.clone();
             let next = &next;
@@ -1128,11 +1130,11 @@ fn begin_reconcile<'a>(
     previous: Option<&'a Snapshot>,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(PathBuf, Option<&'a Snapshot>, Vault)> {
-    let canonical = root
-        .canonicalize()
+    // Use one identity for scan paths, source diagnostics, and cache validation.
+    let canonical = super::canonical_root(root)
         .with_context(|| format!("Resolve vault directory {}", display_path(root)))?;
     let previous = previous.filter(|p| p.root == canonical && p.schema == SCHEMA);
-    let vault = Vault::scan_metadata_with(root, checkpoint)?;
+    let vault = Vault::scan_metadata_with(&canonical, checkpoint)?;
     Ok((canonical, previous, vault))
 }
 
@@ -1394,7 +1396,7 @@ pub fn save_provisional(
     primary: Option<&str>,
 ) -> Result<()> {
     ensure!(
-        vault.inventory_scanned && vault.root.canonicalize()? == snapshot.root,
+        vault.inventory_scanned && super::canonical_root(&vault.root)? == snapshot.root,
         "Cannot cache unfinished/foreign inventory"
     );
     if !snapshot.is_persisted_in(base) {
@@ -1535,6 +1537,7 @@ mod tests {
         let root = temp.path().join("vault");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("local.md"), "local positive control").unwrap();
+        let root = root.canonicalize().unwrap();
         let stub = root.join(".Later.md.icloud");
         std::fs::write(&stub, "synthetic unavailable source").unwrap();
         let mut reads = Vec::new();
@@ -2342,7 +2345,8 @@ mod tests {
         );
         let absolute = warm.root.join("local.md");
         assert_eq!(
-            crate::document_links::resolve(&absolute.to_string_lossy(), false, &warm, "last.md")
+            crate::document_links::IndexedResolver::new(&warm)
+                .resolve(&absolute.to_string_lossy(), false, "last.md")
                 .candidates,
             vec!["local.md"]
         );
@@ -2439,7 +2443,10 @@ mod tests {
         assert_eq!(provisional.notes.len(), 3);
         assert!(provisional.inventory_scanned);
         assert!(!provisional.inventory_complete);
-        assert_eq!(provisional.unreadable[0].path, root.join("Denied.md"));
+        assert_eq!(
+            provisional.unreadable[0].path,
+            root.canonicalize().unwrap().join("Denied.md")
+        );
         assert_eq!(provisional.backlinks("Other.md").len(), 1);
         assert!(StartupSnapshot::load(&cache, temp.path()).is_err());
         // Missing bytes without an explicit unreadable record are corruption.
@@ -3261,7 +3268,7 @@ mod tests {
         let (send, receive) = std::sync::mpsc::channel();
         let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let read_gate = gate.clone();
-        let work_root = root.clone();
+        let work_root = root.canonicalize().unwrap();
         let (ready, started) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut ready = Some(ready);

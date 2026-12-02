@@ -22,7 +22,8 @@ pub use forms::{forms, FieldKind, FORM_FIELDS};
 pub use images::{images, IMAGE_FIXTURE};
 #[cfg(any(test, feature = "fixture-matrix"))]
 pub use readers::{
-    assert_readable_everywhere, hayro_render, readable_everywhere, Readback, RgbaBitmap,
+    assert_readable_everywhere, hayro_render, readable_everywhere,
+    readable_everywhere_with_blank_pages, Readback, RgbaBitmap,
 };
 #[cfg(any(test, feature = "fixture-matrix"))]
 pub use structure::{signed, structure, STRUCTURE_PAGES};
