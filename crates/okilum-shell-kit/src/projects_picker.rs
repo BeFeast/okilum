@@ -310,7 +310,7 @@ impl ProjectsPicker {
     pub fn update_discovery(&mut self, discovery: Discovery, cx: &mut Context<Self>) {
         self.model.refresh(discovery);
         self.loading = false;
-        self.rebuild(cx);
+        self.refresh(cx);
     }
     pub fn update_t3(
         &mut self,
@@ -323,7 +323,7 @@ impl ProjectsPicker {
     ) {
         self.model.refresh_t3(entries, recent, linked, error);
         self.loading = loading;
-        self.rebuild(cx);
+        self.refresh(cx);
     }
 
     pub fn set_active_t3(&mut self, active: Option<String>, cx: &mut Context<Self>) {
@@ -367,10 +367,23 @@ impl ProjectsPicker {
     pub fn record_opened(&mut self, folder: &Path, cx: &mut Context<Self>) {
         if self.model.record_opened(folder) {
             cx.emit(RecentsChanged(self.model.recent().to_vec()));
-            self.rebuild(cx);
+            self.refresh(cx);
         }
     }
+    /// After the user changed what the list shows (search, order, filter):
+    /// bring the selected row into view.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_items();
+        self.scroll_to_selection();
+        cx.notify();
+    }
+    /// After the data changed underneath (T3 updates, discovery, recents):
+    /// keep the user's scroll offset; only their own moves scroll (#3447).
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_items();
+        cx.notify();
+    }
+    fn rebuild_items(&mut self) {
         self.items.clear();
         for mut group in self.model.groups() {
             let rows = std::mem::take(&mut group.rows);
@@ -404,8 +417,6 @@ impl ProjectsPicker {
                 .or_else(|| keys.into_iter().next())
                 .cloned();
         }
-        self.scroll_to_selection();
-        cx.notify();
     }
     fn scroll_to_selection(&self) {
         if let Some(index) = self.items.iter().position(
