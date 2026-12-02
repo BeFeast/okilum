@@ -529,6 +529,11 @@ mod tests {
             baseline,
             "listener fds survived {CYCLES} fixture teardowns"
         );
-        println!("Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}");
+        // The parent process reads this line; shipped sources avoid the panicking print macros.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stdout(),
+            "Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}"
+        );
     }
 }
