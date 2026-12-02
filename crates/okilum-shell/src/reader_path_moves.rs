@@ -45,6 +45,7 @@ impl Reader {
     }
 
     pub(super) fn apply_startup_moves(&mut self, plan: &Plan, cx: &mut Context<Self>) {
+        self.recent_switcher.remap(&self.vault_root, plan);
         self.load_sidebar_state();
         let imported = plan
             .import
@@ -114,6 +115,7 @@ impl Reader {
         for path in &mut self.quick_open.recent {
             plan.remap(path);
         }
+        self.recent_switcher.remap(&self.vault_root, plan);
         let root = self.vault_root.clone();
         let active = self.pane.id();
         let mut followed = false;

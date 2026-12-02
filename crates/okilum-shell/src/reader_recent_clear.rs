@@ -18,6 +18,7 @@ struct Cleared {
     recent: Vec<(String, u64)>,
     archive: Vec<(String, u64)>,
     switcher: Vec<String>,
+    documents: Vec<reader_recent::RecentDocument>,
 }
 
 /// The palette's «Clear recent notes» command is offered for these typed
@@ -35,6 +36,7 @@ impl Reader {
     pub(super) fn has_recents(&self) -> bool {
         !self.sidebar.recent.is_empty()
             || !self.quick_open.recent.is_empty()
+            || self.recent_switcher.has_history(&self.vault_root)
             || self
                 .sidebar
                 .archive_shortcuts
@@ -58,6 +60,7 @@ impl Reader {
                 .map(|archive| std::mem::take(&mut archive.recent))
                 .unwrap_or_default(),
             switcher: std::mem::take(&mut self.quick_open.recent),
+            documents: self.recent_switcher.clear_history(&self.vault_root),
         };
         self.save_sidebar(cx);
         cx.notify();
@@ -134,6 +137,7 @@ impl Reader {
         let excess = switcher.len().saturating_sub(SWITCHER_KEPT);
         switcher.drain(..excess);
         self.quick_open.recent = switcher;
+        self.recent_switcher.restore_history(cleared.documents);
         self.save_sidebar(cx);
         cx.notify();
     }

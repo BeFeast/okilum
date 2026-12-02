@@ -345,17 +345,26 @@ fn fallback_label(folder: &Path, number: Option<u64>) -> String {
     }
 }
 
-/// The label of a draft: its first non-empty line without heading marks.
-pub(super) fn label(text: &str) -> Option<String> {
-    let line = text
-        .lines()
+/// The first non-empty line of a draft, without heading marks.
+pub(super) fn first_text_line(text: &str) -> Option<&str> {
+    text.lines()
         .map(|line| line.trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())?;
+        .find(|line| !line.is_empty())
+}
+
+pub(super) fn label(text: &str) -> Option<String> {
+    let line = first_text_line(text)?;
     let mut label: String = line.chars().take(60).collect();
     if line.chars().count() > 60 {
         label.push('…');
     }
     Some(label)
+}
+
+/// A window can switch back to an empty draft as long as it still exists.
+pub(super) fn switchable(session: &Path, folder: &Path, cx: &App) -> bool {
+    let file = folder.join(FILE);
+    !discard::pending(&file, cx) && file.is_file() && !retired(session, folder)
 }
 
 /// A file name for Save: the label without characters no system accepts.

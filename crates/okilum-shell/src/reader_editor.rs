@@ -2666,6 +2666,7 @@ impl Reader {
         if !self.save_source_for_navigation(cx) {
             return false;
         }
+        self.refresh_recent_draft_label(cx);
         self.remember_source_mode();
         self.pane.editing = None;
         self.resume_code_presentation(cx);

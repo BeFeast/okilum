@@ -211,6 +211,16 @@ The Mac Copy node binding intentionally follows parent manager default 17
 (Ctrl+Shift+C), overriding #2810 Original item 14's Shift+Cmd+C wording. The
 platform acceptance uses this recorded default and the live keymap.
 
+## Recent document switcher (#3460)
+
+Tap Ctrl+Tab to return to the previous Markdown note or draft in this
+window. The same shortcut uses Control on macOS. Keep holding Control to see
+documents in most-recently-used order, with note titles and folders and the
+first text line of each draft (its Untitled name while empty). Press Tab to
+move toward older documents or Shift+Tab to move toward newer ones. Release
+Control to open the highlighted document, or press Escape to cancel. The
+editor keeps plain Tab and Shift+Tab for indentation.
+
 ## Sidebar and split view (#773)
 
 Oleg, 2026-11-17: the Notes sidebar toggles with ⇧⌘\\ (Ctrl+Shift+\\ on

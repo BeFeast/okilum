@@ -5,12 +5,43 @@ pub(super) mod gallery;
 mod thumb_code;
 mod thumb_markdown;
 
+const MRU_LIMIT: usize = 100;
+const HOLD_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+pub(super) struct RecentDocument {
+    root: PathBuf,
+    path: String,
+    title: String,
+    draft_name: Option<String>,
+    single_file: bool,
+}
+
+impl RecentDocument {
+    fn same_file(&self, other: &Self) -> bool {
+        self.root == other.root && self.path == other.path
+    }
+
+    fn location(&self, active_root: &Path) -> String {
+        let folder = Path::new(&self.path).parent().unwrap_or(Path::new(""));
+        if self.single_file || self.root != active_root {
+            return self.root.join(folder).display().to_string();
+        }
+        if folder.as_os_str().is_empty() {
+            return vault_name::folder_name(&self.root);
+        }
+        folder.display().to_string()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Switcher {
-    paths: Vec<String>,
+    history: Vec<RecentDocument>,
+    candidates: Vec<RecentDocument>,
     selected: usize,
-    root: PathBuf,
     scroll: ScrollHandle,
+    visible: bool,
+    show_task: Option<Task<()>>,
     release_generation: u64,
     gallery_open: bool,
     gallery: Option<GallerySession>,
@@ -24,31 +55,68 @@ pub(super) struct Switcher {
     external_generation: u64,
 }
 impl Switcher {
-    fn begin(
-        &mut self,
-        current: &str,
-        recent: &[String],
-        available: &[okilum_core::vault::Note],
-        root: &Path,
-    ) {
-        self.cancel();
-        let mut paths = vec![];
-        for path in std::iter::once(current).chain(recent.iter().rev().map(String::as_str)) {
-            if path.to_lowercase().ends_with(".md")
-                && !okilum_core::excalidraw::is_drawing(path)
-                && available.iter().any(|note| note.path == path)
-                && !paths.iter().any(|existing| existing == path)
-            {
-                paths.push(path.to_string());
+    fn remember(&mut self, document: RecentDocument) {
+        self.history.retain(|entry| !entry.same_file(&document));
+        self.history.insert(0, document);
+        self.history.truncate(MRU_LIMIT);
+    }
+
+    pub(super) fn has_history(&self, root: &Path) -> bool {
+        self.history.iter().any(|entry| entry.root == root)
+    }
+
+    pub(super) fn clear_history(&mut self, root: &Path) -> Vec<RecentDocument> {
+        let (removed, kept) = std::mem::take(&mut self.history)
+            .into_iter()
+            .partition(|entry| entry.root == root);
+        self.history = kept;
+        removed
+    }
+
+    pub(super) fn restore_history(&mut self, mut cleared: Vec<RecentDocument>) {
+        cleared.retain(|entry| !self.history.iter().any(|newer| newer.same_file(entry)));
+        self.history.extend(cleared);
+        self.history.truncate(MRU_LIMIT);
+    }
+
+    pub(super) fn remap(&mut self, root: &Path, plan: &reader_path_moves::Plan) {
+        for entry in self.history.iter_mut().filter(|entry| entry.root == root) {
+            if let Some(target) = plan.target(&entry.path) {
+                entry.path = target.to_owned();
+                entry.title = Vault::title_of(&entry.path);
             }
         }
-        self.paths = paths;
-        self.selected = 0;
-        self.root = root.to_path_buf();
     }
+
+    fn begin(
+        &mut self,
+        candidates: Vec<RecentDocument>,
+        current: Option<(&Path, &str)>,
+        delta: isize,
+    ) {
+        self.cancel();
+        self.candidates = candidates;
+        self.selected = current
+            .and_then(|(root, path)| {
+                self.candidates
+                    .iter()
+                    .position(|entry| entry.root == root && entry.path == path)
+            })
+            .unwrap_or(if delta > 0 {
+                self.candidates.len() - 1
+            } else {
+                0
+            });
+    }
+
     pub fn open(&self) -> bool {
-        self.gallery_open || self.paths.len() > 1
+        self.gallery_open || !self.candidates.is_empty()
     }
+
+    pub(super) fn visible(&self) -> bool {
+        self.gallery_open || self.visible
+    }
+
     #[cfg(test)]
     pub(super) fn gallery_selection(&self, cx: &App) -> Option<String> {
         self.gallery
@@ -72,21 +140,25 @@ impl Switcher {
 
     fn step(&mut self, delta: isize) {
         self.invalidate_release();
-        if self.paths.len() > 1 && !self.gallery_open {
-            self.selected =
-                (self.selected as isize + delta).rem_euclid(self.paths.len() as isize) as usize;
+        if !self.candidates.is_empty() && !self.gallery_open {
+            self.selected = (self.selected as isize + delta)
+                .rem_euclid(self.candidates.len() as isize) as usize;
             self.scroll.scroll_to_item(self.selected);
         }
     }
-    fn take(&mut self) -> Option<(PathBuf, String)> {
-        let result = (self.paths.len() > 1 && !self.gallery_open)
-            .then(|| (self.root.clone(), self.paths[self.selected].clone()));
-        self.paths.clear();
+    fn take(&mut self) -> Option<RecentDocument> {
+        if self.gallery_open {
+            return None;
+        }
+        let result = self.candidates.get(self.selected).cloned();
+        self.cancel();
         result
     }
     pub fn cancel(&mut self) {
         self.invalidate_release();
-        self.paths.clear();
+        self.candidates.clear();
+        self.visible = false;
+        self.show_task = None;
         self.gallery_open = false;
     }
     pub fn invalidate_release(&mut self) {
@@ -865,20 +937,115 @@ impl Reader {
         )
     }
 
-    pub(super) fn cycle_recent(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn recent_document(&self, cx: &App) -> Option<RecentDocument> {
+        let path = &self.pane.current_rel;
+        if self.pane.built_in_document
+            || !path.to_ascii_lowercase().ends_with(".md")
+            || okilum_core::excalidraw::is_drawing(path)
+        {
+            return None;
+        }
+        let draft_name = self
+            .current_draft()
+            .as_deref()
+            .map(reader_untitled::default_label);
+        let title = if let Some(name) = &draft_name {
+            self.source_text(cx)
+                .as_deref()
+                .or(self.pane.note_canonical_source.as_deref())
+                .and_then(reader_untitled::first_text_line)
+                .map_or_else(|| name.clone(), str::to_owned)
+        } else {
+            self.note_label(path)
+        };
+        Some(RecentDocument {
+            root: self.vault_root.clone(),
+            path: path.clone(),
+            title,
+            draft_name,
+            single_file: self.single_file,
+        })
+    }
+
+    pub(super) fn remember_recent_document(&mut self, cx: &App) {
+        if let Some(document) = self.recent_document(cx) {
+            self.recent_switcher.remember(document);
+        }
+    }
+
+    pub(super) fn refresh_recent_draft_label(&mut self, cx: &App) {
+        if !self.single_file || self.pane.current_rel != reader_untitled::FILE {
+            return;
+        }
+        if let Some(document) = self
+            .recent_document(cx)
+            .filter(|entry| entry.draft_name.is_some())
+        {
+            if let Some(entry) = self
+                .recent_switcher
+                .history
+                .iter_mut()
+                .find(|entry| entry.same_file(&document))
+            {
+                *entry = document;
+            }
+        }
+    }
+
+    pub(super) fn cycle_recent(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.quick_open.open || self.shortcut_sheet.open || self.recent_switcher.gallery_open {
             return;
         }
         if !self.recent_switcher.open() {
-            let Some(inventory) = &self.quick_open.inventory else {
+            self.refresh_recent_draft_label(cx);
+            let current = (self.pane.file_preview.is_none() && self.document_ready())
+                .then_some((self.vault_root.as_path(), self.pane.current_rel.as_str()));
+            let candidates: Vec<_> = self
+                .recent_switcher
+                .history
+                .iter()
+                .filter(|entry| {
+                    if self.split.is_some()
+                        && (entry.root != self.vault_root || entry.single_file != self.single_file)
+                    {
+                        return false;
+                    }
+                    if entry.draft_name.is_some() {
+                        return self.session_directory.as_deref().is_some_and(|session| {
+                            reader_untitled::switchable(session, &entry.root, cx)
+                        });
+                    }
+                    entry.root != self.vault_root
+                        || entry.single_file
+                        || self.quick_open.inventory.as_ref().is_none_or(|inventory| {
+                            inventory.iter().any(|note| note.path == entry.path)
+                        })
+                })
+                .cloned()
+                .collect();
+            if candidates.is_empty()
+                || (candidates.len() == 1
+                    && current.is_some_and(|(root, path)| {
+                        candidates[0].root == root && candidates[0].path == path
+                    }))
+            {
                 return;
-            };
-            self.recent_switcher.begin(
-                &self.pane.current_rel,
-                &self.quick_open.recent,
-                inventory,
-                &self.vault_root,
-            );
+            }
+            self.recent_switcher.begin(candidates, current, delta);
+            self.recent_switcher.show_task = Some(cx.spawn_in(window, async move |reader, cx| {
+                cx.background_executor().timer(HOLD_DELAY).await;
+                let _ = reader.update_in_own_window(cx, |reader, window, cx| {
+                    if window.modifiers().control && window.is_window_active() {
+                        reader.recent_switcher.visible = true;
+                        cx.notify();
+                    }
+                });
+            }));
         }
         self.recent_switcher.step(delta);
         cx.notify();
@@ -889,6 +1056,7 @@ impl Reader {
         if !self.recent_switcher.open() || self.recent_switcher.gallery_open {
             return;
         }
+        self.recent_switcher.show_task = None;
         self.recent_switcher.invalidate_release();
         let generation = self.recent_switcher.release_generation;
         let navigation = self.pane.navigation.generation;
@@ -923,11 +1091,45 @@ impl Reader {
             cx.notify();
             return;
         }
-        let Some((root, path)) = self.recent_switcher.take() else {
+        let Some(entry) = self.recent_switcher.take() else {
             return;
         };
-        if root == self.vault_root && path != self.pane.current_rel {
-            self.open_note(&path, None, window, cx);
+        if entry.root == self.vault_root && entry.single_file == self.single_file {
+            if entry.path != self.pane.current_rel || self.pane.file_preview.is_some() {
+                let other = self
+                    .split
+                    .as_ref()
+                    .map(|split| &split.other)
+                    .filter(|pane| pane.current_rel == entry.path && pane.file_preview.is_none());
+                if let Some(pane) = other {
+                    self.focus_pane(pane.id(), window, cx);
+                } else {
+                    self.open_note(&entry.path, None, window, cx);
+                }
+            }
+        } else if self.split.is_none()
+            && (entry.draft_name.is_none()
+                || self
+                    .session_directory
+                    .as_deref()
+                    .is_some_and(|session| reader_untitled::switchable(session, &entry.root, cx)))
+        {
+            let epoch = self.incremental_epoch;
+            self.start_loading(
+                Opts {
+                    vault: Some(entry.root),
+                    note: Some(entry.path),
+                    single_file: entry.single_file,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            if self.incremental_epoch != epoch {
+                // The previous editor owned keyboard focus. Keep the Reader
+                // key context live as the old surface leaves the window.
+                self.focus_handle.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -952,7 +1154,7 @@ impl Reader {
                 v_flex()
                     .id("recent-switcher")
                     .debug_selector(|| "recent-switcher".into())
-                    .w(px(420.))
+                    .w(px(560.))
                     .max_w_full()
                     .max_h(px(360.))
                     .p_2()
@@ -974,47 +1176,41 @@ impl Reader {
                             .max_h(px(280.))
                             .overflow_y_scroll()
                             .track_scroll(&self.recent_switcher.scroll)
-                            .children(self.recent_switcher.paths.iter().enumerate().map(
-                                |(index, path)| {
-                                    let title = self.note_label(path);
-                                    let duplicate = self
-                                        .recent_switcher
-                                        .paths
-                                        .iter()
-                                        .filter(|p| self.note_label(p) == title)
-                                        .count()
-                                        > 1;
+                            .children(self.recent_switcher.candidates.iter().enumerate().map(
+                                |(index, entry)| {
+                                    let location = if let Some(draft_name) = &entry.draft_name {
+                                        self.recent_switcher
+                                            .candidates
+                                            .iter()
+                                            .any(|other| {
+                                                !entry.same_file(other)
+                                                    && entry.title == other.title
+                                            })
+                                            .then(|| draft_name.clone())
+                                    } else {
+                                        Some(entry.location(&self.vault_root))
+                                    };
                                     v_flex()
                                         .id(("recent-switcher-row", index))
-                                        .tooltip({
-                                            let path = path.clone();
-                                            move |window, cx| {
-                                                gpui_component::tooltip::Tooltip::new(path.clone())
-                                                    .build(window, cx)
-                                            }
-                                        })
                                         .px_2()
                                         .py_1()
                                         .rounded(px(6.))
                                         .when(index == self.recent_switcher.selected, |row| {
                                             row.bg(palette.selected)
                                         })
-                                        .child(div().text_sm().truncate().child(title))
-                                        .when(duplicate, |row| {
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .whitespace_normal()
+                                                .child(entry.title.clone()),
+                                        )
+                                        .when_some(location, |row, location| {
                                             row.child(
                                                 div()
                                                     .text_size(px(12.))
                                                     .text_color(palette.text_muted)
-                                                    .truncate()
-                                                    .child(
-                                                        Path::new(path)
-                                                            .parent()
-                                                            .filter(|p| !p.as_os_str().is_empty())
-                                                            .map(|p| {
-                                                                p.to_string_lossy().into_owned()
-                                                            })
-                                                            .unwrap_or_else(|| "Vault".into()),
-                                                    ),
+                                                    .whitespace_normal()
+                                                    .child(location),
                                             )
                                         })
                                 },
@@ -1032,53 +1228,54 @@ mod tests {
     fn notes(paths: &[&str]) -> Vec<okilum_core::vault::Note> {
         paths
             .iter()
-            .map(|p| okilum_core::vault::Note {
-                path: (*p).into(),
-                title: (*p).into(),
+            .map(|path| okilum_core::vault::Note {
+                path: (*path).into(),
+                title: (*path).into(),
             })
             .collect()
     }
+
+    fn document(path: &str) -> RecentDocument {
+        RecentDocument {
+            root: "/vault".into(),
+            path: path.into(),
+            title: Vault::title_of(path),
+            draft_name: None,
+            single_file: false,
+        }
+    }
+
     #[test]
     fn frozen_mru_wraps_both_ways_and_commits_once() {
         let mut s = Switcher::default();
-        s.begin(
-            "C.md",
-            &[
-                "A.md".into(),
-                "B.md".into(),
-                "C.md".into(),
-                "missing.md".into(),
-                "B.md".into(),
-            ],
-            &notes(&["A.md", "B.md", "C.md"]),
-            Path::new("/vault"),
-        );
+        for path in ["B.md", "A.md", "B.md", "C.md"] {
+            s.remember(document(path));
+        }
+        s.begin(s.history.clone(), Some((Path::new("/vault"), "C.md")), 1);
         s.step(1);
-        assert_eq!(s.paths[s.selected], "B.md");
+        assert_eq!(s.candidates[s.selected].path, "B.md");
         s.step(1);
-        assert_eq!(s.paths[s.selected], "A.md");
+        assert_eq!(s.candidates[s.selected].path, "A.md");
         s.step(1);
-        assert_eq!(s.paths[s.selected], "C.md");
+        assert_eq!(s.candidates[s.selected].path, "C.md");
         s.step(-1);
-        assert_eq!(s.take().unwrap().1, "A.md");
+        assert_eq!(s.take().unwrap().path, "A.md");
         assert!(s.take().is_none());
     }
+
     #[test]
-    fn cancellation_and_single_candidate_never_navigate() {
+    fn cancellation_never_navigates() {
         let mut s = Switcher::default();
-        s.begin("A.md", &[], &notes(&["A.md"]), Path::new("/vault"));
-        s.step(1);
-        assert!(s.take().is_none());
         s.begin(
-            "A.md",
-            &["B.md".into()],
-            &notes(&["A.md", "B.md"]),
-            Path::new("/vault"),
+            vec![document("A.md"), document("B.md")],
+            Some((Path::new("/vault"), "A.md")),
+            1,
         );
         s.step(1);
         s.cancel();
         assert!(s.take().is_none());
     }
+
     #[test]
     fn gallery_never_commits_through_mru_control_release() {
         let mut switcher = Switcher {
@@ -1244,8 +1441,14 @@ mod tests {
         let reader = entity.unwrap();
         visual.run_until_parked();
         reader.update_in(visual, |r, window, cx| {
-            r.quick_open.remember("B.md");
-            r.quick_open.remember("A.md");
+            r.open_note("B.md", None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
+            r.open_note("A.md", None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
             r.focus_handle.focus(window, cx);
             window.activate_window();
         });
@@ -1254,7 +1457,7 @@ mod tests {
         for escape in ["ctrl-escape", "ctrl-shift-escape"] {
             visual.simulate_keystrokes("ctrl-tab");
             visual.run_until_parked();
-            assert!(visual.debug_bounds("recent-switcher").is_some());
+            reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
             visual.simulate_keystrokes(escape);
             visual.run_until_parked();
             assert!(visual.debug_bounds("recent-switcher").is_none());
@@ -1262,7 +1465,17 @@ mod tests {
             visual.run_until_parked();
             reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "A.md"));
         }
+        visual.simulate_event(gpui::ModifiersChangedEvent {
+            modifiers: gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
         visual.simulate_keystrokes("ctrl-tab");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("recent-switcher").is_none());
+        visual.executor().advance_clock(HOLD_DELAY);
         visual.run_until_parked();
         assert!(visual.debug_bounds("recent-switcher").is_some());
         reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "A.md"));
@@ -1278,7 +1491,7 @@ mod tests {
         visual.run_until_parked();
         visual.simulate_keystrokes("ctrl-tab");
         visual.run_until_parked();
-        assert!(visual.debug_bounds("recent-switcher").is_some());
+        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
         visual.simulate_keystrokes("ctrl-escape");
         visual.simulate_event(gpui::ModifiersChangedEvent::default());
         visual.run_until_parked();
@@ -1292,7 +1505,7 @@ mod tests {
         // then deliver deactivation. No navigation may happen in between.
         visual.simulate_keystrokes("ctrl-tab");
         visual.run_until_parked();
-        assert!(visual.debug_bounds("recent-switcher").is_some());
+        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
         visual.simulate_event(gpui::ModifiersChangedEvent::default());
         visual.run_until_parked();
         reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, "B.md"));
@@ -1314,7 +1527,7 @@ mod tests {
         visual.run_until_parked();
         visual.simulate_keystrokes("ctrl-tab");
         visual.run_until_parked();
-        assert!(visual.debug_bounds("recent-switcher").is_some());
+        reader.read_with(visual, |r, _| assert!(r.recent_switcher.open()));
         visual.deactivate_window();
         visual.run_until_parked();
         reader.read_with(visual, |r, _| assert!(!r.recent_switcher.open()));

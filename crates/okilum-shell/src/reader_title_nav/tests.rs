@@ -696,15 +696,12 @@ fn recent_gallery_arrows_wrap_without_starting_the_ctrl_tab_switcher(cx: &mut Te
 
     // Closed menu: ⌃Tab is the recent switcher, as before.
     reader.update_in(visual, |view, window, cx| {
-        view.quick_open.remember("a.md");
-        view.quick_open.remember("b.md");
         view.focus_handle.focus(window, cx);
         window.activate_window();
     });
     visual.run_until_parked();
     visual.simulate_keystrokes("ctrl-tab");
     visual.run_until_parked();
-    assert!(visual.debug_bounds("recent-switcher").is_some());
     reader.read_with(visual, |view, _| {
         assert!(view.recent_switcher.open());
         assert_eq!(view.title_nav.menu, None);

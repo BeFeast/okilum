@@ -330,6 +330,7 @@ impl Reader {
         self.discover_source_recovery(cx);
         if !built_in {
             self.note_opened(cx);
+            self.remember_recent_document(cx);
         }
         self.pane.usable_document = true;
         self.record_usable_document(cx);

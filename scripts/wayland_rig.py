@@ -131,6 +131,19 @@ class Rig:
         subprocess.run(['wtype', *args], env=self.env, check=True)
         time.sleep(.2)
 
+    def start_key_sequence(self, sequence, mods):
+        """Keep one virtual keyboard and its modifiers active through pauses."""
+        args = []
+        for mod in mods:
+            args += ['-M', mod]
+        for item in sequence:
+            args += ['-s', str(item)] if isinstance(item, int) else ['-k', item]
+        for mod in reversed(mods):
+            args += ['-m', mod]
+        process = subprocess.Popen(['wtype', *args], env=self.env)
+        self.procs.append(process)
+        return process
+
     def text(self, word):
         for ch in word:
             subprocess.run(['wtype', ch], env=self.env, check=True)

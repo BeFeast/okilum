@@ -831,6 +831,7 @@ def run(args, scenario, output, result):
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
                 result['checks'] = []
+                key_sequence = None
                 for step in scenario['steps']:
                     name = step['id']
                     shot = output / f'{name}.png'
@@ -867,6 +868,14 @@ def run(args, scenario, output, result):
                             if step.get('t3_reconnect'):
                                 require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
                                 t3.reconnect()
+                            if 'key_sequence' in step:
+                                require(key_sequence is None, 'Finish the previous key sequence first')
+                                key_sequence = rig.start_key_sequence(
+                                    step['key_sequence'], step.get('mods', ()))
+                            if step.get('finish_key_sequence'):
+                                require(key_sequence is not None, 'No key sequence to finish')
+                                require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
+                                key_sequence = None
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:

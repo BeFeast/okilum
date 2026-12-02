@@ -613,6 +613,9 @@ impl Reader {
             self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
         }
         self.resume_active_pane(window, cx);
+        if self.document_ready() && self.pane.file_preview.is_none() {
+            self.remember_recent_document(cx);
+        }
         // The deleted-note notice describes the active pane's note.
         self.sync_deleted_notice(window, cx);
         self.record_usable_document(cx);

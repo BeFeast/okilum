@@ -1529,8 +1529,12 @@ impl Reader {
             .on_action(cx.listener(|this, _: &ToggleShortcutSheet, window, cx| {
                 this.toggle_shortcut_sheet(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &RecentOlder, _, cx| this.cycle_recent(1, cx)))
-            .on_action(cx.listener(|this, _: &RecentNewer, _, cx| this.cycle_recent(-1, cx)))
+            .on_action(
+                cx.listener(|this, _: &RecentOlder, window, cx| this.cycle_recent(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RecentNewer, window, cx| this.cycle_recent(-1, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &PaletteNext, _, cx| this.move_quick_open(1, cx)))
             .on_action(cx.listener(|this, _: &PalettePrevious, _, cx| this.move_quick_open(-1, cx)))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_note(None, window, cx)))
@@ -2064,7 +2068,7 @@ impl Reader {
                         .size_full(),
                     ),
             )
-            .when(self.recent_switcher.open(), |view| {
+            .when(self.recent_switcher.visible(), |view| {
                 view.child(self.render_recent(cx))
             })
             .when(self.quick_open.open, |view| {
