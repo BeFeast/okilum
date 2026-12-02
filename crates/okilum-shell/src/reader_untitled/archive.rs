@@ -469,6 +469,7 @@ mod tests {
 
         cx.update(|cx| {
             crate::test_init(cx);
+            cx.set_global(reader_open::Readers::default());
             cx.set_reduce_motion(true);
             let opts = reader_open::resolve_sync(
                 Opts {
@@ -490,8 +491,8 @@ mod tests {
                 .clone()
                 .downcast::<Reader>()
                 .unwrap();
-            let state = reader.read(cx);
-            assert!(state.single_file && state.loading.as_ref().is_some_and(|load| load.active));
+            let load = reader.read(cx).loading.as_ref().unwrap();
+            assert!(load.active && load.opts.single_file);
             assert!(reader_open::readers(cx).is_empty());
             assert!(reader_open::opening_draft_paths(cx).next().is_none());
 
