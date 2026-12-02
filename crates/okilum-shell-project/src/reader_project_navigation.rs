@@ -369,6 +369,7 @@ pub trait Host: Sized + 'static {
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
     fn set_backlinks_panel_open(&mut self, open: bool);
     fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    fn open_t3_settings(&mut self, cx: &mut Context<Self>);
     fn set_link_notice(&mut self, notice: String);
 }
 

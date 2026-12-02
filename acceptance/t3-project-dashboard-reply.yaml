@@ -113,6 +113,7 @@ steps:
   - id: inline-draft
     click_word: Your
     type: Layout approved
+    region: [44, 270, 320, 28]
     text: Layout approved
     t3_commands: 0
   - id: unconfirmed-send
@@ -121,7 +122,8 @@ steps:
     text: Retry same action
     t3_commands: 1
   - id: retry-resumes-worker
-    click: [388, 357]
+    click_word: Retry
+    click_region: [120, 380, 170, 35]
     wait: 1
     text_order: [RUNNING NOW, Approval needed]
     text_absent: decide

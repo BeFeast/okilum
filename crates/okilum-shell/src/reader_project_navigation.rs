@@ -186,6 +186,10 @@ impl Host for Reader {
         }
     }
 
+    fn open_t3_settings(&mut self, cx: &mut Context<Self>) {
+        reader_settings::show_t3(cx);
+    }
+
     fn set_link_notice(&mut self, notice: String) {
         self.link_notice = Some(notice.into());
     }
@@ -374,8 +378,8 @@ impl Reader {
         t3_picker::sync_t3_dashboard_vault(self, changes, cx);
     }
 
-    pub(crate) fn render_t3_dashboard_manager(&self) -> Option<AnyElement> {
-        t3_picker::render_t3_dashboard_manager(self)
+    pub(crate) fn render_t3_dashboard_manager(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        t3_picker::render_t3_dashboard_manager(self, cx)
     }
 
     pub(crate) fn has_t3_dashboard_manager(&self) -> bool {
@@ -564,7 +568,6 @@ impl Reader {
             self.open_project_area(project.folder, window, cx);
         } else {
             self.close_project(window, cx);
-            self.panels.close(reader_layout::Panel::Backlinks);
         }
         cx.notify();
     }

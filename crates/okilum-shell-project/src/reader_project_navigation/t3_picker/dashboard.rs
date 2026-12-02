@@ -104,8 +104,8 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         };
         host.navigation_mut().t3.dashboard.manager = Some(chat);
         host.set_backlinks_panel_open(true);
-    } else if host.navigation_mut().t3.dashboard.manager.take().is_some() {
-        host.set_backlinks_panel_open(false);
+    } else {
+        host.navigation_mut().t3.dashboard.manager = None;
     }
 }
 
@@ -147,13 +147,133 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     }));
 }
 
-pub fn render_t3_dashboard_manager<H: Host>(host: &H) -> Option<AnyElement> {
-    host.navigation()
-        .t3
-        .dashboard
-        .manager
-        .as_ref()
-        .map(|chat| chat.clone().into_any_element())
+pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Option<AnyElement> {
+    let directory = &host.navigation().t3;
+    if let Some(chat) = &directory.dashboard.manager {
+        return Some(chat.clone().into_any_element());
+    }
+    if directory.active_id.is_some() && !directory.uses_local_manager() {
+        return Some(render_t3_dashboard_manager_fallback(host, cx));
+    }
+    None
+}
+
+fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
+    let directory = &host.navigation().t3;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    if directory.loading {
+        return div()
+            .p_4()
+            .text_sm()
+            .text_color(palette.text_muted)
+            .child("Loading manager…")
+            .into_any_element();
+    }
+
+    let entry = directory.active_entry();
+    let mut show_retry = false;
+    let mut show_settings = false;
+    let mut show_open_in_t3 = false;
+
+    let (title, detail) = if let Some(error) = &directory.error {
+        show_retry = true;
+        show_settings = true;
+        let auth_related = error.contains("Sign in")
+            || error.contains("T3 connection")
+            || error.contains("Pair")
+            || error.contains("expired")
+            || error.contains("Expired");
+        let title = if auth_related {
+            "Connect to T3"
+        } else {
+            "T3 manager unavailable"
+        };
+        (title.to_owned(), error.clone())
+    } else if let Some(error) = entry.and_then(|entry| directory.thread_error(entry)) {
+        show_retry = true;
+        show_open_in_t3 = true;
+        ("T3 manager unavailable".to_owned(), error.to_owned())
+    } else if directory.client.is_none() {
+        show_settings = true;
+        show_open_in_t3 = entry.is_some();
+        (
+            "Connect to T3".to_owned(),
+            "Pair Okilum with T3 to load the manager thread.".to_owned(),
+        )
+    } else if let Some(entry) = entry {
+        let threads: Vec<_> = directory.threads_for(entry).collect();
+        show_open_in_t3 = true;
+        match find_named_manager(entry, &threads) {
+            ManagerMatch::Ambiguous => (
+                "Multiple manager threads".to_owned(),
+                format!(
+                    "More than one open manager thread matches {}.",
+                    entry.project.name
+                ),
+            ),
+            ManagerMatch::None | ManagerMatch::Found(_) => (
+                "No manager thread".to_owned(),
+                format!(
+                    "No open T3 manager thread found for {}.",
+                    entry.project.name
+                ),
+            ),
+        }
+    } else {
+        show_retry = true;
+        show_settings = true;
+        (
+            "Manager unavailable".to_owned(),
+            "This project is not currently available in T3.".to_owned(),
+        )
+    };
+
+    v_flex()
+        .id("t3-manager-fallback")
+        .size_full()
+        .p_4()
+        .gap_3()
+        .child(div().text_sm().font_semibold().child(title))
+        .child(div().text_sm().text_color(palette.text_muted).child(detail))
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .when(show_retry, |row| {
+                    row.child(
+                        Button::new("t3-manager-fallback-retry")
+                            .small()
+                            .outline()
+                            .label("Retry")
+                            .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                                retry_t3_picker(this, cx);
+                            })),
+                    )
+                })
+                .when(show_open_in_t3, |row| {
+                    row.child(
+                        Button::new("t3-manager-fallback-open")
+                            .small()
+                            .outline()
+                            .label("Open in T3 ↗")
+                            .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                                open_t3_project_in_desktop(this, cx);
+                            })),
+                    )
+                })
+                .when(show_settings, |row| {
+                    row.child(
+                        Button::new("t3-manager-fallback-settings")
+                            .small()
+                            .ghost()
+                            .label("T3 Settings")
+                            .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                                this.open_t3_settings(cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
 }
 
 pub fn has_t3_dashboard_manager<H: Host>(host: &H) -> bool {
@@ -988,15 +1108,62 @@ fn relative_age(minutes: i64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagerMatch<'a> {
+    Found(&'a Thread),
+    None,
+    Ambiguous,
+}
+
+fn match_unique_thread<'a>(
+    threads: &[&'a Thread],
+    predicate: impl Fn(&Thread) -> bool,
+) -> ManagerMatch<'a> {
+    let mut candidates = threads
+        .iter()
+        .copied()
+        .filter(|thread| !thread.is_settled() && predicate(thread));
+    let Some(first) = candidates.next() else {
+        return ManagerMatch::None;
+    };
+    if candidates.next().is_some() {
+        ManagerMatch::Ambiguous
+    } else {
+        ManagerMatch::Found(first)
+    }
+}
+
+fn find_named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) -> ManagerMatch<'a> {
+    let match_name = |name: &str| {
+        let owner = format!("{name} — Олег");
+        let manager = format!("{name} manager");
+        match_unique_thread(threads, |thread| {
+            thread.title == owner || thread.title.eq_ignore_ascii_case(&manager)
+        })
+    };
+    match match_name(&entry.project.name) {
+        ManagerMatch::None => {}
+        found_or_ambiguous => return found_or_ambiguous,
+    }
+    if let Some((_, leaf)) = entry.project.name.rsplit_once(" · ") {
+        let leaf = leaf.trim();
+        if !leaf.is_empty() {
+            match match_name(leaf) {
+                ManagerMatch::None => {}
+                found_or_ambiguous => return found_or_ambiguous,
+            }
+        }
+    }
+    match_unique_thread(threads, |thread| {
+        thread.title.eq_ignore_ascii_case("manager")
+    })
+}
+
 fn named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) -> Option<&'a str> {
-    let owner = format!("{} — Олег", entry.project.name);
-    let manager = format!("{} manager", entry.project.name);
-    let mut candidates = threads.iter().filter(|thread| {
-        !thread.is_settled()
-            && (thread.title == owner || thread.title.eq_ignore_ascii_case(&manager))
-    });
-    let first = candidates.next()?;
-    candidates.next().is_none().then_some(first.id.as_str())
+    match find_named_manager(entry, threads) {
+        ManagerMatch::Found(thread) => Some(thread.id.as_str()),
+        ManagerMatch::None | ManagerMatch::Ambiguous => None,
+    }
 }
 
 fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'a Thread, bool)> {
@@ -1041,4 +1208,70 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{catalog, find_named_manager, ManagerMatch, PathBuf, Project, T3Entry, Thread};
+
+    fn entry(name: &str) -> T3Entry {
+        T3Entry {
+            id: "p1".into(),
+            peer: None,
+            group: catalog::Group::Brain,
+            vault_folder: None,
+            repository: None,
+            activity: Default::default(),
+            project: Project {
+                folder: PathBuf::new(),
+                name: name.into(),
+                kind: okilum_t3::projects::Kind::Knowledge,
+                environment: None,
+                manager_project: None,
+                manager: okilum_t3::projects::Manager::NotStarted,
+                appearance: Default::default(),
+            },
+        }
+    }
+
+    fn thread(id: &str, title: &str, settled: bool) -> Thread {
+        Thread {
+            id: id.into(),
+            project_id: "p1".into(),
+            title: title.into(),
+            settled,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn find_named_manager_matches_full_leaf_and_bare_manager_uniquely() {
+        let health = entry("Brain · Health");
+        let leaf_owner = thread("t1", "Health — Олег", false);
+        assert_eq!(
+            find_named_manager(&health, &[&leaf_owner]),
+            ManagerMatch::Found(&leaf_owner)
+        );
+
+        let full_manager = thread("t2", "Brain · Health manager", false);
+        assert_eq!(
+            find_named_manager(&health, &[&leaf_owner, &full_manager]),
+            ManagerMatch::Found(&full_manager)
+        );
+
+        let bare = thread("t3", "Manager", false);
+        assert_eq!(
+            find_named_manager(&health, &[&bare]),
+            ManagerMatch::Found(&bare)
+        );
+
+        let settled = thread("t4", "Health — Олег", true);
+        assert_eq!(find_named_manager(&health, &[&settled]), ManagerMatch::None);
+
+        let dup = thread("t5", "Health manager", false);
+        assert_eq!(
+            find_named_manager(&health, &[&leaf_owner, &dup]),
+            ManagerMatch::Ambiguous
+        );
+    }
 }

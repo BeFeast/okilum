@@ -105,6 +105,11 @@ fn restart_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     }
 }
 
+pub(super) fn retry_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    host.navigation_mut().t3.stop();
+    ensure_t3_picker(host, cx);
+}
+
 pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if host.is_single_file()
         || !reader_features::enabled(reader_features::Feature::Agents, cx)
