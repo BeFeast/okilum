@@ -187,30 +187,6 @@ pub(super) fn question_row<H: Host>(
     )
 }
 
-#[cfg(test)]
-mod question_tests {
-    use super::question_parts;
-
-    #[test]
-    fn source_and_issue_move_to_the_meta_line() {
-        assert_eq!(
-            question_parts("[pump] Windows Sync restage (#3317)"),
-            (
-                "Windows Sync restage".into(),
-                vec!["pump".into(), "#3317".into()]
-            )
-        );
-        assert_eq!(
-            question_parts("Plain question"),
-            ("Plain question".into(), vec![])
-        );
-        assert_eq!(
-            question_parts("Keep (#notes) as text"),
-            ("Keep (#notes) as text".into(), vec![])
-        );
-    }
-}
-
 fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx: &mut Context<H>) {
     let directory = &host.navigation().t3;
     let Some(entry) = directory.active_entry() else {
@@ -245,4 +221,28 @@ fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx
     }
     host.navigation_mut().t3.dashboard.question_notice = Some(notice.into());
     cx.notify();
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::question_parts;
+
+    #[test]
+    fn source_and_issue_move_to_the_meta_line() {
+        assert_eq!(
+            question_parts("[pump] Windows Sync restage (#3317)"),
+            (
+                "Windows Sync restage".into(),
+                vec!["pump".into(), "#3317".into()]
+            )
+        );
+        assert_eq!(
+            question_parts("Plain question"),
+            ("Plain question".into(), vec![])
+        );
+        assert_eq!(
+            question_parts("Keep (#notes) as text"),
+            ("Keep (#notes) as text".into(), vec![])
+        );
+    }
 }
