@@ -49,22 +49,26 @@ steps:
       "Vault Control.md": 1
       "**/*.md": 1
   - id: archive-list
-    click: [365, 88]
+    click_word: Archived
+    click_region: [290, 75, 530, 27]
     wait: 0.5
-    region: [299, 105, 198, 54]
+    region: [410, 105, 225, 54]
     text_order: [Restore Untitled 17, Restore Amber Archive Scratch]
   - id: restore-empty
-    click: [370, 118]
+    click_word: Untitled
+    click_region: [410, 105, 225, 54]
     wait: 0.5
     text: Archived drafts (1)
     state_files:
       untitled/10000000-0000-4000-8000-000000000000/Untitled.md: 1
   - id: reopen-archive
-    click: [365, 88]
+    click_word: Archived
+    click_region: [290, 75, 530, 27]
     wait: 0.5
     text: Restore Amber Archive Scratch
   - id: restore-stale
-    click: [380, 118]
+    click_word: Amber
+    click_region: [410, 105, 225, 54]
     wait: 0.5
     text: Amber Archive Scratch
     state_files:
