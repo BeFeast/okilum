@@ -1,0 +1,28 @@
+# A second CLI invocation forwards to the running app and puts the caret in
+# a new draft. Typing immediately verifies focus without clicking the editor.
+appearance: light
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [0, 0, 1366, 768]
+steps:
+  - id: forward-new-draft
+    open_args: [--new-draft]
+    wait: 1
+    region: [680, 45, 685, 60]
+    text: Untitled
+    state_files:
+      'untitled/*/Untitled.md': 1
+  - id: type-without-clicking
+    type: "Lantern Report"
+    wait: .5
+    region: [680, 95, 685, 600]
+    text: Lantern Report
+  - id: original-window-still-running
+    keys: [w]
+    mods: [ctrl]
+    wait: .7
+    text: Golden pears are ready for harvest
+    text_absent: Lantern Report
