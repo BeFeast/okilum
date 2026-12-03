@@ -1,0 +1,49 @@
+# State: What's new opened on the shared views fixture vault; one knowledge
+# note edited 2 days ago is listed, and the gardener log has one entry.
+# Action: click the listed note, go back, then click the log entry.
+# Visible: the note's body opens; Back returns to the view; the log entry
+# opens @views/changes.jsonl. Before #3496 every click stayed on the view.
+vault: crates/okilum-core/tests/fixtures/views
+mtime:
+  knowledge/sleep-hygiene.md: 2
+  knowledge/rust-error-handling.md: 30
+  state/dev/common/conventions.md: 30
+  state/dev/okilum/index.md: 30
+  state/dev/okilum/questions.md: 30
+  state/dev/okilum/roadmap.md: 30
+  state/dev/tasker/index.md: 30
+  state/dev/tasker/questions.md: 30
+  state/dev/tasker/roadmap.md: 30
+  state/finance/budget/index.md: 30
+  state/health/sleep-tracking/index.md: 30
+  state/homelab/backups/index.md: 30
+  state/homelab/backups/runbook.md: 30
+jsonl_latest_days_ago:
+  "@views/changes.jsonl": 1
+open: "@views/whats-new.md"
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [265, 90, 840, 645]
+ready_text: Notes in state and knowledge
+steps:
+  - id: view-listed
+    text: Sleep hygiene
+    text_absent: lower-case alias case
+  - id: open-listed-note
+    click: [430, 271]
+    wait: 1.0
+    text: lower-case alias case
+    text_absent: Notes in state and knowledge
+  - id: back-to-view
+    keys: [Left]
+    mods: [alt]
+    wait: 1.0
+    text: Notes in state and knowledge
+  - id: open-log-entry
+    click: [470, 344]
+    wait: 1.0
+    text: normalize
+    text_absent: Notes in state and knowledge

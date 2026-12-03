@@ -60,7 +60,13 @@ fn source(row: &Row) -> String {
     }
 }
 
-fn table(out: &mut String, keys: &[String], rows: &[Row]) {
+fn table(
+    out: &mut String,
+    keys: &[String],
+    rows: &[Row],
+    tasks: Option<&Arc<TasksIndex>>,
+    blocks: &mut actions::Blocks,
+) {
     for key in keys {
         write!(out, "| {} ", literal(key)).unwrap();
     }
@@ -74,8 +80,18 @@ fn table(out: &mut String, keys: &[String], rows: &[Row]) {
             let cell = row.fields.get(key).map_or_else(String::new, value);
             write!(out, "| {cell} ").unwrap();
         }
-        writeln!(out, "| {} |", source(row)).unwrap();
+        writeln!(out, "| {} |", link(&source(row), row, tasks, blocks)).unwrap();
     }
+}
+
+/// A row label that opens the row's note (spec §5 `open`).
+fn link(
+    label: &str,
+    row: &Row,
+    tasks: Option<&Arc<TasksIndex>>,
+    blocks: &mut actions::Blocks,
+) -> String {
+    format!("[{label}]({})", blocks.open_url(row, tasks))
 }
 
 fn rows(
@@ -101,7 +117,7 @@ fn rows(
                 } else {
                     values.join(" · ")
                 };
-                writeln!(out, "- {label}").unwrap();
+                writeln!(out, "- {}", link(&label, row, tasks, blocks)).unwrap();
             }
         }
         Show::Sections => {
@@ -112,7 +128,7 @@ fn rows(
                 } else {
                     values.join(" · ")
                 };
-                writeln!(out, "### {label}\n").unwrap();
+                writeln!(out, "### {}\n", link(&label, row, tasks, blocks)).unwrap();
                 if let Some(markdown) = &row.markdown {
                     let body = markdown
                         .split_once('\n')
@@ -142,10 +158,10 @@ fn rows(
                 } else {
                     values.join(" · ")
                 };
-                writeln!(out, "{label}\n").unwrap();
+                writeln!(out, "{}\n", link(&label, row, tasks, blocks)).unwrap();
             }
         }
-        _ => table(out, &section.cols, rows),
+        _ => table(out, &section.cols, rows, tasks, blocks),
     }
     out.push('\n');
 }

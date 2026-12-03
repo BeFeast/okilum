@@ -315,7 +315,11 @@ pub(super) fn render(
         .scrollable(true)
         .selectable(true)
         .selection_format(reader.sel_format)
-        .on_link_click(|_, _, _, _| {})
+        .on_link_click({
+            let root = reader.vault_root.clone();
+            let reader = cx.weak_entity();
+            move |url, _, window, cx| open_row_link(&reader, &root, url, window, cx)
+        })
         .pl(reader_window_view::note_gutter(window))
         .pr(px(READER_SIDE_PADDING))
         .w_full()
@@ -332,6 +336,35 @@ pub(super) fn render(
             .child(view)
             .into_any_element(),
     )
+}
+
+/// Rows drawn as plain Markdown link to `okilum-view-open:`; open them like
+/// action rows. Other links stay inert in the generated view document.
+fn open_row_link(
+    reader: &WeakEntity<Reader>,
+    root: &Path,
+    url: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !actions::Blocks::is_open_url(url) {
+        return;
+    }
+    let _ = reader.update(cx, |this, cx| {
+        if this.vault_root.as_path() != root {
+            return;
+        }
+        let target = this
+            .pane
+            .query_navigation
+            .active
+            .borrow()
+            .as_ref()
+            .and_then(|content| content.actions.open_target(url).cloned());
+        if let Some(target) = target {
+            target.open(this, window, cx);
+        }
+    });
 }
 
 fn loading(reader: &Reader, cx: &App) -> AnyElement {
