@@ -18,7 +18,6 @@ impl PasswordEntry {
         *self = Self::default();
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
     }

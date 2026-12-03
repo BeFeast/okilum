@@ -37,7 +37,6 @@ enum DocState {
     Opening,
     Ready {
         sizes: Vec<PageSize>,
-        #[allow(dead_code)] // Exposed for future permission/security badges (S4/S5).
         encryption: Option<EncryptionInfo>,
     },
     Locked {
@@ -68,6 +67,16 @@ impl OpenDoc {
 
     fn is_locked(&self) -> bool {
         matches!(self.state, DocState::Locked { .. })
+    }
+
+    fn is_encrypted(&self) -> bool {
+        matches!(
+            self.state,
+            DocState::Ready {
+                encryption: Some(_),
+                ..
+            }
+        )
     }
 
     fn store_thumbnail(
@@ -143,6 +152,9 @@ pub struct PdfAppView {
     password_focus: FocusHandle,
     focus_password: bool,
 
+    owner_password_entry: PasswordEntry,
+    owner_password_focus: FocusHandle,
+
     tool_selection: ToolSelection,
     output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
@@ -202,6 +214,8 @@ impl PdfAppView {
             password_entry: PasswordEntry::default(),
             password_focus: cx.focus_handle(),
             focus_password: false,
+            owner_password_entry: PasswordEntry::default(),
+            owner_password_focus: cx.focus_handle(),
             tool_selection: ToolSelection::default(),
             output_preview: None,
             job_queue,
@@ -296,6 +310,7 @@ impl PdfAppView {
         }
         self.activate_doc(index);
         self.password_entry.clear();
+        self.owner_password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
         if self.docs[index].is_locked() {
@@ -324,6 +339,7 @@ impl PdfAppView {
             }
         }
         self.password_entry.clear();
+        self.owner_password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
         self.open_active_doc();
@@ -586,11 +602,15 @@ impl PdfAppView {
         }
         let active = self.active_doc.and_then(|i| self.docs.get(i));
         let source_path = active.map(|d| d.path.clone());
-        let password = active
-            .and_then(|d| d.password.as_ref())
-            .map(|pw| SecretString::from(pw.expose_secret()));
         let all_paths = self.docs.iter().map(|d| d.path.clone()).collect();
         let tool = self.tool_selection.tool();
+        let password = if tool == ToolId::RemovePassword && !self.owner_password_entry.is_empty() {
+            Some(self.owner_password_entry.submit())
+        } else {
+            active
+                .and_then(|d| d.password.as_ref())
+                .map(|pw| SecretString::from(pw.expose_secret()))
+        };
         let output_mode = self.tool_selection.take_mode();
         self.last_result = None;
         self.clipboard_notice = None;
@@ -1283,7 +1303,7 @@ impl PdfAppView {
         });
     }
 
-    fn render_tool_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_doc = self.active_doc.and_then(|i| self.docs.get(i));
         let tool = self.tool_selection.tool();
         let mode = self.tool_selection.mode();
@@ -1292,9 +1312,14 @@ impl PdfAppView {
             Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
             None => tool.preview_without_source(),
         };
+        let active_ready = active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
+        let active_encrypted = active_doc.is_some_and(OpenDoc::is_encrypted);
+        let needs_owner_password = tool == ToolId::RemovePassword
+            && active_encrypted
+            && active_doc.is_some_and(|d| d.password.is_none());
         let can_run = matches!(availability, ToolAvailability::Ready)
             && self.active_job.is_none()
-            && active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
+            && active_ready;
 
         let mut tabs = div().flex().flex_wrap().gap(px(6.));
         for &candidate in ToolId::ALL {
@@ -1318,6 +1343,9 @@ impl PdfAppView {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.tool_selection.tool() != candidate {
+                            this.owner_password_entry.clear();
+                        }
                         this.tool_selection.select(candidate);
                         cx.notify();
                     }))
@@ -1437,6 +1465,114 @@ impl PdfAppView {
                 .text_color(rgb(0x1f2328))
                 .child(output_line.to_owned()),
         );
+
+        if needs_owner_password {
+            let focus = self.owner_password_focus.clone();
+            let view = cx.entity();
+            let register_input = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                },
+            )
+            .absolute()
+            .size_full();
+            let bullets = self.owner_password_entry.display();
+            let empty = bullets.is_empty();
+            let focused = self.owner_password_focus.is_focused(window);
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("owner-password-label")
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x1f2328))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.owner_password_focus, cx);
+                                cx.notify();
+                            }))
+                            .child("Owner password"),
+                    )
+                    .child(
+                        div()
+                            .id("owner-password-input")
+                            .relative()
+                            .track_focus(&self.owner_password_focus)
+                            .h(px(32.))
+                            .w_full()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(0xf8f9fb))
+                            .border_1()
+                            .border_color(if focused {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0xd0d7de)
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.owner_password_focus, cx);
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                                let key = event.keystroke.key.as_str();
+                                let mods = event.keystroke.modifiers;
+                                let primary = if cfg!(target_os = "macos") {
+                                    mods.platform
+                                } else {
+                                    mods.control
+                                };
+                                match key {
+                                    "enter" => {
+                                        this.run_selected_tool(cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "backspace" => {
+                                        this.owner_password_entry.backspace();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    "escape" => {
+                                        this.owner_password_entry.clear();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    "a" if primary => {
+                                        this.owner_password_entry.select_all();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(register_input)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if empty { rgb(0x8c959f) } else { rgb(0x1f2328) })
+                                    .child(if empty {
+                                        "Enter owner password".to_string()
+                                    } else {
+                                        bullets
+                                    }),
+                            ),
+                    ),
+            );
+        } else if tool == ToolId::RemovePassword && active_ready && !active_encrypted {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x57606a))
+                    .child("This PDF is not encrypted."),
+            );
+        }
 
         if let ToolAvailability::PendingCore {
             slice,
@@ -1675,7 +1811,8 @@ impl PdfAppView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.add_path(path.clone());
-                                    if let Some(ix) = this.docs.len().checked_sub(1) {
+                                    if let Some(ix) = this.docs.iter().position(|d| d.path == path)
+                                    {
                                         this.select_doc(ix, cx);
                                     }
                                 }))
@@ -1709,6 +1846,33 @@ impl PdfAppView {
 
         panel.into_any_element()
     }
+    fn active_password_entry_mut(&mut self, window: &Window) -> Option<&mut PasswordEntry> {
+        if self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .is_some_and(OpenDoc::is_locked)
+        {
+            Some(&mut self.password_entry)
+        } else if self.owner_password_focus.is_focused(window) {
+            Some(&mut self.owner_password_entry)
+        } else {
+            None
+        }
+    }
+
+    fn active_password_entry(&self, window: &Window) -> Option<&PasswordEntry> {
+        if self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .is_some_and(OpenDoc::is_locked)
+        {
+            Some(&self.password_entry)
+        } else if self.owner_password_focus.is_focused(window) {
+            Some(&self.owner_password_entry)
+        } else {
+            None
+        }
+    }
 }
 
 impl EntityInputHandler for PdfAppView {
@@ -1725,40 +1889,40 @@ impl EntityInputHandler for PdfAppView {
     fn selected_text_range(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let locked = self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked);
-        locked.then(|| UTF16Selection {
-            range: self.password_entry.selected.clone(),
-            reversed: false,
-        })
+        self.active_password_entry(window)
+            .map(|entry| UTF16Selection {
+                range: entry.selected.clone(),
+                reversed: false,
+            })
     }
 
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.password_entry.marked.clone()
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.active_password_entry(window)
+            .and_then(|entry| entry.marked.clone())
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.password_entry.marked = None;
+    fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            entry.marked = None;
+        }
     }
 
     fn replace_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked)
-        {
-            self.password_entry.replace(range, text);
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            entry.replace(range, text);
             cx.notify();
         }
     }
@@ -1768,21 +1932,17 @@ impl EntityInputHandler for PdfAppView {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked)
-        {
-            if let Some(inserted) = self.password_entry.replace(range, text) {
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            if let Some(inserted) = entry.replace(range, text) {
                 if let Some(selected) = selected {
                     let len = inserted.len();
-                    self.password_entry.selected = (inserted.start + selected.start.min(len))
+                    entry.selected = (inserted.start + selected.start.min(len))
                         ..(inserted.start + selected.end.min(len));
                 }
-                self.password_entry.marked = Some(inserted);
+                entry.marked = Some(inserted);
                 cx.notify();
             }
         }
@@ -1830,7 +1990,7 @@ impl Render for PdfAppView {
                     .flex_row()
                     .child(self.render_left_sidebar(cx))
                     .child(self.render_preview_pane(window, cx))
-                    .child(self.render_tool_panel(cx)),
+                    .child(self.render_tool_panel(window, cx)),
             )
     }
 }

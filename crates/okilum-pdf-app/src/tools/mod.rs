@@ -1,11 +1,11 @@
 //! Single tool registry seam for Okilum PDF v1 tools (#3378, epic #3369).
 //!
-//! Tools whose core slice is already on `main` (currently S6 Extract Images,
-//! backed by S2 `ImageFolderSink`) are `ToolAvailability::Ready` and run end to
-//! end on the background job queue. Slices still landing in parallel (S3 page
-//! ops, S4 remove password, S5 forms, S7 images→PDF) expose their output
-//! preview line and plug in here through one `run_tool` match arm.
+//! Ready tools run end to end on the background job queue (S6 Extract Images,
+//! S4 Remove Password). Remaining v1 slices (S3 page ops, S5 forms, S7
+//! images→PDF) expose their output preview line and plug in here through one
+//! `run_tool` match arm.
 
+use okilum_pdf::security::{save_unlocked_copy, UnlockError};
 use okilum_pdf::{
     ExtractError, ExtractedImages, ImageFolderSink, ImageSink, OpenError, OutputError,
     OutputTarget, PdfDocument, PublishedOutput, SecretString,
@@ -78,21 +78,16 @@ impl ToolId {
 
     /// Whether the tool writes a single PDF and therefore offers opt-in "Replace original".
     pub fn supports_replace(self) -> bool {
-        matches!(self, Self::RemovePassword | Self::FillForms)
+        matches!(self, Self::FillForms)
     }
 
     pub fn availability(self) -> ToolAvailability {
         match self {
-            Self::ExtractImages => ToolAvailability::Ready,
+            Self::ExtractImages | Self::RemovePassword => ToolAvailability::Ready,
             Self::PageOps => ToolAvailability::PendingCore {
                 slice: "S3",
                 issue: 3373,
                 summary: "Merge, split, rotate, reorder, delete, extract",
-            },
-            Self::RemovePassword => ToolAvailability::PendingCore {
-                slice: "S4",
-                issue: 3374,
-                summary: "Save unlocked copy without /Encrypt",
             },
             Self::FillForms => ToolAvailability::PendingCore {
                 slice: "S5",
@@ -119,7 +114,9 @@ impl ToolId {
                 Ok(format!("Output: {name}/ next to the original"))
             }
             Self::PageOps => preview_pdf_target(source, "merged", OutputMode::NextToOriginal),
-            Self::RemovePassword => preview_pdf_target(source, "unlocked", mode),
+            Self::RemovePassword => {
+                preview_pdf_target(source, "unlocked", OutputMode::NextToOriginal)
+            }
             Self::FillForms => preview_pdf_target(source, "filled", mode),
             Self::CreateFromImages => {
                 let target = OutputTarget::NextTo("Images.pdf".into());
@@ -222,7 +219,6 @@ pub enum ToolOutcome {
         extracted: ExtractedImages,
         written: Vec<PathBuf>,
     },
-    #[allow(dead_code)] // Used as S3/S4/S5/S7 plug into `run_tool`.
     PdfWritten {
         published: PublishedOutput,
         summary: String,
@@ -236,6 +232,7 @@ pub enum ToolError {
     PendingCore { slice: &'static str, issue: u32 },
     Open(OpenError),
     Extract(ExtractError),
+    Unlock(UnlockError),
     Output(OutputError),
     Io(String),
 }
@@ -263,6 +260,28 @@ impl std::fmt::Display for ToolError {
             Self::Extract(ExtractError::Image(reason)) => {
                 write!(f, "Could not extract image: {reason:?}.")
             }
+            Self::Unlock(UnlockError::Open(OpenError::NeedsPassword)) => {
+                f.write_str("Enter the password before saving an unlocked copy.")
+            }
+            Self::Unlock(UnlockError::Open(OpenError::WrongPassword)) => {
+                f.write_str("Incorrect password.")
+            }
+            Self::Unlock(UnlockError::Open(OpenError::Unreadable)) => {
+                f.write_str("Could not read this PDF.")
+            }
+            Self::Unlock(UnlockError::Open(OpenError::Unsupported)) => {
+                f.write_str("Unsupported PDF format.")
+            }
+            Self::Unlock(UnlockError::AlreadyUnencrypted) => {
+                f.write_str("This PDF is already unencrypted.")
+            }
+            Self::Unlock(UnlockError::OwnerPasswordRequired) => {
+                f.write_str("This PDF requires its owner password to remove restrictions.")
+            }
+            Self::Unlock(UnlockError::SaveFailed) => {
+                f.write_str("Could not save an unlocked copy.")
+            }
+            Self::Unlock(UnlockError::Output(error)) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -273,7 +292,7 @@ impl std::error::Error for ToolError {}
 
 /// Execute a tool synchronously on the background job thread.
 ///
-/// S3/S4/S5/S7 plug directly into their match arms here and flip
+/// S3/S5/S7 plug directly into their match arms here and flip
 /// `ToolId::availability` to `ToolAvailability::Ready`.
 pub fn run_tool(
     input: ToolInput,
@@ -285,6 +304,7 @@ pub fn run_tool(
     }
     match input.tool {
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
+        ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         other => match other.availability() {
             ToolAvailability::PendingCore { slice, issue, .. } => {
                 Err(ToolError::PendingCore { slice, issue })
@@ -292,6 +312,28 @@ pub fn run_tool(
             ToolAvailability::Ready => unreachable!("ready tool missing runner"),
         },
     }
+}
+
+fn run_remove_password(
+    input: ToolInput,
+    progress: &dyn Fn(usize, usize, String),
+    cancel: &AtomicBool,
+) -> Result<ToolOutcome, ToolError> {
+    let source = input.source_path.ok_or(ToolError::NoDocument)?;
+    progress(0, 2, "Reading PDF…".into());
+    let bytes = crate::doc_worker::read_pdf(&source)
+        .map_err(|e| ToolError::Io(format!("{}: {e}", source.display())))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ToolError::Cancelled);
+    }
+    progress(1, 2, "Saving unlocked copy…".into());
+    let published =
+        save_unlocked_copy(&source, &bytes, input.password.as_ref()).map_err(ToolError::Unlock)?;
+    progress(2, 2, "Unlocked copy verified".into());
+    Ok(ToolOutcome::PdfWritten {
+        published,
+        summary: "Unlocked copy saved".into(),
+    })
 }
 
 fn run_extract_images(
@@ -509,6 +551,12 @@ mod tests {
             ToolId::RemovePassword
                 .preview_output(&pdf, OutputMode::ReplaceOriginal)
                 .unwrap(),
+            "Output: Report (unlocked).pdf next to the original"
+        );
+        assert_eq!(
+            ToolId::FillForms
+                .preview_output(&pdf, OutputMode::ReplaceOriginal)
+                .unwrap(),
             "Output: replace Report.pdf (backup kept)"
         );
         assert_eq!(
@@ -522,17 +570,16 @@ mod tests {
     #[test]
     fn replace_consent_is_consumed_by_one_run_and_bound_to_the_selected_tool() {
         let mut selection = ToolSelection::default();
-        selection.select(ToolId::RemovePassword);
+        selection.select(ToolId::FillForms);
         selection.set_mode(OutputMode::ReplaceOriginal);
         assert_eq!(selection.take_mode(), OutputMode::ReplaceOriginal);
         assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
 
         selection.set_mode(OutputMode::ReplaceOriginal);
-        selection.select(ToolId::FillForms);
-        assert_eq!(selection.mode(), OutputMode::NextToOriginal);
-        selection.set_mode(OutputMode::ReplaceOriginal);
         selection.select(ToolId::RemovePassword);
         assert_eq!(selection.mode(), OutputMode::NextToOriginal);
+        selection.set_mode(OutputMode::ReplaceOriginal);
+        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
 
         selection.select(ToolId::PageOps);
         selection.set_mode(OutputMode::ReplaceOriginal);
@@ -712,5 +759,75 @@ mod tests {
             assert!(!dir.path().join("TextOnly (images)").exists());
             assert!(!events.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn remove_password_requires_source_and_honours_cancel() {
+        let cancel = AtomicBool::new(false);
+        let err = run_tool(
+            ToolInput {
+                tool: ToolId::RemovePassword,
+                source_path: None,
+                all_paths: vec![],
+                password: None,
+                output_mode: OutputMode::NextToOriginal,
+                write_images_to_folder: false,
+            },
+            &|_, _, _| {},
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::NoDocument));
+
+        let cancelled = AtomicBool::new(true);
+        let err = run_tool(
+            ToolInput {
+                tool: ToolId::RemovePassword,
+                source_path: Some(PathBuf::from("ignored.pdf")),
+                all_paths: vec![],
+                password: None,
+                output_mode: OutputMode::NextToOriginal,
+                write_images_to_folder: false,
+            },
+            &|_, _, _| {},
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Cancelled));
+    }
+
+    #[test]
+    fn remove_password_on_unencrypted_pdf_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("Plain.pdf");
+        std::fs::write(
+            &pdf,
+            okilum_pdf::fixture::pdf(&[(612.0, 792.0, [1.0, 1.0, 1.0])]),
+        )
+        .unwrap();
+
+        let err = run_tool(
+            ToolInput {
+                tool: ToolId::RemovePassword,
+                source_path: Some(pdf),
+                all_paths: vec![],
+                password: Some(SecretString::from("user123")),
+                output_mode: OutputMode::NextToOriginal,
+                write_images_to_folder: false,
+            },
+            &|_, _, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolError::Unlock(
+                    UnlockError::AlreadyUnencrypted | UnlockError::Open(OpenError::Unsupported)
+                )
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(!dir.path().join("Plain (unlocked).pdf").exists());
     }
 }
