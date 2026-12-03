@@ -1,0 +1,120 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Original.pdf, Signed.pdf, Form.pdf, Restricted.pdf]
+generate:
+  - {path: Original.pdf, kind: pdf, variant: plain-two-pages}
+  - {path: Signed.pdf, kind: pdf, variant: signed}
+  - {path: Form.pdf, kind: pdf, variant: form}
+  - {path: Restricted.pdf, kind: pdf, variant: b}
+snapshot_vault_files: [Original.pdf, Signed.pdf]
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: select-pages-tool
+    click_word: Pages
+    click_region: [1026, 44, 340, 110]
+    region: [1026, 150, 340, 340]
+    text: PDFs in sidebar order
+    text_absent: Replace original
+  - id: select-delete-mode
+    click_word: Delete
+    click_region: [1026, 150, 340, 240]
+    region: [1026, 150, 340, 400]
+    text: Replace original
+  - id: opt-in-before-mode-switch
+    click_word: Replace
+    click_region: [1026, 280, 340, 170]
+    region: [1026, 360, 340, 270]
+    text: keeps a backup
+  - id: switch-to-split
+    click_word: Split
+    click_region: [1026, 210, 340, 100]
+    region: [1026, 240, 340, 300]
+    text: One PDF per range
+    text_absent: Replace original
+  - id: switch-to-extract
+    click_word: Extract
+    click_region: [1026, 230, 340, 80]
+    region: [1026, 260, 340, 300]
+    text: Run Extract
+    text_absent: Replace original
+  - id: return-to-delete
+    click_word: Delete
+    click_region: [1026, 245, 340, 85]
+    region: [1026, 280, 340, 240]
+    text: "Output: Original (pages removed).pdf"
+  - id: opt-in-before-tool-switch
+    click_word: Replace
+    click_region: [1026, 280, 340, 170]
+    region: [1026, 360, 340, 270]
+    text: keeps a backup
+  - id: switch-to-unlock
+    click_word: Unlock
+    click_region: [1026, 44, 340, 110]
+    region: [1026, 145, 340, 310]
+    text: This PDF is not encrypted
+  - id: return-to-pages
+    click_word: Pages
+    click_region: [1026, 44, 340, 110]
+    region: [1026, 280, 340, 240]
+    text: "Output: Original (pages removed).pdf"
+  - id: opt-into-replace
+    click_word: Replace
+    click_region: [1026, 280, 340, 170]
+  - id: delete-first-page
+    click: [1140, 337]
+    type: '1'
+    keys_after_type: [Return]
+    wait: 1
+    region: [1026, 360, 340, 408]
+    text: Original.pdf (1 page)
+    vault_files:
+      "Original (pages removed).pdf": 0
+      ".okilum-save-*/**/*": 1
+    vault_file_bytes:
+      ".okilum-save-*/**/*": Original.pdf
+  - id: see-reloaded-preview
+    region: [240, 44, 786, 724]
+    text: Okilum sample page 2
+  - id: see-backup-path
+    region: [1026, 360, 340, 408]
+    text: Backup
+  - id: see-new-file-default
+    region: [1026, 200, 340, 270]
+    text: "Output: Original (pages removed).pdf"
+  - id: select-signed-pdf
+    click_word: Signed.pdf
+    click_region: [0, 44, 240, 210]
+    wait: 0.6
+    region: [240, 0, 786, 44]
+    text: Signed.pdf
+  - id: opt-into-signed-replace
+    click_word: Replace
+    click_region: [1026, 280, 340, 170]
+  - id: refuse-signature
+    click: [1140, 337]
+    type: '1'
+    keys_after_type: [Return]
+    wait: 0.8
+    region: [1026, 360, 340, 408]
+    text: signature field
+    vault_files:
+      "Signed (pages removed).pdf": 0
+      ".okilum-save-*/**/*": 1
+    vault_file_bytes:
+      Signed.pdf: Signed.pdf
+  - id: select-form-pdf
+    click_word: Form.pdf
+    click_region: [0, 44, 240, 210]
+    wait: 0.6
+    region: [1026, 260, 340, 380]
+    text: "Output: Form (pages removed).pdf"
+    text_absent: Replace original
+  - id: select-encrypted-pdf
+    click_word: Restricted.pdf
+    click_region: [0, 44, 240, 210]
+    wait: 0.6
+    region: [1026, 170, 340, 470]
+    text: This PDF is encrypted
+    text_absent: Replace original

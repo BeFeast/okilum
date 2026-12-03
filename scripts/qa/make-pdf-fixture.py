@@ -65,7 +65,7 @@ RESTRICTED = Permissions(
 )
 
 
-UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form')
+UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form', 'signed')
 
 # #3430: a two-level outline whose entries use the three destination forms the
 # viewer resolves: an explicit /Dest array (page index), a named destination
@@ -186,6 +186,12 @@ def write_fixture(target, variant):
             add_outline(pdf, large_outline(page_total))
         elif variant == 'form':
             add_form(pdf, font)
+        elif variant == 'signed':
+            # A synthetic signature marker, matching the core refusal fixture.
+            # Keep it outside AcroForm so the signature refusal can be reached.
+            pdf.Root.Perms = Dictionary(DocMDP=pdf.make_indirect(Dictionary(
+                Type=Name.Sig, ByteRange=Array([0, 1, 2, 3]), Contents=String('synthetic'),
+            )))
         options = dict(user='user123', owner='owner123')
         options.update(settings.get(variant, {}))
         pdf.save(

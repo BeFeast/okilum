@@ -1,9 +1,11 @@
 use super::{ToolError, ToolInput, ToolOutcome};
 use okilum_pdf::pages::{self, Dropped, OpControl, PageOpError, PageOpOutput, Rotation, Split};
-use okilum_pdf::{OpenError, OutputTarget, PdfDocument};
+use okilum_pdf::replace::{prepare_replace, PageEdit, ReplaceError};
+use okilum_pdf::{BoundSource, OpenError, OutputError, OutputTarget, PdfDocument};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PageMode {
@@ -37,6 +39,10 @@ impl PageMode {
         }
     }
 
+    pub fn can_replace(self) -> bool {
+        matches!(self, Self::Rotate | Self::Reorder | Self::Delete)
+    }
+
     pub fn preview_tag(self) -> &'static str {
         match self {
             Self::Merge => "merged",
@@ -54,6 +60,7 @@ pub struct PageOptions {
     pub selection: String,
     pub selected_page: usize,
     pub rotation: Rotation,
+    pub replace_original: Option<Arc<PdfDocument>>,
 }
 
 impl Default for PageOptions {
@@ -63,6 +70,7 @@ impl Default for PageOptions {
             selection: String::new(),
             selected_page: 0,
             rotation: Rotation::Clockwise90,
+            replace_original: None,
         }
     }
 }
@@ -73,6 +81,15 @@ pub(super) fn run_pages(
     cancel: &AtomicBool,
 ) -> Result<ToolOutcome, ToolError> {
     let options = input.page_options;
+    if let Some(preview) = &options.replace_original {
+        return replace_original(
+            &input.source_path.ok_or(ToolError::NoDocument)?,
+            &options,
+            preview,
+            progress,
+            cancel,
+        );
+    }
     let mode = options.mode;
     let paths = if mode == PageMode::Merge {
         if input.all_paths.len() < 2 {
@@ -139,6 +156,71 @@ pub(super) fn run_pages(
     Ok(ToolOutcome::PdfsWritten { files, incomplete })
 }
 
+fn replace_original(
+    path: &Path,
+    options: &PageOptions,
+    preview: &PdfDocument,
+    progress: &dyn Fn(usize, usize, String),
+    cancel: &AtomicBool,
+) -> Result<ToolOutcome, ToolError> {
+    if !options.mode.can_replace() {
+        return Err(ToolError::PageSelection(
+            "Replace is only available for Rotate, Reorder and Delete.",
+        ));
+    }
+    if preview.encryption().is_some() {
+        return Err(page_error(PageOpError::Encrypted { source: 0 }));
+    }
+    if preview.has_form().map_err(ToolError::Open)? {
+        return Err(ToolError::PageSelection(
+            "This PDF contains a form. Save a new file instead.",
+        ));
+    }
+
+    progress(0, 1, "Reading original PDF…".into());
+    check_cancel(cancel)?;
+    crate::doc_worker::check_pdf_size(path)
+        .map_err(|error| ToolError::Io(format!("{}: {error}", path.display())))?;
+    let source = BoundSource::read(path).map_err(ToolError::Output)?;
+    if !preview
+        .matches_source_bytes(source.bytes())
+        .map_err(ToolError::Open)?
+    {
+        return Err(ToolError::Output(OutputError::RevisionConflict));
+    }
+    let ranges = selected_ranges(options, preview.sizes().len())?;
+    let indices = page_indices(ranges, preview.sizes().len())?;
+    let edit = match options.mode {
+        PageMode::Rotate => PageEdit::Rotate(indices, options.rotation),
+        PageMode::Reorder => PageEdit::Reorder(indices),
+        PageMode::Delete => PageEdit::Delete(indices),
+        _ => unreachable!("checked replace mode"),
+    };
+
+    let mut control = OpControl::new()
+        .with_cancel(cancel)
+        .with_progress(|p| progress(p.done, p.total, "Processing pages…".into()));
+    let plan = prepare_replace(&source, &edit, &mut control).map_err(replace_error)?;
+    let dropped = dropped_summary(plan.output().dropped);
+    progress(0, 1, "Verifying and replacing original…".into());
+    let published = plan.replace(&mut control).map_err(replace_error)?;
+    Ok(ToolOutcome::PdfsWritten {
+        files: vec![super::WrittenPdf {
+            published,
+            summary: "Replaced original".into(),
+            dropped,
+        }],
+        incomplete: None,
+    })
+}
+
+fn replace_error(error: ReplaceError) -> ToolError {
+    match error {
+        ReplaceError::PageOp(PageOpError::Cancelled) => ToolError::Cancelled,
+        other => ToolError::Replace(other),
+    }
+}
+
 fn publish(
     source: &Path,
     output: PageOpOutput,
@@ -186,26 +268,11 @@ fn operate_on_document(
     }
     let count = document.sizes().len();
     drop(document);
-    let ranges = if options.mode == PageMode::Rotate && options.selection.trim().is_empty() {
-        let page = options.selected_page;
-        if page >= count {
-            return Err(page_error(PageOpError::PageOutOfRange {
-                source: 0,
-                page,
-                pages: count,
-            }));
-        }
-        std::iter::once(page..page + 1).collect()
-    } else {
-        parse_page_ranges(&options.selection, options.mode, count)?
-    };
+    let ranges = selected_ranges(options, count)?;
     if options.mode == PageMode::Split {
         return pages::split(bytes, &Split::Ranges(ranges), control).map_err(page_error);
     }
-    if ranges.iter().map(ExactSizeIterator::len).sum::<usize>() > count {
-        return Err(ToolError::PageSelection("List each page at most once."));
-    }
-    let indices: Vec<_> = ranges.into_iter().flatten().collect();
+    let indices = page_indices(ranges, count)?;
     let output = match options.mode {
         PageMode::Extract => pages::extract(bytes, &indices, control),
         PageMode::Rotate => pages::rotate(bytes, &indices, options.rotation, control),
@@ -214,6 +281,28 @@ fn operate_on_document(
         PageMode::Merge | PageMode::Split => unreachable!("handled separately"),
     };
     output.map(|output| vec![output]).map_err(page_error)
+}
+
+fn selected_ranges(options: &PageOptions, count: usize) -> Result<Vec<Range<usize>>, ToolError> {
+    if options.mode == PageMode::Rotate && options.selection.trim().is_empty() {
+        let page = options.selected_page;
+        if page >= count {
+            return Err(page_error(PageOpError::PageOutOfRange {
+                source: 0,
+                page,
+                pages: count,
+            }));
+        }
+        return Ok(std::iter::once(page..page + 1).collect());
+    }
+    parse_page_ranges(&options.selection, options.mode, count)
+}
+
+fn page_indices(ranges: Vec<Range<usize>>, count: usize) -> Result<Vec<usize>, ToolError> {
+    if ranges.iter().map(ExactSizeIterator::len).sum::<usize>() > count {
+        return Err(ToolError::PageSelection("List each page at most once."));
+    }
+    Ok(ranges.into_iter().flatten().collect())
 }
 
 fn parse_page_ranges(
@@ -437,6 +526,101 @@ mod tests {
                 assert_eq!(document.page_rotation(index), Some(angle));
             }
         }
+    }
+
+    fn replace_input(source: &Path, mode: PageMode, selection: &str) -> ToolInput {
+        let mut job = input(source, mode, selection);
+        job.page_options.replace_original = Some(Arc::new(reopen(source)));
+        job
+    }
+
+    #[test]
+    fn replace_uses_page_edits_and_retains_the_exact_original() {
+        for (mode, selection, expected) in [
+            (PageMode::Delete, "1", vec![310.]),
+            (PageMode::Reorder, "2,1", vec![310., 300.]),
+            (PageMode::Rotate, "1", vec![500., 310.]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path(), "Original.pdf", &[300., 310.]);
+            let original = std::fs::read(&path).unwrap();
+            let files = read_outputs(replace_input(&path, mode, selection));
+            let published = &files[0].published;
+            assert_eq!(published.path, path);
+            assert_eq!(widths(&reopen(&path)), expected, "{mode:?}");
+            if mode == PageMode::Rotate {
+                assert_eq!(reopen(&path).page_rotation(0), Some(90));
+            }
+            let backup = published.displaced_backup.as_ref().unwrap();
+            assert_eq!(std::fs::read(backup).unwrap(), original);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn replace_refuses_unsupported_modes_and_invalid_selection_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "Original.pdf", &[300., 310.]);
+        let original = std::fs::read(&path).unwrap();
+        for (mode, selection) in [
+            (PageMode::Merge, ""),
+            (PageMode::Split, "1,2"),
+            (PageMode::Extract, "1"),
+            (PageMode::Delete, "1-2"),
+        ] {
+            let result = run_tool(
+                replace_input(&path, mode, selection),
+                &|_, _, _| {},
+                &AtomicBool::new(false),
+            );
+            if mode == PageMode::Delete {
+                assert!(matches!(
+                    result,
+                    Err(ToolError::Replace(ReplaceError::PageOp(_)))
+                ));
+            } else {
+                assert!(matches!(result, Err(ToolError::PageSelection(_))));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn replace_cancellation_after_preparation_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "Original.pdf", &[300., 310.]);
+        let original = std::fs::read(&path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = run_tool(
+            replace_input(&path, PageMode::Delete, "1"),
+            &|_, _, message| {
+                if message == "Verifying and replacing original…" {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+            &cancel,
+        );
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(matches!(result, Err(ToolError::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replace_preserves_a_revision_newer_than_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "Original.pdf", &[300., 310.]);
+        let job = replace_input(&path, PageMode::Delete, "1");
+        fixture(dir.path(), "Original.pdf", &[400., 410.]);
+        let current = std::fs::read(&path).unwrap();
+        let result = run_tool(job, &|_, _, _| {}, &AtomicBool::new(false));
+        assert!(matches!(
+            result,
+            Err(ToolError::Output(OutputError::RevisionConflict))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
