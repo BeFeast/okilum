@@ -552,7 +552,7 @@ assert gio.g_file_get_path(gio.g_file_icon_get_file(icon)) == sys.argv[2].encode
             initial
                 .matches(&launch.to_string_lossy().to_string())
                 .count(),
-            3
+            4
         );
         assert!(
             initial.contains("%u")
@@ -832,7 +832,7 @@ for section, target, expected in cases:
         assert!(!entry.contains("download"));
         assert_eq!(
             entry.matches(&launch.to_string_lossy().to_string()).count(),
-            3
+            4
         );
         let managed = crate::installation::paths(home.path()).unwrap().0;
         fs::create_dir_all(managed.parent().unwrap()).unwrap();
