@@ -965,6 +965,7 @@ OPTIONS:
     --no-history         Record no recent vaults or files (or set OKILUM_NO_HISTORY=1)
     --html               Render the content pane as HTML instead of Markdown
     --uninstall-data     Remove this user's Okilum data, keeping your notes (Linux)
+    --restore-previous-update  Restore the previous AppImage after an interrupted update (Linux)
     --build-info         Print version and build facts for QA tools, then exit
     -h, --help           Print this help
 ";
@@ -1003,6 +1004,12 @@ fn main() {
     if let Err(error) = linux_sprint::initialize() {
         diagnostic_error!("Linux Sprint isolation: {error:#}");
         std::process::exit(1);
+    }
+    #[cfg(target_os = "linux")]
+    if !linux_sprint::enabled() {
+        if let Some(code) = okilum_appimage::cli_restore_previous_update() {
+            std::process::exit(code);
+        }
     }
     #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
     if let Some(result) = okilum_appimage::acceptance_entry(

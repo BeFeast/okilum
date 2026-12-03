@@ -21,7 +21,12 @@ use std::{
 pub mod channel;
 pub mod desktop;
 pub mod installation;
+#[macro_use]
+pub mod recovery;
 pub mod xdg;
+pub use recovery::{
+    cli_restore_previous_update, enter_managed, EnterManaged, RESTORE_FLAG, ROLLED_BACK_ENV,
+};
 
 pub const FINGERPRINT: &str = "7FFE9F27ECC8E253E45BAEA08AACBFB2C9E47882";
 const ORIGIN: &str = "https://updates.befeast.com/";
@@ -84,7 +89,7 @@ fn hex(value: &str, len: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn sha(path: &Path) -> Result<String> {
+pub(crate) fn sha(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
@@ -306,49 +311,21 @@ pub(crate) fn owned_stages(target: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Remove only an abandoned updater-created link, never an arbitrary hard link.
-/// The transaction lock excludes an active helper. Target::open still enforces
-/// the original no-hard-links policy after recovery.
+/// Remove an abandoned updater-created link or restore an interrupted
+/// post-rename replacement when no live probe is active (#3309).
 pub fn recover_interrupted() -> Result<()> {
     let path = PathBuf::from(std::env::var_os("APPIMAGE").context("Not an AppImage launch")?);
     recover_interrupted_at(&path)
 }
 fn recover_interrupted_at(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute(), "APPIMAGE path must be absolute");
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() },
-        "AppImage must be a regular file owned by you, without links"
-    );
-    if metadata.nlink() == 1 {
-        return Ok(());
-    }
-    let _lock = update_lock(path)?;
-    for stage in owned_stages(path)? {
-        let previous = stage.join("previous.AppImage");
-        let old = match fs::symlink_metadata(&previous) {
-            Ok(old) => old,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Read {}", previous.display()))
-            }
-        };
-        let current = fs::symlink_metadata(path)?;
-        if old.is_file() && old.dev() == current.dev() && old.ino() == current.ino() {
-            fs::remove_file(&previous)
-                .with_context(|| format!("Remove abandoned update link {}", previous.display()))?;
-            File::open(&stage)?.sync_all()?;
-        }
-    }
-    Ok(())
+    recovery::recover_interrupted_at_path(path)
 }
 
-// Called only while holding the update lock, before creating a new stage.
-// Preserve the newest completed transaction and one interrupted replacement's
-// recovery copy: a missing startup receipt does not prove rename never happened.
+// Called while holding this target's update lock.
 fn prune_stages(target: &Path) -> Result<()> {
     let parent = target.parent().context("Missing AppImage parent")?;
     let stages = owned_stages(target)?;
+    let active = recovery::referenced_stage(target)?;
     let mut completed = Vec::new();
     let mut interrupted = Vec::new();
     for stage in &stages {
@@ -369,7 +346,7 @@ fn prune_stages(target: &Path) -> Result<()> {
     let retained = completed.last().map(|(_, stage)| *stage);
     let recovery = interrupted.last().map(|(_, stage)| *stage);
     for stage in &stages {
-        if Some(stage) != retained && Some(stage) != recovery {
+        if Some(stage) != retained && Some(stage) != recovery && active.as_ref() != Some(stage) {
             fs::remove_dir_all(stage)
                 .with_context(|| format!("Remove old update stage {}", stage.display()))?;
         }
@@ -775,6 +752,8 @@ impl Staged {
     #[allow(clippy::zombie_processes)] // Helper deliberately outlives the quitting GUI.
     pub fn arm(self, args: &[std::ffi::OsString]) -> Result<PathBuf> {
         self.target.unchanged()?;
+        recovery::validate_apply_state_target(&self.target.path)?;
+        let previous_build = installation::recorded_build_for(&self.target.path);
         // An older external launcher copy must not replace these bytes between
         // apply and the new process's startup confirmation (#2455).
         if let Err(error) = installation::note_incoming(
@@ -795,6 +774,15 @@ impl Staged {
             serde_json::to_vec(&self.release)?,
         )?;
         File::open(dir.join("expected.json"))?.sync_all()?;
+        if let Some(build) = previous_build {
+            installation::write_build_record(
+                &dir.join("previous-build-record"),
+                build,
+                &dir.join("previous.AppImage"),
+            )?;
+            fs::write(dir.join("previous-build"), build.to_string())?;
+            File::open(dir.join("previous-build"))?.sync_all()?;
+        }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
         let log = OpenOptions::new()
@@ -1151,13 +1139,76 @@ fn cgroup_of(pid: &str) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-const APPLY: &str = r#"
+const APPLY: &str = concat!(
+    r#"
 set -eu
 pid=$1; target=$2; stage=$3; digest=$4; original=$5; shift 5
+case $target in
+    */*) parent=${target%/*}; [ -n "$parent" ] || parent=/; target_name=${target##*/} ;;
+    *) parent=.; target_name=$target ;;
+esac
+stage_name=${stage##*/}
+state="$parent/.$target_name.apply-state"
+lock="$parent/.$target_name.update-lock"
+"#,
+    posix_recovery_helpers!(),
+    r#"
+write_state() {
+    (
+        umask 077
+        printf 'version=1\nstage=%s\nnew_sha256=%s\nold_sha256=%s\nphase=%s\nprobe_pid=%s\nprobe_start=%s\n' \
+            "$stage_name" "$digest" "$original" "$1" "$2" "$3" > "$stage/apply-state.tmp"
+    )
+    sync -- "$stage/apply-state.tmp"
+    mv -f -- "$stage/apply-state.tmp" "$state"
+    sync -- "$parent"
+}
+remove_state() {
+    if test -e "$state" || test -L "$state"; then
+        if is_owned_regular_0600 "$state"; then
+            rm -f -- "$state"
+            sync -- "$parent"
+        fi
+    fi
+}
+restore_previous_copy() {
+    test ! -L "$target" && test -f "$target" || return 1
+    test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
+    actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
+    if test "$actual" != "$digest"; then
+        echo 'Installed AppImage changed outside updater; leaving it and the backup in place'
+        remove_state
+        return 1
+    fi
+    prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
+    test "$prev_actual" = "$original" || return 1
+    mv -f -- "$stage/previous.AppImage" "$target" || return 1
+    sync -- "$target" "$parent" || return 1
+    restore_previous_build_record_sh "$stage" "$target"
+    remove_state
+}
+relaunch_previous() {
+    exec 9>&-
+    unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
+    OKILUM_APPIMAGE_ROLLED_BACK="$stage" "$target" --appimage-extract-and-run "$@" </dev/null 9>&- &
+}
+commit_transaction() {
+    printf 'committed\n' > "$stage/completed.tmp"
+    sync -- "$stage/completed.tmp"
+    mv -- "$stage/completed.tmp" "$stage/completed"
+    if test -e "$state" || test -L "$state"; then
+        if is_owned_regular_0600 "$state"; then
+            rm -f -- "$state"
+        fi
+    fi
+    sync -- "$stage" "$parent"
+    echo 'Startup confirmed; transaction committed and update lock released'
+}
 cleanup_unapplied() {
-    if test "$target" -ef "$stage/previous.AppImage"; then
-        rm -- "$stage/previous.AppImage"
+    if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+        rm -f -- "$stage/previous.AppImage"
         sync -- "$stage"
+        remove_state
     fi
 }
 trap cleanup_unapplied EXIT
@@ -1174,13 +1225,18 @@ while kill -0 "$pid" 2>/dev/null; do
     sleep 1
 done
 # Revalidate both the original inode and the staged bytes immediately before rename.
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || { echo 'Unsafe link; refusing apply'; exit 1; }
 test "$target" -ef "$stage/previous.AppImage" || { echo 'Original changed; refusing apply'; exit 1; }
+if test -e "$state" || test -L "$state"; then
+    is_owned_regular_0600 "$state" || { echo 'Unsafe apply state; refusing apply'; exit 1; }
+fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
 actual=$(sha256sum < "$stage/previous.AppImage"); actual=${actual%% *}
 test "$actual" = "$original" || exit 1
 actual=$(sha256sum < "$stage/new.AppImage"); actual=${actual%% *}
 test "$actual" = "$digest" || exit 1
+write_state applying 0 0
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
 mv -f -- "$stage/new.AppImage" "$target"
@@ -1190,33 +1246,71 @@ echo 'Applied; previous.AppImage is the manual rollback copy'
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
-OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" "$target" --appimage-extract-and-run "$@" 9>&- &
+# Keep the child behind a gate until its identity is on disk. If the helper
+# dies earlier, the child exits without opening the unconfirmed replacement.
+helper_pid=$$
+helper_info=$(proc_stat_info "$helper_pid")
+helper_start=${helper_info#* }
+(
+    while test ! -f "$stage/probe-go"; do
+        child_alive "$helper_pid" "$helper_start" || exit 1
+        sleep 0.02
+    done
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec "$target" --appimage-extract-and-run "$@"
+) 9>&- &
 child=$!
+child_info=$(proc_stat_info "$child")
+child_start=${child_info#* }
+write_state probing "$child" "$child_start"
+: > "$stage/probe-go"
 n=0
-while test ! -f "$stage/started" && kill -0 "$child" 2>/dev/null; do
+while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
+        write_state timed_out "$child" "$child_start"
         echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery'
+        exec 9>&-
+        if offer_live_recovery_sh "$target" "$stage" "$child"; then
+            if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
+                exec 9<"$lock"
+                if flock -x -w 15 9 &&
+                    read_apply_state_sh "$state" && test "$as_stage" = "$stage_name"; then
+                    if test -f "$stage/started" || test -f "$stage/completed"; then
+                        commit_transaction
+                        exit 0
+                    fi
+                    stop_probe_tree "$child" "$child_start"
+                    if test -f "$stage/started"; then
+                        commit_transaction
+                        exit 0
+                    fi
+                    if ! child_alive "$child" "$child_start" && restore_previous_copy; then
+                        echo 'User chose rollback after timeout; previous AppImage restored and launched'
+                        relaunch_previous "$@"
+                        exit 0
+                    fi
+                fi
+            fi
+        fi
         exit 1
     }
     sleep 1
 done
 if test -f "$stage/started"; then
-    printf 'committed\n' > "$stage/completed.tmp"
-    sync -- "$stage/completed.tmp"
-    mv -- "$stage/completed.tmp" "$stage/completed"
-    sync -- "$stage"
-    echo 'Startup confirmed; transaction committed and update lock released'
+    commit_transaction
     exit 0
 fi
 wait "$child" && child_status=0 || child_status=$?
+if test -f "$stage/started"; then
+    commit_transaction
+    exit 0
+fi
 echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage"
 # Do not clobber another install/update made while the child was starting.
-actual=$(sha256sum < "$target"); actual=${actual%% *}
-test "$actual" = "$digest" || exit 1
-mv -f -- "$stage/previous.AppImage" "$target"
-sync -- "$target" "$(dirname -- "$target")"
+restore_previous_copy || exit 1
+relaunch_previous "$@"
 
-"#;
+"#
+);
 
 /// Acknowledge a replacement only after the new GUI has a window. This receipt
 /// never supplies trust/feeds; it can only confirm this executable's identity.
@@ -1255,6 +1349,11 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
         "Restarted AppImage identity mismatch"
     );
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
+    if let Ok(_lock) = update_lock(&target.path) {
+        if let Some(parent) = target.path.parent() {
+            let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+        }
+    }
     Ok(true)
 }
 
@@ -1981,21 +2080,33 @@ sync() {
                 output
             );
             let calls = fs::read_to_string(stage.join("sync-calls")).unwrap();
+            let state_pair = format!(
+                "{}\n{}\n",
+                stage.join("apply-state.tmp").display(),
+                parent.display()
+            );
             let target_pair = format!("{}\n{}\n", original.display(), parent.display());
             let expected = if committed {
                 format!(
-                    "{target_pair}{}\n{}\n",
+                    "{state_pair}{target_pair}{state_pair}{}\n{}\n{}\n",
                     stage.join("completed.tmp").display(),
-                    stage.display()
+                    stage.display(),
+                    parent.display(),
                 )
             } else if external_replacement {
                 // The independent installer owns the new file. The identity
-                // guard must stop before rollback or any recovery fsync.
-                target_pair
+                // guard must stop before rollback, and clear stale apply state.
+                format!(
+                    "{state_pair}{target_pair}{state_pair}{}\n",
+                    parent.display()
+                )
             } else {
                 // Failed launch must persist both the restored image and its
-                // parent, without a whole-filesystem flush during recovery.
-                target_pair.repeat(2)
+                // parent, then remove durable apply state and persist parent.
+                format!(
+                    "{state_pair}{target_pair}{state_pair}{target_pair}{}\n",
+                    parent.display()
+                )
             };
             assert_eq!(calls, expected, "exact commit/rollback fsync operands");
         }
@@ -2348,10 +2459,15 @@ trace_stage shell-start
         assert_eq!(
             synced,
             vec![
+                stage.join("apply-state.tmp"),
+                dir.path().to_path_buf(),
                 target.clone(),
                 dir.path().to_path_buf(),
+                stage.join("apply-state.tmp"),
+                dir.path().to_path_buf(),
                 stage.join("completed.tmp"),
-                stage.clone()
+                stage.clone(),
+                dir.path().to_path_buf(),
             ],
             "apply and commit must fsync only their own files and rename directories"
         );
