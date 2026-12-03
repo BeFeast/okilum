@@ -1,0 +1,84 @@
+# Open a standalone MP4. Start explicitly, see two decoded frames in order,
+# then stop and replay. An invalid MP4 explains the error and keeps the
+# system-player action.
+vault: crates/okilum-core/tests/fixtures/viewers/video-playback
+generate:
+  - path: Broken.mp4
+    kind: text
+    text: This fixture is not a video.
+open: Prism.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+region: [314, 130, 380, 55]
+ready_text: "0:07"
+wait_for_vault: 20
+steps:
+  - id: explicit-play
+    text: Play muted preview
+    region: [530, 194, 300, 26]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: red-frame
+    click: [370, 213]
+    wait: 1
+    text: Stop preview
+    region: [530, 194, 300, 26]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+  - id: green-frame
+    wait: 3
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+  - id: stop
+    click: [370, 213]
+    text: Play muted preview
+    region: [530, 194, 300, 26]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: system-player
+    text: Open with default app
+    region: [530, 232, 300, 26]
+  - id: replay-from-start
+    click: [370, 213]
+    wait: 1
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+  - id: quick-open
+    keys: [k]
+    mods: [ctrl]
+  - id: find-broken-file
+    type: Broken.mp4
+  - id: open-broken-file
+    keys: [Return]
+    wait: 1
+    text: Play muted preview
+    region: [530, 194, 300, 26]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: decode-error
+    click: [370, 213]
+    wait: 0.7
+    text: FFmpeg could not play this video
+    region: [314, 229, 430, 28]
+  - id: fallback-after-error
+    text: Open with default app
+    region: [530, 256, 300, 43]

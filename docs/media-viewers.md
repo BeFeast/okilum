@@ -5,8 +5,15 @@ embeds show their filename, size, duration when available, and **Open with defau
 app**. A background probe reads bounded container metadata for MP4, MOV, M4V,
 WebM and MKV, using the same timing parser as Feedback. The player action
 remains available for files with missing or unsupported timing. It uses the
-vault-checked file action and the OS default file association. Selection and
-rendering never launch an external application or decode the video.
+vault-checked file action and the OS default file association.
+
+The Linux standalone MP4 viewer also offers **Play muted preview** (#3477).
+It starts FFmpeg from PATH on explicit Play and displays up to 30 seconds
+at 480 × 270 and 12 frames per second. Stop or leaving the viewer cancels
+decoding. When FFmpeg is unavailable or cannot decode the clip, the card
+shows an error and still offers the default player. Okilum invokes the
+separately installed executable, whose license depends on the host build.
+This adds no bundled decoder.
 
 The video acceptance fixtures are synthetic solid-color clips. They exercise
 MP4 and MOV embeds and a WebM file opened through Quick Open.
