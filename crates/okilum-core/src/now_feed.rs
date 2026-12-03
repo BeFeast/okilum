@@ -779,7 +779,11 @@ fn display_name<'a>(waiting: &WaitingOn, roles: &'a BTreeMap<String, String>) ->
         return None;
     }
     let name = roles.get(who)?.trim();
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn capitalize(word: &str) -> String {

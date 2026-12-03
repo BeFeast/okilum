@@ -1767,7 +1767,7 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 #[cfg(test)]
 mod tests {
     use super::super::manager::find_named_manager;
-    use super::{ManagerMatch, PathBuf, Project, T3Entry, Thread, buckets, catalog};
+    use super::{buckets, catalog, ManagerMatch, PathBuf, Project, T3Entry, Thread};
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -1949,11 +1949,9 @@ mod tests {
 
         // Switching vaults clears unsent saves from the previous vault.
         assert!(reread.note_saved(&root, &root.join("AGENTS.md")));
-        assert!(
-            reread
-                .matching_layers(std::path::Path::new("/other-vault"), &layers)
-                .is_empty()
-        );
+        assert!(reread
+            .matching_layers(std::path::Path::new("/other-vault"), &layers)
+            .is_empty());
     }
 
     #[test]
