@@ -2604,6 +2604,8 @@ pub(crate) fn render_update_status(
     let progress = updater::status::progress(&status);
     let p = brand::palette(cx);
     let available = matches!(status, updater::status::CheckStatus::Available(_));
+    let retry =
+        cfg!(target_os = "linux") && matches!(status, updater::status::CheckStatus::Failed(_));
     Some(
         h_flex()
             .w_full()
@@ -2678,6 +2680,19 @@ pub(crate) fn render_update_status(
                     )
                 },
             )
+            .when(retry, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("{id}-retry-update")))
+                        .debug_selector(move || format!("{id}-retry-update"))
+                        .ghost()
+                        .small()
+                        .label("Retry")
+                        .on_click(|_, _, cx| {
+                            updater::check();
+                            cx.refresh_windows();
+                        }),
+                )
+            })
             .when(available, |row| {
                 row.child(
                     Button::new(SharedString::from(format!("{id}-install-update")))

@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{Read, Seek},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub mod channel;
@@ -439,6 +439,36 @@ fn client() -> Result<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(300))
         .build()?)
 }
+fn fetch_metadata(key: &str, path: &Path, limit: u64, deadline: Instant) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ensure!(!remaining.is_zero(), "The update check timed out");
+    let fetch = || -> Result<()> {
+        let response = client()?
+            .get(format!("{ORIGIN}{key}"))
+            .timeout(remaining)
+            .send()?
+            .error_for_status()?;
+        let mut bytes = Vec::new();
+        response.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= limit, "Download exceeds size limit");
+        fs::write(path, bytes)?;
+        Ok(())
+    };
+    let result = fetch();
+    ensure!(
+        Instant::now() < deadline
+            && !result
+                .as_ref()
+                .is_err_and(|error| error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                })),
+        "The update check timed out"
+    );
+    result
+}
+
 fn download(key: &str, path: &Path, limit: u64) -> Result<()> {
     download_controlled(
         key,
@@ -509,9 +539,6 @@ fn download_controlled(
 }
 
 /// A private keyring and empty homedir exclude user keyrings and network key lookup.
-fn verify(gpgv: &Path, data: &Path, sig: &Path, directory: &Path) -> Result<()> {
-    verify_authority(gpgv, data, sig, directory, KEY, FINGERPRINT)
-}
 fn verify_authority(
     gpgv: &Path,
     data: &Path,
@@ -519,6 +546,7 @@ fn verify_authority(
     directory: &Path,
     public_key: &str,
     fingerprint: &str,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let armored: String = public_key
         .lines()
@@ -529,7 +557,8 @@ fn verify_authority(
     let key = base64::engine::general_purpose::STANDARD.decode(armored)?;
     let keyring = directory.join("trusted.gpg");
     fs::write(&keyring, key)?;
-    let output = Command::new(gpgv)
+    let mut verifier = Command::new(gpgv);
+    verifier
         .args(["--homedir"])
         .arg(directory)
         .args(["--keyring"])
@@ -537,14 +566,17 @@ fn verify_authority(
         .args(["--status-fd", "1"])
         .arg(sig)
         .arg(data)
-        .env_remove("GNUPGHOME")
-        .output()
-        .context("Packaged signature verifier could not run")?;
-    ensure!(
-        output.status.success(),
-        "Release signature verification failed"
-    );
-    let status = String::from_utf8(output.stdout)?;
+        .env_remove("GNUPGHOME");
+    let (exit, stdout) = if let Some(deadline) = deadline {
+        verifier_output_before(&mut verifier, directory, deadline)?
+    } else {
+        let output = verifier
+            .output()
+            .context("Packaged signature verifier could not run")?;
+        (output.status, output.stdout)
+    };
+    ensure!(exit.success(), "Release signature verification failed");
+    let status = String::from_utf8(stdout)?;
     ensure!(
         status.lines().any(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
@@ -558,12 +590,46 @@ fn verify_authority(
     Ok(())
 }
 
-pub fn check(beta: bool, current: u64, gpgv: &Path) -> Result<Option<Release>> {
+fn verifier_output_before(
+    verifier: &mut Command,
+    directory: &Path,
+    deadline: Instant,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    ensure!(Instant::now() < deadline, "The update check timed out");
+    // A file lets the verifier finish even when status exceeds a pipe buffer.
+    let mut stdout = tempfile::tempfile_in(directory)?;
+    let mut child = verifier
+        .stdout(stdout.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Packaged signature verifier could not run")?;
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                result.context("Could not wait for the packaged signature verifier")?;
+                anyhow::bail!("The update check timed out");
+            }
+        }
+    };
+    stdout.rewind()?;
+    let mut status = Vec::new();
+    stdout.read_to_end(&mut status)?;
+    Ok((exit, status))
+}
+
+pub fn check(beta: bool, current: u64, gpgv: &Path, deadline: Instant) -> Result<Option<Release>> {
     let channel = if beta { "beta" } else { "stable" };
     let release = descriptor(
         &format!("okilum/linux/{channel}/latest.json"),
         channel,
         gpgv,
+        deadline,
     )?;
     Ok(newer_release(release, current))
 }
@@ -572,13 +638,21 @@ fn newer_release(release: Release, current: u64) -> Option<Release> {
     (release.build > current).then_some(release)
 }
 
-fn descriptor(key: &str, channel: &str, gpgv: &Path) -> Result<Release> {
+fn descriptor(key: &str, channel: &str, gpgv: &Path, deadline: Instant) -> Result<Release> {
     let dir = tempfile::tempdir()?;
     let descriptor = dir.path().join("release.json");
     let sig = dir.path().join("release.json.sig");
-    download(key, &descriptor, 64 * 1024)?;
-    download(&format!("{key}.sig"), &sig, 16 * 1024)?;
-    verify(gpgv, &descriptor, &sig, dir.path())?;
+    fetch_metadata(key, &descriptor, 64 * 1024, deadline)?;
+    fetch_metadata(&format!("{key}.sig"), &sig, 16 * 1024, deadline)?;
+    verify_authority(
+        gpgv,
+        &descriptor,
+        &sig,
+        dir.path(),
+        KEY,
+        FINGERPRINT,
+        Some(deadline),
+    )?;
     let release: Release = serde_json::from_slice(&fs::read(descriptor)?)?;
     release.validate(channel)?;
     Ok(release)
@@ -655,6 +729,7 @@ impl Staged {
             directory.path(),
             public_key,
             fingerprint,
+            None,
         )?;
         ensure!(
             fs::metadata(&image)?.len() == release.size && sha(&image)? == release.sha256,
@@ -1244,10 +1319,27 @@ fn acceptance_prepare_inner(
     let descriptor = fixture.join("release.json");
     let sig = fixture.join("release.json.sig");
     ensure!(
-        verify(&gpgv, &descriptor, &sig, private.path()).is_err(),
+        verify_authority(
+            &gpgv,
+            &descriptor,
+            &sig,
+            private.path(),
+            KEY,
+            FINGERPRINT,
+            None
+        )
+        .is_err(),
         "Production verifier accepted fixture trust"
     );
-    verify_authority(&gpgv, &descriptor, &sig, private.path(), &key, fingerprint)?;
+    verify_authority(
+        &gpgv,
+        &descriptor,
+        &sig,
+        private.path(),
+        &key,
+        fingerprint,
+        None,
+    )?;
     eprintln!("APPIMAGE_PRODUCTION_REJECTED_VALID_FIXTURE");
     let release: Release = serde_json::from_slice(&fs::read(descriptor)?)?;
     release.validate_authority("beta", fingerprint)?;
@@ -2709,7 +2801,16 @@ trace_stage shell-start
             .success());
         let clean = tempfile::tempdir().unwrap();
         assert!(
-            verify(Path::new("gpgv"), &data, &sig, clean.path()).is_err(),
+            verify_authority(
+                Path::new("gpgv"),
+                &data,
+                &sig,
+                clean.path(),
+                KEY,
+                FINGERPRINT,
+                None
+            )
+            .is_err(),
             "normal mode never accepts test trust"
         );
         fs::write(&data, b"tampered").unwrap();
