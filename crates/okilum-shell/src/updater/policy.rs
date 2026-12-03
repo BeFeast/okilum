@@ -50,17 +50,22 @@ impl Mode {
         }
     }
     fn save(self, path: &Path) -> anyhow::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?;
-        std::fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(self.value().as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        save_preference(path, self.value().as_bytes())
     }
 }
+
+fn save_preference(path: &Path, value: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing settings directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(value)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 fn preference() -> &'static Mutex<Mode> {
     static MODE: OnceLock<Mutex<Mode>> = OnceLock::new();
     MODE.get_or_init(|| {
@@ -79,6 +84,43 @@ pub(super) fn set_mode(mode: Mode) -> anyhow::Result<()> {
     let mut current = preference().lock().unwrap();
     mode.save(&crate::reader_history::state_directory()?.join("update-mode"))?;
     *current = mode;
+    Ok(())
+}
+
+fn read_fallback_dns(path: &Path) -> bool {
+    !matches!(
+        std::fs::read_to_string(path).ok().as_deref().map(str::trim),
+        Some("off" | "false" | "0")
+    )
+}
+
+fn save_fallback_dns(enabled: bool, path: &Path) -> anyhow::Result<()> {
+    save_preference(path, if enabled { b"on" } else { b"off" })
+}
+
+fn fallback_dns_preference() -> &'static Mutex<bool> {
+    static FALLBACK_DNS: OnceLock<Mutex<bool>> = OnceLock::new();
+    FALLBACK_DNS.get_or_init(|| {
+        Mutex::new(
+            crate::reader_history::state_directory()
+                .ok()
+                .map(|p| read_fallback_dns(&p.join("appimage-fallback-dns")))
+                .unwrap_or(true),
+        )
+    })
+}
+
+pub(crate) fn fallback_dns_enabled() -> bool {
+    *fallback_dns_preference().lock().unwrap()
+}
+
+pub(super) fn set_fallback_dns_enabled(enabled: bool) -> anyhow::Result<()> {
+    let mut current = fallback_dns_preference().lock().unwrap();
+    save_fallback_dns(
+        enabled,
+        &crate::reader_history::state_directory()?.join("appimage-fallback-dns"),
+    )?;
+    *current = enabled;
     Ok(())
 }
 
@@ -120,7 +162,7 @@ pub(super) static DOWNLOAD: Download = Download(Mutex::new(None));
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
     #[test]
     fn preference_migrates_and_round_trips_every_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -132,6 +174,18 @@ mod tests {
             mode.save(&path).unwrap();
             assert_eq!(Mode::read(&path), mode);
         }
+    }
+    #[test]
+    fn fallback_dns_preference_defaults_on_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("appimage-fallback-dns");
+        assert!(read_fallback_dns(&path));
+        std::fs::write(&path, "unknown").unwrap();
+        assert!(read_fallback_dns(&path));
+        save_fallback_dns(false, &path).unwrap();
+        assert!(!read_fallback_dns(&path));
+        save_fallback_dns(true, &path).unwrap();
+        assert!(read_fallback_dns(&path));
     }
     #[test]
     fn cancellation_cannot_publish_ready_and_next_transfer_starts_clean() {
@@ -193,8 +247,9 @@ mod tests {
         }
         assert_eq!(feed.checks, if mode == Mode::Off { 0 } else { 2 });
         // Positive control for Off: a real manual check must reach this feed.
-        assert!(schedule.run(period, Trigger::Manual, true, period, || feed
-            .check(mode.download(false))));
+        assert!(schedule.run(period, Trigger::Manual, true, period, || {
+            feed.check(mode.download(false))
+        }));
         assert_eq!(feed.checks, if mode == Mode::Off { 1 } else { 3 });
         assert_eq!(feed.installs, 0, "discovery/download never installs");
         feed

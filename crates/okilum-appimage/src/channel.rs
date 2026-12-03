@@ -114,10 +114,11 @@ pub fn discover(
     current: u64,
     source: &str,
     gpgv: &Path,
+    http: &crate::UpdateHttp,
     deadline: Instant,
 ) -> Result<Resolution> {
     discover_with(path, current, source, |key, channel| {
-        descriptor(key, channel, gpgv, deadline)
+        descriptor(key, channel, gpgv, http, deadline)
     })
 }
 
