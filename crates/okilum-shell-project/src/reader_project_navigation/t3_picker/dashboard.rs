@@ -3,6 +3,7 @@ use super::manager::ManagerMatch;
 use super::*;
 use gpui::{Hsla, WeakEntity};
 use gpui_component::StyledExt as _;
+use okilum_core::agent_skills::{self, Snapshot};
 use okilum_core::projects::dashboard::{Blocks, Sources};
 use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
@@ -580,6 +581,11 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .as_ref()
         .and(blocks.rules.as_ref())
         .map(|rules| rules_card::<H>(rules, cx));
+    let skills_card = entry
+        .vault_folder
+        .as_ref()
+        .and(blocks.skills.as_ref())
+        .map(|skills| skills_card::<H>(skills, cx));
     // Without T3 threads the thread blocks have no source: the error line
     // above explains it, so they are hidden instead of shown empty.
     let threads_available = directory.thread_error(entry).is_none();
@@ -632,7 +638,15 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                             grid.child(running_card).child(done_card)
                         })
                         .child(notes_card)
-                        .children(rules_card),
+                        .when_some(rules_card, |grid, rules| {
+                            grid.child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .child(rules)
+                                    .children(skills_card),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
@@ -685,7 +699,52 @@ fn rules_card<H: Host>(
         })
 }
 
-/// One of the four dashboard blocks: a light card with an uppercase title
+fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    card("Skills", "", cx)
+        .children(snapshot.diagnostics.iter().map(|diagnostic| {
+            div()
+                .text_sm()
+                .text_color(palette.warning)
+                .child(diagnostic.clone())
+        }))
+        .children(snapshot.skills.iter().enumerate().map(|(index, skill)| {
+            let source = skill.source.clone();
+            let tag = pill(skill.provider.folder(), Tone::Neutral, cx);
+            let description = skill.description.lines().next().map(str::to_owned);
+            item_row(Some(tag), skill.name.clone(), description, cx)
+                .id(("t3-skill", index))
+                .cursor_pointer()
+                .hover(|row| row.text_color(palette.link))
+                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                    match agent_skills::open_source(host.vault_root(), &source) {
+                        Ok(path) => {
+                            host.open_dashboard_note(
+                                &okilum_core::vault::note_path(&path),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            host.set_link_notice(format!("Could not open skill: {error}"));
+                            cx.notify();
+                        }
+                    }
+                }))
+        }))
+        .when(
+            snapshot.skills.is_empty() && snapshot.diagnostics.is_empty(),
+            |card| {
+                card.child(empty(
+                    "No project skills found.",
+                    "Skills in .agents/skills and .claude/skills appear here.",
+                    cx,
+                ))
+            },
+        )
+}
+
+/// A dashboard block with an uppercase title
 /// and, on the right, where its rows come from.
 fn card<H: Host>(
     title: &'static str,

@@ -1,0 +1,66 @@
+# Issue #3489 (epic #1594): the project dashboard lists vault skills under
+# Rules, reloads their descriptions on file changes, and opens their source.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: state/demo/@index.md
+    kind: text
+    text: '# Demo'
+  - path: state/demo/AGENTS.md
+    kind: text
+    text: 'Use the project skills.'
+  - path: state/demo/.agents/skills/review/SKILL.md
+    kind: text
+    text: |
+      ---
+      name: review
+      description: Review the demo changes.
+      ---
+      Check the demo for regressions.
+  - path: state/demo/.claude/skills/ship/SKILL.md
+    kind: text
+    text: |
+      ---
+      name: ship
+      description: Prepare the demo release.
+      ---
+      Publish the demo release notes.
+t3_projects:
+  projects:
+    - id: demo
+      title: Demo
+      workspaceRoot: /fixture/demo
+      trackedFolders: [{path: '{vault}/state/demo'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Demo
+  - id: skills-card
+    keys: [Return]
+    wait: 2
+    text_order: [RULES, SKILLS, review, Review the demo changes, ship, Prepare the demo release]
+  - id: refresh-description
+    vault_replace:
+      path: state/demo/.claude/skills/ship/SKILL.md
+      before: Prepare the demo release.
+      after: Package the demo release.
+    wait: 3
+    text: Package the demo release
+  - id: open-skill
+    click_word: ship
+    wait: 2
+    text: Publish the demo release notes
