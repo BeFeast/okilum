@@ -1104,7 +1104,7 @@ impl Reader {
                 .input()
                 .read(cx)
                 .top_visible_line()
-                .and_then(|line| self.draft_outline.current(line));
+                .and_then(|line| self.draft_outline.snapshot.current(line));
         }
         let top = self
             .pane
