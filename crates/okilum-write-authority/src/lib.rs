@@ -1279,8 +1279,11 @@ impl WriterLease {
     }
 }
 /// Identity of a folder read from an open handle of that folder, so it names
-/// the folder object itself rather than whatever is at its path later.
-#[derive(Clone, Debug)]
+/// the folder object itself rather than whatever is at its path later. Read
+/// from a handle of a regular file it names that file the same way (creation
+/// receipts for Undo, #3400). Where the filesystem reports a creation time it
+/// is part of the identity, so a recycled inode number does not match.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderIdentity(Identity);
 impl FolderIdentity {
     /// Read from `folder`, a handle opened on the folder without following

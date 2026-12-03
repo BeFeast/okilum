@@ -239,6 +239,20 @@ impl SessionGateway {
 
     /// One request with the session; a refused cookie is read again from
     /// the store once (the panel may have signed in since).
+    /// One `project.update` through T3's web app's own project mutation
+    /// route; T3 answers with the project as committed.
+    fn update_project(&self, command: &Value) -> GatewayResult<Project> {
+        let url = self.env.endpoint("/api/projects/mutate");
+        let value = self.send(true, || {
+            self.http
+                .post(url.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(command.to_string())
+        })?;
+        serde_json::from_value(value)
+            .map_err(|error| GatewayError::Protocol(format!("/api/projects/mutate: {error}")))
+    }
+
     fn send(
         &self,
         write: bool,
@@ -479,6 +493,31 @@ impl ManagerGateway for SessionGateway {
         Ok(project)
     }
 
+    /// `project.update` with only `trackFolders` (#3400).
+    fn track_folder(&self, project_id: &str, path: &str, name: &str) -> GatewayResult<Project> {
+        let project = self.update_project(&tracked_folders_command(
+            project_id,
+            Some((path, name)),
+            None,
+        ))?;
+        if project.id != project_id || !tracks(&project, path) {
+            return Err(GatewayError::Protocol(
+                "T3 did not keep the tracked folder".into(),
+            ));
+        }
+        Ok(project)
+    }
+
+    /// `project.update` with only `untrackFolders` (#3400).
+    fn untrack_folder(&self, project_id: &str, path: &str) -> GatewayResult<Project> {
+        let project =
+            self.update_project(&tracked_folders_command(project_id, None, Some(path)))?;
+        if project.id != project_id || tracks(&project, path) {
+            return Err(GatewayError::Protocol("T3 still tracks the folder".into()));
+        }
+        Ok(project)
+    }
+
     /// T3's web app's own «Add project»: `project.create` with a new
     /// project id. T3 answers with the project it registered.
     fn create_project(&self, title: &str, workspace_root: &str) -> GatewayResult<Project> {
@@ -549,6 +588,50 @@ impl ManagerGateway for SessionGateway {
     fn configure_model(&self, _: &str, _: &ModelSelection) -> GatewayResult<ThreadConfiguration> {
         unsupported("configure models")
     }
+}
+
+/// The `project.update` command that changes only the tracked folders:
+/// T3 applies `trackFolders`/`untrackFolders` to the list it has, so a
+/// concurrent edit elsewhere is not undone and no other setting is sent.
+pub(crate) fn tracked_folders_command(
+    project_id: &str,
+    track: Option<(&str, &str)>,
+    untrack: Option<&str>,
+) -> Value {
+    let mut command = json!({
+        "type": "project.update",
+        "commandId": uuid::Uuid::new_v4().to_string(),
+        "projectId": project_id,
+    });
+    if let Some((path, name)) = track {
+        command["trackFolders"] = json!([{ "path": path, "name": name }]);
+    }
+    if let Some(path) = untrack {
+        command["untrackFolders"] = json!([path]);
+    }
+    command
+}
+
+/// Compare the path spelling T3 returns with the slash-separated request.
+/// Recognize Windows paths even when Okilum is running on a different OS.
+pub(crate) fn tracks(project: &Project, path: &str) -> bool {
+    project
+        .tracked_folders
+        .iter()
+        .flatten()
+        .any(|folder| same_tracked_path(&folder.path, path))
+}
+
+fn same_tracked_path(left: &str, right: &str) -> bool {
+    let windows = |path: &str| {
+        path.starts_with(r"\\")
+            || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+    };
+    if windows(left) || windows(right) {
+        return left.replace('\\', "/").trim_end_matches('/')
+            == right.replace('\\', "/").trim_end_matches('/');
+    }
+    left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
 /// The gateway the Projects page and the icon dialog use for one saved T3
@@ -709,6 +792,20 @@ impl ManagerGateway for PairedGateway {
         self.projects_call(
             |s| s.set_project_icon(project_id, icon),
             |m| m.set_project_icon(project_id, icon),
+        )
+    }
+
+    fn track_folder(&self, project_id: &str, path: &str, name: &str) -> GatewayResult<Project> {
+        self.projects_call(
+            |s| s.track_folder(project_id, path, name),
+            |m| m.track_folder(project_id, path, name),
+        )
+    }
+
+    fn untrack_folder(&self, project_id: &str, path: &str) -> GatewayResult<Project> {
+        self.projects_call(
+            |s| s.untrack_folder(project_id, path),
+            |m| m.untrack_folder(project_id, path),
         )
     }
 

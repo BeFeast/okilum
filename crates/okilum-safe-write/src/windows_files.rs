@@ -441,6 +441,12 @@ impl Directory {
             self._ancestors.last().context("Missing pinned directory")?,
         )
     }
+    /// Read the registration identity from the pinned directory handle.
+    pub fn folder_identity(&self) -> Result<okilum_write_authority::FolderIdentity> {
+        okilum_write_authority::FolderIdentity::from_file(
+            self._ancestors.last().context("Missing pinned directory")?,
+        )
+    }
     pub fn read(&self, name: &OsStr) -> Result<(File, Vec<u8>, Information)> {
         read_file(&self.child(name)?)
     }

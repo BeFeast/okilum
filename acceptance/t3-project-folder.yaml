@@ -1,0 +1,125 @@
+# A T3 project without a folder in the vault gets one with one click (#3400):
+# the folder goes where @Schema/layout.yaml puts project state, T3 tracks it
+# (and only that changes), «No vault» goes and the vault blocks appear. Undo
+# reports that a created folder stays tracked and in place. An existing folder
+# can be linked without writing to it, and undoing that link only untracks it.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: '@Schema/layout.yaml'
+    kind: text
+    text: |
+      version: 1
+      layers:
+        state: "state/{domain}/{context}/{rest}"
+      domains:
+        - { area: AI, dir: ai }
+        - { area: Dev, dir: dev }
+        - { area: Music, dir: music }
+  - path: state/dev/research-desk/Plan.md
+    kind: text
+    text: |
+      # Research plan
+
+      Reading list.
+t3_projects:
+  projects:
+    - id: harbor
+      title: Harbor Tools
+      workspaceRoot: /fixture/harbor
+      pinnedAt: '2026-01-01T00:00:00Z'
+      trackedFolders: [{path: /fixture/harbor-docs, name: docs}]
+    - id: research
+      title: Research Desk
+      workspaceRoot: /fixture/research
+steps:
+  - id: choose-harbor
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Research Desk
+  - id: offer
+    keys: [Up, Return]
+    wait: 1
+    text_order: [Harbor Tools, vault, Create project folder, Dev, state/dev/harbor-tools]
+    vault_paths:
+      absent: [state/dev/harbor-tools]
+  - id: create
+    click_word: Create
+    click_region: [0, 85, 1366, 75]
+    wait: 2
+    region: [0, 38, 1366, 740]
+    text_order: [Harbor Tools, harbor-tools, Project folder for the T3 project Harbor Tools, Created state/dev/harbor-tools, Undo]
+    text_absent: Novault
+    t3_tracked:
+      project: harbor
+      paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
+    vault_paths:
+      present: [state/dev/harbor-tools/@index.md]
+      contains:
+        state/dev/harbor-tools/@index.md: "type: area-inventory"
+  - id: undo
+    click: [1298, 705]
+    wait: 2
+    region: [0, 38, 1366, 740]
+    text_order: [Harbor Tools, harbor-tools, Folder and T3 tracking kept]
+    text_absent: Novault
+    t3_tracked:
+      project: harbor
+      paths: [/fixture/harbor-docs, '{vault}/state/dev/harbor-tools']
+    vault_paths:
+      present: [state/dev/harbor-tools/@index.md, state/dev/research-desk/Plan.md]
+  - id: leave-harbor
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Research Desk
+  - id: filter-for-research
+    keys: [r, e, s, e, a, r, c, h]
+    wait: 1
+    text: Research Desk
+  - id: existing-folder-is-offered-for-linking
+    keys: [Return]
+    wait: 2
+    text_order: [Research Desk, vault, Link existing folder, state/dev/research-desk]
+  - id: link-keeps-the-folder-as-it-is
+    click_word: Link
+    click_region: [0, 85, 1366, 75]
+    wait: 2
+    text_order: [Research Desk, research-desk]
+    text_absent: Novault
+    t3_tracked:
+      project: research
+      paths: ['{vault}/state/dev/research-desk']
+    vault_paths:
+      present: [state/dev/research-desk/Plan.md]
+      absent: [state/dev/research-desk/@index.md]
+      contains:
+        state/dev/research-desk/Plan.md: Reading list.
+  - id: undo-link
+    click: [1298, 705]
+    wait: 2
+    region: [0, 38, 1366, 740]
+    text_order: [Research Desk, vault, Link existing folder, T3 no longer tracks]
+    t3_tracked:
+      project: research
+      paths: []
+    vault_paths:
+      present: [state/dev/research-desk/Plan.md]
+      absent: [state/dev/research-desk/@index.md]

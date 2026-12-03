@@ -883,3 +883,97 @@ fn a_paired_connection_reports_the_mcp_deadline_when_it_comes_first() {
     );
     assert_eq!(native_only.token_expires_at(), Some(now + 10 * day));
 }
+
+/// #3400: «Create project folder» changes only the tracked folders. The
+/// command carries `trackFolders`/`untrackFolders` and nothing else, so T3
+/// keeps every other setting (and folders another client added meanwhile).
+#[test]
+fn tracking_a_vault_folder_sends_only_tracked_folder_changes() {
+    let tracked = Arc::new(Mutex::new(vec![
+        json!({"path": "/repos/other", "name": "other"}),
+    ]));
+    let server = {
+        let tracked = tracked.clone();
+        FakeServer::start(move |request| {
+            assert_eq!(request.header("authorization"), Some("Bearer native-2520"));
+            assert_eq!(request.path(), "/api/projects/mutate");
+            let command = request.json();
+            let mut list = tracked.lock().unwrap();
+            for folder in command["trackFolders"].as_array().into_iter().flatten() {
+                list.push(folder.clone());
+            }
+            for path in command["untrackFolders"].as_array().into_iter().flatten() {
+                list.retain(|folder| folder["path"] != *path);
+            }
+            let mut project = t3_project("okilum", Value::Null, false);
+            project["trackedFolders"] = Value::Array(list.clone());
+            Response::json(200, project)
+        })
+    };
+    let env = Environment::new("native", &server.origin).unwrap();
+    let session = SessionGateway::native(
+        env.clone(),
+        Some(native_token(
+            &env,
+            "orchestration:read orchestration:operate",
+        )),
+    )
+    .unwrap();
+    let gateway = PairedGateway::new(
+        session,
+        Arc::new(Mcp {
+            connected: true,
+            icons: AtomicUsize::new(0),
+        }),
+    );
+    let folder = "/vault/state/dev/okilum";
+    let project = gateway.track_folder("okilum", folder, "vault").unwrap();
+    assert!(tracks(&project, folder));
+    assert!(tracks(&project, "/repos/other"), "other folders stay");
+    let project = gateway.untrack_folder("okilum", folder).unwrap();
+    assert!(!tracks(&project, folder));
+    assert!(tracks(&project, "/repos/other"));
+
+    let requests = server.requests();
+    let commands: Vec<Value> = mutations(&requests).iter().map(|r| r.json()).collect();
+    assert_eq!(commands.len(), 2);
+    let keys = |command: &Value| {
+        let mut keys: Vec<_> = command.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&commands[0]),
+        ["commandId", "projectId", "trackFolders", "type"]
+    );
+    assert_eq!(commands[0]["type"], "project.update");
+    assert_eq!(
+        commands[0]["trackFolders"],
+        json!([{"path": folder, "name": "vault"}])
+    );
+    assert_eq!(
+        keys(&commands[1]),
+        ["commandId", "projectId", "type", "untrackFolders"]
+    );
+    assert_eq!(commands[1]["untrackFolders"], json!([folder]));
+}
+
+/// T3 answering without the folder is an error, not a silent success.
+#[test]
+fn a_tracked_folder_t3_did_not_keep_is_an_error() {
+    let server =
+        FakeServer::start(|_| Response::json(200, t3_project("okilum", Value::Null, false)));
+    let env = Environment::new("native", &server.origin).unwrap();
+    let session = SessionGateway::native(
+        env.clone(),
+        Some(native_token(
+            &env,
+            "orchestration:read orchestration:operate",
+        )),
+    )
+    .unwrap();
+    let error = session
+        .track_folder("okilum", "/vault/x", "vault")
+        .unwrap_err();
+    assert!(error.to_string().contains("did not keep"), "{error}");
+}

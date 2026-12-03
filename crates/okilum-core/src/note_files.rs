@@ -7,7 +7,9 @@ use std::fs::File;
 use std::path::{Component, Path};
 
 mod copy;
+mod project_folder;
 pub use copy::PreparedCopy;
+pub use project_folder::create_folder_with_notes;
 
 /// Create an empty Markdown note exclusively in an existing real folder.
 /// Walk relative directories through descriptors: symlink substitution cannot

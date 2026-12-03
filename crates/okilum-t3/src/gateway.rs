@@ -164,6 +164,26 @@ pub trait ManagerGateway: Send + Sync {
         ))
     }
 
+    /// Adds `path` (absolute, on the T3 host) to the project's tracked
+    /// folders under `name` (#3400): T3's `project.update` with
+    /// `trackFolders`, applied to the list as the server has it, so nothing
+    /// else about the project changes. Returns the project read back.
+    fn track_folder(&self, project_id: &str, path: &str, name: &str) -> GatewayResult<Project> {
+        let _ = (project_id, path, name);
+        Err(GatewayError::Protocol(
+            "This T3 connection cannot change tracked folders".into(),
+        ))
+    }
+
+    /// Removes `path` from the project's tracked folders: `project.update`
+    /// with `untrackFolders`. The folder itself is not touched.
+    fn untrack_folder(&self, project_id: &str, path: &str) -> GatewayResult<Project> {
+        let _ = (project_id, path);
+        Err(GatewayError::Protocol(
+            "This T3 connection cannot change tracked folders".into(),
+        ))
+    }
+
     /// Registers `workspace_root` (a directory on the T3 host) as a new T3
     /// project named `title` (#1475): T3's own `project.create`. The root
     /// must exist; T3 refuses a root it already has. Returns the project.
