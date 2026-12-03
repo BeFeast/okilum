@@ -374,17 +374,18 @@ impl Reader {
                         this.close_recent_gallery(window, cx);
                         if listed && !this.open_archive_shortcut(&target.relative, cx) {
                             if let Some((other_root, other_rel)) = vault_target {
-                                if let Err(error) = reader_open::open_window(
-                                    Opts {
-                                        vault: Some(other_root),
-                                        note: Some(other_rel),
-                                        session_directory: this.session_directory.clone(),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                ) {
-                                    reader_open::show_error(error, cx);
-                                }
+                                let opts = Opts {
+                                    vault: Some(other_root),
+                                    note: Some(other_rel),
+                                    session_directory: this.session_directory.clone(),
+                                    ..Default::default()
+                                };
+                                // Opening a window reads the registered Readers, including this one (#3466).
+                                cx.defer(move |cx| {
+                                    if let Err(error) = reader_open::open_window(opts, cx) {
+                                        reader_open::show_error(error, cx);
+                                    }
+                                });
                             } else {
                                 this.open_recent_file(PathBuf::from(&target.relative), window, cx);
                             }

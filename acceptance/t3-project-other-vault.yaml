@@ -1,0 +1,34 @@
+# Selecting a T3 project in another vault opens the destination prompt.
+appearance: light
+note: '# Orchard workspace'
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+  vault_open: ask
+region: [0, 0, 1366, 768]
+ready_text: Orchard workspace
+rig:
+  persistent_pointer: true
+companion_vault:
+  dir: harbor
+  generate:
+    - path: .okilum/vault.json
+      kind: text
+      text: '{"version": 1, "name": "Harbor Archive"}'
+    - path: index.md
+      kind: text
+      text: '# Harbor Beacon'
+t3_projects:
+  projects:
+    - {id: harbor, title: Beacon Project, workspaceRoot: '{vault}/../harbor'}
+steps:
+  - id: show-project
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Beacon Project
+  - id: activate-project
+    keys: [Return]
+    wait: 2
+    text_order: [Open another vault, Where should, Remember my choice]
