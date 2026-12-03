@@ -138,6 +138,16 @@ rename and does not modify the vault.
 **Typed note views extension (2026-10-07, #636):** [typed views and Tasks editing](typed-note-views.md) defines native views over plain Markdown, explicit revision-checked task edits and Undo. The reader/MCP protocol remains read-only.
 The app owns the renderer and supported displays and actions, and vaults can supply declarative queries in `type: view` notes under `@views/`.
 
+**Views extension (2026-11-24, #3262):** [declarative views](views.md) adds
+`type: view` notes under `@views/` with fenced `view` query blocks validated by
+`@Schema/view.schema.json`. The app owns the renderer and the closed set of
+displays and revision-bound actions; view definitions execute no code and never
+modify canonical notes on their own. The reader/MCP protocol gains the read-only
+`run_view` and `validate_view` tools and stays read-only. Bases stays deferred
+(§3, §9): Okilum does not read `.base` files. Project records (Decisions,
+Reports, Handovers) are built-in view templates that a vault
+`@views/project-<tab>.md` can override.
+
 **Remote Log view extension (2026-10-20, #1441):** [vault-scoped Kibana sources](remote-log-view.md)
 adds explicit Discover import and bounded remote history in the existing Log view.
 Credentials use OS storage; event data stays session-only. The [internal-search protocol](kibana-internal-search.md) (#2388) supports direct
