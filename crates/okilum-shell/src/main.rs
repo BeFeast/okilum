@@ -764,6 +764,7 @@ struct Reader {
     /// row, not the folder, then stands for it in the tree.
     tree_index_entry: Option<String>,
     tree_focus: FocusHandle,
+    now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.

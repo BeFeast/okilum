@@ -2,7 +2,9 @@
 //! Snapshot reads run on the background executor. Render only draws the
 //! accepted [`okilum_core::now_feed::NowFeed`].
 mod actions;
+mod navigation;
 use super::*;
+use navigation::{Entry, Key, Navigation, RowId};
 use okilum_core::now_feed::{
     self, FeedOpen, LoadOutcome, PresentedGroup, PresentedItem, PresentedRow,
 };
@@ -23,6 +25,7 @@ pub(super) struct Cache {
     freshness_timer: Option<gpui::Task<()>>,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
+    navigation: Navigation,
     pub(super) ideas: ideas::Panel,
 }
 
@@ -49,6 +52,7 @@ impl Cache {
             self.freshness_timer = None;
             self.targets = Default::default();
             self.actions = Default::default();
+            self.navigation = Default::default();
             self.ideas = Default::default();
             self.root = root.to_owned();
         }
@@ -180,24 +184,22 @@ impl Reader {
         if self.now_feed.freshness_timer.is_some() {
             return;
         }
-        self.now_feed.freshness_timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(FRESHNESS_CHECK_INTERVAL)
-                    .await;
-                let keep_running = this.update(cx, |this, cx| {
-                    if !this.showing_now_feed() || !this.now_feed_ready() {
-                        this.now_feed.freshness_timer = None;
-                        return false;
-                    }
-                    if this.now_feed.refresh_freshness(chrono::Local::now()) {
-                        cx.notify();
-                    }
-                    true
-                });
-                if !matches!(keep_running, Ok(true)) {
-                    break;
+        self.now_feed.freshness_timer = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(FRESHNESS_CHECK_INTERVAL)
+                .await;
+            let keep_running = this.update(cx, |this, cx| {
+                if !this.showing_now_feed() || !this.now_feed_ready() {
+                    this.now_feed.freshness_timer = None;
+                    return false;
                 }
+                if this.now_feed.refresh_freshness(chrono::Local::now()) {
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(keep_running, Ok(true)) {
+                break;
             }
         }));
     }
@@ -255,8 +257,12 @@ impl Reader {
         }
     }
 
+    pub(super) fn can_focus_now_feed(&self) -> bool {
+        self.showing_now_feed() && self.now_feed_ready() && !self.now_feed.ideas.open
+    }
+
     pub(super) fn render_now_feed(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -280,9 +286,9 @@ impl Reader {
             Some(freshness) => ("—", freshness.warning.as_ref()),
             None => ("—", None),
         };
-        let mut body = v_flex().w_full().min_w_0().pb_2();
+        let mut banners = Vec::new();
         if let Some(banner) = stale_warning {
-            body = body.child(widgets::warning(
+            banners.push(widgets::warning(
                 "now-feed-stale",
                 banner.summary.clone(),
                 banner.tooltip.clone(),
@@ -290,7 +296,7 @@ impl Reader {
             ));
         }
         if let Some(banner) = &presented.warnings {
-            body = body.child(widgets::warning(
+            banners.push(widgets::warning(
                 "now-feed-warnings",
                 banner.summary.clone(),
                 banner.tooltip.clone(),
@@ -298,38 +304,85 @@ impl Reader {
             ));
         }
         if let Some(banner) = &presented.banner {
-            body = body.child(widgets::warning(
+            banners.push(widgets::warning(
                 "now-feed-t3",
                 banner.summary.clone(),
                 banner.tooltip.clone(),
                 cx,
             ));
         }
-        if presented.is_empty() {
-            body = body
-                .child(self.feed_empty_state(stamp, cx))
-                .child(self.now_intention_form(window, cx));
+        let entries = if presented.is_empty() {
+            banners.push(self.feed_empty_state(stamp, cx));
+            vec![Entry::Intention]
         } else {
-            for group in &presented.groups {
-                body = body.child(self.feed_group(group, window, cx));
-            }
+            navigation::entries(&presented.groups, &self.sidebar)
+        };
+        let toolbar = self.now_toolbar(format!("Feed · snapshot {stamp}"), true, cx);
+        self.now_feed.navigation.reconcile(
+            entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| entry.stop(banners.len() + index))
+                .collect(),
+        );
+        if self.now_feed_focus.is_focused(window) {
+            self.now_feed.navigation.select_first();
         }
+        let banner_count = banners.len();
+        let mut body = v_flex()
+            .id("now-feed-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .pb_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.now_feed.navigation.scroll)
+            .children(
+                banners
+                    .into_iter()
+                    .map(|banner| div().flex_none().child(banner)),
+            );
+        for (index, entry) in entries.into_iter().enumerate() {
+            body = body.child(div().flex_none().child(self.render_feed_entry(
+                entry,
+                banner_count + index,
+                window,
+                cx,
+            )));
+        }
+
         v_flex()
             .id("now-sidebar")
             .debug_selector(|| "now-feed".into())
+            .key_context("NowFeed")
+            .track_focus(&self.now_feed_focus)
+            .on_action(
+                cx.listener(|this, _: &FeedUp, window, cx| this.feed_key(Key::Up, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FeedDown, window, cx| this.feed_key(Key::Down, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FeedLeft, window, cx| this.feed_key(Key::Left, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FeedRight, window, cx| {
+                    this.feed_key(Key::Right, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FeedOpenRow, window, cx| {
+                this.feed_key(Key::Enter, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FeedFocusField, window, cx| {
+                this.feed_key(Key::Tab, window, cx)
+            }))
             .w_full()
             .h_full()
             .min_h_0()
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
-            .child(self.now_toolbar(format!("Feed · snapshot {stamp}"), true, cx))
-            .child(
-                div()
-                    .id("now-feed-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(toolbar)
+            .child(body)
             .child(self.now_tree_footer("Tree", cx))
             .into_any_element()
     }
@@ -368,157 +421,107 @@ impl Reader {
             .into_any_element()
     }
 
-    fn feed_group(
-        &self,
-        group: &PresentedGroup,
+    fn render_feed_entry(
+        &mut self,
+        entry: Entry<'_>,
+        child_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = format!("feed-{}", group.id);
-        let open = !self.sidebar.now_collapsed.contains(&key);
-        let mut section = v_flex().w_full().min_w_0().child(self.now_heading(
-            key,
-            group.title.to_owned(),
-            group.count,
-            false,
-            cx,
-        ));
-        if !open {
-            return section.into_any_element();
-        }
-        if group.id == "available" {
-            section = section.child(self.now_intention_form(window, cx));
-        }
-        for block in &group.sections {
-            if let Some(title) = block.title {
-                section = section.child(
-                    div()
-                        .px_3()
-                        .h(px(22.))
-                        .text_size(px(10.))
-                        .text_color(brand::palette(cx).text_muted)
-                        .child(title.to_owned()),
-                );
-            }
-            for row in &block.rows {
-                section = section.child(self.feed_presented_row(row, window, cx));
-            }
-        }
-        section = section.child(self.feed_hidden(group, window, cx));
-        section.into_any_element()
-    }
-
-    fn feed_hidden(
-        &self,
-        group: &PresentedGroup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if group.id != "waiting" || group.hidden_count == 0 {
-            return div().into_any_element();
-        }
-        let key = "feed-waiting-hidden";
-        let expanded = self.sidebar.now_expanded.contains(key);
-        if expanded && !group.hidden.is_empty() {
-            let reader = cx.entity().downgrade();
-            let mut list = v_flex().w_full().min_w_0();
-            for item in &group.hidden {
-                list = list.child(self.feed_item(item, "now-feed-hidden", window, cx));
-            }
-            list = list.child(
+        let id = entry.id();
+        let selected = self.now_feed.navigation.is_selected(child_index);
+        let tokens = brand::palette(cx);
+        let hover = brand::reader_palette(cx).hover;
+        let (row, expanded_store) = match entry {
+            Entry::Heading(group, open) => (
+                Self::now_heading_row(
+                    &navigation::group_key(group),
+                    group.title.to_owned(),
+                    group.count,
+                    open,
+                    cx,
+                ),
+                false,
+            ),
+            Entry::Fold(project, count, _) => (
                 div()
-                    .id("now-feed-show-less")
-                    .debug_selector(|| "now-feed-show-less".into())
+                    .id(SharedString::from(format!("now-feed-fold-{project}")))
+                    .debug_selector(|| "now-feed-project".into())
+                    .w_full()
                     .px_3()
                     .py_1()
                     .cursor_pointer()
-                    .text_size(px(11.))
-                    .text_color(brand::palette(cx).text_muted)
-                    .on_click(move |_, _, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            this.toggle_now_section(key, true, cx);
-                        });
-                    })
-                    .child("Show less"),
-            );
-            return list.into_any_element();
-        }
-        let count = group.hidden_count;
-        let expandable = !group.hidden.is_empty();
-        let reader = cx.entity().downgrade();
-        let label = format!("+{count} more");
-        div()
-            .id("now-feed-hidden-count")
-            .debug_selector(|| "now-feed-hidden-count".into())
-            .px_3()
-            .py_1()
-            .text_size(px(11.))
-            .text_color(brand::palette(cx).text_muted)
-            .when(expandable, |row| {
-                row.cursor_pointer().on_click(move |_, _, cx| {
-                    let _ = reader.update(cx, |this, cx| {
-                        this.toggle_now_section(key, true, cx);
-                    });
-                })
-            })
-            .child(label)
-            .into_any_element()
-    }
-
-    fn feed_presented_row(
-        &self,
-        row: &PresentedRow,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match row {
-            PresentedRow::Item(item) => self.feed_item(item, "now-feed-row", window, cx),
-            PresentedRow::Fold {
-                project,
+                    .when(!selected, |row| row.hover(move |style| style.bg(hover)))
+                    .child(format!("{project}: {count} items")),
+                true,
+            ),
+            Entry::Hidden {
                 count,
-                items,
-            } => {
-                let key = format!("feed-fold-{project}");
-                let open = self.sidebar.now_expanded.contains(&key);
-                let reader = cx.entity().downgrade();
-                let toggle_key = key.clone();
-                let hover = brand::reader_palette(cx).hover;
-                let mut block = v_flex().w_full().min_w_0().child(
-                    div()
-                        .id(SharedString::from(format!("now-feed-fold-{project}")))
-                        .debug_selector(|| "now-feed-project".into())
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(hover))
-                        .on_click(move |_, _, cx| {
-                            let key = toggle_key.clone();
-                            let _ = reader.update(cx, |this, cx| {
-                                this.toggle_now_section(&key, true, cx);
-                            });
-                        })
-                        .child(format!("{project}: {count} items")),
-                );
-                if open {
-                    for item in items {
-                        block = block.child(self.feed_item(item, "now-feed-row", window, cx));
-                    }
-                }
-                block.into_any_element()
+                expandable,
+                open,
+            } => (
+                div()
+                    .id(if open {
+                        "now-feed-show-less"
+                    } else {
+                        "now-feed-hidden-count"
+                    })
+                    .debug_selector(move || {
+                        if open {
+                            "now-feed-show-less"
+                        } else {
+                            "now-feed-hidden-count"
+                        }
+                        .into()
+                    })
+                    .px_3()
+                    .py_1()
+                    .when(expandable, |row| row.cursor_pointer())
+                    .text_size(px(11.))
+                    .text_color(tokens.text_muted)
+                    .child(if open {
+                        "Show less".to_owned()
+                    } else {
+                        format!("+{count} more")
+                    }),
+                true,
+            ),
+            Entry::Item(item, _, selector) => {
+                return self.feed_item(item, selector, child_index, selected, window, cx)
             }
+            Entry::Label(title) => {
+                return div()
+                    .px_3()
+                    .h(px(22.))
+                    .text_size(px(10.))
+                    .text_color(tokens.text_muted)
+                    .child(title.to_owned())
+                    .into_any_element()
+            }
+            Entry::Intention => return self.now_intention_form(window, cx),
+        };
+        if let Some(RowId::Section(key)) = id {
+            row.when(selected, |row| row.bg(tokens.selected))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_feed_row(child_index, window, cx);
+                    this.toggle_now_section(&key, expanded_store, cx);
+                }))
+                .into_any_element()
+        } else {
+            row.into_any_element()
         }
     }
 
     fn feed_item(
-        &self,
+        &mut self,
         item: &PresentedItem,
         selector: &'static str,
+        child_index: usize,
+        selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = item.open.clone();
-        let reader = cx.entity().downgrade();
         let control = match &item.open {
             FeedOpen::Live(id) => self
                 .waiting
@@ -533,18 +536,33 @@ impl Reader {
                 .and_then(|path| self.now_case_form(path, &item.id, window, cx))
                 .or_else(|| self.now_manager_form(item, window, cx)),
         };
+        let control = control.map(|form| {
+            if let Some(field) = form.field {
+                self.now_feed.navigation.set_field(child_index, field);
+            }
+            div()
+                .on_action(cx.listener(
+                    move |this, _: &gpui_component::input::Escape, window, cx| {
+                        this.select_feed_row(child_index, window, cx);
+                    },
+                ))
+                .child(form.element)
+                .into_any_element()
+        });
         widgets::item(
             item,
             selector,
+            selected,
             control,
-            move |_, window, cx| {
-                let _ = reader.update(cx, |this, cx| this.open_feed(&open, window, cx));
-            },
+            cx.listener(move |this, _, window, cx| {
+                this.select_feed_row(child_index, window, cx);
+                this.activate_feed_item(&open, window, cx);
+            }),
             cx,
         )
     }
 
-    fn open_feed(&mut self, open: &FeedOpen, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_feed_item(&mut self, open: &FeedOpen, window: &mut Window, cx: &mut Context<Self>) {
         match open {
             FeedOpen::Note(path) => self.open_note(path, None, window, cx),
             FeedOpen::Live(id) => {

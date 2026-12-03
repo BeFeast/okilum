@@ -11,12 +11,13 @@ use okilum_core::now_feed::PresentedItem;
 pub fn item(
     item: &PresentedItem,
     selector: &'static str,
+    selected: bool,
     control: Option<AnyElement>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let tokens = brand::palette(cx);
-    let hover = brand::reader_palette(cx).hover;
+    let palette = brand::reader_palette(cx);
     let tooltip = item.tooltip.clone();
     let row = v_flex()
         .id(SharedString::from(format!("now-feed-item-{}", item.id)))
@@ -27,7 +28,10 @@ pub fn item(
         .py_1()
         .rounded(px(3.))
         .cursor_pointer()
-        .hover(move |style| style.bg(hover))
+        .when(selected, |row| row.bg(tokens.selected))
+        .when(!selected, |row| {
+            row.hover(move |style| style.bg(palette.hover))
+        })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_click(on_click)
         .child(
