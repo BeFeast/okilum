@@ -790,7 +790,19 @@ def run(args, scenario, output, result):
         proc = None
         t3 = None
         t3_opened_url = None
+        update_proxy = None
         try:
+            if scenario.get('stall_appimage_update'):
+                update_proxy = socket.socket()
+                update_proxy.bind(('127.0.0.1', 0))
+                update_proxy.listen()
+                proxy_url = f'http://127.0.0.1:{update_proxy.getsockname()[1]}'
+                image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.write_bytes(b'AppImage update target fixture')
+                image.chmod(0o700)
+                rig.env.update(APPIMAGE=str(image), https_proxy=proxy_url,
+                               HTTPS_PROXY=proxy_url, no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
@@ -1066,6 +1078,21 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if update_proxy is not None:
+                update_proxy.setblocking(False)
+                # An unanswered connection must have reached the fixture.
+                try:
+                    connection, _ = update_proxy.accept()
+                except BlockingIOError:
+                    result['update_proxy_observed'] = False
+                    result['passed'] = False
+                else:
+                    with connection:
+                        connection.settimeout(1)
+                        result['update_proxy_observed'] = connection.recv(4096).startswith(b'CONNECT ')
+                    result['passed'] &= result['update_proxy_observed']
+                finally:
+                    update_proxy.close()
             if t3 is not None:
                 t3.close()
             for path in (root / 'home').rglob('reader-diagnostic.log'):

@@ -5,6 +5,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +74,15 @@ pub fn save(path: &Path, channel: Channel) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(path: &Path, current: u64, source: &str, gpgv: &Path) -> Result<Channel> {
+pub fn resolve(
+    path: &Path,
+    current: u64,
+    source: &str,
+    gpgv: &Path,
+    deadline: Instant,
+) -> Result<Channel> {
     resolve_with(path, current, source, |key, channel| {
-        descriptor(key, channel, gpgv)
+        descriptor(key, channel, gpgv, deadline)
     })
 }
 

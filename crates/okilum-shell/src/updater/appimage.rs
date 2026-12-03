@@ -5,9 +5,13 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        mpsc, Mutex,
     },
+    time::{Duration, Instant},
 };
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
@@ -98,26 +102,28 @@ pub(super) fn check(download: bool) -> bool {
         return false;
     }
     let download = download || RESTART.requested();
+    let deadline = Instant::now() + CHECK_TIMEOUT;
     status::set(CheckStatus::Checking);
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().spawn(move || {
         let mut replacing = false;
         let result = (|| -> anyhow::Result<()> {
-            okilum_appimage::recover_interrupted()?;
-            let target = okilum_appimage::Target::detect()?;
-            let current = env!("OKILUM_BUILD_VERSION").parse()?;
-            let verifier = gpgv()?;
-            let chosen = channel::resolve(
-                &preference()?,
-                current,
-                env!("OKILUM_SOURCE_COMMIT"),
-                &verifier,
-            )?;
-            *CHANNEL.lock().unwrap() = Some(chosen);
-            // Refresh About/Settings as soon as discovery finishes, even if
-            // the subsequent update feed request is slow or unavailable.
-            status::set(CheckStatus::Checking);
-            let beta = chosen == Channel::Beta;
-            match okilum_appimage::check(beta, current, &verifier)? {
+            let metadata_deadline = deadline - (CHECK_TIMEOUT - METADATA_TIMEOUT);
+            let (finished, result) = mpsc::sync_channel(1);
+            let check = std::thread::Builder::new().spawn(move || {
+                let checked = discover_update(metadata_deadline);
+                let _ = finished.send(checked);
+            })?;
+            let checked = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            if matches!(checked, Err(mpsc::RecvTimeoutError::Timeout)) {
+                status::set(CheckStatus::Failed("The update check timed out. Try again.".into()));
+                // Discovery may still be in local I/O. Keep the install lockout
+                // until it exits. Its late result can never start a download.
+                let _ = check.join();
+                return Ok(());
+            }
+            let (target, verifier, beta, release) =
+                checked.map_err(|_| anyhow::anyhow!("The update check stopped unexpectedly"))??;
+            match release {
                 Some(release) => {
                     // A retained stage owns the install lock. Rechecking an
                     // unchanged signed identity must neither acquire it again
@@ -233,7 +239,39 @@ pub(super) fn check(download: bool) -> bool {
         }
         BUSY.store(false, Ordering::SeqCst);
     });
+    if let Err(error) = worker {
+        status::set(CheckStatus::Failed(format!(
+            "The update check could not start: {error}"
+        )));
+        BUSY.store(false, Ordering::SeqCst);
+        return false;
+    }
     true
+}
+
+fn discover_update(
+    deadline: Instant,
+) -> anyhow::Result<(
+    okilum_appimage::Target,
+    PathBuf,
+    bool,
+    Option<okilum_appimage::Release>,
+)> {
+    okilum_appimage::recover_interrupted()?;
+    let target = okilum_appimage::Target::detect()?;
+    let current = env!("OKILUM_BUILD_VERSION").parse()?;
+    let verifier = gpgv()?;
+    let chosen = channel::resolve(
+        &preference()?,
+        current,
+        env!("OKILUM_SOURCE_COMMIT"),
+        &verifier,
+        deadline,
+    )?;
+    *CHANNEL.lock().unwrap() = Some(chosen);
+    let beta = chosen == Channel::Beta;
+    let release = okilum_appimage::check(beta, current, &verifier, deadline)?;
+    Ok((target, verifier, beta, release))
 }
 pub(super) fn restart(cx: &mut gpui::App) {
     if !crate::linux_sprint::allows_updates() {
