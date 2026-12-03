@@ -52,6 +52,7 @@ impl PreparedProvider {
             &styles,
             || heading_rule_lines(&view, view.styles()),
             || checked_task_ranges(view.styles(), |source, _| view.map_source(source)),
+            || tag_ranges(view.styles(), |source, _| view.map_source(source)),
         );
         let line_indents = container_line_indents(view.display());
         let markers = projection_markers(view.decorations(), colors);

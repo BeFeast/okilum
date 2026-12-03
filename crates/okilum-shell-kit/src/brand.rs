@@ -616,7 +616,7 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
 /// The slot names a theme's `decorations.<mode>` may fill (#3154); the
 /// theme test rejects any other.
 #[cfg(test)]
-const DECORATION_SLOTS: [&str; 10] = [
+const DECORATION_SLOTS: [&str; 11] = [
     "headingRule",
     "hr",
     "blockquote",
@@ -627,6 +627,7 @@ const DECORATION_SLOTS: [&str; 10] = [
     "formattingMark",
     "codeLanguage",
     "taskBox",
+    "tag",
 ];
 
 /// Theme decoration slots from a theme file's `decorations.<mode>` (#3154).
@@ -636,7 +637,7 @@ const DECORATION_SLOTS: [&str; 10] = [
 fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextDecorations {
     use gpui_base::text::{
         BlockquoteDecoration, BlockquoteLeadMark, Gradient, GradientBar, HorizontalRule,
-        HrOrnament, LinkMarker, OrnamentGlyph, TaskBox, TextDecorations,
+        HrOrnament, LinkMarker, OrnamentGlyph, TagDecoration, TaskBox, TextDecorations,
     };
     let Some(json) = json else {
         return TextDecorations::default();
@@ -719,6 +720,18 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
                 border_width: px(border_width.min(size / 2.)),
                 checked_fill: color(v, "checkedFill")?,
                 checked_text: color(v, "checkedText")?,
+            })
+        }),
+        tag: json.get("tag").and_then(|v| {
+            let radius = number(v, "radius", 0.);
+            (radius.is_finite() && radius >= 0.).then_some(())?;
+            Some(TagDecoration {
+                color: color(v, "color")?,
+                background: color(v, "background"),
+                radius: px(radius),
+                italic: v
+                    .get("italic")
+                    .is_some_and(|flag| flag.as_bool().expect("validated decoration flag")),
             })
         }),
         // Filled from the Reader palette's `highlight`, not a theme slot.
@@ -2135,6 +2148,7 @@ mod tests {
                     d.list_marker.is_some(),
                     d.formatting_mark.is_some(),
                     d.task_box.is_some(),
+                    d.tag.is_some(),
                     tokens(theme, dark).1.code_language.is_some(),
                 ]
                 .into_iter()
@@ -2162,10 +2176,21 @@ mod tests {
                     d.list_marker.is_some(),
                     d.formatting_mark.is_some(),
                     d.task_box.is_some(),
+                    d.tag.is_some(),
                 ),
-                (true, true, true, true, true, true, true, true, true),
-                "Obsidianite fills all nine shared slots"
+                (true, true, true, true, true, true, true, true, true, true),
+                "Obsidianite fills all ten shared slots"
             );
+            let tag = d.tag.expect("Obsidianite fills tag");
+            assert!(tag.italic);
+            assert_eq!(tag.radius, px(4.));
+            assert!(tag.background.is_some());
+            if dark {
+                assert_eq!(tag.color, p.accent);
+                assert_eq!(tag.background, Some(parse_color("#0ed2f726")));
+            } else {
+                assert_eq!(tag.background, Some(parse_color("#087a9126")));
+            }
             assert_eq!(d.formatting_mark.unwrap(), p.accent.opacity(115. / 255.));
             let task = d.task_box.expect("Obsidianite fills taskBox");
             assert_eq!(task.size, px(20.));

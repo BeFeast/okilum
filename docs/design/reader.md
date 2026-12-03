@@ -448,7 +448,7 @@ Obsidian community themes are ported offline with
 file that already passes these gates, plus a report of every adjustment and
 every rule it could not carry over.
 
-**Decoration slots** (#3154). Besides colours, a theme may fill up to nine
+**Decoration slots** (#3154). Besides colours, a theme may fill up to eleven
 decoration slots under `decorations.light` / `decorations.dark`. Each slot is
 drawn by one renderer path in the Reader (vendor patch 0155, `TextDecorations`
 on the TextView style) and the same values in Live Preview (the projection's
@@ -467,6 +467,7 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
 | `codeLanguage` | `color`, `background`, `uppercase` | the fenced code block's language label in the Reader and in unfocused Live Preview code blocks as a rounded chip (#3486, no vendor patch). The plain label stays as an invisible spacer, so its layout box, the copy button and the code never move; the chip (in capitals with `uppercase`) is painted over it from its right edge. The Live Preview language picker keeps its look |
 | `taskBox` | `size`, `radius`, `border`, `borderWidth`, `checkedFill`, `checkedText` | Markdown task boxes in the Reader and Live Preview (#3485). The box is painted within the line height using the established marker centre. Checked paragraphs are coloured and struck through without changing the text geometry or Live Preview hit bounds |
+| `tag` | `color`, `background`, `radius`, `italic` | inline Obsidian `#tag` pills (`#word`, `#nested/tag`, not headings, code, links or pure numbers) in the Reader and Live Preview (#3487, vendor patch 0177). Without the slot, tags draw in the theme's accent text colour without a background; with the slot, a rounded tinted background is painted behind the tag |
 
 Gradients are GPUI's two-stop `linear_gradient` (angles in CSS degrees);
 colours interpolate in sRGB with alpha. The bold gradient needs no GPUI patch:

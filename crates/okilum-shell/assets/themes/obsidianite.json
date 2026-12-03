@@ -222,6 +222,12 @@
         "borderWidth": 2,
         "checkedFill": "#087a91",
         "checkedText": "#087a91"
+      },
+      "tag": {
+        "color": "#066375",
+        "background": "#087a9126",
+        "radius": 4,
+        "italic": true
       }
     },
     "dark": {
@@ -298,6 +304,12 @@
         "borderWidth": 2,
         "checkedFill": "#0fb6d6",
         "checkedText": "#0ed2f780"
+      },
+      "tag": {
+        "color": "#0fb6d6",
+        "background": "#0ed2f726",
+        "radius": 4,
+        "italic": true
       }
     }
   }

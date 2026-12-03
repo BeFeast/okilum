@@ -49,6 +49,8 @@ pub struct ProjectionColors {
     /// H1..H6 (index 0 = H1), as the Reader draws them (#3153).
     pub headings: [gpui::Hsla; 6],
     pub link: gpui::Hsla,
+    /// Theme accent text colour, used for inline `#tag` text when no `tag` slot is set (#3487).
+    pub accent: gpui::Hsla,
     /// Quiet rows such as reference definitions.
     pub muted: gpui::Hsla,
     /// Theme decoration slots (#3154), the same ones the Reader draws.
@@ -532,6 +534,13 @@ impl CachedProvider {
             },
             || {
                 checked_task_ranges(retained.styles(), |source, bias| {
+                    projection
+                        .map_source(source)
+                        .map(|offset| math.as_ref().map_or(offset, |m| m.forward(offset, bias)))
+                })
+            },
+            || {
+                tag_ranges(retained.styles(), |source, bias| {
                     projection
                         .map_source(source)
                         .map(|offset| math.as_ref().map_or(offset, |m| m.forward(offset, bias)))
@@ -1263,10 +1272,25 @@ fn checked_task_ranges(
     styles: &[source_classifier::StyleSpan],
     map: impl Fn(usize, ConcealBias) -> Option<usize>,
 ) -> Vec<Range<ProjectedByte>> {
+    style_ranges(styles, Style::CheckedTask, map)
+}
+
+fn tag_ranges(
+    styles: &[source_classifier::StyleSpan],
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
+    style_ranges(styles, Style::Tag, map)
+}
+
+fn style_ranges(
+    styles: &[source_classifier::StyleSpan],
+    kind: Style,
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
     gpui_base::text::merge_touching(
         styles
             .iter()
-            .filter(|style| style.style == Style::CheckedTask)
+            .filter(|style| style.style == kind)
             .filter_map(|style| {
                 let start = map(style.range.start, ConcealBias::Left)?;
                 let end = map(style.range.end, ConcealBias::Right)?;
@@ -1286,6 +1310,7 @@ fn projection_decorations(
     styles: &[ProjectionStyle],
     heading_lines: impl FnOnce() -> Vec<usize>,
     checked_tasks: impl FnOnce() -> Vec<Range<ProjectedByte>>,
+    tags: impl FnOnce() -> Vec<Range<ProjectedByte>>,
 ) -> Option<ProjectionDecorations> {
     let colors = colors?;
     let slots = colors.decorations;
@@ -1335,6 +1360,11 @@ fn projection_decorations(
         },
         bold,
         checked_tasks,
+        tags: if slots.tag.is_some_and(|tag| tag.background.is_some()) {
+            tags()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -1539,6 +1569,7 @@ fn projected_styles(
             Style::Code | Style::CodeBlock => 3,
             Style::Link | Style::WikiLink => 5,
             Style::Definition => 6,
+            Style::Tag => 7,
             // Math is replaced by an overlay. Checked text is decorated on shaped rows.
             Style::Math | Style::CheckedTask => continue,
         };
@@ -1549,7 +1580,7 @@ fn projected_styles(
         }
     }
     events.sort_unstable();
-    let mut counts = [0i32; 7];
+    let mut counts = [0i32; 8];
     let mut heading_level = 1;
     let mut runs = Vec::new();
     let mut index = 0;
@@ -1577,6 +1608,8 @@ fn projected_styles(
                     // Links retain their affordance inside bold headings.
                     if counts[5] > 0 {
                         Some(colors.link)
+                    } else if counts[7] > 0 && counts[3] == 0 {
+                        Some(colors.decorations.tag.map_or(colors.accent, |t| t.color))
                     } else if counts[0] > 0
                         && counts[2] == 0
                         && counts[3] == 0
@@ -1609,7 +1642,10 @@ fn projected_styles(
                     }
                 }),
                 bold: counts[0] > 0 || counts[4] > 0,
-                italic: counts[1] > 0,
+                italic: counts[1] > 0
+                    || (counts[7] > 0
+                        && counts[3] == 0
+                        && colors.is_some_and(|c| c.decorations.tag.is_some_and(|t| t.italic))),
                 strikethrough: counts[2] > 0,
             });
         }
@@ -2610,12 +2646,14 @@ mod tests {
             ProjectionColors {
                 headings: [gpui::rgb(0x18202a).into(); 6],
                 link: gpui::rgb(0x005ca8).into(),
+                accent: gpui::rgb(0x005ca8).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             },
             ProjectionColors {
                 headings: [gpui::rgb(0xf2f4f8).into(); 6],
                 link: gpui::rgb(0x8dc8ff).into(),
+                accent: gpui::rgb(0x8dc8ff).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             },
@@ -2652,6 +2690,7 @@ mod tests {
         let colors = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2673,6 +2712,7 @@ mod tests {
             headings: [0x0fb6d6, 0xcbdbe5, 0x111111, 0x222222, 0x333333, 0x666666]
                 .map(|c| gpui::rgb(c).into()),
             link: gpui::rgb(0x7aa2f7).into(),
+            accent: gpui::rgb(0x0fb6d6).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2706,6 +2746,7 @@ mod tests {
         let base = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2758,6 +2799,7 @@ mod tests {
         let base = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2937,6 +2979,7 @@ mod tests {
         let colors = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2988,6 +3031,7 @@ This paragraph remains ordinary Markdown.
             .with_colors(ProjectionColors {
                 headings: [gpui::black(); 6],
                 link: gpui::rgb(0x005ca8).into(),
+                accent: gpui::rgb(0x005ca8).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             })

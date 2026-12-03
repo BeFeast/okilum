@@ -102,6 +102,13 @@ em { color: #bb9af7 !important; font-family: OperatorMonoSSmLig-Book, Rubik !imp
   text-decoration: line-through !important;
   color: var(--interactive-accent) !important;
 }
+a.tag,
+.cm-hashtag {
+  color: var(--text-accent);
+  background-color: rgba(14, 210, 247, 0.15);
+  border-radius: 4px;
+  font-style: italic;
+}
 .theme-dark .cm-s-obsidian span.cm-keyword { color: #66d9ef; }
 .token.string { color: #50fa7b; }
 @keyframes bounce { from { transform: scale(1); } to { transform: scale(1.2); } }
@@ -276,6 +283,17 @@ class Conversion(unittest.TestCase):
         self.assertEqual(light_task["size"], 20)
         self.assertEqual(light_task["checkedFill"], light["accent"])
         self.assertTrue(light_task["checkedText"].endswith("80"))
+        # #3487: inline tag pill: accent text, cyan tint background, radius, italic.
+        self.assertEqual(deco["tag"], {
+            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0, "italic": True,
+        })
+        light_tag = light["decorations"]["tag"]
+        self.assertEqual(light_tag["radius"], 4.0)
+        self.assertTrue(light_tag["italic"])
+        self.assertTrue(light_tag["background"].endswith("26"))
+        light_tag_bg = conv.to_hex(conv.composite(
+            conv.parse_color(light_tag["background"]), conv.parse_color(light["canvas"])))
+        self.assertGreaterEqual(ratio(light_tag["color"], light_tag_bg), 4.5)
         light_badge = light["decorations"]["codeLanguage"]
         self.assertTrue(light_badge["uppercase"])
         self.assertGreaterEqual(ratio(light_badge["color"], light_badge["background"]), 4.5)

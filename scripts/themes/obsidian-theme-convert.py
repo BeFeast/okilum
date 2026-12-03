@@ -1432,6 +1432,7 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
     deco, syntax, used, notes = {}, {}, set(), []
     ornament = None
     task_box = {}
+    tag_pill = {}
 
     def applies(rule, selector):
         sm = selector_mode(selector)
@@ -1634,6 +1635,30 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                         used.add((idx, "border" if "checkedFill" in task else "color"))
             except (Unresolved, ValueError) as err:
                 notes.append(f"taskBox (L{rule.line}): {err}")
+            # Inline Obsidian tag pill (#3487): `a.tag` / `.tag` (not Prism `.token.tag`)
+            # or `.cm-hashtag`.
+            if ((_selector_has(selector, r"(?:^|[\s>,])a?\.tag(?![\w-])")
+                 or _selector_has(selector, r"\.cm-hashtag(?![\w-])"))
+                    and not re.search(r"::?selection|:hover|\.token\.tag", selector)):
+                try:
+                    if "color" in props:
+                        tag_pill["color"] = to_hex(opaque(resolver.color(props["color"])))
+                        used.add((idx, "color"))
+                    background = props.get("background-color") or props.get("background")
+                    if background:
+                        bg = _color_in(background, resolver)
+                        if bg and bg[3] > 0:
+                            tag_pill["background"] = to_hex(bg)
+                            used.add((idx, "background"))
+                            used.add((idx, "background-color"))
+                    if "border-radius" in props:
+                        tag_pill["radius"] = css_px(resolver.substitute(props["border-radius"]))
+                        used.add((idx, "border-radius"))
+                    if resolver.substitute(props.get("font-style", "")).strip() == "italic":
+                        tag_pill["italic"] = True
+                        used.add((idx, "font-style"))
+                except (Unresolved, ValueError) as err:
+                    notes.append(f"tag (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():
@@ -1653,6 +1678,8 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
         deco["taskBox"] = task_box
     elif task_box:
         notes.append("taskBox: requires the open box, checked fill and checked text rules")
+    if "color" in tag_pill:
+        deco["tag"] = tag_pill
     return deco, syntax, used, notes
 
 
@@ -1834,6 +1861,22 @@ def convert(css: str, *, theme_id: str, name: str, credit: str = "",
             report.adjustments.append((mode, "codeLanguage.color", badge["color"], fixed,
                                        f"code language label on its chip below {reading}:1"))
             badge["color"] = fixed
+
+    # Inline tag text is reading text: reading contrast on its composited pill
+    # background (or on the canvas without one) (#3487).
+    for mode in MODES:
+        tag = deco_by_mode.get(mode, {}).get("tag")
+        if not tag:
+            continue
+        canvas = modes[mode]["canvas"]
+        under = quantize(composite(parse_color(tag["background"]), canvas)
+                         if "background" in tag else canvas)
+        c = parse_color(tag["color"])
+        if contrast(c, under) < reading + 0.01:
+            fixed = to_hex(_nudge(c, [under], reading))
+            report.adjustments.append((mode, "tag.color", tag["color"], fixed,
+                                       f"tag text on its background below {reading}:1"))
+            tag["color"] = fixed
 
     # Everything not carried over.
     mapped_vars = set()

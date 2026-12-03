@@ -41,6 +41,8 @@ pub enum Style {
     /// The TeX content of an inline `$…$` formula; its `$` delimiters are
     /// concealed markers. Live Preview draws the formula in its place (#1645).
     Math,
+    /// An inline Obsidian `#tag` (`#word`, `#nested/tag`) in prose (#3487).
+    Tag,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -754,7 +756,24 @@ impl<'s> Context<'s> {
             candidate.fragments.push(range.clone());
         }
         let (width, style) = match &data.value {
-            NodeValue::Text(_) => return plain(raw),
+            NodeValue::Text(_) => {
+                plain(raw)?;
+                let at_boundary = range.start == 0
+                    || self.source[..range.start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(char::is_whitespace);
+                for tag in crate::facets::inline_tag_ranges(raw) {
+                    if tag.start == 0 && !at_boundary {
+                        continue;
+                    }
+                    candidate.styles.push(StyleSpan {
+                        range: range.start + tag.start..range.start + tag.end,
+                        style: Style::Tag,
+                    });
+                }
+                return Some(());
+            }
             NodeValue::Strong => (2, Style::Strong),
             NodeValue::Emph => (1, Style::Emphasis),
             NodeValue::Strikethrough => (2, Style::Strike),
