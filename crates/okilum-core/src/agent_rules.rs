@@ -8,6 +8,15 @@ use std::{
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_LAYERS: usize = 256;
+/// Instruction files inspected at the root of a local code checkout (#3491).
+/// Home-level files and nested per-folder files are out of scope.
+pub const CHECKOUT_ROOT_FILES: [&str; 5] = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".claude/CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+];
 /// Claude Code memory files whose presence in a folder of the chain switches
 /// off its AGENTS.md fallback (#2970), most specific path first.
 const CLAUDE_MEMORY_FILES: [&str; 3] = [".claude/CLAUDE.md", "CLAUDE.md", "CLAUDE.local.md"];
@@ -25,7 +34,7 @@ pub enum Provenance {
 
 #[derive(Clone, Debug)]
 pub struct Layer {
-    /// Vault-relative source identity, including when reading failed.
+    /// Vault-relative (or checkout-relative) source identity, including when reading failed.
     pub path: PathBuf,
     pub provenance: Provenance,
     pub source: Option<String>,
@@ -33,6 +42,9 @@ pub struct Layer {
     pub duplicate_lines: Vec<usize>,
     /// Wording overlap only, not semantic equivalence or a contradiction verdict.
     pub similar_lines: Vec<SimilarLine>,
+    /// Shim files (e.g. `CLAUDE.md` containing only `@AGENTS.md` or symlinking
+    /// to it) that collapse onto this layer so the target is counted once (#3491).
+    pub shims: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,6 +300,7 @@ pub fn discover(vault: &Path, project: &Path) -> RuleStack {
                 error,
                 duplicate_lines: vec![],
                 similar_lines: vec![],
+                shims: vec![],
             });
         }
     }
@@ -296,13 +309,31 @@ pub fn discover(vault: &Path, project: &Path) -> RuleStack {
 }
 
 fn read_source(root: &Path, relative: &Path) -> (Option<String>, Option<String>) {
+    read_source_in_root(root, relative, "vault")
+}
+
+fn read_source_in_root(
+    root: &Path,
+    relative: &Path,
+    scope_label: &str,
+) -> (Option<String>, Option<String>) {
+    let candidate = root.join(relative);
+    let is_symlink =
+        fs::symlink_metadata(&candidate).is_ok_and(|metadata| metadata.file_type().is_symlink());
     let result = (|| -> Result<String, String> {
-        let path = root
-            .join(relative)
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
+        let path = candidate.canonicalize().map_err(|e| {
+            if is_symlink {
+                format!("Symlink cannot be resolved: {e}")
+            } else {
+                e.to_string()
+            }
+        })?;
         if !path.starts_with(root) {
-            return Err("Source resolves outside this vault".into());
+            return Err(if is_symlink {
+                format!("Symlink resolves outside this {scope_label}")
+            } else {
+                format!("Source resolves outside this {scope_label}")
+            });
         }
         let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
         if !metadata.is_file() {
@@ -329,12 +360,311 @@ fn read_source(root: &Path, relative: &Path) -> (Option<String>, Option<String>)
 }
 
 fn import_path(root: &Path, from: &Path, reference: &str) -> Result<PathBuf, String> {
+    import_path_in_root(root, from, reference, "vault")
+}
+
+fn import_path_in_root(
+    root: &Path,
+    from: &Path,
+    reference: &str,
+    scope_label: &str,
+) -> Result<PathBuf, String> {
     let absolute = crate::agent_imports::reference_path(&root.join(from), reference)
         .map_err(|error| format!("Invalid import: {error:?}"))?;
     absolute
         .strip_prefix(root)
         .map(Path::to_path_buf)
-        .map_err(|_| "Import leaves this vault".into())
+        .map_err(|_| format!("Import leaves this {scope_label}"))
+}
+
+fn shim_target(source: &str) -> Option<String> {
+    let imports = crate::agent_imports::parse_bounded(source, 2);
+    if imports.len() != 1 {
+        return None;
+    }
+    let import = &imports[0];
+    let before = &source[..import.line.start];
+    let after = &source[import.line.end..];
+    if before.trim().is_empty() && after.trim().is_empty() {
+        Some(import.target.clone())
+    } else {
+        None
+    }
+}
+
+fn attach_shim(stack: &mut RuleStack, target_path: &Path, shim: PathBuf) {
+    if let Some(layer) = stack
+        .layers
+        .iter_mut()
+        .find(|layer| layer.path == target_path)
+    {
+        if !layer.shims.contains(&shim) {
+            layer.shims.push(shim);
+        }
+    }
+}
+
+/// Discover bounded root instruction files and their `@imports` for a local
+/// code checkout outside the open vault (#3491). Only [`CHECKOUT_ROOT_FILES`]
+/// at the checkout root are inspected; imports and symlinks must stay inside
+/// the canonical checkout root. Shims (symlinks or single-`@import` files
+/// pointing to another file inside the checkout) collapse onto their target
+/// layer so the target is counted once.
+pub fn discover_checkout(checkout: &Path) -> RuleStack {
+    let mut stack = RuleStack::default();
+    let root = match checkout.canonicalize() {
+        Ok(root) if root.is_dir() => root,
+        Ok(_) => {
+            stack
+                .diagnostics
+                .push("Checkout path is not a directory".into());
+            return stack;
+        }
+        Err(error) => {
+            stack
+                .diagnostics
+                .push(format!("Cannot read checkout: {error}"));
+            return stack;
+        }
+    };
+    let mut active = Vec::new();
+    let mut seen: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for name in CHECKOUT_ROOT_FILES {
+        let path = PathBuf::from(name);
+        let full = root.join(&path);
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                stack.diagnostics.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let canonical = match full.canonicalize() {
+            Ok(canonical) if canonical.starts_with(&root) => canonical,
+            Ok(_) => {
+                stack
+                    .diagnostics
+                    .push(format!("{name}: symlink resolves outside this checkout"));
+                continue;
+            }
+            Err(error) => {
+                let message = if meta.file_type().is_symlink() {
+                    format!("{name}: symlink cannot be resolved ({error})")
+                } else {
+                    format!("{name}: {error}")
+                };
+                stack.diagnostics.push(message);
+                continue;
+            }
+        };
+        if let Some(target_path) = seen.get(&canonical).cloned() {
+            attach_shim(&mut stack, &target_path, path);
+            continue;
+        }
+        let (source, error) = read_source_in_root(&root, &path, "checkout");
+        if let Some(error) = error {
+            stack.diagnostics.push(format!("{name}: {error}"));
+            continue;
+        }
+        let text = source.as_deref().unwrap_or_default();
+        if let Some(reference) = shim_target(text) {
+            match import_path_in_root(&root, &canonical, &reference, "checkout") {
+                Ok(target_rel) => {
+                    let target_full = root.join(&target_rel);
+                    match target_full.canonicalize() {
+                        Ok(target_canonical) if target_canonical.starts_with(&root) => {
+                            if let Some(existing) = seen.get(&target_canonical).cloned() {
+                                attach_shim(&mut stack, &existing, path);
+                                continue;
+                            }
+                            let before = stack.layers.len();
+                            expand_checkout(
+                                &root,
+                                target_rel,
+                                Provenance::Ancestor,
+                                &mut stack,
+                                &mut active,
+                                &mut seen,
+                            );
+                            if stack.layers.len() > before {
+                                if let Some(existing) = seen.get(&target_canonical).cloned() {
+                                    attach_shim(&mut stack, &existing, path);
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(_) => {
+                            stack.diagnostics.push(format!(
+                                "{name}: symlink target {reference} resolves outside this checkout"
+                            ));
+                            continue;
+                        }
+                        Err(error) => {
+                            stack.diagnostics.push(format!(
+                                "{name}:1: cannot resolve shim target {reference}: {error}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    stack
+                        .diagnostics
+                        .push(format!("{name}:1: {error}: {reference}"));
+                    continue;
+                }
+            }
+        }
+        expand_checkout(
+            &root,
+            path,
+            Provenance::Ancestor,
+            &mut stack,
+            &mut active,
+            &mut seen,
+        );
+    }
+    mark_duplicates(&mut stack);
+    stack
+}
+
+fn expand_checkout(
+    root: &Path,
+    path: PathBuf,
+    provenance: Provenance,
+    stack: &mut RuleStack,
+    active: &mut Vec<PathBuf>,
+    seen: &mut BTreeMap<PathBuf, PathBuf>,
+) {
+    if stack.layers.len() >= MAX_LAYERS {
+        stack.diagnostics.push(format!(
+            "{}: instruction expansion stopped at {MAX_LAYERS} layers",
+            path.display()
+        ));
+        return;
+    }
+    let full = root.join(&path);
+    let identity = match full.canonicalize() {
+        Ok(canonical) if canonical.starts_with(root) => canonical,
+        Ok(_) => {
+            stack.diagnostics.push(format!(
+                "{}: symlink resolves outside this checkout",
+                path.display()
+            ));
+            return;
+        }
+        Err(error) => {
+            stack
+                .diagnostics
+                .push(format!("{}: {error}", path.display()));
+            return;
+        }
+    };
+    if active.contains(&identity) {
+        stack.diagnostics.push(format!(
+            "{}: Import cycle; expansion stopped",
+            path.display()
+        ));
+        return;
+    }
+    if seen.contains_key(&identity) {
+        return;
+    }
+    let (source, error) = read_source_in_root(root, &path, "checkout");
+    if let Some(error) = error {
+        stack
+            .diagnostics
+            .push(format!("{}: {error}", path.display()));
+        return;
+    }
+    let text = source.as_deref().unwrap_or_default();
+    let numbered = |imports: Vec<crate::agent_imports::Import>| -> Vec<(usize, String)> {
+        imports
+            .into_iter()
+            .map(|import| {
+                (
+                    text[..import.line.start]
+                        .bytes()
+                        .filter(|b| *b == b'\n')
+                        .count()
+                        + 1,
+                    import.target,
+                )
+            })
+            .collect()
+    };
+    let imports = numbered(crate::agent_imports::parse_bounded(text, MAX_LAYERS + 1));
+    for (line, target) in numbered(crate::agent_imports::ignored_bounded(text, MAX_LAYERS)) {
+        stack.diagnostics.push(format!(
+            "{}:{line}: {}",
+            path.display(),
+            crate::agent_imports::ignored_message(&target)
+        ));
+    }
+    stack.layers.push(Layer {
+        path: path.clone(),
+        provenance,
+        source,
+        error: None,
+        duplicate_lines: vec![],
+        similar_lines: vec![],
+        shims: vec![],
+    });
+    seen.insert(identity.clone(), path.clone());
+    active.push(identity.clone());
+    if imports.len() > MAX_LAYERS {
+        stack.diagnostics.push(format!(
+            "{}: import count exceeds the {MAX_LAYERS} reference limit",
+            path.display()
+        ));
+    }
+    for (line, reference) in imports.into_iter().take(MAX_LAYERS) {
+        match import_path_in_root(root, &identity, &reference, "checkout") {
+            Ok(target) => expand_checkout(
+                root,
+                target,
+                Provenance::Import {
+                    from: path.clone(),
+                    line,
+                },
+                stack,
+                active,
+                seen,
+            ),
+            Err(error) => stack
+                .diagnostics
+                .push(format!("{}:{line}: {error}: {reference}", path.display())),
+        }
+    }
+    active.pop();
+}
+
+/// Re-verify that `relative` still resolves to a regular file inside
+/// `checkout` right before opening it through the outside-vault path (#3491).
+pub fn open_checkout_source(checkout: &Path, relative: &Path) -> Result<PathBuf, String> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Path must stay inside this checkout".into());
+    }
+    let root = checkout
+        .canonicalize()
+        .map_err(|e| format!("Cannot read checkout: {e}"))?;
+    let path = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve {}: {e}", relative.display()))?;
+    if !path.starts_with(&root) {
+        return Err("Symlink resolves outside this checkout".into());
+    }
+    let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Source is not a regular file".into());
+    }
+    Ok(path)
 }
 
 fn expand(
@@ -410,6 +740,7 @@ fn expand(
         error,
         duplicate_lines: vec![],
         similar_lines: vec![],
+        shims: vec![],
     });
     if !expand_imports {
         return;
@@ -688,11 +1019,13 @@ mod tests {
         for index in [2, 4] {
             let repeated = &stack.layers[index];
             assert!(repeated.source.is_none());
-            assert!(repeated
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("Repeated source"));
+            assert!(
+                repeated
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("Repeated source")
+            );
             assert_eq!(repeated.bytes(), 0);
             assert_eq!(repeated.approximate_tokens(), 0);
             assert!(repeated.duplicate_lines.is_empty() && repeated.similar_lines.is_empty());
@@ -755,10 +1088,12 @@ mod tests {
             .collect();
         fs::write(temp.path().join("AGENTS.md"), &source).unwrap();
         let stack = discover(temp.path(), temp.path());
-        assert!(stack
-            .diagnostics
-            .iter()
-            .any(|d| d.contains("analysis is partial")));
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("analysis is partial"))
+        );
         assert_eq!(stack.total_bytes(), source.len());
         assert_eq!(stack.layers[0].source.as_deref(), Some(source.as_str()));
     }
@@ -922,11 +1257,13 @@ mod tests {
         assert_eq!(stack.layers.len(), 3);
         assert!(stack.layers[0].source.is_some(), "positive read control");
         assert!(stack.layers[1].source.is_none());
-        assert!(stack.layers[1]
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("outside"));
+        assert!(
+            stack.layers[1]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("outside")
+        );
         assert!(stack.layers[2].error.as_deref().unwrap().contains("cycle"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -978,14 +1315,18 @@ mod tests {
             }
         );
         assert_eq!(stack.layers[0].duplicate_lines, [2]);
-        assert!(stack
-            .diagnostics
-            .iter()
-            .any(|s| s.contains("leaves this vault")));
-        assert!(stack
-            .diagnostics
-            .iter()
-            .any(|s| s.contains("loading are unknown")));
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("leaves this vault"))
+        );
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("loading are unknown"))
+        );
         assert!(stack.total_bytes() > 0 && stack.approximate_tokens() > 0);
         assert_eq!(
             fs::read_to_string(root.join("shared.md")).unwrap(),
@@ -1036,9 +1377,11 @@ mod claude_fallback_tests {
         fs::write(root.join("Other/CLAUDE.md"), "x\n").unwrap();
         fs::create_dir_all(root.join("Dev/App/sub/deeper")).unwrap();
         fs::write(root.join("Dev/App/sub/deeper/CLAUDE.md"), "x\n").unwrap();
-        assert!(super::discover(root, &root.join("Dev/App/sub"))
-            .claude_md
-            .is_empty());
+        assert!(
+            super::discover(root, &root.join("Dev/App/sub"))
+                .claude_md
+                .is_empty()
+        );
         fs::write(root.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
         fs::write(root.join("Dev/App/CLAUDE.md"), "Claude only\n").unwrap();
         // The other two memory files also switch the fallback off, each alone
@@ -1102,6 +1445,139 @@ mod claude_fallback_tests {
         assert_eq!(
             fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
             "@AGENTS.md\n"
+        );
+    }
+
+    #[test]
+    fn checkout_rules_collapse_shims_and_ignore_nested_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::create_dir_all(repo.join("packages/sub")).unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+
+        let agents_text = "# Repo rules\n@docs/style.md\n";
+        let style_text = "Keep functions small and focused.\n";
+        let gemini_text = "Gemini notes.\n";
+        fs::write(repo.join("AGENTS.md"), agents_text).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        fs::write(repo.join(".claude/CLAUDE.md"), "@../AGENTS.md\n").unwrap();
+        fs::write(repo.join("GEMINI.md"), gemini_text).unwrap();
+        fs::write(repo.join("docs/style.md"), style_text).unwrap();
+        // Nested AGENTS.md is out of scope and must not be discovered.
+        fs::write(repo.join("packages/sub/AGENTS.md"), "Nested ignored.\n").unwrap();
+
+        let stack = super::discover_checkout(&repo);
+        assert!(stack.diagnostics.is_empty(), "{:?}", stack.diagnostics);
+        let paths: Vec<_> = stack.layers.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("AGENTS.md"),
+                PathBuf::from("docs/style.md"),
+                PathBuf::from("GEMINI.md"),
+            ]
+        );
+        assert_eq!(
+            stack.layers[0].shims,
+            vec![
+                PathBuf::from("CLAUDE.md"),
+                PathBuf::from(".claude/CLAUDE.md")
+            ]
+        );
+        let expected_tokens = agents_text.chars().count().div_ceil(4)
+            + style_text.chars().count().div_ceil(4)
+            + gemini_text.chars().count().div_ceil(4);
+        assert_eq!(stack.approximate_tokens(), expected_tokens);
+    }
+
+    #[test]
+    fn checkout_rules_refuse_import_escaping_root_and_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(dir.path().join("secret.md"), "TOP SECRET\n").unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Repo\n@../secret.md\n").unwrap();
+        // Exceed the 1 MiB cap on CLAUDE.local.md.
+        fs::write(repo.join("CLAUDE.local.md"), "a".repeat(1024 * 1024 + 10)).unwrap();
+
+        let stack = super::discover_checkout(&repo);
+        assert_eq!(
+            stack
+                .layers
+                .iter()
+                .map(|l| l.path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("AGENTS.md")]
+        );
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("Import leaves this checkout") && d.contains("../secret.md")),
+            "expected escape diagnostic, got {:?}",
+            stack.diagnostics
+        );
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("CLAUDE.local.md") && d.contains("1 MiB")),
+            "expected size-cap diagnostic, got {:?}",
+            stack.diagnostics
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_rules_refuse_symlinks_leaving_checkout() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "OUTSIDE CONTENT\n").unwrap();
+
+        // Root candidate symlink leaving checkout.
+        symlink(&outside, repo.join("CLAUDE.md")).unwrap();
+        // Imported symlink leaving checkout.
+        symlink(&outside, repo.join("sub/escape.md")).unwrap();
+        fs::write(repo.join("AGENTS.md"), "# Repo\n@sub/escape.md\n").unwrap();
+        // In-checkout symlink to AGENTS.md collapses as a shim.
+        symlink(repo.join("AGENTS.md"), repo.join("GEMINI.md")).unwrap();
+
+        let stack = super::discover_checkout(&repo);
+        assert_eq!(
+            stack
+                .layers
+                .iter()
+                .map(|l| l.path.clone())
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("AGENTS.md")]
+        );
+        assert_eq!(stack.layers[0].shims, vec![PathBuf::from("GEMINI.md")]);
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("CLAUDE.md") && d.contains("outside this checkout")),
+            "expected root symlink escape diagnostic, got {:?}",
+            stack.diagnostics
+        );
+        assert!(
+            stack
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("sub/escape.md") && d.contains("outside this checkout")),
+            "expected import symlink escape diagnostic, got {:?}",
+            stack.diagnostics
+        );
+        // Click-time guard also refuses escaping symlinks and `..` paths.
+        assert!(super::open_checkout_source(&repo, std::path::Path::new("CLAUDE.md")).is_err());
+        assert!(super::open_checkout_source(&repo, std::path::Path::new("../outside.md")).is_err());
+        assert_eq!(
+            super::open_checkout_source(&repo, std::path::Path::new("AGENTS.md")).unwrap(),
+            repo.join("AGENTS.md").canonicalize().unwrap()
         );
     }
 }

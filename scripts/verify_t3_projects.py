@@ -31,12 +31,15 @@ def capture_open_url(rig, root):
 
 
 class Fixture:
-    def __init__(self, spec, vault, state):
+    def __init__(self, spec, vault, state, outside=None):
         now = datetime.now(timezone.utc).isoformat()
 
         def expand(value):
             if isinstance(value, str):
-                return value.replace("{vault}", str(vault)).replace("{now}", now)
+                text = value.replace("{vault}", str(vault)).replace("{now}", now)
+                if outside is not None:
+                    text = text.replace("{outside}", str(outside))
+                return text
             if isinstance(value, list):
                 return [expand(item) for item in value]
             if isinstance(value, dict):

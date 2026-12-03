@@ -849,10 +849,14 @@ def run(args, scenario, output, result):
                     step['text'] = step['text'].replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
         frames_dir = root / 'frames'
         frames_dir.mkdir()
-        outside_file = root / 'outside' / 'External note.md'
+        outside_dir = root / 'outside'
+        outside_file = outside_dir / 'External note.md'
         if 'outside_note' in scenario:
-            outside_file.parent.mkdir()
+            outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        if 'outside_generate' in scenario:
+            outside_dir.mkdir(exist_ok=True)
+            write_fixtures(outside_dir, scenario['outside_generate'])
         companion = None
         if 'companion_vault' in scenario:
             spec = scenario['companion_vault']
@@ -919,7 +923,7 @@ def run(args, scenario, output, result):
                                    no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
-                t3 = Fixture(scenario['t3_projects'], vault, state)
+                t3 = Fixture(scenario['t3_projects'], vault, state, outside=outside_dir)
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin

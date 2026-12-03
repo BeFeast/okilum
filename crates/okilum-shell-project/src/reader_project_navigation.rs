@@ -3,13 +3,13 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    picker::PickerModel, ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation,
-    ProjectMenu, ProjectsPicker, Selected,
+    ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation, ProjectMenu,
+    ProjectsPicker, Selected, picker::PickerModel,
 };
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
-    icon::{Counterpart, ProjectIcon, Saved as IconSaved},
     Discovery, Project,
+    icon::{Counterpart, ProjectIcon, Saved as IconSaved},
 };
 
 pub mod t3_picker;
@@ -183,8 +183,8 @@ pub async fn t3_gateways<H: Host>(
 #[cfg(any(test, feature = "test-support"))]
 pub mod t3_probe {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     #[derive(Default)]
     pub struct Probe {
@@ -369,6 +369,7 @@ pub trait Host: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
+    fn open_outside_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>);
     fn set_backlinks_panel_open(&mut self, open: bool);
     fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn open_t3_settings(&mut self, cx: &mut Context<Self>);

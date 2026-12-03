@@ -87,6 +87,9 @@ pub(super) struct Dashboard {
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
+    checkout_root: Option<PathBuf>,
+    checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
+    checkout_load: Option<Task<()>>,
     folder: folder::Folder,
 }
 
@@ -265,6 +268,21 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     }
 }
 
+fn local_checkout_root(vault_root: &Path, entry: &T3Entry) -> Option<PathBuf> {
+    if entry.peer.is_some() {
+        return None;
+    }
+    let ws = entry.workspace_root.as_deref()?.trim();
+    if ws.is_empty() {
+        return None;
+    }
+    let ws_path = PathBuf::from(ws);
+    if !ws_path.is_absolute() || ws_path.starts_with(vault_root) {
+        return None;
+    }
+    Some(ws_path)
+}
+
 pub fn sync_t3_dashboard_vault<H: Host>(
     host: &mut H,
     changes: Option<&okilum_core::Changes>,
@@ -277,7 +295,44 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         .active_entry()
         .and_then(|entry| entry.vault_folder.as_deref())
         .and_then(|folder| Sources::new(&root, folder));
+    let checkout = if sources.is_none() {
+        directory
+            .active_entry()
+            .and_then(|entry| local_checkout_root(&root, entry))
+    } else {
+        None
+    };
     let dashboard = &mut directory.dashboard;
+    if dashboard.checkout_root != checkout {
+        dashboard.checkout_root = checkout.clone();
+        dashboard.checkout_load.take();
+        dashboard.checkout_rules = None;
+        if let Some(checkout_path) = checkout {
+            let vault_root = root.clone();
+            let expected = checkout_path.clone();
+            dashboard.checkout_load = Some(cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let inside_vault = vault_root
+                            .canonicalize()
+                            .ok()
+                            .zip(checkout_path.canonicalize().ok())
+                            .is_some_and(|(vault, checkout)| checkout.starts_with(&vault));
+                        (!inside_vault)
+                            .then(|| okilum_core::agent_rules::discover_checkout(&checkout_path))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let dashboard = &mut this.navigation_mut().t3.dashboard;
+                    if dashboard.checkout_root.as_ref() == Some(&expected) {
+                        dashboard.checkout_rules = result;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
     if dashboard.vault_sources != sources {
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
@@ -780,11 +835,18 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 ),
             )
     };
-    let rules_card = entry
-        .vault_folder
-        .as_ref()
-        .and(blocks.rules.as_ref())
-        .map(|rules| rules_card::<H>(host, entry, rules, cx));
+    let rules_card = if let Some(rules) = entry.vault_folder.as_ref().and(blocks.rules.as_ref()) {
+        Some(rules_card::<H>(host, entry, rules, cx))
+    } else if let Some(peer) = entry.peer.as_ref() {
+        Some(linked_rules_card::<H>(&peer.label, cx))
+    } else if let (Some(checkout), Some(rules)) = (
+        directory.dashboard.checkout_root.as_ref(),
+        directory.dashboard.checkout_rules.as_ref(),
+    ) {
+        Some(checkout_rules_card::<H>(checkout, rules, cx))
+    } else {
+        None
+    };
     let skills_card = entry
         .vault_folder
         .as_ref()
@@ -979,6 +1041,127 @@ fn rules_card<H: Host>(
                 cx,
             ))
         })
+}
+
+fn checkout_rule_label(layer: &okilum_core::agent_rules::Layer) -> String {
+    let path = okilum_core::vault::note_path(&layer.path);
+    if layer.shims.is_empty() {
+        path
+    } else {
+        let shims = layer
+            .shims
+            .iter()
+            .map(|shim| okilum_core::vault::note_path(shim))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{shims} → {path}")
+    }
+}
+
+fn checkout_rules_card<H: Host>(
+    checkout: &Path,
+    rules: &okilum_core::agent_rules::RuleStack,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    use okilum_core::agent_rules::Provenance;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let mut seen = BTreeSet::new();
+    let layers: Vec<_> = rules
+        .layers
+        .iter()
+        .filter(|layer| layer.provenance != Provenance::Alternative)
+        .filter(|layer| seen.insert(layer.path.clone()))
+        .collect();
+    let source = format!(
+        "≈{} tokens · {} {}",
+        rules.approximate_tokens(),
+        layers.len(),
+        if layers.len() == 1 { "file" } else { "files" }
+    );
+    card("Rules", source, cx)
+        .children(rules.diagnostics.iter().map(|diagnostic| {
+            div()
+                .text_sm()
+                .text_color(palette.warning)
+                .child(diagnostic.clone())
+        }))
+        .children(layers.iter().enumerate().map(|(index, layer)| {
+            let label = checkout_rule_label(layer);
+            let size = if layer.source.is_some() {
+                format!("≈{} tok", layer.approximate_tokens())
+            } else {
+                "unreadable".to_owned()
+            };
+            let checkout = checkout.to_path_buf();
+            let relative = layer.path.clone();
+            h_flex()
+                .id(SharedString::from(format!("t3-checkout-rules-{index}")))
+                .w_full()
+                .gap_2()
+                .py(px(5.))
+                .cursor_pointer()
+                .hover(|row| row.text_color(palette.link))
+                .child(div().flex_1().min_w_0().text_ellipsis().child(label))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(size),
+                )
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    match okilum_core::agent_rules::open_checkout_source(&checkout, &relative) {
+                        Ok(path) => this.open_outside_file(&path, window, cx),
+                        Err(error) => {
+                            this.set_link_notice(format!("Could not open rule: {error}"));
+                            cx.notify();
+                        }
+                    }
+                }))
+        }))
+        .when(layers.is_empty() && rules.diagnostics.is_empty(), |card| {
+            card.child(empty(
+                "No checkout instruction files.",
+                "AGENTS.md, CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md and GEMINI.md at the workspace root appear here, with what they cost an agent in tokens.",
+                cx,
+            ))
+        })
+}
+
+fn linked_rules_card<H: Host>(machine: &str, cx: &mut Context<H>) -> gpui::Div {
+    let machine = machine.trim();
+    let title = if machine.is_empty() {
+        "Rules live on a linked machine".to_owned()
+    } else {
+        format!("Rules live on {machine}")
+    };
+    let palette = okilum_shell_kit::brand::palette(cx);
+    card("Rules", "", cx)
+        .child(
+            v_flex()
+                .gap_1()
+                .py(px(5.))
+                .child(div().text_sm().child(title))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(
+                        "Open the project in T3 to inspect or edit checkout rules on that machine.",
+                    ),
+                ),
+        )
+        .child(
+            h_flex().pt_1().child(
+                Button::new("t3-rules-linked-open-in-t3")
+                    .small()
+                    .outline()
+                    .label("Open in T3 ↗")
+                    .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                        open_t3_project_in_desktop(this, cx);
+                    })),
+            ),
+        )
 }
 
 fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
@@ -1767,7 +1950,7 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 #[cfg(test)]
 mod tests {
     use super::super::manager::find_named_manager;
-    use super::{ManagerMatch, PathBuf, Project, T3Entry, Thread, buckets, catalog};
+    use super::{buckets, catalog, ManagerMatch, PathBuf, Project, T3Entry, Thread};
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -1918,6 +2101,7 @@ mod tests {
             error: None,
             duplicate_lines: Vec::new(),
             similar_lines: Vec::new(),
+            shims: Vec::new(),
         };
         let contract = layer("@AgentContract.md");
         let root_agents = layer("AGENTS.md");
@@ -1949,11 +2133,9 @@ mod tests {
 
         // Switching vaults clears unsent saves from the previous vault.
         assert!(reread.note_saved(&root, &root.join("AGENTS.md")));
-        assert!(
-            reread
-                .matching_layers(std::path::Path::new("/other-vault"), &layers)
-                .is_empty()
-        );
+        assert!(reread
+            .matching_layers(std::path::Path::new("/other-vault"), &layers)
+            .is_empty());
     }
 
     #[test]
@@ -1971,5 +2153,39 @@ mod tests {
             super::manager_fallback_info(&directory, Some(&demo)).detail,
             "Pair Okilum with T3 to load the manager thread."
         );
+    }
+
+    #[test]
+    fn checkout_rule_label_formats_shims_and_local_checkout_root_excludes_linked_and_vault() {
+        use okilum_core::agent_rules::{Layer, Provenance};
+        let layer = Layer {
+            path: PathBuf::from("AGENTS.md"),
+            provenance: Provenance::Ancestor,
+            source: Some("# rules".into()),
+            error: None,
+            duplicate_lines: Vec::new(),
+            similar_lines: Vec::new(),
+            shims: vec![PathBuf::from("CLAUDE.md")],
+        };
+        assert_eq!(super::checkout_rule_label(&layer), "CLAUDE.md → AGENTS.md");
+
+        let vault = PathBuf::from("/home/user/vault");
+        let mut local = entry("Repo");
+        local.workspace_root = Some("/home/user/src/repo".into());
+        assert_eq!(
+            super::local_checkout_root(&vault, &local),
+            Some(PathBuf::from("/home/user/src/repo"))
+        );
+
+        let mut inside = entry("VaultProject");
+        inside.workspace_root = Some("/home/user/vault/state/repo".into());
+        assert_eq!(super::local_checkout_root(&vault, &inside), None);
+
+        let mut linked = local.clone();
+        linked.peer = Some(okilum_t3::ServerIdentity {
+            environment_id: "peer-1".into(),
+            label: "M4".into(),
+        });
+        assert_eq!(super::local_checkout_root(&vault, &linked), None);
     }
 }

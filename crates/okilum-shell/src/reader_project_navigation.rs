@@ -185,6 +185,25 @@ impl Host for Reader {
         self.open_note(path, None, window, cx);
     }
 
+    fn open_outside_file(&mut self, path: &Path, _window: &mut Window, cx: &mut Context<Self>) {
+        let link = match okilum_core::deep_link::build_file_copy(
+            path,
+            &okilum_core::deep_link::Position::default(),
+        ) {
+            Ok(link) => link,
+            Err(_) => {
+                self.set_link_notice("Could not build outside-file link.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            reader_open::focused(weak, cx);
+            reader_open::open_deep_link(&link, cx);
+        });
+    }
+
     fn set_backlinks_panel_open(&mut self, open: bool) {
         if open {
             self.panels.open(reader_layout::Panel::Backlinks);
