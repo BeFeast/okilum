@@ -90,9 +90,10 @@ impl Reader {
             && self.pane.current_rel == okilum_core::ai_digest::VIEW_PATH
     }
 
-    pub(super) fn publish_view_query(&mut self, index: Index, cx: &App) {
+    pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
         let retired = self.view_query_index.replace(index);
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
+        self.prune_areas_expanded(cx);
         cx.background_executor()
             .spawn(async move {
                 drop(retired);
