@@ -1541,6 +1541,14 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     used.add((idx, "color"))
                 except Unresolved as err:
                     notes.append(f"italic (L{rule.line}): {err}")
+            # List marker colour (#3482): a plain `color` on `.cm-formatting-list`.
+            if (_selector_has(selector, r"cm-formatting-list(?![\w])")
+                    and "color" in props and not re.search(r"::?selection|:hover", selector)):
+                try:
+                    deco["listMarker"] = {"color": to_hex(opaque(resolver.color(props["color"])))}
+                    used.add((idx, "color"))
+                except Unresolved as err:
+                    notes.append(f"listMarker (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():
@@ -1696,6 +1704,19 @@ def convert(css: str, *, theme_id: str, name: str, credit: str = "",
             report.adjustments.append((mode, "italic.color", italic["color"], fixed,
                                        f"italic text on canvas below {reading}:1"))
             italic["color"] = fixed
+
+    # List markers are graphics: 3:1 against the canvas (#3482).
+    for mode in MODES:
+        marker = deco_by_mode.get(mode, {}).get("listMarker")
+        if not marker:
+            continue
+        canvas = quantize(modes[mode]["canvas"])
+        c = parse_color(marker["color"])
+        if contrast(c, canvas) < 3.01:
+            fixed = to_hex(_nudge(c, [canvas], 3.0))
+            report.adjustments.append((mode, "listMarker.color", marker["color"], fixed,
+                                       "list marker on canvas below 3:1"))
+            marker["color"] = fixed
 
     # Everything not carried over.
     mapped_vars = set()

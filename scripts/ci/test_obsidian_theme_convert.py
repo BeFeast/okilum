@@ -79,6 +79,7 @@ strong {
 .cm-em,
 em { color: #bb9af7 !important; font-family: OperatorMonoSSmLig-Book, Rubik !important; }
 .cm-em.cm-formatting-em { font-size: 0.6rem; }
+.cm-formatting-list { color: var(--text-accent); }
 .theme-dark .cm-s-obsidian span.cm-keyword { color: #66d9ef; }
 .token.string { color: #50fa7b; }
 @keyframes bounce { from { transform: scale(1); } to { transform: scale(1.2); } }
@@ -227,6 +228,9 @@ class Conversion(unittest.TestCase):
         # #3151: Obsidianite's purple `em`; the derived light italic stays readable.
         self.assertEqual(deco["italic"], {"color": "#bb9af7"})
         self.assertGreaterEqual(ratio(light["decorations"]["italic"]["color"], light["canvas"]), 4.5)
+        # #3482: list markers in the accent; the light one stays visible (3:1).
+        self.assertEqual(deco["listMarker"], {"color": dark["accent"]})
+        self.assertGreaterEqual(ratio(light["decorations"]["listMarker"]["color"], light["canvas"]), 3.0)
         light_bold = light["decorations"]["boldGradient"]
         for end in ("from", "to"):
             self.assertGreaterEqual(ratio(light_bold[end], light["canvas"]), 4.5)

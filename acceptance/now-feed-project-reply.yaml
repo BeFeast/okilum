@@ -1,0 +1,105 @@
+# A project question from the snapshot (answer_target t3_manager) is answered
+# in its Feed row: Send queues one message to the project's bound manager
+# thread, the row leaves the feed and a toast confirms (#3492). A question of a
+# project without a manager binding keeps no form.
+note: |
+  # Project reply fixture
+
+  The note pane starts here.
+features:
+  agents: true
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+  now_collapsed: [changes, pins]
+generate:
+  - path: state/dev/pine/ops/project.yaml
+    kind: text
+    text: |
+      name: Pine Desk
+      kind: knowledge
+      t3:
+        schema_version: 1
+        environment: app
+        manager: {project_id: pine, thread_id: pine-manager, workspace_mode: local}
+  - path: state/dev/pine/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Pick the release channel.
+  - path: state/dev/oak/ops/oleg-questions.md
+    kind: text
+    text: |
+      # Questions
+      ## Open
+      - [manager] Rename the board.
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-27T18:05:00Z",
+        "groups": [
+          {"id":"urgent","items":[]},
+          {"id":"answer","items":[
+            {"id":"pine-q1","group":"answer","kind":"question","title":"Pick the release channel","area":"dev","project":"pine","source_path":"state/dev/pine/ops/oleg-questions.md","overdue":false,"response":null,"answer_target":{"kind":"t3_manager","project":"pine"}},
+            {"id":"oak-q1","group":"answer","kind":"question","title":"Rename the board","area":"dev","project":"oak","source_path":"state/dev/oak/ops/oleg-questions.md","overdue":false,"response":null,"answer_target":{"kind":"t3_manager","project":"oak"}}
+          ]},
+          {"id":"hands","items":[]},
+          {"id":"available","items":[]},
+          {"id":"waiting","items":[],"hidden_count":0}
+        ]
+      }
+t3_projects:
+  projects:
+    - id: pine
+      title: Pine Desk
+      workspaceRoot: '{vault}/state/dev/pine'
+  threads:
+    - id: pine-manager
+      projectId: pine
+      title: Pine Desk Manager
+      status: completed
+      modelSelection: {instanceId: codex, model: Fixture model}
+      runtimeMode: full-access
+      updatedAt: '{now}'
+  pending:
+    pine-manager: []
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Project reply fixture
+steps:
+  - id: feed-present
+    wait: 4
+    region: [0, 45, 279, 700]
+    text_order: [Pick the release channel, Rename the board]
+  - id: reply-form-only-for-bound-project
+    region: [0, 45, 279, 700]
+    text_order: [Pick the release channel, Answer, Send, Rename the board]
+    t3_sends: []
+  - id: type-answer
+    click_word: Answer
+    click_region: [0, 45, 279, 700]
+    type: Use the beta channel
+    wait: 0.5
+    region: [0, 212, 230, 36]
+    text: beta channel
+    t3_sends: []
+  - id: send-answer
+    click_word: Send
+    click_region: [0, 45, 279, 700]
+    wait: 1.0
+    region: [960, 680, 406, 60]
+    text: Sent to pine manager
+  - id: row-leaves-feed
+    region: [0, 45, 279, 700]
+    text: Rename the board
+    text_absent: Pick the release channel
+    t3_sends:
+      - thread: pine-manager
+        contains: Use the beta channel

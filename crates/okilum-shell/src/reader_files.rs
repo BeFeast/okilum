@@ -846,7 +846,7 @@ impl Reader {
             return v_flex()
                 .size_full()
                 .child(self.render_file_header_viewport(window, cx))
-                .child(div().p_6().child(reader_media::video_card(
+                .child(div().p_6().child(reader_media::video_file_card(
                     &self.vault_root,
                     &preview.path,
                     window,

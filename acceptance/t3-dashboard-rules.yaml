@@ -1,0 +1,69 @@
+# Issue #3488 (epic #1594): the T3 project dashboard shows the instruction
+# stack an agent of the project loads (Rules card): the vault-root contract,
+# every AGENTS.md from the vault root down to the project folder, outermost
+# first, with an approximate token total. A new ancestor AGENTS.md outside
+# the project folder appears without reopening, and a row opens its file.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: '@AgentContract.md'
+    kind: text
+    text: |
+      # Agent contract
+      Reply in Russian. Keep engineering terms in Latin script.
+  - path: AGENTS.md
+    kind: text
+    text: |
+      # Vault rules
+      @./@AgentContract.md
+  - path: state/demo/@index.md
+    kind: text
+    text: |
+      # Demo
+      ## Stage goal
+      Ship the demo reader.
+  - path: state/demo/AGENTS.md
+    kind: text
+    text: |
+      # Demo project rules
+      Build through the pool only.
+t3_projects:
+  projects:
+    - id: demo
+      title: Demo
+      workspaceRoot: /fixture/demo
+      trackedFolders: [{path: '{vault}/state/demo'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Demo
+  - id: rules-card
+    keys: [Return]
+    wait: 2
+    text_order: [Ship the demo reader, RULES, tokens, AgentContract.md, AGENTS.md, state/demo/AGENTS.md]
+  - id: new-ancestor-layer
+    vault_create:
+      path: state/AGENTS.md
+      source: |
+        # State rules
+        Keep state notes current.
+    wait: 3
+    text_order: [RULES, AgentContract.md, state/AGENTS.md, state/demo/AGENTS.md]
+  - id: open-project-rules
+    click_word: state/demo/AGENTS.md
+    wait: 2
+    text: Build through the pool only

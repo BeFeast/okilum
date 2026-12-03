@@ -1,6 +1,8 @@
 //! Read-only local media surfaces. Opening a document never launches another app.
 use crate::prelude::*;
 
+#[cfg(target_os = "linux")]
+mod playback;
 mod timing;
 pub use timing::duration_seconds;
 
@@ -26,11 +28,29 @@ pub fn relative_file(root: &Path, path: &Path) -> anyhow::Result<String> {
 }
 
 pub fn video_card(root: &Path, path: &Path, window: &mut Window, cx: &mut App) -> AnyElement {
+    video_card_with_mode(root, path, false, window, cx)
+}
+
+pub fn video_file_card(root: &Path, path: &Path, window: &mut Window, cx: &mut App) -> AnyElement {
+    video_card_with_mode(root, path, true, window, cx)
+}
+
+fn video_card_with_mode(
+    root: &Path,
+    path: &Path,
+    standalone: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     window
         .use_keyed_state(
-            SharedString::from(format!("video:{}:{}", root.display(), path.display())),
+            SharedString::from(format!(
+                "video:{standalone}:{}:{}",
+                root.display(),
+                path.display()
+            )),
             cx,
-            |_, cx| VideoCard::new(root.to_owned(), path.to_owned(), cx),
+            |_, cx| VideoCard::new(root.to_owned(), path.to_owned(), standalone, cx),
         )
         .into_any_element()
 }
@@ -79,17 +99,24 @@ impl VideoDetails {
 struct VideoCard {
     root: PathBuf,
     name: String,
+    #[cfg(target_os = "linux")]
+    can_preview: bool,
     details: Option<anyhow::Result<VideoDetails>>,
     _load: Task<()>,
 }
 
 impl VideoCard {
-    fn new(root: PathBuf, path: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(root: PathBuf, path: PathBuf, _standalone: bool, cx: &mut Context<Self>) -> Self {
         let name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        #[cfg(target_os = "linux")]
+        let can_preview = _standalone
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
         let probe_root = root.clone();
         let worker = cx
             .background_executor()
@@ -104,6 +131,8 @@ impl VideoCard {
         Self {
             root,
             name,
+            #[cfg(target_os = "linux")]
+            can_preview,
             details: None,
             _load: load,
         }
@@ -111,7 +140,7 @@ impl VideoCard {
 }
 
 impl Render for VideoCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let details = match &self.details {
             None => "Reading video details…".into(),
             Some(Ok(details)) => details.label(),
@@ -137,6 +166,10 @@ impl Render for VideoCard {
         if let Some(Ok(details)) = &self.details {
             let root = self.root.clone();
             let rel = details.relative.clone();
+            #[cfg(target_os = "linux")]
+            if self.can_preview {
+                card = card.child(playback::preview(&root, &rel, _window, cx));
+            }
             card = card.child(
                 Button::new("video-open-system")
                     .label("Open with default app")

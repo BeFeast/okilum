@@ -51,6 +51,9 @@ class Fixture:
         self.conversations = expand(spec.get("conversations", {}))
         self.reply = expand(spec.get("reply"))
         self.commands = []
+        # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
+        self.pending = expand(spec.get("pending"))
+        self.sends = []
         self.linked_thread_requests = []
         self.subscriptions = set()
         self.lock = threading.Lock()
@@ -93,12 +96,24 @@ class Fixture:
                         result = {"tools": [{"name": name} for name in (
                             "t3_environment_read", "t3_thread_read", "t3_thread_send",
                             "t3_environment_links", "t3_project_list", "t3_thread_list",
-                        ) if name != "t3_environment_links" or not fixture.linked_discovery_unsupported]}
+                        ) if name != "t3_environment_links" or not fixture.linked_discovery_unsupported]
+                            + ([{"name": "t3_pending_request"}] if fixture.pending is not None else [])}
                     elif method == "tools/call":
                         params = body["params"]
                         name = params["name"]
                         args = params["arguments"]
-                        if name == "t3_environment_links":
+                        if name == "t3_pending_request" and fixture.pending is not None:
+                            require_list = args.get("action") == "list"
+                            if not require_list:
+                                raise AssertionError(f"Unexpected pending action: {args}")
+                            value = {"requestIds": fixture.pending.get(args["threadId"], [])}
+                        elif name == "t3_thread_send" and fixture.pending is not None:
+                            with fixture.lock:
+                                fixture.sends.append(args)
+                            value = {"threadId": args["threadId"], "messageId": f"m{len(fixture.sends)}",
+                                     "runId": f"r{len(fixture.sends)}", "status": "running",
+                                     "delivery": "queued"}
+                        elif name == "t3_environment_links":
                             value = {"environmentId": "fixture", "links": [
                                 {"environmentId": peer["id"], "label": peer["label"],
                                  "status": peer.get("status", "unreachable" if peer.get("error") else "reachable"),
@@ -238,6 +253,10 @@ class Fixture:
                         "thread": thread,
                     }]})
         handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
+
+    def observed_sends(self):
+        with self.lock:
+            return self.sends.copy()
 
     def observed_commands(self):
         with self.lock:

@@ -27,6 +27,10 @@ pub struct Blocks {
     pub questions: Option<Questions>,
     pub reviews: Vec<NoteRow>,
     pub notes: Vec<NoteRow>,
+    /// The instruction stack an agent of this project loads (#3488): the
+    /// vault-root contract and every `AGENTS.md` from the vault root down to
+    /// the project folder, with their imports. `None` until loaded.
+    pub rules: Option<crate::agent_rules::RuleStack>,
 }
 
 pub struct Questions {
@@ -82,8 +86,12 @@ impl Sources {
         let questions = self.state.join(QUESTIONS_PATH);
         crate::now_feed::snapshot_changed(changes)
             || changes.changed.iter().chain(&changes.removed).any(|path| {
-                let path = Path::new(path);
-                self.contains_note(path) || path == questions
+                // An agent file anywhere can be a Rules layer: an ancestor
+                // AGENTS.md outside the project folder or the root contract.
+                crate::agent_imports::is_agent_document(path) || {
+                    let path = Path::new(path);
+                    self.contains_note(path) || path == questions
+                }
             })
             || changes.directories.iter().any(|path| {
                 let path = Path::new(path);
@@ -146,6 +154,7 @@ impl Sources {
             questions,
             reviews,
             notes: self.recent_notes(&root),
+            rules: Some(crate::agent_rules::discover(&root, &root.join(&self.state))),
         }
     }
 
@@ -367,4 +376,44 @@ fn beta_builds(source: &str) -> Vec<String> {
         }
     }
     builds.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn rules_3488_load_the_project_stack_and_reload_on_any_agent_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("state/demo")).unwrap();
+        fs::write(root.join("@AgentContract.md"), "# Contract\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "@./@AgentContract.md\n").unwrap();
+        fs::write(root.join("state/demo/AGENTS.md"), "# Demo rules\n").unwrap();
+        let sources = Sources::new(root, &root.join("state/demo")).unwrap();
+
+        let rules = sources.load(root).rules.unwrap();
+        let paths: Vec<_> = rules
+            .layers
+            .iter()
+            .filter(|layer| layer.source.is_some())
+            .map(|layer| note_path(&layer.path))
+            .collect();
+        assert_eq!(
+            paths,
+            ["@AgentContract.md", "AGENTS.md", "state/demo/AGENTS.md"]
+        );
+        assert!(rules.approximate_tokens() > 0);
+
+        // An ancestor outside the project folder still reloads the card; an
+        // ordinary note there does not.
+        let changed = |path: &str| crate::Changes {
+            changed: [path.to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(sources.changed(&changed("state/AGENTS.md")));
+        assert!(sources.changed(&changed("@AgentContract.md")));
+        assert!(!sources.changed(&changed("state/other/plan.md")));
+    }
 }

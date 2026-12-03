@@ -601,13 +601,14 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
 /// The slot names a theme's `decorations.<mode>` may fill (#3154); the
 /// theme test rejects any other.
 #[cfg(test)]
-const DECORATION_SLOTS: [&str; 6] = [
+const DECORATION_SLOTS: [&str; 7] = [
     "headingRule",
     "hr",
     "blockquote",
     "linkMarker",
     "bold",
     "italic",
+    "listMarker",
 ];
 
 /// Theme decoration slots from a theme file's `decorations.<mode>` (#3154).
@@ -680,6 +681,8 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
         bold: json.get("bold").and_then(|v| gradient(v, 90.)),
         // #3151: a theme's `em` colour, e.g. Obsidianite's purple italics.
         italic: json.get("italic").and_then(|v| color(v, "color")),
+        // #3482: list bullets and numbers, e.g. Obsidianite's accent.
+        list_marker: json.get("listMarker").and_then(|v| color(v, "color")),
         // Filled from the Reader palette's `highlight`, not a theme slot.
         highlight: None,
     }
@@ -2044,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn issue3154_decoration_slots_parse_strictly_and_obsidianite_fills_all_six() {
+    fn issue3154_decoration_slots_parse_strictly_and_obsidianite_fills_all_seven() {
         let obsidianite = ThemeId::from_key("obsidianite").expect("built-in theme");
         for theme in ThemeId::ALL {
             let file: Option<serde_json::Value> = theme
@@ -2075,6 +2078,7 @@ mod tests {
                     d.link_marker.is_some(),
                     d.bold.is_some(),
                     d.italic.is_some(),
+                    d.list_marker.is_some(),
                 ]
                 .into_iter()
                 .filter(|filled| *filled)
@@ -2096,10 +2100,18 @@ mod tests {
                     d.blockquote.is_some(),
                     d.link_marker.is_some(),
                     d.bold.is_some(),
-                    d.italic.is_some()
+                    d.italic.is_some(),
+                    d.list_marker.is_some()
                 ),
-                (true, true, true, true, true, true),
-                "Obsidianite fills all six slots"
+                (true, true, true, true, true, true, true),
+                "Obsidianite fills all seven slots"
+            );
+            // #3482: list markers are its accent and stay visible (3:1 non-text).
+            let marker_color = d.list_marker.unwrap();
+            assert_eq!(marker_color, p.accent, "list markers in the accent");
+            assert!(
+                contrast(marker_color, p.canvas) >= 3.,
+                "list marker on canvas"
             );
             // #3151: italic text keeps reading contrast.
             let italic = d.italic.unwrap();

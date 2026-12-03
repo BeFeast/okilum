@@ -12,11 +12,37 @@ use std::ops::Range;
 
 const ROW_LABEL_LINE: Rems = Rems(1.25);
 const ACTION_FENCE_PREFIX: &str = "okilum-view-actions-";
+/// Link scheme for rows drawn as plain Markdown (list, table, sections, log).
+const OPEN_URL_PREFIX: &str = "okilum-view-open:";
 
 pub(super) struct Blocks {
     nonce: String,
     lang: String,
     items: Vec<ActionBlock>,
+    opens: Vec<OpenTarget>,
+}
+
+/// Where a view row opens: its task, heading anchor, line, or the note.
+#[derive(Clone)]
+pub(super) struct OpenTarget {
+    path: String,
+    line: Option<usize>,
+    anchor: Option<String>,
+    task: Option<IndexedTask>,
+}
+
+impl OpenTarget {
+    pub(super) fn open(&self, this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
+        if let Some(task) = &self.task {
+            this.prepare_task_document(task, window, cx);
+        } else if self.anchor.is_some() {
+            this.open_note_at(&self.path, None, self.anchor.as_deref(), window, cx);
+        } else if let Some(line_no) = self.line {
+            this.prepare_document_at_place(&self.path, Some(line_no as u32), window, cx);
+        } else {
+            this.open_note_at(&self.path, None, None, window, cx);
+        }
+    }
 }
 
 struct ActionBlock {
@@ -93,7 +119,32 @@ impl Blocks {
             nonce,
             lang,
             items: Vec::new(),
+            opens: Vec::new(),
         }
+    }
+
+    /// Register a plain Markdown row and return the link URL that opens it.
+    pub(super) fn open_url(&mut self, row: &Row, tasks: Option<&Arc<TasksIndex>>) -> String {
+        let index = self.opens.len();
+        self.opens.push(OpenTarget {
+            path: row.path.clone(),
+            line: row.line,
+            anchor: row.anchor.clone(),
+            task: find_indexed_task(tasks, &row.path, row.line, None),
+        });
+        format!("{OPEN_URL_PREFIX}{}/{index}", self.nonce)
+    }
+
+    /// The row behind a link from `open_url`, if it belongs to these blocks.
+    pub(super) fn open_target(&self, url: &str) -> Option<&OpenTarget> {
+        let (nonce, index) = url.strip_prefix(OPEN_URL_PREFIX)?.split_once('/')?;
+        (nonce == self.nonce)
+            .then(|| self.opens.get(index.parse::<usize>().ok()?))
+            .flatten()
+    }
+
+    pub(super) fn is_open_url(url: &str) -> bool {
+        url.starts_with(OPEN_URL_PREFIX)
     }
 
     pub(super) fn push(
@@ -486,10 +537,12 @@ impl RowRenderer<'_> {
         let muted = cx.theme().muted_foreground;
         let open_reader = reader.clone();
         let open_root = root.to_path_buf();
-        let open_path = row.path.clone();
-        let open_line = row.line;
-        let open_anchor = row.anchor.clone();
-        let open_task = row.open_task.clone();
+        let open_target = OpenTarget {
+            path: row.path.clone(),
+            line: row.line,
+            anchor: row.anchor.clone(),
+            task: row.open_task.clone(),
+        };
         let open_tooltip = format!("Open {} — {}", row_source(&row.path, row.line), row.primary);
         let mut line = h_flex()
             .id(SharedString::from(format!(
@@ -578,20 +631,7 @@ impl RowRenderer<'_> {
                         if this.vault_root != open_root {
                             return;
                         }
-                        if let Some(task) = &open_task {
-                            this.prepare_task_document(task, window, cx);
-                        } else if open_anchor.is_some() {
-                            this.open_note_at(&open_path, None, open_anchor.as_deref(), window, cx);
-                        } else if let Some(line_no) = open_line {
-                            this.prepare_document_at_place(
-                                &open_path,
-                                Some(line_no as u32),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.open_note_at(&open_path, None, None, window, cx);
-                        }
+                        open_target.open(this, window, cx);
                     });
                 })
                 .child(

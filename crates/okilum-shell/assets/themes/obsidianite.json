@@ -199,6 +199,9 @@
       },
       "italic": {
         "color": "#7836ef"
+      },
+      "listMarker": {
+        "color": "#087a91"
       }
     },
     "dark": {
@@ -252,6 +255,9 @@
       },
       "italic": {
         "color": "#bb9af7"
+      },
+      "listMarker": {
+        "color": "#0fb6d6"
       }
     }
   }

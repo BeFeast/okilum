@@ -1,0 +1,70 @@
+diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
+index bf2ee115..4df1cc69 100644
+--- a/crates/base/src/input/base/marker_paint.rs
++++ b/crates/base/src/input/base/marker_paint.rs
+@@ -403,6 +403,8 @@ impl RowPaint {
+     ) -> (Vec<PaintedTask>, bool) {
+         let quote_border = decorations.and_then(|d| d.blockquote).and_then(|q| q.border);
+         let rule = decorations.and_then(|d| d.horizontal_rule);
++        // Theme slot (#3482): list bullets in the list marker colour.
++        let bullet_color = decorations.and_then(|d| d.list_marker).unwrap_or(color);
+         let mut tasks = Vec::new();
+         let mut animated = false;
+         match &self.foreground {
+@@ -454,7 +456,7 @@ impl RowPaint {
+                             0 => window.paint_quad(quad(
+                                 b,
+                                 diameter / 2.,
+-                                color,
++                                bullet_color,
+                                 Edges::default(),
+                                 transparent_black(),
+                                 BorderStyle::default(),
+@@ -464,7 +466,7 @@ impl RowPaint {
+                                 diameter / 2.,
+                                 transparent_black(),
+                                 Edges::all(px(1.)),
+-                                color,
++                                bullet_color,
+                                 BorderStyle::default(),
+                             )),
+                             _ => window.paint_quad(fill(b, color)),
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index 9b6ff694..ea893ff2 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -302,6 +302,10 @@ pub struct TextDecorations {
+     /// (Obsidianite's `em`). An italic span is its own font run, so one run
+     /// colour adds no font-run split and no reshaping.
+     pub italic: Option<Hsla>,
++    /// The colour of list bullets and numbers (Obsidianite's
++    /// `.cm-formatting-list`). Markers are their own text or painted shapes,
++    /// so the colour adds no font-run split and no reshaping.
++    pub list_marker: Option<Hsla>,
+     /// The background of highlighted (`<mark>`, `==x==`) text whose source
+     /// names no colour of its own.
+     pub highlight: Option<Hsla>,
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 1164524d..edb15690 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -2482,12 +2482,13 @@ impl BlockNode {
+             .items_start()
+             .content_start()
+             .when(!options.todo && checked.is_none(), |this| {
+-                this.child(list_item_prefix(
+-                    ix,
+-                    options.ordered,
+-                    options.depth,
+-                    options.list_start,
+-                ))
++                let prefix = list_item_prefix(ix, options.ordered, options.depth, options.list_start);
++                // List marker slot: the bullet or number takes the theme colour;
++                // the prefix is its own text element, so the content keeps its runs.
++                match style.decorations().list_marker {
++                    Some(color) => this.child(div().flex_none().text_color(color).child(prefix)),
++                    None => this.child(prefix),
++                }
+             })
+             .when_some(checked, |this, checked| {
+                 // Todo list checkbox

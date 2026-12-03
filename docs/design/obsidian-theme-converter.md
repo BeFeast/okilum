@@ -112,6 +112,7 @@ the last distinct colour (`toAt` keeps where the last colour starts).
 | `linkMarker` `{internal, external, heightPx}` | gradient `background-image` on `.internal-link` / `.external-link` / `.cm-link`, `background-size` height |
 | `boldGradient` `{angle, from, to}` | `background-clip: text` with a gradient on `strong` / `.cm-strong`; both ends kept at reading contrast |
 | `italic` `{color}` | `color` on `em` / `.cm-em` (not `.cm-formatting-*`, `:hover`, `::selection`); kept at reading contrast (#3151) |
+| `listMarker` `{color}` | `color` on `.cm-formatting-list` (not `:hover`, `::selection`); kept at 3:1 on the canvas (#3482) |
 | `syntax` (comment, string, number, keyword, function, variable, type, builtin → function, operator, property, tag, attribute) | `color` on `.cm-*` (CodeMirror) and `.token.*` (Prism) classes |
 
 ## Report
