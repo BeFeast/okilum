@@ -2,6 +2,7 @@
 //!
 //! Ready tools run end to end on the background job queue.
 
+pub mod create;
 pub mod forms;
 
 mod page_ops;
@@ -65,7 +66,7 @@ impl ToolId {
                 "Save an unencrypted copy of a password-protected PDF when you know the password."
             }
             Self::FillForms => "Fill AcroForm fields and optionally flatten them into the page.",
-            Self::CreateFromImages => "Create a new PDF from selected JPEG, PNG, or WebP images.",
+            Self::CreateFromImages => "Combine JPEG, PNG, or WebP images and blank pages.",
         }
     }
 
@@ -76,19 +77,6 @@ impl ToolId {
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
-        }
-    }
-
-    pub fn availability(self) -> ToolAvailability {
-        match self {
-            Self::ExtractImages | Self::RemovePassword | Self::FillForms | Self::PageOps => {
-                ToolAvailability::Ready
-            }
-            Self::CreateFromImages => ToolAvailability::PendingCore {
-                slice: "S7",
-                issue: 3377,
-                summary: "Build PDF from images and blank pages",
-            },
         }
     }
 
@@ -107,34 +95,28 @@ impl ToolId {
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::CreateFromImages => {
-                let target = OutputTarget::NextTo("Images.pdf".into());
+                let target = create::output_target();
                 let path = target.preview_path(source).map_err(|e| e.to_string())?;
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Images.pdf");
-                Ok(format!("Output: {name} next to the original"))
+                let directory = path.parent().expect("NextTo resolved an output directory");
+                let folder = directory.file_name().unwrap_or(directory.as_os_str());
+                Ok(format!("Output: {name} in {}", folder.to_string_lossy()))
             }
         }
     }
 
     pub fn preview_without_source(self) -> &'static str {
         match self {
-            Self::CreateFromImages => "Output: Images.pdf next to the first image",
+            Self::CreateFromImages => "Add images, or choose an output folder for blank pages.",
             _ => "Open a PDF to preview the output path.",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolAvailability {
-    Ready,
-    PendingCore {
-        slice: &'static str,
-        issue: u32,
-        summary: &'static str,
-    },
-}
+pub type Progress<'a> = dyn Fn(usize, usize, String) + Sync + 'a;
 
 pub struct ToolInput {
     pub tool: ToolId,
@@ -143,6 +125,7 @@ pub struct ToolInput {
     pub page_options: PageOptions,
     pub password: Option<SecretString>,
     pub form: forms::FormRequest,
+    pub create: create::CreateRequest,
     pub write_images_to_folder: bool,
 }
 
@@ -174,11 +157,11 @@ pub struct WrittenPdf {
 pub enum ToolError {
     Cancelled,
     NoDocument,
-    PendingCore { slice: &'static str, issue: u32 },
     Open(OpenError),
     Extract(ExtractError),
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
+    Create(okilum_pdf::ops::create::CreateError),
     Output(OutputError),
     PageOp(PageOpError),
     PageSelection(&'static str),
@@ -192,9 +175,6 @@ impl std::fmt::Display for ToolError {
                 f.write_str("Operation cancelled.")
             }
             Self::NoDocument => f.write_str("Open a PDF file first."),
-            Self::PendingCore { slice, issue } => {
-                write!(f, "Waiting for core slice {slice} (#{issue}) on main.")
-            }
             Self::Open(OpenError::NeedsPassword) => {
                 f.write_str("Unlock this PDF before running the tool.")
             }
@@ -240,6 +220,7 @@ impl std::fmt::Display for ToolError {
             }
             Self::PageOp(error) => write!(f, "{error}."),
             Self::PageSelection(message) => f.write_str(message),
+            Self::Create(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -251,7 +232,7 @@ impl std::error::Error for ToolError {}
 /// Execute a tool synchronously on the background job thread.
 pub fn run_tool(
     input: ToolInput,
-    progress: &dyn Fn(usize, usize, String),
+    progress: &Progress<'_>,
     cancel: &AtomicBool,
 ) -> Result<ToolOutcome, ToolError> {
     if cancel.load(Ordering::Acquire) {
@@ -262,12 +243,7 @@ pub fn run_tool(
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
-        other => match other.availability() {
-            ToolAvailability::PendingCore { slice, issue, .. } => {
-                Err(ToolError::PendingCore { slice, issue })
-            }
-            ToolAvailability::Ready => unreachable!("ready tool missing runner"),
-        },
+        ToolId::CreateFromImages => create::run(input, progress, cancel),
     }
 }
 
@@ -552,6 +528,7 @@ mod tests {
             all_paths: vec![],
             password: None,
             form: Default::default(),
+            create: Default::default(),
             write_images_to_folder: true,
         };
         let public_name = dir.path().join("Report (images)");
@@ -629,6 +606,7 @@ mod tests {
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: true,
             },
             &|_, _, _| {},
@@ -661,6 +639,7 @@ mod tests {
                 all_paths: vec![pdf],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: true,
             },
             &|done, total, msg| events.lock().unwrap().push((done, total, msg)),
@@ -693,6 +672,7 @@ mod tests {
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -710,6 +690,7 @@ mod tests {
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -737,6 +718,7 @@ mod tests {
                 all_paths: vec![],
                 password: Some(SecretString::from("user123")),
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},

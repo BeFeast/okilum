@@ -84,6 +84,7 @@ mod tests {
                 page_options: Default::default(),
                 password: None,
                 form,
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},

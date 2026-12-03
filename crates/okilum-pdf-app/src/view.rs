@@ -7,12 +7,14 @@ use self::form_panel::FormEditor;
 use crate::doc_worker::{DocEvent, DocId, DocWorker, RenderKind};
 use crate::jobs::{JobEvent, JobId, JobQueue};
 use crate::password::{PageEntry, PasswordEntry};
+use crate::tools::create::{is_image_path, CreateRequest, QueuedPage};
 use crate::tools::{
-    preview_pdf_target, PageMode, PageOptions, ToolAvailability, ToolError, ToolId, ToolInput,
-    ToolOutcome, WrittenPdf,
+    preview_pdf_target, PageMode, PageOptions, ToolError, ToolId, ToolInput, ToolOutcome,
+    WrittenPdf,
 };
 use crate::APP_NAME;
 
+mod create_panel;
 mod form_panel;
 mod form_text;
 use gpui::{
@@ -165,6 +167,8 @@ pub struct PdfAppView {
     page_selection: PageEntry,
     page_selection_focus: FocusHandle,
     page_rotation: Rotation,
+    create_request: CreateRequest,
+    create_skipped_images: bool,
     output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
     active_job: Option<ActiveJob>,
@@ -231,6 +235,8 @@ impl PdfAppView {
             page_selection: PageEntry::default(),
             page_selection_focus: cx.focus_handle(),
             page_rotation: Rotation::Clockwise90,
+            create_request: CreateRequest::default(),
+            create_skipped_images: false,
             output_preview: None,
             job_queue,
             active_job: None,
@@ -239,7 +245,14 @@ impl PdfAppView {
         };
 
         for path in initial_paths {
-            view.add_path(path);
+            if is_image_path(&path) {
+                view.create_request.pages.push(QueuedPage::Image(path));
+            } else {
+                view.add_path(path);
+            }
+        }
+        if !view.create_request.pages.is_empty() {
+            view.selected_tool = ToolId::CreateFromImages;
         }
         view.open_active_doc();
         view
@@ -664,6 +677,11 @@ impl PdfAppView {
         if let Some(editor) = &mut self.form_editor {
             editor.confirmed = false;
         }
+        let create = if tool == ToolId::CreateFromImages {
+            self.create_request.clone()
+        } else {
+            CreateRequest::default()
+        };
         self.last_result = None;
         self.clipboard_notice = None;
         let id = self.job_queue.submit(ToolInput {
@@ -673,6 +691,7 @@ impl PdfAppView {
             page_options,
             password,
             form,
+            create,
             write_images_to_folder: true,
         });
         self.active_job = Some(ActiveJob {
@@ -1323,18 +1342,24 @@ impl PdfAppView {
     fn refresh_output_preview(&mut self, cx: &mut Context<Self>) {
         let tool = self.selected_tool;
         let page_mode = self.page_mode;
-        let doc = if tool == ToolId::PageOps && page_mode == PageMode::Merge {
-            self.docs.first()
-        } else {
-            self.active_doc.and_then(|i| self.docs.get(i))
+        let active_path = self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .map(|doc| doc.path.as_path());
+        let source = match tool {
+            ToolId::CreateFromImages => self.create_request.output_anchor(active_path),
+            ToolId::PageOps if page_mode == PageMode::Merge => {
+                self.docs.first().map(|doc| doc.path.clone())
+            }
+            _ => active_path.map(ToOwned::to_owned),
         };
-        let Some(doc) = doc else {
+        let Some(source) = source else {
             self.output_preview = None;
             return;
         };
         let flatten =
             tool == ToolId::FillForms && self.form_editor.as_ref().is_some_and(|form| form.flatten);
-        let key = (doc.path.clone(), tool, flatten, page_mode);
+        let key = (source.clone(), tool, flatten, page_mode);
         if self
             .output_preview
             .as_ref()
@@ -1342,7 +1367,6 @@ impl PdfAppView {
         {
             return;
         }
-        let source = doc.path.clone();
         let lookup = cx.background_executor().spawn(async move {
             let line = if tool == ToolId::PageOps {
                 preview_pdf_target(&source, page_mode.preview_tag())
@@ -1372,29 +1396,31 @@ impl PdfAppView {
     fn render_tool_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_doc = self.active_doc.and_then(|i| self.docs.get(i));
         let tool = self.selected_tool;
-        let availability = tool.availability();
         let output_line = match &self.output_preview {
             Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
             None => tool.preview_without_source(),
         };
         let active_ready = active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
+        let has_pdf = active_doc.is_some();
         let active_encrypted = active_doc.is_some_and(OpenDoc::is_encrypted);
         let needs_owner_password = tool == ToolId::RemovePassword
             && active_encrypted
             && active_doc.is_some_and(|d| d.password.is_none());
-        let can_run = matches!(availability, ToolAvailability::Ready)
-            && self.active_job.is_none()
-            && match tool {
-                ToolId::PageOps => self.page_block_reason().is_none(),
-                ToolId::FillForms => {
-                    active_ready
-                        && self
-                            .form_editor
-                            .as_ref()
-                            .is_some_and(|form| form.can_save(cx))
-                }
-                _ => active_ready,
-            };
+        let has_inputs = match tool {
+            ToolId::PageOps => self.page_block_reason().is_none(),
+            ToolId::CreateFromImages => {
+                !self.create_request.pages.is_empty() && self.output_preview.is_some()
+            }
+            ToolId::FillForms => {
+                active_ready
+                    && self
+                        .form_editor
+                        .as_ref()
+                        .is_some_and(|form| form.can_save(cx))
+            }
+            _ => active_ready,
+        };
+        let can_run = self.active_job.is_none() && has_inputs;
 
         let mut tabs = div().flex().flex_wrap().gap(px(6.));
         for &candidate in ToolId::ALL {
@@ -1596,29 +1622,10 @@ impl PdfAppView {
             );
         }
 
-        if let ToolAvailability::PendingCore {
-            slice,
-            issue,
-            summary,
-        } = availability
-        {
-            panel = panel.child(
-                div()
-                    .p(px(10.))
-                    .rounded(px(6.))
-                    .bg(rgb(0xfff8c5))
-                    .border_1()
-                    .border_color(rgb(0xd4a72c))
-                    .text_xs()
-                    .text_color(rgb(0x4d2d00))
-                    .child(format!(
-                        "{summary}. App integration pending ({slice}, #{issue})."
-                    )),
-            );
-        }
-
         if tool == ToolId::FillForms && active_ready {
             panel = panel.child(self.render_form_panel(cx));
+        } else if tool == ToolId::CreateFromImages {
+            panel = panel.child(self.render_create_panel(has_pdf, cx));
         }
 
         panel = panel.child(

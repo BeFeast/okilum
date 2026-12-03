@@ -316,6 +316,17 @@ or links that were dropped. Cancellation stops page processing or prevents
 the next file from being saved. If Split has already saved some files, the
 result keeps those files openable and reports how many were saved.
 
+### Create in the standalone app (S8d, #3507)
+
+Use **Create** to arrange JPEG, PNG, WebP, and blank A4 or Letter pages.
+Image paths passed on the command line prefill the queue. Each image uses
+the selected fit (original size, A4, or Letter) with an 18-point margin.
+
+The job saves `Images.pdf` beside the first queued image, or beside the
+active PDF for blank-only jobs. With neither source, choose a folder in
+the tool panel. The verified writer uses a numeric suffix on collision,
+and **Open output** opens the saved copy in the viewer.
+
 ## In-place Replace for page operations (S3b, #3410)
 
 `okilum_pdf::replace` writes delete, reorder and rotate results over their

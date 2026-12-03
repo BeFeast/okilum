@@ -320,6 +320,7 @@ mod tests {
             all_paths: vec![],
             password: None,
             form: Default::default(),
+            create: Default::default(),
             write_images_to_folder: false,
             page_options: PageOptions {
                 mode,

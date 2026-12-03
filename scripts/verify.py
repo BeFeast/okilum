@@ -424,6 +424,9 @@ def write_fixtures(vault, specs):
         if kind == 'text':
             target.write_text(expand_now(spec['text']), encoding='utf-8')
             continue
+        if kind == 'png':
+            command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
+            continue
         if kind == 'pdf':
             command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
                     spec['variant'], str(target))

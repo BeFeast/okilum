@@ -1,6 +1,6 @@
 //! Sequential background job queue with progress updates and cancellation (#3378).
 
-use crate::tools::{run_tool, ToolError, ToolId, ToolInput, ToolOutcome};
+use crate::tools::{run_tool, Progress, ToolError, ToolId, ToolInput, ToolOutcome};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -46,11 +46,7 @@ impl JobQueue {
     }
 
     fn start_with(
-        run: impl Fn(
-                ToolInput,
-                &dyn Fn(usize, usize, String),
-                &AtomicBool,
-            ) -> Result<ToolOutcome, ToolError>
+        run: impl Fn(ToolInput, &Progress<'_>, &AtomicBool) -> Result<ToolOutcome, ToolError>
             + Send
             + 'static,
     ) -> (Self, async_channel::Receiver<JobEvent>) {
@@ -173,6 +169,7 @@ mod tests {
                 page_options: Default::default(),
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: true,
             })
         };
@@ -205,6 +202,7 @@ mod tests {
             page_options: Default::default(),
             password: None,
             form: Default::default(),
+            create: Default::default(),
             write_images_to_folder: false,
         });
         let started = rx.recv_blocking().unwrap();
@@ -214,7 +212,7 @@ mod tests {
             finished,
             JobEvent::Finished {
                 id: got,
-                result: Err(ToolError::PendingCore { slice: "S7", issue: 3377 }),
+                result: Err(ToolError::Create(okilum_pdf::ops::create::CreateError::Empty)),
                 ..
             } if got == id
         ));
@@ -227,6 +225,7 @@ mod tests {
             page_options: Default::default(),
             password: None,
             form: Default::default(),
+            create: Default::default(),
             write_images_to_folder: true,
         });
         queue.cancel(id2);
