@@ -6,19 +6,32 @@ use okilum_pdf::SecretString;
 use std::ops::Range;
 use zeroize::Zeroizing;
 
-#[derive(Default)]
 pub struct PasswordEntry {
     value: Zeroizing<String>,
+    max_bytes: usize,
     pub selected: Range<usize>,
     pub marked: Option<Range<usize>>,
 }
 
+impl Default for PasswordEntry {
+    fn default() -> Self {
+        Self {
+            value: Zeroizing::default(),
+            max_bytes: 4096,
+            selected: 0..0,
+            marked: None,
+        }
+    }
+}
+
 impl PasswordEntry {
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            max_bytes: self.max_bytes,
+            ..Self::default()
+        };
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
     }
@@ -69,7 +82,7 @@ impl PasswordEntry {
             .len()
             .saturating_sub(end - start)
             .saturating_add(text.len());
-        if len > 4096 || text.contains(['\n', '\r', '\0']) {
+        if len > self.max_bytes || text.contains(['\n', '\r', '\0']) {
             return None;
         }
         // Allocate once; replacing wipes the entire previous allocation.
@@ -82,6 +95,29 @@ impl PasswordEntry {
         self.selected = inserted.end..inserted.end;
         self.marked = None;
         Some(inserted)
+    }
+}
+
+/// Unmasked page selection. Password prompts still expose only their masked
+/// display and the secret returned on submission.
+pub struct PageEntry {
+    pub edit: PasswordEntry,
+}
+
+impl Default for PageEntry {
+    fn default() -> Self {
+        Self {
+            edit: PasswordEntry {
+                max_bytes: usize::MAX,
+                ..PasswordEntry::default()
+            },
+        }
+    }
+}
+
+impl PageEntry {
+    pub fn text(&self) -> &str {
+        self.edit.value.as_str()
     }
 }
 
@@ -108,6 +144,19 @@ mod tests {
         assert_eq!(secret.expose_secret(), "user123");
         assert!(entry.is_empty());
         assert_eq!(entry.display(), "");
+    }
+
+    #[test]
+    fn page_order_can_exceed_the_password_limit() {
+        let order = (1..=1500)
+            .map(|page| page.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut entry = PageEntry::default();
+        entry.edit.clear();
+        assert!(entry.edit.replace(None, &order).is_some());
+        assert_eq!(entry.text(), order);
+        assert!(PasswordEntry::default().replace(None, &order).is_none());
     }
 
     #[test]

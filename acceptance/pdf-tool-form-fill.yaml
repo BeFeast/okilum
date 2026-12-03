@@ -1,0 +1,34 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: Form.pdf
+generate:
+  - {path: Form.pdf, kind: pdf, variant: form}
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: list-form-fields
+    click: [1253, 103]
+    wait: 0.6
+    region: [1026, 44, 340, 720]
+    text: Full Name
+  - id: focus-name
+    click_word: Initial
+    click_region: [1026, 44, 340, 720]
+  - id: enter-name
+    keys: [a]
+    mods: [ctrl]
+    type: Morgan Taylor
+  - id: save-filled-copy
+    click_word: Save
+    click_region: [1026, 44, 340, 720]
+    wait: 0.8
+    region: [1026, 44, 340, 720]
+    text: Filled copy saved
+    vault_files:
+      "Form (filled).pdf": 1
+  - id: open-filled-copy
+    click: [1107, 480]
+    wait: 0.8
+    region: [250, 44, 770, 724]
+    text: Morgan Taylor

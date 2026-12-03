@@ -1,0 +1,52 @@
+# #3487: Obsidianite draws inline #tag pills with a cyan tint background
+# (rgba(14,210,247,.15) over #100e17 -> r~0.06, g~0.17, b~0.22), accent text
+# and italic in both Reader and Live Preview. Headings and inline code are not tags.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  # Heading
+
+  Tag #project/alpha here
+
+  Code `#code` here
+
+  Closing line
+region: [300, 60, 800, 540]
+ready_text: Closing line
+steps:
+  - id: reader-tag-pill
+    text: project/alpha
+    pixels:
+      region: [350, 190, 210, 32]
+      expression: 'r<0.10 && g>0.14 && g<0.21 && b>0.19 && b<0.26 && b>g+0.02 && g>r+0.07 ? 1 : 0'
+      min: 300
+      max: 6000
+  - id: reader-heading-no-pill
+    pixels:
+      region: [350, 145, 170, 40]
+      expression: 'r<0.10 && g>0.14 && g<0.21 && b>0.19 && b<0.26 && b>g+0.02 && g>r+0.07 ? 1 : 0'
+      min: 0
+      max: 80
+  - id: reader-code-no-pill
+    pixels:
+      region: [350, 225, 170, 32]
+      expression: 'r<0.10 && g>0.14 && g<0.21 && b>0.19 && b<0.26 && b>g+0.02 && g>r+0.07 ? 1 : 0'
+      min: 0
+      max: 80
+  - id: live-preview-open
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Closing line
+  - id: live-preview-tag-pill
+    pixels:
+      region: [330, 155, 260, 45]
+      expression: 'r<0.10 && g>0.14 && g<0.21 && b>0.19 && b<0.26 && b>g+0.02 && g>r+0.07 ? 1 : 0'
+      min: 300
+      max: 6000
+  - id: live-preview-code-no-pill
+    pixels:
+      region: [330, 200, 220, 40]
+      expression: 'r<0.10 && g>0.14 && g<0.21 && b>0.19 && b<0.26 && b>g+0.02 && g>r+0.07 ? 1 : 0'
+      min: 0
+      max: 80

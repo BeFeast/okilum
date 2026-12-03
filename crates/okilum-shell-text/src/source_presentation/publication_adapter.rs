@@ -47,8 +47,13 @@ impl PreparedProvider {
         let text = Arc::from(view.display());
         let styles = projected_styles(&view, view.styles(), colors, super::CODE_FONT)?;
         let line_scales = heading_line_scales(&view, view.styles());
-        let decorations =
-            projection_decorations(colors, &styles, || heading_rule_lines(&view, view.styles()));
+        let decorations = projection_decorations(
+            colors,
+            &styles,
+            || heading_rule_lines(&view, view.styles()),
+            || checked_task_ranges(view.styles(), |source, _| view.map_source(source)),
+            || tag_ranges(view.styles(), |source, _| view.map_source(source)),
+        );
         let line_indents = container_line_indents(view.display());
         let markers = projection_markers(view.decorations(), colors);
         let tables = view

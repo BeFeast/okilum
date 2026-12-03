@@ -1,0 +1,64 @@
+# #3485: verify the checked fill and open border in Reader and Live Preview,
+# then click an open box and save the changed task marker.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
+note: |
+  Plain words before the tasks
+
+  - [x] Finished work today
+  - [ ] Pending work tomorrow
+
+  Closing line
+region: [300, 90, 800, 420]
+ready_text: Plain words
+steps:
+  - id: reader-checked-fill
+    pixels:
+      region: [370, 174, 22, 22]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 250
+      max: 400
+  - id: reader-open-border
+    pixels:
+      region: [370, 199, 22, 22]
+      expression: 'r>0.60 && r<0.64 && g>0.60 && g<0.64 && b>0.60 && b<0.64 ? 1 : 0'
+      min: 95
+      max: 160
+  - id: live-preview-open
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Pending work tomorrow
+  - id: live-preview-checked-fill
+    pixels:
+      region: [364, 148, 22, 22]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 250
+      max: 400
+  - id: live-preview-open-border
+    pixels:
+      region: [362, 171, 22, 22]
+      expression: 'r>0.60 && r<0.64 && g>0.60 && g<0.64 && b>0.60 && b<0.64 ? 1 : 0'
+      min: 95
+      max: 160
+  - id: live-preview-toggle
+    click: [373, 182]
+    wait: 0.8
+    pixels:
+      region: [362, 171, 22, 22]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 175
+      max: 400
+  - id: save-toggled-task
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |
+        Plain words before the tasks
+
+        - [x] Finished work today
+        - [x] Pending work tomorrow
+
+        Closing line

@@ -6,18 +6,81 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 
 const RETAINED_VAULTS: usize = 3;
 
+pub fn validate_external_cache(base: &Path, root: &Path) -> Result<()> {
+    if base
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        bail!("Search data directory must not contain parent traversal");
+    }
+    let absolute = if base.is_absolute() {
+        base.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(base)
+    };
+    if absolute.starts_with(root) {
+        bail!("Search data must be stored outside the document folder");
+    }
+    let existing = existing_cache_ancestor(&absolute, |path| std::fs::metadata(path).map(|_| ()))?;
+    let resolved = existing
+        .canonicalize()
+        .with_context(|| {
+            format!(
+                "Resolve search cache ancestor {}",
+                okilum_core::vault::display_path(existing)
+            )
+        })?
+        .join(absolute.strip_prefix(existing)?);
+    let canonical_root =
+        okilum_core::vault::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());
+    if absolute.starts_with(root) || resolved.starts_with(canonical_root) {
+        bail!("Search data must be stored outside the document folder");
+    }
+    Ok(())
+}
+
+fn existing_cache_ancestor(
+    absolute: &Path,
+    mut metadata: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<&Path> {
+    for candidate in absolute.ancestors() {
+        match metadata(candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Read search cache ancestor metadata {}",
+                        okilum_core::vault::display_path(candidate)
+                    )
+                });
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "No accessible cache ancestor",
+    ))
+    .with_context(|| {
+        format!(
+            "Locate search cache ancestor for {}",
+            okilum_core::vault::display_path(absolute)
+        )
+    })
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct PruneReport {
+pub struct PruneReport {
     pub removed: Vec<PathBuf>,
     pub cleanup_errors: Vec<String>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Lease {
+pub struct Lease {
     pub root: PathBuf,
     pub path: PathBuf,
     _lock: fs::File,
@@ -50,7 +113,7 @@ fn usage_file(parent: &Path, name: &str) -> Result<fs::File> {
 
 impl Lease {
     pub fn acquire(path: PathBuf, root: &Path) -> Result<Self> {
-        super::reader_loading::validate_external_cache(&path, root)?;
+        validate_external_cache(&path, root)?;
         let name = cache_name(&path).context("Invalid managed Reader cache name")?;
         let parent = path.parent().context("Reader cache has no parent")?;
         let lock = usage_file(parent, name)?;
@@ -224,7 +287,7 @@ fn pin_directory(base: &Path) -> Result<PathBuf> {
 /// claim as an exclusively locked `<name>.<uuid>` file; a crashed holder's lock
 /// is released by the OS and its file is reclaimed by the next collection.
 #[derive(Debug)]
-pub(crate) struct GenerationPin {
+pub struct GenerationPin {
     path: PathBuf,
     file: Option<fs::File>,
 }
@@ -265,7 +328,7 @@ impl Drop for GenerationPin {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct GenerationReport {
+pub struct GenerationReport {
     pub retired: Vec<String>,
     pub retained: usize,
     /// Why this run left every family in place; a later run retries.
@@ -391,7 +454,7 @@ fn generation_families(base: &Path) -> Result<std::collections::BTreeMap<String,
 /// Retire generation families that no persisted hint names and no live Reader
 /// or worker pins, in this or any other process. Runs after publication and
 /// checkpoint persistence; never blocks a Reader for longer than a few renames.
-pub(crate) fn collect_generations(base: &Path) -> Result<GenerationReport> {
+pub fn collect_generations(base: &Path) -> Result<GenerationReport> {
     collect_generations_with(
         base,
         &mut || {},
@@ -580,6 +643,35 @@ fn live_pins(pins: &Path) -> Result<std::collections::BTreeSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_metadata_denial_retains_io_cause_and_exact_operation_path() {
+        let path = PathBuf::from("/locked-cache/reader");
+        let mut probes = 0;
+        let error = existing_cache_ancestor(&path, |candidate| {
+            probes += 1;
+            assert_eq!(candidate, path);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Access is denied. (os error 5)",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(probes, 1);
+        assert!(
+            error.chain().any(|cause| cause.is::<std::io::Error>()),
+            "Cache-validation denial takes the warning path"
+        );
+        let chain = format!("{error:#}");
+        assert!(
+            chain.contains("Read search cache ancestor metadata")
+                && chain.contains("locked-cache")
+                && chain.contains("os error 5")
+        );
+        let missing = existing_cache_ancestor(&path, |_| Err(std::io::ErrorKind::NotFound.into()))
+            .unwrap_err();
+        assert!(missing.chain().any(|cause| cause.is::<std::io::Error>()));
+    }
 
     fn lease(base: &Path, number: usize) -> Lease {
         let root = base.join(format!("vault-{number}"));

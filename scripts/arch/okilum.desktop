@@ -7,7 +7,7 @@ Icon=okilum
 Terminal=false
 Categories=Office;Utility;
 MimeType=text/markdown;x-scheme-handler/okilum;inode/directory;
-Actions=OpenVault;OpenSingleFile;
+Actions=OpenVault;OpenSingleFile;NewDraft;
 StartupNotify=true
 StartupWMClass=okilum
 
@@ -18,3 +18,7 @@ Exec=okilum --vault %f
 [Desktop Action OpenSingleFile]
 Name=Open in Okilum as Single File
 Exec=okilum --single-file %f
+
+[Desktop Action NewDraft]
+Name=New draft
+Exec=okilum --new-draft

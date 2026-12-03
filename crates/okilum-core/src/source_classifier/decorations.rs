@@ -506,6 +506,24 @@ fn whole_line_block<'a>(
     })
 }
 
+/// A checked task's own paragraph, without the marker or any nested item.
+pub(super) fn checked_task_paragraph<'a>(
+    node: &'a AstNode<'a>,
+    context: &Context<'_>,
+) -> Option<Range<usize>> {
+    if !matches!(node.data.borrow().value, NodeValue::Paragraph) {
+        return None;
+    }
+    let item = node.parent()?;
+    if !matches!(item.data.borrow().value, NodeValue::TaskItem(Some(_))) {
+        return None;
+    }
+    let marker = task_marker(item, context, true)?;
+    let text = context.range(node)?;
+    let start = text.start.max(marker.range.end);
+    (start < text.end).then_some(start..text.end)
+}
+
 /// A task item's marker, exactly as written: a bullet or an ordered number
 /// (`1.`/`1)`), whitespace, `[`, one of ` xX`, `]`, then whitespace or the end
 /// of the line. A bullet task covers `- [ ]` (the box replaces the bullet);

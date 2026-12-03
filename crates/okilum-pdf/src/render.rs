@@ -33,7 +33,7 @@ impl PdfDocument {
         let id = self.id;
         let render = move |engine: &mut Engine| {
             engine
-                .page(id, index, |page, api, _| {
+                .page(id, index, |page, api, source| {
                     let (w, h) = (width as i32, height as i32);
                     let mut bgra = vec![255; (width * height * 4) as usize];
                     // FPDFBitmap_BGRA = 4, FPDF_ANNOT = 1. The backing buffer
@@ -45,6 +45,9 @@ impl PdfDocument {
                             return None;
                         }
                         api.FPDF_RenderPageBitmap(bitmap, page, 0, 0, w, h, 0, 1);
+                        if interactive {
+                            crate::forms::draw_widgets(api, source.handle, page, bitmap, w, h);
+                        }
                         api.FPDFBitmap_Destroy(bitmap);
                     }
                     Some(Bitmap {

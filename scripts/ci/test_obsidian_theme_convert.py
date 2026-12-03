@@ -36,6 +36,7 @@ PRE_1_0_DARK = """
   --text-a: #6bcafb;
   --periwinkle: rgb(122, 162, 247);
   --text-mark: #263d92;
+  --interactive-accent: rgba(14, 210, 247, 0.5);
   --interactive-accent-rgb: #3dd7fb;
   --tag-background: rgba(var(--brand-rgb), 0.15);
   --text-highlight-bg: rgba(244, 86, 157, 0.25);
@@ -90,6 +91,23 @@ em { color: #bb9af7 !important; font-family: OperatorMonoSSmLig-Book, Rubik !imp
 .cm-s-obsidian span.code-block-flair:not(:empty) {
   color: var(--text-accent); font-weight: 600; text-transform: uppercase; font-size: 0.6rem;
   background: rgba(16, 14, 23, 0.86); border-radius: 8px; padding: 0.1em 0.8em;
+}
+.contains-task-list .task-list-item::before {
+  width: 20px; height: 20px; border: 2px solid #9e9e9e; border-radius: 3px;
+}
+.contains-task-list .is-checked.task-list-item::before {
+  border: 10px solid var(--text-accent);
+}
+.markdown-preview-view ul > li.task-list-item.is-checked {
+  text-decoration: line-through !important;
+  color: var(--interactive-accent) !important;
+}
+a.tag,
+.cm-hashtag {
+  color: var(--text-accent);
+  background-color: rgba(14, 210, 247, 0.15);
+  border-radius: 4px;
+  font-style: italic;
 }
 .theme-dark .cm-s-obsidian span.cm-keyword { color: #66d9ef; }
 .token.string { color: #50fa7b; }
@@ -257,6 +275,25 @@ class Conversion(unittest.TestCase):
         self.assertTrue(deco["codeLanguage"]["uppercase"])
         self.assertGreaterEqual(ratio(deco["codeLanguage"]["color"],
                                       deco["codeLanguage"]["background"]), 4.5)
+        self.assertEqual(deco["taskBox"], {
+            "size": 20, "radius": 3, "border": "#9e9e9e", "borderWidth": 2,
+            "checkedFill": "#0fb6d6", "checkedText": "#0ed2f780",
+        })
+        light_task = light["decorations"]["taskBox"]
+        self.assertEqual(light_task["size"], 20)
+        self.assertEqual(light_task["checkedFill"], light["accent"])
+        self.assertTrue(light_task["checkedText"].endswith("80"))
+        # #3487: inline tag pill: accent text, cyan tint background, radius, italic.
+        self.assertEqual(deco["tag"], {
+            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0, "italic": True,
+        })
+        light_tag = light["decorations"]["tag"]
+        self.assertEqual(light_tag["radius"], 4.0)
+        self.assertTrue(light_tag["italic"])
+        self.assertTrue(light_tag["background"].endswith("26"))
+        light_tag_bg = conv.to_hex(conv.composite(
+            conv.parse_color(light_tag["background"]), conv.parse_color(light["canvas"])))
+        self.assertGreaterEqual(ratio(light_tag["color"], light_tag_bg), 4.5)
         light_badge = light["decorations"]["codeLanguage"]
         self.assertTrue(light_badge["uppercase"])
         self.assertGreaterEqual(ratio(light_badge["color"], light_badge["background"]), 4.5)

@@ -6,6 +6,7 @@
 //! frontmatter block must never cost the note its body text.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Frontmatter values, tags, headings and a date, as far as they can be read
 /// off a note without a YAML parser.
@@ -49,6 +50,46 @@ fn looks_like_a_date(v: &str) -> bool {
         && b[5..7].iter().all(u8::is_ascii_digit)
         && b[7] == b'-'
         && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Byte ranges of inline Obsidian `#tag` tokens (including the leading `#`)
+/// within a plain prose text slice.
+///
+/// Matches `#` at the start of the slice or immediately after whitespace,
+/// followed by one or more alphanumeric / `-` / `_` / `/` characters (with
+/// trailing `, . ; : )` stripped from the word), and excludes pure numbers
+/// (`#123`). Headings (`# Heading`) are excluded because `#` is followed by
+/// whitespace.
+pub fn inline_tag_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let ws = text[pos..]
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(text.len() - pos);
+        pos += ws;
+        if pos >= text.len() {
+            break;
+        }
+        let start = pos;
+        let len = text[pos..]
+            .find(char::is_whitespace)
+            .unwrap_or(text.len() - pos);
+        let word = &text[start..start + len];
+        pos = start + len;
+        if let Some(rest) = word.strip_prefix('#') {
+            let tag = rest.trim_end_matches([',', '.', ';', ':', ')']);
+            if !tag.is_empty()
+                && !tag.chars().all(char::is_numeric)
+                && tag
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '/')
+            {
+                ranges.push(start..start + 1 + tag.len());
+            }
+        }
+    }
+    ranges
 }
 
 /// Read the facets of one note.
@@ -122,17 +163,8 @@ pub fn extract(text: &str) -> Facets {
                 }
             }
             at_line_start = true;
-            for word in t.split_whitespace() {
-                if let Some(tag) = word.strip_prefix('#') {
-                    let tag = tag.trim_end_matches([',', '.', ';', ':', ')']);
-                    if !tag.is_empty()
-                        && tag
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '/')
-                    {
-                        f.tags.push(tag.to_lowercase());
-                    }
-                }
+            for range in inline_tag_ranges(t) {
+                f.tags.push(t[range.start + 1..range.end].to_lowercase());
             }
         }
     }
@@ -209,6 +241,16 @@ mod tests {
         let f = extract("prose `#notatag` and #realtag here\n");
         assert_eq!(f.tags, vec!["realtag"]);
         assert!(f.headings.is_empty());
+    }
+
+    #[test]
+    fn inline_tags_exclude_pure_numbers_and_keep_nested_tags() {
+        let f = extract(
+            "# Heading\n\nTag #project/alpha, #v2 and #123 and foo#bar and `#code`.\n\
+             [link](https://example.com/#frag) [#inlink](https://example.com)\n",
+        );
+        assert_eq!(f.headings, vec!["Heading"]);
+        assert_eq!(f.tags, vec!["project/alpha", "v2"]);
     }
 
     #[test]

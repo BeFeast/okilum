@@ -16,8 +16,8 @@ use crate::output::{write_output, OutputCheck, OutputError, OutputTarget, Publis
 use crate::save::{save_as_copy, FPDF_INCREMENTAL};
 use crate::signatures::{signature_status, SignatureStatus};
 use pdfium_render::prelude::{
-    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FORMFILLINFO, FPDF_FORMHANDLE,
-    FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
+    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_BITMAP, FPDF_DOCUMENT, FPDF_FORMFILLINFO,
+    FPDF_FORMHANDLE, FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,7 @@ use std::ptr::null_mut;
 
 // PDFium constants mirrored from `fpdf_formfill.h`, `fpdf_annot.h`,
 // `fpdf_flatten.h`, and ISO 32000-1 Table 221/226/228/231.
+const FORMTYPE_ACROFORM: c_int = 1;
 const FORMTYPE_XFA_FULL: c_int = 2;
 const FORMTYPE_XFA_FOREGROUND: c_int = 3;
 
@@ -103,6 +104,8 @@ pub struct FormField {
     pub read_only: bool,
     pub multiline: bool,
     pub multi_select: bool,
+    /// Whether a combo box accepts values outside its option list.
+    pub editable_combo: bool,
     pub pages: Vec<usize>,
 }
 
@@ -257,25 +260,21 @@ struct FormEnv<'a> {
 }
 
 impl<'a> FormEnv<'a> {
-    fn new(doc: &RawDoc<'a>) -> Result<Self, FormError> {
+    fn new(handle: FPDF_DOCUMENT, api: &'a dyn PdfiumLibraryBindings) -> Result<Self, FormError> {
         let mut info: Box<FPDF_FORMFILLINFO> = Box::new(unsafe { std::mem::zeroed() });
         info.version = 1;
-        let handle = unsafe {
-            doc.api
-                .FPDFDOC_InitFormFillEnvironment(doc.handle, info.as_mut())
-        };
+        let handle = unsafe { api.FPDFDOC_InitFormFillEnvironment(handle, info.as_mut()) };
         if handle.is_null() {
             return Err(FormError::Engine);
         }
         let subtypes = [FPDF_ANNOT_WIDGET];
         unsafe {
-            doc.api
-                .FPDFAnnot_SetFocusableSubtypes(handle, subtypes.as_ptr(), subtypes.len());
+            api.FPDFAnnot_SetFocusableSubtypes(handle, subtypes.as_ptr(), subtypes.len());
         }
         Ok(Self {
             handle,
             _info: info,
-            api: doc.api,
+            api,
         })
     }
 }
@@ -285,6 +284,29 @@ impl Drop for FormEnv<'_> {
         unsafe {
             self.api.FORM_ForceToKillFocus(self.handle);
             self.api.FPDFDOC_ExitFormFillEnvironment(self.handle);
+        }
+    }
+}
+
+/// Draw AcroForm widget appearances on an already rendered viewer page.
+pub(crate) fn draw_widgets(
+    api: &dyn PdfiumLibraryBindings,
+    doc: FPDF_DOCUMENT,
+    page: FPDF_PAGE,
+    bitmap: FPDF_BITMAP,
+    width: c_int,
+    height: c_int,
+) {
+    if unsafe { api.FPDF_GetFormType(doc) } != FORMTYPE_ACROFORM {
+        return;
+    }
+    if let Ok(form) = FormEnv::new(doc, api) {
+        // The page and bitmap are still open on this engine thread. Close
+        // PDFium's form page view before either can be released.
+        unsafe {
+            api.FORM_OnAfterLoadPage(page, form.handle);
+            api.FPDF_FFLDraw(form.handle, bitmap, page, 0, 0, width, height, 0, 0);
+            api.FORM_OnBeforeClosePage(page, form.handle);
         }
     }
 }
@@ -623,6 +645,7 @@ fn collect_fields(doc: &RawDoc<'_>, form: &FormEnv<'_>) -> Result<Vec<FieldRecor
                         read_only: flags & FF_READ_ONLY != 0,
                         multiline: kind == FormFieldKind::Text && (flags & FF_MULTILINE != 0),
                         multi_select: kind == FormFieldKind::List && (flags & FF_MULTISELECT != 0),
+                        editable_combo: kind == FormFieldKind::Combo && (flags & FF_EDIT != 0),
                         pages: vec![page_u],
                     },
                     flags,
@@ -1114,7 +1137,7 @@ pub fn list_form_fields(
             _bytes: bytes,
         };
         reject_if_xfa(&doc)?;
-        let form = FormEnv::new(&doc)?;
+        let form = FormEnv::new(doc.handle, doc.api)?;
         let records = collect_fields(&doc, &form)?;
         Ok(records.into_iter().map(|r| r.field).collect())
     })
@@ -1156,7 +1179,7 @@ fn fill_form_with_page_count(
             return Err(FormError::SignedDocument);
         }
         {
-            let form = FormEnv::new(&doc)?;
+            let form = FormEnv::new(doc.handle, doc.api)?;
             let fields = collect_fields(&doc, &form)?;
             validate_fill_plan(&fields, values)?;
             apply_values(&doc, &form, values)?;

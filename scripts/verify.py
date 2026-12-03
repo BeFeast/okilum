@@ -425,6 +425,9 @@ def write_fixtures(vault, specs):
         if kind == 'text':
             target.write_text(expand_now(spec['text']), encoding='utf-8')
             continue
+        if kind == 'png':
+            command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
+            continue
         if kind == 'pdf':
             command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
                     spec['variant'], str(target))
@@ -950,12 +953,15 @@ def run_app(args, scenario, output, result):
             appimage_env.update(PATH=str(app_path), TMPDIR=str(app_tmp))
             result['host_ffmpeg_hidden'] = shutil.which('ffmpeg', path=str(app_path)) is None
             require(result['host_ffmpeg_hidden'], 'Host FFmpeg is visible to the app')
+        data = Path(rig.env['XDG_DATA_HOME'])
         proc = None
         t3 = None
         t3_opened_url = None
         update_proxy = None
         dns_marker = None
         try:
+            for spec in scenario.get('data_files', ()):
+                create_vault_text(data, spec)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1228,6 +1234,10 @@ def run_app(args, scenario, output, result):
                                     require(len(matches) == count, check)
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'data_text' in step:
+                            expected = {path: source.replace('{binary}', str(binary))
+                                        for path, source in step['data_text'].items()}
+                            check['data_text'] = check_file_text(data, expected)
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
