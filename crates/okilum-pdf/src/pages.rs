@@ -257,8 +257,8 @@ pub struct Dropped {
     /// The part of `internal_links` whose target page is in the output but
     /// whose link PDFium's import could not remap (a target in another
     /// import chunk, or a link cycle). A new file keeps such a link through
-    /// the catalog writer's relink (then it is not in `internal_links`);
-    /// in-place Replace still refuses these (#3420).
+    /// the catalog writer's relink. Only links still unmapped after that
+    /// pass contribute to this count.
     pub unmapped_links: usize,
     /// Link annotations with no action and no destination that could not be
     /// matched to their source annotation and were removed. Matched ones
@@ -914,8 +914,6 @@ fn assemble(
     let mut dropped = Dropped::default();
     let mut source_links = 0;
     let mut output_links = 0;
-    // Links tagged for the catalog writer to relink.
-    let mut tagged_links = 0;
     // Links whose target page is part of the output (same source part).
     let mut remappable_links = 0;
     let mut offset = 0;
@@ -1040,7 +1038,6 @@ fn assemble(
                 .filter(|target| output_of.contains_key(target))
                 .count();
             output_links += fixed.kept;
-            tagged_links += fixed.relinks.len();
             dropped.inert_links += fixed.inert_removed;
             relinks.extend(fixed.relinks.into_iter().map(|mut relink| {
                 relink.part = part;
@@ -1060,8 +1057,6 @@ fn assemble(
     // A cancel raised during serialization still produces nothing.
     progress.check()?;
 
-    // Internal links PDFium's import remapped by itself.
-    let pdfium_kept = output_links - tagged_links;
     // The catalog writer reads a source with lopdf only when it needs it.
     let plan = CatalogPlan {
         parts: parts
@@ -1102,7 +1097,7 @@ fn assemble(
         }
     }
     dropped.internal_links = source_links.saturating_sub(output_links);
-    dropped.unmapped_links = remappable_links.saturating_sub(pdfium_kept);
+    dropped.unmapped_links = remappable_links.saturating_sub(output_links);
     progress.check()?;
     Ok(PageOpOutput {
         bytes,
