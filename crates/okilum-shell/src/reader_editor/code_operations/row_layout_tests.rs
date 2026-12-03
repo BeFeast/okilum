@@ -353,6 +353,13 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
     v.run_until_parked();
     draw(v);
 
+    // The first edit of a clean note adds it to the sidebar's Open section and
+    // marks it unsaved (#3464): one Reader notify by design, so it is made
+    // before measuring. Later keys must not invalidate the panels.
+    v.simulate_input("\n");
+    v.run_until_parked();
+    draw(v);
+
     let panels = f.reader.read_with(v, |r, _| r.side_panels.clone());
     let side_notifies = std::rc::Rc::new(std::cell::Cell::new([0usize; 2]));
     let _subs: Vec<_> = panels
@@ -374,7 +381,7 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
     let header_before = header.read_with(v, |h, _| h.render_calls.get());
 
     let started = Instant::now();
-    for ch in ["\n", "s", "a", "v", "e", "d"] {
+    for ch in ["s", "a", "v", "e", "d"] {
         v.simulate_input(ch);
         v.run_until_parked();
         draw(v);
@@ -419,8 +426,9 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
         after_type_header <= header_before + 2,
         "typing in Live Preview must keep Header cached (was {header_before} -> {after_type_header})"
     );
+    // One more than before #3464: the Open section clears its unsaved mark.
     assert!(
-        side[0] <= 3 && side[1] <= 3,
+        side[0] <= 4 && side[1] <= 4,
         "clean autosave must avoid cascading SidePanel invalidations (saw {side:?})"
     );
     assert!(f

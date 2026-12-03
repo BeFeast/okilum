@@ -8,7 +8,11 @@ fi
 git fetch --no-tags origin main
 args=('refs/remotes/origin/main:refs/heads/main')
 if [ -n "${RELEASE_TAG:-}" ]; then
-    [[ "$RELEASE_TAG" == beta || "$RELEASE_TAG" =~ ^v0\.1\.[1-9][0-9]*$ ]] || exit 1
+    if [[ "$RELEASE_TAG" == okilum-pdf-v* ]]; then
+        python3 scripts/pdf-app/pdf-release.py version --tag "$RELEASE_TAG" >/dev/null
+    else
+        [[ "$RELEASE_TAG" == beta || "$RELEASE_TAG" =~ ^v0\.1\.[1-9][0-9]*$ ]] || exit 1
+    fi
     git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" --force
     git merge-base --is-ancestor "refs/tags/$RELEASE_TAG" origin/main
     if [ "$RELEASE_TAG" = beta ]; then

@@ -44,11 +44,13 @@ pub(super) struct Switcher {
     show_task: Option<Task<()>>,
     release_generation: u64,
     gallery_open: bool,
+    gallery_vault_only: bool,
     gallery: Option<GallerySession>,
     /// Recent entries outside the vault inventory (#1528, #3434): unsaved
     /// drafts, files opened in other vaults, and files opened on their own.
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
+    archived_drafts: Vec<reader_untitled::Listed>,
     /// Maps an external vault note's absolute path to its `(vault_root, relative_path)`
     /// so clicking it opens in its owning vault (#3434).
     external_vault_targets: std::collections::HashMap<String, (PathBuf, String)>,
@@ -292,17 +294,33 @@ fn external_vault_location(root: &Path, relative: &str) -> String {
 }
 
 impl Reader {
-    /// Parent's existing Recent button/menu route calls this instead of the list
-    /// popover. No main field or new inventory is needed; render_recent owns it.
     pub(super) fn toggle_recent_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recent_switcher.gallery_open {
+        if self.recent_switcher.gallery_open && !self.recent_switcher.gallery_vault_only {
             self.close_recent_gallery(window, cx);
-            return;
+        } else {
+            self.show_recent_gallery(false, window, cx);
         }
+    }
+
+    pub(super) fn open_vault_recent_gallery(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_recent_gallery(true, window, cx);
+    }
+
+    fn show_recent_gallery(
+        &mut self,
+        vault_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_quick_open(window, cx);
         self.close_nav_menu(window, cx);
         self.close_project_switcher(window, cx);
         self.recent_switcher.cancel();
+        self.recent_switcher.gallery_vault_only = vault_only;
         if self
             .recent_switcher
             .gallery
@@ -357,17 +375,18 @@ impl Reader {
                         this.close_recent_gallery(window, cx);
                         if listed && !this.open_archive_shortcut(&target.relative, cx) {
                             if let Some((other_root, other_rel)) = vault_target {
-                                if let Err(error) = reader_open::open_window(
-                                    Opts {
-                                        vault: Some(other_root),
-                                        note: Some(other_rel),
-                                        session_directory: this.session_directory.clone(),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                ) {
-                                    reader_open::show_error(error, cx);
-                                }
+                                let opts = Opts {
+                                    vault: Some(other_root),
+                                    note: Some(other_rel),
+                                    session_directory: this.session_directory.clone(),
+                                    ..Default::default()
+                                };
+                                // Opening a window reads the registered Readers, including this one (#3466).
+                                cx.defer(move |cx| {
+                                    if let Err(error) = reader_open::open_window(opts, cx) {
+                                        reader_open::show_error(error, cx);
+                                    }
+                                });
                             } else {
                                 this.open_recent_file(PathBuf::from(&target.relative), window, cx);
                             }
@@ -455,10 +474,16 @@ impl Reader {
         cx.notify();
     }
 
-    /// Unsaved drafts first, then this scope's files: the vault or project
-    /// inventory, or in a single-file window every file opened on its own.
+    /// Unsaved drafts first, then files from the selected history scope.
     pub(super) fn recent_gallery_entries(&self) -> Vec<reader_title_nav::Entry> {
-        let mut entries = self.recent_switcher.external.clone();
+        let vault_only = self.recent_switcher.gallery_vault_only;
+        let mut entries: Vec<_> = self
+            .recent_switcher
+            .external
+            .iter()
+            .filter(|entry| !vault_only || entry.unsaved)
+            .cloned()
+            .collect();
         if self.single_file {
             // The file on screen leads even before history records it; a
             // draft on screen is already listed with the drafts.
@@ -479,16 +504,28 @@ impl Reader {
         let Some(inventory) = &self.quick_open.inventory else {
             return entries;
         };
+        let scope = if vault_only {
+            Some(reader_title_nav::Scope::Vault)
+        } else {
+            self.nav_scope()
+        };
         entries.extend(
-            self.nav_entries(reader_title_nav::Menu::Recent, reader_sidebar::now())
-                .into_iter()
-                .filter(|entry| {
-                    !entry.folder
-                        && (self.sidebar.moved_uncertain.contains(&entry.path)
-                            || Path::new(&entry.path).is_absolute()
-                            || inventory.iter().any(|file| file.path == entry.path))
-                })
-                .take(40),
+            self.nav_entries_in_scope(
+                reader_title_nav::Menu::Recent,
+                reader_sidebar::now(),
+                false,
+                scope,
+            )
+            .into_iter()
+            .filter(|entry| {
+                let absolute = Path::new(&entry.path).is_absolute();
+                !entry.folder
+                    && !(vault_only && absolute)
+                    && (self.sidebar.moved_uncertain.contains(&entry.path)
+                        || absolute
+                        || inventory.iter().any(|file| file.path == entry.path))
+            })
+            .take(40),
         );
         entries.truncate(40);
         entries
@@ -620,16 +657,22 @@ impl Reader {
                 }
             }
             entries.truncate(40);
-            (entries, vault_targets)
+            (
+                entries,
+                vault_targets,
+                reader_untitled::archive::list_archived(&session),
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (entries, vault_targets) = read.await;
+            let (entries, vault_targets, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
-                        || this.recent_switcher.external_vault_targets != vault_targets)
+                        || this.recent_switcher.external_vault_targets != vault_targets
+                        || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
+                    this.recent_switcher.archived_drafts = archived_drafts;
                     this.recent_switcher.external_vault_targets = vault_targets;
                     cx.notify();
                 }
@@ -843,11 +886,44 @@ impl Reader {
                                     .debug_selector(|| "recent-gallery-title".into())
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Recent (all vaults)"),
+                                    .truncate()
+                                    .child(if self.recent_switcher.gallery_vault_only {
+                                        format!(
+                                            "Opened files in {}",
+                                            vault_name::shown(&self.vault_root, cx)
+                                        )
+                                    } else {
+                                        "Recent (all vaults)".to_owned()
+                                    }),
                             )
-                            .when_some(self.nav_scope(), |row, scope| {
-                                row.child(self.render_recent_gallery_scope(scope, cx))
+                            .when(self.recent_switcher.gallery_vault_only, |row| {
+                                row.child(
+                                    Button::new("recent-gallery-all-vaults")
+                                        .small()
+                                        .ghost()
+                                        .label("All vaults")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.show_recent_gallery(false, window, cx);
+                                        })),
+                                )
                             })
+                            .when_some(
+                                self.nav_scope()
+                                    .filter(|_| !self.recent_switcher.gallery_vault_only),
+                                |row, scope| row.child(self.render_recent_gallery_scope(scope, cx)),
+                            )
+                            .when_some(
+                                self.session_directory
+                                    .clone()
+                                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty()),
+                                |row, session| {
+                                    row.child(reader_untitled::archive::menu(
+                                        Button::new("recent-archived-drafts").small().ghost(),
+                                        session,
+                                        &self.recent_switcher.archived_drafts,
+                                    ))
+                                },
+                            )
                             .child(div().flex_1())
                             .child(self.render_recent_gallery_mode(cx))
                             .child(

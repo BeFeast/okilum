@@ -869,6 +869,9 @@ mod tests {
     fn view_open_thread_visibility_dispatch_and_stale_revision_refusal(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (_reader, vault, visual) = mount(cx, &temp, "@views/questions.md");
+        // The desktop handler is registered: otherwise the result depends on
+        // the host's `t3code://` registration (absent on CI runners).
+        visual.update(|_, cx| cx.set_global(crate::project::desktop::TestHandler(true)));
         let t3 = wait_for_bounds(visual, "view-action-thread-0-0");
         assert!(
             visual.debug_bounds("view-action-thread-0-1").is_none(),

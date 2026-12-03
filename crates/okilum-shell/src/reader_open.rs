@@ -1278,15 +1278,43 @@ fn is_known_vault(folder: &Path, open_vaults: &[PathBuf], state: Option<&Path>) 
             .is_some_and(|roots| roots.iter().any(same))
 }
 
+#[derive(Default)]
+struct OpeningDrafts(Vec<PathBuf>);
+impl Global for OpeningDrafts {}
+
+pub(super) fn opening_draft_paths(cx: &App) -> impl Iterator<Item = PathBuf> + '_ {
+    cx.try_global::<OpeningDrafts>()
+        .into_iter()
+        .flat_map(|opening| opening.0.iter().cloned())
+}
+
 /// Resolve aliases away from the UI thread, then choose or reserve the window
 /// in one UI transaction. A window is registered before preparation starts so
 /// simultaneous OS deliveries cannot create duplicate vault readers.
 pub(crate) fn open_window(opts: super::Opts, cx: &mut App) -> Result<()> {
     let source = opening_source(cx);
+    let draft_path = opts.open_path.clone().or_else(|| {
+        opts.vault.as_ref().map(|root| {
+            opts.note
+                .as_ref()
+                .map_or_else(|| root.clone(), |note| root.join(note))
+        })
+    });
+    if let Some(path) = &draft_path {
+        cx.default_global::<OpeningDrafts>().0.push(path.clone());
+    }
     let resolving = resolve(opts, cx);
     cx.spawn(async move |cx| {
         let resolved = resolving.await;
-        cx.update(|cx| finish_open_from(resolved, source, cx));
+        cx.update(|cx| {
+            if let Some(path) = draft_path {
+                let opening = &mut cx.global_mut::<OpeningDrafts>().0;
+                if let Some(index) = opening.iter().position(|entry| *entry == path) {
+                    opening.swap_remove(index);
+                }
+            }
+            finish_open_from(resolved, source, cx);
+        });
     })
     .detach();
     Ok(())

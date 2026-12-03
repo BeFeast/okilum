@@ -126,6 +126,15 @@ Windows uses the installed signed build with its Sync helper and pinned runtime;
 portable packages do not contain the helper. Native first-merge acceptance and
 beta delivery are recorded in [#2043](https://git.oklabs.uk/BeFeast/okilum/issues/2043).
 
+**Scratch draft archive (#3462).** At startup and daily thereafter Okilum
+moves closed empty scratch drafts and drafts inactive for 30 days into
+`drafts-archive` in app state. Settings → Editor accepts 1–365 days or
+**Never**. Drafts with open windows, editor locks, or pending recovery stay in
+place. Recent and the start screen show **Archived drafts (N)**. One Restore
+action brings back the original draft and its attachments, with a day's grace
+before it is eligible again. Automatic archiving uses a same-volume directory
+rename and does not modify the vault.
+
 **Typed note views extension (2026-10-07, #636):** [typed views and Tasks editing](typed-note-views.md) defines native views over plain Markdown, explicit revision-checked task edits and Undo. The reader/MCP protocol remains read-only.
 The app owns the renderer and supported displays and actions, and vaults can supply declarative queries in `type: view` notes under `@views/`.
 

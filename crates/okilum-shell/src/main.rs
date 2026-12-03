@@ -108,6 +108,7 @@ mod reader_navigation;
 #[cfg(test)]
 mod reader_obsidian_reader_tests;
 mod reader_open;
+mod reader_open_drafts;
 mod reader_open_windows;
 mod reader_outline;
 mod reader_owned_windows;
@@ -767,6 +768,7 @@ struct Reader {
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
     sidebar: reader_sidebar::State,
+    open_drafts: reader_open_drafts::OpenDrafts,
     sidebar_path: Option<PathBuf>,
     agents_offer: reader_agents_offer::Offer,
     agent_document: Option<AgentDocument>,
@@ -1653,6 +1655,7 @@ fn main() {
         }));
         #[cfg(target_os = "macos")]
         let opts = reader_update_restart::with_pending(opts);
+        reader_untitled::archive::install(&opts, cx);
         if !opts.restart_windows.is_empty() {
             reader_update_restart::restore(opts, cx).detach();
             return;

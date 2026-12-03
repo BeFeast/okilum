@@ -446,3 +446,65 @@ fn user_intent_cancels_inflight_workspace_restore(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// Regression for #3466: clicking a T3 project belonging to another vault from
+/// inside a `Reader` update must not panic with a re-entrant `Reader` borrow
+/// (`cannot read okilum::Reader while it is already being updated`).
+#[gpui::test]
+fn opening_project_in_another_vault_from_reader_update_does_not_reenter_reader(
+    cx: &mut TestAppContext,
+) {
+    let temp = canonical_tempdir();
+    let vault_a = temp.path().join("grove");
+    let vault_b = temp.path().join("sap-vault");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&vault_a).unwrap();
+    std::fs::write(vault_a.join("index.md"), "# Vault A\n").unwrap();
+    std::fs::create_dir_all(vault_b.join(".obsidian")).unwrap();
+    std::fs::create_dir_all(vault_b.join(".okilum")).unwrap();
+    std::fs::write(vault_b.join("work.md"), "# Vault B\n").unwrap();
+    cx.update(|cx| {
+        crate::test_init(cx);
+        reader_open::install(cx);
+        reader_ui_state::install(&state, cx);
+        reader_ui_state::set_vault_open("new", cx);
+    });
+
+    let mut entity = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let reader = cx.new(|cx| {
+            Reader::new(
+                Opts {
+                    vault: Some(vault_a.clone()),
+                    note: Some("index.md".into()),
+                    index_dir: Some(temp.path().join("index-a")),
+                    session_directory: Some(state.clone()),
+                    panel_settings_override: Some(temp.path().join("widths.json")),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        reader_open::register(reader.downgrade(), vault_a.clone(), cx);
+        entity = Some(reader.clone());
+        Root::new(reader, window, cx)
+    });
+    let reader = entity.unwrap();
+    visual.run_until_parked();
+
+    reader.update_in(visual, |reader, window, cx| {
+        Host::open_project_vault(reader, vault_b.clone(), window, cx);
+    });
+    visual.run_until_parked();
+
+    let opened_vault_b = cx.update(|cx| {
+        reader_open::readers(cx)
+            .into_iter()
+            .any(|r| r.read(cx).vault_root == vault_b)
+    });
+    assert!(
+        opened_vault_b,
+        "expected vault_b to be opened without re-entrant Reader borrow panic"
+    );
+}

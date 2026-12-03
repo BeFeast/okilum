@@ -481,6 +481,13 @@ pub(crate) fn save_window(window: AnyWindowHandle, cx: &mut App) -> bool {
 }
 
 impl Editing {
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.store.has_pending_revision()
+            || self.input.read(cx).source_stamp() != self.draft_stamp
+            || self.conflict_detected
+            || self.protecting
+    }
+
     /// The file this editor owns through its FileEditor (#773 ownership).
     pub(super) fn path(&self) -> &std::path::Path {
         self.store.path()
@@ -1299,6 +1306,7 @@ impl Reader {
                 }
             }
             // Retain the exact native revision, including silent Undo/Redo/IME.
+            let was_dirty = editing.store.has_pending_revision() || editing.protecting;
             editing.draft_stamp = snapshot.stamp;
             let write = if editing.store.snapshot().same(&value) {
                 editing.store.recovery_write()
@@ -1330,6 +1338,7 @@ impl Reader {
             let cache = editing.block_cache.clone();
             #[cfg(test)]
             drop(_work); // GPUI scheduling traces are outside snapshot/persistence work.
+            let sidebar_source = (!plain_file).then(|| value.clone());
             editing.recovery_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(RECOVERY_PAUSE).await;
                 let write = ticket.and_then(|ticket| {
@@ -1409,7 +1418,12 @@ impl Reader {
                     });
                 });
             }));
-            if !plain_file {
+            if let Some(source) = sidebar_source {
+                let dirty = this.source_is_dirty(cx);
+                this.record_open_draft_edit(&source, dirty, cx);
+                if dirty != was_dirty && this.has_open_vault_notes() {
+                    cx.notify();
+                }
                 this.refresh_draft_outline(cx);
             }
             this.schedule_autosave(input_id, epoch, cx);
@@ -1720,6 +1734,14 @@ impl Reader {
             // cache/worker so it cannot loop into this file and parse data.
             self.draft_outline = Default::default();
         } else {
+            if self.source_is_dirty(cx) {
+                let snapshot = input.read(cx).source_snapshot();
+                let source = DraftText::from_identified_rope(
+                    snapshot.text.rope().clone(),
+                    snapshot.text.id(),
+                );
+                self.record_open_draft_edit(&source, true, cx);
+            }
             self.refresh_draft_outline(cx);
         }
         self.set_live_preview(self.ui_state.live_preview, window, cx);
@@ -2592,6 +2614,8 @@ impl Reader {
                             );
                             this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
                             cx.notify();
+                        } else if this.has_open_vault_notes() {
+                            cx.notify();
                         }
                     });
                 })
@@ -2667,6 +2691,11 @@ impl Reader {
             return false;
         }
         self.refresh_recent_draft_label(cx);
+        if self.current_draft().is_some() && self.pane.editing.is_some() {
+            self.load_open_drafts(cx);
+            let source = cx.entity_id();
+            cx.defer(move |cx| reader_open_drafts::refresh_scratch_windows(source, cx));
+        }
         self.remember_source_mode();
         self.pane.editing = None;
         self.resume_code_presentation(cx);
@@ -4096,12 +4125,7 @@ impl Reader {
     }
 
     pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
-        self.pane.editing.as_ref().is_some_and(|e| {
-            e.store.has_pending_revision()
-                || e.input.read(cx).source_stamp() != e.draft_stamp
-                || e.conflict_detected
-                || e.protecting
-        })
+        self.pane.editing.as_ref().is_some_and(|e| e.is_dirty(cx))
     }
     pub(super) fn check_move_editors(
         &self,
@@ -7628,6 +7652,13 @@ mod autosave_tests {
             source.truncate(bytes);
             let (f, visual) = open(cx, &source);
             let input = input(&f, visual);
+            // The first edit of a clean note enters the sidebar's Open section
+            // (#3464), a one-time Reader notify. Make it before measuring a key;
+            // the measured key edits a later line, not the row's label line.
+            input.update_in(visual, |input, window, cx| {
+                input.replace_text_in_range(Some(0..1), "x", window, cx);
+            });
+            visual.run_until_parked();
             // Warm drawing/observer registrations before measuring a key.
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let notified = Rc::new(std::cell::Cell::new(0));
@@ -7636,7 +7667,7 @@ mod autosave_tests {
                 visual.update(|_, cx| cx.observe(&f.reader, move |_, _| seen.set(seen.get() + 1)));
             work::reset();
             input.update_in(visual, |input, window, cx| {
-                input.replace_text_in_range(Some(0..1), "x", window, cx);
+                input.replace_text_in_range(Some(24..25), "x", window, cx);
             });
             let measured = work::take();
             if measured.largest >= 16 * 1024

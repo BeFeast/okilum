@@ -1,0 +1,102 @@
+name: okilum-pdf-release
+on:
+  push:
+    tags: ['okilum-pdf-v*']
+concurrency:
+  group: okilum-pdf-release
+  cancel-in-progress: false
+jobs:
+  stage:
+    runs-on: bridge
+    timeout-minutes: 90
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release provenance and mirror the PDF tag
+        env:
+          MIRROR_TOKEN: ${{ secrets.OKILUM_GITHUB_MIRROR }}
+          OKILUM_GITHUB_APP_ID: ${{ secrets.OKILUM_GITHUB_APP_ID }}
+          OKILUM_GITHUB_APP_INSTALLATION_ID: ${{ secrets.OKILUM_GITHUB_APP_INSTALLATION_ID }}
+          OKILUM_GITHUB_APP_KEY: ${{ secrets.OKILUM_GITHUB_APP_KEY }}
+        run: |
+          python3 scripts/pdf-app/pdf-release.py version --tag "$GITHUB_REF_NAME"
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          RELEASE_TAG="$GITHUB_REF_NAME" bash scripts/releases/mirror.sh
+      - name: Receive verified exact-tag packages from the hosted build
+        env:
+          MIRROR_TOKEN: ${{ secrets.OKILUM_GITHUB_MIRROR }}
+          OKILUM_GITHUB_APP_ID: ${{ secrets.OKILUM_GITHUB_APP_ID }}
+          OKILUM_GITHUB_APP_INSTALLATION_ID: ${{ secrets.OKILUM_GITHUB_APP_INSTALLATION_ID }}
+          OKILUM_GITHUB_APP_KEY: ${{ secrets.OKILUM_GITHUB_APP_KEY }}
+        run: python3 scripts/pdf-app/pdf-release.py stage --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --directory dist/pdf-release
+      - uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: okilum-pdf-windows-payload
+          path: dist/pdf-release/windows-payload/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: okilum-pdf-hosted-release
+          path: |
+            dist/pdf-release/appimage/
+            dist/pdf-release/arch/
+            dist/pdf-release/macos-signed/
+            dist/pdf-release/build.txt
+          if-no-files-found: error
+          retention-days: 3
+  windows-sign:
+    needs: stage
+    runs-on: windows-signer
+    timeout-minutes: 20
+    env:
+      OKILUM_WINDOWS_SIGN_BACKEND: ${{ vars.OKILUM_WINDOWS_SIGN_BACKEND }}
+      OKILUM_WINDOWS_SIGN_PKCS11_CFG: /etc/okilum-signer/simplysign-pkcs11.cfg
+      OKILUM_WINDOWS_SIGN_ALIAS: ${{ vars.OKILUM_WINDOWS_SIGN_ALIAS }}
+      OKILUM_WINDOWS_SIGN_CERT_SHA256: ${{ vars.OKILUM_WINDOWS_SIGN_CERT_SHA256 }}
+      OKILUM_WINDOWS_SIGN_SUBJECT: ${{ vars.OKILUM_WINDOWS_SIGN_SUBJECT }}
+      CERTUM_EMAIL: ${{ vars.OKILUM_CERTUM_EMAIL }}
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1'
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          name: okilum-pdf-windows-payload
+          path: dist/pdf-windows-payload
+      - name: Sign and verify the PDF installer and package
+        run: bash scripts/pdf-app/sign-windows.sh dist/pdf-windows-payload dist/pdf-windows-release
+      - uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: okilum-pdf-windows-signed
+          path: dist/pdf-windows-release/
+          if-no-files-found: error
+          retention-days: 3
+  publish:
+    needs: [stage, windows-sign]
+    runs-on: publish
+    timeout-minutes: 15
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          name: okilum-pdf-hosted-release
+          path: dist/pdf-release
+      - uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          name: okilum-pdf-windows-signed
+          path: dist/pdf-release/windows
+      - name: Publish independent PDF artifacts and feeds
+        env:
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          OKILUM_PDF_SPARKLE_ED_PUBLIC_KEY: ${{ vars.OKILUM_PDF_SPARKLE_ED_PUBLIC_KEY }}
+          OKILUM_PDF_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.OKILUM_PDF_SPARKLE_ED_PRIVATE_KEY }}
+        run: python3 scripts/pdf-app/pdf-release.py publish --tag "$GITHUB_REF_NAME" --source "$GITHUB_SHA" --directory dist/pdf-release

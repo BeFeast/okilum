@@ -280,6 +280,13 @@ fn discovery_retry(backoff: Duration) -> (Duration, Duration) {
 
 impl Directory {
     fn fail_linked_discovery(&mut self, error: GatewayError) -> bool {
+        if matches!(error, GatewayError::Unsupported { .. }) {
+            // A T3 server without environment links has none to show; that is
+            // not a failure, so it adds no "Linked environments" error group.
+            let changed = self.linked_discovery_error.take().is_some() || !self.linked.is_empty();
+            self.linked.clear();
+            return changed;
+        }
         let error = failure_reason(error);
         if self.linked.is_empty() {
             if self.linked_discovery_error.as_ref() == Some(&error) {
@@ -479,5 +486,19 @@ mod tests {
             (delay, backoff) = discovery_retry(backoff);
             assert_eq!(delay, Duration::from_secs(expected_seconds));
         }
+    }
+
+    #[test]
+    fn a_server_without_environment_links_shows_no_linked_group() {
+        let mut directory = Directory::default();
+        assert!(directory.fail_linked_discovery(GatewayError::NotConnected));
+        assert_eq!(directory.linked_groups().len(), 1);
+        let unsupported = || GatewayError::Unsupported {
+            tool: "t3_environment_links".into(),
+        };
+        assert!(directory.fail_linked_discovery(unsupported()));
+        assert!(directory.linked_groups().is_empty());
+        assert!(!directory.fail_linked_discovery(unsupported()));
+        assert!(directory.linked_groups().is_empty());
     }
 }

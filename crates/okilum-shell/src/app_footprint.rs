@@ -4382,6 +4382,8 @@ mod tests {
         ("crates/okilum-shell-brain/src/brain.rs", 2),
         // Looks for installed editors in ~/Applications; reads only.
         ("crates/okilum-shell-platform/src/open_in.rs", 1),
+        // Looks for the Okilum PDF helper in ~/Applications on macOS; reads only.
+        ("crates/okilum-shell-viewers/src/reader_pdf/tools.rs", 1),
         // Linux editor icons (#1400): reads desktop entries, icon themes and
         // the GTK/KDE icon-theme setting; writes nothing.
         (
