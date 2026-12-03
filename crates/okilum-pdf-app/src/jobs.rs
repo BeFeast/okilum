@@ -147,7 +147,6 @@ impl Drop for JobQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::OutputMode;
 
     #[test]
     fn dropping_queue_cancels_and_joins_running_work() {
@@ -172,7 +171,7 @@ mod tests {
                 source_path: None,
                 all_paths: vec![],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: true,
             })
         };
@@ -199,11 +198,11 @@ mod tests {
     fn queued_job_reports_started_and_finished_and_supports_cancel() {
         let (queue, rx) = JobQueue::start();
         let id = queue.submit(ToolInput {
-            tool: ToolId::RemovePassword,
+            tool: ToolId::PageOps,
             source_path: None,
             all_paths: vec![],
             password: None,
-            output_mode: OutputMode::NextToOriginal,
+            form: Default::default(),
             write_images_to_folder: false,
         });
         let started = rx.recv_blocking().unwrap();
@@ -213,7 +212,7 @@ mod tests {
             finished,
             JobEvent::Finished {
                 id: got,
-                result: Err(ToolError::PendingCore { slice: "S4", issue: 3374 }),
+                result: Err(ToolError::PendingCore { slice: "S3", issue: 3373 }),
                 ..
             } if got == id
         ));
@@ -224,7 +223,7 @@ mod tests {
             source_path: None,
             all_paths: vec![],
             password: None,
-            output_mode: OutputMode::NextToOriginal,
+            form: Default::default(),
             write_images_to_folder: true,
         });
         queue.cancel(id2);

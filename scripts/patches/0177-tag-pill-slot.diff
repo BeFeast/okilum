@@ -1,0 +1,593 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index f4d8a3f7..fae57f00 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -3254,6 +3254,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             .link_marker
+             .zip(decorations)
+             .filter(|(_, d)| !d.links.is_empty());
++        let tag_pill = slots
++            .tag
++            .filter(|t| t.background.is_some())
++            .zip(decorations)
++            .filter(|(_, d)| !d.tags.is_empty());
+ 
+         // Paint glyph backgrounds
+         //
+@@ -3341,6 +3346,39 @@ impl<M: InputModeKind> Element for TextElement<M> {
+                     row_start = row_end;
+                 }
+             }
++            // Tag pill slot (#3487): a rounded tinted background behind each inline #tag.
++            if let Some((tag, d)) = tag_pill {
++                let line_rows = line.rows(&prepaint.last_layout.rows);
++                let mut row_start = prepaint.last_layout.visible_line_byte_offsets[line_index];
++                for (row_index, row) in line.wrapped_lines.iter().enumerate() {
++                    let row_end = row_start + row.len();
++                    let first = d.tags.partition_point(|t| t.end.0 <= row_start);
++                    for t in d.tags[first..].iter().take_while(|t| t.start.0 < row_end) {
++                        let start = t.start.0.max(row_start) - row_start;
++                        let end = t.end.0.min(row_end) - row_start;
++                        if start >= end {
++                            continue;
++                        }
++                        let (x, align, align_width) =
++                            line.row_paint(row_index, text_align, Some(content_width));
++                        let left = p.x + x + aligned_shift(align, align_width, row.width);
++                        for span in super::marker_paint::row_spans(
++                            line.row_geometry(row_index),
++                            |i| row.x_for_index(i),
++                            start..end,
++                        ) {
++                            tag.paint(
++                                left + span.start,
++                                left + span.end,
++                                p.y + line_rows.row_top(row_index),
++                                line_rows.row_height(row_index),
++                                window,
++                            );
++                        }
++                    }
++                    row_start = row_end;
++                }
++            }
+             line.paint_background(
+                 p,
+                 &prepaint.last_layout.rows,
+diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
+index 9b7915ac..11d62736 100644
+--- a/crates/base/src/input/projection.rs
++++ b/crates/base/src/input/projection.rs
+@@ -125,6 +125,8 @@ pub struct ProjectionDecorations {
+     pub bold: Vec<Range<ProjectedByte>>,
+     /// Sorted and disjoint ranges of checked task text, coloured after shaping.
+     pub checked_tasks: Vec<Range<ProjectedByte>>,
++    /// Projected inline `#tag` ranges, sorted and disjoint, for tag pill paint.
++    pub tags: Vec<Range<ProjectedByte>>,
+ }
+ 
+ /// Source-anchored, revision-bound paint metadata. Never changes text layout.
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index b2ddfefc..793a702d 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -408,6 +408,50 @@ impl TaskBox {
+     }
+ }
+ 
++/// Paint for an inline Obsidian `#tag` pill (#3487).
++/// `background` is optional (none draws no pill); `radius` is in logical pixels.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct TagDecoration {
++    pub color: Hsla,
++    pub background: Option<Hsla>,
++    pub radius: Pixels,
++    pub italic: bool,
++}
++
++impl TagDecoration {
++    /// Paints the rounded tinted pill behind `left..right` of a line at `line_top`.
++    pub fn paint(
++        &self,
++        left: Pixels,
++        right: Pixels,
++        line_top: Pixels,
++        line_height: Pixels,
++        window: &mut Window,
++    ) {
++        let Some(background) = self.background else {
++            return;
++        };
++        if right <= left || line_height <= px(0.) {
++            return;
++        }
++        // Slight horizontal pad painted out of flow (paint-only, no relayout).
++        let pad_x = px(2.);
++        let pad_y = px(1.);
++        let top = line_top + pad_y;
++        let bottom = (line_top + line_height - pad_y).max(top);
++        let bounds = Bounds::from_corners(point(left - pad_x, top), point(right + pad_x, bottom));
++        let max_radius = (bounds.size.width / 2.).min(bounds.size.height / 2.);
++        window.paint_quad(gpui::quad(
++            bounds,
++            self.radius.min(max_radius),
++            background,
++            gpui::Edges::all(px(0.)),
++            gpui::transparent_black(),
++            gpui::BorderStyle::default(),
++        ));
++    }
++}
++
+ /// The decoration slots a theme can fill. `Default` is no decoration.
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ pub struct TextDecorations {
+@@ -430,6 +474,8 @@ pub struct TextDecorations {
+     /// Ordered numbers prefer the list marker colour when it is set.
+     pub formatting_mark: Option<Hsla>,
+     pub task_box: Option<TaskBox>,
++    /// Inline Obsidian `#tag` pills (#3487).
++    pub tag: Option<TagDecoration>,
+     /// The background of highlighted (`<mark>`, `==x==`) text whose source
+     /// names no colour of its own.
+     pub highlight: Option<Hsla>,
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index ec14a129..3fda66e9 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -602,13 +602,18 @@ fn parse_table_cell(row: &mut node::TableRow, node: &mdast::TableCell, cx: &mut
+ fn push_merged(
+     paragraph: &mut Paragraph,
+     text: String,
+-    marks: Vec<(Range<usize>, TextMark)>,
++    mut marks: Vec<(Range<usize>, TextMark)>,
+     new_mark: TextMark,
+ ) {
+     if text.is_empty() {
+         return;
+     }
+ 
++    if new_mark.link.is_some() || new_mark.code {
++        for (_, m) in &mut marks {
++            m.tag = false;
++        }
++    }
+     let mut node = InlineNode::new(text).marks(marks);
+     let len = node.text.len();
+     if let Some(last) = node.marks.last_mut()
+@@ -622,6 +627,40 @@ fn push_merged(
+     paragraph.push(node);
+ }
+ 
++/// Byte ranges of inline Obsidian `#tag` tokens (including the leading `#`)
++/// within a plain prose text slice. Matches `okilum_core::facets::inline_tag_ranges`.
++fn inline_tag_ranges(text: &str) -> Vec<Range<usize>> {
++    let mut ranges = Vec::new();
++    let mut pos = 0;
++    while pos < text.len() {
++        let ws = text[pos..]
++            .find(|c: char| !c.is_whitespace())
++            .unwrap_or(text.len() - pos);
++        pos += ws;
++        if pos >= text.len() {
++            break;
++        }
++        let start = pos;
++        let len = text[pos..]
++            .find(char::is_whitespace)
++            .unwrap_or(text.len() - pos);
++        let word = &text[start..start + len];
++        pos = start + len;
++        if let Some(rest) = word.strip_prefix('#') {
++            let tag = rest.trim_end_matches([',', '.', ';', ':', ')']);
++            if !tag.is_empty()
++                && !tag.chars().all(char::is_numeric)
++                && tag
++                    .chars()
++                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '/')
++            {
++                ranges.push(start..start + 1 + tag.len());
++            }
++        }
++    }
++    ranges
++}
++
+ /// Parse `children` and apply `mark` across each emitted text run.
+ ///
+ /// Nested child marks are kept and shifted to match the combined text for the
+@@ -880,7 +919,20 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+             if ends_with_break(paragraph) {
+                 text = text.trim_start_matches([' ', '\t']).to_string();
+             }
+-            paragraph.push_str(&text)
++            let at_boundary = paragraph
++                .children
++                .last()
++                .is_none_or(|n| n.text.chars().next_back().is_none_or(char::is_whitespace));
++            let tag_marks: Vec<(Range<usize>, TextMark)> = inline_tag_ranges(&text)
++                .into_iter()
++                .filter(|r| r.start > 0 || at_boundary)
++                .map(|r| (r, TextMark::default().tag()))
++                .collect();
++            if tag_marks.is_empty() {
++                paragraph.push_str(&text);
++            } else {
++                paragraph.push(InlineNode::new(&text).marks(tag_marks));
++            }
+         }
+         Node::Emphasis(val) => {
+             text = merge_children_with_mark(
+@@ -2251,4 +2303,17 @@ mod tests {
+         assert!(has_unquoted_gt("del >foo</del"));
+         assert!(!has_unquoted_gt("a href=\"x\" title=\"a > b\""));
+     }
++
++    #[test]
++    fn test_inline_obsidian_tags() {
++        let paragraph = first_paragraph(
++            "Tag #project/alpha, #v2 and #123 and `#code` and foo#bar and [#inlink](https://example.com)",
++        );
++        assert!(mark_at(&paragraph, "#project/alpha").tag);
++        assert!(mark_at(&paragraph, "#v2").tag);
++        assert!(!mark_at(&paragraph, "#123").tag);
++        assert!(!mark_at(&paragraph, "#code").tag);
++        assert!(!mark_at(&paragraph, "foo#bar").tag);
++        assert!(!mark_at(&paragraph, "#inlink").tag);
++    }
+ }
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 93635f37..9e9535c4 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -413,6 +413,34 @@ fn paint_link_markers(
+     }
+ }
+ 
++/// The theme's tag pill: a rounded tinted background behind each inline `#tag`.
++fn paint_tag_pills(
++    tag: &super::TagDecoration,
++    tags: &[Range<usize>],
++    layout: &AlignedLayout,
++    rows: &[PaintedRow],
++    window: &mut Window,
++) {
++    let line_height = layout.line_height();
++    let mask = window.content_mask().bounds;
++    for range in tags {
++        if let Some(rects) = layout.rtl_selection_rects(range.clone()) {
++            for rect in rects {
++                tag.paint(rect.left(), rect.right(), rect.top(), line_height, window);
++            }
++            continue;
++        }
++        for row in rows {
++            if row.origin.y > mask.bottom() || row.origin.y + line_height < mask.top() {
++                continue;
++            }
++            if let Some((left, right)) = row_span(row, range) {
++                tag.paint(left, right, row.origin.y, line_height, window);
++            }
++        }
++    }
++}
++
+ /// A inline element used to render a inline text and support selectable.
+ ///
+ /// All text in TextView (including the CodeBlock) used this for text rendering.
+@@ -424,6 +452,7 @@ pub(super) struct Inline {
+     id: ElementId,
+     text: SharedString,
+     links: Rc<Vec<(Range<usize>, LinkMark)>>,
++    tags: Vec<Range<usize>>,
+     highlights: Vec<(Range<usize>, InlineHighlight)>,
+     styled_text: StyledText,
+     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+@@ -480,6 +509,7 @@ impl Inline {
+             search_offset: 0,
+             search_scroll: None,
+             links: Rc::new(links),
++            tags: Vec::new(),
+             highlights,
+             text: text.clone(),
+             styled_text: StyledText::new(text),
+@@ -490,6 +520,12 @@ impl Inline {
+         }
+     }
+ 
++    /// Inline `#tag` byte ranges for the tag pill background slot (#3487).
++    pub(super) fn tags(mut self, tags: Vec<Range<usize>>) -> Self {
++        self.tags = tags;
++        self
++    }
++
+     /// The theme decoration slots for this text (link marker, bold gradient).
+     pub(super) fn decorations(mut self, decorations: super::TextDecorations) -> Self {
+         self.decorations = decorations;
+@@ -984,15 +1020,22 @@ impl Element for Inline {
+         let text_layout =
+             AlignedLayout::new(self.styled_text.layout().clone(), window.text_style().text_align);
+         let link_marker = self.decorations.link_marker.filter(|_| !self.links.is_empty());
++        let tag_pill = self
++            .decorations
++            .tag
++            .filter(|t| t.background.is_some() && !self.tags.is_empty());
+         let gradient = self
+             .decorations
+             .bold
+             .filter(|_| !self.gradient_spans.is_empty());
+-        let rows = (link_marker.is_some() || gradient.is_some())
++        let rows = (link_marker.is_some() || tag_pill.is_some() || gradient.is_some())
+             .then(|| painted_rows(&text_layout));
+         if let (Some(marker), Some(rows)) = (link_marker, rows.as_ref()) {
+             paint_link_markers(&marker, &self.links, &text_layout, rows, window);
+         }
++        if let (Some(tag), Some(rows)) = (tag_pill, rows.as_ref()) {
++            paint_tag_pills(&tag, &self.tags, &text_layout, rows, window);
++        }
+         self.styled_text
+             .paint(global_id, None, bounds, &mut (), &mut (), window, cx);
+         if let (Some(gradient), Some(rows)) = (gradient, rows.as_ref()) {
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 4493b699..3aef0a3b 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -40,6 +40,7 @@ pub(super) enum InlineFlowItem {
+         source_offset: usize,
+         text: SharedString,
+         links: Vec<(Range<usize>, LinkMark)>,
++        tags: Vec<Range<usize>>,
+         highlights: Vec<(Range<usize>, InlineHighlight)>,
+     },
+     Image {
+@@ -205,6 +206,7 @@ fn split_link_markers(items: Vec<InlineFlowItem>) -> Vec<InlineFlowItem> {
+             source_offset,
+             text,
+             links,
++            tags,
+             highlights,
+         } = item
+         else {
+@@ -240,6 +242,7 @@ fn split_link_markers(items: Vec<InlineFlowItem>) -> Vec<InlineFlowItem> {
+                     source_offset: source_offset + start,
+                     text: text[start..end].to_owned().into(),
+                     links: slice_ranges(&links, start, end, |range, link| (range, link.clone())),
++                    tags: slice_plain_ranges(&tags, start, end),
+                     highlights: slice_ranges(&highlights, start, end, |range, style| {
+                         (range, style.clone())
+                     }),
+@@ -390,11 +393,14 @@ impl Element for InlineFlow {
+                     let InlineFlowItem::Text {
+                         state: source_state,
+                         source_offset,
++                        tags,
+                         ..
+                     } = &self.items[item_ix]
+                     else {
+                         unreachable!()
+                     };
++                    let fragment_tags =
++                        slice_plain_ranges(tags, source_range.start, source_range.end);
+                     let mut element = Inline::new(
+                         elements.len(),
+                         state,
+@@ -405,6 +411,7 @@ impl Element for InlineFlow {
+                     .selection_source(source_state, source_offset + source_range.start)
+                     .search_source(source_state, source_offset + source_range.start)
+                     .search_scroll(self.search_scroll.clone())
++                    .tags(fragment_tags)
+                     .decorations(self.decorations)
+                     .into_any_element();
+                     // Each fragment already is a complete measured line. Do not
+@@ -1027,6 +1034,17 @@ fn shape_line(
+     window.text_system().shape_line(text, font_size, runs, None)
+ }
+ 
++fn slice_plain_ranges(ranges: &[Range<usize>], start: usize, end: usize) -> Vec<Range<usize>> {
++    ranges
++        .iter()
++        .filter_map(|range| {
++            let clipped_start = range.start.max(start);
++            let clipped_end = range.end.min(end);
++            (clipped_start < clipped_end).then(|| (clipped_start - start)..(clipped_end - start))
++        })
++        .collect()
++}
++
+ fn slice_ranges<T, U>(
+     ranges: &[(Range<usize>, T)],
+     start: usize,
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index caedb320..8b9e54d1 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -439,6 +439,8 @@ pub struct TextMark {
+     /// Rendering adjusts it to stay readable on the theme background.
+     pub color: Option<Hsla>,
+     pub link: Option<LinkMark>,
++    /// Inline Obsidian `#tag` (`#word`, `#nested/tag`) in prose (#3487).
++    pub tag: bool,
+ }
+ 
+ impl TextMark {
+@@ -484,6 +486,11 @@ impl TextMark {
+         self
+     }
+ 
++    pub fn tag(mut self) -> Self {
++        self.tag = true;
++        self
++    }
++
+     pub fn merge(&mut self, other: TextMark) {
+         self.bold |= other.bold;
+         self.italic |= other.italic;
+@@ -499,6 +506,10 @@ impl TextMark {
+         if let Some(link) = other.link {
+             self.link = Some(link);
+         }
++        self.tag |= other.tag;
++        if self.code || self.link.is_some() {
++            self.tag = false;
++        }
+     }
+ }
+ 
+@@ -1917,6 +1928,16 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext) -> InlineHighlight {
+             _ => color,
+         });
+     }
++    if mark.tag && !mark.code && mark.link.is_none() {
++        if let Some(tag) = node_cx.style.decorations().tag {
++            highlight.color = Some(tag.color);
++            if tag.italic {
++                highlight.font_style = Some(FontStyle::Italic);
++            }
++        } else {
++            highlight.color = Some(node_cx.style.primary());
++        }
++    }
+     InlineHighlight {
+         style: highlight,
+         font_family,
+@@ -1984,6 +2005,7 @@ impl Paragraph {
+         let mut text = String::new();
+         let mut highlights: Vec<(Range<usize>, InlineHighlight)> = vec![];
+         let mut links: Vec<(Range<usize>, LinkMark)> = vec![];
++        let mut tags: Vec<Range<usize>> = vec![];
+         let mut offset = 0;
+ 
+         let mut ix = 0;
+@@ -2005,6 +2027,7 @@ impl Paragraph {
+                             node_cx.link_click_handler.clone(),
+                         )
+                         .search_scroll(node_cx.search_scroll.clone())
++                        .tags(tags.clone())
+                         .decorations(*node_cx.style.decorations())
+                         .into_any_element(),
+                     );
+@@ -2054,6 +2077,7 @@ impl Paragraph {
+ 
+                 text.clear();
+                 links.clear();
++                tags.clear();
+                 highlights.clear();
+                 offset = 0;
+             } else {
+@@ -2082,6 +2106,8 @@ impl Paragraph {
+                                 highlight.style.highlight(link_mark.presentation.style);
+                         }
+                         links.push((inner_range.clone(), link_mark));
++                    } else if style.tag && !style.code {
++                        tags.push(inner_range.clone());
+                     }
+ 
+                     node_highlights.push((inner_range, highlight));
+@@ -2107,6 +2133,7 @@ impl Paragraph {
+                     node_cx.link_click_handler.clone(),
+                 )
+                 .search_scroll(node_cx.search_scroll.clone())
++                .tags(tags)
+                 .decorations(*node_cx.style.decorations())
+                 .into_any_element(),
+             );
+@@ -2129,6 +2156,7 @@ impl Paragraph {
+         let mut text = String::new();
+         let mut highlights: Vec<(Range<usize>, InlineHighlight)> = vec![];
+         let mut links: Vec<(Range<usize>, LinkMark)> = vec![];
++        let mut tags: Vec<Range<usize>> = vec![];
+         let mut offset = 0;
+ 
+         for inline_node in &self.children {
+@@ -2145,6 +2173,7 @@ impl Paragraph {
+                         state: inline_node.state.clone(),
+                         text: text.clone().into(),
+                         links: links.clone(),
++                        tags: tags.clone(),
+                         highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
+                     });
+                 }
+@@ -2159,6 +2188,7 @@ impl Paragraph {
+ 
+                 text.clear();
+                 links.clear();
++                tags.clear();
+                 highlights.clear();
+                 offset = 0;
+             } else {
+@@ -2186,6 +2216,8 @@ impl Paragraph {
+                                 highlight.style.highlight(link_mark.presentation.style);
+                         }
+                         links.push((inner_range.clone(), link_mark));
++                    } else if style.tag && !style.code {
++                        tags.push(inner_range.clone());
+                     }
+ 
+                     node_highlights.push((inner_range, highlight));
+@@ -2205,6 +2237,7 @@ impl Paragraph {
+                 state: self.state.clone(),
+                 text: text.into(),
+                 links,
++                tags,
+                 highlights: node_cx.search_styles(&self.state, highlights),
+             });
+         }
+diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+index e560c804..a8262c2f 100644
+--- a/crates/base/src/text/style.rs
++++ b/crates/base/src/text/style.rs
+@@ -15,6 +15,7 @@ pub struct TextViewStyle {
+     foreground: Hsla,
+     muted_foreground: Hsla,
+     link: Hsla,
++    primary: Hsla,
+     selection: Hsla,
+     code_background: Hsla,
+     border: Hsla,
+@@ -48,6 +49,7 @@ impl PartialEq for TextViewStyle {
+             && self.foreground == other.foreground
+             && self.muted_foreground == other.muted_foreground
+             && self.link == other.link
++            && self.primary == other.primary
+             && self.selection == other.selection
+             && self.code_background == other.code_background
+             && self.border == other.border
+@@ -98,6 +100,7 @@ impl TextViewStyle {
+             foreground: colors.foreground,
+             muted_foreground: colors.muted_foreground,
+             link: colors.primary,
++            primary: colors.primary,
+             selection: colors.selection,
+             code_background: colors.accent,
+             border: colors.border,
+@@ -171,6 +174,18 @@ impl TextViewStyle {
+         self
+     }
+ 
++    /// Sets the theme's primary/accent text color (used for inline `#tag` text
++    /// when a theme defines no `tag` decoration slot).
++    pub fn with_primary(mut self, color: Hsla) -> Self {
++        self.primary = color;
++        self
++    }
++
++    /// Returns the theme's primary/accent text color.
++    pub fn primary(&self) -> Hsla {
++        self.primary
++    }
++
+     /// Sets the background painted behind selected text.
+     ///
+     /// Selection quads are painted under the glyphs, so this is normally a
+diff --git a/crates/component/src/text/mod.rs b/crates/component/src/text/mod.rs
+index abcc6a6d..92e179a7 100644
+--- a/crates/component/src/text/mod.rs
++++ b/crates/component/src/text/mod.rs
+@@ -46,6 +46,7 @@ pub(crate) fn base_text_view_style(theme: &crate::Theme) -> gpui_base::TextViewS
+         .with_foreground(theme.foreground)
+         .with_muted_foreground(theme.muted_foreground)
+         .with_link(theme.link)
++        .with_primary(theme.primary)
+         .with_selection(theme.selection)
+         .with_code_background(theme.muted)
+         .with_border(theme.border)

@@ -731,3 +731,32 @@ fn break_tags_and_character_references_are_recognised_exactly() {
         );
     }
 }
+
+#[test]
+fn issue3487_inline_tags_match_facets_on_the_same_fixture() {
+    let fixture = concat!(
+        "# Heading\n\n",
+        "Tag #project/alpha, #inline-tag and #v2 here.\n\n",
+        "Not tags: #123 `#code` foo#bar [#inlink](https://example.com) ",
+        "[link](https://example.com/#frag) [[Note#sec]]\n\n",
+        "```md\n#fenced\n```\n",
+    );
+    let source = Snapshot::new("tags", 1, fixture);
+    let classified = classify(&source);
+    let mut classified_tags: Vec<String> = classified
+        .styles_for(&source)
+        .unwrap()
+        .iter()
+        .filter(|span| span.style == Style::Tag)
+        .map(|span| {
+            fixture[span.range.clone()]
+                .trim_start_matches('#')
+                .to_lowercase()
+        })
+        .collect();
+    classified_tags.sort();
+    classified_tags.dedup();
+    let facets = crate::facets::extract(fixture);
+    assert_eq!(classified_tags, facets.tags);
+    assert_eq!(classified_tags, vec!["inline-tag", "project/alpha", "v2"]);
+}

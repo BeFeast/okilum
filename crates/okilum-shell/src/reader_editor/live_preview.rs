@@ -195,6 +195,7 @@ fn projection_colors(cx: &App) -> ProjectionColors {
         // Same heading colours as the Reader, per level (#3147, #3153).
         headings: brand::reader_palette(cx).headings,
         link: palette.link,
+        accent: palette.accent,
         muted: palette.text_muted,
         // The same decoration slots as the Reader (#3154); bold only when the
         // note font has its own bold face.

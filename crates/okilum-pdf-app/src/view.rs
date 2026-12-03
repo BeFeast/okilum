@@ -3,13 +3,15 @@
 //! password prompt in the center, and the v1 tool panel with output preview
 //! line, job progress/cancel, and results on the right.
 
+use self::form_panel::FormEditor;
 use crate::doc_worker::{DocEvent, DocId, DocWorker, RenderKind};
 use crate::jobs::{JobEvent, JobId, JobQueue};
 use crate::password::PasswordEntry;
-use crate::tools::{
-    OutputMode, ToolAvailability, ToolError, ToolId, ToolInput, ToolOutcome, ToolSelection,
-};
+use crate::tools::{ToolAvailability, ToolError, ToolId, ToolInput, ToolOutcome};
 use crate::APP_NAME;
+
+mod form_panel;
+mod form_text;
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, uniform_list, AnyElement, Bounds, Context,
     ElementInputHandler, EntityInputHandler, FocusHandle, ImageSource, KeyDownEvent,
@@ -37,7 +39,6 @@ enum DocState {
     Opening,
     Ready {
         sizes: Vec<PageSize>,
-        #[allow(dead_code)] // Exposed for future permission/security badges (S4/S5).
         encryption: Option<EncryptionInfo>,
     },
     Locked {
@@ -68,6 +69,16 @@ impl OpenDoc {
 
     fn is_locked(&self) -> bool {
         matches!(self.state, DocState::Locked { .. })
+    }
+
+    fn is_encrypted(&self) -> bool {
+        matches!(
+            self.state,
+            DocState::Ready {
+                encryption: Some(_),
+                ..
+            }
+        )
     }
 
     fn store_thumbnail(
@@ -123,7 +134,7 @@ enum LastResult {
 }
 
 struct OutputPreview {
-    key: (PathBuf, ToolId, OutputMode),
+    key: (PathBuf, ToolId, bool),
     line: Option<String>,
     _task: Task<()>,
 }
@@ -143,7 +154,11 @@ pub struct PdfAppView {
     password_focus: FocusHandle,
     focus_password: bool,
 
-    tool_selection: ToolSelection,
+    owner_password_entry: PasswordEntry,
+    owner_password_focus: FocusHandle,
+
+    selected_tool: ToolId,
+    form_editor: Option<FormEditor>,
     output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
     active_job: Option<ActiveJob>,
@@ -202,7 +217,10 @@ impl PdfAppView {
             password_entry: PasswordEntry::default(),
             password_focus: cx.focus_handle(),
             focus_password: false,
-            tool_selection: ToolSelection::default(),
+            owner_password_entry: PasswordEntry::default(),
+            owner_password_focus: cx.focus_handle(),
+            selected_tool: ToolId::ExtractImages,
+            form_editor: None,
             output_preview: None,
             job_queue,
             active_job: None,
@@ -275,7 +293,7 @@ impl PdfAppView {
 
     fn activate_doc(&mut self, index: usize) {
         if self.active_doc != Some(index) {
-            self.tool_selection.set_mode(OutputMode::NextToOriginal);
+            self.form_editor = None;
             if let Some(previous) = self.active_doc.and_then(|i| self.docs.get_mut(i)) {
                 previous.worker.take();
                 previous.release_images(&mut self.released_images);
@@ -296,6 +314,7 @@ impl PdfAppView {
         }
         self.activate_doc(index);
         self.password_entry.clear();
+        self.owner_password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
         if self.docs[index].is_locked() {
@@ -324,10 +343,17 @@ impl PdfAppView {
             }
         }
         self.password_entry.clear();
+        self.owner_password_entry.clear();
         self.last_result = None;
         self.clipboard_notice = None;
         self.open_active_doc();
-        self.tool_selection.set_mode(OutputMode::NextToOriginal);
+        if self
+            .form_editor
+            .as_ref()
+            .is_some_and(|form| self.active_doc.map(|i| self.docs[i].id) != Some(form.doc_id))
+        {
+            self.form_editor = None;
+        }
         self.request_active_renders();
         cx.notify();
     }
@@ -586,12 +612,26 @@ impl PdfAppView {
         }
         let active = self.active_doc.and_then(|i| self.docs.get(i));
         let source_path = active.map(|d| d.path.clone());
-        let password = active
-            .and_then(|d| d.password.as_ref())
-            .map(|pw| SecretString::from(pw.expose_secret()));
         let all_paths = self.docs.iter().map(|d| d.path.clone()).collect();
-        let tool = self.tool_selection.tool();
-        let output_mode = self.tool_selection.take_mode();
+        let tool = self.selected_tool;
+        let password = if tool == ToolId::RemovePassword && !self.owner_password_entry.is_empty() {
+            Some(self.owner_password_entry.submit())
+        } else {
+            active
+                .and_then(|d| d.password.as_ref())
+                .map(|pw| SecretString::from(pw.expose_secret()))
+        };
+        let form = if tool == ToolId::FillForms {
+            let Some(request) = self.form_editor.as_ref().and_then(|form| form.request(cx)) else {
+                return;
+            };
+            request
+        } else {
+            Default::default()
+        };
+        if let Some(editor) = &mut self.form_editor {
+            editor.confirmed = false;
+        }
         self.last_result = None;
         self.clipboard_notice = None;
         let id = self.job_queue.submit(ToolInput {
@@ -599,7 +639,7 @@ impl PdfAppView {
             source_path,
             all_paths,
             password,
-            output_mode,
+            form,
             write_images_to_folder: true,
         });
         self.active_job = Some(ActiveJob {
@@ -1252,17 +1292,18 @@ impl PdfAppView {
             self.output_preview = None;
             return;
         };
-        let tool = self.tool_selection.tool();
-        let mode = self.tool_selection.mode();
+        let tool = self.selected_tool;
+        let flatten =
+            tool == ToolId::FillForms && self.form_editor.as_ref().is_some_and(|form| form.flatten);
         if self.output_preview.as_ref().is_some_and(|preview| {
-            preview.key.0 == doc.path && preview.key.1 == tool && preview.key.2 == mode
+            preview.key.0 == doc.path && preview.key.1 == tool && preview.key.2 == flatten
         }) {
             return;
         }
-        let key = (doc.path.clone(), tool, mode);
+        let key = (doc.path.clone(), tool, flatten);
         let source = doc.path.clone();
         let lookup = cx.background_executor().spawn(async move {
-            tool.preview_output(&source, mode)
+            tool.preview_output(&source, flatten)
                 .unwrap_or_else(|message| message)
         });
         let task = cx.spawn(async move |this, cx| {
@@ -1283,18 +1324,27 @@ impl PdfAppView {
         });
     }
 
-    fn render_tool_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_doc = self.active_doc.and_then(|i| self.docs.get(i));
-        let tool = self.tool_selection.tool();
-        let mode = self.tool_selection.mode();
+        let tool = self.selected_tool;
         let availability = tool.availability();
         let output_line = match &self.output_preview {
             Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
             None => tool.preview_without_source(),
         };
+        let active_ready = active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
+        let active_encrypted = active_doc.is_some_and(OpenDoc::is_encrypted);
+        let needs_owner_password = tool == ToolId::RemovePassword
+            && active_encrypted
+            && active_doc.is_some_and(|d| d.password.is_none());
         let can_run = matches!(availability, ToolAvailability::Ready)
             && self.active_job.is_none()
-            && active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
+            && active_ready
+            && (tool != ToolId::FillForms
+                || self
+                    .form_editor
+                    .as_ref()
+                    .is_some_and(|form| form.can_save(cx)));
 
         let mut tabs = div().flex().flex_wrap().gap(px(6.));
         for &candidate in ToolId::ALL {
@@ -1318,7 +1368,10 @@ impl PdfAppView {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tool_selection.select(candidate);
+                        if this.selected_tool != candidate {
+                            this.owner_password_entry.clear();
+                        }
+                        this.selected_tool = candidate;
                         cx.notify();
                     }))
                     .child(candidate.short_label()),
@@ -1366,65 +1419,6 @@ impl PdfAppView {
                     ),
             );
 
-        if tool.supports_replace() {
-            panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("mode-next-to")
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(5.))
-                            .bg(if mode == OutputMode::NextToOriginal {
-                                rgb(0xe8f0fe)
-                            } else {
-                                rgb(0xf8f9fb)
-                            })
-                            .border_1()
-                            .border_color(if mode == OutputMode::NextToOriginal {
-                                rgb(0x2563eb)
-                            } else {
-                                rgb(0xd0d7de)
-                            })
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tool_selection.set_mode(OutputMode::NextToOriginal);
-                                cx.notify();
-                            }))
-                            .child("New file"),
-                    )
-                    .child(
-                        div()
-                            .id("mode-replace")
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(5.))
-                            .bg(if mode == OutputMode::ReplaceOriginal {
-                                rgb(0xfff1e5)
-                            } else {
-                                rgb(0xf8f9fb)
-                            })
-                            .border_1()
-                            .border_color(if mode == OutputMode::ReplaceOriginal {
-                                rgb(0xd97706)
-                            } else {
-                                rgb(0xd0d7de)
-                            })
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tool_selection.set_mode(OutputMode::ReplaceOriginal);
-                                cx.notify();
-                            }))
-                            .child("Replace original"),
-                    ),
-            );
-        }
-
         // Output preview line (always visible before running).
         panel = panel.child(
             div()
@@ -1437,6 +1431,114 @@ impl PdfAppView {
                 .text_color(rgb(0x1f2328))
                 .child(output_line.to_owned()),
         );
+
+        if needs_owner_password {
+            let focus = self.owner_password_focus.clone();
+            let view = cx.entity();
+            let register_input = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                },
+            )
+            .absolute()
+            .size_full();
+            let bullets = self.owner_password_entry.display();
+            let empty = bullets.is_empty();
+            let focused = self.owner_password_focus.is_focused(window);
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("owner-password-label")
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x1f2328))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.owner_password_focus, cx);
+                                cx.notify();
+                            }))
+                            .child("Owner password"),
+                    )
+                    .child(
+                        div()
+                            .id("owner-password-input")
+                            .relative()
+                            .track_focus(&self.owner_password_focus)
+                            .h(px(32.))
+                            .w_full()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(0xf8f9fb))
+                            .border_1()
+                            .border_color(if focused {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0xd0d7de)
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.owner_password_focus, cx);
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                                let key = event.keystroke.key.as_str();
+                                let mods = event.keystroke.modifiers;
+                                let primary = if cfg!(target_os = "macos") {
+                                    mods.platform
+                                } else {
+                                    mods.control
+                                };
+                                match key {
+                                    "enter" => {
+                                        this.run_selected_tool(cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "backspace" => {
+                                        this.owner_password_entry.backspace();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    "escape" => {
+                                        this.owner_password_entry.clear();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    "a" if primary => {
+                                        this.owner_password_entry.select_all();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(register_input)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if empty { rgb(0x8c959f) } else { rgb(0x1f2328) })
+                                    .child(if empty {
+                                        "Enter owner password".to_string()
+                                    } else {
+                                        bullets
+                                    }),
+                            ),
+                    ),
+            );
+        } else if tool == ToolId::RemovePassword && active_ready && !active_encrypted {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x57606a))
+                    .child("This PDF is not encrypted."),
+            );
+        }
 
         if let ToolAvailability::PendingCore {
             slice,
@@ -1457,6 +1559,10 @@ impl PdfAppView {
                         "{summary}. App integration pending ({slice}, #{issue})."
                     )),
             );
+        }
+
+        if tool == ToolId::FillForms && active_ready {
+            panel = panel.child(self.render_form_panel(cx));
         }
 
         panel = panel.child(
@@ -1482,7 +1588,15 @@ impl PdfAppView {
                     btn.cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.run_selected_tool(cx)))
                 })
-                .child(tool.action_label()),
+                .child(
+                    if tool == ToolId::FillForms
+                        && self.form_editor.as_ref().is_some_and(|form| form.flatten)
+                    {
+                        "Save Flattened PDF"
+                    } else {
+                        tool.action_label()
+                    },
+                ),
         );
 
         // Progress & Cancel bar while a job is running.
@@ -1675,7 +1789,8 @@ impl PdfAppView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.add_path(path.clone());
-                                    if let Some(ix) = this.docs.len().checked_sub(1) {
+                                    if let Some(ix) = this.docs.iter().position(|d| d.path == path)
+                                    {
                                         this.select_doc(ix, cx);
                                     }
                                 }))
@@ -1709,6 +1824,33 @@ impl PdfAppView {
 
         panel.into_any_element()
     }
+    fn active_password_entry_mut(&mut self, window: &Window) -> Option<&mut PasswordEntry> {
+        if self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .is_some_and(OpenDoc::is_locked)
+        {
+            Some(&mut self.password_entry)
+        } else if self.owner_password_focus.is_focused(window) {
+            Some(&mut self.owner_password_entry)
+        } else {
+            None
+        }
+    }
+
+    fn active_password_entry(&self, window: &Window) -> Option<&PasswordEntry> {
+        if self
+            .active_doc
+            .and_then(|i| self.docs.get(i))
+            .is_some_and(OpenDoc::is_locked)
+        {
+            Some(&self.password_entry)
+        } else if self.owner_password_focus.is_focused(window) {
+            Some(&self.owner_password_entry)
+        } else {
+            None
+        }
+    }
 }
 
 impl EntityInputHandler for PdfAppView {
@@ -1725,40 +1867,40 @@ impl EntityInputHandler for PdfAppView {
     fn selected_text_range(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let locked = self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked);
-        locked.then(|| UTF16Selection {
-            range: self.password_entry.selected.clone(),
-            reversed: false,
-        })
+        self.active_password_entry(window)
+            .map(|entry| UTF16Selection {
+                range: entry.selected.clone(),
+                reversed: false,
+            })
     }
 
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.password_entry.marked.clone()
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.active_password_entry(window)
+            .and_then(|entry| entry.marked.clone())
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.password_entry.marked = None;
+    fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            entry.marked = None;
+        }
     }
 
     fn replace_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked)
-        {
-            self.password_entry.replace(range, text);
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            entry.replace(range, text);
             cx.notify();
         }
     }
@@ -1768,21 +1910,17 @@ impl EntityInputHandler for PdfAppView {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .active_doc
-            .and_then(|i| self.docs.get(i))
-            .is_some_and(OpenDoc::is_locked)
-        {
-            if let Some(inserted) = self.password_entry.replace(range, text) {
+        if let Some(entry) = self.active_password_entry_mut(window) {
+            if let Some(inserted) = entry.replace(range, text) {
                 if let Some(selected) = selected {
                     let len = inserted.len();
-                    self.password_entry.selected = (inserted.start + selected.start.min(len))
+                    entry.selected = (inserted.start + selected.start.min(len))
                         ..(inserted.start + selected.end.min(len));
                 }
-                self.password_entry.marked = Some(inserted);
+                entry.marked = Some(inserted);
                 cx.notify();
             }
         }
@@ -1810,6 +1948,7 @@ impl EntityInputHandler for PdfAppView {
 
 impl Render for PdfAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_form_editor(cx);
         self.refresh_output_preview(cx);
         for image in self.released_images.drain(..) {
             let _ = window.drop_image(image);
@@ -1830,7 +1969,7 @@ impl Render for PdfAppView {
                     .flex_row()
                     .child(self.render_left_sidebar(cx))
                     .child(self.render_preview_pane(window, cx))
-                    .child(self.render_tool_panel(cx)),
+                    .child(self.render_tool_panel(window, cx)),
             )
     }
 }
