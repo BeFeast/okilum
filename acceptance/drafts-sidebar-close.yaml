@@ -1,0 +1,113 @@
+# Three recoverable drafts and a live vault edit appear above the tree.
+# Closing a scratch draft uses Trash and Undo while the edited note stays open.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [285, 95, 1000, 630]
+rig:
+  persistent_pointer: true
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b51/draft.json
+    text: '{"created": 1795000000, "number": 1}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b51/Untitled.md
+    text: "Lantern Report\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b52/draft.json
+    text: '{"created": 1795000001, "number": 2}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b52/Untitled.md
+    text: "Harbor Notes\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b53/draft.json
+    text: '{"created": 1795000002, "number": 3}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b53/Untitled.md
+    text: ""
+steps:
+  - id: enter-vault-editor
+    keys: [e]
+    mods: [ctrl]
+    text: Orchard Ledger
+  - id: four-distinct-entries
+    keys: [Home]
+    type: "Updated "
+    wait: .55
+    region: [0, 78, 277, 270]
+    text_order: [Open / Drafts, Updated Orchard Ledger, Lantern Report, Harbor Notes, Untitled 3]
+    pixels:
+      region: [4, 122, 10, 12]
+      expression: 'b>0.6 && r<0.25 && g<0.55 ? 1 : 0'
+      min: 5
+      max: 30
+  - id: save-vault-note-before-scratch-close
+    keys: [s]
+    mods: [ctrl]
+    wait: 3
+    vault_text: &saved_note
+      scenario.md: |
+        Updated Orchard Ledger
+
+        Golden pears are ready for harvest.
+  - id: close-scratch-shows-choices
+    click: [263, 154]
+    wait: .7
+    region: [420, 90, 550, 215]
+    text_order: [Close this draft, Lantern Report, Cancel, Save]
+  - id: cancel-keeps-draft
+    keys: [Escape]
+    region: [0, 78, 277, 270]
+    text: Lantern Report
+    vault_text: *saved_note
+  - id: reopen-scratch-close
+    click: [263, 154]
+    wait: .6
+    region: [420, 90, 550, 215]
+    text: Close this draft
+  - id: discard-to-trash
+    click: [871, 219]
+    wait: .9
+    region: [0, 78, 277, 270]
+    text_absent: Lantern Report
+    vault_text: *saved_note
+    vault_files:
+      '**/*.md': 1
+    trash_text:
+      'okilum-*-3f053a27-4166-4f7c-9f04-98b14e026b51/Untitled.md': "Lantern Report\n"
+  - id: discard-shows-undo
+    region: [968, 680, 275, 58]
+    text: Draft discarded
+  - id: undo-restores-draft
+    click: [1299, 706]
+    region: [0, 78, 277, 270]
+    wait: .9
+    text: Lantern Report
+    vault_text: *saved_note
+  - id: close-saved-note-only-removes-row
+    click: [263, 126]
+    region: [0, 78, 277, 270]
+    text: Lantern Report
+    text_absent: Updated Orchard Ledger
+    vault_text: *saved_note
+  - id: saved-note-stays-open
+    text: Golden pears are ready for harvest.
+    vault_text: *saved_note
+  - id: collapse-working-set
+    click: [145, 103]
+    region: [0, 78, 277, 270]
+    text_absent: Lantern Report
+  - id: collapse-is-remembered
+    restart: true
+    wait: 2
+    region: [0, 78, 277, 270]
+    text: scenario
+    text_absent: Lantern Report
+  - id: expand-working-set
+    click: [145, 103]
+    region: [0, 78, 277, 270]
+    text: Lantern Report
+  - id: click-opens-draft
+    click: [60, 127]
+    wait: 2.5
+    region: [280, 90, 1080, 650]
+    text: Lantern Report

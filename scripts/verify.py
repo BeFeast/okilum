@@ -437,7 +437,7 @@ def copy_vault_fixture(vault, fixture):
     shutil.copytree(source, vault, dirs_exist_ok=True)
 
 
-def apply_mtimes(vault, specs, result):
+def apply_mtimes(vault, specs, result, result_key="vault_mtimes"):
     """`mtime: {vault-relative path: days_ago}`: set file mtimes after the vault is built."""
     now = time.time()
     applied = {}
@@ -456,7 +456,7 @@ def apply_mtimes(vault, specs, result):
                          'jerusalem_day': day}
         print(f'verify: mtime {name} = {days} days ago (observed {applied[name]["age_days_observed"]})', flush=True)
     if applied:
-        result['vault_mtimes'] = applied
+        result[result_key] = applied
 
 
 def rebase_jsonl_dates(vault, specs):
@@ -488,6 +488,22 @@ def create_vault_text(vault, spec):
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('x', encoding='utf-8') as stream:
         stream.write(spec['source'])
+
+
+def check_file_text(root, expected):
+    checked = []
+    for pattern, source in expected.items():
+        path = Path(pattern)
+        require(not path.is_absolute() and '..' not in path.parts,
+                f'File pattern must stay inside the fixture: {pattern}')
+        matches = [target for target in root.glob(pattern) if target.is_file()]
+        require(len(matches) == 1, f'Expected one fixture file matching: {pattern}')
+        target = matches[0]
+        require(target.resolve().is_relative_to(root), f'File leaves the fixture: {pattern}')
+        require(target.read_bytes() == source.encode('utf-8'),
+                f'File differs from the expected UTF-8 bytes: {target.relative_to(root)}')
+        checked.append(str(target.relative_to(root)))
+    return sorted(checked)
 
 
 def remove_vault_file(vault, relative):
@@ -765,6 +781,7 @@ def run(args, scenario, output, result):
                 target.write_bytes(base64.b64decode(spec['base64']))
             else:
                 target.write_text(spec['text'], encoding='utf-8')
+        apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
         require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer'},
                 f'Unknown rig keys: {rig_options}')
@@ -773,7 +790,32 @@ def run(args, scenario, output, result):
         proc = None
         t3 = None
         t3_opened_url = None
+        update_proxy = None
+        dns_marker = None
         try:
+            fault = scenario.get('stall_appimage_update')
+            if fault:
+                image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.write_bytes(b'AppImage update target fixture')
+                image.chmod(0o700)
+                rig.env['APPIMAGE'] = str(image)
+                if fault == 'dns':
+                    shim = root / 'stall-update-dns.so'
+                    command('cc', '-shared', '-fPIC', str(ROOT / 'scripts/appimage/stall-update-dns.c'),
+                            '-o', str(shim), '-ldl')
+                    dns_marker = root / 'dns-lookups'
+                    for name in ('https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'):
+                        rig.env.pop(name, None)
+                        rig.env.pop(name.upper(), None)
+                    rig.env.update(LD_PRELOAD=str(shim), OKILUM_VERIFY_DNS_MARKER=str(dns_marker))
+                else:
+                    update_proxy = socket.socket()
+                    update_proxy.bind(('127.0.0.1', 0))
+                    update_proxy.listen()
+                    proxy_url = f'http://127.0.0.1:{update_proxy.getsockname()[1]}'
+                    rig.env.update(https_proxy=proxy_url, HTTPS_PROXY=proxy_url,
+                                   no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
@@ -790,6 +832,12 @@ def run(args, scenario, output, result):
                         return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
+                    if not restore and scenario.get('open_state'):
+                        relative = Path(scenario['open_state'])
+                        require(not relative.is_absolute() and '..' not in relative.parts,
+                                'Startup file must stay inside state')
+                        argv.append(str(state / relative))
+                        return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
                     if not restore and not scenario.get('start_screen'):
                         argv.extend(['--vault', str(vault)])
                     if note is not None and not scenario.get('start_screen'):
@@ -970,15 +1018,21 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        if 'vault_files' in step:
-                            check['vault_files'] = {}
-                            for pattern, count in step['vault_files'].items():
-                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
-                                        f'File pattern must stay inside the vault: {pattern}')
-                                matches = sorted(str(p.relative_to(vault)) for p in vault.glob(pattern)
-                                                 if p.is_file())
-                                check['vault_files'][pattern] = matches
-                                require(len(matches) == count, check)
+                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                            if key in step:
+                                check[key] = {}
+                                for pattern, count in step[key].items():
+                                    require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                            f'File pattern must stay inside the fixture: {pattern}')
+                                    matches = sorted(str(p.relative_to(directory)) for p in directory.glob(pattern)
+                                                     if p.is_file())
+                                    check[key][pattern] = matches
+                                    require(len(matches) == count, check)
+                        if 'vault_text' in step:
+                            check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'trash_text' in step:
+                            trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
+                            check['trash_text'] = check_file_text(trash, step['trash_text'])
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
@@ -1037,6 +1091,25 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if dns_marker is not None:
+                lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
+                result['update_dns_attempts'] = lookups.count('lookup')
+                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= 2
+            if update_proxy is not None:
+                update_proxy.setblocking(False)
+                # An unanswered connection must have reached the fixture.
+                try:
+                    connection, _ = update_proxy.accept()
+                except BlockingIOError:
+                    result['update_proxy_observed'] = False
+                    result['passed'] = False
+                else:
+                    with connection:
+                        connection.settimeout(1)
+                        result['update_proxy_observed'] = connection.recv(4096).startswith(b'CONNECT ')
+                    result['passed'] &= result['update_proxy_observed']
+                finally:
+                    update_proxy.close()
             if t3 is not None:
                 t3.close()
             for path in (root / 'home').rglob('reader-diagnostic.log'):

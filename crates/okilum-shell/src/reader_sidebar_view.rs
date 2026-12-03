@@ -445,6 +445,7 @@ impl Reader {
                 }
             }
         }
+        self.clear_open_vault_notes();
         self.sidebar = state;
         self.sidebar_path = path;
         self.workbench_scroll = ScrollHandle::new();
@@ -1351,14 +1352,15 @@ impl Reader {
             .relative()
             .size_full()
             .child(
-                div()
+                v_flex()
                     .size_full()
                     .pb(if self.agents_offer_slot(cx) {
                         px(32.)
                     } else {
                         px(0.)
                     })
-                    .child(content),
+                    .children(self.render_open_drafts(cx))
+                    .child(div().flex_1().min_h_0().w_full().child(content)),
             )
             .when(self.show_agents_offer(cx), |view| {
                 view.child(

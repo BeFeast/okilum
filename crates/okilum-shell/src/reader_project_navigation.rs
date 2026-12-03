@@ -82,11 +82,16 @@ impl Host for Reader {
                 .map(|state| state.join("cache")),
             ..Default::default()
         };
-        reader_open::focused(cx.entity().downgrade(), cx);
-        reader_startup::supersede(cx);
-        if let Err(error) = reader_open::open_window(opts, cx) {
-            diagnostic_error!("Cannot open project vault: {error:#}");
-        }
+        let weak = cx.entity().downgrade();
+        // Opening a window reads the registered Readers, including this one,
+        // so defer until this Reader update ends (#3466).
+        cx.defer(move |cx| {
+            reader_open::focused(weak, cx);
+            reader_startup::supersede(cx);
+            if let Err(error) = reader_open::open_window(opts, cx) {
+                diagnostic_error!("Cannot open project vault: {error:#}");
+            }
+        });
     }
 
     fn session_directory(&self) -> Option<&Path> {

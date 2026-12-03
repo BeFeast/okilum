@@ -50,6 +50,7 @@ pub(super) struct Switcher {
     /// drafts, files opened in other vaults, and files opened on their own.
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
+    archived_drafts: Vec<reader_untitled::Listed>,
     /// Maps an external vault note's absolute path to its `(vault_root, relative_path)`
     /// so clicking it opens in its owning vault (#3434).
     external_vault_targets: std::collections::HashMap<String, (PathBuf, String)>,
@@ -374,17 +375,18 @@ impl Reader {
                         this.close_recent_gallery(window, cx);
                         if listed && !this.open_archive_shortcut(&target.relative, cx) {
                             if let Some((other_root, other_rel)) = vault_target {
-                                if let Err(error) = reader_open::open_window(
-                                    Opts {
-                                        vault: Some(other_root),
-                                        note: Some(other_rel),
-                                        session_directory: this.session_directory.clone(),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                ) {
-                                    reader_open::show_error(error, cx);
-                                }
+                                let opts = Opts {
+                                    vault: Some(other_root),
+                                    note: Some(other_rel),
+                                    session_directory: this.session_directory.clone(),
+                                    ..Default::default()
+                                };
+                                // Opening a window reads the registered Readers, including this one (#3466).
+                                cx.defer(move |cx| {
+                                    if let Err(error) = reader_open::open_window(opts, cx) {
+                                        reader_open::show_error(error, cx);
+                                    }
+                                });
                             } else {
                                 this.open_recent_file(PathBuf::from(&target.relative), window, cx);
                             }
@@ -655,16 +657,22 @@ impl Reader {
                 }
             }
             entries.truncate(40);
-            (entries, vault_targets)
+            (
+                entries,
+                vault_targets,
+                reader_untitled::archive::list_archived(&session),
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (entries, vault_targets) = read.await;
+            let (entries, vault_targets, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
-                        || this.recent_switcher.external_vault_targets != vault_targets)
+                        || this.recent_switcher.external_vault_targets != vault_targets
+                        || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
+                    this.recent_switcher.archived_drafts = archived_drafts;
                     this.recent_switcher.external_vault_targets = vault_targets;
                     cx.notify();
                 }
@@ -903,6 +911,18 @@ impl Reader {
                                 self.nav_scope()
                                     .filter(|_| !self.recent_switcher.gallery_vault_only),
                                 |row, scope| row.child(self.render_recent_gallery_scope(scope, cx)),
+                            )
+                            .when_some(
+                                self.session_directory
+                                    .clone()
+                                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty()),
+                                |row, session| {
+                                    row.child(reader_untitled::archive::menu(
+                                        Button::new("recent-archived-drafts").small().ghost(),
+                                        session,
+                                        &self.recent_switcher.archived_drafts,
+                                    ))
+                                },
                             )
                             .child(div().flex_1())
                             .child(self.render_recent_gallery_mode(cx))

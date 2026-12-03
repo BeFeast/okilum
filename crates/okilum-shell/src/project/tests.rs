@@ -751,10 +751,16 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
         assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
     });
     show(visual);
+    // The 01.12 popover lists each project once: no Recent group repeats it.
     entity.read_with(visual, |picker, _| {
         let groups = picker.model().groups();
-        assert_eq!(groups[0].label, "Recent", "recents first");
-        assert_eq!(groups[0].rows[0].project.name, "App");
+        assert!(groups.iter().all(|group| group.label != "Recent"));
+        let rows: Vec<_> = groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .filter(|row| row.project.name == "App")
+            .collect();
+        assert_eq!(rows.len(), 1, "App is listed once after it became recent");
     });
 }
 

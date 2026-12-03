@@ -5,9 +5,13 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        mpsc, Mutex,
     },
+    time::{Duration, Instant},
 };
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONFIRMED: AtomicBool = AtomicBool::new(false);
@@ -98,26 +102,42 @@ pub(super) fn check(download: bool) -> bool {
         return false;
     }
     let download = download || RESTART.requested();
+    let deadline = Instant::now() + CHECK_TIMEOUT;
     status::set(CheckStatus::Checking);
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().spawn(move || {
         let mut replacing = false;
         let result = (|| -> anyhow::Result<()> {
-            okilum_appimage::recover_interrupted()?;
-            let target = okilum_appimage::Target::detect()?;
+            let metadata_deadline = deadline - (CHECK_TIMEOUT - METADATA_TIMEOUT);
             let current = env!("OKILUM_BUILD_VERSION").parse()?;
             let verifier = gpgv()?;
-            let chosen = channel::resolve(
-                &preference()?,
-                current,
-                env!("OKILUM_SOURCE_COMMIT"),
-                &verifier,
-            )?;
+            let preference = preference()?;
+            let (target, resolution) = {
+                let preference = preference.clone();
+                let verifier = verifier.clone();
+                check_before(deadline, move || {
+                    // Local recovery holds the per-image transaction lock.
+                    okilum_appimage::recover_interrupted()?;
+                    let target = okilum_appimage::Target::detect()?;
+                    let resolution = channel::discover(
+                        &preference,
+                        current,
+                        env!("OKILUM_SOURCE_COMMIT"),
+                        &verifier,
+                        metadata_deadline,
+                    )?;
+                    Ok((target, resolution))
+                })?
+            };
+            let chosen = resolution.commit(&preference)?;
             *CHANNEL.lock().unwrap() = Some(chosen);
-            // Refresh About/Settings as soon as discovery finishes, even if
-            // the subsequent update feed request is slow or unavailable.
-            status::set(CheckStatus::Checking);
             let beta = chosen == Channel::Beta;
-            match okilum_appimage::check(beta, current, &verifier)? {
+            let release = {
+                let verifier = verifier.clone();
+                check_before(deadline, move || {
+                    okilum_appimage::check(beta, current, &verifier, metadata_deadline)
+                })?
+            };
+            match release {
                 Some(release) => {
                     // A retained stage owns the install lock. Rechecking an
                     // unchanged signed identity must neither acquire it again
@@ -233,8 +253,37 @@ pub(super) fn check(download: bool) -> bool {
         }
         BUSY.store(false, Ordering::SeqCst);
     });
+    if let Err(error) = worker {
+        status::set(CheckStatus::Failed(format!(
+            "The update check could not start: {error}"
+        )));
+        BUSY.store(false, Ordering::SeqCst);
+        return false;
+    }
     true
 }
+
+fn check_before<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(Instant::now() < deadline, "The update check timed out");
+    let (finished, result) = mpsc::sync_channel(1);
+    // Channel publication and staging stay on the caller. A late result
+    // cannot start either operation, so a timeout can release BUSY immediately.
+    std::thread::Builder::new().spawn(move || {
+        let _ = finished.send(work());
+    })?;
+    let checked = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    match checked {
+        Ok(result) if Instant::now() < deadline => result,
+        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => anyhow::bail!("The update check timed out"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("The update check stopped unexpectedly")
+        }
+    }
+}
+
 pub(super) fn restart(cx: &mut gpui::App) {
     if !crate::linux_sprint::allows_updates() {
         super::restart_feedback::refused(

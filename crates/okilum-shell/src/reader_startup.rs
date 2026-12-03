@@ -777,6 +777,7 @@ impl Notice {
 pub(crate) struct Listing {
     /// Unsaved untitled drafts, newest first (#1528).
     pub(crate) drafts: Vec<super::reader_untitled::Listed>,
+    pub(crate) archived_drafts: Vec<super::reader_untitled::Listed>,
     /// When each vault was last opened (seconds since the epoch).
     pub(crate) last_opened: std::collections::HashMap<PathBuf, u64>,
     pub(crate) default_root: Option<PathBuf>,
@@ -788,6 +789,7 @@ impl Listing {
         let vaults = reader_history::ReadingHistory::known_vaults(directory).unwrap_or_default();
         Self {
             drafts: super::reader_untitled::list(directory),
+            archived_drafts: super::reader_untitled::archive::list_archived(directory),
             last_opened: vaults
                 .iter()
                 .filter_map(|vault| vault.last_opened.map(|at| (vault.root.clone(), at)))
@@ -846,6 +848,11 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
             let window = AnyWindowHandle::from(window);
             super::window_state::reveal(window, cx);
             cx.global_mut::<Startup>().entry = Some(window);
+            if super::reader_untitled::archive::changed(cx) {
+                if let Some(entry) = entry_entity(cx) {
+                    entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+                }
+            }
             #[cfg(target_os = "linux")]
             let _ = window.update(cx, |_, window, cx| {
                 super::reader_sync_conflicts::show_startup_notice(window, cx);
@@ -933,6 +940,7 @@ pub(crate) struct Entry {
     pub(crate) roots: Vec<PathBuf>,
     pub(crate) state: EntryState,
     pub(crate) view: super::reader_welcome::View,
+    draft_generation: u64,
 }
 impl Entry {
     fn new(
@@ -949,7 +957,12 @@ impl Entry {
                 entry.recheck(cx);
             }
         }));
-        let mut entry = Self { roots, state, view };
+        let mut entry = Self {
+            roots,
+            state,
+            view,
+            draft_generation: 0,
+        };
         entry.select_first_available(cx);
         let first_launch = entry.first_launch();
         entry.view.focus_initial(first_launch, window, cx);
@@ -960,7 +973,9 @@ impl Entry {
 
     /// Nothing to list: the first-launch screen (#3208).
     pub(crate) fn first_launch(&self) -> bool {
-        self.roots.is_empty() && self.state.listing.drafts.is_empty()
+        self.roots.is_empty()
+            && self.state.listing.drafts.is_empty()
+            && self.state.listing.archived_drafts.is_empty()
     }
 
     /// The vaults listed without Show all: the newest
@@ -1278,13 +1293,22 @@ impl Entry {
         let Some(directory) = self.state.directory.clone() else {
             return;
         };
-        let reading = cx
-            .background_executor()
-            .spawn(async move { super::reader_untitled::list(&directory) });
+        self.draft_generation = self.draft_generation.wrapping_add(1);
+        let generation = self.draft_generation;
+        let reading = cx.background_executor().spawn(async move {
+            (
+                super::reader_untitled::list(&directory),
+                super::reader_untitled::archive::list_archived(&directory),
+            )
+        });
         cx.spawn(async move |entry, cx| {
-            let drafts = reading.await;
+            let (drafts, archived) = reading.await;
             let _ = entry.update(cx, |entry, cx| {
+                if entry.draft_generation != generation {
+                    return;
+                }
                 entry.state.listing.drafts = drafts;
+                entry.state.listing.archived_drafts = archived;
                 let rows = entry.rows(cx).len();
                 entry.view.clamp_selection(rows);
                 cx.notify();

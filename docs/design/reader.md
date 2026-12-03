@@ -777,7 +777,7 @@ list of matches.
 
 ### Tree only (#1508, design session 2026-10-22)
 
-The left sidebar is the folder tree and nothing else. Recent and Pinned moved
+The folder tree remains the left sidebar's main view. Recent and Pinned moved
 to the title bar (Recent ▾, Pinned ▾, #1517); Projects, Inbox and Logs are app
 sections in the ⋯ menu (#1474). In a vault the Folders header stays, with its
 actions; clicking it folds the tree. Inside a project there is no Folders
@@ -793,6 +793,18 @@ Folders-only snapshots are ignored.
 
 The earlier variant A «Sections» (#369, #434) — Recent, Pinned and Inbox as
 collapsible sidebar sections above Folders — is superseded.
+
+### Open / Drafts (#3461)
+
+A collapsible section above the sidebar content shows the session's scratch
+drafts and notes edited in this window. Each row gives the first non-empty line,
+a modification age and a dot for unsaved work. Empty scratch drafts keep their
+assigned names. The collapse choice is stored per vault.
+
+Clicking a row opens its item. Closing a scratch draft offers Save to a new
+file, Discard to system Trash with Undo, or Cancel. Closing a saved vault note
+dismisses its row and keeps the document open. If the vault note still has
+pending edits, its close action offers Save or Cancel.
 
 ## Right panel (R3)
 
