@@ -66,10 +66,11 @@ except `sections` adds `markdown` and `tree` adds `nodes`):
 - `table`, `list`, `sections`, `log`: rendered through the Reader's Markdown
   surface; row entries open their source note, heading anchor, line, or task.
 - `cards`, `board`, `timeline`, `graph`: native GPUI blocks inside the view.
-- `tree`: when combined with `sidebar: true` in a single-block view, appears as
-  the **Areas** tab beside `Tree` and `Now` (with `Tree` remaining the default
-  tab and notes without a value grouped under `(none)`). Clicking a node opens
-  `node_view` with the node's path bindings.
+- `tree`: the Reader shows the first grouping level with counts. Click a
+  branch to expand or collapse it, or click a leaf to open its source. Missing
+  values are grouped under `(none)`. Expansion stays in memory for the view.
+  A single-block tree with `sidebar: true` also appears as the **Areas** tab,
+  where clicking a bound node opens `node_view` with the node's path bindings.
 - When `limit` cuts rows, the Reader displays `Showing N of M` in muted text
   under the section; when `budget` truncates rows, it displays
   `Output budget reached.`. No notice is shown when all matching rows are

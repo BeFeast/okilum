@@ -206,9 +206,6 @@ fn section(
     if let Some(time) = section.snapshot_clock() {
         writeln!(out, "> snapshot {time}\n").unwrap();
     }
-    if section.show == Show::Tree {
-        out.push_str("> Tree shown as table\n\n");
-    }
     if section.rows.is_empty() && section.groups.is_empty() && !section.truncated {
         out.push_str("No results.\n\n");
     }
@@ -220,6 +217,12 @@ fn section(
     if section.show == Show::Graph {
         if !section.rows.is_empty() {
             let index = blocks.push_graph(graph::Graph::build(section, projection, vault));
+            out.push_str(&blocks.fence(index));
+            out.push('\n');
+        }
+    } else if section.show == Show::Tree {
+        if let Some(nodes) = section.nodes.as_deref().filter(|nodes| !nodes.is_empty()) {
+            let index = blocks.push_tree(section, nodes, tasks);
             out.push_str(&blocks.fence(index));
             out.push('\n');
         }

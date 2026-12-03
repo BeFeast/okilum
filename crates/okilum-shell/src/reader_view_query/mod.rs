@@ -14,6 +14,7 @@ mod index;
 mod markdown;
 mod set;
 mod timeline;
+mod tree;
 
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
@@ -37,6 +38,7 @@ pub(super) struct Content {
     headings: Arc<[HeadingEntry]>,
     heading_labels: Arc<BTreeMap<String, String>>,
     actions: Arc<actions::Blocks>,
+    tree_expansion: tree::Expansion,
 }
 
 impl Content {
@@ -259,6 +261,7 @@ pub(super) fn render(
                                 headings: Arc::default(),
                                 heading_labels: Arc::default(),
                                 actions: Arc::new(actions::Blocks::new()),
+                                tree_expansion: tree::Expansion::default(),
                             });
                             content.headings = headings.into();
                             content.heading_labels = Arc::new(evaluated.labels);

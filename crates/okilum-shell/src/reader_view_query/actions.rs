@@ -5,7 +5,7 @@ use gpui_component::checkbox::Checkbox;
 use okilum_core::{
     records::{FieldSchema, Projection, Value as RecordValue},
     tasks::{Index as TasksIndex, Task as IndexedTask},
-    view::{Row, Section, Show},
+    view::{Row, Section, Show, TreeNode},
 };
 use serde_json::Value as Json;
 use std::ops::Range;
@@ -32,6 +32,15 @@ pub(super) struct OpenTarget {
 }
 
 impl OpenTarget {
+    pub(super) fn from_row(row: &Row, tasks: Option<&Arc<TasksIndex>>) -> Self {
+        Self {
+            path: row.path.clone(),
+            line: row.line,
+            anchor: row.anchor.clone(),
+            task: find_indexed_task(tasks, &row.path, row.line, None),
+        }
+    }
+
     pub(super) fn open(&self, this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
         if let Some(task) = &self.task {
             this.prepare_task_document(task, window, cx);
@@ -51,6 +60,7 @@ struct ActionBlock {
     rows: Vec<ActionRow>,
     groups: Vec<DisplayGroup>,
     graph: Option<graph::Graph>,
+    tree: Option<tree::Tree>,
 }
 
 pub(super) struct DisplayGroup {
@@ -126,12 +136,7 @@ impl Blocks {
     /// Register a plain Markdown row and return the link URL that opens it.
     pub(super) fn open_url(&mut self, row: &Row, tasks: Option<&Arc<TasksIndex>>) -> String {
         let index = self.opens.len();
-        self.opens.push(OpenTarget {
-            path: row.path.clone(),
-            line: row.line,
-            anchor: row.anchor.clone(),
-            task: find_indexed_task(tasks, &row.path, row.line, None),
-        });
+        self.opens.push(OpenTarget::from_row(row, tasks));
         format!("{OPEN_URL_PREFIX}{}/{index}", self.nonce)
     }
 
@@ -165,6 +170,7 @@ impl Blocks {
             rows,
             groups: Vec::new(),
             graph: None,
+            tree: None,
         });
         index
     }
@@ -177,8 +183,31 @@ impl Blocks {
             rows: Vec::new(),
             groups: Vec::new(),
             graph: Some(graph),
+            tree: None,
         });
         index
+    }
+
+    pub(super) fn push_tree(
+        &mut self,
+        section: &Section,
+        nodes: &[TreeNode],
+        tasks: Option<&Arc<TasksIndex>>,
+    ) -> usize {
+        let index = self.items.len();
+        self.items.push(ActionBlock {
+            show: Show::Tree,
+            cols: Vec::new(),
+            rows: Vec::new(),
+            groups: Vec::new(),
+            graph: None,
+            tree: Some(tree::Tree::new(section, nodes, tasks)),
+        });
+        index
+    }
+
+    pub(super) fn matches_nonce(&self, nonce: &str) -> bool {
+        self.nonce == nonce
     }
 
     pub(super) fn push_display(
@@ -426,23 +455,24 @@ pub(super) fn install(view: TextView, reader: WeakEntity<Reader>) -> TextView {
             let Some(entity) = reader.upgrade() else {
                 return div().into_any_element();
             };
-            let (blocks, root) = {
+            let (content, root) = {
                 let this = entity.read(cx);
-                let blocks = this
-                    .pane
-                    .query_navigation
-                    .active
-                    .borrow()
-                    .as_ref()
-                    .map(|content| content.actions.clone());
-                (blocks, this.vault_root.clone())
+                let content = this.pane.query_navigation.active.borrow().clone();
+                (content, this.vault_root.clone())
             };
-            let Some(blocks) = blocks.filter(|blocks| blocks.nonce == reference.nonce) else {
+            let Some(content) =
+                content.filter(|content| content.actions.matches_nonce(&reference.nonce))
+            else {
                 return div().child(reference.raw.clone()).into_any_element();
             };
-            let Some(block) = blocks.items.get(reference.index) else {
+            let Some(block) = content.actions.items.get(reference.index) else {
                 return div().into_any_element();
             };
+            if let Some(tree) = &block.tree {
+                return tree
+                    .render(&content.tree_expansion, &reference.nonce, &reader, cx)
+                    .into_any_element();
+            }
             render_block(block, &reference.nonce, reference.index, &reader, &root, cx)
         })
 }
