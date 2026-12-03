@@ -1,0 +1,31 @@
+# #3482: Obsidianite draws list bullets and numbers in its accent cyan
+# (`.cm-formatting-list` uses --text-accent, #0fb6d6 in dark).
+appearance: dark
+preferences: {theme: obsidianite}
+note: |
+  Plain words before the lists
+
+  - first bullet item
+  - second bullet item
+  - third bullet item
+
+  1. first numbered item
+  2. second numbered item
+  3. third numbered item
+
+  Closing line of plain text
+region: [300, 90, 800, 540]
+ready_text: Plain words
+steps:
+  - id: list-markers
+    text: Closing line
+    pixels:
+      # The marker column (bullets and numbers) at the fixed 1366x768 size.
+      # Accent cyan #0fb6d6: red low, green and blue high. Body text
+      # (#bebebe) is grey; its subpixel fringes (~#5582ac) stay below the
+      # green/blue bounds. The note has no heading (Obsidianite's H1 is the
+      # same cyan) and no links.
+      region: [366, 170, 26, 165]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 20
+      max: 4000
