@@ -70,8 +70,7 @@ steps:
     wait: 0.8
     text: Change draft type
   - id: change-back-to-markdown
-    type: markdown
-    keys_after_type: [Return]
+    click_word: Markdown
     wait: 3
     window_title: Okilum — Untitled
   - id: markdown-keeps-text-after-roundtrip
