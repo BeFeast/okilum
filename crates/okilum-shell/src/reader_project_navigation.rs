@@ -2,13 +2,13 @@
 //! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241).
 use super::*;
 use gpui_component::menu::PopupMenu;
-pub(super) use okilum_shell_project::reader_project_navigation::{
-    Gateways, Section, t3_gateways, t3_picker,
-};
 use okilum_shell_project::reader_project_navigation::{
-    Host, discover_projects, open_project_icon_dialog, open_project_menu, palette_projects,
-    pickers, record_recent_project, refresh_project_icon, refresh_project_statuses,
-    release_picker_focus, show_app_section, show_project_switcher, sync_projects_picker,
+    discover_projects, open_project_icon_dialog, open_project_menu, palette_projects, pickers,
+    record_recent_project, refresh_project_icon, refresh_project_statuses, release_picker_focus,
+    show_app_section, show_project_switcher, sync_projects_picker, Host,
+};
+pub(super) use okilum_shell_project::reader_project_navigation::{
+    t3_gateways, t3_picker, Gateways, Section,
 };
 use okilum_t3::projects::Project;
 
@@ -1199,11 +1199,9 @@ mod icon_save_tests {
             visual.debug_bounds("reader-error-toast").is_some(),
             "the refusal is a toast"
         );
-        assert!(
-            !std::fs::read_to_string(&manifest)
-                .unwrap()
-                .contains("icon:")
-        );
+        assert!(!std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("icon:"));
     }
 }
 
@@ -1398,8 +1396,8 @@ mod local_reader_without_t3_tests {
     use crate::quick_open::{PaletteItem, PaletteSection};
     use ::core::prelude::v1::test;
     use gpui::{TestAppContext, VisualTestContext};
-    use std::sync::Mutex;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     type GatewayResult<T> = std::result::Result<T, okilum_t3::GatewayError>;
@@ -1816,12 +1814,10 @@ mod local_reader_without_t3_tests {
             assert!(picker.model().connection_error().is_some());
             assert!(picker.model().groups().is_empty());
         });
-        assert!(
-            !temp
-                .path()
-                .join("blocked/state/t3-connections.json")
-                .exists()
-        );
+        assert!(!temp
+            .path()
+            .join("blocked/state/t3-connections.json")
+            .exists());
     }
 
     /// Projects configured, T3 unreachable: the Reader stays local and
@@ -1907,12 +1903,10 @@ mod local_reader_without_t3_tests {
         reader.read_with(visual, |r, cx| {
             let navigation = &r.project_navigation;
             let picker = navigation.picker.as_ref().unwrap().read(cx);
-            assert!(
-                picker
-                    .model()
-                    .connection_error()
-                    .is_some_and(|detail| detail.contains(UNREACHABLE))
-            );
+            assert!(picker
+                .model()
+                .connection_error()
+                .is_some_and(|detail| detail.contains(UNREACHABLE)));
             assert!(picker.model().groups().is_empty());
             assert!(navigation.active.is_none());
         });
@@ -1934,7 +1928,7 @@ mod local_reader_without_t3_tests {
     fn disabled_agents_block_explicit_entries_and_revoke_a_running_module_without_restart(
         cx: &mut TestAppContext,
     ) {
-        use reader_features::{Feature, set_enabled};
+        use reader_features::{set_enabled, Feature};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vault");
         let state = temp.path().join("state");
@@ -2175,11 +2169,9 @@ mod local_reader_without_t3_tests {
         assert!(super::libc_boundary::events()[before..].contains(&format!("connect {address}")));
         let before = super::libc_boundary::events().len();
         let _ = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 80));
-        assert!(
-            super::libc_boundary::events()[before..]
-                .iter()
-                .any(|event| event == "getaddrinfo localhost")
-        );
+        assert!(super::libc_boundary::events()[before..]
+            .iter()
+            .any(|event| event == "getaddrinfo localhost"));
         assert_eq!(super::libc_boundary::spawns(), 0);
         let _ = std::process::Command::new("true").status();
         assert!(super::libc_boundary::spawns() > 0, "a spawn is seen");
