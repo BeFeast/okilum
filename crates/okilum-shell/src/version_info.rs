@@ -215,7 +215,7 @@ fn windows_name(build: Option<&str>, release: Option<&str>) -> String {
 
 #[cfg(windows)]
 fn windows_value(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let value = wide(name);
@@ -377,12 +377,16 @@ enum Owner {
     Unknown,
 }
 
+/// One package-manager ownership query: program, arguments, owner constructor.
+#[cfg(target_os = "linux")]
+type OwnerQuery<'a> = (&'a str, Vec<&'a std::ffi::OsStr>, fn(String) -> Owner);
+
 #[cfg(target_os = "linux")]
 fn owner(exe: &std::path::Path, run: crate::updater::linux_repo::Runner) -> Owner {
     use crate::updater::linux_repo::Run;
     use std::ffi::OsStr;
     let exe = exe.as_os_str();
-    let queries: [(&str, Vec<&OsStr>, fn(String) -> Owner); 3] = [
+    let queries: [OwnerQuery; 3] = [
         ("pacman", vec![OsStr::new("-Qqo"), exe], Owner::Pacman),
         ("dpkg-query", vec![OsStr::new("-S"), exe], Owner::Deb),
         (
