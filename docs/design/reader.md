@@ -466,6 +466,7 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | `listMarker` | `color` | list bullets and numbers in the Reader and the painted bullets in Live Preview (#3482, vendor patch 0173); task boxes keep theirs. The marker is its own text element or painted shape, so the colour adds no font-run split |
 | `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
 | `codeLanguage` | `color`, `background`, `uppercase` | the fenced code block's language label in the Reader and in unfocused Live Preview code blocks as a rounded chip (#3486, no vendor patch). The plain label stays as an invisible spacer, so its layout box, the copy button and the code never move; the chip (in capitals with `uppercase`) is painted over it from its right edge. The Live Preview language picker keeps its look |
+| `taskBox` | `size`, `radius`, `border`, `borderWidth`, `checkedFill`, `checkedText` | Markdown task boxes in the Reader and Live Preview (#3485). The box is painted within the line height using the established marker centre. Checked paragraphs are coloured and struck through without changing the text geometry or Live Preview hit bounds |
 
 Gradients are GPUI's two-stop `linear_gradient` (angles in CSS degrees);
 colours interpolate in sRGB with alpha. The bold gradient needs no GPUI patch:

@@ -29,6 +29,8 @@ pub enum Style {
     Strong,
     Emphasis,
     Strike,
+    /// Text of a checked Markdown task paragraph, for paint-only decoration.
+    CheckedTask,
     Code,
     /// Literal block code remains Source, with code-font metrics.
     CodeBlock,
@@ -404,6 +406,12 @@ fn classify_parsed_reusing<'a>(
             });
         }
         if valid {
+            if let Some(range) = decorations::checked_task_paragraph(node, context) {
+                candidate.styles.push(StyleSpan {
+                    range,
+                    style: Style::CheckedTask,
+                });
+            }
             candidate.markers.sort_by_key(|r| r.start);
             range_count += 1 + candidate.markers.len();
             // Every descriptor has one Link style, so the existing style cap

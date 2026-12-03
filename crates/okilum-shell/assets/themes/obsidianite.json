@@ -214,6 +214,14 @@
         "color": "#087a91",
         "background": "#fbfafd",
         "uppercase": true
+      },
+      "taskBox": {
+        "size": 20,
+        "radius": 3,
+        "border": "#9e9e9e",
+        "borderWidth": 2,
+        "checkedFill": "#087a91",
+        "checkedText": "#087a91"
       }
     },
     "dark": {
@@ -282,6 +290,14 @@
         "color": "#0fb6d6",
         "background": "#100e17",
         "uppercase": true
+      },
+      "taskBox": {
+        "size": 20,
+        "radius": 3,
+        "border": "#9e9e9e",
+        "borderWidth": 2,
+        "checkedFill": "#0fb6d6",
+        "checkedText": "#0ed2f780"
       }
     }
   }

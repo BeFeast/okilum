@@ -1398,12 +1398,40 @@ def find_hr_ornament(props: dict, resolver: "Resolver", opaque) -> dict:
     return ornament
 
 
+# Match the trailing task class qualifiers; ancestor selectors are immaterial.
+CHECKED_TASK = r"(?:\.is-checked\.task-list-item|\.task-list-item\.is-checked)"
+TASK_BORDER = r"(\S+)\s+solid\s+(.+)"
+
+
+def task_box_rule(selector: str, props: dict, resolver: Resolver) -> dict:
+    """The square marker, its checked fill, or the checked paragraph colour."""
+    if re.search(CHECKED_TASK + r"::?before$", selector):
+        # Obsidianite's 10 px border fills the entire 20 px square.
+        border = re.fullmatch(TASK_BORDER, resolver.substitute(props.get("border", "")).strip())
+        return {"checkedFill": to_hex(resolver.color(border[2]))} if border else {}
+    if re.search(CHECKED_TASK + r"$", selector) and "color" in props:
+        return {"checkedText": to_hex(resolver.color(props["color"]))}
+    keys = {"width", "height", "border", "border-radius"}
+    if not selector.endswith(".task-list-item::before") or not keys <= props.keys():
+        return {}
+    border = re.fullmatch(TASK_BORDER, resolver.substitute(props["border"]).strip())
+    if not border:
+        return {}
+    side = css_px(resolver.substitute(props["width"]))
+    height = css_px(resolver.substitute(props["height"]))
+    if not (0 < side == height):
+        raise Unresolved("task box needs equal positive width and height")
+    return {"size": side, "radius": css_px(resolver.substitute(props["border-radius"])),
+            "border": to_hex(resolver.color(border[2])), "borderWidth": css_px(border[1])}
+
+
 def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                      tokens: dict) -> tuple[dict, dict, set, list[str]]:
     """Decoration slots, syntax palette, consumed (rule, prop) ids, notes."""
     resolver = Resolver(variables, mode)
     deco, syntax, used, notes = {}, {}, set(), []
     ornament = None
+    task_box = {}
 
     def applies(rule, selector):
         sm = selector_mode(selector)
@@ -1596,6 +1624,16 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                         used.add((idx, p))
                 except Unresolved as err:
                     notes.append(f"codeLanguage (L{rule.line}): {err}")
+            try:
+                task = task_box_rule(selector, props, resolver)
+                if task:
+                    task_box.update(task)
+                    if "size" in task:
+                        used.update((idx, p) for p in ("width", "height", "border", "border-radius"))
+                    else:
+                        used.add((idx, "border" if "checkedFill" in task else "color"))
+            except (Unresolved, ValueError) as err:
+                notes.append(f"taskBox (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():
@@ -1611,6 +1649,10 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
             deco["hr"]["ornament"] = ornament
         else:
             notes.append("hr: no `hr::after` ornament (content) in the theme; the rule has none")
+    if {"size", "checkedFill", "checkedText"} <= task_box.keys():
+        deco["taskBox"] = task_box
+    elif task_box:
+        notes.append("taskBox: requires the open box, checked fill and checked text rules")
     return deco, syntax, used, notes
 
 

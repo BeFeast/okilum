@@ -521,12 +521,23 @@ impl CachedProvider {
                 })
             })
             .collect();
-        let decorations = projection_decorations(colors, &styles, || {
-            heading_rules()
-                .into_iter()
-                .map(|at| line(at + 1) - 1)
-                .collect()
-        });
+        let decorations = projection_decorations(
+            colors,
+            &styles,
+            || {
+                heading_rules()
+                    .into_iter()
+                    .map(|at| line(at + 1) - 1)
+                    .collect()
+            },
+            || {
+                checked_task_ranges(retained.styles(), |source, bias| {
+                    projection
+                        .map_source(source)
+                        .map(|offset| math.as_ref().map_or(offset, |m| m.forward(offset, bias)))
+                })
+            },
+        );
         let mut line_indents = metadata.indents(&projection);
         for indent in &mut line_indents {
             indent.line = line(indent.line);
@@ -1248,6 +1259,25 @@ fn heading_rule_lines(
     lines
 }
 
+fn checked_task_ranges(
+    styles: &[source_classifier::StyleSpan],
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
+    gpui_base::text::merge_touching(
+        styles
+            .iter()
+            .filter(|style| style.style == Style::CheckedTask)
+            .filter_map(|style| {
+                let start = map(style.range.start, ConcealBias::Left)?;
+                let end = map(style.range.end, ConcealBias::Right)?;
+                (start < end).then_some(start..end)
+            }),
+    )
+    .into_iter()
+    .map(|range| ProjectedByte(range.start)..ProjectedByte(range.end))
+    .collect()
+}
+
 /// The theme decorations of one composition (#3154), read from its final
 /// styles so math and smart punctuation offsets already apply. None when the
 /// theme fills no slot: the editor then paints exactly as before.
@@ -1255,6 +1285,7 @@ fn projection_decorations(
     colors: Option<ProjectionColors>,
     styles: &[ProjectionStyle],
     heading_lines: impl FnOnce() -> Vec<usize>,
+    checked_tasks: impl FnOnce() -> Vec<Range<ProjectedByte>>,
 ) -> Option<ProjectionDecorations> {
     let colors = colors?;
     let slots = colors.decorations;
@@ -1274,6 +1305,22 @@ fn projection_decorations(
             .collect::<Vec<_>>()
     };
     let gradient = gpui_base::text::gradient_run_color();
+    let checked_tasks = if slots.task_box.is_some() {
+        checked_tasks()
+    } else {
+        Vec::new()
+    };
+    let mut bold = if slots.bold.is_some() {
+        spans(&|style| style.color == Some(gradient))
+    } else {
+        Vec::new()
+    };
+    bold.retain(|span| {
+        let first = checked_tasks.partition_point(|range| range.end.0 <= span.start.0);
+        checked_tasks
+            .get(first)
+            .is_none_or(|range| range.start.0 >= span.end.0)
+    });
     Some(ProjectionDecorations {
         slots,
         heading_rule_lines: if slots.heading_rule.is_some() {
@@ -1286,11 +1333,8 @@ fn projection_decorations(
         } else {
             Vec::new()
         },
-        bold: if slots.bold.is_some() {
-            spans(&|style| style.color == Some(gradient))
-        } else {
-            Vec::new()
-        },
+        bold,
+        checked_tasks,
     })
 }
 
@@ -1495,8 +1539,8 @@ fn projected_styles(
             Style::Code | Style::CodeBlock => 3,
             Style::Link | Style::WikiLink => 5,
             Style::Definition => 6,
-            // Drawn by the math overlay, which replaces this range.
-            Style::Math => continue,
+            // Math is replaced by an overlay. Checked text is decorated on shaped rows.
+            Style::Math | Style::CheckedTask => continue,
         };
         let start = projection.map_source(style.range.start)?;
         let end = projection.map_source(style.range.end)?;

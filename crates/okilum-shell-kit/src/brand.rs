@@ -616,7 +616,7 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
 /// The slot names a theme's `decorations.<mode>` may fill (#3154); the
 /// theme test rejects any other.
 #[cfg(test)]
-const DECORATION_SLOTS: [&str; 9] = [
+const DECORATION_SLOTS: [&str; 10] = [
     "headingRule",
     "hr",
     "blockquote",
@@ -626,6 +626,7 @@ const DECORATION_SLOTS: [&str; 9] = [
     "listMarker",
     "formattingMark",
     "codeLanguage",
+    "taskBox",
 ];
 
 /// Theme decoration slots from a theme file's `decorations.<mode>` (#3154).
@@ -635,7 +636,7 @@ const DECORATION_SLOTS: [&str; 9] = [
 fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextDecorations {
     use gpui_base::text::{
         BlockquoteDecoration, BlockquoteLeadMark, Gradient, GradientBar, HorizontalRule,
-        HrOrnament, LinkMarker, OrnamentGlyph, TextDecorations,
+        HrOrnament, LinkMarker, OrnamentGlyph, TaskBox, TextDecorations,
     };
     let Some(json) = json else {
         return TextDecorations::default();
@@ -706,6 +707,20 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
         // #3482: list bullets and numbers, e.g. Obsidianite's accent.
         list_marker: json.get("listMarker").and_then(|v| color(v, "color")),
         formatting_mark: json.get("formattingMark").and_then(|v| color(v, "color")),
+        task_box: json.get("taskBox").and_then(|v| {
+            let size = number(v, "size", 0.);
+            let radius = number(v, "radius", 0.);
+            let border_width = number(v, "borderWidth", 0.);
+            (size.is_finite() && size > 0. && radius >= 0. && border_width >= 0.).then_some(())?;
+            Some(TaskBox {
+                size: px(size),
+                radius: px(radius.min(size / 2.)),
+                border: color(v, "border")?,
+                border_width: px(border_width.min(size / 2.)),
+                checked_fill: color(v, "checkedFill")?,
+                checked_text: color(v, "checkedText")?,
+            })
+        }),
         // Filled from the Reader palette's `highlight`, not a theme slot.
         highlight: None,
     }
@@ -2119,6 +2134,7 @@ mod tests {
                     d.italic.is_some(),
                     d.list_marker.is_some(),
                     d.formatting_mark.is_some(),
+                    d.task_box.is_some(),
                     tokens(theme, dark).1.code_language.is_some(),
                 ]
                 .into_iter()
@@ -2144,14 +2160,23 @@ mod tests {
                     d.bold.is_some(),
                     d.italic.is_some(),
                     d.list_marker.is_some(),
-                    d.formatting_mark.is_some()
+                    d.formatting_mark.is_some(),
+                    d.task_box.is_some(),
                 ),
-                (true, true, true, true, true, true, true, true),
-                "Obsidianite fills all eight slots"
+                (true, true, true, true, true, true, true, true, true),
+                "Obsidianite fills all nine shared slots"
             );
             assert_eq!(d.formatting_mark.unwrap(), p.accent.opacity(115. / 255.));
-            // #3486: the code language badge is accent capitals on a chip,
-            // readable text (4.5:1) on the chip.
+            let task = d.task_box.expect("Obsidianite fills taskBox");
+            assert_eq!(task.size, px(20.));
+            assert_eq!(task.radius, px(3.));
+            assert_eq!(task.border_width, px(2.));
+            assert_eq!(task.border, parse_color("#9e9e9e"));
+            assert_eq!(task.checked_fill, p.accent);
+            if dark {
+                assert_eq!(task.checked_text, parse_color("#0ed2f780"));
+            }
+            // #3486: accent capitals and reading contrast on the chip.
             let badge = r.code_language.expect("Obsidianite fills codeLanguage");
             assert_eq!(badge.color, p.accent, "code language badge in the accent");
             assert!(badge.uppercase, "code language badge in capitals");
