@@ -1,0 +1,30 @@
+appearance: light
+build_version: 8180
+note: |
+  # Update timeout
+
+  The reader is ready.
+region: [300, 90, 800, 540]
+ready_text: The reader is ready
+stall_appimage_update: dns
+rig:
+  persistent_pointer: true
+preferences:
+  settings_section: about
+state_files:
+  - path: appimage-update-channel
+    text: beta
+steps:
+  - id: checking-in-about
+    keys: [comma]
+    mods: [ctrl]
+    region: [0, 20, 1366, 720]
+    text: Checking for
+  - id: retry-after-timeout
+    wait: 13
+    region: [0, 20, 1366, 720]
+    text: timed out
+  - id: retry-checks-again
+    click_word: Retry
+    region: [0, 20, 1366, 720]
+    text: Checking for
