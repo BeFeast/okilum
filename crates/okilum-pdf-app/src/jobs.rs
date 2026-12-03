@@ -170,6 +170,7 @@ mod tests {
                 tool: ToolId::ExtractImages,
                 source_path: None,
                 all_paths: vec![],
+                page_options: Default::default(),
                 password: None,
                 form: Default::default(),
                 write_images_to_folder: true,
@@ -198,9 +199,10 @@ mod tests {
     fn queued_job_reports_started_and_finished_and_supports_cancel() {
         let (queue, rx) = JobQueue::start();
         let id = queue.submit(ToolInput {
-            tool: ToolId::PageOps,
+            tool: ToolId::CreateFromImages,
             source_path: None,
             all_paths: vec![],
+            page_options: Default::default(),
             password: None,
             form: Default::default(),
             write_images_to_folder: false,
@@ -212,7 +214,7 @@ mod tests {
             finished,
             JobEvent::Finished {
                 id: got,
-                result: Err(ToolError::PendingCore { slice: "S3", issue: 3373 }),
+                result: Err(ToolError::PendingCore { slice: "S7", issue: 3377 }),
                 ..
             } if got == id
         ));
@@ -222,6 +224,7 @@ mod tests {
             tool: ToolId::ExtractImages,
             source_path: None,
             all_paths: vec![],
+            page_options: Default::default(),
             password: None,
             form: Default::default(),
             write_images_to_folder: true,

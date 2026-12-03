@@ -81,6 +81,7 @@ mod tests {
                 tool: ToolId::FillForms,
                 source_path: Some(source.to_path_buf()),
                 all_paths: vec![],
+                page_options: Default::default(),
                 password: None,
                 form,
                 write_images_to_folder: false,

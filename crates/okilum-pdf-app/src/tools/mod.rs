@@ -4,11 +4,15 @@
 
 pub mod forms;
 
+mod page_ops;
+
+use okilum_pdf::pages::PageOpError;
 use okilum_pdf::security::{save_unlocked_copy, UnlockError};
 use okilum_pdf::{
     ExtractError, ExtractedImages, ImageFolderSink, ImageSink, OpenError, OutputError,
     OutputTarget, PdfDocument, PublishedOutput, SecretString,
 };
+pub use page_ops::{PageMode, PageOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -77,12 +81,9 @@ impl ToolId {
 
     pub fn availability(self) -> ToolAvailability {
         match self {
-            Self::ExtractImages | Self::RemovePassword | Self::FillForms => ToolAvailability::Ready,
-            Self::PageOps => ToolAvailability::PendingCore {
-                slice: "S3",
-                issue: 3373,
-                summary: "Merge, split, rotate, reorder, delete, extract",
-            },
+            Self::ExtractImages | Self::RemovePassword | Self::FillForms | Self::PageOps => {
+                ToolAvailability::Ready
+            }
             Self::CreateFromImages => ToolAvailability::PendingCore {
                 slice: "S7",
                 issue: 3377,
@@ -138,8 +139,8 @@ pub enum ToolAvailability {
 pub struct ToolInput {
     pub tool: ToolId,
     pub source_path: Option<PathBuf>,
-    #[allow(dead_code)] // Used by S3 merge and S7 images→PDF.
     pub all_paths: Vec<PathBuf>,
+    pub page_options: PageOptions,
     pub password: Option<SecretString>,
     pub form: forms::FormRequest,
     pub write_images_to_folder: bool,
@@ -156,6 +157,17 @@ pub enum ToolOutcome {
         published: PublishedOutput,
         summary: String,
     },
+    PdfsWritten {
+        files: Vec<WrittenPdf>,
+        incomplete: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub struct WrittenPdf {
+    pub published: PublishedOutput,
+    pub summary: String,
+    pub dropped: Option<String>,
 }
 
 #[derive(Debug)]
@@ -168,6 +180,8 @@ pub enum ToolError {
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
     Output(OutputError),
+    PageOp(PageOpError),
+    PageSelection(&'static str),
     Io(String),
 }
 
@@ -217,6 +231,15 @@ impl std::fmt::Display for ToolError {
             }
             Self::Unlock(UnlockError::Output(error)) => write!(f, "{error}"),
             Self::Form(error) => write!(f, "{error}"),
+            Self::PageOp(PageOpError::Encrypted { source }) => {
+                write!(
+                    f,
+                    "File {} is encrypted. Run Unlock first and use the unlocked copy.",
+                    source + 1
+                )
+            }
+            Self::PageOp(error) => write!(f, "{error}."),
+            Self::PageSelection(message) => f.write_str(message),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -235,6 +258,7 @@ pub fn run_tool(
         return Err(ToolError::Cancelled);
     }
     match input.tool {
+        ToolId::PageOps => page_ops::run_pages(input, progress, cancel),
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
@@ -339,7 +363,7 @@ fn run_extract_images(
     })
 }
 
-fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
+pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
     let target = OutputTarget::tagged_next_to(source, tag).map_err(|e| e.to_string())?;
     let path = target.preview_path(source).map_err(|e| e.to_string())?;
     let name = path
@@ -524,6 +548,7 @@ mod tests {
         let input = || ToolInput {
             tool: ToolId::ExtractImages,
             source_path: Some(pdf.clone()),
+            page_options: PageOptions::default(),
             all_paths: vec![],
             password: None,
             form: Default::default(),
@@ -600,6 +625,7 @@ mod tests {
             ToolInput {
                 tool: ToolId::ExtractImages,
                 source_path: Some(pdf),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
@@ -631,6 +657,7 @@ mod tests {
             ToolInput {
                 tool: ToolId::ExtractImages,
                 source_path: Some(pdf.clone()),
+                page_options: PageOptions::default(),
                 all_paths: vec![pdf],
                 password: None,
                 form: Default::default(),
@@ -662,6 +689,7 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: None,
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
@@ -678,6 +706,7 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: Some(PathBuf::from("ignored.pdf")),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
@@ -704,6 +733,7 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: Some(pdf),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: Some(SecretString::from("user123")),
                 form: Default::default(),

@@ -302,6 +302,20 @@ exposed by expanding a CropBox, bookmarks and links to omitted pages, and
 create-only publication even when the requested filename matches an input.
 The write API has a compile-fail test for passing a replacement target.
 
+### Pages in the standalone app (S8b, #3505)
+
+Merge uses the open PDFs in sidebar order and saves beside the first one.
+The other modes use the active PDF. Extract and Delete accept lists such as
+`1-2, 4`. Split writes one PDF per comma-separated range or page. Rotate
+adds a clockwise turn of 90°, 180° or 270° and uses the selected thumbnail
+when the range is blank. Reorder takes every page number once in the desired
+order, for example `3, 1, 2`.
+
+Each verified output has an **Open output** button and lists any metadata
+or links that were dropped. Cancellation stops page processing or prevents
+the next file from being saved. If Split has already saved some files, the
+result keeps those files openable and reports how many were saved.
+
 ## In-place Replace for page operations (S3b, #3410)
 
 `okilum_pdf::replace` writes delete, reorder and rotate results over their
