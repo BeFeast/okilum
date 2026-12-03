@@ -1,0 +1,67 @@
+# #3474: a scratch draft of another type. A new Markdown draft gets typed
+# code, «Change type…» in its ⋯ menu turns it into JavaScript (the text stays
+# and is highlighted), and «New draft of type…» creates a JSON draft directly.
+# Save proposes the type's extension (unit test: the rig has no save dialog).
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+note: |
+  # Orchard Ledger
+
+  Golden pears are ready for harvest.
+region: [0, 0, 1366, 768]
+ready_text: Golden pears are ready for harvest
+rig:
+  persistent_pointer: true
+steps:
+  - id: new-markdown-draft
+    keys: [F7]
+    mods: [ctrl]
+    hover: [950, 300]
+    wait: 3
+    window_title: Okilum — Untitled
+  - id: type-code-into-draft
+    type: 'const lantern = 42;'
+    wait: 1.5
+    text: lantern
+    # Control: Markdown source is not coloured as code. 0.6 saturation skips
+    # subpixel antialiasing fringes on black text (247 pixels at 0.3, 4 here).
+    pixels:
+      region: [690, 90, 676, 330]
+      expression: 'max(max(r,g),b)-min(min(r,g),b) > 0.6 ? 1 : 0'
+      min: 0
+      max: 15
+  - id: menu-offers-change-type
+    click: [1336, 69]
+    hover: [900, 300]
+    wait: 0.8
+    text: Change type
+  - id: picker-opens
+    click_word: Change
+    wait: 0.8
+    text: Change draft type
+  - id: choose-javascript
+    type: javascript
+    keys_after_type: [Return]
+    wait: 3
+    window_title: Okilum — Untitled.js
+  - id: javascript-keeps-text-highlighted
+    wait: 1
+    text: lantern
+    pixels:
+      region: [690, 90, 676, 330]
+      expression: 'max(max(r,g),b)-min(min(r,g),b) > 0.6 ? 1 : 0'
+      min: 40
+      max: 100000
+  - id: new-draft-of-type-picker
+    keys: [n]
+    mods: [alt, shift]
+    wait: 0.8
+    text: New draft of type
+  - id: new-json-draft
+    type: json
+    keys_after_type: [Return]
+    wait: 3
+    # Code and data drafts open in the code view, titled by file name.
+    window_title: Okilum — Untitled.json

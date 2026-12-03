@@ -28,7 +28,7 @@ fn files(root: &Path) -> impl Iterator<Item = PathBuf> {
         .flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path().join(FILE))
+        .map(|entry| document(&entry.path()))
 }
 
 fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
@@ -48,6 +48,7 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
     if metadata.len() != 0 && now.saturating_sub(most_recent) < expiry {
         return Ok(false);
     }
+    let own = document_name(target.folder());
     let mut has_attachments = false;
     let mut directories = vec![target.folder().to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -61,7 +62,7 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
                 directories.push(entry.path());
             }
             if entry.path().parent() != Some(target.folder())
-                || ![FILE, META, RESTORED]
+                || ![own.as_str(), META, RESTORED]
                     .iter()
                     .any(|name| entry.file_name() == *name)
             {

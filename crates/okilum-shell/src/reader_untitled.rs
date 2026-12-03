@@ -12,11 +12,15 @@ use serde::{Deserialize, Serialize};
 
 pub(super) mod archive;
 pub(super) mod discard;
+pub(super) mod types;
 
 /// Below the session directory; never inside a vault or an index.
 const DIRECTORY: &str = "untitled";
-/// The one document of a draft folder.
+/// The one document of a Markdown draft folder, the default type. A draft
+/// of another type (#3474) is `Untitled.<extension>`; `document` finds it.
 pub(super) const FILE: &str = "Untitled.md";
+/// The name of every draft document, before its extension.
+pub(super) const STEM: &str = "Untitled";
 const META: &str = "draft.json";
 /// Written when Save put the text and attachments elsewhere: a manifest of
 /// exactly what was saved. It counts only while it still matches the folder.
@@ -103,10 +107,61 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
+/// Whether `name` is a draft document's name: `Untitled.md` or
+/// `Untitled.<extension>` of a type a draft can have.
+pub(super) fn is_document_name(name: &str) -> bool {
+    name.strip_prefix(STEM)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|extension| types::by_extension(extension).is_some())
+}
+
+/// The draft document's file name: `Untitled.md` when it exists (older
+/// drafts, and the default), else the first `Untitled.<extension>` of a known
+/// type, in the type list's order. A folder without one answers `Untitled.md`
+/// so callers fail on a missing file instead of picking an attachment.
+pub(super) fn document_name(folder: &Path) -> String {
+    let exists =
+        |name: &str| std::fs::symlink_metadata(folder.join(name)).is_ok_and(|meta| meta.is_file());
+    if exists(FILE) {
+        return FILE.into();
+    }
+    types::TYPES
+        .iter()
+        .map(|kind| kind.file_name())
+        .find(|name| exists(name))
+        .unwrap_or_else(|| FILE.into())
+}
+
+/// The draft's document file.
+pub(super) fn document(folder: &Path) -> PathBuf {
+    folder.join(document_name(folder))
+}
+
+/// The draft's type extension, from its document's name (`md` by default).
+pub(super) fn document_extension(folder: &Path) -> String {
+    extension_of(&document_name(folder))
+}
+
+fn extension_of(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "md".into())
+}
+
 /// Create an empty draft and return its file. The folder and its metadata are
 /// synced before the path is handed out, so a crash right after leaves a
 /// draft that Recent can list, never a dangling reference.
 pub(super) fn create(session: &Path, origin: Option<&Path>) -> anyhow::Result<PathBuf> {
+    create_typed(session, origin, &types::MARKDOWN)
+}
+
+/// `create` for a draft of `kind`: its document is `Untitled.<extension>`.
+pub(super) fn create_typed(
+    session: &Path,
+    origin: Option<&Path>,
+    kind: &types::DraftType,
+) -> anyhow::Result<PathBuf> {
     let parent = drafts_directory(session);
     std::fs::create_dir_all(&parent)?;
     collect(session, reader_sidebar::now());
@@ -121,13 +176,14 @@ pub(super) fn create(session: &Path, origin: Option<&Path>) -> anyhow::Result<Pa
         number: Some(number),
     };
     write_new(&directory.join(META), &serde_json::to_vec(&meta)?)?;
-    write_new(&directory.join(FILE), b"")?;
+    let file = directory.join(kind.file_name());
+    write_new(&file, b"")?;
     #[cfg(unix)]
     {
         std::fs::File::open(&directory)?.sync_all()?;
         std::fs::File::open(&parent)?.sync_all()?;
     }
-    Ok(directory.join(FILE))
+    Ok(file)
 }
 
 /// Reserve before creating the draft so a removed or trashed draft's number
@@ -174,7 +230,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 /// The draft's newest text, consulting recovery before the file.
 pub(super) fn content(session: &Path, folder: &Path) -> Content {
-    let file = folder.join(FILE);
+    let file = document(folder);
     match okilum_core::file_editor::FileEditor::unsaved_draft_text(
         &file,
         &recovery_directory(session),
@@ -192,6 +248,7 @@ pub(super) fn content(session: &Path, folder: &Path) -> Content {
 /// Every file of the draft folder except its own bookkeeping and hidden
 /// top-level temporaries: pasted images and files. `None` when the folder cannot be read completely.
 pub(super) fn attachments(folder: &Path) -> Option<Vec<Attachment>> {
+    let own = document_name(folder);
     let mut found = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
@@ -202,7 +259,7 @@ pub(super) fn attachments(folder: &Path) -> Option<Vec<Attachment>> {
             let kind = entry.file_type().ok()?;
             // Okilum's own bookkeeping and hidden temporaries at the top.
             if relative.as_os_str().is_empty()
-                && ([FILE, META, SAVED].iter().any(|own| name == *own)
+                && ([own.as_str(), META, SAVED].iter().any(|own| name == *own)
                     || name.to_string_lossy().starts_with('.'))
             {
                 continue;
@@ -229,7 +286,7 @@ pub(super) fn attachments(folder: &Path) -> Option<Vec<Attachment>> {
 /// Whether an editor in any window still holds the draft. Unknown counts as live.
 pub(super) fn live(session: &Path, folder: &Path) -> bool {
     okilum_core::file_editor::FileEditor::editor_active(
-        &folder.join(FILE),
+        &document(folder),
         &recovery_directory(session),
     )
     .unwrap_or(true)
@@ -265,7 +322,7 @@ fn collect(session: &Path, now: u64) {
         // Held through classification and removal: no editor can take the
         // draft in between. Busy or unknown keeps the folder.
         let Ok(Some(_claim)) = okilum_core::file_editor::FileEditor::claim_idle(
-            &folder.join(FILE),
+            &document(&folder),
             &recovery_directory(session),
         ) else {
             continue;
@@ -320,7 +377,18 @@ fn read_meta(folder: &Path) -> Option<Meta> {
 
 /// Stable name used before there is a first line. Older drafts keep their
 /// identity without rewriting their metadata.
+/// A draft of another type than Markdown shows its extension
+/// (`Untitled 2.js`), so the window title and lists tell the types apart.
 pub(super) fn default_label(folder: &Path) -> String {
+    let label = fallback_label(folder, read_meta(folder).and_then(|meta| meta.number));
+    match document_extension(folder).as_str() {
+        "md" => label,
+        extension => format!("{label}.{extension}"),
+    }
+}
+
+/// `default_label` without the type's extension: the stem Save proposes.
+fn default_stem(folder: &Path) -> String {
     fallback_label(folder, read_meta(folder).and_then(|meta| meta.number))
 }
 
@@ -364,13 +432,18 @@ pub(super) fn label_from_line(line: impl Iterator<Item = char>) -> Option<String
 
 /// A window can switch back to an empty draft as long as it still exists.
 pub(super) fn switchable(session: &Path, folder: &Path, cx: &App) -> bool {
-    let file = folder.join(FILE);
+    let file = document(folder);
     !discard::pending(&file, cx) && file.is_file() && !retired(session, folder)
 }
 
-/// A file name for Save: the label without characters no system accepts.
-fn suggested_name(text: &str, fallback: &str) -> String {
-    let stem: String = label(text)
+/// A file name for Save: the label without characters no system accepts,
+/// with the draft type's extension. Code and data drafts start with code, not
+/// a title, so they propose the draft's own name.
+fn suggested_name(text: &str, fallback: &str, extension: &str) -> String {
+    let titled = matches!(extension, "md" | "txt");
+    let stem: String = titled
+        .then(|| label(text))
+        .flatten()
         .unwrap_or_default()
         .trim_end_matches('…')
         .chars()
@@ -383,7 +456,10 @@ fn suggested_name(text: &str, fallback: &str) -> String {
         })
         .collect();
     let stem = stem.trim().trim_matches('.').trim();
-    format!("{}.md", if stem.is_empty() { fallback } else { stem })
+    format!(
+        "{}.{extension}",
+        if stem.is_empty() { fallback } else { stem }
+    )
 }
 
 /// Openable drafts, newest first, bounded. Omit drafts explicitly saved elsewhere.
@@ -396,7 +472,7 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
         .take(256)
         .filter_map(|entry| {
             let folder = entry.path();
-            let file = folder.join(FILE);
+            let file = document(&folder);
             let metadata = std::fs::symlink_metadata(&file).ok()?;
             let modified = metadata.modified().map(seconds).unwrap_or_default();
             let restored = std::fs::symlink_metadata(folder.join(archive::RESTORED))
@@ -670,12 +746,13 @@ fn record_links(
         .map_err(|error| Refused(format!("The draft folder could not be read: {error:#}")))?;
     let resolver = okilum_core::document_links::IndexedResolver::new(&vault);
     let carried: Vec<String> = found.iter().map(|a| vault_path(&a.relative)).collect();
-    destinations(text, &vault, FILE)
+    let own = document_name(draft);
+    destinations(text, &vault, &own)
         .iter()
         .map(
-            |destination| match lands(text, destination, &resolver, FILE) {
+            |destination| match lands(text, destination, &resolver, &own) {
                 // A link to the draft itself must reach the saved note.
-                Lands::One(path) if path == FILE => Ok(Some(note_name.to_owned())),
+                Lands::One(path) if path == own => Ok(Some(note_name.to_owned())),
                 Lands::One(path) if carried.contains(&path) => Ok(Some(format!("{prefix}/{path}"))),
                 Lands::One(path) => Err(Refused(format!(
                     "The link «{}» points to «{path}» in the draft, which Save does not carry.",
@@ -885,8 +962,13 @@ pub(super) fn save_draft(
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let recorded =
-            record_links(text, draft, prefix, &note_name, found).map_err(|r| (false, r))?;
+        // Only Markdown has links Okilum reads: other types are saved as typed.
+        let markdown = document_extension(draft) == "md";
+        let recorded = if markdown {
+            record_links(text, draft, prefix, &note_name, found).map_err(|r| (false, r))?
+        } else {
+            Vec::new()
+        };
         if let Some(folder) = &folder {
             for attachment in found {
                 let copied = (|| -> anyhow::Result<()> {
@@ -924,8 +1006,12 @@ pub(super) fn save_draft(
                 Refused(format!("The draft folder could not be read: {e:#}")),
             )
         })?;
-        let all = destinations(text, &vault, FILE);
-        let rewritten = rewrite_links(text, &all, &recorded);
+        let rewritten = if markdown {
+            let all = destinations(text, &vault, &document_name(draft));
+            rewrite_links(text, &all, &recorded)
+        } else {
+            text.to_owned()
+        };
         reader_deleted_note::save_new_copy(note, &rewritten)
             .map_err(|error| (false, Refused(format!("{error:#}"))))?;
         verify_links(note, folder.as_deref(), &rewritten, &recorded).map_err(|r| (true, r))?;
@@ -949,7 +1035,8 @@ pub(super) fn sync_draft_file(
     saved: &str,
     expected: &str,
 ) -> anyhow::Result<DraftFile> {
-    let file = folder.join(FILE);
+    let name = document_name(folder);
+    let file = folder.join(&name);
     let disk = std::fs::read_to_string(&file)?;
     if disk == saved {
         return Ok(DraftFile::Same);
@@ -957,7 +1044,7 @@ pub(super) fn sync_draft_file(
     if disk != expected {
         return Ok(DraftFile::ChangedElsewhere);
     }
-    let temporary = folder.join(format!(".{FILE}.{}", uuid::Uuid::new_v4()));
+    let temporary = folder.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
     write_new(&temporary, saved.as_bytes())?;
     if std::fs::read_to_string(&file)? != expected {
         let _ = std::fs::remove_file(&temporary);
@@ -1006,8 +1093,10 @@ pub(super) fn retire(
 
 impl Reader {
     /// The draft folder of the document on screen, if it is an untitled draft.
+    /// A code or data draft shows as a file preview, so this reads the
+    /// selected file, not only the note on screen (#3474).
     pub(super) fn current_draft(&self) -> Option<PathBuf> {
-        if !self.single_file || self.pane.current_rel != FILE {
+        if !self.single_file || !is_document_name(self.selected_file()) {
             return None;
         }
         draft_folder(self.session_directory.as_deref()?, &self.vault_root)
@@ -1035,6 +1124,16 @@ impl Reader {
     /// brings the file back); a vault window keeps its vault and the draft
     /// gets its own window.
     pub(super) fn new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_untitled_typed(&types::MARKDOWN, window, cx);
+    }
+
+    /// `new_untitled` for a draft of `kind` (#3474).
+    pub(super) fn new_untitled_typed(
+        &mut self,
+        kind: &'static types::DraftType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session_directory.clone() else {
             reader_toast::error(
                 "Draft storage is unavailable, so no untitled file was created.",
@@ -1045,9 +1144,9 @@ impl Reader {
         };
         let origin = self.draft_origin();
         let in_place = self.single_file;
-        let created = cx
-            .background_executor()
-            .spawn(async move { create(&session, origin.as_deref()).map(|file| (file, session)) });
+        let created = cx.background_executor().spawn(async move {
+            create_typed(&session, origin.as_deref(), kind).map(|file| (file, session))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let created = created.await;
             let _ = this.update_in_own_window(cx, |this, window, cx| match created {
@@ -1106,7 +1205,7 @@ impl Reader {
         if discard::pending(&file, cx) {
             return;
         }
-        if self.single_file && self.vault_root.join(&self.pane.current_rel) == file {
+        if self.single_file && self.vault_root.join(self.selected_file()) == file {
             return;
         }
         if self.single_file {
@@ -1199,7 +1298,7 @@ impl Reader {
             let Some(path) = picker.await else {
                 return;
             };
-            let path = markdown_destination(path);
+            let path = typed_destination(path, target.folder());
             let allowed = this.update_in_own_window(cx, |this, window, cx| {
                 if discard::pending(&target.file, cx)
                     || this.current_draft().as_deref() == Some(target.folder())
@@ -1277,13 +1376,13 @@ impl Reader {
         };
         let root = self.vault_root.clone();
         // Without an editor, the disk as Save found it is what this window knows.
-        let disk_before = std::fs::read_to_string(folder.join(FILE)).unwrap_or_default();
+        let disk_before = std::fs::read_to_string(document(&folder)).unwrap_or_default();
         let picker = prompt_draft_destination(&folder, &contents, cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = picker.await else {
                 return;
             };
-            let path = markdown_destination(path);
+            let path = typed_destination(path, &folder);
             let _ = this.update_in_own_window(cx, |this, window, cx| {
                 // The picker can outlive the draft on screen.
                 if this.vault_root != root
@@ -1425,14 +1524,15 @@ fn prompt_draft_destination(
             })
         })
         .unwrap_or_else(std::env::temp_dir);
-    let name = suggested_name(contents, &default_label(folder));
+    let name = suggested_name(contents, &default_stem(folder), &document_extension(folder));
     let picker = cx.prompt_for_new_path(&directory, Some(&name));
     async move { picker.await.ok()?.ok()? }
 }
 
-fn markdown_destination(mut path: PathBuf) -> PathBuf {
+/// A chosen path without an extension gets the draft type's own.
+fn typed_destination(mut path: PathBuf, folder: &Path) -> PathBuf {
     if path.extension().is_none() {
-        path.set_extension("md");
+        path.set_extension(document_extension(folder));
     }
     path
 }
@@ -2249,6 +2349,80 @@ I named it a.png yesterday, see `![[a.png]]`.\n\
         reader.read_with(visual, |r, _| assert!(r.single_file));
     }
 
+    /// #3474 end to end in a window: typed text survives Change type, the
+    /// window shows the draft under its new name without asking to save a
+    /// «deleted» note, and Save proposes and keeps the new extension.
+    #[gpui::test]
+    fn change_type_reopens_the_draft_and_saves_with_its_extension(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let docs = docs.canonicalize().unwrap();
+        std::fs::write(docs.join("Start.md"), "# Start\n").unwrap();
+        let session = temp.path().join("state");
+        let (reader, visual) = open_single(cx, &docs.join("Start.md"), &session);
+        reader.update_in(visual, |r, window, cx| r.new_untitled(window, cx));
+        settle(visual, &reader, "the draft is open for typing", |r, _| {
+            r.current_draft().is_some() && r.pane.editing.is_some()
+        });
+        visual.simulate_input("const lantern = 42;");
+        visual.run_until_parked();
+        let folder = reader.read_with(visual, |r, cx| {
+            // Positive control: the keystrokes reached the Markdown draft.
+            assert_eq!(r.pane.current_rel, FILE);
+            assert_eq!(r.source_text(cx).as_deref(), Some("const lantern = 42;"));
+            r.current_draft().unwrap()
+        });
+        let js = types::by_extension("js").unwrap();
+        reader.update_in(visual, |r, window, cx| r.change_draft_type(js, window, cx));
+        settle(
+            visual,
+            &reader,
+            "the draft shows under its new name",
+            // A code draft shows as a file preview with its own editor.
+            |r, cx| {
+                r.selected_file() == "Untitled.js"
+                    && r.source_text(cx)
+                        .is_some_and(|text| text.contains("lantern"))
+            },
+        );
+        assert!(
+            !visual.update(gpui_component::WindowExt::has_active_dialog),
+            "no «Save this note’s contents?» for the renamed draft"
+        );
+        reader.read_with(visual, |r, _| {
+            assert!(r.pane.deleted_note.is_none());
+            assert_eq!(r.current_draft().as_deref(), Some(folder.as_path()));
+        });
+        assert!(!folder.join(FILE).exists());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("Untitled.js")).unwrap(),
+            "const lantern = 42;"
+        );
+
+        reader.update_in(visual, |r, window, cx| r.save_draft_as(window, cx));
+        visual.run_until_parked();
+        assert!(visual.did_prompt_for_new_path(), "Save asks where");
+        // A name typed without an extension keeps the draft's type.
+        visual.simulate_new_path_selection(|_| Some(docs.join("lantern")));
+        settle(
+            visual,
+            &reader,
+            "the saved file replaces the draft",
+            |r, _| r.selected_file() == "lantern.js" && r.current_draft().is_none(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(docs.join("lantern.js")).unwrap(),
+            "const lantern = 42;",
+            "saved as typed, no link rewriting for code"
+        );
+    }
+
     /// Re-review P1-2: an edit to the draft made outside this window while
     /// the Save dialog is open is never overwritten. Both are kept: the saved
     /// file has this window's text, the draft keeps the other edit and stays
@@ -2437,14 +2611,14 @@ I named it a.png yesterday, see `![[a.png]]`.\n\
         assert_eq!(label("\n\n## Plan: Q4 \nrest").as_deref(), Some("Plan: Q4"));
         assert_eq!(label("   \n"), None);
         assert_eq!(
-            suggested_name("## Plan: Q4/5?\n", "Untitled 2"),
+            suggested_name("## Plan: Q4/5?\n", "Untitled 2", "md"),
             "Plan- Q4-5-.md"
         );
-        assert_eq!(suggested_name("", "Untitled 2"), "Untitled 2.md");
-        assert_eq!(suggested_name("...", "Untitled 2"), "Untitled 2.md");
+        assert_eq!(suggested_name("", "Untitled 2", "md"), "Untitled 2.md");
+        assert_eq!(suggested_name("...", "Untitled 2", "md"), "Untitled 2.md");
         let long = "x".repeat(100);
         assert_eq!(
-            suggested_name(&long, "Untitled 2"),
+            suggested_name(&long, "Untitled 2", "md"),
             format!("{}.md", "x".repeat(60))
         );
     }

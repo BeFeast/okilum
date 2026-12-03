@@ -558,7 +558,7 @@ impl Reader {
         };
         let single_file = self.single_file;
         let current_vault_root = self.vault_root.clone();
-        let current = (single_file && self.pane.current_rel == reader_untitled::FILE)
+        let current = (single_file && reader_untitled::is_document_name(self.selected_file()))
             .then(|| self.vault_root.clone());
         self.recent_switcher.external_generation =
             self.recent_switcher.external_generation.wrapping_add(1);
@@ -583,8 +583,7 @@ impl Reader {
             if let Some(root) =
                 current.filter(|root| reader_untitled::draft_folder(&session, root).is_some())
             {
-                let path = root
-                    .join(reader_untitled::FILE)
+                let path = reader_untitled::document(&root)
                     .to_string_lossy()
                     .into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
@@ -1058,7 +1057,7 @@ impl Reader {
     }
 
     pub(super) fn refresh_recent_draft_label(&mut self, cx: &App) {
-        if !self.single_file || self.pane.current_rel != reader_untitled::FILE {
+        if !self.single_file || !reader_untitled::is_document_name(&self.pane.current_rel) {
             return;
         }
         if let Some(document) = self

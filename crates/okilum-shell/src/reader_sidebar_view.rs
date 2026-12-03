@@ -616,7 +616,7 @@ impl Reader {
                 .pane
                 .draft_title
                 .as_ref()
-                .filter(|_| row.path == reader_untitled::FILE)
+                .filter(|_| reader_untitled::is_document_name(&row.path))
             {
                 row_item.label.clone_from(title);
             }

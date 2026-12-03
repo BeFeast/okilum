@@ -431,7 +431,7 @@ impl Reader {
         let pin_reader = cx.entity().downgrade();
         let draft_file = self
             .current_draft()
-            .map(|folder| folder.join(reader_untitled::FILE));
+            .map(|folder| reader_untitled::document(&folder));
         row.child(document_more_button(
             move |mut menu: gpui_component::menu::PopupMenu,
                   window: &mut Window,
@@ -568,6 +568,12 @@ impl Reader {
                 // Keeps this file in the pinned row; last before Trash (#2789).
                 if let Some(pin) = reader_pin_row::pin_menu_item(&pin_reader, &rel, cx) {
                     menu = menu.item(pin);
+                }
+                if draft_file.is_some() {
+                    menu = menu.separator().menu(
+                        reader_untitled::types::CHANGE_LABEL,
+                        Box::new(reader_untitled::types::ChangeDraftType),
+                    );
                 }
                 #[cfg(any(unix, windows))]
                 {

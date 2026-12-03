@@ -40,8 +40,12 @@ impl Target {
         let parent = canonical_session.join(directory);
         let folder = file.parent().context("Missing draft folder")?;
         let id = folder.file_name().context("Missing draft identifier")?;
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         ensure!(
-            file.file_name().is_some_and(|name| name == FILE)
+            is_document_name(name)
                 && (folder.parent() == Some(parent.as_path())
                     || folder.parent() == Some(session.join(directory).as_path()))
                 && id.to_str().is_some_and(|id| {
@@ -50,7 +54,13 @@ impl Target {
             "Choose a draft in this session’s untitled folder"
         );
         let contained = parent.join(id);
-        let file = contained.join(FILE);
+        // The one document the folder holds now: a name it no longer has
+        // (the type changed) is refused below as a missing file.
+        ensure!(
+            document_name(&contained) == name,
+            "The draft changed its type"
+        );
+        let file = contained.join(name);
         let meta_file = contained.join(META);
         ensure!(
             real_directory(&parent)?
@@ -389,10 +399,10 @@ impl Reader {
     }
 
     fn is_open_draft(&self, file: &Path) -> bool {
-        !self.pane.current_rel.is_empty() && self.vault_root.join(&self.pane.current_rel) == file
+        !self.selected_file().is_empty() && self.vault_root.join(self.selected_file()) == file
     }
 
-    fn release_draft_editor(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
+    pub(super) fn release_draft_editor(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
         if self
             .loading
             .as_ref()
