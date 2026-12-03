@@ -113,6 +113,7 @@ the last distinct colour (`toAt` keeps where the last colour starts).
 | `boldGradient` `{angle, from, to}` | `background-clip: text` with a gradient on `strong` / `.cm-strong`; both ends kept at reading contrast |
 | `italic` `{color}` | `color` on `em` / `.cm-em` (not `.cm-formatting-*`, `:hover`, `::selection`); kept at reading contrast (#3151) |
 | `listMarker` `{color}` | `color` on `.cm-formatting-list` (not `:hover`, `::selection`); kept at 3:1 on the canvas (#3482) |
+| `formattingMark` `{color}` | `color` and `opacity` on `.cm-formatting-header`, stored as one colour with alpha. With this slot set, Live Preview ordered markers use `listMarker.color` if present (#3484) |
 | `syntax` (comment, string, number, keyword, function, variable, type, builtin → function, operator, property, tag, attribute) | `color` on `.cm-*` (CodeMirror) and `.token.*` (Prism) classes |
 
 ## Report

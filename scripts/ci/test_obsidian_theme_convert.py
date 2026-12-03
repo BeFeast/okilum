@@ -86,6 +86,7 @@ strong {
 em { color: #bb9af7 !important; font-family: OperatorMonoSSmLig-Book, Rubik !important; }
 .cm-em.cm-formatting-em { font-size: 0.6rem; }
 .cm-formatting-list { color: var(--text-accent); }
+.cm-formatting.cm-formatting-header.cm-header { color: var(--text-accent); opacity: 0.45; }
 .theme-dark .cm-s-obsidian span.cm-keyword { color: #66d9ef; }
 .token.string { color: #50fa7b; }
 @keyframes bounce { from { transform: scale(1); } to { transform: scale(1.2); } }
@@ -242,6 +243,10 @@ class Conversion(unittest.TestCase):
         # #3482: list markers in the accent; the light one stays visible (3:1).
         self.assertEqual(deco["listMarker"], {"color": dark["accent"]})
         self.assertGreaterEqual(ratio(light["decorations"]["listMarker"]["color"], light["canvas"]), 3.0)
+        # #3484: the header's authored opacity survives the light-mode derivation.
+        self.assertEqual(deco["formattingMark"], {"color": "#0fb6d673"})
+        self.assertEqual(light["decorations"]["formattingMark"],
+                         {"color": light["accent"] + "73"})
         light_bold = light["decorations"]["boldGradient"]
         for end in ("from", "to"):
             self.assertGreaterEqual(ratio(light_bold[end], light["canvas"]), 4.5)

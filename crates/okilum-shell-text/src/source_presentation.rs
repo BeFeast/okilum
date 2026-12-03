@@ -560,7 +560,7 @@ impl CachedProvider {
             source: source.clone(),
             // Retained with the styles, so a revision not yet classified keeps
             // its quote bars, bullets and task boxes (#1295).
-            markers: projection_markers(retained.decorations()),
+            markers: projection_markers(retained.decorations(), colors),
             reveal: reveal_snapshot,
             styles,
             line_scales,
@@ -827,32 +827,33 @@ impl MathOverlay {
 
 fn projection_markers(
     decorations: &[source_classifier::decorations::Marker],
+    colors: Option<ProjectionColors>,
 ) -> Vec<ProjectionMarker> {
+    use source_classifier::decorations::Kind;
+    let slots = colors.map(|colors| colors.decorations).unwrap_or_default();
     decorations
         .iter()
         .filter(|m| !is_block(&m.kind))
-        .map(|m| ProjectionMarker {
-            range: SourceByte(m.range.start)..SourceByte(m.range.end),
-            scope: SourceByte(m.scope.start)..SourceByte(m.scope.end),
-            kind: match m.kind {
-                source_classifier::decorations::Kind::Unordered { depth } => {
-                    MarkerKind::Bullet { depth }
-                }
-                source_classifier::decorations::Kind::Quote { depth } => {
-                    MarkerKind::Quote { depth }
-                }
-                source_classifier::decorations::Kind::ThematicBreak => MarkerKind::Rule,
-                source_classifier::decorations::Kind::CodeBlock { .. } => MarkerKind::CodeBlock,
-                source_classifier::decorations::Kind::Task { checked } => {
-                    MarkerKind::Task { checked }
-                }
-                source_classifier::decorations::Kind::Table
-                | source_classifier::decorations::Kind::Image
-                | source_classifier::decorations::Kind::Callout
-                | source_classifier::decorations::Kind::Math => {
-                    unreachable!("filtered")
-                }
-            },
+        .filter_map(|m| {
+            let kind = match m.kind {
+                Kind::Unordered { depth } => MarkerKind::Bullet { depth },
+                Kind::Quote { depth } => MarkerKind::Quote { depth },
+                Kind::ThematicBreak => MarkerKind::Rule,
+                Kind::CodeBlock { .. } => MarkerKind::CodeBlock,
+                Kind::Task { checked } => MarkerKind::Task { checked },
+                Kind::HeadingMark => MarkerKind::FormattingMark {
+                    color: slots.formatting_mark?,
+                },
+                Kind::OrderedMark => MarkerKind::FormattingMark {
+                    color: slots.list_marker.unwrap_or(slots.formatting_mark?),
+                },
+                Kind::Table | Kind::Image | Kind::Callout | Kind::Math => unreachable!("filtered"),
+            };
+            Some(ProjectionMarker {
+                range: SourceByte(m.range.start)..SourceByte(m.range.end),
+                scope: SourceByte(m.scope.start)..SourceByte(m.scope.end),
+                kind,
+            })
         })
         .collect()
 }

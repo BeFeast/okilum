@@ -1563,6 +1563,21 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     used.add((idx, "color"))
                 except Unresolved as err:
                     notes.append(f"listMarker (L{rule.line}): {err}")
+            # Live Preview heading hashes carry their source opacity (#3484).
+            if (_selector_has(selector, r"\.cm-formatting-header(?![\w-])")
+                    and "color" in props and not re.search(r"::?selection|:hover", selector)):
+                try:
+                    color = resolver.color(props["color"])
+                    opacity = resolver.substitute(props.get("opacity", "1")).strip()
+                    alpha = float(opacity.removesuffix("%"))
+                    if opacity.endswith("%"):
+                        alpha /= 100
+                    if not math.isfinite(alpha):
+                        raise Unresolved(f"invalid opacity {opacity!r}")
+                    deco["formattingMark"] = {"color": to_hex((*color[:3], color[3] * _clamp(alpha)))}
+                    used.update(((idx, "color"), (idx, "opacity")))
+                except (Unresolved, ValueError) as err:
+                    notes.append(f"formattingMark (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():

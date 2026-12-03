@@ -601,7 +601,7 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
 /// The slot names a theme's `decorations.<mode>` may fill (#3154); the
 /// theme test rejects any other.
 #[cfg(test)]
-const DECORATION_SLOTS: [&str; 7] = [
+const DECORATION_SLOTS: [&str; 8] = [
     "headingRule",
     "hr",
     "blockquote",
@@ -609,6 +609,7 @@ const DECORATION_SLOTS: [&str; 7] = [
     "bold",
     "italic",
     "listMarker",
+    "formattingMark",
 ];
 
 /// Theme decoration slots from a theme file's `decorations.<mode>` (#3154).
@@ -688,6 +689,7 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
         italic: json.get("italic").and_then(|v| color(v, "color")),
         // #3482: list bullets and numbers, e.g. Obsidianite's accent.
         list_marker: json.get("listMarker").and_then(|v| color(v, "color")),
+        formatting_mark: json.get("formattingMark").and_then(|v| color(v, "color")),
         // Filled from the Reader palette's `highlight`, not a theme slot.
         highlight: None,
     }
@@ -2052,7 +2054,7 @@ mod tests {
     }
 
     #[test]
-    fn issue3154_decoration_slots_parse_strictly_and_obsidianite_fills_all_seven() {
+    fn issue3154_decoration_slots_parse_strictly_and_obsidianite_fills_all_eight() {
         let obsidianite = ThemeId::from_key("obsidianite").expect("built-in theme");
         for theme in ThemeId::ALL {
             let file: Option<serde_json::Value> = theme
@@ -2084,6 +2086,7 @@ mod tests {
                     d.bold.is_some(),
                     d.italic.is_some(),
                     d.list_marker.is_some(),
+                    d.formatting_mark.is_some(),
                 ]
                 .into_iter()
                 .filter(|filled| *filled)
@@ -2106,11 +2109,13 @@ mod tests {
                     d.link_marker.is_some(),
                     d.bold.is_some(),
                     d.italic.is_some(),
-                    d.list_marker.is_some()
+                    d.list_marker.is_some(),
+                    d.formatting_mark.is_some()
                 ),
-                (true, true, true, true, true, true, true),
-                "Obsidianite fills all seven slots"
+                (true, true, true, true, true, true, true, true),
+                "Obsidianite fills all eight slots"
             );
+            assert_eq!(d.formatting_mark.unwrap(), p.accent.opacity(115. / 255.));
             // #3483: blockquote lead mark is Obsidianite's `!!` in accent (3:1 non-text).
             let lead = d
                 .blockquote

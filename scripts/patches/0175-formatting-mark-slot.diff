@@ -1,0 +1,159 @@
+diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
+index 8f9a357e..9e6d480f 100644
+--- a/crates/base/src/input/base/marker_paint.rs
++++ b/crates/base/src/input/base/marker_paint.rs
+@@ -15,6 +15,9 @@ use unicode_segmentation::UnicodeSegmentation;
+ pub(super) struct RowPaint {
+     foreground: Foreground,
+     shapes: Vec<Shape>,
++    formatting_glyphs: Vec<(gpui::FontId, gpui::ShapedGlyph, Hsla)>,
++    font_size: Pixels,
++    baseline: Pixels,
+ }
+ /// The row's own glyphs minus its replaced markers.
+ enum Foreground {
+@@ -148,7 +151,8 @@ pub(super) fn prepare(
+         {
+             return vec![];
+         }
+-        if pin.marker_scope_is_raw(stamp, current, &marker.scope, safety) {
++        let formatting = matches!(marker.kind, MarkerKind::FormattingMark { .. });
++        if !formatting && pin.marker_scope_is_raw(stamp, current, &marker.scope, safety) {
+             continue;
+         }
+         let Some(start) = pin
+@@ -164,6 +168,10 @@ pub(super) fn prepare(
+             return vec![];
+         };
+         if end.0.checked_sub(start.0) != Some(marker.range.end.0 - marker.range.start.0) {
++            // A concealed hash has no glyph to recolour.
++            if formatting {
++                continue;
++            }
+             return vec![];
+         }
+         if pin
+@@ -202,6 +210,7 @@ pub(super) fn prepare(
+                     let mut ranges = Vec::new();
+                     let mut spans = Vec::new();
+                     let mut shapes = Vec::new();
++                    let mut formatting_glyphs = Vec::new();
+                     for (range, kind, source) in &markers {
+                         if range.end <= start || range.start >= offset {
+                             continue;
+@@ -219,8 +228,18 @@ pub(super) fn prepare(
+                         if width <= px(0.) {
+                             return None;
+                         }
+-                        ranges.push(local);
+                         spans.push(span);
++                        if let MarkerKind::FormattingMark { color } = kind {
++                            for run in &row.runs {
++                                formatting_glyphs.extend(
++                                    run.glyphs.iter().filter(|g| local.contains(&g.index))
++                                        .map(|g| (run.font_id, *g, *color)),
++                                );
++                            }
++                            ranges.push(local);
++                            continue;
++                        }
++                        ranges.push(local);
+                         shapes.push(Shape {
+                             x,
+                             width,
+@@ -247,7 +266,7 @@ pub(super) fn prepare(
+                             }
+                         }
+                     }
+-                    if shapes.is_empty() {
++                    if shapes.is_empty() && formatting_glyphs.is_empty() {
+                         return None;
+                     }
+                     let foreground = match geometry {
+@@ -263,7 +282,13 @@ pub(super) fn prepare(
+                         }
+                         None => Foreground::Pieces(foreground_pieces(row, &ranges)?),
+                     };
+-                    Some(RowPaint { foreground, shapes })
++                    Some(RowPaint {
++                        foreground,
++                        shapes,
++                        formatting_glyphs,
++                        font_size: row.font_size,
++                        baseline: (row.ascent - row.descent) / 2.,
++                    })
+                 })
+                 .collect()
+         })
+@@ -438,6 +463,10 @@ impl RowPaint {
+                 }
+             }
+         }
++        for &(font, glyph, color) in &self.formatting_glyphs {
++            let position = origin + glyph.position + point(px(0.), height / 2. + self.baseline);
++            let _ = window.paint_glyph(position, font, glyph.id, self.font_size, color);
++        }
+         for shape in &self.shapes {
+             let bounds = Bounds::new(origin + point(shape.x, px(0.)), size(shape.width, height));
+             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+@@ -525,7 +554,7 @@ impl RowPaint {
+                             }
+                         }
+                     }
+-                    MarkerKind::Rule | MarkerKind::CodeBlock => {}
++                    MarkerKind::Rule | MarkerKind::CodeBlock | MarkerKind::FormattingMark { .. } => {}
+                 }
+             });
+             if matches!(shape.kind, MarkerKind::Rule) {
+@@ -717,6 +746,9 @@ mod tests {
+     fn task_accessibility_exposes_role_and_both_checked_states() {
+         let row = RowPaint {
+             foreground: Foreground::Pieces(vec![]),
++            formatting_glyphs: vec![],
++            font_size: px(0.),
++            baseline: px(0.),
+             shapes: vec![
+                 Shape { x: px(0.), width: px(12.), kind: MarkerKind::Task { checked: false }, source: 0..5 },
+                 Shape { x: px(20.), width: px(12.), kind: MarkerKind::Task { checked: true }, source: 10..13 },
+@@ -734,7 +766,13 @@ mod tests {
+             assert_eq!(node.toggled(), Some(checked));
+             assert_eq!(node.label(), Some("Task"));
+         }
+-        let empty = RowPaint { foreground: Foreground::Pieces(vec![]), shapes: vec![] };
++        let empty = RowPaint {
++            foreground: Foreground::Pieces(vec![]),
++            shapes: vec![],
++            formatting_glyphs: vec![],
++            font_size: px(0.),
++            baseline: px(0.),
++        };
+         assert_eq!(empty.task_accessibility_nodes().count(), 0);
+     }
+
+diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
+index bd0af86c..2cc8ad2d 100644
+--- a/crates/base/src/input/projection.rs
++++ b/crates/base/src/input/projection.rs
+@@ -132,6 +132,8 @@ pub enum MarkerKind {
+     Quote { depth: usize },
+     Rule,
+     CodeBlock,
++    /// A visible syntax mark whose existing glyphs take a theme colour.
++    FormattingMark { color: gpui::Hsla },
+     /// A task checkbox painted over its `- [ ]` / `- [x]` marker. A plain
+     /// click on it is a [`MarkerClick`], not a caret move (S5, #1034).
+     Task { checked: bool },
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index c2ac4256..ecb9df7a 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -396,6 +396,9 @@ pub struct TextDecorations {
+     /// `.cm-formatting-list`). Markers are their own text or painted shapes,
+     /// so the colour adds no font-run split and no reshaping.
+     pub list_marker: Option<Hsla>,
++    /// Revealed heading hashes and ordered numbers in Live Preview.
++    /// Ordered numbers prefer the list marker colour when it is set.
++    pub formatting_mark: Option<Hsla>,
+     /// The background of highlighted (`<mark>`, `==x==`) text whose source
+     /// names no colour of its own.
+     pub highlight: Option<Hsla>,

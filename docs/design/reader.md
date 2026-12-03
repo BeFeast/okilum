@@ -464,6 +464,7 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | `bold` | `from`, `to` | bold text coloured letter by letter along the span |
 | `italic` | `color` | plain italic text in one colour (#3151, vendor patch 0161); bold italic, italic code and italic links keep theirs. An italic span is its own font run, so the colour adds no font-run split |
 | `listMarker` | `color` | list bullets and numbers in the Reader and the painted bullets in Live Preview (#3482, vendor patch 0173); task boxes keep theirs. The marker is its own text element or painted shape, so the colour adds no font-run split |
+| `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
 
 Gradients are GPUI's two-stop `linear_gradient` (angles in CSS degrees);
 colours interpolate in sRGB with alpha. The bold gradient needs no GPUI patch:

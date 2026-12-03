@@ -206,6 +206,9 @@
       },
       "listMarker": {
         "color": "#087a91"
+      },
+      "formattingMark": {
+        "color": "#087a9173"
       }
     },
     "dark": {
@@ -266,6 +269,9 @@
       },
       "listMarker": {
         "color": "#0fb6d6"
+      },
+      "formattingMark": {
+        "color": "#0fb6d673"
       }
     }
   }

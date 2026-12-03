@@ -50,7 +50,7 @@ impl PreparedProvider {
         let decorations =
             projection_decorations(colors, &styles, || heading_rule_lines(&view, view.styles()));
         let line_indents = container_line_indents(view.display());
-        let markers = projection_markers(view.decorations());
+        let markers = projection_markers(view.decorations(), colors);
         let tables = view
             .decorations()
             .iter()

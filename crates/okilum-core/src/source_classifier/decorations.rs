@@ -9,6 +9,8 @@ pub enum Kind {
     Unordered {
         depth: usize,
     },
+    HeadingMark,
+    OrderedMark,
     Quote {
         depth: usize,
     },
@@ -52,6 +54,16 @@ pub struct Marker {
 
 pub(super) fn extract<'a>(root: &'a AstNode<'a>, context: &Context<'_>) -> Option<Vec<Marker>> {
     let mut markers = Vec::new();
+    let mut formatting = Vec::new();
+    let mut add_formatting = |range: Range<usize>, kind| {
+        if !range.is_empty() && context.boundary(range.start) && context.boundary(range.end) {
+            formatting.push(Marker {
+                scope: range.clone(),
+                range,
+                kind,
+            });
+        }
+    };
     for node in root.descendants() {
         let value = &node.data.borrow().value;
         match value {
@@ -86,11 +98,35 @@ pub(super) fn extract<'a>(root: &'a AstNode<'a>, context: &Context<'_>) -> Optio
                     kind: Kind::Unordered { depth },
                 });
             }
-            NodeValue::TaskItem(symbol) => {
+            NodeValue::Item(_) | NodeValue::TaskItem(_) => {
+                if let Some(range) = context.range(node) {
+                    let raw = &context.source[range.clone()];
+                    if let Some(end) = ordered_mark_len(raw) {
+                        add_formatting(range.start..range.start + end, Kind::OrderedMark);
+                    }
+                }
                 // An unexpected shape leaves this task raw; it does not cost the
                 // note its other decorations.
-                if let Some(marker) = task_marker(node, context, symbol.is_some()) {
-                    markers.push(marker);
+                markers.extend(match value {
+                    NodeValue::TaskItem(symbol) => task_marker(node, context, symbol.is_some()),
+                    _ => None,
+                });
+            }
+            NodeValue::Heading(heading) if !heading.setext => {
+                if let Some(range) = context.range(node) {
+                    let raw = &context.source[range.clone()];
+                    let start_len = raw.bytes().take_while(|&b| b == b'#').count();
+                    if start_len == usize::from(heading.level) {
+                        add_formatting(range.start..range.start + start_len, Kind::HeadingMark);
+                    }
+                    if heading.closed {
+                        let trimmed = raw.trim_end_matches([' ', '\t']);
+                        let end = range.start + trimmed.len();
+                        let end_len = trimmed.bytes().rev().take_while(|&b| b == b'#').count();
+                        if end - end_len >= range.start + start_len {
+                            add_formatting(end - end_len..end, Kind::HeadingMark);
+                        }
+                    }
                 }
             }
             NodeValue::BlockQuote => {
@@ -286,7 +322,26 @@ pub(super) fn extract<'a>(root: &'a AstNode<'a>, context: &Context<'_>) -> Optio
     {
         return None;
     }
+    // Optional formatting colours never invalidate the structural markers.
+    // In particular, a rendered code block or callout owns its whole range.
+    formatting.retain(|mark| {
+        let at = markers.partition_point(|m| m.range.end <= mark.range.start);
+        markers
+            .get(at)
+            .is_none_or(|m| m.range.start >= mark.range.end)
+    });
+    markers.extend(formatting);
+    markers.sort_by_key(|marker| marker.range.start);
     Some(markers)
+}
+
+fn ordered_mark_len(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    ((1..=9).contains(&digits)
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
+        && bytes.get(digits + 1).is_none_or(u8::is_ascii_whitespace))
+    .then_some(digits + 1)
 }
 
 /// One `>` marker per quote line. The first line's AST column fixes where this
@@ -459,10 +514,9 @@ fn task_marker<'a>(node: &'a AstNode<'a>, context: &Context<'_>, checked: bool) 
     let scope = context.range(node)?;
     let raw = context.source.get(scope.clone())?;
     let bytes = raw.as_bytes();
-    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     let (lead, ordered) = match bytes.first() {
         Some(b'-' | b'+' | b'*') => (1, false),
-        Some(b'0'..=b'9') if matches!(bytes.get(digits), Some(b'.' | b')')) => (digits + 1, true),
+        Some(b'0'..=b'9') => (ordered_mark_len(raw)?, true),
         _ => return None,
     };
     let gap = bytes[lead..]
@@ -539,12 +593,28 @@ mod tests {
                 Kind::Unordered { depth: 3 },
                 Kind::Quote { depth: 1 },
                 Kind::Quote { depth: 1 },
+                Kind::OrderedMark,
                 Kind::Task { checked: false },
             ]
         );
         for marker in markers {
             assert!(source.source().get(marker.range.clone()).is_some());
         }
+    }
+
+    #[test]
+    fn formatting_marks_follow_ast_headings_and_ordered_items() {
+        let text = "## Heading ##\n\n> 42. Ordered\n\n1) [ ] Task\n\nText\n---\n\n```md\n# Literal\n1. Literal\n```\n";
+        let source = snapshot(text, 1);
+        let classified = classify(&source);
+        let marks: Vec<_> = classified
+            .decorations_for(&source)
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m.kind, Kind::HeadingMark | Kind::OrderedMark))
+            .map(|m| &text[m.range.clone()])
+            .collect();
+        assert_eq!(marks, ["##", "##", "42.", "1)"]);
     }
 
     #[test]
