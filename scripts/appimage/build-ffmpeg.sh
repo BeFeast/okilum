@@ -37,7 +37,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 if [[ -n ${2:-} ]]; then
     cp -- "$2" "$scratch/$archive"
 else
-    curl --fail --silent --show-error --location --max-time 120 "$url" -o "$scratch/$archive"
+    curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 120 "$url" -o "$scratch/$archive"
 fi
 cd "$scratch"
 printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
