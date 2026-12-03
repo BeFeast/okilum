@@ -147,7 +147,6 @@ impl Drop for JobQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::OutputMode;
 
     #[test]
     fn dropping_queue_cancels_and_joins_running_work() {
@@ -172,7 +171,7 @@ mod tests {
                 source_path: None,
                 all_paths: vec![],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: true,
             })
         };
@@ -203,7 +202,7 @@ mod tests {
             source_path: None,
             all_paths: vec![],
             password: None,
-            output_mode: OutputMode::NextToOriginal,
+            form: Default::default(),
             write_images_to_folder: false,
         });
         let started = rx.recv_blocking().unwrap();
@@ -224,7 +223,7 @@ mod tests {
             source_path: None,
             all_paths: vec![],
             password: None,
-            output_mode: OutputMode::NextToOriginal,
+            form: Default::default(),
             write_images_to_folder: true,
         });
         queue.cancel(id2);

@@ -1,9 +1,8 @@
 //! Single tool registry seam for Okilum PDF v1 tools (#3378, epic #3369).
 //!
-//! Ready tools run end to end on the background job queue (S6 Extract Images,
-//! S4 Remove Password). Remaining v1 slices (S3 page ops, S5 forms, S7
-//! images→PDF) expose their output preview line and plug in here through one
-//! `run_tool` match arm.
+//! Ready tools run end to end on the background job queue.
+
+pub mod forms;
 
 use okilum_pdf::security::{save_unlocked_copy, UnlockError};
 use okilum_pdf::{
@@ -76,23 +75,13 @@ impl ToolId {
         }
     }
 
-    /// Whether the tool writes a single PDF and therefore offers opt-in "Replace original".
-    pub fn supports_replace(self) -> bool {
-        matches!(self, Self::FillForms)
-    }
-
     pub fn availability(self) -> ToolAvailability {
         match self {
-            Self::ExtractImages | Self::RemovePassword => ToolAvailability::Ready,
+            Self::ExtractImages | Self::RemovePassword | Self::FillForms => ToolAvailability::Ready,
             Self::PageOps => ToolAvailability::PendingCore {
                 slice: "S3",
                 issue: 3373,
                 summary: "Merge, split, rotate, reorder, delete, extract",
-            },
-            Self::FillForms => ToolAvailability::PendingCore {
-                slice: "S5",
-                issue: 3375,
-                summary: "List fields, fill values, optional flatten",
             },
             Self::CreateFromImages => ToolAvailability::PendingCore {
                 slice: "S7",
@@ -103,7 +92,7 @@ impl ToolId {
     }
 
     /// Human-readable output preview line shown before running the tool.
-    pub fn preview_output(self, source: &Path, mode: OutputMode) -> Result<String, String> {
+    pub fn preview_output(self, source: &Path, flatten: bool) -> Result<String, String> {
         match self {
             Self::ExtractImages => {
                 let folder = preview_image_folder(source)?;
@@ -113,11 +102,9 @@ impl ToolId {
                     .unwrap_or("images");
                 Ok(format!("Output: {name}/ next to the original"))
             }
-            Self::PageOps => preview_pdf_target(source, "merged", OutputMode::NextToOriginal),
-            Self::RemovePassword => {
-                preview_pdf_target(source, "unlocked", OutputMode::NextToOriginal)
-            }
-            Self::FillForms => preview_pdf_target(source, "filled", mode),
+            Self::PageOps => preview_pdf_target(source, "merged"),
+            Self::RemovePassword => preview_pdf_target(source, "unlocked"),
+            Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::CreateFromImages => {
                 let target = OutputTarget::NextTo("Images.pdf".into());
                 let path = target.preview_path(source).map_err(|e| e.to_string())?;
@@ -148,67 +135,13 @@ pub enum ToolAvailability {
     },
 }
 
-/// Default is always a new file next to the source; Replace is opt-in per run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputMode {
-    #[default]
-    NextToOriginal,
-    ReplaceOriginal,
-}
-
-pub struct ToolSelection {
-    tool: ToolId,
-    mode: OutputMode,
-}
-
-impl Default for ToolSelection {
-    fn default() -> Self {
-        Self {
-            tool: ToolId::ExtractImages,
-            mode: OutputMode::default(),
-        }
-    }
-}
-
-impl ToolSelection {
-    pub fn tool(&self) -> ToolId {
-        self.tool
-    }
-
-    pub fn mode(&self) -> OutputMode {
-        self.mode
-    }
-
-    pub fn select(&mut self, tool: ToolId) {
-        if self.tool != tool {
-            *self = Self {
-                tool,
-                mode: OutputMode::default(),
-            };
-        }
-    }
-
-    pub fn set_mode(&mut self, mode: OutputMode) {
-        self.mode = if self.tool.supports_replace() {
-            mode
-        } else {
-            OutputMode::default()
-        };
-    }
-
-    pub fn take_mode(&mut self) -> OutputMode {
-        std::mem::take(&mut self.mode)
-    }
-}
-
 pub struct ToolInput {
     pub tool: ToolId,
     pub source_path: Option<PathBuf>,
     #[allow(dead_code)] // Used by S3 merge and S7 images→PDF.
     pub all_paths: Vec<PathBuf>,
     pub password: Option<SecretString>,
-    #[allow(dead_code)] // Used by S3/S4/S5 PDF-writing tools.
-    pub output_mode: OutputMode,
+    pub form: forms::FormRequest,
     pub write_images_to_folder: bool,
 }
 
@@ -233,6 +166,7 @@ pub enum ToolError {
     Open(OpenError),
     Extract(ExtractError),
     Unlock(UnlockError),
+    Form(okilum_pdf::FormWriteError),
     Output(OutputError),
     Io(String),
 }
@@ -282,6 +216,7 @@ impl std::fmt::Display for ToolError {
                 f.write_str("Could not save an unlocked copy.")
             }
             Self::Unlock(UnlockError::Output(error)) => write!(f, "{error}"),
+            Self::Form(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -291,9 +226,6 @@ impl std::fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 /// Execute a tool synchronously on the background job thread.
-///
-/// S3/S5/S7 plug directly into their match arms here and flip
-/// `ToolId::availability` to `ToolAvailability::Ready`.
 pub fn run_tool(
     input: ToolInput,
     progress: &dyn Fn(usize, usize, String),
@@ -305,6 +237,7 @@ pub fn run_tool(
     match input.tool {
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
+        ToolId::FillForms => forms::run(input, progress, cancel),
         other => match other.availability() {
             ToolAvailability::PendingCore { slice, issue, .. } => {
                 Err(ToolError::PendingCore { slice, issue })
@@ -406,22 +339,14 @@ fn run_extract_images(
     })
 }
 
-fn preview_pdf_target(source: &Path, tag: &str, mode: OutputMode) -> Result<String, String> {
-    let target = match mode {
-        OutputMode::NextToOriginal => {
-            OutputTarget::tagged_next_to(source, tag).map_err(|e| e.to_string())?
-        }
-        OutputMode::ReplaceOriginal => OutputTarget::Replace,
-    };
+fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
+    let target = OutputTarget::tagged_next_to(source, tag).map_err(|e| e.to_string())?;
     let path = target.preview_path(source).map_err(|e| e.to_string())?;
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output.pdf");
-    match mode {
-        OutputMode::NextToOriginal => Ok(format!("Output: {name} next to the original")),
-        OutputMode::ReplaceOriginal => Ok(format!("Output: replace {name} (backup kept)")),
-    }
+    Ok(format!("Output: {name} next to the original"))
 }
 
 fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
@@ -528,62 +453,31 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
 
         assert_eq!(
-            ToolId::ExtractImages
-                .preview_output(&pdf, OutputMode::NextToOriginal)
-                .unwrap(),
+            ToolId::ExtractImages.preview_output(&pdf, false).unwrap(),
             "Output: Report (images)/ next to the original"
         );
         std::fs::create_dir(dir.path().join("Report (images)")).unwrap();
         assert_eq!(
-            ToolId::ExtractImages
-                .preview_output(&pdf, OutputMode::NextToOriginal)
-                .unwrap(),
+            ToolId::ExtractImages.preview_output(&pdf, false).unwrap(),
             "Output: Report (images) 2/ next to the original"
         );
 
         assert_eq!(
-            ToolId::RemovePassword
-                .preview_output(&pdf, OutputMode::NextToOriginal)
-                .unwrap(),
+            ToolId::RemovePassword.preview_output(&pdf, false).unwrap(),
             "Output: Report (unlocked).pdf next to the original"
         );
         assert_eq!(
-            ToolId::RemovePassword
-                .preview_output(&pdf, OutputMode::ReplaceOriginal)
-                .unwrap(),
+            ToolId::RemovePassword.preview_output(&pdf, true).unwrap(),
             "Output: Report (unlocked).pdf next to the original"
         );
         assert_eq!(
-            ToolId::FillForms
-                .preview_output(&pdf, OutputMode::ReplaceOriginal)
-                .unwrap(),
-            "Output: replace Report.pdf (backup kept)"
+            ToolId::FillForms.preview_output(&pdf, true).unwrap(),
+            "Output: Report (flattened).pdf next to the original"
         );
         assert_eq!(
-            ToolId::PageOps
-                .preview_output(&pdf, OutputMode::ReplaceOriginal)
-                .unwrap(),
+            ToolId::PageOps.preview_output(&pdf, true).unwrap(),
             "Output: Report (merged).pdf next to the original"
         );
-    }
-
-    #[test]
-    fn replace_consent_is_consumed_by_one_run_and_bound_to_the_selected_tool() {
-        let mut selection = ToolSelection::default();
-        selection.select(ToolId::FillForms);
-        selection.set_mode(OutputMode::ReplaceOriginal);
-        assert_eq!(selection.take_mode(), OutputMode::ReplaceOriginal);
-        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
-
-        selection.set_mode(OutputMode::ReplaceOriginal);
-        selection.select(ToolId::RemovePassword);
-        assert_eq!(selection.mode(), OutputMode::NextToOriginal);
-        selection.set_mode(OutputMode::ReplaceOriginal);
-        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
-
-        selection.select(ToolId::PageOps);
-        selection.set_mode(OutputMode::ReplaceOriginal);
-        assert_eq!(selection.take_mode(), OutputMode::NextToOriginal);
     }
 
     #[test]
@@ -632,7 +526,7 @@ mod tests {
             source_path: Some(pdf.clone()),
             all_paths: vec![],
             password: None,
-            output_mode: OutputMode::NextToOriginal,
+            form: Default::default(),
             write_images_to_folder: true,
         };
         let public_name = dir.path().join("Report (images)");
@@ -708,7 +602,7 @@ mod tests {
                 source_path: Some(pdf),
                 all_paths: vec![],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: true,
             },
             &|_, _, _| {},
@@ -739,7 +633,7 @@ mod tests {
                 source_path: Some(pdf.clone()),
                 all_paths: vec![pdf],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: true,
             },
             &|done, total, msg| events.lock().unwrap().push((done, total, msg)),
@@ -770,7 +664,7 @@ mod tests {
                 source_path: None,
                 all_paths: vec![],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -786,7 +680,7 @@ mod tests {
                 source_path: Some(PathBuf::from("ignored.pdf")),
                 all_paths: vec![],
                 password: None,
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -812,7 +706,7 @@ mod tests {
                 source_path: Some(pdf),
                 all_paths: vec![],
                 password: Some(SecretString::from("user123")),
-                output_mode: OutputMode::NextToOriginal,
+                form: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
