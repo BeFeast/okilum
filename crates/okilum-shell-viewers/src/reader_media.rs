@@ -27,30 +27,48 @@ pub fn relative_file(root: &Path, path: &Path) -> anyhow::Result<String> {
     Ok(okilum_core::vault::note_path(relative))
 }
 
-pub fn video_card(root: &Path, path: &Path, window: &mut Window, cx: &mut App) -> AnyElement {
-    video_card_with_mode(root, path, false, window, cx)
+/// A Read-mode embed supplies the identity of its occurrence in the parsed note.
+pub fn video_card(
+    root: &Path,
+    path: &Path,
+    occurrence: Option<(usize, usize)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let mode = occurrence.map_or(VideoMode::System, |(block, image)| VideoMode::Embed {
+        block,
+        image,
+    });
+    video_card_with_mode(root, path, mode, window, cx)
 }
 
 pub fn video_file_card(root: &Path, path: &Path, window: &mut Window, cx: &mut App) -> AnyElement {
-    video_card_with_mode(root, path, true, window, cx)
+    video_card_with_mode(root, path, VideoMode::File, window, cx)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoMode {
+    System,
+    File,
+    Embed { block: usize, image: usize },
 }
 
 fn video_card_with_mode(
     root: &Path,
     path: &Path,
-    standalone: bool,
+    mode: VideoMode,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     window
         .use_keyed_state(
             SharedString::from(format!(
-                "video:{standalone}:{}:{}",
+                "video:{mode:?}:{}:{}",
                 root.display(),
                 path.display()
             )),
             cx,
-            |_, cx| VideoCard::new(root.to_owned(), path.to_owned(), standalone, cx),
+            |_, cx| VideoCard::new(root.to_owned(), path.to_owned(), mode, cx),
         )
         .into_any_element()
 }
@@ -100,20 +118,21 @@ struct VideoCard {
     root: PathBuf,
     name: String,
     #[cfg(target_os = "linux")]
-    can_preview: bool,
+    playback: Option<VideoMode>,
     details: Option<anyhow::Result<VideoDetails>>,
     _load: Task<()>,
 }
 
 impl VideoCard {
-    fn new(root: PathBuf, path: PathBuf, _standalone: bool, cx: &mut Context<Self>) -> Self {
+    fn new(root: PathBuf, path: PathBuf, _mode: VideoMode, cx: &mut Context<Self>) -> Self {
         let name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
         #[cfg(target_os = "linux")]
-        let can_preview = _standalone && playback::supports_path(&path);
+        let playback =
+            (_mode != VideoMode::System && playback::supports_path(&path)).then_some(_mode);
         let probe_root = root.clone();
         let worker = cx
             .background_executor()
@@ -129,7 +148,7 @@ impl VideoCard {
             root,
             name,
             #[cfg(target_os = "linux")]
-            can_preview,
+            playback,
             details: None,
             _load: load,
         }
@@ -164,8 +183,8 @@ impl Render for VideoCard {
             let root = self.root.clone();
             let rel = details.relative.clone();
             #[cfg(target_os = "linux")]
-            if self.can_preview {
-                card = card.child(playback::player(&root, &rel, _window, cx));
+            if let Some(mode) = self.playback {
+                card = card.child(playback::player(&root, &rel, mode, _window, cx));
             }
             card = card.child(
                 Button::new("video-open-system")
@@ -220,7 +239,7 @@ mod tests {
     struct Card(PathBuf);
     impl Render for Card {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            video_card(self.0.parent().unwrap(), &self.0, window, cx)
+            video_card(self.0.parent().unwrap(), &self.0, None, window, cx)
         }
     }
 

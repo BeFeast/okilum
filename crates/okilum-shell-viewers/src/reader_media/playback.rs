@@ -1,4 +1,4 @@
-//! Full-length standalone MP4, AVI, and MKV playback on Linux using host FFmpeg
+//! Full-length MP4, AVI, and MKV playback on Linux using host FFmpeg
 //! for video frames and the existing rodio/CPAL output path for the primary
 //! audio track (Symphonia for MP4, host FFmpeg PCM for AVI and MKV),
 //! synchronized by a shared playback clock.
@@ -72,11 +72,15 @@ pub(super) fn supports_path(path: &Path) -> bool {
 pub(super) fn player(
     root: &Path,
     relative: &str,
+    mode: VideoMode,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<VideoPlayer> {
     window.use_keyed_state(
-        SharedString::from(format!("video-playback:{}:{}", root.display(), relative)),
+        SharedString::from(format!(
+            "video-playback:{mode:?}:{}:{relative}",
+            root.display()
+        )),
         cx,
         |window, cx| {
             cx.on_release_in(window, |this: &mut VideoPlayer, window, _| {
@@ -86,6 +90,7 @@ pub(super) fn player(
             VideoPlayer {
                 root: root.to_owned(),
                 relative: relative.to_owned(),
+                inline: matches!(mode, VideoMode::Embed { .. }),
                 session: None,
                 task: None,
                 state: PlaybackState::Idle,
@@ -123,9 +128,15 @@ struct SessionHandle {
     stopped: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct ActiveEmbed(Option<(WeakEntity<VideoPlayer>, AnyWindowHandle)>);
+
+impl Global for ActiveEmbed {}
+
 pub(super) struct VideoPlayer {
     root: PathBuf,
     relative: String,
+    inline: bool,
     session: Option<SessionHandle>,
     task: Option<Task<()>>,
     state: PlaybackState,
@@ -183,6 +194,9 @@ impl VideoPlayer {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(window);
+        if self.inline {
+            self.claim_embed(window, cx);
+        }
         self.error = None;
         self.state = PlaybackState::Starting;
 
@@ -249,6 +263,31 @@ impl VideoPlayer {
         }
     }
 
+    fn claim_embed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = cx.weak_entity();
+        let current_window = window.window_handle();
+        let previous = cx
+            .default_global::<ActiveEmbed>()
+            .0
+            .replace((current.clone(), current_window));
+        let Some((previous, owner)) =
+            previous.filter(|(previous, _)| previous.entity_id() != current.entity_id())
+        else {
+            return;
+        };
+        let stop = |window: &mut Window, cx: &mut App| {
+            let _ = previous.update(cx, |player, cx| {
+                player.stop(window);
+                cx.notify();
+            });
+        };
+        if owner == current_window {
+            stop(window, cx);
+        } else {
+            let _ = cx.update_window(owner, |_, window, cx| stop(window, cx));
+        }
+    }
+
     fn status_label(&self) -> Option<&'static str> {
         match (self.state, self.audio_state) {
             (PlaybackState::Idle, _) => None,
@@ -279,9 +318,26 @@ impl Render for VideoPlayer {
             PlaybackState::Paused => "Resume",
         };
         let active = self.state != PlaybackState::Idle;
+        let player = cx.weak_entity();
 
         v_flex()
             .gap_3()
+            .when(active && self.inline, |view| {
+                view.on_children_prepainted(move |bounds, window, cx| {
+                    let clip = window.content_mask().bounds;
+                    if !bounds.iter().any(|child| child.intersects(&clip)) {
+                        // A virtualized list can retain overscan rows. Stop
+                        // after prepaint even if the keyed view is still alive.
+                        let player = player.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = player.update(cx, |player, cx| {
+                                player.stop(window);
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+            })
             .child(
                 h_flex()
                     .items_center()
