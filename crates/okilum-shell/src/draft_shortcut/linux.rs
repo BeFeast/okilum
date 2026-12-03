@@ -1,10 +1,10 @@
 use super::*;
-use anyhow::{Context as _, bail};
-use ashpd::desktop::Session;
+use anyhow::{bail, Context as _};
 use ashpd::desktop::global_shortcuts::{
     BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, NewShortcut,
 };
-use futures_util::{FutureExt, StreamExt, pin_mut};
+use ashpd::desktop::Session;
+use futures_util::{pin_mut, FutureExt, StreamExt};
 use std::sync::Arc;
 
 const ID: &str = "new-draft";

@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Context as _, ensure};
+use anyhow::{ensure, Context as _};
 use std::fs;
 
 const DESKTOP_ID: &str = "com.befeast.Okilum.NewDraft.desktop";

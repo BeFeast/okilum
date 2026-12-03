@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{bail, ensure, Context as _};
 use std::process::Command;
 
 const MEDIA: &str = "org.gnome.settings-daemon.plugins.media-keys";

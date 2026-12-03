@@ -1,6 +1,6 @@
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_client::protocol::{wl_registry, wl_surface};
-use wayland_client::{Connection, Proxy, backend, delegate_noop, globals};
+use wayland_client::{backend, delegate_noop, globals, Connection, Proxy};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 struct Activation;
