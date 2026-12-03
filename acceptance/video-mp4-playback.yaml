@@ -15,18 +15,19 @@ ready_text: "0:07"
 wait_for_vault: 20
 steps:
   - id: explicit-play
-    text: Play muted preview
-    region: [530, 194, 300, 26]
+    text: Play
+    region: [314, 190, 520, 36]
     pixels:
       region: [322, 234, 460, 260]
       expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
       min: 0
       max: 0
   - id: red-frame
-    click: [370, 213]
+    click_word: Play
+    click_region: [314, 190, 200, 36]
     wait: 1
-    text: Stop preview
-    region: [530, 194, 300, 26]
+    text: No audio track
+    region: [314, 190, 520, 36]
     pixels:
       region: [322, 234, 460, 260]
       expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
@@ -40,9 +41,10 @@ steps:
       min: 10000
       max: 119600
   - id: stop
-    click: [370, 213]
-    text: Play muted preview
-    region: [530, 194, 300, 26]
+    click_word: Stop
+    click_region: [314, 190, 260, 36]
+    text: Play
+    region: [314, 190, 520, 36]
     pixels:
       region: [322, 234, 460, 260]
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
@@ -50,9 +52,10 @@ steps:
       max: 0
   - id: system-player
     text: Open with default app
-    region: [530, 232, 300, 26]
+    region: [314, 232, 520, 36]
   - id: replay-from-start
-    click: [370, 213]
+    click_word: Play
+    click_region: [314, 190, 200, 36]
     wait: 1
     pixels:
       region: [322, 234, 460, 260]
@@ -67,18 +70,19 @@ steps:
   - id: open-broken-file
     keys: [Return]
     wait: 1
-    text: Play muted preview
-    region: [530, 194, 300, 26]
+    text: Play
+    region: [314, 190, 520, 36]
     pixels:
       region: [322, 234, 460, 260]
       expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
       min: 0
       max: 0
   - id: decode-error
-    click: [370, 213]
+    click_word: Play
+    click_region: [314, 190, 200, 36]
     wait: 0.7
     text: FFmpeg could not play this video
     region: [314, 229, 430, 28]
   - id: fallback-after-error
     text: Open with default app
-    region: [530, 256, 300, 43]
+    region: [314, 256, 520, 43]

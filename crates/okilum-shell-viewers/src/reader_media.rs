@@ -168,7 +168,7 @@ impl Render for VideoCard {
             let rel = details.relative.clone();
             #[cfg(target_os = "linux")]
             if self.can_preview {
-                card = card.child(playback::preview(&root, &rel, _window, cx));
+                card = card.child(playback::player(&root, &rel, _window, cx));
             }
             card = card.child(
                 Button::new("video-open-system")

@@ -7,10 +7,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -141,6 +143,48 @@ def pixels(path, region, expression):
     # ImageMagick 7.1.1 also emits "list" before the numeric -fx readout.
     return float(capture('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
                          '+repage', '-fx', expression, '-format', '%[fx:mean*w*h]', 'info:').splitlines()[-1])
+
+
+def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
+    """Analyze signed 16-bit LE interleaved PCM captured by the rig audio sink."""
+    frame_bytes = 2 * channels
+    frames = len(raw_bytes) // frame_bytes
+    if frames == 0:
+        metrics = {'bytes': len(raw_bytes), 'frames': 0, 'rms': 0.0, 'peak': 0.0}
+        if target_hz is not None:
+            metrics['tone_hz'] = float(target_hz)
+            metrics['tone_ratio'] = 0.0
+        return metrics
+    trimmed = raw_bytes[:frames * frame_bytes]
+    samples = struct.unpack(f'<{frames * channels}h', trimmed)
+    mono = [
+        sum(samples[i:i + channels]) / (channels * 32768.0)
+        for i in range(0, len(samples), channels)
+    ]
+    power = sum(s * s for s in mono)
+    rms = math.sqrt(power / frames)
+    peak = max(abs(s) for s in mono)
+    metrics = {
+        'bytes': len(raw_bytes),
+        'frames': frames,
+        'rms': round(rms, 6),
+        'peak': round(peak, 6),
+    }
+    if target_hz is not None:
+        # Goertzel power at target_hz relative to total signal power.
+        omega = 2.0 * math.pi * float(target_hz) / sample_rate
+        coeff = 2.0 * math.cos(omega)
+        s1 = 0.0
+        s2 = 0.0
+        for sample in mono:
+            s0 = sample + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        tone_power = (s1 * s1 + s2 * s2 - coeff * s1 * s2) * 2.0 / frames
+        ratio = (tone_power / power) if power > 1e-12 else 0.0
+        metrics['tone_hz'] = float(target_hz)
+        metrics['tone_ratio'] = round(min(1.0, max(0.0, ratio)), 4)
+    return metrics
 
 
 def text(path, region):
@@ -790,7 +834,7 @@ def run(args, scenario, output, result):
                 target.write_text(spec['text'], encoding='utf-8')
         apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
-        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer'},
+        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink'},
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
@@ -1074,6 +1118,25 @@ def run(args, scenario, output, result):
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
                             require(rule['min'] <= check['pixels'] <= rule['max'], check)
+                        if 'audio' in step:
+                            require(rig.audio_capture is not None,
+                                    'audio assertion requires rig.audio_sink: true')
+                            rule = step['audio']
+                            start_offset = rig.audio_capture.stat().st_size if rig.audio_capture.is_file() else 0
+                            time.sleep(float(rule.get('duration', 0.6)))
+                            captured = b''
+                            if rig.audio_capture.is_file():
+                                raw = rig.audio_capture.read_bytes()
+                                captured = raw[start_offset:]
+                            metrics = analyze_audio_pcm(captured, target_hz=rule.get('tone_hz'))
+                            check['audio'] = metrics
+                            if 'min_rms' in rule:
+                                require(metrics['rms'] >= float(rule['min_rms']), check)
+                            if 'max_rms' in rule:
+                                require(metrics['rms'] <= float(rule['max_rms']), check)
+                            if 'tone_hz' in rule:
+                                min_ratio = float(rule.get('min_tone_ratio', 0.5))
+                                require(metrics['tone_ratio'] >= min_ratio, check)
                         if 'changed_from' in step:
                             before = output / f"{step['changed_from']}.png"
                             delta = command('convert', before, shot, '-compose', 'difference', '-composite',
