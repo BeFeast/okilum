@@ -741,6 +741,21 @@ impl Directory {
         move_no_replace(&prepared, &destination).context("Publish new file without overwrite")?;
         Ok(())
     }
+    /// Move the verified file itself inside this pinned directory. The guard
+    /// blocks writes and deletion, and the handle rename never resolves the old name.
+    pub fn rename_identified(
+        &self,
+        name: &OsStr,
+        new_name: &OsStr,
+        expected: Identity,
+    ) -> Result<()> {
+        let source = self.child(name)?;
+        let destination = self.child(new_name)?;
+        let guard = staging_guard(&source, expected, GENERIC_READ | DELETE, FILE_SHARE_READ)?;
+        rename_handle_no_replace(&guard, &destination)?;
+        Ok(())
+    }
+
     /// Performs a same-volume, no-replace rename. The expected bytes are checked
     /// while a read handle excludes in-place writers. A competing replacement
     /// is detected after the move; both paths/versions are retained for recovery.

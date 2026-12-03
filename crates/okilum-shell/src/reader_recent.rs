@@ -579,12 +579,11 @@ impl Reader {
                 .collect();
             let mut vault_targets = std::collections::HashMap::new();
             // Keep the current draft accessible even when the bounded listing omits it.
-            if let Some(root) =
-                current.filter(|root| reader_untitled::draft_folder(&session, root).is_some())
-            {
-                let path = reader_untitled::document(&root)
-                    .to_string_lossy()
-                    .into_owned();
+            if let Some((root, file)) = current.and_then(|root| {
+                let folder = reader_untitled::draft_folder(&session, &root)?;
+                Some((root, reader_untitled::document(&folder)?))
+            }) {
+                let path = file.to_string_lossy().into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
                     entries.insert(
                         0,

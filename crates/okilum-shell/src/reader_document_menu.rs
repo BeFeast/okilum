@@ -442,7 +442,7 @@ impl Reader {
         let pin_reader = cx.entity().downgrade();
         let draft_file = self
             .current_draft()
-            .map(|folder| reader_untitled::document(&folder));
+            .and_then(|folder| reader_untitled::document(&folder));
         row.child(document_more_button(
             move |mut menu: gpui_component::menu::PopupMenu,
                   window: &mut Window,

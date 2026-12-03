@@ -1162,7 +1162,7 @@ fn window_slot(
     let rel = reader.selected_file().to_owned();
     let draft_file = reader
         .current_draft()
-        .map(|folder| reader_untitled::document(&folder));
+        .and_then(|folder| reader_untitled::document(&folder));
     let text = copy_content_available(reader);
     let width_applies = plan.width_applies;
     let hidden_width = width_applies && !plan.shows("width");

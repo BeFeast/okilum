@@ -29,10 +29,10 @@ A draft folder holds one document, `Untitled.<extension>`: `Untitled.md` as
 before, `Untitled.js`, `Untitled.json` and so on. The extension is what every
 viewer already reads, so highlighting, Format/Validate/Repair, the code view
 and Save follow it, and no second setting can disagree with the file.
-`reader_untitled::document(folder)` finds the document (`Untitled.md` first,
-then the type list's order), and all draft code goes through it instead of
-the old fixed name. Drafts created before this change are `Untitled.md` and
-keep working unchanged.
+The `document` field in `draft.json` names the file. Drafts with older
+metadata use `Untitled.md`. When the named document is missing, Recent,
+Save, Discard and Archive leave the folder alone. Other recognized filenames
+in the same folder remain attachments.
 
 A code or data draft opens in the code view (a file preview with its own
 editor), titled by its file name (`Untitled.js`). Recent and Open lists show
@@ -49,29 +49,30 @@ Other types are saved exactly as typed.
 Changing the type renames a file in Okilum's state folder, so it follows the
 same rules as Discard:
 
-1. Every editor of the draft in this process saves and lets go first
-   (`release_draft_editor`). If one cannot (a conflict, a failed save), nothing
-   happens and the draft stays as it is.
-2. Off the UI thread: the draft is verified as a draft of this session. An
-   unsaved crash journal is saved through the normal safe-save path. The
-   editor lock is claimed and held through the rename.
-3. The rename is a single atomic no-replace move inside the verified draft
-   folder (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
-   `RENAME_EXCL` via `rustix::fs::renameat_with` on macOS, `MoveFileExW`
-   without `REPLACE_EXISTING` on Windows). An existing file or ambiguous
-   `Untitled.<ext>` sibling is refused before mutation, and if the platform
-   cannot provide an atomic no-replace move the operation fails safely. A
-   post-commit directory flush error is logged without reporting the old name
-   as still present.
-4. The window reopens the draft under its new name only if the user is still on
-   the same pane, path, and navigation generation; if the user navigated away,
-   only the draft lists refresh. On any pre-commit failure it reopens the
-   unchanged draft and shows why.
+1. Only one type change can run for a draft in the app. Each editor of the
+   draft in this process saves and lets go. A failed save or a conflict keeps
+   the draft open.
+2. The worker opens the draft directory before verifying its document and
+   metadata. It saves any newer crash journal through the ordinary editor.
+   It holds the old and new names' editor claims through the move and checks
+   the directory and source identity again. An existing destination or
+   recognized sibling blocks the move.
+3. The worker records the intended destination and source identity in
+   `draft.json` before the rename. After an interruption, the old name
+   remains authoritative if it is still present alone. The destination
+   becomes authoritative if it is alone and has the recorded identity.
+   An ambiguous folder stays intact. Opening a resolved draft finalizes
+   its metadata before the editor can save another revision.
+4. Linux and macOS rename within the opened directory using an atomic
+   no-replace operation. Unix renames by name, so an outside process can
+   still replace a directory entry between the last identity check and the
+   syscall. A post-move identity mismatch preserves the files and leaves the
+   intent unresolved. On Windows, the source rename uses the verified file
+   handle, and open handles deny renames of the destination's ancestors.
+5. Completion navigates only if the same pane, document and navigation
+   generation are still active. A failed move can reopen an existing draft.
+   A missing draft keeps the retained buffer and the deleted-note handling.
 
-Because the move is a single atomic rename without a hard-link intermediate
-state, an interrupted retype never leaves two hard links. Tests:
-`reader_untitled::types::tests` (atomic no-replace rename, symlinked recovery
-dir refusal, post-commit dir-sync durability handling, ambiguous sibling
-rejection, pane/generation-bound async completion and picker acceptance,
-journal-only text saved first, open editor waits). Acceptance:
-`acceptance/draft-type.yaml`.
+Acceptance is in `acceptance/draft-type.yaml`. The Rust tests cover
+overlapping requests, missing files and legacy attachments, swapped source
+files and folders, and resuming after a directory flush failure.

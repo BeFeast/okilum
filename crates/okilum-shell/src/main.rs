@@ -500,6 +500,8 @@ struct Opts {
     /// be a good way to index the wrong directory.
     vault: Option<PathBuf>,
     open_path: Option<PathBuf>,
+    /// Reopen an internally managed file without creating a missing note.
+    existing_path_only: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
     /// An explicit CLI/OS open created this empty Markdown file (#1835).

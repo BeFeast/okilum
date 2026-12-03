@@ -51,7 +51,7 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
     if metadata.len() != 0 && now.saturating_sub(most_recent) < expiry {
         return Ok(false);
     }
-    let own = document_name(target.folder());
+    let own = target.file.file_name().unwrap_or_default();
     let mut has_attachments = false;
     let mut directories = vec![target.folder().to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -65,9 +65,12 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
                 directories.push(entry.path());
             }
             if entry.path().parent() != Some(target.folder())
-                || ![own.as_str(), META, RESTORED]
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                || ![
+                    own,
+                    std::ffi::OsStr::new(META),
+                    std::ffi::OsStr::new(RESTORED),
+                ]
+                .contains(&entry.file_name().as_os_str())
             {
                 has_attachments = true;
                 most_recent = most_recent.max(seconds(entry.metadata()?.modified()?));

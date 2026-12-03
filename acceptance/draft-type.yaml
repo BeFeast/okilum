@@ -59,9 +59,12 @@ steps:
     hover: [900, 300]
     wait: 0.8
     text: Change type
-  - id: code-menu-offers-discard-and-save-as
+  - id: code-menu-offers-discard
     wait: 0.2
     text: Discard draft
+  - id: code-menu-offers-save-as
+    wait: 0.2
+    text: Save As
   - id: code-picker-opens
     click_word: Change
     wait: 0.8

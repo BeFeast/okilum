@@ -9,9 +9,12 @@
 //! and happens only after every editor has let go of the draft and its newest
 //! text is on disk; any failure leaves the original draft as it was.
 use super::*;
+mod storage;
 use anyhow::ensure;
 use gpui_base::ElementExt as _;
 use okilum_core::file_editor::{FileEditor, Save};
+pub(crate) use storage::recover_before_open;
+pub(super) use storage::PendingMove;
 
 gpui::actions!(
     draft_type,
@@ -267,7 +270,7 @@ pub(super) fn retype(
     file: &Path,
     kind: &DraftType,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let target = discard::Target::verify(session, file)?;
+    let (target, mut bound) = storage::BoundDraft::open(session, file)?;
     let from_name = target
         .file
         .file_name()
@@ -278,36 +281,47 @@ pub(super) fn retype(
     if renamed == target.file {
         return Ok(Some(renamed));
     }
-    if let Some(sibling) = ambiguous_sibling_name(target.folder(), from_name)? {
-        if sibling == to_name {
-            anyhow::bail!("The draft already holds a file named «{to_name}»");
-        }
-        anyhow::bail!(
-            "The draft folder also holds «{sibling}»; rename or remove it before changing the draft’s type"
-        );
-    }
+    bound.verify_no_siblings(from_name)?;
     let state = recovery_directory(&target.session);
-    match discard::real_directory(&state) {
-        Ok(real) => ensure!(real, "Invalid editor recovery folder"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    let recovery = storage::open_recovery(&state)?;
+    bound.verify(&target, from_name)?;
     if FileEditor::editor_active(&target.file, &state)? {
         return Ok(None);
     }
     if FileEditor::has_unsaved_draft(&target.file, &state)? {
         let mut editor = FileEditor::open(&target.file, &state)?;
+        bound.verify(&target, from_name)?;
+        storage::verify_recovery(&recovery, &state)?;
         ensure!(
             editor.save()? == Save::Saved,
             "Resolve the draft’s conflicting edits before changing its type"
         );
+        bound.after_save(&target, from_name, &editor)?;
     }
-    let Some(_claim) = FileEditor::claim_idle_for_removal(&target.file, &state)? else {
+    bound.verify(&target, from_name)?;
+    storage::verify_recovery(&recovery, &state)?;
+    #[cfg(unix)]
+    let claim = FileEditor::claim_idle_for_retype(&target.file, &recovery)?;
+    #[cfg(windows)]
+    let claim = FileEditor::claim_idle_for_archive(&target.file, &state)?;
+    let Some(_claim) = claim else {
         return Ok(None);
     };
-    target.verify_unchanged()?;
-    rename_document(&target, from_name, &to_name)?;
+    let _destination = FileEditor::reserve_destination(&renamed, &state)?;
+    #[cfg(test)]
+    BEFORE_RETYPE_RENAME.with(|hook| {
+        if let Some(hook) = hook.take() {
+            hook(target.folder());
+        }
+    });
+    storage::verify_recovery(&recovery, &state)?;
+    bound.rename(&target, from_name, &to_name)?;
     Ok(Some(renamed))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RETYPE_RENAME: std::cell::Cell<RemovalHook> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -317,114 +331,13 @@ thread_local! {
     static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Atomically move `from_name` to `to_name` inside the verified draft folder
-/// without ever replacing an existing file. Fails safely if the platform or
-/// filesystem cannot provide an atomic no-replace move.
-fn rename_document(target: &discard::Target, from_name: &str, to_name: &str) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use anyhow::Context as _;
-        use rustix::fs::{
-            open, openat, renameat_with, statat, AtFlags, FileType, Mode, OFlags, RenameFlags,
-        };
-        let id = target
-            .folder()
-            .file_name()
-            .context("Missing draft identifier")?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let state = std::fs::File::from(open(&target.session, flags, Mode::empty())?);
-        let drafts = std::fs::File::from(openat(&state, DIRECTORY, flags, Mode::empty())?);
-        let folder = std::fs::File::from(openat(&drafts, id, flags, Mode::empty())?);
-        let source_stat = statat(&folder, from_name, AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(
-            FileType::from_raw_mode(source_stat.st_mode) == FileType::RegularFile,
-            "Invalid draft document"
-        );
-        let meta_stat = statat(&folder, META, AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(
-            FileType::from_raw_mode(meta_stat.st_mode) == FileType::RegularFile,
-            "Invalid draft metadata"
-        );
-        for candidate in TYPES {
-            let name = candidate.file_name();
-            if name == from_name {
-                continue;
-            }
-            match statat(&folder, &name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(_) => {
-                    if name == to_name {
-                        anyhow::bail!("The draft already holds a file named «{to_name}»");
-                    }
-                    anyhow::bail!(
-                        "The draft folder also holds «{name}»; rename or remove it before changing the draft’s type"
-                    );
-                }
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        match renameat_with(&folder, from_name, &folder, to_name, RenameFlags::NOREPLACE) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => {
-                anyhow::bail!("The draft already holds a file named «{to_name}»");
-            }
-            Err(error) => return Err(error.into()),
-        }
-        // The atomic move has committed even if a later directory flush fails.
-        #[cfg(test)]
-        let synced = if FAIL_DIR_SYNC.with(|fail| fail.replace(false)) {
-            Err(std::io::Error::other("injected dir sync failure"))
-        } else {
-            folder.sync_all()
-        };
-        #[cfg(not(test))]
-        let synced = folder.sync_all();
-        if let Err(error) = synced {
-            diagnostic_error!("Cannot flush draft type change: {error}");
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-        let parent = drafts_directory(&target.session);
-        ensure!(
-            discard::real_directory(&parent)?
-                && discard::real_directory(target.folder())?
-                && std::fs::symlink_metadata(&target.file)?.is_file(),
-            "Invalid draft storage folder"
-        );
-        if let Some(sibling) = ambiguous_sibling_name(target.folder(), from_name)? {
-            if sibling == to_name {
-                anyhow::bail!("The draft already holds a file named «{to_name}»");
-            }
-            anyhow::bail!(
-                "The draft folder also holds «{sibling}»; rename or remove it before changing the draft’s type"
-            );
-        }
-        let wide = |path: &Path| {
-            path.as_os_str()
-                .encode_wide()
-                .chain([0])
-                .collect::<Vec<_>>()
-        };
-        let from = wide(&target.file);
-        let to = wide(&target.folder().join(to_name));
-        // No COPY_ALLOWED or REPLACE_EXISTING: refuse cross-volume moves and collisions.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                anyhow::bail!("The draft already holds a file named «{to_name}»");
-            }
-            return Err(error.into());
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (target, from_name, to_name);
-        anyhow::bail!("Atomic draft type change is unavailable on this platform");
-    }
-    Ok(())
+#[derive(Default)]
+struct PendingRetypes(std::collections::HashSet<PathBuf>);
+impl Global for PendingRetypes {}
+
+pub(super) fn retype_pending(folder: &Path, cx: &App) -> bool {
+    cx.try_global::<PendingRetypes>()
+        .is_some_and(|pending| pending.0.contains(folder))
 }
 
 /// The exact pane, document path, and navigation generation a type-change
@@ -746,7 +659,7 @@ impl Reader {
             reader_toast::error("Change type works on a scratch draft.", window, cx);
             return;
         };
-        let file = document(&folder);
+        let file = folder.join(self.selected_file());
         if file
             .file_name()
             .is_some_and(|name| *name == *kind.file_name())
@@ -772,6 +685,9 @@ impl Reader {
             );
             return;
         }
+        cx.default_global::<PendingRetypes>()
+            .0
+            .insert(folder.clone());
         self.remember_draft_type(kind, cx);
         let origin_target = ChangeTarget::capture(self);
         // The old name goes away on purpose: this window must not take that
@@ -790,61 +706,76 @@ impl Reader {
             }
             anyhow::bail!("The draft still has an active editor. Close it and try again.")
         });
-        cx.spawn_in(window, async move |this, cx| {
+        let source = cx.entity_id();
+        let handle = window.window_handle();
+        cx.spawn(async move |reader, cx| {
             let renamed = renamed.await;
-            let _ = this.update_in_own_window(cx, |this, window, cx| {
-                if origin_target.matches(this) {
-                    let open = match &renamed {
-                        Ok(renamed) => renamed.clone(),
-                        Err(_) => file.clone(),
-                    };
-                    // Leaving this exact file was authorized by the type change,
-                    // as Discard does: the navigation guard would otherwise find
-                    // the old name missing and ask to save the draft elsewhere.
-                    this.pane.deleted_note = None;
-                    this.continue_deleted_navigation(
-                        Box::new(move |this, window, cx| {
-                            this.start_loading(
-                                Opts {
-                                    open_path: Some(open),
-                                    single_file: true,
-                                    created_note: true,
-                                    ..Default::default()
-                                },
-                                window,
-                                cx,
-                            )
-                        }),
-                        window,
-                        cx,
-                    );
-                    match renamed {
-                        Ok(_) => reader_toast::transient(
-                            format!("Draft type: {}", kind.name),
-                            window,
-                            cx,
-                        ),
-                        Err(error) => {
+            cx.update(|cx| {
+                cx.default_global::<PendingRetypes>().0.remove(&folder);
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = reader.update(cx, |this, cx| {
+                        if origin_target.matches(this) {
+                            this.finish_draft_type_change(&file, kind, renamed, window, cx);
+                        } else if let Err(error) = renamed {
                             diagnostic_error!("Could not change the draft type: {error:#}");
-                            reader_toast::error(
-                                format!("The draft keeps its type and text. {error:#}"),
-                                window,
-                                cx,
-                            );
                         }
-                    }
-                } else if let Err(error) = renamed {
-                    diagnostic_error!("Could not change the draft type: {error:#}");
-                }
-                this.load_open_drafts(cx);
-                let source = cx.entity_id();
-                cx.defer(move |cx| {
-                    reader_open_drafts::refresh_scratch_windows(source, cx);
-                    reader_open_windows::record_soon(cx);
+                        this.load_open_drafts(cx);
+                    });
                 });
+                reader_open_drafts::refresh_scratch_windows(source, cx);
+                reader_open_windows::record_soon(cx);
             });
         })
         .detach();
+    }
+
+    fn finish_draft_type_change(
+        &mut self,
+        file: &Path,
+        kind: &DraftType,
+        renamed: anyhow::Result<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = match renamed {
+            Ok(renamed) => {
+                reader_toast::transient(format!("Draft type: {}", kind.name), window, cx);
+                renamed
+            }
+            Err(error) => {
+                diagnostic_error!("Could not change the draft type: {error:#}");
+                reader_toast::error(
+                    format!("Could not change the draft type. {error:#}"),
+                    window,
+                    cx,
+                );
+                // A missing document is an outside deletion, with a retained
+                // buffer. Do not start an explicit open that can create it.
+                if file.parent().and_then(document).as_deref() != Some(file) {
+                    self.track_deleted_note(&Default::default(), cx);
+                    return;
+                }
+                file.to_path_buf()
+            }
+        };
+        self.pane.deleted_note = None;
+        self.continue_deleted_navigation(
+            Box::new(move |this, window, cx| {
+                this.start_loading(
+                    Opts {
+                        open_path: Some(open),
+                        existing_path_only: true,
+                        single_file: true,
+                        created_note: true,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            }),
+            window,
+            cx,
+        );
     }
 }
 
@@ -913,7 +844,7 @@ mod tests {
         let (_temp, session, file) = draft(by_extension("js").unwrap());
         assert_eq!(file.file_name().unwrap(), "Untitled.js");
         let folder = file.parent().unwrap();
-        assert_eq!(document(folder), file);
+        assert_eq!(document(folder).as_deref(), Some(file.as_path()));
         assert_eq!(document_extension(folder), "js");
         assert_eq!(default_label(folder), "Untitled.js");
         std::fs::write(&file, "const lantern = 42;\n").unwrap();
@@ -945,7 +876,7 @@ mod tests {
             "const lantern = 42;\n"
         );
         let folder = renamed.parent().unwrap();
-        assert_eq!(document(folder), renamed);
+        assert_eq!(document(folder).as_deref(), Some(renamed.as_path()));
         assert_eq!(attachments(folder).unwrap(), []);
         assert_eq!(list(&session).len(), 1);
         assert_eq!(list(&session)[0].file, renamed);
@@ -991,7 +922,77 @@ mod tests {
             std::fs::read_to_string(folder.join("Untitled.py")).unwrap(),
             "other"
         );
-        assert_eq!(document(folder), file);
+        assert_eq!(document(folder).as_deref(), Some(file.as_path()));
+    }
+
+    #[test]
+    fn a_missing_legacy_document_does_not_promote_an_attachment() {
+        let (_temp, session, file) = draft(&MARKDOWN);
+        let folder = file.parent().unwrap();
+        std::fs::write(folder.join(META), b"{}").unwrap();
+        let attachment = folder.join("Untitled.txt");
+        std::fs::write(&attachment, "attachment").unwrap();
+        std::fs::remove_file(&file).unwrap();
+
+        assert!(list(&session).is_empty());
+        assert!(discard::Target::verify(&session, &attachment).is_err());
+        assert_eq!(std::fs::read_to_string(attachment).unwrap(), "attachment");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retype_refuses_a_folder_replaced_after_journal_check() {
+        let (_temp, session, file) = draft(&MARKDOWN);
+        std::fs::write(&file, "original").unwrap();
+        BEFORE_RETYPE_RENAME.with(|hook| {
+            hook.set(Some(Box::new(|folder| {
+                let moved = folder.with_extension("moved");
+                std::fs::rename(folder, &moved).unwrap();
+                std::fs::create_dir(folder).unwrap();
+                std::fs::copy(moved.join(META), folder.join(META)).unwrap();
+                std::fs::write(folder.join(FILE), "replacement").unwrap();
+            })));
+        });
+
+        assert!(retype(&session, &file, by_extension("js").unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "replacement");
+        let moved = file.parent().unwrap().with_extension("moved");
+        assert_eq!(
+            std::fs::read_to_string(moved.join(FILE)).unwrap(),
+            "original"
+        );
+        assert!(!moved.join("Untitled.js").exists());
+    }
+
+    #[test]
+    fn retype_refuses_a_source_replaced_after_journal_check() {
+        let (_temp, session, file) = draft(&MARKDOWN);
+        std::fs::write(&file, "original").unwrap();
+        BEFORE_RETYPE_RENAME.with(|hook| {
+            hook.set(Some(Box::new(|folder| {
+                std::fs::rename(folder.join(FILE), folder.join("original.md")).unwrap();
+                std::fs::write(folder.join(FILE), "replacement").unwrap();
+            })));
+        });
+
+        assert!(retype(&session, &file, by_extension("js").unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "replacement");
+        assert_eq!(
+            std::fs::read_to_string(file.with_file_name("original.md")).unwrap(),
+            "original"
+        );
+        assert!(!file.with_extension("js").exists());
+    }
+
+    #[test]
+    fn typed_document_remains_authoritative_with_a_markdown_attachment() {
+        let (_temp, session, file) = draft(by_extension("js").unwrap());
+        let attachment = file.with_extension("md");
+        std::fs::write(&attachment, "attachment").unwrap();
+        assert_eq!(list(&session)[0].file, file);
+        assert!(discard::Target::verify(&session, &attachment).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(list(&session).is_empty());
     }
 
     #[test]
@@ -1036,10 +1037,17 @@ mod tests {
             std::fs::read_to_string(&renamed).unwrap(),
             "const lantern = 42;\n"
         );
+        let folder = renamed.parent().unwrap();
+        assert_eq!(document(folder).as_deref(), Some(renamed.as_path()));
+        assert!(read_meta(folder).unwrap().retype.is_some());
+        recover_before_open(&session, &renamed).unwrap();
+        assert!(read_meta(folder).unwrap().retype.is_none());
         // The renamed file has a single link and remains editable.
         let recovery = recovery_directory(&session);
-        let editor = FileEditor::open(&renamed, &recovery).unwrap();
-        drop(editor);
+        let mut editor = FileEditor::open(&renamed, &recovery).unwrap();
+        editor.set_text("Edited after recovery".into()).unwrap();
+        assert_eq!(editor.save().unwrap(), Save::Saved);
+        assert_eq!(document(folder).as_deref(), Some(renamed.as_path()));
     }
 
     #[test]
