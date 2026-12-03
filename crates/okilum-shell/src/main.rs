@@ -52,7 +52,6 @@ use okilum_shell_viewers::{
 };
 mod reader_archive;
 mod reader_archive_vault;
-mod reader_cache;
 mod reader_capture;
 mod reader_code_file;
 #[cfg(any(unix, windows))]
@@ -322,7 +321,9 @@ use okilum_shell_kit::{
 use okilum_shell_platform::own_window_capture;
 #[cfg(windows)]
 use okilum_shell_platform::{markdown_handler, url_protocol};
-use okilum_shell_platform::{note_paste, note_upload, pdf_engine, platform, reader_trash_fs};
+use okilum_shell_platform::{
+    note_paste, note_upload, pdf_engine, platform, reader_cache, reader_trash_fs,
+};
 // Former app modules, now in okilum-shell-text (#3235).
 use okilum_shell_text::{
     reader_agent_imports, reader_agent_language, reader_agents_context, reader_code_language,
