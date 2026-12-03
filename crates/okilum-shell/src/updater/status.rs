@@ -30,17 +30,29 @@ pub(crate) enum CheckStatus {
 pub(crate) struct UpdateState {
     generation: u64,
     pub status: CheckStatus,
+    fallback_dns: bool,
 }
 impl UpdateState {
     pub const fn new() -> Self {
         Self {
             generation: 0,
             status: CheckStatus::Idle,
+            fallback_dns: false,
         }
     }
     pub fn set(&mut self, status: CheckStatus) {
         self.generation += 1;
+        if matches!(status, CheckStatus::Idle | CheckStatus::Checking) {
+            self.fallback_dns = false;
+        }
         self.status = status;
+    }
+    #[cfg(target_os = "linux")]
+    fn set_fallback_dns(&mut self, used: bool) {
+        if self.fallback_dns != used {
+            self.generation += 1;
+            self.fallback_dns = used;
+        }
     }
     pub fn begin_restart(&mut self) -> bool {
         if !matches!(
@@ -67,6 +79,13 @@ pub(crate) fn set(status: CheckStatus) {
 }
 pub(crate) fn get() -> CheckStatus {
     STATUS.lock().unwrap().status.clone()
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn set_fallback_dns(used: bool) {
+    STATUS.lock().unwrap().set_fallback_dns(used);
+}
+pub(crate) fn fallback_dns() -> bool {
+    STATUS.lock().unwrap().fallback_dns
 }
 pub(crate) fn begin_restart() -> bool {
     STATUS.lock().unwrap().begin_restart()
@@ -105,6 +124,24 @@ pub(crate) fn text(status: &CheckStatus, now: SystemTime) -> Option<String> {
         CheckStatus::Note(note) => note.clone(),
         CheckStatus::Failed(error) => format!("Couldn’t check for updates: {error}"),
     })
+}
+
+/// The inline status line, annotated when the check/download resolved via DoH fallback (#3472).
+pub(crate) fn text_with_dns(
+    status: &CheckStatus,
+    used_fallback_dns: bool,
+    now: SystemTime,
+) -> Option<String> {
+    let mut line = text(status, now)?;
+    if used_fallback_dns
+        && !matches!(
+            status,
+            CheckStatus::Idle | CheckStatus::Checking | CheckStatus::Failed(_)
+        )
+    {
+        line.push_str(" · via fallback DNS");
+    }
+    Some(line)
 }
 
 pub(crate) fn in_flight() -> bool {
@@ -154,7 +191,7 @@ fn elapsed(ago: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[test]
     fn lines_name_each_outcome_and_idle_shows_nothing() {
@@ -202,6 +239,35 @@ mod tests {
         assert_eq!(generation(), before + 2);
         assert_eq!(get(), CheckStatus::Checking);
         set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn fallback_dns_annotation_appears_on_resolved_outcomes_only() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        assert_eq!(
+            text_with_dns(&CheckStatus::UpToDate(now), true, now).as_deref(),
+            Some("Up to date · checked just now · via fallback DNS")
+        );
+        assert_eq!(
+            text_with_dns(&CheckStatus::Available("0.1.9999".into()), true, now).as_deref(),
+            Some("Okilum 0.1.9999 is available — download? · via fallback DNS")
+        );
+        assert_eq!(
+            text_with_dns(&CheckStatus::Ready, true, now).as_deref(),
+            Some("Update ready to install · via fallback DNS")
+        );
+        assert_eq!(
+            text_with_dns(&CheckStatus::Failed("offline".into()), true, now).as_deref(),
+            Some("Couldn’t check for updates: offline")
+        );
+        assert_eq!(
+            text_with_dns(&CheckStatus::Checking, true, now).as_deref(),
+            Some("Checking for updates…")
+        );
+        assert_eq!(
+            text_with_dns(&CheckStatus::UpToDate(now), false, now).as_deref(),
+            Some("Up to date · checked just now")
+        );
     }
 }
 

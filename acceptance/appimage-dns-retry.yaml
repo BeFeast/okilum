@@ -14,12 +14,17 @@ preferences:
 state_files:
   - path: appimage-update-channel
     text: beta
+  - path: appimage-fallback-dns
+    text: "off"
 steps:
-  - id: checking-in-about
+  - id: focus-reader
+    click: [620, 260]
+  - id: open-about
     keys: [comma]
     mods: [ctrl]
-    region: [0, 20, 1366, 720]
-    text: Checking for
+    wait: 2
+    region: [470, 165, 580, 420]
+    text: About
   - id: retry-after-timeout
     wait: 13
     region: [0, 20, 1366, 720]

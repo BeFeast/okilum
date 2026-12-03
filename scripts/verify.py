@@ -792,6 +792,7 @@ def run(args, scenario, output, result):
         t3_opened_url = None
         update_proxy = None
         dns_marker = None
+        dns_min_attempts = 2
         try:
             fault = scenario.get('stall_appimage_update')
             if fault:
@@ -800,15 +801,30 @@ def run(args, scenario, output, result):
                 image.write_bytes(b'AppImage update target fixture')
                 image.chmod(0o700)
                 rig.env['APPIMAGE'] = str(image)
-                if fault == 'dns':
+                if fault in ('dns', 'dns_fallback', 'dns_fallback_blocked'):
                     shim = root / 'stall-update-dns.so'
                     command('cc', '-shared', '-fPIC', str(ROOT / 'scripts/appimage/stall-update-dns.c'),
                             '-o', str(shim), '-ldl')
                     dns_marker = root / 'dns-lookups'
+                    dns_min_attempts = 1 if fault == 'dns_fallback' else 2
                     for name in ('https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'):
                         rig.env.pop(name, None)
                         rig.env.pop(name.upper(), None)
                     rig.env.update(LD_PRELOAD=str(shim), OKILUM_VERIFY_DNS_MARKER=str(dns_marker))
+                    if fault == 'dns_fallback_blocked':
+                        rig.env['OKILUM_VERIFY_BLOCK_DOH'] = '1'
+                    if fault == 'dns_fallback':
+                        gpgv_bin = shutil.which('gpgv')
+                        require(gpgv_bin is not None, 'gpgv is required for dns_fallback scenario')
+                        fixture_bin = root / 'appimage-fixture'
+                        fixture_bin.mkdir()
+                        fixture = fixture_bin / 'okilum'
+                        try:
+                            os.link(binary, fixture)
+                        except OSError:
+                            shutil.copy2(binary, fixture)
+                        binary = str(fixture)
+                        (fixture_bin / 'gpgv').symlink_to(gpgv_bin)
                 else:
                     update_proxy = socket.socket()
                     update_proxy.bind(('127.0.0.1', 0))
@@ -1116,7 +1132,10 @@ def run(args, scenario, output, result):
             if dns_marker is not None:
                 lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
                 result['update_dns_attempts'] = lookups.count('lookup')
-                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= 2
+                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= dns_min_attempts
+                if fault == 'dns_fallback_blocked':
+                    result['blocked_doh_attempts'] = lookups.count('doh')
+                    result['passed'] = result['passed'] and result['blocked_doh_attempts'] >= 2
             if update_proxy is not None:
                 update_proxy.setblocking(False)
                 # An unanswered connection must have reached the fixture.
