@@ -1,0 +1,141 @@
+# Open synthetic standalone AVI and MKV clips on Linux. Verify explicit Play,
+# motion across color segments (red -> green), and primary audio tone in both
+# containers. Then open a corrupt MKV file and confirm a readable error while
+# preserving Open with default app.
+generate:
+  - path: Clip.avi
+    kind: video
+    vcodec: mpeg4
+    acodec: pcm_s16le
+    audio_hz: 440
+    segment_seconds: 6
+  - path: Clip.mkv
+    kind: video
+    vcodec: libx264
+    acodec: aac
+    audio_hz: 440
+    segment_seconds: 6
+  - path: Broken.mkv
+    kind: text
+    text: This fixture is not a video.
+open: Clip.avi
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [314, 130, 380, 55]
+ready_text: "Clip.avi"
+wait_for_vault: 20
+steps:
+  - id: avi-explicit-play
+    text: Play
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+    audio:
+      duration: 0.4
+      max_rms: 0.01
+  - id: avi-red-with-tone
+    click_word: Play
+    click_region: [314, 190, 200, 36]
+    wait: 0.6
+    text: Playing
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      min_rms: 0.05
+      tone_hz: 440
+      min_tone_ratio: 0.5
+  - id: avi-green-motion
+    wait: 3.5
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+  - id: avi-stop
+    click_word: Stop
+    click_region: [314, 190, 260, 36]
+    wait: 0.4
+    text: Play
+    region: [314, 190, 520, 36]
+    audio:
+      duration: 0.4
+      max_rms: 0.01
+  - id: quick-open-mkv
+    keys: [k]
+    mods: [ctrl]
+  - id: find-mkv
+    type: Clip.mkv
+  - id: open-mkv
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+    audio:
+      duration: 0.4
+      max_rms: 0.01
+  - id: mkv-red-with-tone
+    click_word: Play
+    click_region: [314, 190, 200, 36]
+    wait: 0.6
+    text: Playing
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      min_rms: 0.05
+      tone_hz: 440
+      min_tone_ratio: 0.5
+  - id: mkv-green-motion
+    wait: 3.5
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+  - id: mkv-stop
+    click_word: Stop
+    click_region: [314, 190, 260, 36]
+    wait: 0.4
+    text: Play
+    region: [314, 190, 520, 36]
+    audio:
+      duration: 0.4
+      max_rms: 0.01
+  - id: quick-open-broken
+    keys: [k]
+    mods: [ctrl]
+  - id: find-broken-mkv
+    type: Broken.mkv
+  - id: open-broken-mkv
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: [314, 190, 520, 36]
+  - id: broken-mkv-error
+    click_word: Play
+    click_region: [314, 190, 200, 36]
+    wait: 0.8
+    text: FFmpeg could not play this video
+    region: [314, 229, 430, 28]
+  - id: broken-mkv-fallback
+    text: Open with default app
+    region: [314, 256, 520, 43]

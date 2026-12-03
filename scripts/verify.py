@@ -171,19 +171,25 @@ def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
         'peak': round(peak, 6),
     }
     if target_hz is not None:
-        # Goertzel power at target_hz relative to total signal power.
-        omega = 2.0 * math.pi * float(target_hz) / sample_rate
-        coeff = 2.0 * math.cos(omega)
-        s1 = 0.0
-        s2 = 0.0
-        for sample in mono:
-            s0 = sample + coeff * s1 - s2
-            s2 = s1
-            s1 = s0
-        tone_power = (s1 * s1 + s2 * s2 - coeff * s1 * s2) * 2.0 / frames
-        ratio = (tone_power / power) if power > 1e-12 else 0.0
+        def goertzel_ratio(hz):
+            omega = 2.0 * math.pi * float(hz) / sample_rate
+            coeff = 2.0 * math.cos(omega)
+            s1 = 0.0
+            s2 = 0.0
+            for sample in mono:
+                s0 = sample + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            tone_power = (s1 * s1 + s2 * s2 - coeff * s1 * s2) * 2.0 / frames
+            return round(min(1.0, max(0.0, (tone_power / power) if power > 1e-12 else 0.0)), 4)
+
+        ratio = goertzel_ratio(target_hz)
         metrics['tone_hz'] = float(target_hz)
-        metrics['tone_ratio'] = round(min(1.0, max(0.0, ratio)), 4)
+        metrics['tone_ratio'] = ratio
+        if ratio < 0.5 and power > 1e-12:
+            # Coarse zero-crossing estimate to help diagnose frequency mismatches.
+            crossings = sum(1 for i in range(1, len(mono)) if mono[i - 1] <= 0.0 < mono[i])
+            metrics['est_hz'] = round(crossings * sample_rate / len(mono), 1)
     return metrics
 
 
@@ -352,6 +358,47 @@ def generate_tar_gz(spec):
     return buf.getvalue()
 
 
+def generate_video(spec, target):
+    """Generate a small synthetic two-color video (red -> green) with optional tone."""
+    seg_secs = float(spec.get('segment_seconds', 3))
+    total_secs = seg_secs * 2
+    width = int(spec.get('width', 320))
+    height = int(spec.get('height', 180))
+    fps = int(spec.get('fps', 12))
+    colors = spec.get('colors', ['red', 'lime'])
+    require(len(colors) == 2, f'Video fixture requires two colors: {spec}')
+    ext = target.suffix.lower().lstrip('.')
+    container = spec.get('container') or {
+        'avi': 'avi',
+        'mkv': 'matroska',
+        'mp4': 'mp4',
+    }.get(ext)
+    require(container is not None, f'Unsupported video fixture extension: {target.name}')
+    vcodec = spec.get('vcodec') or ('mpeg4' if container == 'avi' else 'libx264')
+    args = [
+        'ffmpeg', '-y', '-nostdin', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', f'color=c={colors[0]}:s={width}x{height}:r={fps}:d={seg_secs}',
+        '-f', 'lavfi', '-i', f'color=c={colors[1]}:s={width}x{height}:r={fps}:d={seg_secs}',
+    ]
+    audio_hz = spec.get('audio_hz')
+    if audio_hz is not None:
+        args += [
+            '-f', 'lavfi', '-i',
+            f'sine=frequency={float(audio_hz)}:sample_rate=48000:duration={total_secs}',
+        ]
+    args += [
+        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+        '-map', '[v]',
+    ]
+    if audio_hz is not None:
+        acodec = spec.get('acodec') or ('pcm_s16le' if container == 'avi' else 'aac')
+        args += ['-map', '2:a:0', '-c:a', acodec, '-ac', '2', '-ar', '48000']
+    else:
+        args += ['-an']
+    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container, str(target)]
+    command(*args)
+
+
 def write_fixtures(vault, specs):
     for spec in specs:
         path = spec['path']
@@ -383,6 +430,9 @@ def write_fixtures(vault, specs):
             continue
         if kind == 'tar_gz':
             target.write_bytes(generate_tar_gz(spec))
+            continue
+        if kind == 'video':
+            generate_video(spec, target)
             continue
         require(kind in ('markdown', 'json'), f'Unknown fixture kind: {kind}')
         target.write_bytes(generate_markdown(spec) if kind == 'markdown' else generate_json(spec))

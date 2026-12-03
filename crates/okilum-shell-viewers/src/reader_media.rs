@@ -113,10 +113,7 @@ impl VideoCard {
             .to_string_lossy()
             .into_owned();
         #[cfg(target_os = "linux")]
-        let can_preview = _standalone
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+        let can_preview = _standalone && playback::supports_path(&path);
         let probe_root = root.clone();
         let worker = cx
             .background_executor()

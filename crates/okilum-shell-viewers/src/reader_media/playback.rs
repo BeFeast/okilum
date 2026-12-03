@@ -1,9 +1,10 @@
-//! Full-length standalone MP4 playback on Linux using host FFmpeg for video
-//! frames and the existing rodio/CPAL output path for the primary AAC audio
-//! track, synchronized by a shared playback clock.
+//! Full-length standalone MP4, AVI, and MKV playback on Linux using host FFmpeg
+//! for video frames and the existing rodio/CPAL output path for the primary
+//! audio track (Symphonia for MP4, host FFmpeg PCM for AVI and MKV),
+//! synchronized by a shared playback clock.
 use super::*;
 use async_channel::{Sender, TryRecvError, TrySendError};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink};
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use std::{
     fs::File,
     io::{self, Read},
@@ -23,10 +24,50 @@ const HEIGHT: u32 = 270;
 const FPS: u32 = 12;
 const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 const FRAME_QUEUE_CAP: usize = 4;
+const AUDIO_CHANNELS: u16 = 2;
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHUNK_SAMPLES: usize = 4096;
+const AUDIO_CHUNK_BYTES: usize = AUDIO_CHUNK_SAMPLES * std::mem::size_of::<f32>();
+const AUDIO_QUEUE_CAP: usize = 16;
+const AUDIO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const LATE_DROP_THRESHOLD: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoContainer {
+    Mp4,
+    Avi,
+    Mkv,
+}
+
+impl VideoContainer {
+    fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("mp4") {
+            Some(Self::Mp4)
+        } else if ext.eq_ignore_ascii_case("avi") {
+            Some(Self::Avi)
+        } else if ext.eq_ignore_ascii_case("mkv") {
+            Some(Self::Mkv)
+        } else {
+            None
+        }
+    }
+
+    fn ffmpeg_input_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Mp4 => &["-f", "mov", "-enable_drefs", "0"],
+            Self::Avi => &["-f", "avi"],
+            Self::Mkv => &["-f", "matroska"],
+        }
+    }
+}
+
+pub(super) fn supports_path(path: &Path) -> bool {
+    VideoContainer::from_path(path).is_some()
+}
 
 pub(super) fn player(
     root: &Path,
@@ -389,24 +430,231 @@ fn sync_decision(pts: Duration, clock_pos: Duration, has_queued_frames: bool) ->
     }
 }
 
+struct PcmStreamSource {
+    current: Vec<f32>,
+    cursor: usize,
+    sample_rate: u32,
+    rx: mpsc::Receiver<Vec<f32>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl PcmStreamSource {
+    fn new(
+        first: Vec<f32>,
+        sample_rate: u32,
+        rx: mpsc::Receiver<Vec<f32>>,
+        stopped: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            current: first,
+            cursor: 0,
+            sample_rate,
+            rx,
+            stopped,
+        }
+    }
+}
+
+impl Iterator for PcmStreamSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            if self.cursor < self.current.len() {
+                let sample = self.current[self.cursor];
+                self.cursor += 1;
+                return Some(sample);
+            }
+            match self.rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(chunk) => {
+                    self.current = chunk;
+                    self.cursor = 0;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
+impl Source for PcmStreamSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        AUDIO_CHANNELS
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+struct AudioWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioWorker {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AudioWorker {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 enum AudioPipeline {
     Ready {
         _stream: OutputStream,
         sink: Sink,
         output_error: Arc<Mutex<Option<String>>>,
+        worker: Option<AudioWorker>,
     },
     NoAudioTrack,
     OutputUnavailable,
 }
 
+impl Drop for AudioPipeline {
+    fn drop(&mut self) {
+        if let Self::Ready { sink, worker, .. } = self {
+            if let Some(worker) = worker {
+                worker.stop.store(true, Ordering::Release);
+            }
+            sink.stop();
+            if let Some(mut worker) = worker.take() {
+                worker.stop_and_join();
+            }
+        }
+    }
+}
+
 impl AudioPipeline {
-    fn open(file: File) -> Self {
-        let Ok(decoder) = Decoder::try_from(file) else {
+    fn open(
+        file: File,
+        container: VideoContainer,
+        paused: Arc<AtomicBool>,
+        session_stopped: &Arc<AtomicBool>,
+    ) -> Self {
+        match container {
+            VideoContainer::Mp4 => {
+                let Ok(decoder) = Decoder::try_from(file) else {
+                    return Self::NoAudioTrack;
+                };
+                Self::open_with_source(decoder, None)
+            }
+            VideoContainer::Avi | VideoContainer::Mkv => {
+                Self::open_ffmpeg(file, container, paused, session_stopped)
+            }
+        }
+    }
+
+    fn open_ffmpeg(
+        file: File,
+        container: VideoContainer,
+        paused: Arc<AtomicBool>,
+        session_stopped: &Arc<AtomicBool>,
+    ) -> Self {
+        let output_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let error_slot = output_error.clone();
+        let opened_stream = OutputStreamBuilder::from_default_device()
+            .ok()
+            .and_then(|builder| {
+                builder
+                    .with_error_callback(move |error| {
+                        *error_slot.lock().unwrap() = Some(error.to_string());
+                    })
+                    .open_stream()
+                    .ok()
+            });
+        // Match the output stream's native sample rate so FFmpeg handles any
+        // resampling cleanly and rodio passes frames through without rate-converter drops.
+        let sample_rate = opened_stream
+            .as_ref()
+            .map_or(AUDIO_SAMPLE_RATE, |stream| stream.config().sample_rate());
+
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = audio_stop.clone();
+        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(AUDIO_QUEUE_CAP);
+        let Ok(handle) = thread::Builder::new()
+            .name("video-audio-decode".into())
+            .spawn(move || {
+                decode_audio_ffmpeg(file, container, sample_rate, pcm_tx, paused, worker_stop)
+            })
+        else {
             return Self::NoAudioTrack;
         };
+        let mut worker = AudioWorker {
+            stop: audio_stop.clone(),
+            handle: Some(handle),
+        };
+
+        let deadline = Instant::now() + AUDIO_PROBE_TIMEOUT;
+        let first_chunk = loop {
+            if session_stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
+                drop(pcm_rx);
+                worker.stop_and_join();
+                return Self::NoAudioTrack;
+            }
+            match pcm_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(chunk) if !chunk.is_empty() => break chunk,
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(pcm_rx);
+                    worker.stop_and_join();
+                    return Self::NoAudioTrack;
+                }
+            }
+        };
+
+        let Some(mut stream) = opened_stream else {
+            drop(pcm_rx);
+            worker.stop_and_join();
+            return Self::OutputUnavailable;
+        };
+        stream.log_on_drop(false);
+        let sink = Sink::connect_new(stream.mixer());
+        sink.pause();
+        sink.append(PcmStreamSource::new(
+            first_chunk,
+            sample_rate,
+            pcm_rx,
+            audio_stop,
+        ));
+        Self::Ready {
+            _stream: stream,
+            sink,
+            output_error,
+            worker: Some(worker),
+        }
+    }
+
+    fn open_with_source<S>(source: S, mut worker: Option<AudioWorker>) -> Self
+    where
+        S: Source + Send + 'static,
+    {
         let output_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let error_slot = output_error.clone();
         let Ok(builder) = OutputStreamBuilder::from_default_device() else {
+            drop(source);
+            if let Some(worker) = worker.as_mut() {
+                worker.stop_and_join();
+            }
             return Self::OutputUnavailable;
         };
         let Ok(mut stream) = builder
@@ -415,16 +663,21 @@ impl AudioPipeline {
             })
             .open_stream()
         else {
+            drop(source);
+            if let Some(worker) = worker.as_mut() {
+                worker.stop_and_join();
+            }
             return Self::OutputUnavailable;
         };
         stream.log_on_drop(false);
         let sink = Sink::connect_new(stream.mixer());
         sink.pause();
-        sink.append(decoder);
+        sink.append(source);
         Self::Ready {
             _stream: stream,
             sink,
             output_error,
+            worker,
         }
     }
 
@@ -470,11 +723,146 @@ impl AudioPipeline {
     }
 
     fn stop_and_clear(&mut self) {
-        if let Self::Ready { sink, .. } = self {
-            sink.stop();
-        }
         *self = Self::NoAudioTrack;
     }
+}
+
+fn bytes_to_f32_samples(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<{ std::mem::size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn send_audio_chunk(
+    pcm_tx: &mpsc::SyncSender<Vec<f32>>,
+    mut samples: Vec<f32>,
+    stopped: &Arc<AtomicBool>,
+) -> bool {
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match pcm_tx.try_send(samples) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                samples = returned;
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn decode_audio_ffmpeg(
+    file: File,
+    container: VideoContainer,
+    sample_rate: u32,
+    pcm_tx: mpsc::SyncSender<Vec<f32>>,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+) {
+    let Ok((mut reader, writer)) = UnixStream::pair() else {
+        return;
+    };
+    if reader
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .is_err()
+    {
+        return;
+    }
+    let sample_rate_arg = sample_rate.to_string();
+    let Ok(mut child) = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-max_alloc",
+            "67108864",
+            "-protocol_whitelist",
+            "file",
+        ])
+        .args(container.ffmpeg_input_args())
+        .args([
+            "-threads",
+            "1",
+            "-i",
+            "/proc/self/fd/0",
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "2",
+            "-ar",
+            &sample_rate_arg,
+            "-c:a",
+            "pcm_f32le",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .stdin(file)
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    let mut raw = vec![0u8; AUDIO_CHUNK_BYTES];
+    let mut offset = 0usize;
+    let mut last_progress = Instant::now();
+
+    while !stopped.load(Ordering::Acquire) {
+        if paused.load(Ordering::Acquire) {
+            last_progress = Instant::now();
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        match reader.read(&mut raw[offset..]) {
+            Ok(0) => {
+                let aligned = offset - (offset % std::mem::size_of::<f32>());
+                if aligned > 0 {
+                    let samples = bytes_to_f32_samples(&raw[..aligned]);
+                    let _ = send_audio_chunk(&pcm_tx, samples, &stopped);
+                }
+                break;
+            }
+            Ok(count) => {
+                offset += count;
+                last_progress = Instant::now();
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if last_progress.elapsed() >= STALL_TIMEOUT {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        }
+        if offset == AUDIO_CHUNK_BYTES {
+            let samples = bytes_to_f32_samples(&raw);
+            offset = 0;
+            if !send_audio_chunk(&pcm_tx, samples, &stopped) {
+                break;
+            }
+            last_progress = Instant::now();
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn send_frame_to_ui(ui_tx: &Sender<UiEvent>, pixels: Vec<u8>) -> bool {
@@ -497,6 +885,9 @@ fn run_session(
 ) -> anyhow::Result<()> {
     let root = root.canonicalize()?;
     let path = reader_files::checked_path(&root, relative)?;
+    let container = VideoContainer::from_path(&path).ok_or_else(|| {
+        anyhow::anyhow!("This video format is not supported for in-app playback.")
+    })?;
     anyhow::ensure!(path.is_file(), "The video file is no longer available.");
     let video_file = File::open(&path)?;
     let fd_path = format!("/proc/self/fd/{}", video_file.as_raw_fd());
@@ -509,16 +900,25 @@ fn run_session(
 
     let paused = Arc::new(AtomicBool::new(false));
     let paused_decode = paused.clone();
+    let paused_audio = paused.clone();
     let decode_stop = Arc::new(AtomicBool::new(false));
     let decode_stop_worker = decode_stop.clone();
     let (frame_tx, frame_rx) = async_channel::bounded::<DecodedFrame>(FRAME_QUEUE_CAP);
 
     let decode_handle = thread::Builder::new()
         .name("video-decode".into())
-        .spawn(move || decode_video(video_file, frame_tx, paused_decode, decode_stop_worker))
+        .spawn(move || {
+            decode_video(
+                video_file,
+                container,
+                frame_tx,
+                paused_decode,
+                decode_stop_worker,
+            )
+        })
         .map_err(|_| anyhow::anyhow!("Could not start the video decoder."))?;
 
-    let mut audio = AudioPipeline::open(audio_file);
+    let mut audio = AudioPipeline::open(audio_file, container, paused_audio, stopped);
     let mut clock = PlaybackClock::new_paused();
     let mut is_paused = false;
 
@@ -785,6 +1185,7 @@ fn wait_command(
 
 fn decode_video(
     file: File,
+    container: VideoContainer,
     frame_tx: Sender<DecodedFrame>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -792,7 +1193,7 @@ fn decode_video(
     let (mut reader, writer) = UnixStream::pair()?;
     reader.set_read_timeout(Some(Duration::from_millis(100)))?;
     // Pass the already checked, seekable file as stdin. A file protocol and
-    // MOV demuxer whitelist keeps playlists and remote inputs out of this path.
+    // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
     let mut child = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -802,10 +1203,9 @@ fn decode_video(
             "67108864",
             "-protocol_whitelist",
             "file",
-            "-f",
-            "mov",
-            "-enable_drefs",
-            "0",
+        ])
+        .args(container.ffmpeg_input_args())
+        .args([
             "-threads",
             "2",
             "-i",
@@ -942,7 +1342,6 @@ fn read_frames(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-    use rodio::Source;
 
     #[test]
     fn playback_clock_tracks_audio_pauses_resumes_and_hands_off() {
@@ -1051,5 +1450,168 @@ mod tests {
             Decoder::try_from(video_only).is_err(),
             "Prism.mp4 is video-only and must not report an audio track"
         );
+    }
+
+    #[test]
+    fn video_container_maps_supported_extensions_and_ffmpeg_args() {
+        assert_eq!(
+            VideoContainer::from_path(Path::new("clip.mp4")),
+            Some(VideoContainer::Mp4)
+        );
+        assert_eq!(
+            VideoContainer::from_path(Path::new("CLIP.AVI")),
+            Some(VideoContainer::Avi)
+        );
+        assert_eq!(
+            VideoContainer::from_path(Path::new("movie.Mkv")),
+            Some(VideoContainer::Mkv)
+        );
+        assert_eq!(VideoContainer::from_path(Path::new("clip.mov")), None);
+        assert_eq!(VideoContainer::from_path(Path::new("clip.webm")), None);
+        assert_eq!(
+            VideoContainer::Mp4.ffmpeg_input_args(),
+            &["-f", "mov", "-enable_drefs", "0"]
+        );
+        assert_eq!(VideoContainer::Avi.ffmpeg_input_args(), &["-f", "avi"]);
+        assert_eq!(VideoContainer::Mkv.ffmpeg_input_args(), &["-f", "matroska"]);
+    }
+
+    #[test]
+    fn pcm_stream_source_yields_chunks_and_honors_stop() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let stopped = Arc::new(AtomicBool::new(false));
+        tx.send(vec![0.5, -0.5]).unwrap();
+        drop(tx);
+
+        let source =
+            PcmStreamSource::new(vec![0.25, -0.25], AUDIO_SAMPLE_RATE, rx, stopped.clone());
+        assert_eq!(source.channels(), AUDIO_CHANNELS);
+        assert_eq!(source.sample_rate(), AUDIO_SAMPLE_RATE);
+        let samples: Vec<f32> = source.collect();
+        assert_eq!(samples, vec![0.25, -0.25, 0.5, -0.5]);
+
+        let (_tx2, rx2) = mpsc::sync_channel(4);
+        stopped.store(true, Ordering::Release);
+        let mut stopped_source = PcmStreamSource::new(vec![1.0], AUDIO_SAMPLE_RATE, rx2, stopped);
+        assert_eq!(stopped_source.next(), None);
+    }
+
+    #[test]
+    fn ffmpeg_decodes_avi_and_mkv_video_and_audio_and_rejects_corrupt() {
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let avi_path = dir.path().join("sample.avi");
+        let mkv_path = dir.path().join("sample.mkv");
+        let corrupt_path = dir.path().join("corrupt.mkv");
+        std::fs::write(&corrupt_path, b"not a valid matroska file").unwrap();
+
+        for (path, container, vcodec, acodec) in [
+            (&avi_path, "avi", "mpeg4", "pcm_s16le"),
+            (&mkv_path, "matroska", "mpeg4", "aac"),
+        ] {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=160x90:r=12:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-c:v",
+                    vcodec,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    acodec,
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-f",
+                    container,
+                ])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to generate {}", path.display());
+        }
+
+        for (path, container) in [
+            (&avi_path, VideoContainer::Avi),
+            (&mkv_path, VideoContainer::Mkv),
+        ] {
+            let (frame_tx, frame_rx) = async_channel::bounded(FRAME_QUEUE_CAP);
+            let paused = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let file = File::open(path).unwrap();
+            let stopped_worker = stopped.clone();
+            let handle = thread::spawn(move || {
+                decode_video(file, container, frame_tx, paused, stopped_worker)
+            });
+            let first_frame = frame_rx
+                .recv_blocking()
+                .expect("expected at least one decoded video frame");
+            assert_eq!(first_frame.pixels.len(), FRAME_BYTES);
+            stopped.store(true, Ordering::Release);
+            drop(frame_rx);
+            handle.join().unwrap().unwrap();
+
+            let (pcm_tx, pcm_rx) = mpsc::sync_channel(AUDIO_QUEUE_CAP);
+            let audio_paused = Arc::new(AtomicBool::new(false));
+            let audio_stopped = Arc::new(AtomicBool::new(false));
+            let audio_file = File::open(path).unwrap();
+            let audio_stopped_worker = audio_stopped.clone();
+            let audio_handle = thread::spawn(move || {
+                decode_audio_ffmpeg(
+                    audio_file,
+                    container,
+                    AUDIO_SAMPLE_RATE,
+                    pcm_tx,
+                    audio_paused,
+                    audio_stopped_worker,
+                );
+            });
+            let chunk = pcm_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected decoded primary audio samples");
+            let peak = chunk.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+            assert!(peak > 0.05, "expected audible PCM tone, got peak {peak}");
+            audio_stopped.store(true, Ordering::Release);
+            drop(pcm_rx);
+            audio_handle.join().unwrap();
+        }
+
+        let (frame_tx, frame_rx) = async_channel::bounded(FRAME_QUEUE_CAP);
+        let paused = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let corrupt = File::open(&corrupt_path).unwrap();
+        let result = decode_video(corrupt, VideoContainer::Mkv, frame_tx, paused, stopped);
+        drop(frame_rx);
+        assert!(
+            result.is_err(),
+            "corrupt MKV must fail with a readable error"
+        );
+    }
+
+    #[test]
+    fn audio_pipeline_drop_and_stop_and_clear_do_not_recurse() {
+        let mut pipeline = AudioPipeline::NoAudioTrack;
+        pipeline.stop_and_clear();
+        assert_eq!(pipeline.state(), AudioState::NoAudioTrack);
     }
 }
