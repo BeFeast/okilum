@@ -12,11 +12,11 @@ import sys
 INVALID = 2
 
 
-def build_info(binary):
+def build_info(binary, *, env=None):
     """`okilum --build-info` as a dict, or None for a binary that predates it."""
     try:
         result = subprocess.run([str(binary), '--build-info'], capture_output=True,
-                                text=True, timeout=30)
+                                text=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
@@ -29,8 +29,8 @@ def build_info(binary):
     return info if 'gpui-test-support' in info else None
 
 
-def require_app_binary(binary):
-    info = build_info(binary)
+def require_app_binary(binary, *, env=None):
+    info = build_info(binary, env=env)
     if info is None:
         print(f'warning: {binary} predates --build-info (#1043); '
               'cannot verify it was built without GPUI test-support', file=sys.stderr)
