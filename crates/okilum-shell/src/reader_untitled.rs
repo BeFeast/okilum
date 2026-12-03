@@ -20,7 +20,7 @@ const DIRECTORY: &str = "untitled";
 /// of another type (#3474) is `Untitled.<extension>`; `document` finds it.
 pub(super) const FILE: &str = "Untitled.md";
 /// The name of every draft document, before its extension.
-pub(super) const STEM: &str = "Untitled";
+pub(super) use okilum_shell_kit::draft_types::STEM;
 const META: &str = "draft.json";
 /// Written when Save put the text and attachments elsewhere: a manifest of
 /// exactly what was saved. It counts only while it still matches the folder.

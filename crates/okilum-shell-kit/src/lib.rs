@@ -16,6 +16,7 @@ pub mod brand;
 pub mod clock;
 pub mod code_view;
 pub mod count_label;
+pub mod draft_types;
 pub mod font_role;
 pub mod lucide;
 #[cfg(target_os = "macos")]

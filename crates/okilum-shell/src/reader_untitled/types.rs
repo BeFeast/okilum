@@ -7,259 +7,19 @@
 //! draft as a chosen type; «Change type…» renames the open draft's document
 //! inside its own folder, keeping its text. The rename never replaces a file
 //! and happens only after every editor has let go of the draft and its newest
-//! text is on disk; any failure leaves the original draft as it was.
+//! text is on disk; any failure leaves the original draft as it was. The type
+//! table, recent types and picker widget live in `okilum_shell_kit::draft_types`.
 use super::*;
 mod storage;
 use anyhow::ensure;
-use gpui_base::ElementExt as _;
 use okilum_core::file_editor::{FileEditor, Save};
+pub(crate) use okilum_shell_kit::draft_types::{
+    bind_keys, by_extension, ChangeDraftType, CloseTypePicker, DraftType, NewDraftOfType,
+    TypeAccept, TypeNext, TypePicker, TypePrevious, CHANGE_LABEL, MARKDOWN, NEW_LABEL, TYPES,
+};
+use okilum_shell_kit::draft_types::{ordered, remember};
 pub(crate) use storage::recover_before_open;
 pub(super) use storage::PendingMove;
-
-gpui::actions!(
-    draft_type,
-    [
-        NewDraftOfType,
-        ChangeDraftType,
-        TypeAccept,
-        TypeNext,
-        TypePrevious,
-        CloseTypePicker
-    ]
-);
-
-pub(crate) const CHANGE_LABEL: &str = "Change type…";
-pub(crate) const NEW_LABEL: &str = "New draft of type…";
-#[cfg(any(windows, test))]
-pub(crate) const NEW_OF_TYPE_KEY_WINDOWS: &str = "alt-t";
-#[cfg(target_os = "macos")]
-pub(crate) const NEW_OF_TYPE_KEY: &str = "cmd-alt-shift-n";
-/// Alt+Shift switches the input language on Windows, Ctrl+Shift+B/F are
-/// taken by Microsoft Pinyin, Ctrl+Shift+N is New Window, and Ctrl+Alt is
-/// AltGr: Alt+T pairs with Alt+N (New scratch) and is free on Windows.
-#[cfg(windows)]
-pub(crate) const NEW_OF_TYPE_KEY: &str = NEW_OF_TYPE_KEY_WINDOWS;
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) const NEW_OF_TYPE_KEY: &str = "alt-shift-n";
-/// Recently chosen types, newest first, one extension per line.
-const RECENT: &str = "untitled-types";
-const RECENT_KEPT: usize = 5;
-
-pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new(NEW_OF_TYPE_KEY, NewDraftOfType, None),
-        KeyBinding::new("enter", TypeAccept, Some("DraftTypePicker > Input")),
-        KeyBinding::new("down", TypeNext, Some("DraftTypePicker > Input")),
-        KeyBinding::new("up", TypePrevious, Some("DraftTypePicker > Input")),
-        KeyBinding::new("escape", CloseTypePicker, Some("DraftTypePicker > Input")),
-    ]);
-}
-
-/// One type a draft can have.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DraftType {
-    pub extension: &'static str,
-    pub name: &'static str,
-    /// Other words that find it: languages and their common extensions.
-    pub aliases: &'static [&'static str],
-}
-
-impl DraftType {
-    /// The draft document's file name for this type.
-    pub fn file_name(&self) -> String {
-        format!("{STEM}.{}", self.extension)
-    }
-
-    fn label(&self) -> String {
-        format!("{} (.{})", self.name, self.extension)
-    }
-
-    /// Typing filters by extension, name or alias; a leading dot is allowed.
-    fn matches(&self, query: &str) -> bool {
-        let query = query.trim().trim_start_matches('.').to_lowercase();
-        query.is_empty()
-            || self.extension.starts_with(&query)
-            || self.name.to_lowercase().contains(&query)
-            || self.aliases.iter().any(|alias| alias.starts_with(&query))
-    }
-}
-
-pub(crate) const MARKDOWN: DraftType = DraftType {
-    extension: "md",
-    name: "Markdown",
-    aliases: &["markdown", "note"],
-};
-
-/// Every type offered, Markdown first. Each extension is one the code viewer
-/// recognises (`reader_code_file::language`), so the draft is highlighted.
-pub(crate) const TYPES: &[DraftType] = &[
-    MARKDOWN,
-    DraftType {
-        extension: "txt",
-        name: "Plain text",
-        aliases: &["text", "plain"],
-    },
-    DraftType {
-        extension: "js",
-        name: "JavaScript",
-        aliases: &["javascript", "node", "ecmascript"],
-    },
-    DraftType {
-        extension: "ts",
-        name: "TypeScript",
-        aliases: &["typescript"],
-    },
-    DraftType {
-        extension: "json",
-        name: "JSON",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "py",
-        name: "Python",
-        aliases: &["python"],
-    },
-    DraftType {
-        extension: "sh",
-        name: "Shell",
-        aliases: &["bash", "shell", "zsh"],
-    },
-    DraftType {
-        extension: "html",
-        name: "HTML",
-        aliases: &["htm"],
-    },
-    DraftType {
-        extension: "css",
-        name: "CSS",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "yaml",
-        name: "YAML",
-        aliases: &["yml"],
-    },
-    DraftType {
-        extension: "toml",
-        name: "TOML",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "xml",
-        name: "XML",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "sql",
-        name: "SQL",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "csv",
-        name: "CSV",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "rs",
-        name: "Rust",
-        aliases: &["rust"],
-    },
-    DraftType {
-        extension: "go",
-        name: "Go",
-        aliases: &["golang"],
-    },
-    DraftType {
-        extension: "java",
-        name: "Java",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "c",
-        name: "C",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "cpp",
-        name: "C++",
-        aliases: &["cplusplus", "cxx", "cc"],
-    },
-    DraftType {
-        extension: "cs",
-        name: "C#",
-        aliases: &["csharp"],
-    },
-    DraftType {
-        extension: "swift",
-        name: "Swift",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "kt",
-        name: "Kotlin",
-        aliases: &["kotlin"],
-    },
-    DraftType {
-        extension: "rb",
-        name: "Ruby",
-        aliases: &["ruby"],
-    },
-    DraftType {
-        extension: "php",
-        name: "PHP",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "lua",
-        name: "Lua",
-        aliases: &[],
-    },
-    DraftType {
-        extension: "diff",
-        name: "Diff",
-        aliases: &["patch"],
-    },
-];
-
-/// The type with exactly this extension, as draft documents are named.
-pub(crate) fn by_extension(extension: &str) -> Option<&'static DraftType> {
-    TYPES.iter().find(|kind| kind.extension == extension)
-}
-
-/// Recently chosen types first, then the rest in list order.
-fn ordered(session: &Path) -> Vec<&'static DraftType> {
-    let recent: Vec<&'static DraftType> = std::fs::read_to_string(session.join(RECENT))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| by_extension(line.trim()))
-        .take(RECENT_KEPT)
-        .collect();
-    let mut all = Vec::with_capacity(TYPES.len());
-    for kind in recent.into_iter().chain(TYPES.iter()) {
-        if !all.contains(&kind) {
-            all.push(kind);
-        }
-    }
-    all
-}
-
-/// Remember a chosen type for the picker. Losing this list loses nothing else.
-fn remember(session: &Path, kind: &DraftType) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let mut kept = vec![kind.extension];
-    for listed in ordered(session).into_iter().take(RECENT_KEPT) {
-        if !kept.contains(&listed.extension) {
-            kept.push(listed.extension);
-        }
-    }
-    kept.truncate(RECENT_KEPT);
-    let mut next = tempfile::NamedTempFile::new_in(session)?;
-    for extension in kept {
-        writeln!(next, "{extension}")?;
-    }
-    next.persist(session.join(RECENT))?;
-    Ok(())
-}
 
 /// Give the draft document `file` the type `kind`, keeping its text. `None`
 /// while an editor still holds it (the caller retries). The newest text is
@@ -378,176 +138,6 @@ enum Purpose {
     Change(ChangeTarget),
 }
 
-pub(crate) struct TypePicker {
-    reader: WeakEntity<Reader>,
-    purpose: Purpose,
-    types: Vec<&'static DraftType>,
-    matches: Vec<&'static DraftType>,
-    current: Option<&'static DraftType>,
-    selected: usize,
-    scroll: ScrollHandle,
-    focus_on_mount: bool,
-    input: Entity<InputState>,
-    _subscription: Subscription,
-}
-
-impl TypePicker {
-    fn new(
-        reader: WeakEntity<Reader>,
-        purpose: Purpose,
-        types: Vec<&'static DraftType>,
-        current: Option<&'static DraftType>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type or extension…"));
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => {
-                    this.filter(cx);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => this.accept(window, cx),
-                _ => {}
-            });
-        Self {
-            reader,
-            purpose,
-            matches: types.clone(),
-            types,
-            current,
-            selected: 0,
-            scroll: ScrollHandle::new(),
-            focus_on_mount: true,
-            input,
-            _subscription: subscription,
-        }
-    }
-
-    fn filter(&mut self, cx: &App) {
-        let query = self.input.read(cx).value().to_string();
-        self.matches = self
-            .types
-            .iter()
-            .copied()
-            .filter(|kind| kind.matches(&query))
-            .collect();
-        self.selected = 0;
-        self.scroll.scroll_to_top_of_item(0);
-    }
-
-    pub(super) fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !self.matches.is_empty() {
-            self.selected = self
-                .selected
-                .saturating_add_signed(delta)
-                .min(self.matches.len() - 1);
-        }
-        self.scroll.scroll_to_item(self.selected);
-        cx.notify();
-    }
-
-    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.reader.update(cx, |reader, cx| {
-            reader.open_drafts.type_picker = None;
-            reader.focus_handle.focus(window, cx);
-            cx.notify();
-        });
-    }
-
-    pub(super) fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(&kind) = self.matches.get(self.selected) else {
-            return;
-        };
-        let purpose = self.purpose.clone();
-        let _ = self.reader.update(cx, |reader, cx| {
-            reader.open_drafts.type_picker = None;
-            reader.focus_handle.focus(window, cx);
-            match purpose {
-                Purpose::New => reader.new_untitled_of_type(kind, window, cx),
-                Purpose::Change(target) => {
-                    reader.change_draft_type_for(kind, Some(target), window, cx)
-                }
-            }
-            cx.notify();
-        });
-    }
-}
-
-impl Render for TypePicker {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_on_mount) {
-            let input = self.input.clone();
-            window.defer(cx, move |window, cx| {
-                input.update(cx, |input, cx| input.focus(window, cx))
-            });
-        }
-        let p = brand::palette(cx);
-        let title = match self.purpose {
-            Purpose::New => "New draft of type",
-            Purpose::Change(_) => "Change draft type",
-        };
-        let rows: Vec<(String, bool)> = self
-            .matches
-            .iter()
-            .map(|kind| (kind.label(), Some(*kind) == self.current))
-            .collect();
-        v_flex()
-            .id("draft-type-picker")
-            .debug_selector(|| "draft-type-picker".into())
-            .occlude()
-            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-            .w(px(320.))
-            .p_2()
-            .gap_2()
-            .rounded_lg()
-            .shadow_lg()
-            .bg(p.surface)
-            .text_color(p.text)
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
-            .key_context("DraftTypePicker")
-            .on_action(cx.listener(|this, _: &TypeAccept, window, cx| this.accept(window, cx)))
-            .on_action(cx.listener(|this, _: &TypeNext, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &TypePrevious, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &CloseTypePicker, window, cx| this.close(window, cx)))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.text_muted)
-                    .child(title),
-            )
-            .child(Input::new(&self.input).prefix(Icon::new(IconName::Search).small()))
-            .child(
-                v_flex()
-                    .id("draft-type-results")
-                    .track_scroll(&self.scroll)
-                    .max_h(px(300.))
-                    .overflow_y_scroll()
-                    .when(self.matches.is_empty(), |d| {
-                        d.child(div().py_2().text_color(p.text_muted).child("—"))
-                    })
-                    .children(rows.into_iter().enumerate().map(|(i, (label, current))| {
-                        h_flex()
-                            .id(("draft-type", i))
-                            .debug_selector(move || format!("draft-type-{i}"))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(i == self.selected, |d| d.bg(p.selected))
-                            .hover(move |d| d.bg(p.selected))
-                            .child(div().flex_1().min_w_0().text_ellipsis().child(label))
-                            .when(current, |d| d.child(Icon::new(IconName::Check).small()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected = i;
-                                this.accept(window, cx);
-                            }))
-                    })),
-            )
-    }
-}
-
 impl Reader {
     pub(crate) fn render_draft_type_picker(&self, window: &Window) -> Option<impl IntoElement> {
         self.open_drafts.type_picker.as_ref().map(|picker| {
@@ -582,8 +172,26 @@ impl Reader {
             },
         };
         let reader = cx.weak_entity();
+        let title = match purpose {
+            Purpose::New => "New draft of type",
+            Purpose::Change(_) => "Change draft type",
+        };
+        let on_done: okilum_shell_kit::draft_types::OnDone = Rc::new(move |kind, window, cx| {
+            let _ = reader.update(cx, |reader, cx| {
+                reader.open_drafts.type_picker = None;
+                reader.focus_handle.focus(window, cx);
+                match (kind, purpose.clone()) {
+                    (None, _) => {}
+                    (Some(kind), Purpose::New) => reader.new_untitled_of_type(kind, window, cx),
+                    (Some(kind), Purpose::Change(target)) => {
+                        reader.change_draft_type_for(kind, Some(target), window, cx)
+                    }
+                }
+                cx.notify();
+            });
+        });
         let types = ordered(&session);
-        let picker = cx.new(|cx| TypePicker::new(reader, purpose, types, current, window, cx));
+        let picker = cx.new(|cx| TypePicker::new(title, types, current, on_done, window, cx));
         self.open_drafts.type_picker = Some(picker);
         cx.notify();
     }
@@ -806,37 +414,6 @@ mod tests {
         assert!(is_document_name(FILE));
         assert!(!is_document_name("Untitled.png"));
         assert!(!is_document_name("Other.js"));
-        let mut extensions: Vec<_> = TYPES.iter().map(|kind| kind.extension).collect();
-        extensions.sort_unstable();
-        extensions.dedup();
-        assert_eq!(extensions.len(), TYPES.len(), "extensions are unique");
-    }
-
-    #[test]
-    fn typing_filters_by_extension_name_or_language() {
-        let find = |query: &str| -> Vec<&str> {
-            TYPES
-                .iter()
-                .filter(|kind| kind.matches(query))
-                .map(|kind| kind.extension)
-                .collect()
-        };
-        assert_eq!(find("javas"), ["js"]);
-        assert_eq!(find(".py"), ["py"]);
-        assert_eq!(find("yml"), ["yaml"]);
-        assert_eq!(find("JSON"), ["json"]);
-        assert_eq!(find("").len(), TYPES.len());
-    }
-
-    #[test]
-    fn recent_types_come_first() {
-        let (_temp, session, _) = draft(&MARKDOWN);
-        assert_eq!(ordered(&session)[0].extension, "md");
-        remember(&session, by_extension("json").unwrap()).unwrap();
-        remember(&session, by_extension("js").unwrap()).unwrap();
-        let order: Vec<_> = ordered(&session).iter().map(|k| k.extension).collect();
-        assert_eq!(&order[..3], ["js", "json", "md"]);
-        assert_eq!(order.len(), TYPES.len(), "no duplicates");
     }
 
     #[test]
@@ -1081,16 +658,6 @@ mod tests {
         std::fs::write(folder.join("Untitled.js"), "js text\n").unwrap();
         assert_eq!(authoritative_document_name(folder), None);
         assert!(list(&session).is_empty());
-    }
-
-    #[test]
-    fn windows_default_shortcut_avoids_pinyin_and_reserved_chords() {
-        assert_ne!(NEW_OF_TYPE_KEY_WINDOWS, "ctrl-shift-b");
-        assert_ne!(NEW_OF_TYPE_KEY_WINDOWS, "ctrl-shift-f");
-        assert_ne!(NEW_OF_TYPE_KEY_WINDOWS, "ctrl-shift-n");
-        let stroke = gpui::Keystroke::parse(NEW_OF_TYPE_KEY_WINDOWS).unwrap();
-        assert!(!(stroke.modifiers.control && stroke.modifiers.alt));
-        assert!(!(stroke.modifiers.alt && stroke.modifiers.shift));
     }
 
     #[test]
