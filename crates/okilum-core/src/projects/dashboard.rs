@@ -1,4 +1,5 @@
 //! Read-only dashboard projection for the selected project folder.
+use crate::agent_skills::{self, Provider, Snapshot};
 use crate::note_templates::{open_folder, read_file};
 use crate::now_feed::{LoadOutcome, NowFeed};
 use crate::render::{atx_heading, heading_section, strip_inline_markdown, without_frontmatter};
@@ -31,6 +32,7 @@ pub struct Blocks {
     /// vault-root contract and every `AGENTS.md` from the vault root down to
     /// the project folder, with their imports. `None` until loaded.
     pub rules: Option<crate::agent_rules::RuleStack>,
+    pub skills: Option<Snapshot>,
 }
 
 pub struct Questions {
@@ -86,8 +88,8 @@ impl Sources {
         let questions = self.state.join(QUESTIONS_PATH);
         crate::now_feed::snapshot_changed(changes)
             || changes.changed.iter().chain(&changes.removed).any(|path| {
-                // An agent file anywhere can be a Rules layer: an ancestor
-                // AGENTS.md outside the project folder or the root contract.
+                // Agent documents include ancestor rules and SKILL.md files,
+                // which can live outside the project folder.
                 crate::agent_imports::is_agent_document(path) || {
                     let path = Path::new(path);
                     self.contains_note(path) || path == questions
@@ -99,6 +101,12 @@ impl Sources {
                     folder.starts_with(path)
                         || (!folder.as_os_str().is_empty() && path.starts_with(folder))
                 }) || questions.starts_with(path)
+                    || self.state.ancestors().any(|scope| {
+                        Provider::ALL.into_iter().any(|provider| {
+                            let skills = scope.join(provider.folder()).join("skills");
+                            skills.starts_with(path) || path.starts_with(&skills)
+                        })
+                    })
             })
     }
 
@@ -147,6 +155,7 @@ impl Sources {
                 .collect(),
             _ => Vec::new(),
         };
+        let project = root.join(&self.state);
         Blocks {
             goal,
             builds,
@@ -154,7 +163,8 @@ impl Sources {
             questions,
             reviews,
             notes: self.recent_notes(&root),
-            rules: Some(crate::agent_rules::discover(&root, &root.join(&self.state))),
+            rules: Some(crate::agent_rules::discover(&root, &project)),
+            skills: Some(agent_skills::discover(&root, &project, &[])),
         }
     }
 
@@ -415,5 +425,37 @@ mod tests {
         assert!(sources.changed(&changed("state/AGENTS.md")));
         assert!(sources.changed(&changed("@AgentContract.md")));
         assert!(!sources.changed(&changed("state/other/plan.md")));
+    }
+
+    #[test]
+    fn ancestor_skills_load_and_invalidate_the_project_dashboard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let scope = "state/.claude/skills";
+        let source = format!("{scope}/release/SKILL.md");
+        fs::create_dir_all(root.join("state/demo")).unwrap();
+        fs::create_dir_all(root.join(scope).join("release")).unwrap();
+        fs::write(root.join(&source), "Prepare a release.").unwrap();
+        let sources = Sources::new(root, &root.join("state/demo")).unwrap();
+
+        let skills = sources.load(root).skills.unwrap();
+        assert_eq!(skills.skills.len(), 1);
+        assert_eq!(skills.skills[0].source, Path::new(&source));
+        assert!(sources.changed(&crate::Changes {
+            changed: [source.clone()].into(),
+            ..Default::default()
+        }));
+        assert!(sources.changed(&crate::Changes {
+            removed: [source].into(),
+            ..Default::default()
+        }));
+        assert!(sources.changed(&crate::Changes {
+            directories: [scope.to_owned()].into(),
+            ..Default::default()
+        }));
+        assert!(!sources.changed(&crate::Changes {
+            directories: ["state/other/.claude/skills".to_owned()].into(),
+            ..Default::default()
+        }));
     }
 }

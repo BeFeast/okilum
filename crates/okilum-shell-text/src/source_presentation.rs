@@ -49,6 +49,8 @@ pub struct ProjectionColors {
     /// H1..H6 (index 0 = H1), as the Reader draws them (#3153).
     pub headings: [gpui::Hsla; 6],
     pub link: gpui::Hsla,
+    /// Theme accent text colour, used for inline `#tag` text when no `tag` slot is set (#3487).
+    pub accent: gpui::Hsla,
     /// Quiet rows such as reference definitions.
     pub muted: gpui::Hsla,
     /// Theme decoration slots (#3154), the same ones the Reader draws.
@@ -521,12 +523,30 @@ impl CachedProvider {
                 })
             })
             .collect();
-        let decorations = projection_decorations(colors, &styles, || {
-            heading_rules()
-                .into_iter()
-                .map(|at| line(at + 1) - 1)
-                .collect()
-        });
+        let decorations = projection_decorations(
+            colors,
+            &styles,
+            || {
+                heading_rules()
+                    .into_iter()
+                    .map(|at| line(at + 1) - 1)
+                    .collect()
+            },
+            || {
+                checked_task_ranges(retained.styles(), |source, bias| {
+                    projection
+                        .map_source(source)
+                        .map(|offset| math.as_ref().map_or(offset, |m| m.forward(offset, bias)))
+                })
+            },
+            || {
+                tag_ranges(retained.styles(), |source, bias| {
+                    projection
+                        .map_source(source)
+                        .map(|offset| math.as_ref().map_or(offset, |m| m.forward(offset, bias)))
+                })
+            },
+        );
         let mut line_indents = metadata.indents(&projection);
         for indent in &mut line_indents {
             indent.line = line(indent.line);
@@ -560,7 +580,7 @@ impl CachedProvider {
             source: source.clone(),
             // Retained with the styles, so a revision not yet classified keeps
             // its quote bars, bullets and task boxes (#1295).
-            markers: projection_markers(retained.decorations()),
+            markers: projection_markers(retained.decorations(), colors),
             reveal: reveal_snapshot,
             styles,
             line_scales,
@@ -827,32 +847,33 @@ impl MathOverlay {
 
 fn projection_markers(
     decorations: &[source_classifier::decorations::Marker],
+    colors: Option<ProjectionColors>,
 ) -> Vec<ProjectionMarker> {
+    use source_classifier::decorations::Kind;
+    let slots = colors.map(|colors| colors.decorations).unwrap_or_default();
     decorations
         .iter()
         .filter(|m| !is_block(&m.kind))
-        .map(|m| ProjectionMarker {
-            range: SourceByte(m.range.start)..SourceByte(m.range.end),
-            scope: SourceByte(m.scope.start)..SourceByte(m.scope.end),
-            kind: match m.kind {
-                source_classifier::decorations::Kind::Unordered { depth } => {
-                    MarkerKind::Bullet { depth }
-                }
-                source_classifier::decorations::Kind::Quote { depth } => {
-                    MarkerKind::Quote { depth }
-                }
-                source_classifier::decorations::Kind::ThematicBreak => MarkerKind::Rule,
-                source_classifier::decorations::Kind::CodeBlock { .. } => MarkerKind::CodeBlock,
-                source_classifier::decorations::Kind::Task { checked } => {
-                    MarkerKind::Task { checked }
-                }
-                source_classifier::decorations::Kind::Table
-                | source_classifier::decorations::Kind::Image
-                | source_classifier::decorations::Kind::Callout
-                | source_classifier::decorations::Kind::Math => {
-                    unreachable!("filtered")
-                }
-            },
+        .filter_map(|m| {
+            let kind = match m.kind {
+                Kind::Unordered { depth } => MarkerKind::Bullet { depth },
+                Kind::Quote { depth } => MarkerKind::Quote { depth },
+                Kind::ThematicBreak => MarkerKind::Rule,
+                Kind::CodeBlock { .. } => MarkerKind::CodeBlock,
+                Kind::Task { checked } => MarkerKind::Task { checked },
+                Kind::HeadingMark => MarkerKind::FormattingMark {
+                    color: slots.formatting_mark?,
+                },
+                Kind::OrderedMark => MarkerKind::FormattingMark {
+                    color: slots.list_marker.unwrap_or(slots.formatting_mark?),
+                },
+                Kind::Table | Kind::Image | Kind::Callout | Kind::Math => unreachable!("filtered"),
+            };
+            Some(ProjectionMarker {
+                range: SourceByte(m.range.start)..SourceByte(m.range.end),
+                scope: SourceByte(m.scope.start)..SourceByte(m.scope.end),
+                kind,
+            })
         })
         .collect()
 }
@@ -1247,6 +1268,40 @@ fn heading_rule_lines(
     lines
 }
 
+fn checked_task_ranges(
+    styles: &[source_classifier::StyleSpan],
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
+    style_ranges(styles, Style::CheckedTask, map)
+}
+
+fn tag_ranges(
+    styles: &[source_classifier::StyleSpan],
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
+    style_ranges(styles, Style::Tag, map)
+}
+
+fn style_ranges(
+    styles: &[source_classifier::StyleSpan],
+    kind: Style,
+    map: impl Fn(usize, ConcealBias) -> Option<usize>,
+) -> Vec<Range<ProjectedByte>> {
+    gpui_base::text::merge_touching(
+        styles
+            .iter()
+            .filter(|style| style.style == kind)
+            .filter_map(|style| {
+                let start = map(style.range.start, ConcealBias::Left)?;
+                let end = map(style.range.end, ConcealBias::Right)?;
+                (start < end).then_some(start..end)
+            }),
+    )
+    .into_iter()
+    .map(|range| ProjectedByte(range.start)..ProjectedByte(range.end))
+    .collect()
+}
+
 /// The theme decorations of one composition (#3154), read from its final
 /// styles so math and smart punctuation offsets already apply. None when the
 /// theme fills no slot: the editor then paints exactly as before.
@@ -1254,6 +1309,8 @@ fn projection_decorations(
     colors: Option<ProjectionColors>,
     styles: &[ProjectionStyle],
     heading_lines: impl FnOnce() -> Vec<usize>,
+    checked_tasks: impl FnOnce() -> Vec<Range<ProjectedByte>>,
+    tags: impl FnOnce() -> Vec<Range<ProjectedByte>>,
 ) -> Option<ProjectionDecorations> {
     let colors = colors?;
     let slots = colors.decorations;
@@ -1273,6 +1330,22 @@ fn projection_decorations(
             .collect::<Vec<_>>()
     };
     let gradient = gpui_base::text::gradient_run_color();
+    let checked_tasks = if slots.task_box.is_some() {
+        checked_tasks()
+    } else {
+        Vec::new()
+    };
+    let mut bold = if slots.bold.is_some() {
+        spans(&|style| style.color == Some(gradient))
+    } else {
+        Vec::new()
+    };
+    bold.retain(|span| {
+        let first = checked_tasks.partition_point(|range| range.end.0 <= span.start.0);
+        checked_tasks
+            .get(first)
+            .is_none_or(|range| range.start.0 >= span.end.0)
+    });
     Some(ProjectionDecorations {
         slots,
         heading_rule_lines: if slots.heading_rule.is_some() {
@@ -1285,8 +1358,10 @@ fn projection_decorations(
         } else {
             Vec::new()
         },
-        bold: if slots.bold.is_some() {
-            spans(&|style| style.color == Some(gradient))
+        bold,
+        checked_tasks,
+        tags: if slots.tag.is_some_and(|tag| tag.background.is_some()) {
+            tags()
         } else {
             Vec::new()
         },
@@ -1494,8 +1569,9 @@ fn projected_styles(
             Style::Code | Style::CodeBlock => 3,
             Style::Link | Style::WikiLink => 5,
             Style::Definition => 6,
-            // Drawn by the math overlay, which replaces this range.
-            Style::Math => continue,
+            Style::Tag => 7,
+            // Math is replaced by an overlay. Checked text is decorated on shaped rows.
+            Style::Math | Style::CheckedTask => continue,
         };
         let start = projection.map_source(style.range.start)?;
         let end = projection.map_source(style.range.end)?;
@@ -1504,7 +1580,7 @@ fn projected_styles(
         }
     }
     events.sort_unstable();
-    let mut counts = [0i32; 7];
+    let mut counts = [0i32; 8];
     let mut heading_level = 1;
     let mut runs = Vec::new();
     let mut index = 0;
@@ -1532,6 +1608,8 @@ fn projected_styles(
                     // Links retain their affordance inside bold headings.
                     if counts[5] > 0 {
                         Some(colors.link)
+                    } else if counts[7] > 0 && counts[3] == 0 {
+                        Some(colors.decorations.tag.map_or(colors.accent, |t| t.color))
                     } else if counts[0] > 0
                         && counts[2] == 0
                         && counts[3] == 0
@@ -1564,7 +1642,10 @@ fn projected_styles(
                     }
                 }),
                 bold: counts[0] > 0 || counts[4] > 0,
-                italic: counts[1] > 0,
+                italic: counts[1] > 0
+                    || (counts[7] > 0
+                        && counts[3] == 0
+                        && colors.is_some_and(|c| c.decorations.tag.is_some_and(|t| t.italic))),
                 strikethrough: counts[2] > 0,
             });
         }
@@ -2565,12 +2646,14 @@ mod tests {
             ProjectionColors {
                 headings: [gpui::rgb(0x18202a).into(); 6],
                 link: gpui::rgb(0x005ca8).into(),
+                accent: gpui::rgb(0x005ca8).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             },
             ProjectionColors {
                 headings: [gpui::rgb(0xf2f4f8).into(); 6],
                 link: gpui::rgb(0x8dc8ff).into(),
+                accent: gpui::rgb(0x8dc8ff).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             },
@@ -2607,6 +2690,7 @@ mod tests {
         let colors = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2628,6 +2712,7 @@ mod tests {
             headings: [0x0fb6d6, 0xcbdbe5, 0x111111, 0x222222, 0x333333, 0x666666]
                 .map(|c| gpui::rgb(c).into()),
             link: gpui::rgb(0x7aa2f7).into(),
+            accent: gpui::rgb(0x0fb6d6).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2661,6 +2746,7 @@ mod tests {
         let base = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2713,6 +2799,7 @@ mod tests {
         let base = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2892,6 +2979,7 @@ mod tests {
         let colors = ProjectionColors {
             headings: [gpui::rgb(0x18202a).into(); 6],
             link: gpui::rgb(0x005ca8).into(),
+            accent: gpui::rgb(0x005ca8).into(),
             muted: gpui::rgb(0x6b7280).into(),
             decorations: Default::default(),
         };
@@ -2943,6 +3031,7 @@ This paragraph remains ordinary Markdown.
             .with_colors(ProjectionColors {
                 headings: [gpui::black(); 6],
                 link: gpui::rgb(0x005ca8).into(),
+                accent: gpui::rgb(0x005ca8).into(),
                 muted: gpui::rgb(0x6b7280).into(),
                 decorations: Default::default(),
             })

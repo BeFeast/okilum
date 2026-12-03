@@ -1,0 +1,26 @@
+# Keep the right-hand Contents panel in sync with the unsaved editor text.
+appearance: light
+note: |
+  # Orchard
+
+  The garden path is open.
+
+  ## River crossings
+
+  The bridge is open.
+region: [300, 90, 800, 540]
+ready_text: garden path
+steps:
+  - id: rendered-outline
+    region: [1088, 46, 277, 320]
+    text: River crossings
+  - id: enter-live-preview
+    keys: [e]
+    mods: [ctrl, shift]
+    text: garden path
+  - id: append-draft-heading
+    keys: [End]
+    mods: [ctrl]
+    type: "\n\n## Lantern meadow"
+    region: [1088, 46, 277, 320]
+    text_order: [River crossings, Lantern meadow]

@@ -1,0 +1,45 @@
+# A plain notes vault with Agents off has no offer. After local T3 starts,
+# returning focus to the same window shows it; Not now keeps it gone across
+# another focus round trip.
+appearance: light
+rig:
+  persistent_pointer: true
+features: {agents: false}
+note: |
+  # Meadow journal
+
+  Plain notes, no code and no checkout here.
+ready_text: Meadow journal
+region: [300, 90, 800, 540]
+steps:
+  - id: plain-no-offer
+    wait: 3
+    region: [0, 700, 300, 68]
+    text_absent: Enable
+  - id: return-without-t3
+    focus_round_trip: true
+    wait: 2
+    region: [0, 700, 300, 68]
+    text_absent: Enable
+  - id: t3-started
+    start_process: t3-code
+    wait: 1
+    region: [0, 700, 300, 68]
+    text_absent: Enable
+  - id: return-with-t3
+    focus_round_trip: true
+    wait: 2
+    region: [0, 700, 300, 68]
+    text: Enable Projects
+  - id: dismiss
+    click_word: Not
+    click_region: [125, 700, 175, 68]
+    region: [0, 700, 300, 68]
+    text_absent: Enable
+  - id: return-after-dismiss
+    focus_round_trip: true
+    wait: 2
+    region: [0, 700, 300, 68]
+    text_absent: Enable
+  - id: note-still-open
+    text: Meadow journal

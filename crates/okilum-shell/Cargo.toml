@@ -160,6 +160,8 @@ mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }
 okilum-sync-controller = { path = "../okilum-sync-controller" }
 wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # Smart paste on X11 reads CLIPBOARD targets GPUI 0.3.3 does not (#2006); already
 # locked through GPUI. `res` names the selection owner's process.

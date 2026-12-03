@@ -1,0 +1,52 @@
+# State: the Reader opens a tree grouped by area and context in the views vault.
+# Action: expand Health, expand its sleep-tracking context, and open the note.
+# Visible: Health has a count, missing contexts appear under (none), and the
+# note body opens from the leaf.
+vault: crates/okilum-core/tests/fixtures/views
+open: "@views/health.md"
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [340, 90, 630, 645]
+ready_text: Health
+steps:
+  - id: top-level
+    vault_replace:
+      path: "@views/health.md"
+      before: |
+        extends: "[[@views/domain]]"
+        args: {domain: Health}
+        ---
+      after: |
+        ---
+        # Notes by context
+
+        ```view
+        from: notes
+        where: area = Health and layer in (state, knowledge)
+        show: tree
+        levels: [area, context]
+        ```
+    text: Notes by context
+    text_absent: Tree shown as table
+    text_order: [Health, "2"]
+  - id: expand-health
+    click: [685, 208]
+    text_order: [Health, sleep-tracking, "(none)"]
+    text_absent: Logging bedtime
+  - id: expand-context
+    click: [685, 236]
+    text: Sleep tracking
+  - id: collapse-health
+    click: [685, 208]
+    text: Health
+    text_absent: sleep-tracking
+  - id: reopen-health
+    click: [685, 208]
+    text_order: [Health, sleep-tracking, Sleep tracking, "(none)"]
+  - id: open-leaf
+    click: [685, 264]
+    text: Logging bedtime and wake time every day
+    text_absent: Notes by context

@@ -419,6 +419,10 @@ impl Reader {
         t3_picker::sync_t3_dashboard_vault(self, changes, cx);
     }
 
+    pub(crate) fn note_t3_dashboard_rules_saved(&mut self, source: &Path, cx: &mut Context<Self>) {
+        t3_picker::note_t3_dashboard_rules_saved(self, source, cx);
+    }
+
     pub(crate) fn render_t3_dashboard_manager(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         t3_picker::render_t3_dashboard_manager(self, cx)
     }

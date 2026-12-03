@@ -31,6 +31,8 @@ use okilum_shell_brain::{brain, connectors, export};
 mod brain_reader_tests;
 mod build_info;
 mod desktop_app_menu;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
@@ -50,7 +52,6 @@ use okilum_shell_viewers::{
 };
 mod reader_archive;
 mod reader_archive_vault;
-mod reader_cache;
 mod reader_capture;
 mod reader_code_file;
 #[cfg(any(unix, windows))]
@@ -320,7 +321,9 @@ use okilum_shell_kit::{
 use okilum_shell_platform::own_window_capture;
 #[cfg(windows)]
 use okilum_shell_platform::{markdown_handler, url_protocol};
-use okilum_shell_platform::{note_paste, note_upload, pdf_engine, platform, reader_trash_fs};
+use okilum_shell_platform::{
+    note_paste, note_upload, pdf_engine, platform, reader_cache, reader_trash_fs,
+};
 // Former app modules, now in okilum-shell-text (#3235).
 use okilum_shell_text::{
     reader_agent_imports, reader_agent_language, reader_agents_context, reader_code_language,
@@ -509,6 +512,8 @@ struct Opts {
     /// More log files opened with `open_path`, in one view (#1160).
     extra_logs: Vec<PathBuf>,
     single_file: bool,
+    new_draft: bool,
+    draft_activation_token: Option<String>,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -766,6 +771,7 @@ struct Reader {
     /// row, not the folder, then stands for it in the tree.
     tree_index_entry: Option<String>,
     tree_focus: FocusHandle,
+    now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
@@ -946,12 +952,14 @@ okilum — a reader for a plain-Markdown vault
 USAGE:
     okilum [FILE.md | FOLDER] [--vault <PATH>] [OPTIONS]
     okilum --single-file <FILE.md> [OPTIONS]
+    okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
     --brain-endpoint <IP:PORT>  Open the AI Brain POC using a loopback backend.
     --vault <PATH>       Read-only vault root (or set OKILUM_VAULT).
+    --new-draft          Open a new Markdown scratch draft in its own window.
     --single-file        Open the file in standalone single-file mode without a vault index.
     --index-dir <PATH>   Search index location [default: application cache]
     --note <REL>         Note to open, relative to the vault root
@@ -1245,7 +1253,8 @@ fn main() {
             }
         })
         .ok();
-    let preloaded_startup = if opts.link.is_none()
+    let preloaded_startup = if !opts.new_draft
+        && opts.link.is_none()
         && opts.vault.is_none()
         && opts.open_path.is_none()
         && opts.brain_endpoint.is_none()
@@ -1662,6 +1671,15 @@ fn main() {
             diagnostics: opts.diagnostics.clone(),
             ..Opts::default()
         }));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if serves_sync {
+            draft_shortcut::install(opts.session_directory.clone(), cx);
+        }
+        if opts.new_draft {
+            reader_untitled::archive::install(&opts, cx);
+            reader_startup::open_new_draft(opts, cx);
+            return;
+        }
         #[cfg(target_os = "macos")]
         let opts = reader_update_restart::with_pending(opts);
         reader_untitled::archive::install(&opts, cx);

@@ -399,6 +399,7 @@ impl TableGrid {
             ProjectionColors {
                 headings: brand::reader_palette(cx).headings,
                 link: palette.link,
+                accent: palette.accent,
                 muted: palette.text_muted,
                 // The whole note keeps its theme decorations while a grid is
                 // open, and close() restores this decorated provider (#3154).

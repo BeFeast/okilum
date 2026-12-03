@@ -14,6 +14,7 @@ mod index;
 mod markdown;
 mod set;
 mod timeline;
+mod tree;
 
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
@@ -37,6 +38,7 @@ pub(super) struct Content {
     headings: Arc<[HeadingEntry]>,
     heading_labels: Arc<BTreeMap<String, String>>,
     actions: Arc<actions::Blocks>,
+    tree_expansion: tree::Expansion,
 }
 
 impl Content {
@@ -88,9 +90,10 @@ impl Reader {
             && self.pane.current_rel == okilum_core::ai_digest::VIEW_PATH
     }
 
-    pub(super) fn publish_view_query(&mut self, index: Index, cx: &App) {
+    pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
         let retired = self.view_query_index.replace(index);
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
+        self.prune_areas_expanded(cx);
         cx.background_executor()
             .spawn(async move {
                 drop(retired);
@@ -259,6 +262,7 @@ pub(super) fn render(
                                 headings: Arc::default(),
                                 heading_labels: Arc::default(),
                                 actions: Arc::new(actions::Blocks::new()),
+                                tree_expansion: tree::Expansion::default(),
                             });
                             content.headings = headings.into();
                             content.heading_labels = Arc::new(evaluated.labels);
@@ -308,6 +312,7 @@ pub(super) fn render(
     style.heading_base_font_size = px(reader_ui_state::font_size(cx));
     style.top_padding = px(44.);
     style.bottom_padding = reader_toast::bottom_space(window, cx);
+    let states = reader.pane.link_presentations.clone();
     let view = TextView::new(&content.text)
         .style(style)
         .font_family(reader_fonts::note(cx))
@@ -315,10 +320,17 @@ pub(super) fn render(
         .scrollable(true)
         .selectable(true)
         .selection_format(reader.sel_format)
+        .link_presentation(move |url| {
+            if actions::Blocks::is_open_url(url) {
+                gpui_component::text::LinkPresentation::default()
+            } else {
+                prepared_links::presentation(url, &states)
+            }
+        })
         .on_link_click({
             let root = reader.vault_root.clone();
             let reader = cx.weak_entity();
-            move |url, _, window, cx| open_row_link(&reader, &root, url, window, cx)
+            move |url, event, window, cx| open_view_link(&reader, &root, url, event, window, cx)
         })
         .pl(reader_window_view::note_gutter(window))
         .pr(px(READER_SIDE_PADDING))
@@ -339,32 +351,43 @@ pub(super) fn render(
 }
 
 /// Rows drawn as plain Markdown link to `okilum-view-open:`; open them like
-/// action rows. Other links stay inert in the generated view document.
-fn open_row_link(
+/// action rows. Prose links follow the normal Reader link rules.
+fn open_view_link(
     reader: &WeakEntity<Reader>,
     root: &Path,
     url: &str,
+    event: &ClickEvent,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !actions::Blocks::is_open_url(url) {
+    if actions::Blocks::is_open_url(url) {
+        let _ = reader.update(cx, |this, cx| {
+            if this.vault_root.as_path() != root {
+                return;
+            }
+            let target = this
+                .pane
+                .query_navigation
+                .active
+                .borrow()
+                .as_ref()
+                .and_then(|content| content.actions.open_target(url).cloned());
+            if let Some(target) = target {
+                target.open(this, window, cx);
+            }
+        });
         return;
     }
-    let _ = reader.update(cx, |this, cx| {
-        if this.vault_root.as_path() != root {
-            return;
-        }
-        let target = this
-            .pane
-            .query_navigation
-            .active
-            .borrow()
-            .as_ref()
-            .and_then(|content| content.actions.open_target(url).cloned());
-        if let Some(target) = target {
-            target.open(this, window, cx);
-        }
-    });
+    if matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Right) {
+        let _ = reader.update(cx, |this, cx| {
+            if this.vault_root.as_path() == root {
+                this.file_link_menu(url, event.position(), window, cx);
+            }
+        });
+    } else {
+        let destination = reader_pane::Destination::of_click(event.modifiers());
+        reader_link_navigation::handle_link_to(reader, url, destination, window, cx);
+    }
 }
 
 fn loading(reader: &Reader, cx: &App) -> AnyElement {

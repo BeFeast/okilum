@@ -11,6 +11,11 @@ use okilum_core::{
 use okilum_t3::projects::waiting::{Row, Source};
 use std::collections::BTreeSet;
 
+pub(super) struct InlineForm {
+    pub(super) element: AnyElement,
+    pub(super) field: Option<FocusHandle>,
+}
+
 #[derive(Default)]
 pub(super) struct Actions {
     area: Option<String>,
@@ -56,7 +61,7 @@ impl Reader {
         item_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<InlineForm> {
         let target = self.now_feed.targets.cases.get(path)?;
         Some(self.now_note_form(target, Action::DecideCase, item_id, window, cx))
     }
@@ -116,13 +121,10 @@ impl Reader {
             .as_ref()
             .and_then(|area| self.now_feed.targets.areas.get(area))
         {
-            form = form.child(self.now_note_form(
-                target,
-                Action::AddIntention,
-                target.path(),
-                window,
-                cx,
-            ));
+            form = form.child(
+                self.now_note_form(target, Action::AddIntention, target.path(), window, cx)
+                    .element,
+            );
         }
         form.children(
             state
@@ -140,7 +142,7 @@ impl Reader {
         input_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> InlineForm {
         let (label, hint) = match action {
             Action::DecideCase => ("Submit", "Decision"),
             Action::AddIntention => ("Add", "New intention"),
@@ -152,7 +154,8 @@ impl Reader {
         let field = input.clone();
         let reader = cx.weak_entity();
         let target = target.clone();
-        h_flex()
+        let focus = (!busy).then(|| input.read(cx).focus_handle(cx));
+        let element = h_flex()
             .w_full()
             .min_w_0()
             .gap_1()
@@ -182,7 +185,11 @@ impl Reader {
                     });
                 }),
             )
-            .into_any_element()
+            .into_any_element();
+        InlineForm {
+            element,
+            field: focus,
+        }
     }
 
     pub(super) fn submit_idea_choice(
@@ -363,7 +370,7 @@ impl Reader {
         row: Row,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<InlineForm> {
         let questions = row.inline_questions()?;
         let busy = self
             .now_feed
@@ -414,6 +421,10 @@ impl Reader {
                 }));
             }
         }
+        let focus = fields
+            .first()
+            .filter(|_| !busy)
+            .map(|(_, field)| field.read(cx).focus_handle(cx));
         if !fields.is_empty() {
             let submit = button("now-live-submit", "Submit").disabled(busy).on_click(
                 move |_, window, cx| {
@@ -434,7 +445,10 @@ impl Reader {
             );
             form = form.child(reply.child(submit));
         }
-        Some(form.into_any_element())
+        Some(InlineForm {
+            element: form.into_any_element(),
+            field: focus,
+        })
     }
 
     fn submit_now_live(
@@ -526,7 +540,7 @@ impl Reader {
         item: &PresentedItem,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<InlineForm> {
         let project = item.manager_project.clone()?;
         let FeedOpen::Note(path) = &item.open else {
             return None;
@@ -554,8 +568,9 @@ impl Reader {
                 this.submit_now_manager(&id, &project, source.clone(), text, window, cx)
             });
         });
-        Some(
-            h_flex()
+        Some(InlineForm {
+            field: (!busy).then(|| field.read(cx).focus_handle(cx)),
+            element: h_flex()
                 .w_full()
                 .gap_1()
                 .child(
@@ -568,7 +583,7 @@ impl Reader {
                 )
                 .child(send)
                 .into_any_element(),
-        )
+        })
     }
 
     fn submit_now_manager(

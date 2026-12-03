@@ -1,4 +1,7 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_MEDIA_BLOCK: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) use okilum_shell_text::markdown_style::{
     note_outline, reader_text_style, MarkdownImage, MarkdownImageResolver, MarkdownLinkHandler,
@@ -17,6 +20,7 @@ struct LocalImage {
 #[derive(Clone)]
 struct LocalImages {
     offset: usize,
+    playback_id: usize,
     images: Vec<LocalImage>,
     caption: String,
 }
@@ -233,6 +237,9 @@ fn markdown_plugins_at(
             "local-image",
             LocalImages {
                 offset: cx.offset() + node.position()?.start.offset,
+                // The same target and offset in a different parsed note must
+                // create a fresh player. Renderer calls can repeat on scroll.
+                playback_id: NEXT_MEDIA_BLOCK.fetch_add(1, Ordering::Relaxed),
                 images: images.clone(),
                 caption: caption.trim().to_owned(),
             },
@@ -260,9 +267,13 @@ fn markdown_plugins_at(
                 Some(MarkdownImage::Audio(root, path)) => {
                     reader_audio::inline(root, path, data.offset + index, window, cx)
                 }
-                Some(MarkdownImage::Video(root, path)) => {
-                    reader_media::video_card(&root, &path, window, cx)
-                }
+                Some(MarkdownImage::Video(root, path)) => reader_media::video_card(
+                    &root,
+                    &path,
+                    (!live).then_some((data.playback_id, index)),
+                    window,
+                    cx,
+                ),
                 Some(MarkdownImage::Drawing(root, path)) => reader_drawing::render(
                     &root,
                     &path,

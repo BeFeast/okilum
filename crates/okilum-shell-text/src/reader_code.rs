@@ -54,15 +54,7 @@ impl RenderOnce for CodeActions {
             .items_center()
             .gap_2()
             .when_some(language, |el, language| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .max_w(px(160.))
-                        .truncate()
-                        .child(language)
-                        .debug_selector(move || format!("reader-code-language-{offset}")),
-                )
+                el.child(language_label(language, offset, cx))
             })
             .tab_group()
             .child(
@@ -112,6 +104,62 @@ impl RenderOnce for CodeActions {
             )
             .into_any_element()
     }
+}
+
+/// The fence language label. A theme's `codeLanguage` slot (#3486) paints it
+/// as a chip; the label's layout box is always the plain text's, so the copy
+/// button and the code never move. With the slot, the plain text stays as an
+/// invisible spacer and the chip (optionally in capitals) is painted over it,
+/// anchored to its right edge: a wider capital label grows to the left, into
+/// the empty header, and the chip padding reaches into the gap before the
+/// copy button.
+fn language_label(language: SharedString, offset: usize, cx: &App) -> Div {
+    let label = div()
+        .text_xs()
+        .max_w(px(160.))
+        .debug_selector(move || format!("reader-code-language-{offset}"));
+    let Some(badge) = brand::reader_palette(cx).code_language else {
+        return label
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(language);
+    };
+    const CHIP_PAD_X: f32 = 6.;
+    let shown: SharedString = if badge.uppercase {
+        language.to_uppercase().into()
+    } else {
+        language.clone()
+    };
+    label
+        .relative()
+        .child(
+            div()
+                .truncate()
+                .text_color(gpui::transparent_black())
+                .child(language),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(px(-CHIP_PAD_X))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(CHIP_PAD_X))
+                        .rounded(px(8.))
+                        .when_some(badge.background, |chip, bg| chip.bg(bg))
+                        .text_color(badge.color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .child(shown),
+                ),
+        )
 }
 
 #[cfg(test)]

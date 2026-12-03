@@ -1,0 +1,166 @@
+# Linux Reader. Verify explicit Play and moving frames in both embed forms.
+# Switch between duplicate embeds, then stop through scrolling and navigation.
+generate:
+  - path: clip.mp4
+    kind: video
+    audio_hz: 440
+    segment_seconds: 8
+  - path: Wikivideo.md
+    kind: text
+    text: |
+      # Wikivideo
+
+      ![[clip.mp4]]
+
+      ![[clip.mp4]]
+
+      ## Scroll destination
+
+      The following fixture lines put the footer more than one viewport
+      below the video cards.
+
+      ```text
+      01
+      02
+      03
+      04
+      05
+      06
+      07
+      08
+      09
+      10
+      11
+      12
+      13
+      14
+      15
+      16
+      17
+      18
+      19
+      20
+      21
+      22
+      23
+      24
+      25
+      26
+      27
+      28
+      29
+      30
+      ```
+
+      ## End of note
+  - path: Markdownvideo.md
+    kind: text
+    text: |
+      # Markdownvideo
+
+      ![](clip.mp4)
+  - path: Destination.md
+    kind: text
+    text: |
+      # Destination note
+
+      ![](missing-video.mp4)
+
+      ![](../companion/outside.mp4)
+companion_vault:
+  generate:
+    - path: outside.mp4
+      kind: video
+open: Wikivideo.md
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [310, 125, 750, 617]
+ready_text: Wikivideo
+wait_for_vault: 20
+steps:
+  - id: wiki-embed-idle
+    text: Play
+    region: &first-controls [370, 272, 90, 35]
+    audio: &silence
+      duration: 0.6
+      max_rms: 0.01
+  - id: wiki-embed-red
+    click: [399, 292]
+    wait: 0.9
+    pixels: &red
+      region: [310, 205, 970, 450]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 436500
+    audio: &tone
+      duration: 0.6
+      min_rms: 0.05
+      tone_hz: 440
+      min_tone_ratio: 0.5
+  - id: wiki-embed-green
+    wait: 6.8
+    pixels: &green
+      region: [310, 205, 970, 450]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 436500
+    audio: *tone
+  - id: reveal-duplicate
+    scroll: [700, 635, 40]
+    audio: *tone
+  - id: duplicate-embed-stops-first
+    click_word: Play
+    click_region: [370, 612, 85, 50]
+    wait: 0.9
+    text: Play
+    region: [370, 150, 70, 45]
+    pixels: *red
+    audio: *tone
+  - id: scroll-out-stops-playback
+    scroll: [700, 635, 1200]
+    text: End of note
+    audio: *silence
+  - id: scroll-back-requires-play
+    scroll: [700, 635, -1200]
+    text: Play
+    text_absent: Playing
+    region: *first-controls
+    audio: *silence
+  - id: quick-open-markdown
+    keys: [k]
+    mods: [ctrl]
+  - id: find-markdown-note
+    type: Markdownvideo.md
+  - id: markdown-embed-idle
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: *first-controls
+    audio: *silence
+  - id: markdown-embed-red
+    click: [399, 292]
+    wait: 0.9
+    pixels: *red
+    audio: *tone
+  - id: markdown-embed-green
+    wait: 6.8
+    pixels: *green
+    audio: *tone
+  - id: quick-open-destination
+    keys: [k]
+    mods: [ctrl]
+  - id: find-destination
+    type: Destination.md
+  - id: navigate-away
+    keys: [Return]
+    wait: 0.8
+    text: Destination note
+    audio: *silence
+  - id: broken-embed-fallback
+    text: "File not found or ambiguous: missing-video.mp4"
+    text_absent: Play
+  - id: outside-embed-fallback
+    text: ../companion/outside.mp4
+    text_absent: "Open with default app"

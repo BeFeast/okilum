@@ -8,7 +8,7 @@ use okilum_core::{
     view,
 };
 use reader_sidebar::LeftMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Published = Option<Result<Arc<Tree>, String>>;
 
@@ -353,9 +353,41 @@ fn append_rows(
     }
 }
 
+/// Keep only the expanded keys the tree still has (#3499). A tree with a
+/// notice (truncated results or a template error) may be partial, so it
+/// prunes nothing. Return whether a key was dropped.
+fn retain_known_keys(expanded: &mut BTreeSet<String>, tree: &Tree) -> bool {
+    if expanded.is_empty() || tree.notice.is_some() {
+        return false;
+    }
+    let known: BTreeSet<&str> = tree
+        .rows
+        .iter()
+        .filter_map(|row| match &row.target {
+            Target::Branch { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let before = expanded.len();
+    expanded.retain(|key| known.contains(key.as_str()));
+    expanded.len() != before
+}
+
 impl Reader {
     pub(super) fn areas_tree(&self) -> Option<&Result<Arc<Tree>, String>> {
         self.view_query_index.as_ref()?.areas.as_ref()
+    }
+
+    /// Saved Areas expansion is per vault app state; keys whose node is gone
+    /// are dropped silently once a complete tree is published (#3499).
+    pub(super) fn prune_areas_expanded(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(tree)) = self.areas_tree() else {
+            return;
+        };
+        let tree = tree.clone();
+        if retain_known_keys(&mut self.sidebar.areas_expanded, &tree) {
+            self.save_sidebar(cx);
+        }
     }
 
     pub(super) fn left_sidebar_mode(&self) -> LeftMode {
@@ -622,6 +654,39 @@ mod tests {
                 (path, row.depth)
             })
             .collect()
+    }
+
+    #[test]
+    fn expansion_keys_of_missing_nodes_are_dropped() {
+        let branch = |key: &str| Row {
+            label: key.into(),
+            depth: 0,
+            target: Target::Branch {
+                key: key.into(),
+                count: None,
+                end: 0,
+                bindings: None,
+            },
+        };
+        let mut tree = Tree {
+            rows: vec![branch("health"), branch("health::sleep")],
+            template: None,
+            notice: None,
+        };
+        let mut expanded: BTreeSet<String> =
+            ["health", "health::sleep", "gone"].map(String::from).into();
+        assert!(retain_known_keys(&mut expanded, &tree));
+        assert_eq!(
+            expanded,
+            ["health", "health::sleep"].map(String::from).into()
+        );
+        assert!(!retain_known_keys(&mut expanded, &tree));
+
+        // A truncated tree may be partial: it drops nothing.
+        tree.rows.truncate(1);
+        tree.notice = Some("Areas results were truncated".into());
+        assert!(!retain_known_keys(&mut expanded, &tree));
+        assert_eq!(expanded.len(), 2);
     }
 
     /// Every file the Tree shows by default is reachable under All files,

@@ -48,19 +48,70 @@ class Rig:
     """Headless sway + a virtual keyboard + fcitx5 with the input methods."""
 
     def __init__(self, root, width, input_methods=(), path_prefix=None, output_scale=None,
-                 floating=False, persistent_pointer=False):
+                 floating=False, persistent_pointer=False, audio_sink=False):
         """output_scale: a (fractional) output scale such as 1.3; floating: every
         window floats with client-side decorations (sway's `border csd`, as on
         GNOME, which has no server decorations), so sway follows the client's
         window geometry instead of tiling the window to the output. A
         [width, height] value also sets that logical window size once, smaller
         than the output, so sway never clamps it. persistent_pointer keeps the
-        seat's pointer capability present for mouse input between commands."""
+        seat's pointer capability present for mouse input between commands.
+        audio_sink installs a paced ALSA file+null capture sink under the
+        isolated HOME so audio output can be verified without sound hardware."""
         self.root = root
         self.pointer = None
+        self.audio_capture = None
         self.run = Path(tempfile.mkdtemp(prefix='okime-'))
         cfg = root / 'home' / '.config'
         (cfg / 'fcitx5').mkdir(parents=True, exist_ok=True)
+        if audio_sink:
+            self.audio_capture = root / 'audio-sink.raw'
+            sink_script = root / 'audio-sink.py'
+            sink_script.write_text(
+                'import sys, time\n'
+                'out = open(sys.argv[1], "ab")\n'
+                'rate = 48000 * 2 * 2\n'
+                'chunk = 1920\n'
+                'start = time.monotonic()\n'
+                'total = 0\n'
+                'try:\n'
+                '    while True:\n'
+                '        data = sys.stdin.buffer.read(chunk)\n'
+                '        if not data:\n'
+                '            break\n'
+                '        out.write(data)\n'
+                '        out.flush()\n'
+                '        total += len(data)\n'
+                '        target = start + total / rate\n'
+                '        now = time.monotonic()\n'
+                '        if target > now:\n'
+                '            time.sleep(target - now)\n'
+                'finally:\n'
+                '    out.close()\n',
+                encoding='utf-8',
+            )
+            (root / 'home' / '.asoundrc').write_text(
+                'pcm.verify_file {\n'
+                '    type file\n'
+                '    slave.pcm "null"\n'
+                f'    file "|python3 {sink_script} {self.audio_capture}"\n'
+                '    format "raw"\n'
+                '}\n'
+                'pcm.!default {\n'
+                '    type plug\n'
+                '    slave {\n'
+                '        pcm "verify_file"\n'
+                '        format S16_LE\n'
+                '        rate 48000\n'
+                '        channels 2\n'
+                '    }\n'
+                '    hint {\n'
+                '        show on\n'
+                '        description "Verify audio sink"\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
         conf = f'output HEADLESS-1 resolution {width}x768\ndefault_border none\n'
         if output_scale is not None:
             conf += f'output HEADLESS-1 scale {float(output_scale)}\n'

@@ -1,0 +1,44 @@
+# #3484: opening Live Preview puts the caret on the heading and reveals
+# its hash. The hash is translucent accent, and ordered markers use accent.
+appearance: dark
+preferences: {theme: obsidianite}
+note: |
+  # Syntax heading
+
+  1. Dotted item
+
+  Plain separator
+
+  1) Parenthesized item
+
+  Closing line
+region: [300, 60, 800, 540]
+ready_text: Plain separator
+steps:
+  - id: heading-hash
+    gate: heading-hash
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Syntax heading
+    pixels:
+      region: [330, 109, 30, 35]
+      expression: 'r<0.14 && g>0.30 && g<0.43 && b>0.34 && b<0.51 && b>g+0.07 ? 1 : 0'
+      min: 5
+      max: 600
+  - id: dotted-number
+    gate: dotted-number
+    text: Dotted item
+    pixels:
+      region: [360, 172, 20, 25]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 5
+      max: 600
+  - id: parenthesized-number
+    gate: parenthesized-number
+    text: Parenthesized item
+    pixels:
+      region: [360, 262, 20, 25]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 5
+      max: 600

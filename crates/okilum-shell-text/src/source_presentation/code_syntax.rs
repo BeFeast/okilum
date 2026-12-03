@@ -371,6 +371,7 @@ mod tests {
                 let colors = ProjectionColors {
                     headings: [gpui::rgb(0).into(); 6],
                     link: gpui::rgb(0).into(),
+                    accent: gpui::rgb(0).into(),
                     muted: gpui::rgb(0).into(),
                     decorations: Default::default(),
                 };

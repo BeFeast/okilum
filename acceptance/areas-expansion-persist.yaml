@@ -1,0 +1,37 @@
+# State: an ordinary note is open in the views vault.
+# Action: open the Areas tab, expand Health, quit and relaunch, open Areas again.
+# Visible: Health is still expanded with the same children (#3499).
+vault: crates/okilum-core/tests/fixtures/views
+open: knowledge/sleep-hygiene.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [265, 90, 840, 645]
+ready_text: Sleep hygiene
+steps:
+  - id: areas-tab
+    wait: 6
+    region: [10, 92, 205, 35]
+    text: Areas
+  - id: health-collapsed
+    click: [159, 110]
+    region: [0, 132, 250, 142]
+    text: Health 4
+    text_absent: sleep-tracking
+  - id: expand-health
+    click: [18, 200]
+    wait: 1
+    region: [4, 207, 260, 60]
+    text: sleep-tracking
+  - id: relaunch
+    restart: true
+    wait: 6
+    region: [10, 92, 205, 35]
+    text: Areas
+  - id: health-still-expanded
+    click: [159, 110]
+    wait: 1
+    region: [0, 132, 260, 142]
+    text_order: [Health, sleep-tracking]

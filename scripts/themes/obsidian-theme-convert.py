@@ -1398,12 +1398,41 @@ def find_hr_ornament(props: dict, resolver: "Resolver", opaque) -> dict:
     return ornament
 
 
+# Match the trailing task class qualifiers; ancestor selectors are immaterial.
+CHECKED_TASK = r"(?:\.is-checked\.task-list-item|\.task-list-item\.is-checked)"
+TASK_BORDER = r"(\S+)\s+solid\s+(.+)"
+
+
+def task_box_rule(selector: str, props: dict, resolver: Resolver) -> dict:
+    """The square marker, its checked fill, or the checked paragraph colour."""
+    if re.search(CHECKED_TASK + r"::?before$", selector):
+        # Obsidianite's 10 px border fills the entire 20 px square.
+        border = re.fullmatch(TASK_BORDER, resolver.substitute(props.get("border", "")).strip())
+        return {"checkedFill": to_hex(resolver.color(border[2]))} if border else {}
+    if re.search(CHECKED_TASK + r"$", selector) and "color" in props:
+        return {"checkedText": to_hex(resolver.color(props["color"]))}
+    keys = {"width", "height", "border", "border-radius"}
+    if not selector.endswith(".task-list-item::before") or not keys <= props.keys():
+        return {}
+    border = re.fullmatch(TASK_BORDER, resolver.substitute(props["border"]).strip())
+    if not border:
+        return {}
+    side = css_px(resolver.substitute(props["width"]))
+    height = css_px(resolver.substitute(props["height"]))
+    if not (0 < side == height):
+        raise Unresolved("task box needs equal positive width and height")
+    return {"size": side, "radius": css_px(resolver.substitute(props["border-radius"])),
+            "border": to_hex(resolver.color(border[2])), "borderWidth": css_px(border[1])}
+
+
 def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                      tokens: dict) -> tuple[dict, dict, set, list[str]]:
     """Decoration slots, syntax palette, consumed (rule, prop) ids, notes."""
     resolver = Resolver(variables, mode)
     deco, syntax, used, notes = {}, {}, set(), []
     ornament = None
+    task_box = {}
+    tag_pill = {}
 
     def applies(rule, selector):
         sm = selector_mode(selector)
@@ -1494,6 +1523,20 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                             deco.setdefault("blockquote", {})["border"] = to_hex(opaque(color))
                             used.add((idx, "border-left"))
                             used.add((idx, "border-left-color"))
+                    # Blockquote lead mark (#3483): `blockquote p:first-of-type::before`
+                    # short text mark painted in the quote's left padding.
+                    if (re.search(r"blockquote[\s>]+p:first-(?:of-type|child)::?(?:before)\s*$", selector)
+                            and "content" in props and "color" in props):
+                        mark_text = css_content(props["content"]).strip()
+                        if mark_text and len(mark_text.encode("utf-8")) <= 16:
+                            deco.setdefault("blockquote", {})["leadMark"] = {
+                                "text": mark_text,
+                                "color": to_hex(opaque(resolver.color(props["color"]))),
+                            }
+                            for p in ("content", "color", "font-style", "font-weight",
+                                      "margin-right", "margin-left", "padding-right", "padding-left",
+                                      "position", "left", "top"):
+                                used.add((idx, p))
                 except Unresolved as err:
                     notes.append(f"blockquote (L{rule.line}): {err}")
             # Link marker: a solid gradient band under internal/external links.
@@ -1549,6 +1592,73 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     used.add((idx, "color"))
                 except Unresolved as err:
                     notes.append(f"listMarker (L{rule.line}): {err}")
+            # Live Preview heading hashes carry their source opacity (#3484).
+            if (_selector_has(selector, r"\.cm-formatting-header(?![\w-])")
+                    and "color" in props and not re.search(r"::?selection|:hover", selector)):
+                try:
+                    color = resolver.color(props["color"])
+                    opacity = resolver.substitute(props.get("opacity", "1")).strip()
+                    alpha = float(opacity.removesuffix("%"))
+                    if opacity.endswith("%"):
+                        alpha /= 100
+                    if not math.isfinite(alpha):
+                        raise Unresolved(f"invalid opacity {opacity!r}")
+                    deco["formattingMark"] = {"color": to_hex((*color[:3], color[3] * _clamp(alpha)))}
+                    used.update(((idx, "color"), (idx, "opacity")))
+                except (Unresolved, ValueError) as err:
+                    notes.append(f"formattingMark (L{rule.line}): {err}")
+            # Code block language badge (#3486): Live Preview's `.code-block-flair`
+            # or the Reader's `pre[class*='language-']::before` chip.
+            if ((_selector_has(selector, r"\.code-block-flair(?![\w-])")
+                 or _selector_has(selector, r"pre\[class\*=['\"]?language-['\"]?\]::?before\s*$"))
+                    and "color" in props and not re.search(r"::?selection|:hover", selector)):
+                try:
+                    badge = {"color": to_hex(opaque(resolver.color(props["color"])))}
+                    background = props.get("background-color") or props.get("background")
+                    chip = _color_in(background, resolver) if background else None
+                    if chip:
+                        badge["background"] = to_hex(opaque(chip))
+                    if resolver.substitute(props.get("text-transform", "")).strip() == "uppercase":
+                        badge["uppercase"] = True
+                    deco["codeLanguage"] = badge
+                    for p in ("color", "background", "background-color", "text-transform"):
+                        used.add((idx, p))
+                except Unresolved as err:
+                    notes.append(f"codeLanguage (L{rule.line}): {err}")
+            try:
+                task = task_box_rule(selector, props, resolver)
+                if task:
+                    task_box.update(task)
+                    if "size" in task:
+                        used.update((idx, p) for p in ("width", "height", "border", "border-radius"))
+                    else:
+                        used.add((idx, "border" if "checkedFill" in task else "color"))
+            except (Unresolved, ValueError) as err:
+                notes.append(f"taskBox (L{rule.line}): {err}")
+            # Inline Obsidian tag pill (#3487): `a.tag` / `.tag` (not Prism `.token.tag`)
+            # or `.cm-hashtag`.
+            if ((_selector_has(selector, r"(?:^|[\s>,])a?\.tag(?![\w-])")
+                 or _selector_has(selector, r"\.cm-hashtag(?![\w-])"))
+                    and not re.search(r"::?selection|:hover|\.token\.tag", selector)):
+                try:
+                    if "color" in props:
+                        tag_pill["color"] = to_hex(opaque(resolver.color(props["color"])))
+                        used.add((idx, "color"))
+                    background = props.get("background-color") or props.get("background")
+                    if background:
+                        bg = _color_in(background, resolver)
+                        if bg and bg[3] > 0:
+                            tag_pill["background"] = to_hex(bg)
+                            used.add((idx, "background"))
+                            used.add((idx, "background-color"))
+                    if "border-radius" in props:
+                        tag_pill["radius"] = css_px(resolver.substitute(props["border-radius"]))
+                        used.add((idx, "border-radius"))
+                    if resolver.substitute(props.get("font-style", "")).strip() == "italic":
+                        tag_pill["italic"] = True
+                        used.add((idx, "font-style"))
+                except (Unresolved, ValueError) as err:
+                    notes.append(f"tag (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():
@@ -1564,6 +1674,12 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
             deco["hr"]["ornament"] = ornament
         else:
             notes.append("hr: no `hr::after` ornament (content) in the theme; the rule has none")
+    if {"size", "checkedFill", "checkedText"} <= task_box.keys():
+        deco["taskBox"] = task_box
+    elif task_box:
+        notes.append("taskBox: requires the open box, checked fill and checked text rules")
+    if "color" in tag_pill:
+        deco["tag"] = tag_pill
     return deco, syntax, used, notes
 
 
@@ -1717,6 +1833,50 @@ def convert(css: str, *, theme_id: str, name: str, credit: str = "",
             report.adjustments.append((mode, "listMarker.color", marker["color"], fixed,
                                        "list marker on canvas below 3:1"))
             marker["color"] = fixed
+
+    # Blockquote lead marks are graphics: 3:1 against the canvas (#3483).
+    for mode in MODES:
+        lead = deco_by_mode.get(mode, {}).get("blockquote", {}).get("leadMark")
+        if not lead:
+            continue
+        canvas = quantize(modes[mode]["canvas"])
+        c = parse_color(lead["color"])
+        if contrast(c, canvas) < 3.01:
+            fixed = to_hex(_nudge(c, [canvas], 3.0))
+            report.adjustments.append((mode, "blockquote.leadMark.color", lead["color"], fixed,
+                                       "blockquote lead mark on canvas below 3:1"))
+            lead["color"] = fixed
+
+    # The code language label is text: reading contrast on its chip, or on
+    # the code background without one (#3486).
+    for mode in MODES:
+        badge = deco_by_mode.get(mode, {}).get("codeLanguage")
+        if not badge:
+            continue
+        under = quantize(parse_color(badge["background"]) if "background" in badge
+                         else modes[mode]["codeBg"])
+        c = parse_color(badge["color"])
+        if contrast(c, under) < reading + 0.01:
+            fixed = to_hex(_nudge(c, [under], reading))
+            report.adjustments.append((mode, "codeLanguage.color", badge["color"], fixed,
+                                       f"code language label on its chip below {reading}:1"))
+            badge["color"] = fixed
+
+    # Inline tag text is reading text: reading contrast on its composited pill
+    # background (or on the canvas without one) (#3487).
+    for mode in MODES:
+        tag = deco_by_mode.get(mode, {}).get("tag")
+        if not tag:
+            continue
+        canvas = modes[mode]["canvas"]
+        under = quantize(composite(parse_color(tag["background"]), canvas)
+                         if "background" in tag else canvas)
+        c = parse_color(tag["color"])
+        if contrast(c, under) < reading + 0.01:
+            fixed = to_hex(_nudge(c, [under], reading))
+            report.adjustments.append((mode, "tag.color", tag["color"], fixed,
+                                       f"tag text on its background below {reading}:1"))
+            tag["color"] = fixed
 
     # Everything not carried over.
     mapped_vars = set()

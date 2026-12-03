@@ -451,6 +451,20 @@ impl Reader {
         } else {
             !self.sidebar.now_collapsed.contains(&key)
         };
+        Self::now_heading_row(&key, title, count, open, cx)
+            .on_click(move |_, _, cx| {
+                let _ = reader.update(cx, |this, cx| this.toggle_now_section(&key, expanded, cx));
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn now_heading_row(
+        key: &str,
+        title: String,
+        count: usize,
+        open: bool,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
         let selector = format!("now-heading-{key}");
         h_flex()
             .id(SharedString::from(selector.clone()))
@@ -475,10 +489,6 @@ impl Reader {
             .child(title)
             .child(div().flex_1())
             .child(count.to_string())
-            .on_click(move |_, _, cx| {
-                let _ = reader.update(cx, |this, cx| this.toggle_now_section(&key, expanded, cx));
-            })
-            .into_any_element()
     }
 
     fn now_project_row(
@@ -787,7 +797,7 @@ impl Reader {
     }
 
     pub(super) fn render_workbench(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {

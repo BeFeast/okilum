@@ -59,7 +59,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
 }
 
 // Exec quoting has two layers: desktop-entry string escaping and Exec quoting.
-fn exec_path(image: &Path) -> Result<String> {
+pub fn exec_path(image: &Path) -> Result<String> {
     let value = image.to_str().context("AppImage path is not UTF-8")?;
     ensure!(
         !value.chars().any(char::is_control),
@@ -291,10 +291,12 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
     let icon_value = icon_value.replace('\\', "\\\\");
     // GLib validates argv[0] before expanding desktop field codes. The stable
     // launcher path is the fixed executable. It resolves the chosen install
-    // when the shortcut is used, so the three Exec lines do not embed the
+    // when a launcher action is used, so the Exec lines do not embed the
     // image path (#3264 keeps %u, --vault %f and --single-file %f).
     let exec = exec_path(&launch)?;
-    let entry = format!("[Desktop Entry]\nType=Application\nName=Okilum\nComment=Read and search your Markdown vault\nExec=/usr/bin/env -- {exec} %u\nIcon={icon_value}\nTerminal=false\nCategories=Office;Utility;\nMimeType=text/markdown;x-scheme-handler/okilum;inode/directory;\nActions=OpenVault;OpenSingleFile;\nStartupNotify=true\nStartupWMClass=okilum\n{MARKER}\n[Desktop Action OpenVault]\nName=Open in Okilum as Vault\nExec=/usr/bin/env -- {exec} --vault %f\n\n[Desktop Action OpenSingleFile]\nName=Open in Okilum as Single File\nExec=/usr/bin/env -- {exec} --single-file %f\n");
+    let entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Okilum\nComment=Read and search your Markdown vault\nExec=/usr/bin/env -- {exec} %u\nIcon={icon_value}\nTerminal=false\nCategories=Office;Utility;\nMimeType=text/markdown;x-scheme-handler/okilum;inode/directory;\nActions=OpenVault;OpenSingleFile;NewDraft;\nStartupNotify=true\nStartupWMClass=okilum\n{MARKER}\n[Desktop Action OpenVault]\nName=Open in Okilum as Vault\nExec=/usr/bin/env -- {exec} --vault %f\n\n[Desktop Action OpenSingleFile]\nName=Open in Okilum as Single File\nExec=/usr/bin/env -- {exec} --single-file %f\n\n[Desktop Action NewDraft]\nName=New draft\nExec=/usr/bin/env -- {exec} --new-draft\n"
+    );
     let script = launcher_script(home, image)?;
     // Icon and launcher first, so a published entry can always exec its target.
     atomic_write(&icon, ICON, None)?;
@@ -594,7 +596,7 @@ assert gio.g_file_get_path(gio.g_file_icon_get_file(icon)) == sys.argv[2].encode
             initial
                 .matches(&launch.to_string_lossy().to_string())
                 .count(),
-            3
+            4
         );
         assert!(
             initial.contains("%u")
@@ -708,16 +710,18 @@ config = configparser.ConfigParser(interpolation=None)
 config.optionxform = str
 config.read(entry)
 assert 'inode/directory;' in config['Desktop Entry']['MimeType']
-assert config['Desktop Entry']['Actions'] == 'OpenVault;OpenSingleFile;'
+assert config['Desktop Entry']['Actions'] == 'OpenVault;OpenSingleFile;NewDraft;'
 assert config['Desktop Action OpenVault']['Name'] == 'Open in Okilum as Vault'
+assert config['Desktop Action NewDraft']['Name'] == 'New draft'
 assert config['Desktop Action OpenSingleFile']['Name'] == 'Open in Okilum as Single File'
 cases = [
     (None, folder, None),
     ('Desktop Action OpenVault', folder, ['2', '--vault', str(folder)]),
     ('Desktop Action OpenSingleFile', note, ['2', '--single-file', str(note)]),
+    ('Desktop Action NewDraft', None, ['1', '--new-draft']),
 ]
 for section, target, expected in cases:
-    selected = glib.g_list_append(None, gio.g_file_new_for_path(str(target).encode()))
+    selected = glib.g_list_append(None, gio.g_file_new_for_path(str(target).encode())) if target else None
     launcher = entry
     if section:
         copy = configparser.ConfigParser(interpolation=None)
@@ -731,7 +735,7 @@ for section, target, expected in cases:
     error = ctypes.c_void_p()
     assert gio.g_app_info_launch(app, selected, None, ctypes.byref(error)), 'GLib launch failed'
     deadline = time.monotonic() + 5
-    need = 3 if expected else 2
+    need = len(expected) if expected else 2
     while (not receipt.exists() or len(receipt.read_text().splitlines()) < need) and time.monotonic() < deadline:
         time.sleep(.02)
     args = receipt.read_text().splitlines()
@@ -872,7 +876,7 @@ for section, target, expected in cases:
         assert!(!entry.contains("download"));
         assert_eq!(
             entry.matches(&launch.to_string_lossy().to_string()).count(),
-            3
+            4
         );
         let managed = crate::installation::paths(home.path()).unwrap().0;
         fs::create_dir_all(managed.parent().unwrap()).unwrap();

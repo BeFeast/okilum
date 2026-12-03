@@ -1,0 +1,61 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [Locked.pdf, Restricted.pdf, Plain.pdf]
+generate:
+  - {path: Locked.pdf, kind: pdf, variant: a}
+  - {path: Restricted.pdf, kind: pdf, variant: b}
+  - {path: Plain.pdf, kind: pdf, variant: plain}
+region: [0, 0, 1366, 768]
+ready_text: password-protected
+steps:
+  - id: unlock-viewer
+    type: user123
+    keys_after_type: [Return]
+    wait: 0.8
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1
+  - id: select-unlock-tool
+    click_word: Unlock
+    click_region: [1026, 44, 340, 140]
+    wait: 0.4
+    region: [1026, 44, 340, 380]
+    text: Locked (unlocked).pdf
+  - id: save-unlocked-copy
+    click_word: Save
+    click_region: [1026, 200, 340, 200]
+    wait: 0.8
+    region: [1026, 44, 340, 720]
+    text: "Unlocked copy saved: Locked (unlocked).pdf"
+    vault_files:
+      "Locked (unlocked).pdf": 1
+  - id: open-unlocked-output
+    click: [1106, 430]
+    wait: 0.8
+    region: [250, 0, 770, 768]
+    text: Okilum sample page 1
+    text_absent: password-protected
+  - id: select-restricted-pdf
+    click_word: Restricted.pdf
+    click_region: [0, 44, 240, 210]
+    wait: 0.6
+    region: [1026, 44, 340, 420]
+    text: Restricted (unlocked).pdf
+  - id: restricted-requires-owner-password
+    click_word: Save
+    click_region: [1026, 220, 340, 260]
+    wait: 0.6
+    region: [1026, 44, 340, 720]
+    text: owner password
+    vault_files:
+      "Restricted (unlocked).pdf": 0
+  - id: enter-owner-password-and-unlock
+    click_word: Enter
+    click_region: [1026, 200, 340, 220]
+    type: owner123
+    keys_after_type: [Return]
+    wait: 0.8
+    region: [1026, 44, 340, 720]
+    text: "Unlocked copy saved: Restricted"
+    vault_files:
+      "Restricted (unlocked).pdf": 1

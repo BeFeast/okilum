@@ -1,0 +1,455 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index a8c5421d..f4d8a3f7 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -2992,7 +2992,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             |text| state.projection.source_text.as_ref().is_some_and(|current| current.same(text)),
+         );
+         let marker_rows = marker_source.as_ref().map(|source|
+-            super::marker_paint::prepare(&last_layout, source, &state.projection.active)
++            super::marker_paint::prepare(&last_layout, source, &state.projection.active, &runs)
+         ).unwrap_or_default();
+         let code_rows = marker_source.as_ref().map(|source|
+             super::marker_paint::code_rows(&last_layout, source)
+diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
+index 9e6d480f..b0a4c119 100644
+--- a/crates/base/src/input/base/marker_paint.rs
++++ b/crates/base/src/input/base/marker_paint.rs
+@@ -6,8 +6,8 @@ use crate::input::projection::{
+     SourceStamp,
+ };
+ use gpui::{
+-    App, BorderStyle, Bounds, Edges, Hsla, Pixels, Point, ShapedLine, TextAlign, Window, fill,
+-    point, px, quad, size, transparent_black,
++    App, BorderStyle, Bounds, DecorationRun, Edges, Hsla, Pixels, Point, ShapedLine,
++    StrikethroughStyle, TextAlign, TextRun, Window, fill, point, px, quad, size, transparent_black,
+ };
+ use std::{cell::RefCell, ops::Range, sync::{Arc, OnceLock}};
+ use unicode_segmentation::UnicodeSegmentation;
+@@ -23,11 +23,12 @@ pub(super) struct RowPaint {
+ enum Foreground {
+     /// Left-to-right rows: the glyph runs split around the markers.
+     Pieces(Vec<ForegroundPiece>),
+-    /// Rows with right-to-left text (#1077): glyph indices are not monotone,
+-    /// so the whole row paints clipped around each marker's visual span.
++    /// Rows with right-to-left text or checked task paint use the whole row
++    /// clipped around each marker's visual span.
+     Clipped {
+         line: ShapedLine,
+         hidden: Vec<Range<Pixels>>,
++        checked_runs: Option<Vec<DecorationRun>>,
+     },
+ }
+ struct Shape {
+@@ -119,6 +120,7 @@ pub(super) fn prepare(
+     layout: &LastLayout,
+     validated: &MarkerSource,
+     safety: &ActiveSource,
++    text_runs: &[TextRun],
+ ) -> Vec<Vec<Option<RowPaint>>> {
+     let Some(pin) = &layout.projection else {
+         return vec![];
+@@ -187,12 +189,19 @@ pub(super) fn prepare(
+             marker.range.start.0..marker.range.end.0,
+         ));
+     }
++    let checked_tasks = pin.projection.decorations().and_then(|d| {
++        d.slots.task_box.map(|slot| (slot.checked_text, d.checked_tasks.as_slice()))
++    });
++    let mut run_offset = 0;
+     layout
+         .lines
+         .iter()
+         .enumerate()
+         .map(|(li, line)| {
+-            let mut offset = layout.visible_line_byte_offsets[li];
++            let line_start = layout.visible_line_byte_offsets[li];
++            let mut offset = line_start;
++            let line_run_offset = run_offset;
++            run_offset += line.len() + 1;
+             let mut quote_gutters: Vec<(Pixels, Pixels, MarkerKind)> = Vec::new();
+             line.wrapped_lines
+                 .iter()
+@@ -266,21 +275,36 @@ pub(super) fn prepare(
+                             }
+                         }
+                     }
+-                    if shapes.is_empty() && formatting_glyphs.is_empty() {
++                    let checked_runs = checked_tasks.and_then(|(color, tasks)| {
++                        let first = tasks.partition_point(|range| range.end.0 <= start);
++                        let tasks = &tasks[first..];
++                        tasks.first().filter(|range| range.start.0 < offset)?;
++                        Some(checked_text_runs(
++                            super::element::runs_for_range(
++                                text_runs,
++                                line_run_offset + start - line_start,
++                                &(0..row.len()),
++                            ),
++                            start..offset,
++                            tasks,
++                            color,
++                        ))
++                    });
++                    if shapes.is_empty() && formatting_glyphs.is_empty() && checked_runs.is_none() {
+                         return None;
+                     }
+-                    let foreground = match geometry {
+-                        Some(_) => {
+-                            spans.sort_by_key(|span| span.start);
+-                            if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
+-                                return None;
+-                            }
+-                            Foreground::Clipped {
+-                                line: row.clone(),
+-                                hidden: spans,
+-                            }
++                    let foreground = if geometry.is_some() || checked_runs.is_some() {
++                        spans.sort_by_key(|span| span.start);
++                        if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
++                            return None;
+                         }
+-                        None => Foreground::Pieces(foreground_pieces(row, &ranges)?),
++                        Foreground::Clipped {
++                            line: row.clone(),
++                            hidden: spans,
++                            checked_runs,
++                        }
++                    } else {
++                        Foreground::Pieces(foreground_pieces(row, &ranges)?)
+                     };
+                     Some(RowPaint {
+                         foreground,
+@@ -373,6 +397,49 @@ impl TaskAnimation {
+     }
+ }
+ 
++/// Change only decoration runs on the existing shaped row. Preserve the
++/// underlying underline and authored strike thickness at each run boundary.
++fn checked_text_runs(
++    runs: Vec<TextRun>,
++    row: Range<usize>,
++    tasks: &[Range<crate::input::projection::ProjectedByte>],
++    color: Hsla,
++) -> Vec<DecorationRun> {
++    let mut painted = Vec::new();
++    let mut start = row.start;
++    let mut tasks = tasks.iter().peekable();
++    for run in runs {
++        let end = start + run.len;
++        while start < end {
++            while tasks.peek().is_some_and(|range| range.end.0 <= start) {
++                tasks.next();
++            }
++            let (next, checked) = match tasks.peek() {
++                Some(range) if range.start.0 <= start => (end.min(range.end.0), true),
++                Some(range) => (end.min(range.start.0), false),
++                None => (end, false),
++            };
++            let strikethrough = if checked {
++                Some(StrikethroughStyle {
++                    thickness: run.strikethrough.map_or(px(1.), |strike| strike.thickness),
++                    color: Some(color),
++                })
++            } else {
++                run.strikethrough
++            };
++            painted.push(DecorationRun {
++                len: (next - start) as u32,
++                color: if checked { color } else { run.color },
++                underline: run.underline,
++                strikethrough,
++                background_color: run.background_color,
++            });
++            start = next;
++        }
++    }
++    painted
++}
++
+ /// The checkmark in box-side units, drawn from its short leg to its tip.
+ const CHECK: [(f32, f32); 3] = [(0.24, 0.52), (0.43, 0.72), (0.78, 0.3)];
+ 
+@@ -445,7 +512,7 @@ impl RowPaint {
+                     );
+                 }
+             }
+-            Foreground::Clipped { line, hidden } => {
++            Foreground::Clipped { line, hidden, checked_runs } => {
+                 // The gaps between hidden spans; tall glyphs may leave the row.
+                 let far = px(1.0e5);
+                 let edges = std::iter::once(-far)
+@@ -458,7 +525,13 @@ impl RowPaint {
+                         size(gap[1] - gap[0], height * 3.),
+                     );
+                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+-                        let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
++                        if let Some(runs) = checked_runs {
++                            let _ = gpui::LineLayout::paint(
++                                line, origin, height, TextAlign::Left, None, runs, window, cx,
++                            );
++                        } else {
++                            let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
++                        }
+                     });
+                 }
+             }
+@@ -510,13 +583,13 @@ impl RowPaint {
+                         quote_border.unwrap_or(color.opacity(0.45)),
+                     )),
+                     MarkerKind::Task { checked } => {
+-                        let side = (height * 0.62).min(shape.width).min(px(16.));
+-                        let b = Bounds::new(
+-                            origin
+-                                + point(shape.x + (shape.width - side) / 2., (height - side) / 2.),
+-                            size(side, side),
+-                        );
+-                        tasks.push((shape.source.clone(), checked, b));
++                        let legacy_side = (height * 0.62).min(shape.width).min(px(16.));
++                        let center = bounds.center();
++                        let hit = Bounds::centered_at(center, size(legacy_side, legacy_side));
++                        tasks.push((shape.source.clone(), checked, hit));
++                        let slot = decorations.and_then(|d| d.task_box);
++                        let side = slot.map_or(legacy_side, |slot| slot.size.min(height).min(shape.width));
++                        let b = Bounds::centered_at(center, size(side, side));
+                         let frame = animation.and_then(|(running, elapsed)| {
+                             running.frame_for(shape.source.start, checked, elapsed)
+                         });
+@@ -534,14 +607,18 @@ impl RowPaint {
+                             }
+                             None => (b, side, if checked { 1. } else { 0. }),
+                         };
+-                        window.paint_quad(quad(
+-                            b,
+-                            side * 0.2,
+-                            transparent_black(),
+-                            Edges::all(px(1.5)),
+-                            color.opacity(if checked { 0.9 } else { 0.6 }),
+-                            BorderStyle::default(),
+-                        ));
++                        if let Some(slot) = slot {
++                            slot.paint(b, checked, window);
++                        } else {
++                            window.paint_quad(quad(
++                                b,
++                                side * 0.2,
++                                transparent_black(),
++                                Edges::all(px(1.5)),
++                                color.opacity(if checked { 0.9 } else { 0.6 }),
++                                BorderStyle::default(),
++                            ));
++                        }
+                         if stroke > 0.02 {
+                             let mut check = gpui::PathBuilder::stroke(px(1.6));
+                             let (points, used) = check_points(stroke);
+@@ -550,7 +627,12 @@ impl RowPaint {
+                                 if i == 0 { check.move_to(at) } else { check.line_to(at) }
+                             }
+                             if let Ok(path) = check.build() {
+-                                window.paint_path(path, color);
++                                let ink = if checked {
++                                    slot.map_or(color, |slot| if slot.dark_check() { gpui::black() } else { gpui::white() })
++                                } else {
++                                    color
++                                };
++                                window.paint_path(path, ink);
+                             }
+                         }
+                     }
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 872c6ed5..eba138a4 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -6338,7 +6338,7 @@ mod tests {
+                     )
+                     .expect("markers");
+                     let active = ActiveSource::default();
+-                    let rows = crate::input::marker_paint::prepare(layout, &source, &active);
++                    let rows = crate::input::marker_paint::prepare(layout, &source, &active, &[]);
+                     let quote_rows = &rows[1];
+                     assert!(quote_rows[0].is_some(), "positive control: the first row draws its bar");
+                     for row in &quote_rows[1..] {
+diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
+index 2cc8ad2d..9b7915ac 100644
+--- a/crates/base/src/input/projection.rs
++++ b/crates/base/src/input/projection.rs
+@@ -123,6 +123,8 @@ pub struct ProjectionDecorations {
+     /// Projected bold ranges painted letter by letter, sorted and disjoint.
+     /// The provider gives their styles [`crate::text::gradient_run_color`].
+     pub bold: Vec<Range<ProjectedByte>>,
++    /// Sorted and disjoint ranges of checked task text, coloured after shaping.
++    pub checked_tasks: Vec<Range<ProjectedByte>>,
+ }
+ 
+ /// Source-anchored, revision-bound paint metadata. Never changes text layout.
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index ecb9df7a..b2ddfefc 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -378,6 +378,36 @@ impl LinkMarker {
+     }
+ }
+ 
++/// Paint for a Markdown task marker. All lengths are in logical pixels.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct TaskBox {
++    pub size: Pixels,
++    pub radius: Pixels,
++    pub border: Hsla,
++    pub border_width: Pixels,
++    pub checked_fill: Hsla,
++    pub checked_text: Hsla,
++}
++
++impl TaskBox {
++    pub(crate) fn paint(&self, bounds: Bounds<Pixels>, checked: bool, window: &mut Window) {
++        let half = bounds.size.width / 2.;
++        window.paint_quad(gpui::quad(
++            bounds,
++            self.radius.min(half),
++            if checked { self.checked_fill } else { gpui::transparent_black() },
++            gpui::Edges::all(if checked { px(0.) } else { self.border_width.min(half) }),
++            self.border,
++            gpui::BorderStyle::default(),
++        ));
++    }
++
++    pub(crate) fn dark_check(&self) -> bool {
++        // The black/white contrast crossover against an opaque fill.
++        super::node::relative_luminance(self.checked_fill) >= 0.179
++    }
++}
++
+ /// The decoration slots a theme can fill. `Default` is no decoration.
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ pub struct TextDecorations {
+@@ -399,6 +429,7 @@ pub struct TextDecorations {
+     /// Revealed heading hashes and ordered numbers in Live Preview.
+     /// Ordered numbers prefer the list marker colour when it is set.
+     pub formatting_mark: Option<Hsla>,
++    pub task_box: Option<TaskBox>,
+     /// The background of highlighted (`<mark>`, `==x==`) text whose source
+     /// names no colour of its own.
+     pub highlight: Option<Hsla>,
+diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 9adbeb87..02e78dd8 100644
+--- a/crates/base/src/text/document.rs
++++ b/crates/base/src/text/document.rs
+@@ -34,6 +34,7 @@ pub(crate) struct NodeRenderOptions {
+     pub(crate) in_blockquote: bool,
+     pub(crate) quote_lead_mark: Option<super::BlockquoteLeadMark>,
+     pub(crate) todo: bool,
++    pub(crate) checked_task_text: Option<gpui::Hsla>,
+     pub(crate) ordered: bool,
+     /// Number of the first item of the ordered list being rendered.
+     pub(crate) list_start: u32,
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index b360a84a..caedb320 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -5,7 +5,7 @@ use std::{
+ };
+ 
+ use gpui::{
+-    AnyElement, App, DefiniteLength, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
++    AnyElement, App, Bounds, DefiniteLength, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
+     Image, ImageFormat, InteractiveElement as _, IntoElement, Length, MouseButton, ObjectFit,
+     Overflow,
+     ParentElement, Pixels, Refineable as _, ScrollHandle, SharedString, SharedUri,
+@@ -1827,7 +1827,7 @@ impl PartialEq for NodeContext {
+     }
+ }
+ 
+-fn relative_luminance(color: Hsla) -> f32 {
++pub(super) fn relative_luminance(color: Hsla) -> f32 {
+     let rgba = gpui::Rgba::from(color);
+     let channel = |c: f32| {
+         if c <= 0.03928 {
+@@ -2491,12 +2491,37 @@ impl BlockNode {
+                 }
+             })
+             .when_some(checked, |this, checked| {
+-                // Todo list checkbox
+-                let check_svg = if style.is_dark() {
++                let task_box = style.decorations().task_box;
++                let dark_check = task_box.map_or(style.is_dark(), |slot| slot.dark_check());
++                let check_svg = if dark_check {
+                     CHECK_SVG_DARK
+                 } else {
+                     CHECK_SVG_LIGHT
+                 };
++                let marker = div()
++                    .flex()
++                    .size(rems(0.875))
++                    .items_center()
++                    .justify_center();
++                let marker = match task_box {
++                    Some(slot) => marker.relative().child(
++                        canvas(
++                            |_, _, _| (),
++                            move |bounds, _, window, _| {
++                                let side = slot.size.min(line_height);
++                                slot.paint(Bounds::centered_at(bounds.center(), gpui::size(side, side)), checked, window);
++                            },
++                        )
++                        .absolute()
++                        .left_0()
++                        .top_0()
++                        .size_full(),
++                    ),
++                    None => marker
++                        .border_1()
++                        .border_color(style.foreground())
++                        .when(checked, |marker| marker.bg(style.foreground())),
++                };
+                 this.child(
+                     div()
+                         .flex()
+@@ -2505,24 +2530,12 @@ impl BlockNode {
+                         .flex_none()
+                         .items_center()
+                         .justify_center()
+-                        .child(
+-                            div()
+-                                .flex()
+-                                .size(rems(0.875))
+-                                .items_center()
+-                                .justify_center()
+-                                .border_1()
+-                                .border_color(style.foreground())
+-                                .when(checked, |this| {
+-                                    this.bg(style.foreground()).child(
+-                                        img(Arc::new(Image::from_bytes(
+-                                            ImageFormat::Svg,
+-                                            check_svg.to_vec(),
+-                                        )))
+-                                        .size(rems(0.625)),
+-                                    )
+-                                }),
+-                        ),
++                        .child(marker.when(checked, |marker| {
++                            marker.child(
++                                img(Arc::new(Image::from_bytes(ImageFormat::Svg, check_svg.to_vec())))
++                                    .size(rems(0.625)),
++                            )
++                        })),
+                 )
+             })
+             .child(div().flex_1().min_w_0().overflow_hidden().child(content))
+@@ -2560,6 +2573,9 @@ impl BlockNode {
+                                     NodeRenderOptions {
+                                         depth: options.depth + 1,
+                                         todo: checked.is_some(),
++                                        checked_task_text: node_cx.style.decorations().task_box
++                                            .filter(|_| *checked == Some(true))
++                                            .map(|slot| slot.checked_text),
+                                         is_last: true,
+                                         ..options
+                                     },
+@@ -3119,6 +3135,7 @@ impl BlockNode {
+             BlockNode::Paragraph(paragraph) => div()
+                 .id(("p", ix))
+                 .pb(mb)
++                .when_some(options.checked_task_text, |d, color| d.text_color(color).line_through())
+                 // #3483: optional blockquote lead mark painted in the quote's
+                 // left padding beside the first line of its first paragraph.
+                 .when_some(options.quote_lead_mark, |d, mark| {

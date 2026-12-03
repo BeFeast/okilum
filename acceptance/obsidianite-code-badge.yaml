@@ -1,0 +1,33 @@
+# #3486: Obsidianite draws a fenced block's language label as a chip:
+# accent cyan capitals (#0fb6d6 in dark) on a dark rounded background
+# (`.code-block-flair`). The label's layout box does not move.
+appearance: dark
+preferences: {theme: obsidianite}
+note: |
+  Plain words before the block
+
+  ```rust
+  fn main() {
+      let total = 2 + 3;
+  }
+  ```
+
+  Closing line of plain text
+region: [300, 60, 800, 540]
+ready_text: Plain words
+steps:
+  - id: code-badge
+    # OCR only the label row at the block's top-right corner: on the base
+    # the label reads `rust` (lowercase, muted grey).
+    region: [800, 168, 200, 40]
+    text: RUST
+    pixels:
+      # The label (base: `rust` at x 955-982, y 183-195), left of the copy
+      # button at x 990; the chip may grow a few pixels either side.
+      # Accent cyan: red low, green and blue high. The plain muted label
+      # (#9b98a8) is grey; Dracula's cyan type colour (#8be9fd) has red
+      # above the bound. The note has no heading or link.
+      region: [900, 176, 88, 26]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 20
+      max: 4000

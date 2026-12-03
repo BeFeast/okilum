@@ -3,6 +3,7 @@ use super::manager::ManagerMatch;
 use super::*;
 use gpui::{Hsla, WeakEntity};
 use gpui_component::StyledExt as _;
+use okilum_core::agent_skills::{self, Snapshot};
 use okilum_core::projects::dashboard::{Blocks, Sources};
 use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
@@ -15,6 +16,65 @@ use chat::Chat;
 const DONE_PREVIEW: usize = 4;
 
 #[derive(Default)]
+pub(super) struct RulesReread {
+    vault_root: Option<PathBuf>,
+    saved: BTreeSet<String>,
+}
+
+impl RulesReread {
+    fn note_saved(&mut self, vault_root: &Path, source: &Path) -> bool {
+        if self.vault_root.as_deref() != Some(vault_root) {
+            self.saved.clear();
+            self.vault_root = Some(vault_root.to_path_buf());
+        }
+        let relative = match source.strip_prefix(vault_root) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => {
+                let (Ok(root), Ok(path)) = (vault_root.canonicalize(), source.canonicalize())
+                else {
+                    return false;
+                };
+                let Ok(relative) = path.strip_prefix(&root) else {
+                    return false;
+                };
+                relative.to_path_buf()
+            }
+        };
+        let path = okilum_core::vault::note_path(&relative);
+        if path.is_empty() {
+            return false;
+        }
+        self.saved.insert(path)
+    }
+
+    fn matching_layers(
+        &self,
+        vault_root: &Path,
+        layers: &[&okilum_core::agent_rules::Layer],
+    ) -> Vec<String> {
+        if self.vault_root.as_deref() != Some(vault_root) || self.saved.is_empty() {
+            return Vec::new();
+        }
+        layers
+            .iter()
+            .map(|layer| okilum_core::vault::note_path(&layer.path))
+            .filter(|path| self.saved.contains(path))
+            .collect()
+    }
+
+    fn mark_sent(&mut self, paths: &[String]) {
+        for path in paths {
+            self.saved.remove(path);
+        }
+    }
+}
+
+enum RulesRereadStatus {
+    Sending { text: String, paths: Vec<String> },
+    Sent,
+}
+
+#[derive(Default)]
 pub(super) struct Dashboard {
     expanded: bool,
     open_expanded: bool,
@@ -22,6 +82,8 @@ pub(super) struct Dashboard {
     reply: Option<Entity<Chat>>,
     question_notice: Option<String>,
     manager: Option<Entity<Chat>>,
+    manager_observation: Option<Subscription>,
+    rules_reread_status: Option<RulesRereadStatus>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
@@ -70,6 +132,83 @@ pub fn close_t3_dashboard_chat<H: Host>(host: &mut H) {
     host.navigation_mut().t3.dashboard.chat = None;
 }
 
+/// Record a user-saved file in the vault so the active T3 dashboard's Rules
+/// card can offer to tell the manager to re-read changed rule layers (#3490).
+pub fn note_t3_dashboard_rules_saved<H: Host>(host: &mut H, source: &Path, cx: &mut Context<H>) {
+    let vault_root = host.vault_root().to_path_buf();
+    let directory = &mut host.navigation_mut().t3;
+    if directory.rules_reread.note_saved(&vault_root, source) {
+        if matches!(
+            directory.dashboard.rules_reread_status,
+            Some(RulesRereadStatus::Sent)
+        ) {
+            directory.dashboard.rules_reread_status = None;
+        }
+        cx.notify();
+    }
+}
+
+fn rules_reread_message(paths: &[String]) -> String {
+    format!(
+        "Rules changed: {}. Re-read them before your next step.",
+        paths.join(", ")
+    )
+}
+
+fn reconcile_rules_reread_send<H: Host>(host: &mut H, cx: &App) {
+    let outcome = {
+        let directory = &host.navigation().t3;
+        let Some(RulesRereadStatus::Sending { text, .. }) =
+            &directory.dashboard.rules_reread_status
+        else {
+            return;
+        };
+        match &directory.dashboard.manager {
+            Some(chat) => chat.read(cx).composer_message_outcome(text, cx),
+            None => Some(false),
+        }
+    };
+    match outcome {
+        None => {}
+        Some(true) => {
+            let directory = &mut host.navigation_mut().t3;
+            if let Some(RulesRereadStatus::Sending { paths, .. }) =
+                directory.dashboard.rules_reread_status.take()
+            {
+                directory.rules_reread.mark_sent(&paths);
+                directory.dashboard.rules_reread_status = Some(RulesRereadStatus::Sent);
+            }
+        }
+        Some(false) => {
+            host.navigation_mut().t3.dashboard.rules_reread_status = None;
+        }
+    }
+}
+
+fn send_t3_dashboard_rules_reread<H: Host>(
+    host: &mut H,
+    paths: &[String],
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(chat) = host.navigation().t3.dashboard.manager.clone() else {
+        return;
+    };
+    let text = rules_reread_message(paths);
+    let sent = chat.update(cx, |chat, cx| chat.send_message(text.clone(), window, cx));
+    if sent {
+        host.show_dashboard_manager(window, cx);
+        host.navigation_mut().t3.dashboard.rules_reread_status = Some(RulesRereadStatus::Sending {
+            text,
+            paths: paths.to_vec(),
+        });
+        cx.notify();
+    }
+}
+
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     sync_t3_dashboard_vault(host, None, cx);
     replies::prune(host, cx);
@@ -111,10 +250,18 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 chat
             })
         };
-        host.navigation_mut().t3.dashboard.manager = Some(chat);
+        let observation = cx.observe(&chat, |this: &mut H, _, cx| {
+            reconcile_rules_reread_send(this, cx);
+            cx.notify();
+        });
+        let dashboard = &mut host.navigation_mut().t3.dashboard;
+        dashboard.manager = Some(chat);
+        dashboard.manager_observation = Some(observation);
         host.set_backlinks_panel_open(true);
     } else {
-        host.navigation_mut().t3.dashboard.manager = None;
+        let dashboard = &mut host.navigation_mut().t3.dashboard;
+        dashboard.manager = None;
+        dashboard.manager_observation = None;
     }
 }
 
@@ -151,7 +298,11 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             .spawn(async move { sources.load(&root) })
             .await;
         let _ = this.update(cx, |this, cx| {
-            this.navigation_mut().t3.dashboard.vault_blocks = result;
+            let dashboard = &mut this.navigation_mut().t3.dashboard;
+            dashboard.vault_blocks = result;
+            if matches!(dashboard.rules_reread_status, Some(RulesRereadStatus::Sent)) {
+                dashboard.rules_reread_status = None;
+            }
             cx.notify();
         });
     }));
@@ -168,19 +319,15 @@ pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Op
     None
 }
 
-fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
-    let directory = &host.navigation().t3;
-    let palette = okilum_shell_kit::brand::palette(cx);
-    let entry = directory.active_entry();
-    if directory.loading || entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
-        return div()
-            .p_4()
-            .text_sm()
-            .text_color(palette.text_muted)
-            .child("Loading manager…")
-            .into_any_element();
-    }
+struct ManagerFallback {
+    title: String,
+    detail: String,
+    show_retry: bool,
+    show_settings: bool,
+    show_open_in_t3: bool,
+}
 
+fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> ManagerFallback {
     let mut show_retry = false;
     let mut show_settings = false;
     let mut show_open_in_t3 = false;
@@ -244,6 +391,64 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
             "This project is not currently available in T3.".to_owned(),
         )
     };
+
+    ManagerFallback {
+        title,
+        detail,
+        show_retry,
+        show_settings,
+        show_open_in_t3,
+    }
+}
+
+fn rules_reread_fallback(directory: &Directory, entry: &T3Entry, cx: &App) -> Option<String> {
+    if directory.error.is_some()
+        || directory.thread_error(entry).is_some()
+        || directory.client.is_none()
+    {
+        return Some(manager_fallback_info(directory, Some(entry)).detail);
+    }
+    if entry.peer.is_some() {
+        return Some("Manager is on a linked machine.".to_owned());
+    }
+    if !matches!(directory.manager_for(entry), ManagerMatch::Found(_)) {
+        return Some(manager_fallback_info(directory, Some(entry)).detail);
+    }
+    match &directory.dashboard.manager {
+        Some(chat) => {
+            let chat = chat.read(cx);
+            if let Some(error) = chat.stream_error() {
+                Some(error.to_owned())
+            } else if !chat.has_composer() {
+                Some("Pair Okilum with T3 to load the manager thread.".to_owned())
+            } else {
+                None
+            }
+        }
+        None => Some(manager_fallback_info(directory, Some(entry)).detail),
+    }
+}
+
+fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
+    let directory = &host.navigation().t3;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let entry = directory.active_entry();
+    if directory.loading || entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
+        return div()
+            .p_4()
+            .text_sm()
+            .text_color(palette.text_muted)
+            .child("Loading manager…")
+            .into_any_element();
+    }
+
+    let ManagerFallback {
+        title,
+        detail,
+        show_retry,
+        show_settings,
+        show_open_in_t3,
+    } = manager_fallback_info(directory, entry);
 
     v_flex()
         .id("t3-manager-fallback")
@@ -579,7 +784,12 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .vault_folder
         .as_ref()
         .and(blocks.rules.as_ref())
-        .map(|rules| rules_card::<H>(rules, cx));
+        .map(|rules| rules_card::<H>(host, entry, rules, cx));
+    let skills_card = entry
+        .vault_folder
+        .as_ref()
+        .and(blocks.skills.as_ref())
+        .map(|skills| skills_card::<H>(skills, cx));
     // Without T3 threads the thread blocks have no source: the error line
     // above explains it, so they are hidden instead of shown empty.
     let threads_available = directory.thread_error(entry).is_none();
@@ -632,7 +842,15 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                             grid.child(running_card).child(done_card)
                         })
                         .child(notes_card)
-                        .children(rules_card),
+                        .when_some(rules_card, |grid, rules| {
+                            grid.child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .child(rules)
+                                    .children(skills_card),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
@@ -642,6 +860,8 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
 /// first, the same layers and totals as the Rules tab (#1590). Provider
 /// candidates and repeated sources are left out; a row opens its file.
 fn rules_card<H: Host>(
+    host: &H,
+    entry: &T3Entry,
     rules: &okilum_core::agent_rules::RuleStack,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -660,6 +880,81 @@ fn rules_card<H: Host>(
         layers.len(),
         if layers.len() == 1 { "file" } else { "files" }
     );
+    let directory = &host.navigation().t3;
+    let offer = (!directory.uses_local_manager())
+        .then(|| match &directory.dashboard.rules_reread_status {
+            Some(RulesRereadStatus::Sent) => Some(
+                div()
+                    .id("t3-rules-reread-sent")
+                    .pt_1()
+                    .text_sm()
+                    .text_color(palette.success)
+                    .child("Sent")
+                    .into_any_element(),
+            ),
+            Some(RulesRereadStatus::Sending { .. }) => Some(
+                h_flex()
+                    .pt_1()
+                    .child(
+                        Button::new("t3-rules-reread-sending")
+                            .small()
+                            .outline()
+                            .disabled(true)
+                            .label("Sending…"),
+                    )
+                    .into_any_element(),
+            ),
+            None => {
+                let changed = directory
+                    .rules_reread
+                    .matching_layers(host.vault_root(), &layers);
+                if changed.is_empty() {
+                    None
+                } else if let Some(reason) = rules_reread_fallback(directory, entry, cx) {
+                    Some(
+                        v_flex()
+                            .id("t3-rules-reread-fallback")
+                            .pt_1()
+                            .gap_2()
+                            .child(div().text_sm().text_color(palette.text_muted).child(reason))
+                            .child(
+                                h_flex().child(
+                                    Button::new("t3-rules-open-in-t3")
+                                        .small()
+                                        .outline()
+                                        .label("Open in T3 ↗")
+                                        .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                                            open_t3_project_in_desktop(this, cx);
+                                        })),
+                                ),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    let loading = directory
+                        .dashboard
+                        .manager
+                        .as_ref()
+                        .is_some_and(|chat| chat.read(cx).is_loading());
+                    Some(
+                        h_flex()
+                            .pt_1()
+                            .child(
+                                Button::new("t3-rules-reread")
+                                    .small()
+                                    .outline()
+                                    .disabled(loading)
+                                    .label("Tell the manager to re-read rules")
+                                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                                        send_t3_dashboard_rules_reread(this, &changed, window, cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                    )
+                }
+            }
+        })
+        .flatten();
     card("Rules", source, cx)
         .children(
             rules
@@ -676,6 +971,7 @@ fn rules_card<H: Host>(
             };
             t3_dashboard_note_row::<H>(format!("t3-rules-{index}"), &path, &path, Some(size), cx)
         }))
+        .children(offer)
         .when(layers.is_empty(), |card| {
             card.child(empty(
                 "No agent instruction files.",
@@ -685,7 +981,52 @@ fn rules_card<H: Host>(
         })
 }
 
-/// One of the four dashboard blocks: a light card with an uppercase title
+fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    card("Skills", "", cx)
+        .children(snapshot.diagnostics.iter().map(|diagnostic| {
+            div()
+                .text_sm()
+                .text_color(palette.warning)
+                .child(diagnostic.clone())
+        }))
+        .children(snapshot.skills.iter().enumerate().map(|(index, skill)| {
+            let source = skill.source.clone();
+            let tag = pill(skill.provider.folder(), Tone::Neutral, cx);
+            let description = skill.description.lines().next().map(str::to_owned);
+            item_row(Some(tag), skill.name.clone(), description, cx)
+                .id(("t3-skill", index))
+                .cursor_pointer()
+                .hover(|row| row.text_color(palette.link))
+                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                    match agent_skills::open_source(host.vault_root(), &source) {
+                        Ok(path) => {
+                            host.open_dashboard_note(
+                                &okilum_core::vault::note_path(&path),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            host.set_link_notice(format!("Could not open skill: {error}"));
+                            cx.notify();
+                        }
+                    }
+                }))
+        }))
+        .when(
+            snapshot.skills.is_empty() && snapshot.diagnostics.is_empty(),
+            |card| {
+                card.child(empty(
+                    "No project skills found.",
+                    "Skills in .agents/skills and .claude/skills appear here.",
+                    cx,
+                ))
+            },
+        )
+}
+
+/// A dashboard block with an uppercase title
 /// and, on the right, where its rows come from.
 fn card<H: Host>(
     title: &'static str,
@@ -1563,5 +1904,70 @@ mod tests {
             ["asking"]
         );
         assert_eq!(blocks.running.len(), 2);
+    }
+
+    #[test]
+    fn rules_reread_tracks_saved_layers_and_formats_fixed_message() {
+        use okilum_core::agent_rules::{Layer, Provenance};
+
+        let root = PathBuf::from("/vault");
+        let layer = |path: &str| Layer {
+            path: PathBuf::from(path),
+            provenance: Provenance::Ancestor,
+            source: Some(String::new()),
+            error: None,
+            duplicate_lines: Vec::new(),
+            similar_lines: Vec::new(),
+        };
+        let contract = layer("@AgentContract.md");
+        let root_agents = layer("AGENTS.md");
+        let demo_agents = layer("state/demo/AGENTS.md");
+        let layers = [&contract, &root_agents, &demo_agents];
+
+        let mut reread = super::RulesReread::default();
+        assert!(reread.note_saved(&root, &root.join("state/demo/AGENTS.md")));
+        assert!(reread.note_saved(&root, &root.join("notes/unrelated.md")));
+        assert_eq!(
+            reread.matching_layers(&root, &layers),
+            vec!["state/demo/AGENTS.md".to_owned()]
+        );
+        assert_eq!(
+            super::rules_reread_message(&["state/demo/AGENTS.md".to_owned()]),
+            "Rules changed: state/demo/AGENTS.md. Re-read them before your next step."
+        );
+
+        assert!(reread.note_saved(&root, &root.join("AGENTS.md")));
+        let matched = reread.matching_layers(&root, &layers);
+        assert_eq!(matched, vec!["AGENTS.md", "state/demo/AGENTS.md"]);
+        assert_eq!(
+            super::rules_reread_message(&matched),
+            "Rules changed: AGENTS.md, state/demo/AGENTS.md. Re-read them before your next step."
+        );
+
+        reread.mark_sent(&matched);
+        assert!(reread.matching_layers(&root, &layers).is_empty());
+
+        // Switching vaults clears unsent saves from the previous vault.
+        assert!(reread.note_saved(&root, &root.join("AGENTS.md")));
+        assert!(reread
+            .matching_layers(std::path::Path::new("/other-vault"), &layers)
+            .is_empty());
+    }
+
+    #[test]
+    fn manager_fallback_matches_pane_wording_for_unusable_manager_states() {
+        let demo = entry("Demo");
+        let mut directory = super::Directory::default();
+        directory.error = Some("T3 returned HTTP 503".into());
+        assert_eq!(
+            super::manager_fallback_info(&directory, Some(&demo)).detail,
+            "T3 returned HTTP 503"
+        );
+
+        directory.error = None;
+        assert_eq!(
+            super::manager_fallback_info(&directory, Some(&demo)).detail,
+            "Pair Okilum with T3 to load the manager thread."
+        );
     }
 }

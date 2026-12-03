@@ -538,6 +538,16 @@ impl Reader {
                     // TextView caches its entity render independently of Reader.
                     // Refresh paint without replacing the parse, scroll or selection.
                     this.pane.content.update(cx, |_, cx| cx.notify());
+                    let query_text = this
+                        .pane
+                        .query_navigation
+                        .active
+                        .borrow()
+                        .as_ref()
+                        .map(|content| content.text.clone());
+                    if let Some(text) = query_text {
+                        text.update(cx, |_, cx| cx.notify());
+                    }
                     if let Some(overlay) = &this.pane.table_overlay {
                         overlay.update(cx, |_, cx| cx.notify());
                     }

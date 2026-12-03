@@ -6467,6 +6467,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "ashpd",
  "async-channel",
  "async-io",
  "base64 0.22.1",
@@ -6547,6 +6548,7 @@ dependencies = [
  "uuid",
  "velopack",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "webp",
  "windows 0.62.2",

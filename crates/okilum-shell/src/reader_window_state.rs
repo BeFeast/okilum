@@ -261,6 +261,7 @@ impl Reader {
             project_views: Default::default(),
             file_menu: None,
             tree_focus: cx.focus_handle(),
+            now_feed_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
             sidebar: reader_sidebar::State::default(),
             open_drafts: Default::default(),
@@ -366,6 +367,7 @@ impl Reader {
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);
                 reader_open_windows::focused(window.window_handle(), cx);
+                this.recheck_agents_offer(cx);
             }
         })
         .detach();
@@ -741,7 +743,12 @@ impl Reader {
         } else {
             self.panels.open(panel);
             if panel == reader_layout::Panel::Notes {
-                self.focus_sidebar_search(window, cx);
+                if self.can_focus_now_feed() {
+                    self.now_feed_focus.focus(window, cx);
+                    cx.notify();
+                } else {
+                    self.focus_sidebar_search(window, cx);
+                }
             } else {
                 self.focus_handle.focus(window, cx);
                 cx.notify();

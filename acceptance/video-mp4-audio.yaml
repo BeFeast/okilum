@@ -1,0 +1,111 @@
+# Open a standalone MP4 with AAC audio on Linux. Play in sync with video,
+# verify the fixture's 440 Hz tone on the rig sink, pause to freeze frame
+# progression and verify silence, resume to continue into the next color
+# segment with tone, navigate to a video-only MP4 to stop playback, and play
+# the video-only MP4 with a clear no-audio state and valid silence.
+vault: crates/okilum-core/tests/fixtures/viewers/video-playback
+open: Tone.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [314, 130, 380, 55]
+ready_text: "0:18"
+wait_for_vault: 20
+steps:
+  - id: explicit-play
+    text: Play
+    text_absent: Play muted preview
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 0
+      max: 0
+    audio:
+      duration: 0.4
+      max_rms: 0.01
+  - id: playing-red-with-tone
+    click: [350, 208]
+    wait: 0.6
+    text: Playing
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      min_rms: 0.05
+      tone_hz: 440
+      min_tone_ratio: 0.5
+  - id: paused-holds-frame-and-silence
+    click: [350, 208]
+    wait: 0.6
+    text: Paused
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      max_rms: 0.01
+  - id: paused-stopped-progression
+    wait: 4.5
+    text: Paused
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.5
+      max_rms: 0.01
+  - id: resumed-green-with-tone
+    click: [350, 208]
+    wait: 4.5
+    text: Playing
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      min_rms: 0.05
+      tone_hz: 440
+      min_tone_ratio: 0.5
+  - id: quick-open-video-only
+    keys: [k]
+    mods: [ctrl]
+  - id: find-prism
+    type: Prism.mp4
+  - id: open-prism-stops-audio
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: [314, 190, 520, 36]
+    audio:
+      duration: 0.6
+      max_rms: 0.01
+  - id: play-video-only-no-audio
+    click: [350, 208]
+    wait: 0.9
+    text: No audio track
+    region: [314, 190, 520, 36]
+    pixels:
+      region: [322, 234, 460, 260]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 119600
+    audio:
+      duration: 0.6
+      max_rms: 0.01
+  - id: external-player-preserved
+    text: Open with default app
+    region: [314, 510, 520, 48]
