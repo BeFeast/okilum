@@ -13,9 +13,9 @@ mod manager;
 #[cfg(test)]
 mod snapshot_tests;
 pub use dashboard::{
-    close_t3_dashboard_chat, has_t3_dashboard_manager, open_t3_project_in_desktop,
-    render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
-    sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
+    close_t3_dashboard_chat, has_t3_dashboard_manager, note_t3_dashboard_rules_saved,
+    open_t3_project_in_desktop, render_t3_dashboard, render_t3_dashboard_manager,
+    reset_t3_dashboard, sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
 };
 
 #[derive(Default, PartialEq)]
@@ -39,6 +39,7 @@ pub struct Directory {
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
+    rules_reread: dashboard::RulesReread,
     linked: BTreeMap<String, linked::Machine>,
     linked_discovery_error: Option<String>,
     linked_retry: Option<futures::channel::mpsc::Sender<()>>,

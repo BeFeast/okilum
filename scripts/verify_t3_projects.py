@@ -56,6 +56,7 @@ class Fixture:
         self.sends = []
         self.linked_thread_requests = []
         self.subscriptions = set()
+        self.thread_subscriptions = {}
         self.lock = threading.Lock()
         self.ready = threading.Event()
         self.offline = spec.get("offline", False)
@@ -192,10 +193,14 @@ class Fixture:
                                 if thread_id not in conversations:
                                     return
                                 self.send_frame({"_tag": "Chunk", "requestId": message["id"], "values": [
-                                    {"kind": "snapshot", "snapshotSequence": 1,
+                                    {"kind": "snapshot", "snapshotSequence": fixture.snapshot["snapshotSequence"],
                                      "projection": conversations[thread_id]},
                                     {"kind": "synchronized"},
                                 ]})
+                                if message["tag"] == "orchestration.subscribeThread":
+                                    fixture.thread_subscriptions.setdefault(thread_id, []).append(
+                                        (self, message["id"])
+                                    )
                             elif message["_tag"] == "Request" and message["tag"] == "orchestration.dispatchCommand":
                                 fixture.respond(self, message)
                             elif message["_tag"] == "Ping":
@@ -205,6 +210,8 @@ class Fixture:
                 finally:
                     with fixture.lock:
                         fixture.subscriptions.discard(self)
+                        for subs in fixture.thread_subscriptions.values():
+                            subs[:] = [(sub, req) for sub, req in subs if sub is not self]
 
             def frame(self):
                 header = self.rfile.read(2)
@@ -252,6 +259,48 @@ class Fixture:
                         "kind": "thread.updated", "sequence": seq, "location": "active",
                         "thread": thread,
                     }]})
+        elif (command.get("type") == "message.dispatch"
+              and command.get("threadId") in self.conversations
+              and command.get("text", "").strip()
+              and command.get("commandId", "").startswith("okilum-")):
+            uuid.UUID(command["commandId"].removeprefix("okilum-"))
+            seq = self.snapshot["snapshotSequence"] + 1
+            self.snapshot["snapshotSequence"] = seq
+            thread_id = command["threadId"]
+            conv = self.conversations[thread_id]
+            item_id = command.get("messageId") or f"msg-{seq}"
+            ordinal = max((it.get("ordinal", 0) for it in conv.get("turnItems", [])), default=0) + 1
+            item = {
+                "id": item_id,
+                "threadId": thread_id,
+                "runId": f"run-{seq}",
+                "ordinal": ordinal,
+                "type": "user_message",
+                "status": "completed",
+                "text": command["text"],
+            }
+            conv.setdefault("turnItems", []).append(item)
+            conv.setdefault("visibleTurnItems", []).append({
+                "sourceThreadId": thread_id,
+                "sourceItemId": item_id,
+                "visibility": "local",
+                "item": item,
+            })
+            exit = {"_tag": "Success", "value": {"sequence": seq}}
+            for sub, req_id in self.thread_subscriptions.get(thread_id, []):
+                sub.send_frame({
+                    "_tag": "Chunk",
+                    "requestId": req_id,
+                    "values": [{
+                        "kind": "event",
+                        "sequence": seq,
+                        "event": {
+                            "type": "turn-item.updated",
+                            "threadId": thread_id,
+                            "payload": item,
+                        },
+                    }],
+                })
         handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
 
     def observed_sends(self):

@@ -160,6 +160,52 @@ impl Chat {
         }
     }
 
+    pub(super) fn has_composer(&self) -> bool {
+        self.composer.is_some()
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub(super) fn stream_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Send a fixed message through the Manager panel's composer action path
+    /// without disturbing any draft typed in the textarea.
+    pub(super) fn send_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((actions, _)) = &self.composer else {
+            return false;
+        };
+        let actions = actions.clone();
+        let ready = !self.loading && self.error.is_none();
+        actions.update(cx, |actions, cx| {
+            if !actions.sync_dashboard(ready, window, cx) {
+                return false;
+            }
+            actions.dashboard_message(text, window, cx)
+        })
+    }
+
+    /// Outcome of a previously dispatched fixed message: `None` while in
+    /// flight, `Some(true)` once T3 confirmed it, `Some(false)` if it failed
+    /// or was retained unconfirmed.
+    pub(super) fn composer_message_outcome(&self, text: &str, cx: &App) -> Option<bool> {
+        let (actions, _) = self.composer.as_ref()?;
+        let state = actions.read(cx);
+        match state.send_outcome() {
+            None => None,
+            Some(true) if !state.pending_message(text) => Some(true),
+            Some(_) => Some(false),
+        }
+    }
+
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some((actions, _)), Some(input)) = (&self.composer, &self.input) else {
             return;
