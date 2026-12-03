@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241250,
+      "max_lines": 241900,
       "measured": {
         "lines": 240153,
         "commit": "Markdown draft outline split (#3514)",
@@ -31,6 +31,13 @@
           "pr": "#3351",
           "date": "2026-11-29",
           "reason": "Search palette match count (#3350, critical): main already measured 243,576 after #3335/#3347; the Quick open footer count in quick_open.rs adds +21. The palette has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 241900,
+          "from": 241250,
+          "pr": "#3476",
+          "date": "2026-12-04",
+          "reason": "data-write draft retype (#3474) tied to reader_untitled internals; draft storage core split tracked by epic #3241. The type table, recent types and type picker moved to okilum-shell-kit (-433 lines); the remaining +558 over the 241,250 cap (retype, storage.rs, reader_untitled.rs and their tests) needs Reader, with 92 lines headroom."
         }
       ]
     }
