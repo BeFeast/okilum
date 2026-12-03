@@ -46,15 +46,11 @@ steps:
   - id: switch-from-unlock-to-forms
     click: [1255, 103]
     text: Plain (filled).pdf
-    region: [1026, 44, 340, 350]
-  - id: opt-in-to-replace-for-forms
-    click_word: Replace
-    click_region: [1026, 180, 340, 140]
-    text: replace Plain.pdf
+    text_absent: Replace original
     region: [1026, 44, 340, 350]
   - id: pages-offers-new-output-only
     click: [1133, 103]
-    text: Plain (merged).pdf
+    text: Linked (merged).pdf
     text_absent: Replace original
     region: [1026, 44, 340, 350]
   - id: open-locked-pdf

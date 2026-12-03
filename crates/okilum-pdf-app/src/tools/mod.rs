@@ -2,13 +2,18 @@
 //!
 //! Ready tools run end to end on the background job queue.
 
+pub mod create;
 pub mod forms;
 
+mod page_ops;
+
+use okilum_pdf::pages::PageOpError;
 use okilum_pdf::security::{save_unlocked_copy, UnlockError};
 use okilum_pdf::{
     ExtractError, ExtractedImages, ImageFolderSink, ImageSink, OpenError, OutputError,
     OutputTarget, PdfDocument, PublishedOutput, SecretString,
 };
+pub use page_ops::{PageMode, PageOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,7 +66,7 @@ impl ToolId {
                 "Save an unencrypted copy of a password-protected PDF when you know the password."
             }
             Self::FillForms => "Fill AcroForm fields and optionally flatten them into the page.",
-            Self::CreateFromImages => "Create a new PDF from selected JPEG, PNG, or WebP images.",
+            Self::CreateFromImages => "Combine JPEG, PNG, or WebP images and blank pages.",
         }
     }
 
@@ -72,22 +77,6 @@ impl ToolId {
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
-        }
-    }
-
-    pub fn availability(self) -> ToolAvailability {
-        match self {
-            Self::ExtractImages | Self::RemovePassword | Self::FillForms => ToolAvailability::Ready,
-            Self::PageOps => ToolAvailability::PendingCore {
-                slice: "S3",
-                issue: 3373,
-                summary: "Merge, split, rotate, reorder, delete, extract",
-            },
-            Self::CreateFromImages => ToolAvailability::PendingCore {
-                slice: "S7",
-                issue: 3377,
-                summary: "Build PDF from images and blank pages",
-            },
         }
     }
 
@@ -106,42 +95,37 @@ impl ToolId {
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::CreateFromImages => {
-                let target = OutputTarget::NextTo("Images.pdf".into());
+                let target = create::output_target();
                 let path = target.preview_path(source).map_err(|e| e.to_string())?;
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Images.pdf");
-                Ok(format!("Output: {name} next to the original"))
+                let directory = path.parent().expect("NextTo resolved an output directory");
+                let folder = directory.file_name().unwrap_or(directory.as_os_str());
+                Ok(format!("Output: {name} in {}", folder.to_string_lossy()))
             }
         }
     }
 
     pub fn preview_without_source(self) -> &'static str {
         match self {
-            Self::CreateFromImages => "Output: Images.pdf next to the first image",
+            Self::CreateFromImages => "Add images, or choose an output folder for blank pages.",
             _ => "Open a PDF to preview the output path.",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolAvailability {
-    Ready,
-    PendingCore {
-        slice: &'static str,
-        issue: u32,
-        summary: &'static str,
-    },
-}
+pub type Progress<'a> = dyn Fn(usize, usize, String) + Sync + 'a;
 
 pub struct ToolInput {
     pub tool: ToolId,
     pub source_path: Option<PathBuf>,
-    #[allow(dead_code)] // Used by S3 merge and S7 images→PDF.
     pub all_paths: Vec<PathBuf>,
+    pub page_options: PageOptions,
     pub password: Option<SecretString>,
     pub form: forms::FormRequest,
+    pub create: create::CreateRequest,
     pub write_images_to_folder: bool,
 }
 
@@ -156,18 +140,31 @@ pub enum ToolOutcome {
         published: PublishedOutput,
         summary: String,
     },
+    PdfsWritten {
+        files: Vec<WrittenPdf>,
+        incomplete: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub struct WrittenPdf {
+    pub published: PublishedOutput,
+    pub summary: String,
+    pub dropped: Option<String>,
 }
 
 #[derive(Debug)]
 pub enum ToolError {
     Cancelled,
     NoDocument,
-    PendingCore { slice: &'static str, issue: u32 },
     Open(OpenError),
     Extract(ExtractError),
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
+    Create(okilum_pdf::ops::create::CreateError),
     Output(OutputError),
+    PageOp(PageOpError),
+    PageSelection(&'static str),
     Io(String),
 }
 
@@ -178,9 +175,6 @@ impl std::fmt::Display for ToolError {
                 f.write_str("Operation cancelled.")
             }
             Self::NoDocument => f.write_str("Open a PDF file first."),
-            Self::PendingCore { slice, issue } => {
-                write!(f, "Waiting for core slice {slice} (#{issue}) on main.")
-            }
             Self::Open(OpenError::NeedsPassword) => {
                 f.write_str("Unlock this PDF before running the tool.")
             }
@@ -217,6 +211,16 @@ impl std::fmt::Display for ToolError {
             }
             Self::Unlock(UnlockError::Output(error)) => write!(f, "{error}"),
             Self::Form(error) => write!(f, "{error}"),
+            Self::PageOp(PageOpError::Encrypted { source }) => {
+                write!(
+                    f,
+                    "File {} is encrypted. Run Unlock first and use the unlocked copy.",
+                    source + 1
+                )
+            }
+            Self::PageOp(error) => write!(f, "{error}."),
+            Self::PageSelection(message) => f.write_str(message),
+            Self::Create(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -228,22 +232,18 @@ impl std::error::Error for ToolError {}
 /// Execute a tool synchronously on the background job thread.
 pub fn run_tool(
     input: ToolInput,
-    progress: &dyn Fn(usize, usize, String),
+    progress: &Progress<'_>,
     cancel: &AtomicBool,
 ) -> Result<ToolOutcome, ToolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
     match input.tool {
+        ToolId::PageOps => page_ops::run_pages(input, progress, cancel),
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
-        other => match other.availability() {
-            ToolAvailability::PendingCore { slice, issue, .. } => {
-                Err(ToolError::PendingCore { slice, issue })
-            }
-            ToolAvailability::Ready => unreachable!("ready tool missing runner"),
-        },
+        ToolId::CreateFromImages => create::run(input, progress, cancel),
     }
 }
 
@@ -339,7 +339,7 @@ fn run_extract_images(
     })
 }
 
-fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
+pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
     let target = OutputTarget::tagged_next_to(source, tag).map_err(|e| e.to_string())?;
     let path = target.preview_path(source).map_err(|e| e.to_string())?;
     let name = path
@@ -524,9 +524,11 @@ mod tests {
         let input = || ToolInput {
             tool: ToolId::ExtractImages,
             source_path: Some(pdf.clone()),
+            page_options: PageOptions::default(),
             all_paths: vec![],
             password: None,
             form: Default::default(),
+            create: Default::default(),
             write_images_to_folder: true,
         };
         let public_name = dir.path().join("Report (images)");
@@ -600,9 +602,11 @@ mod tests {
             ToolInput {
                 tool: ToolId::ExtractImages,
                 source_path: Some(pdf),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: true,
             },
             &|_, _, _| {},
@@ -631,9 +635,11 @@ mod tests {
             ToolInput {
                 tool: ToolId::ExtractImages,
                 source_path: Some(pdf.clone()),
+                page_options: PageOptions::default(),
                 all_paths: vec![pdf],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: true,
             },
             &|done, total, msg| events.lock().unwrap().push((done, total, msg)),
@@ -662,9 +668,11 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: None,
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -678,9 +686,11 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: Some(PathBuf::from("ignored.pdf")),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: None,
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},
@@ -704,9 +714,11 @@ mod tests {
             ToolInput {
                 tool: ToolId::RemovePassword,
                 source_path: Some(pdf),
+                page_options: PageOptions::default(),
                 all_paths: vec![],
                 password: Some(SecretString::from("user123")),
                 form: Default::default(),
+                create: Default::default(),
                 write_images_to_folder: false,
             },
             &|_, _, _| {},

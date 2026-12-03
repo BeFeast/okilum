@@ -65,7 +65,7 @@ RESTRICTED = Permissions(
 )
 
 
-UNENCRYPTED = ('plain', 'images', 'outline', 'outline-large', 'form')
+UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form')
 
 # #3430: a two-level outline whose entries use the three destination forms the
 # viewer resolves: an explicit /Dest array (page index), a named destination
@@ -155,7 +155,7 @@ def add_form(pdf, font):
 def write_fixture(target, variant):
     with pikepdf.Pdf.new() as pdf:
         font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
-        page_total = 600 if variant == 'outline-large' else 4 if variant == 'outline' else 3
+        page_total = {'outline-large': 600, 'outline': 4, 'plain-two-pages': 2}.get(variant, 3)
         for page_no in range(1, page_total + 1):
             resources = Dictionary(Font=Dictionary(F1=font))
             image_draw = b''

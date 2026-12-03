@@ -10,6 +10,7 @@ mod view;
 
 use gpui::{prelude::*, px, size, App, Bounds, Window, WindowBounds, WindowKind, WindowOptions};
 use okilum_pdf::{configure_library_location, LibraryLocation};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use view::PdfAppView;
@@ -20,7 +21,9 @@ pub const APP_ID: &str = "com.befeast.okilum.pdf";
 const USAGE: &str = "\
 Okilum PDF — local-first PDF tool
 
-Usage: okilum-pdf [OPTIONS] [FILE.pdf ...]
+Usage: okilum-pdf [OPTIONS] [FILE ...]
+
+JPEG, PNG, and WebP files are queued in Create.
 
 Options:
     --build-info         Print build facts for QA tooling, then exit
@@ -83,7 +86,7 @@ fn log_first_frame(window: &Window) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
         print!("{USAGE}");
         return;
@@ -129,9 +132,9 @@ fn main() {
     });
 }
 
-fn initial_paths(args: Vec<String>) -> Vec<PathBuf> {
+fn initial_paths(args: Vec<OsString>) -> Vec<PathBuf> {
     args.into_iter()
-        .filter(|arg| !arg.starts_with('-'))
+        .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
         .map(PathBuf::from)
         // Keep the opened filename for sibling outputs and preserve the link
         // identity for tools whose writers reject replacing a symlink.

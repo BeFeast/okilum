@@ -34,6 +34,7 @@ pub mod reader_projects_help;
 pub mod reader_recent_vaults;
 pub mod reader_sidebar;
 pub mod reader_sync_help;
+pub mod reader_tree;
 pub mod reader_ui_state;
 pub mod ui_zoom;
 pub mod window_state;

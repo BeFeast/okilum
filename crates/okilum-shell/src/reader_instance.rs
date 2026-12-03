@@ -30,6 +30,10 @@ pub(crate) struct Request {
     /// Open `path` as a standalone single-file window even inside an open vault (#3264).
     #[serde(default)]
     single_file: bool,
+    #[serde(default)]
+    new_draft: Option<uuid::Uuid>,
+    #[serde(default)]
+    draft_activation_token: Option<String>,
 }
 
 pub(crate) enum Instance {
@@ -164,6 +168,7 @@ pub(crate) fn connect_reserved(
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {
+                    let mut delivered_drafts = std::collections::VecDeque::new();
                     for connection in listener.incoming() {
                         let Ok(mut stream) = connection else {
                             break;
@@ -183,8 +188,19 @@ pub(crate) fn connect_reserved(
                         if request.nonce != endpoint.nonce {
                             continue;
                         }
-                        if send.try_send(request).is_err() {
-                            break;
+                        let draft = request.new_draft;
+                        // If the first acknowledgement was lost, retrying this
+                        // request must not allocate a second scratch draft.
+                        if !draft.is_some_and(|id| delivered_drafts.contains(&id)) {
+                            if send.try_send(request).is_err() {
+                                break;
+                            }
+                            if let Some(id) = draft {
+                                if delivered_drafts.len() == 128 {
+                                    delivered_drafts.pop_front();
+                                }
+                                delivered_drafts.push_back(id);
+                            }
                         }
                         let _ = stream.write_all(b"OK\n");
                     }
@@ -196,6 +212,7 @@ pub(crate) fn connect_reserved(
             // The owner may still be writing its endpoint immediately after
             // winning the lock. Retry only that handoff; never start a duplicate.
             let mut last = anyhow::anyhow!("The existing Reader is not responding");
+            let new_draft = opts.new_draft.then(uuid::Uuid::new_v4);
             for _ in 0..20 {
                 let result = (|| -> anyhow::Result<()> {
                     let endpoint: Endpoint = serde_json::from_slice(&std::fs::read(
@@ -226,6 +243,11 @@ pub(crate) fn connect_reserved(
                         jump: opts.jump,
                         link: opts.link.clone(),
                         single_file: opts.single_file,
+                        new_draft,
+                        draft_activation_token: opts
+                            .new_draft
+                            .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
+                            .flatten(),
                     };
                     serde_json::to_writer(&mut stream, &request)?;
                     stream.write_all(b"\n")?;
@@ -250,7 +272,16 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
     cx.spawn(async move |cx| {
         while let Ok(request) = receiver.recv().await {
             cx.update(|cx| {
-                if let Some(link) = &request.link {
+                if request.new_draft.is_some() {
+                    reader_startup::open_new_draft(
+                        Opts {
+                            session_directory: request.session_directory,
+                            draft_activation_token: request.draft_activation_token,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                } else if let Some(link) = &request.link {
                     reader_open::open_deep_link(link, cx);
                 } else if request.vault.is_some() || request.path.is_some() {
                     if let Err(error) = reader_open::open_window(
