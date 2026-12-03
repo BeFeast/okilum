@@ -575,6 +575,11 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 ),
             )
     };
+    let rules_card = entry
+        .vault_folder
+        .as_ref()
+        .and(blocks.rules.as_ref())
+        .map(|rules| rules_card::<H>(rules, cx));
     // Without T3 threads the thread blocks have no source: the error line
     // above explains it, so they are hidden instead of shown empty.
     let threads_available = directory.thread_error(entry).is_none();
@@ -626,15 +631,67 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                         .when(threads_available, |grid| {
                             grid.child(running_card).child(done_card)
                         })
-                        .child(notes_card),
+                        .child(notes_card)
+                        .children(rules_card),
                 ),
         )
         .into_any_element()
 }
 
+/// The instruction stack an agent of this project loads (#3488), outermost
+/// first, the same layers and totals as the Rules tab (#1590). Provider
+/// candidates and repeated sources are left out; a row opens its file.
+fn rules_card<H: Host>(
+    rules: &okilum_core::agent_rules::RuleStack,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    use okilum_core::agent_rules::Provenance;
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let mut seen = BTreeSet::new();
+    let layers: Vec<_> = rules
+        .layers
+        .iter()
+        .filter(|layer| layer.provenance != Provenance::Alternative)
+        .filter(|layer| seen.insert(layer.path.clone()))
+        .collect();
+    let source = format!(
+        "≈{} tokens · {} {}",
+        rules.approximate_tokens(),
+        layers.len(),
+        if layers.len() == 1 { "file" } else { "files" }
+    );
+    card("Rules", source, cx)
+        .children(
+            rules
+                .agents_fallback_warnings()
+                .into_iter()
+                .map(|(_, warning)| div().text_sm().text_color(palette.warning).child(warning)),
+        )
+        .children(layers.iter().enumerate().map(|(index, layer)| {
+            let path = okilum_core::vault::note_path(&layer.path);
+            let size = if layer.source.is_some() {
+                format!("≈{} tok", layer.approximate_tokens())
+            } else {
+                "unreadable".to_owned()
+            };
+            t3_dashboard_note_row::<H>(format!("t3-rules-{index}"), &path, &path, Some(size), cx)
+        }))
+        .when(layers.is_empty(), |card| {
+            card.child(empty(
+                "No agent instruction files.",
+                "@AgentContract.md and every AGENTS.md from the vault root down to the project folder appear here, with what they cost an agent in tokens.",
+                cx,
+            ))
+        })
+}
+
 /// One of the four dashboard blocks: a light card with an uppercase title
 /// and, on the right, where its rows come from.
-fn card<H: Host>(title: &'static str, source: &'static str, cx: &mut Context<H>) -> gpui::Div {
+fn card<H: Host>(
+    title: &'static str,
+    source: impl Into<SharedString>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     v_flex()
         .min_w_0()
@@ -663,7 +720,7 @@ fn card<H: Host>(title: &'static str, source: &'static str, cx: &mut Context<H>)
                         .flex_none()
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
-                        .child(source),
+                        .child(source.into()),
                 ),
         )
 }
