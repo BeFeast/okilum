@@ -890,8 +890,23 @@ pub(crate) fn new_file(cx: &mut App) {
     });
     #[cfg(not(test))]
     let directory = directory.or_else(|| reader_history::state_directory().ok());
-    let Some(session) = directory else {
-        diagnostic_error!("Draft storage is unavailable, so no untitled file was created");
+    open_new_draft(
+        Opts {
+            session_directory: directory,
+            ..Default::default()
+        },
+        cx,
+    );
+}
+
+pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
+    supersede(cx);
+    let Some(session) = opts
+        .session_directory
+        .take()
+        .or_else(|| reader_history::state_directory().ok())
+    else {
+        reader_open::show_error(anyhow::anyhow!("Draft storage is unavailable."), cx);
         return;
     };
     let creating = cx.background_executor().spawn({
@@ -902,16 +917,15 @@ pub(crate) fn new_file(cx: &mut App) {
         let created = creating.await;
         cx.update(|cx| match created {
             Ok(file) => {
-                if let Err(error) = reader_open::open_window(
-                    Opts {
-                        open_path: Some(file),
-                        single_file: true,
-                        created_note: true,
-                        session_directory: Some(session),
-                        ..Default::default()
-                    },
-                    cx,
-                ) {
+                cx.activate(true);
+                for reader in reader_open::readers(cx) {
+                    reader.update(cx, |reader, cx| reader.load_open_drafts(cx));
+                }
+                opts.open_path = Some(file);
+                opts.single_file = true;
+                opts.created_note = true;
+                opts.session_directory = Some(session);
+                if let Err(error) = reader_open::open_window(opts, cx) {
                     reader_open::show_error(error, cx);
                 }
             }

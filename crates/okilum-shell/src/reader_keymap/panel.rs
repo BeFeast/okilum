@@ -12,6 +12,8 @@ struct Pending {
 
 pub(crate) struct KeyboardSettings {
     reader: Option<WeakEntity<Reader>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    draft_shortcut: Option<Entity<crate::draft_shortcut::Panel>>,
     pub(super) search: Entity<InputState>,
     focus: FocusHandle,
     pending: Option<Pending>,
@@ -57,6 +59,8 @@ impl KeyboardSettings {
                 cx.observe_global::<Keymap>(|_, cx| cx.notify()),
             ],
             reader,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            draft_shortcut: crate::draft_shortcut::panel(window, cx),
             search,
             focus: cx.focus_handle(),
             pending: None,
@@ -443,8 +447,13 @@ impl Render for KeyboardSettings {
                     .child(Button::new("keymap-cancel").ghost().label("Cancel (Esc)")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))))
         });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let draft_shortcut = self.draft_shortcut.clone();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let draft_shortcut = None::<gpui::Div>;
         v_flex().id("keymap-settings").w_full().gap_3().key_context("KeymapSettings").track_focus(&self.focus)
             .child("Changes apply on this computer. keymap.json reloads automatically; all other defaults remain available.")
+            .children(draft_shortcut)
             .child(gpui_component::input::Input::new(&self.search))
             .child(h_flex().gap_2()
                 .child(Button::new("keymap-open-file").label("Open keymap file").disabled(!can_edit)
