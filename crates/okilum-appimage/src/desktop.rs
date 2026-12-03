@@ -220,6 +220,39 @@ pub(crate) fn points_to(home: &Path, image: &Path) -> Result<bool> {
     Ok(has_marker(&entry) && script_lines(&script).any(|line| line == chosen))
 }
 
+/// Optional desktop/icon cache refresh; never alters defaults or MIME handlers.
+pub fn refresh_caches(home: &Path) {
+    let Ok((desktop, icon)) = paths(home) else {
+        return;
+    };
+    if let Some(directory) = desktop.parent() {
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(directory)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .status();
+    }
+    if let Some(theme) = icon
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|theme| theme.is_dir())
+    {
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .args(["--force", "--ignore-theme-index"])
+            .arg(theme)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .status();
+    }
+}
+
 /// Silent, idempotent refresh on every AppImage launch, including a moved image.
 /// Call off the UI thread; report errors without blocking ordinary startup.
 /// Passing an image does not grant update authority or change channel selection.
@@ -299,21 +332,32 @@ fn launcher_script(home: &Path, image: &Path) -> Result<String> {
         !chosen.chars().any(char::is_control),
         "AppImage path contains controls"
     );
-    let managed = crate::installation::paths(home)?.0;
-    let managed = managed
+    let managed_path = crate::installation::paths(home)?.0;
+    let managed = managed_path
         .to_str()
         .context("Managed AppImage path is not UTF-8")?;
     ensure!(
         !managed.chars().any(char::is_control),
         "Managed AppImage path contains controls"
     );
-    // Prefer the recorded image while it is still executable. After it moves
-    // away, exec the managed install without rewriting the desktop entry.
+    let managed_launcher_path = crate::recovery::launcher_path(&managed_path);
+    let managed_launcher = managed_launcher_path
+        .to_str()
+        .context("Managed AppImage launcher path is not UTF-8")?;
+    ensure!(
+        !managed_launcher.chars().any(char::is_control),
+        "Managed AppImage launcher path contains controls"
+    );
+    let recovery_body = crate::recovery::launcher_body();
+    // Prefer the recorded image while it is still executable (with interrupted-
+    // update recovery); if it is the managed install or moved away, route
+    // through okilum-launch when present, falling back to the managed image.
     Ok(format!(
-        "#!/bin/sh\n# {marker}chosen={chosen}\nmanaged={managed}\nif [ -x \"$chosen\" ]; then exec \"$chosen\" \"$@\"; fi\nif [ -x \"$managed\" ]; then exec \"$managed\" \"$@\"; fi\nexit 127\n",
+        "#!/bin/sh\n# {marker}set -eu\nchosen={chosen}\nmanaged={managed}\nmanaged_launcher={managed_launcher}\nif [ \"$chosen\" = \"$managed\" ] && [ -x \"$managed_launcher\" ]; then exec \"$managed_launcher\" \"$@\"; fi\nif [ -x \"$chosen\" ]; then\n    target=$chosen\nelif [ -x \"$managed_launcher\" ]; then\n    exec \"$managed_launcher\" \"$@\"\nelif [ -x \"$managed\" ]; then\n    exec \"$managed\" \"$@\"\nelse\n    exit 127\nfi\n{recovery_body}",
         marker = MARKER,
         chosen = shell_quote(chosen),
         managed = shell_quote(managed),
+        managed_launcher = shell_quote(managed_launcher),
     ))
 }
 
