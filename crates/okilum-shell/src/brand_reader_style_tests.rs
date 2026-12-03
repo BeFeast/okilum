@@ -3,11 +3,11 @@
 //! `okilum_shell_kit::brand::tests` (#3233).
 use super::*;
 // `gpui::test` expands to `#[test]`; without this the glob import makes it recurse.
-use ::core::prelude::v1::test;
 use brand::{
     apply_theme, palette, reader_palette_for_theme, syntax_theme, theme_palette, ThemeChoice,
     ThemeId,
 };
+use core::prelude::v1::test;
 use gpui_component::ThemeMode;
 
 #[gpui::test]
@@ -81,4 +81,66 @@ fn selected_theme_drives_palette_and_native_tokens(cx: &mut gpui::TestAppContext
             }
         }
     });
+}
+
+#[gpui::test]
+fn issue3483_obsidianite_blockquote_lead_mark_never_appears_in_copy(cx: &mut gpui::TestAppContext) {
+    struct QuoteHarness {
+        text: Entity<gpui_component::text::TextViewState>,
+        format: gpui_component::text::SelectionFormat,
+    }
+    impl Render for QuoteHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                TextView::new(&self.text)
+                    .w_full()
+                    .style(reader_text_style(cx.theme()))
+                    .selectable(true)
+                    .selection_format(self.format),
+            )
+        }
+    }
+
+    cx.update(crate::test_init);
+    cx.update(|cx| {
+        cx.set_global(ThemeChoice(ThemeId::Obsidianite));
+        Theme::change(ThemeMode::Dark, None, cx);
+        apply_theme(cx);
+        let lead = reader_palette_for_theme(Theme::global(cx))
+            .decorations
+            .blockquote
+            .and_then(|q| q.lead_mark)
+            .expect("Obsidianite fills blockquote.leadMark");
+        assert_eq!(lead.text(), "!!");
+    });
+
+    for format in [
+        gpui_component::text::SelectionFormat::Plain,
+        gpui_component::text::SelectionFormat::Source,
+    ] {
+        let (view, visual) = cx.add_window_view(|_, cx| QuoteHarness {
+            text: cx.new(|cx| {
+                gpui_component::text::TextViewState::markdown(
+                    "> First paragraph\n>\n> Second paragraph\n",
+                    cx,
+                )
+            }),
+            format,
+        });
+        visual.run_until_parked();
+        view.update(visual, |v, cx| {
+            v.text.update(cx, |s, cx| s.select_all(cx));
+        });
+        visual.run_until_parked();
+        let copied = view.read_with(visual, |v, cx| v.text.read(cx).selected_text());
+        assert!(copied.contains("First paragraph"), "{format:?}: {copied:?}");
+        assert!(
+            copied.contains("Second paragraph"),
+            "{format:?}: {copied:?}"
+        );
+        assert!(
+            !copied.contains("!!"),
+            "copied quote must never contain lead mark ({format:?}): {copied:?}"
+        );
+    }
 }

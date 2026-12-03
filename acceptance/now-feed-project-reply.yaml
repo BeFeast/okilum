@@ -39,7 +39,7 @@ generate:
     text: |
       {
         "version": 2,
-        "generated_at": "2026-11-27T18:05:00Z",
+        "generated_at": "{now}",
         "groups": [
           {"id":"urgent","items":[]},
           {"id":"answer","items":[

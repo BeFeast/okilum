@@ -206,9 +206,6 @@ fn section(
     if let Some(time) = section.snapshot_clock() {
         writeln!(out, "> snapshot {time}\n").unwrap();
     }
-    if section.show == Show::Tree {
-        out.push_str("> Tree shown as table\n\n");
-    }
     if section.rows.is_empty() && section.groups.is_empty() && !section.truncated {
         out.push_str("No results.\n\n");
     }
@@ -220,6 +217,12 @@ fn section(
     if section.show == Show::Graph {
         if !section.rows.is_empty() {
             let index = blocks.push_graph(graph::Graph::build(section, projection, vault));
+            out.push_str(&blocks.fence(index));
+            out.push('\n');
+        }
+    } else if section.show == Show::Tree {
+        if let Some(nodes) = section.nodes.as_deref().filter(|nodes| !nodes.is_empty()) {
+            let index = blocks.push_tree(section, nodes, tasks);
             out.push_str(&blocks.fence(index));
             out.push('\n');
         }
@@ -276,6 +279,14 @@ fn section(
     }
     if section.truncated {
         out.push_str("> Output budget reached.\n\n");
+    } else if section.rows.len() < section.total {
+        writeln!(
+            out,
+            "> Showing {} of {}\n",
+            section.rows.len(),
+            section.total
+        )
+        .unwrap();
     }
 }
 
@@ -295,7 +306,14 @@ pub(super) fn render(
     diagnostics(&mut markdown, &result.findings);
     for part in result.parts() {
         match part {
-            ViewPart::Markdown(source) => writeln!(markdown, "{}\n", source.trim_end()).unwrap(),
+            ViewPart::Markdown(source) => {
+                let rewritten = okilum_core::render::rewrite_source_links(
+                    source.trim_end(),
+                    vault,
+                    &result.view.path,
+                );
+                writeln!(markdown, "{rewritten}\n").unwrap();
+            }
             ViewPart::Section {
                 heading,
                 section: output,
@@ -309,4 +327,99 @@ pub(super) fn render(
 
 pub(super) fn unavailable(message: &str) -> String {
     format!("> View unavailable\n> {}\n", literal(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okilum_core::{
+        records::{FieldSchema, Source},
+        view::{self, RunContext},
+    };
+    use std::path::Path;
+
+    const FIXTURE_VIEWS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../okilum-core/tests/fixtures/views"
+    );
+
+    #[test]
+    fn limit_notice_and_prose_links_render_with_reader_rules() {
+        let schema = Arc::new(FieldSchema::load(Path::new(FIXTURE_VIEWS)).unwrap());
+        let a = "---\ntype: practice\narea: Dev\n---\n# Alpha\n";
+        let b = "---\ntype: practice\narea: Dev\n---\n# Beta\n";
+        let c = "---\ntype: practice\narea: Dev\n---\n# Gamma\n";
+        let projection = Projection::build(
+            schema,
+            [
+                Source {
+                    path: "knowledge/a.md",
+                    bytes: a.as_bytes(),
+                    mtime: None,
+                },
+                Source {
+                    path: "knowledge/b.md",
+                    bytes: b.as_bytes(),
+                    mtime: None,
+                },
+                Source {
+                    path: "knowledge/c.md",
+                    bytes: c.as_bytes(),
+                    mtime: None,
+                },
+            ],
+        );
+        let vault = Vault::from_note_paths([
+            "knowledge/a.md".into(),
+            "knowledge/b.md".into(),
+            "knowledge/c.md".into(),
+            "@views/test.md".into(),
+        ]);
+        let view_src = concat!(
+            "---\ntype: view\n---\n",
+            "See [[knowledge/a|AlphaLink]], [Beta](../knowledge/b.md), and [Web](https://example.com).\n\n",
+            "## Limited\n```view\nfrom: notes\nwhere: layer = knowledge\nsort: title\nlimit: 2\ncols: [title]\nshow: list\n```\n\n",
+            "## All\n```view\nfrom: notes\nwhere: layer = knowledge\nsort: title\ncols: [title]\nshow: list\n```\n",
+        );
+        let doc = view::parse("@views/test.md", view_src).unwrap();
+        let ctx = RunContext::new(
+            &projection,
+            &vault,
+            chrono::DateTime::parse_from_rfc3339("2026-11-24T10:00:00+02:00").unwrap(),
+        );
+        let result = view::run(&doc, &ctx);
+        let (md, _blocks) = render(&result, &projection, &vault, None);
+        assert!(
+            md.contains("[AlphaLink](okilum://open/knowledge/a.md)"),
+            "prose wikilink should rewrite: {md}"
+        );
+        assert!(
+            md.contains("[Beta](okilum://open/knowledge/b.md)"),
+            "relative markdown link should rewrite: {md}"
+        );
+        assert!(
+            md.contains("[Web](https://example.com)"),
+            "external link should stay intact: {md}"
+        );
+        assert!(
+            md.contains("> Showing 2 of 3"),
+            "limited section should show count notice: {md}"
+        );
+        assert!(
+            !md.contains("Showing 3 of 3"),
+            "unlimited section must not show count notice: {md}"
+        );
+
+        let mut truncated_result = result;
+        truncated_result.sections[0].truncated = true;
+        let (truncated_md, _) = render(&truncated_result, &projection, &vault, None);
+        assert!(
+            truncated_md.contains("> Output budget reached."),
+            "budget truncation keeps its existing notice: {truncated_md}"
+        );
+        assert!(
+            !truncated_md.contains("> Showing 2 of 3"),
+            "budget truncation should not also print the limit notice: {truncated_md}"
+        );
+    }
 }

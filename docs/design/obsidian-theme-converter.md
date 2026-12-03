@@ -108,11 +108,15 @@ the last distinct colour (`toAt` keeps where the last colour starts).
 | --- | --- |
 | `headingRule` `{levels, from, to, toAt?}` | `border-image(-source): linear-gradient(...)` on `h2`…`h6`, `.HyperMD-header-N`, `.cm-header-N` |
 | `hr` `{edge, middle, ornament?}` | gradient `border-image` on `hr`; `ornament` `{glyph, color, rotate, size, gap}` from `hr::after` `content`, `color`, `transform: rotate()`, `font-size` (glyph height = 0.875 em, 16 px default) and horizontal `padding` (#3252). An `hr` without `hr::after` content is reported. |
-| `blockquote` `{angle, from, to, border, bars: {top, bottom}}` | gradient `background` on `blockquote` / `.HyperMD-quote`, its `::before`/`::after` bars (with `width`), `border-left` colour |
+| `blockquote` `{angle, from, to, border, bars: {top, bottom}, leadMark?: {text, color}}` | gradient `background` on `blockquote` / `.HyperMD-quote`, its `::before`/`::after` bars (with `width`), `border-left` colour, and `leadMark` from `blockquote p:first-of-type::before` `content` + `color` (kept at 3:1 on the canvas, #3483) |
 | `linkMarker` `{internal, external, heightPx}` | gradient `background-image` on `.internal-link` / `.external-link` / `.cm-link`, `background-size` height |
 | `boldGradient` `{angle, from, to}` | `background-clip: text` with a gradient on `strong` / `.cm-strong`; both ends kept at reading contrast |
 | `italic` `{color}` | `color` on `em` / `.cm-em` (not `.cm-formatting-*`, `:hover`, `::selection`); kept at reading contrast (#3151) |
 | `listMarker` `{color}` | `color` on `.cm-formatting-list` (not `:hover`, `::selection`); kept at 3:1 on the canvas (#3482) |
+| `formattingMark` `{color}` | `color` and `opacity` on `.cm-formatting-header`, stored as one colour with alpha. With this slot set, Live Preview ordered markers use `listMarker.color` if present (#3484) |
+| `codeLanguage` `{color, background, uppercase}` | `color`, `background(-color)` and `text-transform: uppercase` on `.code-block-flair` / `pre[class*=language-]::before`; the chip is composited over the canvas and the label kept at reading contrast on it (#3486) |
+| `taskBox` `{size, radius, border, borderWidth, checkedFill, checkedText}` | Square `.task-list-item::before` width, height, solid border and radius, the checked pseudo-element border as fill, and the checked item colour with its alpha (#3485) |
+| `tag` `{color, background, radius, italic}` | `color`, `background(-color)` (keeping alpha), `border-radius` and `font-style: italic` on `a.tag` / `.tag` / `.cm-hashtag`; text colour kept at reading contrast on the composited pill background (#3487) |
 | `syntax` (comment, string, number, keyword, function, variable, type, builtin → function, operator, property, tag, attribute) | `color` on `.cm-*` (CodeMirror) and `.token.*` (Prism) classes |
 
 ## Report

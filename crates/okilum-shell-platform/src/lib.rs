@@ -1,5 +1,5 @@
 //! Platform adapters, clipboard/smart-paste, note upload, capture namespace,
-//! trash transport, SSH askpass, PDF engine, iCloud hydration, Open-in editor
+//! trash transport, derived Reader cache, SSH askpass, PDF engine, iCloud hydration, Open-in editor
 //! detection and Windows handlers below the okilum app crate (#3234, epic #3241).
 //! Nothing here knows `Reader`; the app crate (`okilum-shell`, binary `okilum`)
 //! builds on it.
@@ -25,6 +25,7 @@ pub mod own_window_capture;
 pub mod path_resolution;
 pub mod pdf_engine;
 pub mod platform;
+pub mod reader_cache;
 pub mod reader_capture;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;

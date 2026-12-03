@@ -132,14 +132,22 @@ impl Reader {
     /// Whether a save of this absolute path belongs to the open project's
     /// rules scope. Pure path check on the UI thread; no I/O.
     pub(super) fn in_rules_scope(&self, source: &Path, cx: &App) -> bool {
-        !self.single_file
-            && reader_features::enabled(reader_features::Feature::Agents, cx)
-            && self.project.as_ref().is_some_and(|project| {
-                project
-                    .read(cx)
-                    .rules_source(&self.vault_root, source, "scope")
-                    .is_some()
-            })
+        if self.single_file || !reader_features::enabled(reader_features::Feature::Agents, cx) {
+            return false;
+        }
+        self.project.as_ref().is_some_and(|project| {
+            project
+                .read(cx)
+                .rules_source(&self.vault_root, source, "scope")
+                .is_some()
+        }) || (!self.project_navigation.t3.entries.is_empty()
+            && (source.starts_with(&self.vault_root)
+                || self
+                    .vault_root
+                    .canonicalize()
+                    .ok()
+                    .zip(source.canonicalize().ok())
+                    .is_some_and(|(root, path)| path.starts_with(root))))
     }
 
     /// Parent save completion hook: pass the successfully saved absolute path
@@ -154,6 +162,7 @@ impl Reader {
         if self.single_file || !reader_features::enabled(reader_features::Feature::Agents, cx) {
             return;
         }
+        self.note_t3_dashboard_rules_saved(source, cx);
         let Some(project) = self.project.clone() else {
             return;
         };

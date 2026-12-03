@@ -1,0 +1,144 @@
+# Start in Now with three urgent notes and a closed project fold.
+# Click the first note, open the third with Down/Down/Enter, then open the
+# fold and press Left from its first child to close it.
+note: |
+  # Keyboard fixture
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+generate:
+  - path: notes/first.md
+    kind: text
+    text: |
+      # Opened the first note
+  - path: notes/second.md
+    kind: text
+    text: |
+      # Opened the second note
+  - path: notes/third.md
+    kind: text
+    text: |
+      # Opened the third note
+  - path: notes/refreshed.md
+    kind: text
+    text: |
+      # Opened the refreshed note
+  - path: state/lab/case.md
+    kind: text
+    text: |
+      ---
+      type: case
+      case_status: needs-decision
+      ---
+      # Release channel case
+
+      ## History
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "{now}",
+        "groups": [
+          {"id":"urgent","items":[
+            {"id":"first","group":"urgent","kind":"task","area":"lab","title":"First delivery","source_path":"notes/first.md","overdue":false},
+            {"id":"second","group":"urgent","kind":"task","area":"lab","title":"Second delivery","source_path":"notes/second.md","overdue":false},
+            {"id":"third","group":"urgent","kind":"task","area":"lab","title":"Third delivery","source_path":"notes/third.md","overdue":false}
+          ]},
+          {"id":"answer","items":[
+            {"id":"alpha-first","group":"answer","kind":"question","area":"lab","title":"Release channel","project":"Pine","source_path":"state/lab/case.md","overdue":false,"answer_target":{"kind":"case","path":"state/lab/case.md"}},
+            {"id":"alpha-second","group":"answer","kind":"question","area":"lab","title":"Review deadline","project":"Pine","source_path":"notes/second.md","overdue":false}
+          ]}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Keyboard fixture
+steps:
+  - id: feed-present
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text_order: [First delivery, Second delivery, Third delivery, Pine]
+    text_absent: Release channel
+  - id: click-first-row
+    click_word: First
+    click_region: [0, 45, 279, 700]
+    wait: 0.5
+    text: Opened the first note
+  - id: open-third-row
+    keys: [Down, Down, Return]
+    wait: 0.5
+    text: Opened the third note
+  - id: open-fold
+    keys: [Down, Down, Right]
+    region: [0, 45, 279, 700]
+    text_order: [Release channel, Review deadline]
+  - id: close-fold-from-child
+    keys: [Down, Left]
+    region: [0, 45, 279, 700]
+    text: Pine
+    text_absent: Release channel
+  - id: reopen-fold-from-highlight
+    keys: [Return]
+    region: [0, 45, 279, 700]
+    text_order: [Release channel, Review deadline]
+  - id: tab-into-decision
+    keys: [Down, Tab]
+    type: Use beta
+    region: [0, 369, 211, 32]
+    text: Use beta
+  - id: escape-returns-to-fold-child
+    keys: [Escape, Left]
+    region: [0, 45, 279, 700]
+    text: Pine
+    text_absent: Release channel
+  - id: select-third-for-refresh
+    keys: [Up, Up]
+  - id: snapshot-moves-selected-id
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '{"id":"third","group":"urgent","kind":"task","area":"lab","title":"Third delivery","source_path":"notes/third.md","overdue":false}'
+      after: |-
+        {"id":"inserted","group":"urgent","kind":"task","area":"lab","title":"New delivery","source_path":"notes/second.md","overdue":false},
+        {"id":"third","group":"urgent","kind":"task","area":"lab","title":"Refreshed delivery","source_path":"notes/refreshed.md","overdue":false}
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text_order: [New delivery, Refreshed delivery]
+  - id: activate-same-id-after-refresh
+    keys: [Return]
+    wait: 0.5
+    text: Opened the refreshed note
+  - id: snapshot-removes-selected-id
+    vault_replace:
+      path: "@views/out/now.json"
+      before: |-
+        ,
+        {"id":"third","group":"urgent","kind":"task","area":"lab","title":"Refreshed delivery","source_path":"notes/refreshed.md","overdue":false}
+      after: ''
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: New delivery
+    text_absent: Refreshed delivery
+  - id: activate-nearest-row-after-removal
+    keys: [Return]
+    region: [0, 45, 279, 700]
+    text: Reply
+    text_absent: Pine
+  - id: close-sidebar-with-shortcut
+    keys: [bar]
+    mods: [ctrl]
+    region: [0, 45, 279, 700]
+    text_absent: New delivery
+  - id: reopen-sidebar-with-shortcut
+    keys: [bar]
+    mods: [ctrl]
+    region: [0, 45, 279, 700]
+    text: New delivery
+  - id: navigate-after-shortcut
+    keys: [Up, Return]
+    wait: 0.5
+    text: Opened the second note

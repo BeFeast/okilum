@@ -1,0 +1,60 @@
+# State: a view on the shared fixture vault with a limit: 2 section over 3
+# matching notes, an unlimited section over 2 notes, and a prose wikilink.
+# Action: inspect both sections, then click the prose wikilink.
+# Visible: "Showing 2 of 3" is visible and the third row is absent; the
+# unlimited section shows no "Showing 2 of 2" line; clicking the prose wikilink
+# opens Sleep hygiene.
+vault: crates/okilum-core/tests/fixtures/views
+generate:
+  - path: "@views/limit-total.md"
+    kind: text
+    text: |
+      ---
+      type: view
+      view: query
+      title: Limit and prose links
+      ---
+      # Limit and prose links
+
+      Open [[knowledge/sleep-hygiene|SleepGuide]] from view prose.
+
+      ## Top Okilum notes
+      ```view
+      id: limited
+      from: notes
+      where: layer = state and context = okilum
+      sort: title
+      limit: 2
+      cols: [title]
+      show: list
+      ```
+
+      ## Knowledge notes
+      ```view
+      id: unlimited
+      from: notes
+      where: layer = knowledge
+      sort: title
+      cols: [title]
+      show: list
+      ```
+open: "@views/limit-total.md"
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [265, 90, 840, 645]
+ready_text: Top Okilum notes
+steps:
+  - id: limited-notice-and-rows
+    text: Showing 2 of 3
+    text_absent: Waiting for Oleg
+  - id: unlimited-rows
+    text: Rust error handling
+    text_absent: Showing 2 of 2
+  - id: open-prose-wikilink
+    click_word: SleepGuide
+    wait: 1.0
+    text: lower-case alias case
+    text_absent: Top Okilum notes

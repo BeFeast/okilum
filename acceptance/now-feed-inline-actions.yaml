@@ -50,7 +50,7 @@ generate:
     text: |
       {
         "version": 2,
-        "generated_at": "2026-11-27T18:05:00Z",
+        "generated_at": "{now}",
         "groups": [
           {"id":"urgent","items":[
             {"id":"beta","group":"urgent","kind":"case","title":"Action only","area":"lab","source_path":"state/lab/case-beta.md","overdue":false,"response":"act","answer_target":{"kind":"case","path":"state/lab/case-beta.md"}}

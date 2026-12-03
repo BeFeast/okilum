@@ -1,0 +1,121 @@
+# Issue #3490 (epic #1594): after saving a file that is a layer of the active
+# dashboard project's Rules card, the Rules card offers "Tell the manager to
+# re-read rules". Clicking it sends one fixed message to the T3 manager thread
+# (visible in the Manager pane), and the offer turns into "Sent".
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+generate:
+  - path: '@AgentContract.md'
+    kind: text
+    text: |
+      # Agent contract
+      Reply in Russian. Keep engineering terms in Latin script.
+  - path: AGENTS.md
+    kind: text
+    text: |
+      # Vault rules
+      @./@AgentContract.md
+  - path: state/demo/@index.md
+    kind: text
+    text: |
+      # Demo
+      ## Stage goal
+      Ship the demo reader.
+  - path: state/demo/AGENTS.md
+    kind: text
+    text: |
+      # Demo project rules
+      Build through the pool only.
+t3_projects:
+  projects:
+    - id: demo
+      title: Demo
+      workspaceRoot: /fixture/demo
+      trackedFolders: [{path: '{vault}/state/demo'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+  threads:
+    - id: demo-mgr
+      projectId: demo
+      title: Demo Manager
+      status: completed
+      updatedAt: '{now}'
+  conversations:
+    demo-mgr:
+      thread: {id: demo-mgr, projectId: demo, title: Demo Manager}
+      runs: [{id: run, status: completed}]
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems:
+        - &ready {id: ready, runId: run, status: completed, threadId: demo-mgr, ordinal: 1, type: assistant_message, text: 'Ready to help.'}
+      visibleTurnItems:
+        - {sourceThreadId: demo-mgr, sourceItemId: ready, visibility: local, item: *ready}
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Demo
+  - id: rules-card-before-save
+    keys: [Return]
+    wait: 2
+    text_order: [Ship the demo reader, RULES, state/demo/AGENTS.md]
+    text_absent: Tell the manager to re-read rules
+  - id: open-project-rules
+    click_word: state/demo/AGENTS.md
+    wait: 2
+    text: Build through the pool only
+  - id: enter-editor
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: Build through the pool only
+  - id: edit-project-rules
+    keys: [End, Return]
+    type: Keep tests green.
+    wait: 0.5
+    text: Keep tests green
+  - id: save-project-rules
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    text: Keep tests green
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Demo
+  - id: offer-appears
+    keys: [Return]
+    wait: 2
+    text_order: [RULES, Tell the manager to re-read rules]
+    t3_commands: 0
+  - id: send-reread
+    click_word: re-read
+    wait: 2
+    text_order: [RULES, Sent]
+    t3_commands: 1
+  - id: manager-received-message
+    region: [806, 38, 560, 710]
+    text_order: [Ready to help, Rules changed, state/demo/AGENTS.md, Re-read them before your next, step.]
+  - id: sent-clears-on-reload
+    vault_create:
+      path: state/demo/note.md
+      source: |
+        # Follow-up note
+    wait: 3
+    region: [0, 38, 800, 710]
+    text_order: [RULES, AgentContract.md, AGENTS.md, SKILLS]
+    text_absent: Sent

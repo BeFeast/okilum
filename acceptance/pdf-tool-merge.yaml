@@ -1,0 +1,31 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: [First.pdf, Second.pdf]
+generate:
+  - {path: First.pdf, kind: pdf, variant: plain-two-pages}
+  - {path: Second.pdf, kind: pdf, variant: plain-two-pages}
+region: [0, 0, 1366, 768]
+ready_text: Okilum sample page 1
+steps:
+  - id: select-pages-tool
+    click: [1133, 103]
+    region: [1026, 44, 340, 500]
+    text: 2 PDFs in sidebar order
+  - id: merge-open-pdfs
+    click: [1196, 389]
+    wait: 0.8
+    region: [1026, 416, 340, 96]
+    text: First (merged).pdf (4 pages)
+    vault_files:
+      "First (merged).pdf": 1
+  - id: open-merged-output
+    click: [1106, 469]
+    wait: 0.8
+    region: [240, 0, 786, 60]
+    text: First (merged).pdf
+  - id: see-fourth-page-thumbnail
+    scroll: [120, 650, 1000]
+    wait: 0.5
+    region: [0, 250, 240, 518]
+    text: Page 4

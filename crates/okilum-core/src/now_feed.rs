@@ -12,6 +12,8 @@ use serde::Deserialize;
 pub const SNAPSHOT_PATH: &str = "@views/out/now.json";
 pub const PEOPLE_PATH: &str = "@Schema/people.yaml";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
+pub const FUTURE_TOLERANCE: chrono::Duration = chrono::Duration::minutes(5);
 
 const GROUPS: [&str; 5] = ["urgent", "answer", "hands", "available", "waiting"];
 const GROUP_TITLES: [&str; 5] = [
@@ -164,10 +166,24 @@ pub struct T3Banner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotFreshness {
+    pub stamp: String,
+    pub warning: Option<T3Banner>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentedFeed {
     pub banner: Option<T3Banner>,
     pub warnings: Option<T3Banner>,
     pub groups: Vec<PresentedGroup>,
+}
+
+impl PresentedFeed {
+    pub fn is_empty(&self) -> bool {
+        self.groups
+            .iter()
+            .all(|group| group.count == 0 && group.hidden_count == 0 && group.hidden.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,7 +342,9 @@ pub fn load_presentation(vault_root: &Path) -> LoadedSnapshot {
         _ => BTreeMap::new(),
     };
     let stamp = match &outcome {
-        LoadOutcome::Ready(feed) => snapshot_clock(&feed.generated_at),
+        LoadOutcome::Ready(feed) => {
+            snapshot_freshness(&feed.generated_at, chrono::Local::now()).stamp
+        }
         _ => String::new(),
     };
     LoadedSnapshot {
@@ -345,6 +363,52 @@ pub fn snapshot_clock(generated_at: &str) -> String {
                 .to_string()
         })
         .unwrap_or_else(|_| "—".into())
+}
+
+pub fn snapshot_freshness<Tz: chrono::TimeZone>(
+    generated_at: &str,
+    now: chrono::DateTime<Tz>,
+) -> SnapshotFreshness
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(generated_at) else {
+        return SnapshotFreshness {
+            stamp: "—".into(),
+            warning: None,
+        };
+    };
+    let local = parsed.with_timezone(&now.timezone());
+    let age = now.signed_duration_since(parsed);
+    let tooltip = format!("{SNAPSHOT_PATH}\ngenerated_at: {generated_at}");
+    if age > STALE_AFTER {
+        let hours = age.num_hours();
+        let amount = if hours >= 24 {
+            format!("{} d", age.num_days())
+        } else {
+            format!("{hours} h")
+        };
+        SnapshotFreshness {
+            stamp: local.format("%d.%m %H:%M").to_string(),
+            warning: Some(T3Banner {
+                summary: format!("Feed snapshot is {amount} old"),
+                tooltip,
+            }),
+        }
+    } else if age < -FUTURE_TOLERANCE {
+        SnapshotFreshness {
+            stamp: local.format("%d.%m %H:%M").to_string(),
+            warning: Some(T3Banner {
+                summary: "Feed snapshot time is in the future".into(),
+                tooltip,
+            }),
+        }
+    } else {
+        SnapshotFreshness {
+            stamp: local.format("%H:%M").to_string(),
+            warning: None,
+        }
+    }
 }
 
 /// A coalesced watch batch that can change the feed file.
@@ -715,7 +779,11 @@ fn display_name<'a>(waiting: &WaitingOn, roles: &'a BTreeMap<String, String>) ->
         return None;
     }
     let name = roles.get(who)?.trim();
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 fn capitalize(word: &str) -> String {
@@ -1451,5 +1519,139 @@ mod tests {
             feed.without_answered_cases(&BTreeSet::new(), &BTreeSet::new()),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn snapshot_freshness_handles_fresh_stale_and_future() {
+        let at = |rfc3339: &str| chrono::DateTime::parse_from_rfc3339(rfc3339).unwrap();
+
+        let fresh = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-11-27T18:15:00Z"));
+        assert_eq!(fresh.stamp, "18:05");
+        assert!(fresh.warning.is_none());
+
+        let boundary_old = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-11-28T00:05:00Z"));
+        assert_eq!(boundary_old.stamp, "18:05");
+        assert!(boundary_old.warning.is_none());
+
+        let stale_hours = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-11-28T00:05:01Z"));
+        assert_eq!(stale_hours.stamp, "27.11 18:05");
+        let warning = stale_hours.warning.unwrap();
+        assert_eq!(warning.summary, "Feed snapshot is 6 h old");
+        assert!(warning.tooltip.contains(SNAPSHOT_PATH));
+        assert!(warning.tooltip.contains("2026-11-27T18:05:00Z"));
+
+        let stale_23h = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-11-28T18:04:59Z"));
+        assert_eq!(
+            stale_23h.warning.unwrap().summary,
+            "Feed snapshot is 23 h old"
+        );
+
+        let stale_days = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-12-03T17:05:00Z"));
+        assert_eq!(stale_days.stamp, "27.11 18:05");
+        assert_eq!(
+            stale_days.warning.unwrap().summary,
+            "Feed snapshot is 5 d old"
+        );
+
+        let local_tz = snapshot_freshness("2026-11-27T18:05:00Z", at("2026-12-03T20:05:00+02:00"));
+        assert_eq!(local_tz.stamp, "27.11 20:05");
+        assert_eq!(
+            local_tz.warning.unwrap().summary,
+            "Feed snapshot is 6 d old"
+        );
+
+        let boundary_future =
+            snapshot_freshness("2026-11-27T18:10:00Z", at("2026-11-27T18:05:00Z"));
+        assert_eq!(boundary_future.stamp, "18:10");
+        assert!(boundary_future.warning.is_none());
+
+        let future = snapshot_freshness("2026-11-27T18:10:01Z", at("2026-11-27T18:05:00Z"));
+        assert_eq!(future.stamp, "27.11 18:10");
+        let warning = future.warning.unwrap();
+        assert_eq!(warning.summary, "Feed snapshot time is in the future");
+        assert!(warning.tooltip.contains(SNAPSHOT_PATH));
+        assert!(warning.tooltip.contains("2026-11-27T18:10:01Z"));
+
+        let invalid = snapshot_freshness("not-a-timestamp", at("2026-11-27T18:05:00Z"));
+        assert_eq!(invalid.stamp, "—");
+        assert!(invalid.warning.is_none());
+    }
+
+    #[test]
+    fn presented_feed_is_empty_only_when_all_groups_and_live_questions_are_empty() {
+        let empty_doc = serde_json::json!({
+            "version": 2,
+            "generated_at": "2026-11-27T18:05:00Z",
+            "warnings": [{"path": "notes/a.md", "message": "parse note"}],
+            "groups": [
+                {"id": "urgent", "items": []},
+                {"id": "answer", "items": []},
+                {"id": "hands", "items": []},
+                {"id": "available", "items": []},
+                {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+            ]
+        });
+        let empty_feed = ready(&empty_doc.to_string());
+        let problems = [LiveProblem {
+            source: "t3".into(),
+            detail: "offline".into(),
+        }];
+        let presented = build_feed(
+            &empty_feed,
+            &[],
+            &problems,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(presented.is_empty());
+        assert!(presented.warnings.is_some());
+        assert!(presented.banner.is_some());
+
+        let live = [LiveQuestion {
+            id: "q1".into(),
+            project: Some("alpha".into()),
+            title: "Approve release?".into(),
+            detail: "waiting".into(),
+        }];
+        let with_live = build_feed(&empty_feed, &live, &[], &BTreeMap::new(), &BTreeMap::new());
+        assert!(!with_live.is_empty());
+
+        let waiting_hidden_doc = document(vec![serde_json::json!({
+            "id": "waiting",
+            "items": [],
+            "hidden_count": 2,
+            "hidden_items": []
+        })]);
+        let waiting_hidden = build_feed(
+            &ready(&waiting_hidden_doc),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(!waiting_hidden.is_empty());
+
+        let one_item_doc = document(vec![serde_json::json!({
+            "id": "answer",
+            "items": [{
+                "id": "q-only",
+                "group": "answer",
+                "kind": "question",
+                "title": "Pick one",
+                "area": "lab",
+                "source_path": "state/lab/case.md",
+                "overdue": false,
+                "response": "answer",
+                "answer_target": {"kind": "case", "path": "state/lab/case.md"}
+            }]
+        })]);
+        let one_item_feed = ready(&one_item_doc);
+        assert!(
+            !build_feed(&one_item_feed, &[], &[], &BTreeMap::new(), &BTreeMap::new()).is_empty()
+        );
+
+        let answered = BTreeSet::from(["state/lab/case.md".to_owned()]);
+        let filtered = one_item_feed.without_answered_cases(&answered, &BTreeSet::new());
+        assert!(build_feed(&filtered, &[], &[], &BTreeMap::new(), &BTreeMap::new()).is_empty());
     }
 }

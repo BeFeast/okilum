@@ -7,12 +7,21 @@ WebM and MKV, using the same timing parser as Feedback. The player action
 remains available for files with missing or unsupported timing. It uses the
 vault-checked file action and the OS default file association.
 
-The Linux standalone MP4 viewer also offers **Play muted preview** (#3477).
-It starts FFmpeg from PATH on explicit Play and displays up to 30 seconds
-at 480 × 270 and 12 frames per second. Stop or leaving the viewer cancels
-decoding. When FFmpeg is unavailable or cannot decode the clip, the card
-shows an error and still offers the default player. Okilum invokes the
-separately installed executable, whose license depends on the host build.
+On Linux, standalone MP4, AVI, and MKV files and local embeds of those formats
+in Markdown Read mode offer full-length in-app playback with **Play**,
+**Pause** / **Resume**, and **Stop** (#3477, #3478, #3479, #3480).
+Starting an embed stops the previously active embed. Scrolling an embed out
+of view or navigating away stops it, and returning requires another explicit
+Play. Explicit Play starts FFmpeg from PATH with a container-specific
+demuxer whitelist (`mov`, `avi`, `matroska`) to decode the first playable video
+stream at 480 × 270 and 12 frames per second, and plays the primary audio track
+through the existing rodio/CPAL output path (Symphonia for MP4, host FFmpeg PCM
+for AVI and MKV), synchronized by a shared playback clock with bounded decode
+queues and per-frame stall timeouts. Clips without an audio track show **No
+audio track** and play silently. Stop or leaving the viewer cancels all audio
+and video playback. When FFmpeg is unavailable or cannot decode the clip, the
+card shows an error and still offers **Open with default app**. Okilum invokes
+the separately installed executable, whose license depends on the host build.
 This adds no bundled decoder.
 
 The video acceptance fixtures are synthetic solid-color clips. They exercise

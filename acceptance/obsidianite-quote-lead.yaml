@@ -1,0 +1,27 @@
+# #3483: Obsidianite paints `!!` in its accent cyan (#0fb6d6 in dark)
+# in the left padding beside the first line of a top-level blockquote's
+# first paragraph (`blockquote p:first-of-type::before`).
+appearance: dark
+preferences: {theme: obsidianite}
+note: |
+  Plain words before the quote
+
+  > First paragraph of the quoted note
+  >
+  > Second paragraph of the quoted note
+
+  Closing line of plain text
+region: [300, 90, 800, 540]
+ready_text: Plain words
+steps:
+  - id: quote-lead
+    text: Closing line
+    pixels:
+      # Left padding beside the first line of the quote at the fixed 1366x768 size.
+      # Accent cyan #0fb6d6: red low, green and blue high. The quote's 50%-alpha
+      # border (#0ed2f780) and top bar (#0db9d780) composite over #100e17 to
+      # g<=0.44, b<=0.53, staying well below these bounds.
+      region: [330, 155, 60, 45]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 10
+      max: 1500

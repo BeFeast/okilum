@@ -135,8 +135,28 @@ action brings back the original draft and its attachments, with a day's grace
 before it is eligible again. Automatic archiving uses a same-volume directory
 rename and does not modify the vault.
 
+**System shortcut for scratch drafts (#3473).** `okilum --new-draft` opens a
+focused Markdown draft window and starts Okilum if needed. The running app
+reuses its existing process. Settings → Keyboard Shortcuts can enable, change
+and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N
+while Okilum is running, and its Dock menu includes **New draft**. Linux uses
+Ctrl+Alt+N as its requested default. The GlobalShortcuts portal binds a running
+session and may assign a different key. If the portal is unavailable, GNOME and
+KDE custom bindings can launch Okilum from a stopped state. Linux launchers
+also offer **New draft** as a desktop action.
+
 **Typed note views extension (2026-10-07, #636):** [typed views and Tasks editing](typed-note-views.md) defines native views over plain Markdown, explicit revision-checked task edits and Undo. The reader/MCP protocol remains read-only.
 The app owns the renderer and supported displays and actions, and vaults can supply declarative queries in `type: view` notes under `@views/`.
+
+**Views extension (2026-11-24, #3262):** [declarative views](views.md) adds
+`type: view` notes under `@views/` with fenced `view` query blocks validated by
+`@Schema/view.schema.json`. The app owns the renderer and the closed set of
+displays and revision-bound actions; view definitions execute no code and never
+modify canonical notes on their own. The reader/MCP protocol gains the read-only
+`run_view` and `validate_view` tools and stays read-only. Bases stays deferred
+(§3, §9): Okilum does not read `.base` files. Project records (Decisions,
+Reports, Handovers) are built-in view templates that a vault
+`@views/project-<tab>.md` can override.
 
 **Remote Log view extension (2026-10-20, #1441):** [vault-scoped Kibana sources](remote-log-view.md)
 adds explicit Discover import and bounded remote history in the existing Log view.

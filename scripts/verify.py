@@ -3,14 +3,16 @@
 import argparse
 import base64
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -141,6 +143,54 @@ def pixels(path, region, expression):
     # ImageMagick 7.1.1 also emits "list" before the numeric -fx readout.
     return float(capture('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
                          '+repage', '-fx', expression, '-format', '%[fx:mean*w*h]', 'info:').splitlines()[-1])
+
+
+def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
+    """Analyze signed 16-bit LE interleaved PCM captured by the rig audio sink."""
+    frame_bytes = 2 * channels
+    frames = len(raw_bytes) // frame_bytes
+    if frames == 0:
+        metrics = {'bytes': len(raw_bytes), 'frames': 0, 'rms': 0.0, 'peak': 0.0}
+        if target_hz is not None:
+            metrics['tone_hz'] = float(target_hz)
+            metrics['tone_ratio'] = 0.0
+        return metrics
+    trimmed = raw_bytes[:frames * frame_bytes]
+    samples = struct.unpack(f'<{frames * channels}h', trimmed)
+    mono = [
+        sum(samples[i:i + channels]) / (channels * 32768.0)
+        for i in range(0, len(samples), channels)
+    ]
+    power = sum(s * s for s in mono)
+    rms = math.sqrt(power / frames)
+    peak = max(abs(s) for s in mono)
+    metrics = {
+        'bytes': len(raw_bytes),
+        'frames': frames,
+        'rms': round(rms, 6),
+        'peak': round(peak, 6),
+    }
+    if target_hz is not None:
+        def goertzel_ratio(hz):
+            omega = 2.0 * math.pi * float(hz) / sample_rate
+            coeff = 2.0 * math.cos(omega)
+            s1 = 0.0
+            s2 = 0.0
+            for sample in mono:
+                s0 = sample + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            tone_power = (s1 * s1 + s2 * s2 - coeff * s1 * s2) * 2.0 / frames
+            return round(min(1.0, max(0.0, (tone_power / power) if power > 1e-12 else 0.0)), 4)
+
+        ratio = goertzel_ratio(target_hz)
+        metrics['tone_hz'] = float(target_hz)
+        metrics['tone_ratio'] = ratio
+        if ratio < 0.5 and power > 1e-12:
+            # Coarse zero-crossing estimate to help diagnose frequency mismatches.
+            crossings = sum(1 for i in range(1, len(mono)) if mono[i - 1] <= 0.0 < mono[i])
+            metrics['est_hz'] = round(crossings * sample_rate / len(mono), 1)
+    return metrics
 
 
 def text(path, region):
@@ -308,6 +358,47 @@ def generate_tar_gz(spec):
     return buf.getvalue()
 
 
+def generate_video(spec, target):
+    """Generate a small synthetic two-color video (red -> green) with optional tone."""
+    seg_secs = float(spec.get('segment_seconds', 3))
+    total_secs = seg_secs * 2
+    width = int(spec.get('width', 320))
+    height = int(spec.get('height', 180))
+    fps = int(spec.get('fps', 12))
+    colors = spec.get('colors', ['red', 'lime'])
+    require(len(colors) == 2, f'Video fixture requires two colors: {spec}')
+    ext = target.suffix.lower().lstrip('.')
+    container = spec.get('container') or {
+        'avi': 'avi',
+        'mkv': 'matroska',
+        'mp4': 'mp4',
+    }.get(ext)
+    require(container is not None, f'Unsupported video fixture extension: {target.name}')
+    vcodec = spec.get('vcodec') or ('mpeg4' if container == 'avi' else 'libx264')
+    args = [
+        'ffmpeg', '-y', '-nostdin', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', f'color=c={colors[0]}:s={width}x{height}:r={fps}:d={seg_secs}',
+        '-f', 'lavfi', '-i', f'color=c={colors[1]}:s={width}x{height}:r={fps}:d={seg_secs}',
+    ]
+    audio_hz = spec.get('audio_hz')
+    if audio_hz is not None:
+        args += [
+            '-f', 'lavfi', '-i',
+            f'sine=frequency={float(audio_hz)}:sample_rate=48000:duration={total_secs}',
+        ]
+    args += [
+        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+        '-map', '[v]',
+    ]
+    if audio_hz is not None:
+        acodec = spec.get('acodec') or ('pcm_s16le' if container == 'avi' else 'aac')
+        args += ['-map', '2:a:0', '-c:a', acodec, '-ac', '2', '-ar', '48000']
+    else:
+        args += ['-an']
+    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container, str(target)]
+    command(*args)
+
+
 def write_fixtures(vault, specs):
     for spec in specs:
         path = spec['path']
@@ -331,7 +422,10 @@ def write_fixtures(vault, specs):
             target.symlink_to(os.path.relpath(destination, target.parent))
             continue
         if kind == 'text':
-            target.write_text(spec['text'], encoding='utf-8')
+            target.write_text(expand_now(spec['text']), encoding='utf-8')
+            continue
+        if kind == 'png':
+            command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
             continue
         if kind == 'pdf':
             command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
@@ -339,6 +433,9 @@ def write_fixtures(vault, specs):
             continue
         if kind == 'tar_gz':
             target.write_bytes(generate_tar_gz(spec))
+            continue
+        if kind == 'video':
+            generate_video(spec, target)
             continue
         require(kind in ('markdown', 'json'), f'Unknown fixture kind: {kind}')
         target.write_bytes(generate_markdown(spec) if kind == 'markdown' else generate_json(spec))
@@ -473,13 +570,20 @@ def rebase_jsonl_dates(vault, specs):
         target.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
+def expand_now(text):
+    if '{now}' not in text:
+        return text
+    now = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    return text.replace('{now}', now)
+
+
 def replace_vault_text(vault, spec):
     target = (vault / spec['path']).resolve()
     require(target.is_relative_to(vault), f'Path must stay inside the vault: {spec["path"]}')
     source = target.read_text()
     before = spec['before']
     require(before and source.count(before) == 1, f'Expected one match in {spec["path"]}: {before!r}')
-    target.write_text(source.replace(before, spec['after'], 1))
+    target.write_text(source.replace(before, expand_now(spec['after']), 1))
 
 
 def create_vault_text(vault, spec):
@@ -487,7 +591,7 @@ def create_vault_text(vault, spec):
     require(target.is_relative_to(vault), f'Path must stay inside the vault: {spec["path"]}')
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('x', encoding='utf-8') as stream:
-        stream.write(spec['source'])
+        stream.write(expand_now(spec['source']))
 
 
 def check_file_text(root, expected):
@@ -783,10 +887,11 @@ def run(args, scenario, output, result):
                 target.write_text(spec['text'], encoding='utf-8')
         apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
-        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer'},
+        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink'},
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        data = Path(rig.env['XDG_DATA_HOME'])
         proc = None
         t3 = None
         t3_opened_url = None
@@ -794,6 +899,8 @@ def run(args, scenario, output, result):
         dns_marker = None
         dns_min_attempts = 2
         try:
+            for spec in scenario.get('data_files', ()):
+                create_vault_text(data, spec)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1076,6 +1183,10 @@ def run(args, scenario, output, result):
                                     require(len(matches) == count, check)
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'data_text' in step:
+                            expected = {path: source.replace('{binary}', str(binary))
+                                        for path, source in step['data_text'].items()}
+                            check['data_text'] = check_file_text(data, expected)
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
@@ -1083,6 +1194,25 @@ def run(args, scenario, output, result):
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
                             require(rule['min'] <= check['pixels'] <= rule['max'], check)
+                        if 'audio' in step:
+                            require(rig.audio_capture is not None,
+                                    'audio assertion requires rig.audio_sink: true')
+                            rule = step['audio']
+                            start_offset = rig.audio_capture.stat().st_size if rig.audio_capture.is_file() else 0
+                            time.sleep(float(rule.get('duration', 0.6)))
+                            captured = b''
+                            if rig.audio_capture.is_file():
+                                raw = rig.audio_capture.read_bytes()
+                                captured = raw[start_offset:]
+                            metrics = analyze_audio_pcm(captured, target_hz=rule.get('tone_hz'))
+                            check['audio'] = metrics
+                            if 'min_rms' in rule:
+                                require(metrics['rms'] >= float(rule['min_rms']), check)
+                            if 'max_rms' in rule:
+                                require(metrics['rms'] <= float(rule['max_rms']), check)
+                            if 'tone_hz' in rule:
+                                min_ratio = float(rule.get('min_tone_ratio', 0.5))
+                                require(metrics['tone_ratio'] >= min_ratio, check)
                         if 'changed_from' in step:
                             before = output / f"{step['changed_from']}.png"
                             delta = command('convert', before, shot, '-compose', 'difference', '-composite',

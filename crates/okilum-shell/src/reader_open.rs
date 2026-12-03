@@ -446,6 +446,10 @@ pub(crate) fn parse_args(
                     opts.vault = Some(value()?.into());
                     continue;
                 }
+                Some("--new-draft") => {
+                    opts.new_draft = true;
+                    continue;
+                }
                 Some("--single-file") => {
                     explicit_reader = true;
                     opts.single_file = true;
@@ -534,6 +538,18 @@ pub(crate) fn parse_args(
                 bail!("Open one file or folder per CLI invocation; several log files open together")
             }
         }
+    }
+    if opts.new_draft {
+        if explicit_reader
+            || positional.is_some()
+            || opts.link.is_some()
+            || !opts.restart_windows.is_empty()
+            || opts.brain_endpoint.is_some()
+            || opts.managed_workspace
+        {
+            bail!("--new-draft cannot be combined with another launch target");
+        }
+        opts.vault = None;
     }
     if !opts.restart_windows.is_empty() {
         if positional.is_some()
@@ -1909,6 +1925,16 @@ pub(crate) fn open_reader_window(
                 Some(&super::vault_name::shown(root, cx)),
             )),
             None => window.set_window_title("Okilum — Opening document"),
+        }
+        if let Some(token) = opts.draft_activation_token.clone() {
+            #[cfg(target_os = "linux")]
+            window.on_next_frame(move |window, _| {
+                if let Err(error) = crate::draft_shortcut::activate_wayland(window, token) {
+                    diagnostic_error!("Could not activate draft window: {error:#}");
+                }
+            });
+            #[cfg(not(target_os = "linux"))]
+            let _ = token;
         }
         let selected = opts.note.clone().unwrap_or_default();
         let root_path = opts.vault.clone();

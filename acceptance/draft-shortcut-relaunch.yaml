@@ -1,0 +1,45 @@
+# A saved KDE shortcut points to an old executable. Launching Okilum repairs
+# the entry, and invoking the new command opens a draft in the running app.
+appearance: light
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [0, 0, 1366, 768]
+wait_for_vault: 15
+state_files:
+  - path: draft-shortcut.json
+    text: '{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Kde"}'
+data_files:
+  - path: kglobalaccel/com.befeast.Okilum.NewDraft.desktop
+    source: |
+      [Desktop Entry]
+      Type=Application
+      Name=Okilum: New draft
+      Exec="/old location/okilum" --new-draft
+      Icon=okilum
+      NoDisplay=true
+      StartupNotify=true
+      X-Okilum-Managed-Draft-Shortcut=true
+steps:
+  - id: startup-repairs-executable
+    wait: 1
+    text: Golden pears are ready for harvest
+    data_text:
+      kglobalaccel/com.befeast.Okilum.NewDraft.desktop: |
+        [Desktop Entry]
+        Type=Application
+        Name=Okilum: New draft
+        Exec="{binary}" --new-draft
+        Icon=okilum
+        NoDisplay=true
+        StartupNotify=true
+        X-Okilum-Managed-Draft-Shortcut=true
+  - id: open-draft
+    open_args: [--new-draft]
+    wait: 3
+    region: [680, 45, 685, 60]
+    text: Untitled
+    state_files:
+      'untitled/*/Untitled.md': 1
