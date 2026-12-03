@@ -805,6 +805,9 @@ impl Reader {
     /// and explicit lifecycle transitions still synchronously protect the latest
     /// native snapshot before relinquishing ownership.
     fn save_source_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if !self.own_modified_buffer(cx) {
             return;
         }
@@ -841,6 +844,9 @@ impl Reader {
     }
 
     pub(super) fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.move_applying {
             return;
         }
@@ -1764,6 +1770,9 @@ impl Reader {
     }
 
     pub(super) fn request_source_save(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.active_timeline().is_some_and(|t| t.selected.is_some()) {
             return;
         }
@@ -2249,7 +2258,10 @@ impl Reader {
 
     /// Only a deliberate Save/Keep both may publish a conflict copy. Lifecycle
     /// saves protect the latest recovery draft without adding files to the vault.
-    fn save_source_explicit(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn save_source_explicit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
         if let Some(editing) = &mut self.pane.editing {
             editing.save_pending = false;
         }
@@ -2288,6 +2300,11 @@ impl Reader {
         let Some(editing) = &mut self.pane.editing else {
             return (true, true);
         };
+        // Defense-in-depth: a read-only window must never flush drafts or
+        // write to disk even if an editor were somehow attached (#3491).
+        if self.read_only {
+            return (false, false);
+        }
         let explicit_pending = std::mem::take(&mut editing.save_pending);
         editing.autosave_schedule = Default::default();
         let recovery_pending = editing.protecting || editing.recovery_pending.is_some();
@@ -3895,6 +3912,9 @@ impl Reader {
     /// «Toggle task» (⌘L / Ctrl+L): flips the checkbox of the caret's task
     /// line, one source edit and one undo step, like a click on the box.
     pub(super) fn toggle_task_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(input) = self.source_input() else {
             return;
         };

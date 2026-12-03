@@ -147,6 +147,7 @@ impl Reader {
             #[cfg(test)]
             incremental_hold: None,
             single_file: false,
+            read_only: opts.read_only,
             archive_state: Default::default(),
             archive_successor_root: None,
             archive_successor_ambiguous: Vec::new(),

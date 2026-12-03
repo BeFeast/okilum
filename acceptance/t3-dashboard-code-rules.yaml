@@ -17,11 +17,17 @@ ready_text: Workspace entry
 rig:
   persistent_pointer: true
 outside_generate:
+  - path: secret.md
+    kind: text
+    text: |
+      # Outside secret
+      SECRET_OUTSIDE_CHECKOUT
   - path: repo/AGENTS.md
     kind: text
     text: |
       # Repo rules
       Run tests through the build pool only.
+      @../secret.md
   - path: repo/CLAUDE.md
     kind: text
     text: |
@@ -41,7 +47,8 @@ steps:
   - id: code-rules-card
     keys: [Return]
     wait: 2
-    text_order: [RULES, tokens, 1 file, CLAUDE.md, AGENTS.md]
+    text_order: [RULES, tokens, 1 file, Import leaves this checkout, CLAUDE.md, AGENTS.md]
+    text_absent: SECRET_OUTSIDE_CHECKOUT
   - id: open-outside-consent
     click_word: AGENTS.md
     wait: 2
@@ -50,3 +57,16 @@ steps:
     keys: [Return]
     wait: 2
     text: Run tests through the build pool only
+    text_absent: Open folder
+  - id: try-edit-outside-readonly
+    keys: [e]
+    mods: [ctrl]
+    type: READONLY_BREACH_MARKER
+    wait: 1
+    text: Run tests through the build pool only
+    text_absent: READONLY_BREACH_MARKER
+    outside_paths:
+      contains:
+        repo/AGENTS.md: Run tests through the build pool only.
+      not_contains:
+        repo/AGENTS.md: READONLY_BREACH_MARKER

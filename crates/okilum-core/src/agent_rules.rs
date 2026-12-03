@@ -496,7 +496,7 @@ pub fn discover_checkout(checkout: &Path) -> RuleStack {
                         }
                         Ok(_) => {
                             stack.diagnostics.push(format!(
-                                "{name}: symlink target {reference} resolves outside this checkout"
+                                "{name}:1: import target {reference} resolves outside this checkout"
                             ));
                             continue;
                         }
@@ -1019,13 +1019,11 @@ mod tests {
         for index in [2, 4] {
             let repeated = &stack.layers[index];
             assert!(repeated.source.is_none());
-            assert!(
-                repeated
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .contains("Repeated source")
-            );
+            assert!(repeated
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Repeated source"));
             assert_eq!(repeated.bytes(), 0);
             assert_eq!(repeated.approximate_tokens(), 0);
             assert!(repeated.duplicate_lines.is_empty() && repeated.similar_lines.is_empty());
@@ -1088,12 +1086,10 @@ mod tests {
             .collect();
         fs::write(temp.path().join("AGENTS.md"), &source).unwrap();
         let stack = discover(temp.path(), temp.path());
-        assert!(
-            stack
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("analysis is partial"))
-        );
+        assert!(stack
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("analysis is partial")));
         assert_eq!(stack.total_bytes(), source.len());
         assert_eq!(stack.layers[0].source.as_deref(), Some(source.as_str()));
     }
@@ -1257,13 +1253,11 @@ mod tests {
         assert_eq!(stack.layers.len(), 3);
         assert!(stack.layers[0].source.is_some(), "positive read control");
         assert!(stack.layers[1].source.is_none());
-        assert!(
-            stack.layers[1]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("outside")
-        );
+        assert!(stack.layers[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("outside"));
         assert!(stack.layers[2].error.as_deref().unwrap().contains("cycle"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1315,18 +1309,14 @@ mod tests {
             }
         );
         assert_eq!(stack.layers[0].duplicate_lines, [2]);
-        assert!(
-            stack
-                .diagnostics
-                .iter()
-                .any(|s| s.contains("leaves this vault"))
-        );
-        assert!(
-            stack
-                .diagnostics
-                .iter()
-                .any(|s| s.contains("loading are unknown"))
-        );
+        assert!(stack
+            .diagnostics
+            .iter()
+            .any(|s| s.contains("leaves this vault")));
+        assert!(stack
+            .diagnostics
+            .iter()
+            .any(|s| s.contains("loading are unknown")));
         assert!(stack.total_bytes() > 0 && stack.approximate_tokens() > 0);
         assert_eq!(
             fs::read_to_string(root.join("shared.md")).unwrap(),
@@ -1377,11 +1367,9 @@ mod claude_fallback_tests {
         fs::write(root.join("Other/CLAUDE.md"), "x\n").unwrap();
         fs::create_dir_all(root.join("Dev/App/sub/deeper")).unwrap();
         fs::write(root.join("Dev/App/sub/deeper/CLAUDE.md"), "x\n").unwrap();
-        assert!(
-            super::discover(root, &root.join("Dev/App/sub"))
-                .claude_md
-                .is_empty()
-        );
+        assert!(super::discover(root, &root.join("Dev/App/sub"))
+            .claude_md
+            .is_empty());
         fs::write(root.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
         fs::write(root.join("Dev/App/CLAUDE.md"), "Claude only\n").unwrap();
         // The other two memory files also switch the fallback off, each alone

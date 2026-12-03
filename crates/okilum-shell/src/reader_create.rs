@@ -283,6 +283,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         // A draft's folder is Okilum's own storage, never a place for files:
         // New there is another untitled draft (#1528).
         if self.current_draft().is_some() {
@@ -297,6 +300,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if self.current_draft().is_some() {
             return;
         }
@@ -309,6 +315,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if self.trash_pending || self.note_move_pending {
             self.file_operation_blocked(
                 "create",

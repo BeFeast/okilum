@@ -1144,6 +1144,17 @@ def run(args, scenario, output, result):
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
+                        if 'outside_paths' in step:
+                            require(outside_dir is not None, 'outside_paths needs outside_generate or outside_note')
+                            rule = step['outside_paths']
+                            for path, needle in rule.get('contains', {}).items():
+                                target = outside_dir / path
+                                require(needle in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_missing_text': {path: needle}})
+                            for path, needle in rule.get('not_contains', {}).items():
+                                target = outside_dir / path
+                                require(needle not in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_unexpected_text': {path: needle}})
                         if step.get('t3_bulk_linked_threads'):
                             require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
                             requests = t3.observed_linked_thread_requests()

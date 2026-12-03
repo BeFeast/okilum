@@ -1917,6 +1917,7 @@ impl Reader {
         self.vault_root = pending.intent.root.clone();
         let opts = &self.loading.as_ref().unwrap().opts;
         self.single_file = pending.intent.single_file;
+        self.read_only = opts.read_only;
         if self.single_file {
             self.shared_session = None;
             self.shared_version = 0;
@@ -8543,6 +8544,9 @@ impl Reader {
     }
 
     pub(super) fn switch_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         // A folder view has no file yet and still converts to a vault (#3098);
         // single-file mode needs the file it will show.
         if (!self.single_file && self.selected_file().is_empty())

@@ -59,12 +59,12 @@ pub(super) fn reader_more_menu(
     vault: PathBuf,
     _selected: String,
     show_hidden: bool,
-    mode_label: &'static str,
+    mode_label: Option<&'static str>,
     reader: WeakEntity<Reader>,
     cx: &App,
 ) -> impl IntoElement {
-    use gpui_component::ThemeMode;
     use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    use gpui_component::ThemeMode;
     let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
     reader_icon_button("reader-more", IconName::Ellipsis, "More", cx)
         .debug_selector(|| "reader-more".into())
@@ -145,9 +145,9 @@ pub(super) fn reader_more_menu(
             })
             .menu("Keyboard shortcuts", Box::new(ToggleShortcutSheet))
             .menu("Maximize note", Box::new(MaximizeNote))
-            .separator()
-            .when(cfg!(any(unix, windows)), |menu| {
-                menu.menu("New note…", Box::new(NewNote))
+            .when(cfg!(any(unix, windows)) && mode_label.is_some(), |menu| {
+                menu.separator()
+                    .menu("New note…", Box::new(NewNote))
                     .menu("New untitled file", Box::new(NewUntitled))
                     .menu("New Folder", Box::new(NewFolder))
                     .menu("New note from template…", Box::new(NewFromTemplate))
@@ -160,7 +160,9 @@ pub(super) fn reader_more_menu(
             .menu("Recent (all vaults)…", Box::new(ShowRecentFiles))
             .menu("Open file…", Box::new(reader_open::OpenFile))
             .menu("Open folder…", Box::new(reader_open::OpenFolder))
-            .menu(mode_label, Box::new(SwitchWindowMode))
+            .when_some(mode_label, |menu, label| {
+                menu.menu(label, Box::new(SwitchWindowMode))
+            })
             .menu("New Window", Box::new(reader_open::NewWindow))
             .separator()
             .item(
@@ -386,7 +388,7 @@ impl Reader {
                             )
                         },
                     )
-                    .when(self.single_file, |controls| {
+                    .when(self.single_file && !self.read_only, |controls| {
                         if let Some(vault) = &self.quick_viewer_vault {
                             controls.child(
                                 Button::new("open-in-vault")
@@ -401,6 +403,7 @@ impl Reader {
                         } else {
                             controls.child(
                                 Button::new("open-folder-as-vault")
+                                    .debug_selector(|| "open-folder-as-vault".into())
                                     .label("Open folder as vault")
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -415,7 +418,7 @@ impl Reader {
                         self.vault_root.clone(),
                         self.selected_file().to_owned(),
                         self.sidebar.show_hidden,
-                        self.window_mode_label(),
+                        (!self.read_only).then(|| self.window_mode_label()),
                         cx.entity().downgrade(),
                         cx,
                     ))

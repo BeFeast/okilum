@@ -4,6 +4,9 @@ use okilum_core::file_editor::{FileEditor, Save};
 
 impl Reader {
     pub(super) fn repair_note_encoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if !self.note_encoding_damaged
             || self.pane.current_rel.is_empty()
             || self.encoding_repair_pending.is_some()

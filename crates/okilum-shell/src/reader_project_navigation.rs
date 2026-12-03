@@ -186,21 +186,11 @@ impl Host for Reader {
     }
 
     fn open_outside_file(&mut self, path: &Path, _window: &mut Window, cx: &mut Context<Self>) {
-        let link = match okilum_core::deep_link::build_file_copy(
-            path,
-            &okilum_core::deep_link::Position::default(),
-        ) {
-            Ok(link) => link,
-            Err(_) => {
-                self.set_link_notice("Could not build outside-file link.".into());
-                cx.notify();
-                return;
-            }
-        };
+        let path = path.to_path_buf();
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
             reader_open::focused(weak, cx);
-            reader_open::open_deep_link(&link, cx);
+            reader_open::open_outside_file_read_only(&path, cx);
         });
     }
 

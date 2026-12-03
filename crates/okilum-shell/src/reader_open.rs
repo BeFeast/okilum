@@ -1256,6 +1256,39 @@ pub(crate) fn dispatch_single_file(path: &Path, cx: &mut App) {
     }
 }
 
+/// Open an outside-vault file in a strictly read-only single-file view (#3491).
+/// Consent is still required per folder; the window cannot edit, save, mutate
+/// files, or convert the folder into a vault.
+pub(crate) fn open_outside_file_read_only(path: &Path, cx: &mut App) {
+    super::reader_startup::supersede(cx);
+    if !path.is_file() {
+        return show_error(anyhow::anyhow!("This file couldn\u{2019}t be opened."), cx);
+    }
+    let (Some(root), Some(note)) = (
+        path.parent().map(Path::to_path_buf),
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    ) else {
+        return show_error(anyhow::anyhow!("This file couldn\u{2019}t be opened."), cx);
+    };
+    let opts = super::Opts {
+        vault: Some(root.clone()),
+        note: Some(note),
+        single_file: true,
+        read_only: true,
+        prefer_quick_viewer: true,
+        ..Default::default()
+    };
+    if super::reader_ui_state::link_trusted(&root, cx) {
+        if let Err(error) = open_window(opts, cx) {
+            show_error(error, cx);
+        }
+    } else {
+        confirm_link_vault(root, opts, cx);
+    }
+}
+
 /// Prefix the Finder Service puts on its folder URL so the shared open queue
 /// can tell «Open in Okilum as Vault» from an ordinary folder open (#3098).
 /// No OS route delivers this scheme; at most it opens a folder as a vault,
@@ -4673,6 +4706,138 @@ mod entry_tests {
         cx.update(|cx| {
             assert_eq!(readers(cx).len(), 3);
             assert_eq!(vault_reader.read(cx).pane.current_rel, "Alpha.md");
+        });
+    }
+
+    /// #3491: checkout rule files opened through `open_outside_file_read_only`
+    /// require folder consent, open in a strictly read-only single-file view,
+    /// hide edit/vault-conversion controls, and fail closed on edit, save,
+    /// file mutations, and vault conversion. Ordinary `okilum://file/` links
+    /// stay editable.
+    #[gpui::test]
+    fn outside_file_read_only_refuses_edit_save_and_vault_conversion(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let original = "# Repo rules\nDo not rewrite.\n";
+        let agents = repo.join("AGENTS.md");
+        std::fs::write(&agents, original).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let agents = repo.join("AGENTS.md");
+
+        cx.update(|cx| {
+            crate::test_init(cx);
+            install(cx);
+            cx.set_global(super::super::reader_history::TestSessionDirectory(
+                state.clone(),
+            ));
+            super::super::reader_ui_state::install(&state, cx);
+            // Untrusted folder must prompt for consent first.
+            open_outside_file_read_only(&agents, cx);
+            assert!(
+                readers(cx).is_empty(),
+                "untrusted folder must wait for consent"
+            );
+            assert!(
+                cx.global::<LinkPrompts>().0.contains_key(&repo),
+                "consent prompt must be registered for the folder"
+            );
+            // Trust the folder and open directly.
+            super::super::reader_ui_state::trust_for_links(&repo, cx);
+            open_outside_file_read_only(&agents, cx);
+        });
+        cx.run_until_parked();
+
+        let (ro_reader, ro_window) = cx.update(|cx| {
+            let all = readers(cx);
+            assert_eq!(all.len(), 1);
+            let reader = all[0].clone();
+            let state = reader.read(cx);
+            assert!(state.single_file);
+            assert!(state.read_only);
+            assert_eq!(state.pane.current_rel, "AGENTS.md");
+            (reader, state.reader_window)
+        });
+
+        let _ = ro_window.update(cx, |_, window, cx| {
+            ro_reader.update(cx, |r, cx| {
+                r.toggle_source(window, cx);
+                assert!(r.pane.editing.is_none(), "toggle_source must refuse");
+                r.open_live_preview(window, cx);
+                assert!(r.pane.editing.is_none(), "open_live_preview must refuse");
+                assert!(
+                    !r.save_source_explicit(cx),
+                    "explicit save must fail closed in read-only mode"
+                );
+                assert!(
+                    r.save_source_for_close(cx),
+                    "closing an unedited read-only window must succeed cleanly"
+                );
+                r.switch_window_mode(window, cx);
+                assert!(
+                    r.single_file && r.read_only,
+                    "switch_window_mode must refuse vault conversion"
+                );
+                r.new_note(None, window, cx);
+                assert!(r.creation.is_none(), "new_note must refuse");
+                r.rename_note(window, cx);
+                assert!(r.renaming.is_none(), "rename_note must refuse");
+                r.delete_note(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(&agents).unwrap(),
+            original,
+            "file on disk must remain untouched"
+        );
+
+        // Verify the UI hides the pencil (Edit) button and "Open folder as vault".
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| {
+                super::super::Reader::new(
+                    super::super::Opts {
+                        vault: Some(repo.clone()),
+                        note: Some("AGENTS.md".into()),
+                        single_file: true,
+                        read_only: true,
+                        session_directory: Some(state.clone()),
+                        cache_base_override: Some(state.join("cache")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            Root::new(reader, window, cx)
+        });
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("reader-edit").is_none(),
+            "Edit/pencil button must be hidden in read-only mode"
+        );
+        assert!(
+            visual.debug_bounds("open-folder-as-vault").is_none(),
+            "Open folder as vault must be hidden in read-only mode"
+        );
+
+        // Ordinary `okilum://file/` deep links remain editable (`read_only: false`).
+        let link = okilum_core::deep_link::build_file_copy(
+            &agents,
+            &okilum_core::deep_link::Position::default(),
+        )
+        .unwrap();
+        cx.update(|cx| open_deep_link(&link, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let editable = readers(cx)
+                .into_iter()
+                .find(|r| r.entity_id() != ro_reader.entity_id() && !r.read(cx).read_only);
+            assert!(
+                editable.is_some(),
+                "ordinary okilum://file/ link must stay editable"
+            );
         });
     }
 

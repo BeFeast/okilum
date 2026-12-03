@@ -902,7 +902,8 @@ impl Reader {
             }
         }
         // A folder view has no file yet and still converts to a vault (#3098).
-        if (self.single_file || !self.selected_file().is_empty())
+        if !self.read_only
+            && (self.single_file || !self.selected_file().is_empty())
             && !palette.query.trim().is_empty()
             && self
                 .window_mode_label()

@@ -507,6 +507,9 @@ struct Opts {
     /// More log files opened with `open_path`, in one view (#1160).
     extra_logs: Vec<PathBuf>,
     single_file: bool,
+    /// Strict read-only single-file open (#3491): no edit, save, file
+    /// mutations, or conversion to a vault.
+    read_only: bool,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -569,6 +572,9 @@ struct Reader {
     panel_capture: reader_panel_resize::Capture,
     ui_state: reader_ui_state::Session,
     single_file: bool,
+    /// Strict read-only single-file open (#3491): no edit, save, file
+    /// mutations, or conversion to a vault.
+    read_only: bool,
     archive_state: okilum_core::vault_descriptor::ArchiveState,
     archive_successor_root: Option<PathBuf>,
     archive_successor_ambiguous: Vec<PathBuf>,

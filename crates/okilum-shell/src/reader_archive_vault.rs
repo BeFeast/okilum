@@ -750,6 +750,9 @@ impl Reader {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let Some(target) = self.quick_viewer_vault.clone() else {
             return;
         };
