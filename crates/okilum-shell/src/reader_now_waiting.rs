@@ -20,6 +20,8 @@ pub(super) struct Waiting {
     permit: Option<okilum_t3::NetworkAccess>,
     titles: BTreeMap<PathBuf, String>,
     times: BTreeMap<u64, String>,
+    /// The vault whose project discovery Now started, so render asks once.
+    discovery_requested: PathBuf,
 }
 
 impl Waiting {
@@ -57,6 +59,10 @@ impl Waiting {
         self.times.clear();
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn checking(&self) -> bool {
         self.permit.is_some()
     }
@@ -92,6 +98,31 @@ struct WaitingRow {
 }
 
 impl Reader {
+    /// Render-time start of Now's first Waiting read for this vault (#3492):
+    /// project manifests are discovered once if no picker has done it yet, and
+    /// discovery then calls [`Self::refresh_waiting`]. Later reads stay on the
+    /// explicit triggers below.
+    pub(super) fn ensure_now_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_file
+            || self.vault_root.as_os_str().is_empty()
+            || !self.sidebar.now_enabled()
+            || self.sidebar.left_mode != reader_sidebar::LeftMode::Now
+            || !reader_features::enabled(reader_features::Feature::Agents, cx)
+            || self.waiting.root == self.vault_root
+        {
+            return;
+        }
+        if self.project_navigation.discovered {
+            self.refresh_waiting(window, cx);
+        } else if self.waiting.discovery_requested != self.vault_root {
+            self.waiting.discovery_requested = self.vault_root.clone();
+            let generation = self.project_navigation.generation;
+            okilum_shell_project::reader_project_navigation::discover_projects(
+                self, generation, window, cx,
+            );
+        }
+    }
+
     /// One read of every bound manager's pending questions while Now is the
     /// shown view. Called on project discovery, Rescan and showing Now; there
     /// is no poller, and Tree or a disabled Now never contacts T3 for it.

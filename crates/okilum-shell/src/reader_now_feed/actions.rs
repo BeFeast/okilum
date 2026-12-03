@@ -17,6 +17,10 @@ pub(super) struct Actions {
     pub(super) pending_notes: BTreeSet<String>,
     pending_requests: BTreeSet<(Source, String)>,
     pub(super) answered: BTreeSet<String>,
+    /// Feed item ids whose reply a manager accepted (#3492). Kept across
+    /// snapshots for the session: the manager, not the generator, retires them.
+    pub(super) sent: BTreeSet<String>,
+    pending_manager: BTreeSet<String>,
     intentions: Vec<(String, String, String)>,
 }
 
@@ -497,6 +501,137 @@ impl Reader {
             });
         })
         .detach();
+    }
+
+    /// The bound manager of the project folder holding `source_path`, when
+    /// Agents are on and Now's Waiting read has a gateway for it.
+    fn now_manager_source(&self, source_path: &str, cx: &App) -> Option<Source> {
+        if !reader_features::enabled(reader_features::Feature::Agents, cx)
+            || self.waiting.root() != self.vault_root
+        {
+            return None;
+        }
+        let path = self.vault_root.join(source_path);
+        okilum_t3::projects::waiting::sources(&self.project_navigation.discovery.projects)
+            .into_iter()
+            .filter_map(|(_, source)| source.ok())
+            .filter(|source| path.starts_with(&source.folder))
+            .max_by_key(|source| source.folder.components().count())
+            .filter(|source| self.waiting.gateways.contains_key(&source.environment))
+    }
+
+    /// Reply field for a snapshot question answered in its project's manager thread.
+    pub(super) fn now_manager_form(
+        &self,
+        item: &PresentedItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let project = item.manager_project.clone()?;
+        let FeedOpen::Note(path) = &item.open else {
+            return None;
+        };
+        let source = self.now_manager_source(path, cx)?;
+        let busy = self.now_feed.actions.pending_manager.contains(&item.id);
+        let key = format!("manager:{}", item.id);
+        let field = input(&self.vault_root, &key, "Answer the manager", window, cx);
+        let reader = cx.weak_entity();
+        let (id, title, path) = (item.id.clone(), item.title.clone(), path.clone());
+        let value = field.clone();
+        let send = button(
+            SharedString::from(format!("now-manager-send-{}", item.id)),
+            "Send",
+        )
+        .disabled(busy)
+        .on_click(move |_, window, cx| {
+            let answer = value.read(cx).value().trim().to_owned();
+            if answer.is_empty() {
+                reader_toast::error("Enter an answer", window, cx);
+                return;
+            }
+            let text = format!("Answer to «{title}» ({path}):\n{answer}");
+            let _ = reader.update(cx, |this, cx| {
+                this.submit_now_manager(&id, &project, source.clone(), text, window, cx)
+            });
+        });
+        Some(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    Input::new(&field)
+                        .small()
+                        .disabled(busy)
+                        .w_full()
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(send)
+                .into_any_element(),
+        )
+    }
+
+    fn submit_now_manager(
+        &mut self,
+        id: &str,
+        project: &str,
+        source: Source,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.now_manager_source_current(&source, cx) {
+            reader_toast::error("Connect to T3 to answer the question", window, cx);
+            return;
+        }
+        let Some(gateway) = self.waiting.gateways.get(&source.environment).cloned() else {
+            reader_toast::error("Connect to T3 to answer the question", window, cx);
+            return;
+        };
+        if !self.now_feed.actions.pending_manager.insert(id.to_owned()) {
+            return;
+        }
+        cx.notify();
+        let root = self.vault_root.clone();
+        let permit = okilum_t3::NetworkAccess::new(true);
+        let revoke = permit.clone();
+        let release = cx.on_release(move |_, _| revoke.revoke());
+        let (id, project) = (id.to_owned(), project.to_owned());
+        cx.spawn_in(window, async move |reader, cx| {
+            let message = okilum_t3::OutgoingMessage::queue(source.thread_id.clone(), text);
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let _scope = permit.enter();
+                    gateway.send_message(&message)
+                })
+                .await;
+            drop(release);
+            let _ = reader.update_in_own_window(cx, |this, window, cx| {
+                if this.vault_root != root {
+                    return;
+                }
+                this.now_feed.actions.pending_manager.remove(&id);
+                match result {
+                    Ok(_) => {
+                        this.now_feed.actions.sent.insert(id);
+                        reader_toast::transient(format!("Sent to {project} manager"), window, cx);
+                    }
+                    Err(error) => reader_toast::error(format!("Send failed: {error}"), window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `source` is still a bound manager of this vault.
+    fn now_manager_source_current(&self, source: &Source, cx: &App) -> bool {
+        reader_features::enabled(reader_features::Feature::Agents, cx)
+            && self.waiting.root() == self.vault_root
+            && okilum_t3::projects::waiting::sources(&self.project_navigation.discovery.projects)
+                .into_iter()
+                .any(|(_, current)| current.as_ref() == Ok(source))
     }
 
     fn now_live_current(&self, row: &Row, cx: &App) -> bool {

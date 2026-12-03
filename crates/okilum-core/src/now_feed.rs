@@ -106,6 +106,18 @@ impl FeedItem {
             _ => None,
         }
     }
+
+    /// The project whose bound manager receives a reply to this question (#3492).
+    pub fn manager_reply_project(&self) -> Option<&str> {
+        match (&self.answer_target, self.response.as_deref()) {
+            (Some(AnswerTarget::T3Manager { project }), None | Some("answer"))
+                if !project.is_empty() =>
+            {
+                Some(project)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -193,6 +205,8 @@ pub struct PresentedItem {
     pub open: FeedOpen,
     pub response: Option<String>,
     pub case_reply_path: Option<String>,
+    /// Set when a reply goes to this project's bound manager thread.
+    pub manager_project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,19 +283,22 @@ impl NowFeed {
             .filter(|item| item.subgroup.as_deref() == Some(REVIEW_SUBGROUP))
     }
 
-    /// Presentation-only overlay until the generator publishes its next snapshot.
+    /// Presentation-only overlay: answered cases until the generator publishes
+    /// its next snapshot, and items whose reply was sent to a manager (by id).
     pub fn without_answered_cases(
         &self,
         answered: &BTreeSet<String>,
+        sent: &BTreeSet<String>,
     ) -> std::borrow::Cow<'_, Self> {
-        if answered.is_empty() {
+        if answered.is_empty() && sent.is_empty() {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut feed = self.clone();
         let keep = |item: &FeedItem| {
-            !item
-                .case_reply_path()
-                .is_some_and(|path| answered.contains(path))
+            !sent.contains(&item.id)
+                && !item
+                    .case_reply_path()
+                    .is_some_and(|path| answered.contains(path))
         };
         for group in &mut feed.groups {
             group.items.retain(keep);
@@ -607,6 +624,7 @@ fn present_live(question: &LiveQuestion) -> PresentedItem {
         open: FeedOpen::Live(question.id.clone()),
         response: None,
         case_reply_path: None,
+        manager_project: None,
     }
 }
 
@@ -665,6 +683,7 @@ fn present_item(
         open: FeedOpen::Note(item.source_path.clone()),
         response: item.response.clone(),
         case_reply_path: item.case_reply_path().map(str::to_owned),
+        manager_project: item.manager_reply_project().map(str::to_owned),
     }
 }
 
@@ -696,11 +715,7 @@ fn display_name<'a>(waiting: &WaitingOn, roles: &'a BTreeMap<String, String>) ->
         return None;
     }
     let name = roles.get(who)?.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 fn capitalize(word: &str) -> String {
@@ -1389,5 +1404,52 @@ mod tests {
             LoadOutcome::Absent => panic!("snapshot absent"),
             LoadOutcome::Invalid(error) => panic!("parse error: {error}"),
         }
+    }
+
+    #[test]
+    fn manager_reply_targets_and_sent_overlay() {
+        let question = |id: &str, response: serde_json::Value, project: &str| {
+            serde_json::json!({
+                "id": id, "group": "answer", "kind": "question", "title": id,
+                "area": "dev", "project": project,
+                "source_path": format!("state/dev/{id}/ops/oleg-questions.md"),
+                "overdue": false, "response": response,
+                "answer_target": {"kind": "t3_manager", "project": project},
+            })
+        };
+        let feed = ready(&document(vec![serde_json::json!({
+            "id": "answer",
+            "items": [
+                question("q-null", serde_json::Value::Null, "pine"),
+                question("q-answer", "answer".into(), "oak"),
+                question("q-act", "act".into(), "elm"),
+                question("q-empty", serde_json::Value::Null, ""),
+            ],
+        })]));
+        let items = &feed.group("answer").unwrap().items;
+        let projects: Vec<_> = items.iter().map(FeedItem::manager_reply_project).collect();
+        assert_eq!(projects, [Some("pine"), Some("oak"), None, None]);
+        assert!(items.iter().all(|item| item.case_reply_path().is_none()));
+
+        let presented = build_feed(&feed, &[], &[], &BTreeMap::new(), &BTreeMap::new());
+        let PresentedRow::Item(first) = &presented.groups[1].sections[0].rows[0] else {
+            panic!("expected an item row");
+        };
+        assert_eq!(first.manager_project.as_deref(), Some("pine"));
+
+        let sent = BTreeSet::from(["q-null".to_owned()]);
+        let shown = feed.without_answered_cases(&BTreeSet::new(), &sent);
+        let ids: Vec<_> = shown
+            .group("answer")
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(ids, ["q-answer", "q-act", "q-empty"]);
+        assert!(matches!(
+            feed.without_answered_cases(&BTreeSet::new(), &BTreeSet::new()),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

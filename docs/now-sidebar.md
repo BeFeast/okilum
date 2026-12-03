@@ -103,6 +103,16 @@ for each. The row also opens the manager for legacy requests and answer modes
 that require the full T3 composer. An accepted response refreshes the pending
 list. Failed responses leave the form and its text available.
 
+A snapshot question with `answer_target: {kind: t3_manager}` (an open item of a
+project's `ops/oleg-questions.md`) and no `act` response has a reply field when
+Agents are on and the project folder holding its `source_path` has a bound
+manager (#3492). Send queues one message to that manager thread: the question
+title, its source path and the answer. An accepted send hides the row for the
+rest of the session and shows a confirmation; the manager, not Okilum, edits
+`oleg-questions.md`. A failed send keeps the text. Showing Now discovers the
+vault's project manifests once if no picker has, so Waiting and these replies
+work from launch.
+
 A case response with a case answer target offers an inline decision. It sets
 `case_status: active` and `updated`, then puts the decision at the top of History.
 `+ Intention` in Available appends a dated bullet to the Intentions section of a

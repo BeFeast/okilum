@@ -63,8 +63,8 @@ pub(super) fn reader_more_menu(
     reader: WeakEntity<Reader>,
     cx: &App,
 ) -> impl IntoElement {
-    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
     use gpui_component::ThemeMode;
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
     let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
     reader_icon_button("reader-more", IconName::Ellipsis, "More", cx)
         .debug_selector(|| "reader-more".into())
@@ -1138,6 +1138,7 @@ impl Render for Reader {
         self.schedule_tree_follow(cx);
         self.sync_sidebar(cx);
         self.ensure_now_feed(cx);
+        self.ensure_now_waiting(window, cx);
         self.sync_agent_document(cx);
         self.restore_ui_tree();
         self.restore_ui_source(window, cx);

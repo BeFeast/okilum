@@ -1009,6 +1009,14 @@ def run(args, scenario, output, result):
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
                             require(len(check['t3_commands']) == step['t3_commands'], check)
+                        if 't3_sends' in step:
+                            # Messages sent with t3_thread_send: thread and a text fragment each.
+                            require(t3 is not None, 't3_sends needs a t3_projects fixture')
+                            check['t3_sends'] = t3.observed_sends()
+                            rule = t3.expand(step['t3_sends'])
+                            require(len(check['t3_sends']) == len(rule) and all(
+                                sent.get('threadId') == want['thread'] and want['contains'] in sent.get('message', '')
+                                for sent, want in zip(check['t3_sends'], rule)), check)
                         if 't3_tracked' in step:
                             # What T3 itself now tracks, and that Okilum changed nothing else.
                             require(t3 is not None, 't3_tracked needs a t3_projects fixture')

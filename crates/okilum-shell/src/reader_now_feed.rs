@@ -205,7 +205,8 @@ impl Reader {
         let Phase::Ready(feed) = &self.now_feed.phase else {
             return div().into_any_element();
         };
-        let feed = feed.without_answered_cases(&self.now_feed.actions.answered);
+        let feed = feed
+            .without_answered_cases(&self.now_feed.actions.answered, &self.now_feed.actions.sent);
         let (questions, problems) = self.feed_live();
         let presented = now_feed::build_feed(
             &feed,
@@ -432,7 +433,8 @@ impl Reader {
             FeedOpen::Note(_) => item
                 .case_reply_path
                 .as_deref()
-                .and_then(|path| self.now_case_form(path, &item.id, window, cx)),
+                .and_then(|path| self.now_case_form(path, &item.id, window, cx))
+                .or_else(|| self.now_manager_form(item, window, cx)),
         };
         widgets::item(
             item,
