@@ -54,6 +54,26 @@ steps:
       expression: 'max(max(r,g),b)-min(min(r,g),b) > 0.6 ? 1 : 0'
       min: 40
       max: 100000
+  - id: code-menu-offers-scratch-actions
+    click: [1336, 69]
+    hover: [900, 300]
+    wait: 0.8
+    text: Change type
+  - id: code-menu-offers-discard-and-save-as
+    wait: 0.2
+    text: Discard draft
+  - id: code-picker-opens
+    click_word: Change
+    wait: 0.8
+    text: Change draft type
+  - id: change-back-to-markdown
+    type: markdown
+    keys_after_type: [Return]
+    wait: 3
+    window_title: Okilum — Untitled
+  - id: markdown-keeps-text-after-roundtrip
+    wait: 1
+    text: lantern
   - id: new-draft-of-type-picker
     keys: [n]
     mods: [alt, shift]

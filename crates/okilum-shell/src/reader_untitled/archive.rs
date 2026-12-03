@@ -28,7 +28,10 @@ fn files(root: &Path) -> impl Iterator<Item = PathBuf> {
         .flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| document(&entry.path()))
+        .filter_map(|entry| {
+            let folder = entry.path();
+            Some(folder.join(authoritative_document_name(&folder)?))
+        })
 }
 
 fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {

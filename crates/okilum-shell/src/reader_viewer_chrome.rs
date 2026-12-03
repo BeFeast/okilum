@@ -278,19 +278,37 @@ impl Render for SaveControls {
             .h(px(28.))
             .gap_1()
             .when(self.dirty, |row| {
-                let status = reader
+                let (status, is_draft) = reader
                     .upgrade()
-                    .map(|reader| reader.read(cx).render_save_status(cx));
+                    .map(|reader| {
+                        let reader = reader.read(cx);
+                        (
+                            reader.render_save_status(cx),
+                            reader.current_draft().is_some(),
+                        )
+                    })
+                    .unzip();
+                let is_draft = is_draft.unwrap_or(false);
                 row.children(status).child(
                     reader_icon_button(
                         "source-save",
                         Icon::default().path("icons/save.svg"),
-                        reader_shortcuts::hint("Save", &SaveSource, cx),
+                        reader_shortcuts::hint(
+                            if is_draft { "Save As…" } else { "Save" },
+                            &SaveSource,
+                            cx,
+                        ),
                         cx,
                     )
                     .debug_selector(|| "source-save".into())
-                    .on_click(move |_, _, cx| {
-                        let _ = reader.update(cx, |reader, cx| reader.request_source_save(cx));
+                    .on_click(move |_, window, cx| {
+                        let _ = reader.update(cx, |reader, cx| {
+                            if reader.current_draft().is_some() {
+                                reader.save_draft_as(window, cx);
+                            } else {
+                                reader.request_source_save(cx);
+                            }
+                        });
                     }),
                 )
             })
@@ -1142,6 +1160,9 @@ fn window_slot(
     let weak = cx.entity().downgrade();
     let root = reader.vault_root.clone();
     let rel = reader.selected_file().to_owned();
+    let draft_file = reader
+        .current_draft()
+        .map(|folder| reader_untitled::document(&folder));
     let text = copy_content_available(reader);
     let width_applies = plan.width_applies;
     let hidden_width = width_applies && !plan.shows("width");
@@ -1211,15 +1232,24 @@ fn window_slot(
                 }
                 let target = weak.clone();
                 let rel = rel.clone();
+                let draft_file = draft_file.clone();
+                if draft_file.is_some() {
+                    m = m.separator().menu("Save As…", Box::new(SaveSource)).menu(
+                        reader_untitled::types::CHANGE_LABEL,
+                        Box::new(reader_untitled::types::ChangeDraftType),
+                    );
+                }
                 m.separator()
-                    .item(
+                    .item(if let Some(file) = draft_file {
+                        reader_untitled::discard::menu_item(target, file)
+                    } else {
                         PopupMenuItem::new(platform::labels::Os::CURRENT.move_to_trash())
                             .action(Box::new(DeleteNote))
                             .on_click(move |_, w, cx| {
                                 let _ =
                                     target.update(cx, |r, cx| r.delete_path(rel.clone(), w, cx));
-                            }),
-                    )
+                            })
+                    })
                     .separator()
                     .menu("Close file", Box::new(CloseNote))
             }),

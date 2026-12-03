@@ -120,7 +120,7 @@ impl Reader {
             }
             at = end;
         };
-        if self.single_file && reader_untitled::is_document_name(path) {
+        if self.current_draft().is_some() {
             let Some(editor) = self.source_input().map(|input| input.entity_id()) else {
                 return;
             };

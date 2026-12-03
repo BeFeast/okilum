@@ -9,7 +9,7 @@ highlights (`reader_untitled/types.rs` lists them).
 Oleg left the choice open («не знаю»): the simplest option that covers both
 uses. Both in-app entry points share one picker:
 
-- **New draft of type…** (`Alt+Shift+N` on Linux, `Ctrl+Shift+B` on Windows,
+- **New draft of type…** (`Alt+Shift+N` on Linux, `Alt+T` on Windows,
   `⌥⇧⌘N` on macOS; also in the window menu) opens the picker and
   then a new draft of the chosen type.
 - **Change type…** in an open draft's ⋯ menu opens the same picker for that
@@ -55,16 +55,23 @@ same rules as Discard:
 2. Off the UI thread: the draft is verified as a draft of this session. An
    unsaved crash journal is saved through the normal safe-save path. The
    editor lock is claimed and held through the rename.
-3. The rename is a hard link to the new name followed by removing the old
-   name, so one of the two names always holds the full text. An existing file
-   is never replaced: a taken name refuses. If the old name cannot be removed,
-   the new link is removed and the original stays. File systems without hard
-   links fall back to a plain rename after checking the new name is free.
-4. The window reopens the draft under its new name. On any failure it reopens
-   the unchanged draft and shows why.
+3. The rename is a single atomic no-replace move inside the verified draft
+   folder (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
+   `RENAME_EXCL` via `rustix::fs::renameat_with` on macOS, `MoveFileExW`
+   without `REPLACE_EXISTING` on Windows). An existing file or ambiguous
+   `Untitled.<ext>` sibling is refused before mutation, and if the platform
+   cannot provide an atomic no-replace move the operation fails safely. A
+   post-commit directory flush error is logged without reporting the old name
+   as still present.
+4. The window reopens the draft under its new name only if the user is still on
+   the same pane, path, and navigation generation; if the user navigated away,
+   only the draft lists refresh. On any pre-commit failure it reopens the
+   unchanged draft and shows why.
 
-A crash between the link and the unlink leaves both names: `Untitled.md` wins
-and the other file shows up as an attachment, with nothing lost. Tests:
-`reader_untitled::types::tests` (rename failure keeps the original draft and
-its text, a taken name is never replaced, journal-only text is saved first,
-an open editor delays the change). Acceptance: `acceptance/draft-type.yaml`.
+Because the move is a single atomic rename without a hard-link intermediate
+state, an interrupted retype never leaves two hard links. Tests:
+`reader_untitled::types::tests` (atomic no-replace rename, symlinked recovery
+dir refusal, post-commit dir-sync durability handling, ambiguous sibling
+rejection, pane/generation-bound async completion and picker acceptance,
+journal-only text saved first, open editor waits). Acceptance:
+`acceptance/draft-type.yaml`.

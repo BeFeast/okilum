@@ -115,21 +115,53 @@ pub(super) fn is_document_name(name: &str) -> bool {
         .is_some_and(|extension| types::by_extension(extension).is_some())
 }
 
-/// The draft document's file name: `Untitled.md` when it exists (older
-/// drafts, and the default), else the first `Untitled.<extension>` of a known
-/// type, in the type list's order. A folder without one answers `Untitled.md`
-/// so callers fail on a missing file instead of picking an attachment.
-pub(super) fn document_name(folder: &Path) -> String {
+/// The authoritative draft document's file name when unambiguous:
+/// `Untitled.md` when it exists (legacy drafts and the default), else the
+/// unique `Untitled.<extension>` of a known type. Returns `None` when no
+/// recognized document exists or when multiple non-Markdown recognized
+/// siblings exist.
+pub(super) fn authoritative_document_name(folder: &Path) -> Option<String> {
     let exists =
         |name: &str| std::fs::symlink_metadata(folder.join(name)).is_ok_and(|meta| meta.is_file());
     if exists(FILE) {
-        return FILE.into();
+        return Some(FILE.into());
     }
-    types::TYPES
+    let mut matches = types::TYPES
         .iter()
+        .filter(|kind| kind.extension != "md")
         .map(|kind| kind.file_name())
-        .find(|name| exists(name))
-        .unwrap_or_else(|| FILE.into())
+        .filter(|name| exists(name));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Any recognized draft document sibling in `folder` other than `active_name`.
+pub(super) fn ambiguous_sibling_name(
+    folder: &Path,
+    active_name: &str,
+) -> std::io::Result<Option<String>> {
+    for kind in types::TYPES {
+        let candidate = kind.file_name();
+        if candidate == active_name {
+            continue;
+        }
+        match std::fs::symlink_metadata(folder.join(&candidate)) {
+            Ok(_) => return Ok(Some(candidate)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// The draft document's file name: the authoritative document when present,
+/// else `Untitled.md` so callers fail on a missing file instead of picking an
+/// attachment.
+pub(super) fn document_name(folder: &Path) -> String {
+    authoritative_document_name(folder).unwrap_or_else(|| FILE.into())
 }
 
 /// The draft's document file.
@@ -472,7 +504,8 @@ pub(super) fn list(session: &Path) -> Vec<Listed> {
         .take(256)
         .filter_map(|entry| {
             let folder = entry.path();
-            let file = document(&folder);
+            let name = authoritative_document_name(&folder)?;
+            let file = folder.join(name);
             let metadata = std::fs::symlink_metadata(&file).ok()?;
             let modified = metadata.modified().map(seconds).unwrap_or_default();
             let restored = std::fs::symlink_metadata(folder.join(archive::RESTORED))
@@ -1099,7 +1132,9 @@ impl Reader {
         if !self.single_file || !is_document_name(self.selected_file()) {
             return None;
         }
-        draft_folder(self.session_directory.as_deref()?, &self.vault_root)
+        let folder = draft_folder(self.session_directory.as_deref()?, &self.vault_root)?;
+        (authoritative_document_name(&folder).as_deref() == Some(self.selected_file()))
+            .then_some(folder)
     }
 
     /// The folder a new draft remembers for Save: the open file's folder.
@@ -2421,6 +2456,166 @@ I named it a.png yesterday, see `![[a.png]]`.\n\
             "const lantern = 42;",
             "saved as typed, no link rewriting for code"
         );
+    }
+
+    #[gpui::test]
+    fn change_draft_type_completion_after_navigation_preserves_deleted_note_guard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let docs = docs.canonicalize().unwrap();
+        let keep = docs.join("Keep.md");
+        std::fs::write(&keep, "# Keep me\n\nOnly copy in Read view.\n").unwrap();
+        let session = temp.path().join("state");
+        let (reader, visual) = open_single(cx, &keep, &session);
+
+        reader.update_in(visual, |r, window, cx| r.new_untitled(window, cx));
+        settle(visual, &reader, "the draft is open for typing", |r, _| {
+            r.current_draft().is_some() && r.pane.editing.is_some()
+        });
+        let folder = reader.read_with(visual, |r, _| r.current_draft().unwrap());
+        let draft_file = document(&folder);
+        reader.update(visual, |r, cx| {
+            assert!(r.release_draft_editor(&draft_file, cx));
+        });
+        let recovery = recovery_directory(&session);
+        let lock = okilum_core::file_editor::FileEditor::open(&draft_file, &recovery).unwrap();
+
+        let js = types::by_extension("js").unwrap();
+        reader.update_in(visual, |r, window, cx| r.change_draft_type(js, window, cx));
+
+        // Navigate away while the background retype retry loop is still waiting.
+        reader.update_in(visual, |r, window, cx| {
+            r.start_loading(
+                Opts {
+                    open_path: Some(keep.clone()),
+                    single_file: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+        settle(visual, &reader, "Keep.md is open", |r, _| {
+            r.selected_file() == "Keep.md" && r.pane.note_source.contains("Only copy")
+        });
+        std::fs::remove_file(&keep).unwrap();
+        reader.update(visual, |r, cx| {
+            assert!(r.track_deleted_note(&Default::default(), cx));
+            assert!(r.pane.deleted_note.is_some());
+        });
+
+        drop(lock);
+        settle(visual, &reader, "draft renamed on disk", |_, _| {
+            folder.join("Untitled.js").is_file()
+        });
+        visual.run_until_parked();
+
+        reader.read_with(visual, |r, _| {
+            assert_eq!(r.selected_file(), "Keep.md");
+            assert!(
+                r.pane.deleted_note.is_some(),
+                "late retype completion must not clear another note's deleted-note guard"
+            );
+            assert!(
+                !r.left_deleted_note(),
+                "late retype completion must not authorize leaving another deleted note"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn type_picker_acceptance_after_navigation_does_not_retype_other_draft(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("state");
+        std::fs::create_dir_all(&session).unwrap();
+        let draft_a = create(&session, None).unwrap();
+        let draft_b = create(&session, None).unwrap();
+        std::fs::write(&draft_a, "Draft A\n").unwrap();
+        std::fs::write(&draft_b, "Draft B\n").unwrap();
+
+        let (reader, visual) = open_single(cx, &draft_a, &session);
+        settle(visual, &reader, "draft A open", |r, _| {
+            r.current_draft().as_deref() == draft_a.parent()
+        });
+
+        reader.update_in(visual, |r, window, cx| r.choose_draft_type(window, cx));
+        let picker = reader.read_with(visual, |r, _| {
+            r.open_drafts.type_picker.clone().expect("picker open")
+        });
+
+        // Navigate to draft B while the picker captured draft A.
+        reader.update_in(visual, |r, window, cx| {
+            r.start_loading(
+                Opts {
+                    open_path: Some(draft_b.clone()),
+                    single_file: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+        settle(visual, &reader, "draft B open", |r, _| {
+            r.current_draft().as_deref() == draft_b.parent()
+        });
+
+        // Pick a non-Markdown type in the stale picker and accept it.
+        picker.update_in(visual, |picker, window, cx| {
+            picker.step(1, cx);
+            picker.accept(window, cx);
+        });
+        visual.run_until_parked();
+
+        assert!(
+            draft_b.is_file(),
+            "stale picker acceptance must not retype draft B"
+        );
+        assert!(
+            draft_a.is_file(),
+            "stale picker acceptance must not retype draft A either"
+        );
+    }
+
+    #[gpui::test]
+    fn non_authoritative_recognized_sibling_is_not_current_draft(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("state");
+        std::fs::create_dir_all(&session).unwrap();
+        let md = create(&session, None).unwrap();
+        std::fs::write(&md, "# Authoritative draft\n").unwrap();
+        let attachment = md.parent().unwrap().join("Untitled.txt");
+        std::fs::write(&attachment, "attachment text\n").unwrap();
+
+        let (reader, visual) = open_single(cx, &attachment, &session);
+        settle(visual, &reader, "attachment opened", |r, _| {
+            r.selected_file() == "Untitled.txt"
+        });
+        reader.read_with(visual, |r, _| {
+            assert!(
+                r.current_draft().is_none(),
+                "Untitled.txt attachment must not be treated as the draft document when Untitled.md is authoritative"
+            );
+        });
     }
 
     /// Re-review P1-2: an edit to the draft made outside this window while

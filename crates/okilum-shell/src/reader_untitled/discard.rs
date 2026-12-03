@@ -54,10 +54,10 @@ impl Target {
             "Choose a draft in this session’s untitled folder"
         );
         let contained = parent.join(id);
-        // The one document the folder holds now: a name it no longer has
-        // (the type changed) is refused below as a missing file.
+        // The authoritative document the folder holds now: a name it no longer
+        // has (the type changed) or an ambiguous sibling is refused.
         ensure!(
-            document_name(&contained) == name,
+            authoritative_document_name(&contained).as_deref() == Some(name),
             "The draft changed its type"
         );
         let file = contained.join(name);

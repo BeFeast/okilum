@@ -612,12 +612,12 @@ impl Reader {
                 continue;
             }
             let mut row_item = row.clone();
-            if let Some(title) = self
-                .pane
-                .draft_title
-                .as_ref()
-                .filter(|_| reader_untitled::is_document_name(&row.path))
-            {
+            if let Some(title) = self.pane.draft_title.as_ref().filter(|_| {
+                self.current_draft().is_some_and(|folder| {
+                    reader_untitled::authoritative_document_name(&folder).as_deref()
+                        == Some(row.path.as_str())
+                })
+            }) {
                 row_item.label.clone_from(title);
             }
             items.push(SideItem::Tree(row_item));
