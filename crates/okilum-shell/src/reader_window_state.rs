@@ -16,7 +16,12 @@ impl Reader {
         if let (Some(trace), Some(root)) = (&opts.diagnostics, &opts.vault) {
             opts.diagnostics = Some(trace.for_root(root.clone()));
         }
-        if opts.session_directory.is_none() {
+        // Recovery storage admits document mutations. File editors, moves,
+        // creation, Trash, history and daily notes all require it. Withhold it
+        // at construction so shortcuts and other callers share the same gate.
+        if opts.read_only {
+            opts.session_directory = None;
+        } else if opts.session_directory.is_none() {
             #[cfg(not(test))]
             {
                 opts.session_directory = reader_history::state_directory().ok();

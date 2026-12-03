@@ -643,7 +643,9 @@ impl Reader {
                     .map(|catalog| catalog.folder.display().to_string())
                 {
                     reader_toast::transient(
-                        format!("Created without a template: the templates folder «{folder}» is not in this vault."),
+                        format!(
+                            "Created without a template: the templates folder «{folder}» is not in this vault."
+                        ),
                         window,
                         cx,
                     );

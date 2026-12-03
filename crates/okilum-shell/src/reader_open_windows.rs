@@ -120,7 +120,8 @@ fn open_windows(cx: &App) -> (Vec<Window>, Vec<bool>) {
         let reader = reader.read(cx);
         // One entry per window: two windows of a vault are listed twice and
         // both come back (#1335).
-        if !windows.contains(&reader.reader_window) {
+        // Checkout rules are reopened from their dashboard.
+        if reader.read_only || !windows.contains(&reader.reader_window) {
             continue;
         }
         let note = Some(reader.selected_file().to_owned()).filter(|note| !note.is_empty());

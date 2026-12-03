@@ -1059,6 +1059,8 @@ def run(args, scenario, output, result):
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
+                            if 'outside_create' in step:
+                                create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
                                 require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
@@ -1164,7 +1166,8 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                        for key, directory in [('vault_files', vault), ('state_files', state),
+                                               ('outside_files', outside_dir)]:
                             if key in step:
                                 check[key] = {}
                                 for pattern, count in step[key].items():

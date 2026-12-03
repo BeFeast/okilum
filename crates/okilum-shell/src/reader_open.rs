@@ -1511,7 +1511,8 @@ fn finish_open_from(
     let source = source.filter(|weak| {
         weak.upgrade().is_some_and(|reader| {
             let state = reader.read(cx);
-            !opts.single_file
+            !state.read_only
+                && !opts.single_file
                 && opts.vault.as_ref() != Some(&state.vault_root)
                 && cx.windows().contains(&state.reader_window)
         })
@@ -4725,6 +4726,8 @@ mod entry_tests {
         std::fs::write(&agents, original).unwrap();
         let repo = repo.canonicalize().unwrap();
         let agents = repo.join("AGENTS.md");
+        std::fs::create_dir(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("links.md"), "[rules](AGENTS.md)\n").unwrap();
 
         cx.update(|cx| {
             crate::test_init(cx);
@@ -4733,6 +4736,7 @@ mod entry_tests {
                 state.clone(),
             ));
             super::super::reader_ui_state::install(&state, cx);
+            super::super::reader_open_windows::install(state.clone(), cx);
             // Untrusted folder must prompt for consent first.
             open_outside_file_read_only(&agents, cx);
             assert!(
@@ -4760,33 +4764,81 @@ mod entry_tests {
             (reader, state.reader_window)
         });
 
-        let _ = ro_window.update(cx, |_, window, cx| {
-            ro_reader.update(cx, |r, cx| {
-                r.toggle_source(window, cx);
-                assert!(r.pane.editing.is_none(), "toggle_source must refuse");
-                r.open_live_preview(window, cx);
-                assert!(r.pane.editing.is_none(), "open_live_preview must refuse");
-                assert!(
-                    !r.save_source_explicit(cx),
-                    "explicit save must fail closed in read-only mode"
-                );
-                assert!(
-                    r.save_source_for_close(cx),
-                    "closing an unedited read-only window must succeed cleanly"
-                );
-                r.switch_window_mode(window, cx);
-                assert!(
-                    r.single_file && r.read_only,
-                    "switch_window_mode must refuse vault conversion"
-                );
-                r.new_note(None, window, cx);
-                assert!(r.creation.is_none(), "new_note must refuse");
-                r.rename_note(window, cx);
-                assert!(r.renaming.is_none(), "rename_note must refuse");
-                r.delete_note(window, cx);
-            });
-        });
+        std::fs::create_dir(repo.join(".obsidian")).unwrap();
+        std::fs::write(
+            repo.join(".obsidian/daily-notes.json"),
+            r#"{"folder":"Daily"}"#,
+        )
+        .unwrap();
+
+        ro_window
+            .update(cx, |_, window, cx| {
+                ro_reader.update(cx, |r, cx| {
+                    r.toggle_source(window, cx);
+                    assert!(r.pane.editing.is_none(), "toggle_source must refuse");
+                    r.open_live_preview(window, cx);
+                    assert!(r.pane.editing.is_none(), "open_live_preview must refuse");
+                    assert!(
+                        !r.save_source_explicit(cx),
+                        "explicit save must fail closed in read-only mode"
+                    );
+                    assert!(
+                        r.save_source_for_close(cx),
+                        "closing an unedited read-only window must succeed cleanly"
+                    );
+                    r.switch_window_mode(window, cx);
+                    assert!(
+                        r.single_file && r.read_only,
+                        "switch_window_mode must refuse vault conversion"
+                    );
+                    r.new_note(None, window, cx);
+                    assert!(r.creation.is_none(), "new_note must refuse");
+                    r.rename_note(window, cx);
+                    assert!(r.renaming.is_none(), "rename_note must refuse");
+                    r.new_folder(None, window, cx);
+                    assert!(r.creation.is_none(), "new_folder must refuse");
+                    r.delete_note(window, cx);
+                    assert!(!r.trash_pending);
+                    assert!(
+                        r.move_to_folder(&repo, "AGENTS.md", "docs", window, cx)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("recovery storage"),
+                        "tree drops must stop at write admission"
+                    );
+                    r.source_history(false, window, cx);
+                    assert!(r.active_timeline().is_none(), "Note history must refuse");
+                    assert!(
+                        r.restore_source_version(original, "# Replacement", window, cx)
+                            .is_err(),
+                        "text history restore must refuse"
+                    );
+                    assert!(
+                        r.restore_source_bytes(original.as_bytes(), b"raw replacement", window, cx)
+                            .is_err(),
+                        "byte history restore must refuse"
+                    );
+                    r.open_daily_note(window, cx);
+                    assert!(
+                        r.session_directory.is_none(),
+                        "write storage must be withheld"
+                    );
+                    assert_eq!(r.selected_file(), "AGENTS.md");
+                });
+            })
+            .unwrap();
         cx.run_until_parked();
+        assert!(!repo.join("Daily").exists());
+        assert!(!repo.join("docs/AGENTS.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("links.md")).unwrap(),
+            "[rules](AGENTS.md)\n"
+        );
+        cx.update(|cx| {
+            super::super::reader_open_windows::quit(cx);
+            assert!(super::super::reader_open_windows::load_session_windows(&state).is_empty());
+            assert!(super::super::reader_update_restart::capture(cx).is_empty());
+        });
         assert_eq!(
             std::fs::read_to_string(&agents).unwrap(),
             original,

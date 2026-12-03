@@ -5338,12 +5338,9 @@ mod tests {
         std::fs::remove_file(root.join("first.md")).unwrap();
         std::fs::create_dir(root.join("first.md")).unwrap();
         cx.update(|cx| assert!(save_all_for_quit(cx)));
-        assert!(readers[0].read_with(cx, |reader, _| reader
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .save_failed));
+        assert!(readers[0].read_with(cx, |reader, _| {
+            reader.pane.editing.as_ref().unwrap().save_failed
+        }));
         cx.update(|cx| cx.shutdown());
         std::fs::remove_dir(root.join("first.md")).unwrap();
         std::fs::write(root.join("first.md"), "external changes").unwrap();

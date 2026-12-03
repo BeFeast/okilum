@@ -1917,7 +1917,6 @@ impl Reader {
         self.vault_root = pending.intent.root.clone();
         let opts = &self.loading.as_ref().unwrap().opts;
         self.single_file = pending.intent.single_file;
-        self.read_only = opts.read_only;
         if self.single_file {
             self.shared_session = None;
             self.shared_version = 0;
@@ -2664,6 +2663,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A Rules window keeps its capabilities for its lifetime.
+        if self.read_only && (!opts.read_only || !opts.single_file) {
+            return;
+        }
         // A deleted note asks before its contents are left behind (#1986).
         let other = opts.vault.as_ref() != Some(&self.vault_root)
             || opts.open_path.is_some()
@@ -2786,7 +2789,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if opts.session_directory.is_none() {
+        if self.read_only || opts.session_directory.is_none() {
             opts.session_directory = self.session_directory.clone();
         }
         if opts.reconcile_recent.is_empty() {

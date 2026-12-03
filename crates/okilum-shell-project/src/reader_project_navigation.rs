@@ -3,13 +3,13 @@
 use crate::prelude::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use okilum_shell_kit::projects_picker::{
-    ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation, ProjectMenu,
-    ProjectsPicker, Selected, picker::PickerModel,
+    picker::PickerModel, ConnectionAction, LeaveProject, NewProject, OpenInT3, Presentation,
+    ProjectMenu, ProjectsPicker, Selected,
 };
 use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{
-    Discovery, Project,
     icon::{Counterpart, ProjectIcon, Saved as IconSaved},
+    Discovery, Project,
 };
 
 pub mod t3_picker;
@@ -183,8 +183,8 @@ pub async fn t3_gateways<H: Host>(
 #[cfg(any(test, feature = "test-support"))]
 pub mod t3_probe {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Mutex;
 
     #[derive(Default)]
     pub struct Probe {

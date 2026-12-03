@@ -21,7 +21,9 @@ pub(crate) fn command_line() -> Option<i32> {
         return None;
     }
     if arguments.len() != 3 {
-        diagnostic_error!("Usage: okilum service-path <owning-context> <project|board|board-local|service-filename> (JSON; read-only)");
+        diagnostic_error!(
+            "Usage: okilum service-path <owning-context> <project|board|board-local|service-filename> (JSON; read-only)"
+        );
         return Some(64);
     }
     let result = (|| -> Result<serde_json::Value> {
@@ -84,6 +86,9 @@ struct Storage {
 
 impl Reader {
     pub(super) fn open_service_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.file_menu = None;
         let root = self.vault_root.clone();
         let relative = self
@@ -221,20 +226,36 @@ impl Storage {
             }
         };
         let state = self.local_state.clone();
-        self.run(move || {
-            if let Some(pending) = migration::pending(&folder)? { return Ok(State::Pending(pending)); }
-            let layout = ServiceLayout::resolve(&folder)?;
-            ensure!(layout.preferred("project")?.is_some(), "This folder does not own project service files; select the owning Project/Area");
-            if let Some(state) = state {
-                let registry = layout.path("thread-ids.md")?;
-                if registry.is_file() {
-                    ensure!(!okilum_core::file_editor::FileEditor::has_unsaved_draft(&registry, &state.join("manager-registry-drafts"))?,
-                        "Recover the unsaved Manager registry draft before migration");
+        self.run(
+            move || {
+                if let Some(pending) = migration::pending(&folder)? {
+                    return Ok(State::Pending(pending));
                 }
-            }
-            if layout.kind == Kind::Hidden { return Ok(State::Hidden(migration::latest(&folder)?)); }
-            Plan::preview(&folder).map(State::Plan)
-        }, window, cx);
+                let layout = ServiceLayout::resolve(&folder)?;
+                ensure!(
+                    layout.preferred("project")?.is_some(),
+                    "This folder does not own project service files; select the owning Project/Area"
+                );
+                if let Some(state) = state {
+                    let registry = layout.path("thread-ids.md")?;
+                    if registry.is_file() {
+                        ensure!(
+                            !okilum_core::file_editor::FileEditor::has_unsaved_draft(
+                                &registry,
+                                &state.join("manager-registry-drafts")
+                            )?,
+                            "Recover the unsaved Manager registry draft before migration"
+                        );
+                    }
+                }
+                if layout.kind == Kind::Hidden {
+                    return Ok(State::Hidden(migration::latest(&folder)?));
+                }
+                Plan::preview(&folder).map(State::Plan)
+            },
+            window,
+            cx,
+        );
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {

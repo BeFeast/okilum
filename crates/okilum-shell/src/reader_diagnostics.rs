@@ -1127,6 +1127,11 @@ impl Reader {
         reason: &str,
         cx: &mut Context<Self>,
     ) {
+        let reason = if self.read_only {
+            "This window is read-only."
+        } else {
+            reason
+        };
         self.trace_file_operation(operation, "blocked", path, Some(reason), cx);
         self.link_notice = Some(reason.to_owned().into());
         cx.notify();

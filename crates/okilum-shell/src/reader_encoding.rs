@@ -267,10 +267,12 @@ mod tests {
             assert!(r.pane.editing.is_none());
         });
         assert!(visual.debug_bounds("note-encoding-notice").is_some());
-        assert!(std::fs::read_dir(&root).unwrap().all(|entry| !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".okilum-save-")));
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".okilum-save-")
+        }));
     }
 }

@@ -952,7 +952,10 @@ impl Settings {
         self.reader
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .filter(|reader| !reader.read(cx).vault_root.as_os_str().is_empty())
+            .filter(|reader| {
+                let state = reader.read(cx);
+                !state.read_only && !state.vault_root.as_os_str().is_empty()
+            })
     }
     #[cfg(any(unix, windows))]
     fn refresh_template_folder(&mut self, cx: &mut Context<Self>) {
@@ -1398,7 +1401,9 @@ impl Settings {
             TokenState::Unread | TokenState::Reading => None,
         };
         let status = match saved {
-            Some(true) => "A token is saved in the system credential store. Okilum also uses it to show uploaded images.",
+            Some(true) => {
+                "A token is saved in the system credential store. Okilum also uses it to show uploaded images."
+            }
             Some(false) => "No token saved. Uploads and uploaded images need one.",
             None => "Checking the system credential store…",
         };

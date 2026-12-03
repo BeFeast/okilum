@@ -9,6 +9,10 @@ features:
   agents: true
 preferences:
   note_open_mode: read
+state_files:
+  - path: config/okilum/keymap.json
+    text: |
+      {"version":1,"bindings":[{"context":"ReadMode","key":"f9","action":"okilum::OpenDailyNote"}]}
 sidebar_state:
   left_mode: tree
   now_enabled: false
@@ -70,3 +74,20 @@ steps:
         repo/AGENTS.md: Run tests through the build pool only.
       not_contains:
         repo/AGENTS.md: READONLY_BREACH_MARKER
+  # Add daily-note preferences after the checkout has opened. An existing
+  # .obsidian folder would otherwise classify the fixture as a vault.
+  - id: configure-daily-notes
+    outside_create:
+      path: repo/.obsidian/daily-notes.json
+      source: '{"folder":"Daily"}'
+  - id: try-todays-note-shortcut
+    keys: [F9]
+    wait: 2
+    outside_files:
+      'repo/Daily/*.md': 0
+    text: Run tests through the build pool only
+  - id: restore-workspace-without-rules-window
+    restart: session
+    wait: 2
+    text: Workspace entry
+    text_absent: Run tests through the build pool only

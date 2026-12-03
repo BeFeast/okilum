@@ -132,10 +132,12 @@ pub(super) fn reader_more_menu(
                         reader_settings::show(Some(settings_reader.clone()), cx);
                     }),
             )
-            .menu(
-                "Project service storage…",
-                Box::new(reader_service_storage::OpenServiceStorage),
-            )
+            .when(mode_label.is_some(), |menu| {
+                menu.menu(
+                    "Project service storage…",
+                    Box::new(reader_service_storage::OpenServiceStorage),
+                )
+            })
             .map(|menu| {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let menu = menu.item(reader_settings::share_sync_menu_item(
