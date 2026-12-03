@@ -178,6 +178,14 @@ pub struct PresentedFeed {
     pub groups: Vec<PresentedGroup>,
 }
 
+impl PresentedFeed {
+    pub fn is_empty(&self) -> bool {
+        self.groups
+            .iter()
+            .all(|group| group.count == 0 && group.hidden_count == 0 && group.hidden.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentedGroup {
     pub id: &'static str,
@@ -1563,5 +1571,83 @@ mod tests {
         let invalid = snapshot_freshness("not-a-timestamp", at("2026-11-27T18:05:00Z"));
         assert_eq!(invalid.stamp, "—");
         assert!(invalid.warning.is_none());
+    }
+
+    #[test]
+    fn presented_feed_is_empty_only_when_all_groups_and_live_questions_are_empty() {
+        let empty_doc = serde_json::json!({
+            "version": 2,
+            "generated_at": "2026-11-27T18:05:00Z",
+            "warnings": [{"path": "notes/a.md", "message": "parse note"}],
+            "groups": [
+                {"id": "urgent", "items": []},
+                {"id": "answer", "items": []},
+                {"id": "hands", "items": []},
+                {"id": "available", "items": []},
+                {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+            ]
+        });
+        let empty_feed = ready(&empty_doc.to_string());
+        let problems = [LiveProblem {
+            source: "t3".into(),
+            detail: "offline".into(),
+        }];
+        let presented = build_feed(
+            &empty_feed,
+            &[],
+            &problems,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(presented.is_empty());
+        assert!(presented.warnings.is_some());
+        assert!(presented.banner.is_some());
+
+        let live = [LiveQuestion {
+            id: "q1".into(),
+            project: Some("alpha".into()),
+            title: "Approve release?".into(),
+            detail: "waiting".into(),
+        }];
+        let with_live = build_feed(&empty_feed, &live, &[], &BTreeMap::new(), &BTreeMap::new());
+        assert!(!with_live.is_empty());
+
+        let waiting_hidden_doc = document(vec![serde_json::json!({
+            "id": "waiting",
+            "items": [],
+            "hidden_count": 2,
+            "hidden_items": []
+        })]);
+        let waiting_hidden = build_feed(
+            &ready(&waiting_hidden_doc),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(!waiting_hidden.is_empty());
+
+        let one_item_doc = document(vec![serde_json::json!({
+            "id": "answer",
+            "items": [{
+                "id": "q-only",
+                "group": "answer",
+                "kind": "question",
+                "title": "Pick one",
+                "area": "lab",
+                "source_path": "state/lab/case.md",
+                "overdue": false,
+                "response": "answer",
+                "answer_target": {"kind": "case", "path": "state/lab/case.md"}
+            }]
+        })]);
+        let one_item_feed = ready(&one_item_doc);
+        assert!(
+            !build_feed(&one_item_feed, &[], &[], &BTreeMap::new(), &BTreeMap::new()).is_empty()
+        );
+
+        let answered = BTreeSet::from(["state/lab/case.md".to_owned()]);
+        let filtered = one_item_feed.without_answered_cases(&answered, &BTreeSet::new());
+        assert!(build_feed(&filtered, &[], &[], &BTreeMap::new(), &BTreeMap::new()).is_empty());
     }
 }

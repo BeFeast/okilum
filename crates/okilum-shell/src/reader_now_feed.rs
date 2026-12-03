@@ -305,8 +305,14 @@ impl Reader {
                 cx,
             ));
         }
-        for group in &presented.groups {
-            body = body.child(self.feed_group(group, window, cx));
+        if presented.is_empty() {
+            body = body
+                .child(self.feed_empty_state(stamp, cx))
+                .child(self.now_intention_form(window, cx));
+        } else {
+            for group in &presented.groups {
+                body = body.child(self.feed_group(group, window, cx));
+            }
         }
         v_flex()
             .id("now-sidebar")
@@ -337,6 +343,29 @@ impl Reader {
             error,
             cx,
         ))
+    }
+
+    fn feed_empty_state(&self, stamp: &str, cx: &Context<Self>) -> AnyElement {
+        let tokens = brand::palette(cx);
+        v_flex()
+            .id("now-feed-empty")
+            .debug_selector(|| "now-feed-empty".into())
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .pt_6()
+            .pb_3()
+            .items_center()
+            .gap_1()
+            .child(div().text_center().child("Nothing needs you now"))
+            .child(
+                div()
+                    .text_center()
+                    .text_size(px(10.))
+                    .text_color(tokens.text_muted)
+                    .child(format!("Snapshot {stamp}")),
+            )
+            .into_any_element()
     }
 
     fn feed_group(
