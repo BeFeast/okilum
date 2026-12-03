@@ -617,8 +617,8 @@ const DECORATION_SLOTS: [&str; 7] = [
 /// or line; thicknesses are pixels; angles are CSS degrees.
 fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextDecorations {
     use gpui_base::text::{
-        BlockquoteDecoration, Gradient, GradientBar, HorizontalRule, HrOrnament, LinkMarker,
-        OrnamentGlyph, TextDecorations,
+        BlockquoteDecoration, BlockquoteLeadMark, Gradient, GradientBar, HorizontalRule,
+        HrOrnament, LinkMarker, OrnamentGlyph, TextDecorations,
     };
     let Some(json) = json else {
         return TextDecorations::default();
@@ -670,6 +670,11 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
             border: color(v, "border"),
             top_bar: v.get("topBar").and_then(|b| bar(b, 0.6, 2.)),
             bottom_bar: v.get("bottomBar").and_then(|b| bar(b, 0.25, 2.)),
+            // #3483: optional short mark beside the first line of the first
+            // paragraph, e.g. Obsidianite's `!!` in accent.
+            lead_mark: v.get("leadMark").and_then(|m| {
+                BlockquoteLeadMark::new(m.get("text")?.as_str()?, color(m, "color")?)
+            }),
         }),
         link_marker: json.get("linkMarker").and_then(|v| {
             Some(LinkMarker {
@@ -1261,7 +1266,7 @@ pub fn logo(size_px: f32, cx: &App) -> Svg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
     use gpui_component::IconNamed;
     use gpui_component::ThemeMode;
 
@@ -2105,6 +2110,18 @@ mod tests {
                 ),
                 (true, true, true, true, true, true, true),
                 "Obsidianite fills all seven slots"
+            );
+            // #3483: blockquote lead mark is Obsidianite's `!!` in accent (3:1 non-text).
+            let lead = d
+                .blockquote
+                .unwrap()
+                .lead_mark
+                .expect("Obsidianite fills blockquote.leadMark");
+            assert_eq!(lead.text(), "!!");
+            assert_eq!(lead.color, p.accent, "blockquote lead mark in the accent");
+            assert!(
+                contrast(lead.color, p.canvas) >= 3.,
+                "blockquote lead mark on canvas"
             );
             // #3482: list markers are its accent and stay visible (3:1 non-text).
             let marker_color = d.list_marker.unwrap();

@@ -1,0 +1,380 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index a209eb37..a8c5421d 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -3128,12 +3128,34 @@ impl<M: InputModeKind> Element for TextElement<M> {
+         let content_width = prepaint.last_layout.content_width;
+ 
+         // Blockquote slot: one background per run of quoted lines, under
+-        // everything else on those rows.
++        // everything else on those rows, plus an optional lead mark beside
++        // the first line of each top-level quote's first paragraph (#3483).
+         if let Some(quote) = slots.blockquote.filter(|q| {
+             marker_source_matches
+-                && (q.background.is_some() || q.top_bar.is_some() || q.bottom_bar.is_some())
++                && (q.background.is_some()
++                    || q.top_bar.is_some()
++                    || q.bottom_bar.is_some()
++                    || q.lead_mark.is_some())
+         }) {
+             let mut blocks: Vec<Bounds<Pixels>> = Vec::new();
++            let mut lead_marks: Vec<Bounds<Pixels>> = Vec::new();
++            // If the viewport starts mid-quote, do not paint a lead mark on
++            // the first visible line.
++            let mut lead_mark_done = prepaint
++                .last_layout
++                .visible_buffer_lines
++                .first()
++                .copied()
++                .filter(|&first| first > 0)
++                .is_some_and(|first| {
++                    self.state
++                        .read(cx)
++                        .text
++                        .slice_line(first - 1)
++                        .to_string()
++                        .trim_start()
++                        .starts_with('>')
++                });
+             let mut offset_y = invisible_top_padding;
+             for (line_index, (line, &buffer_line)) in prepaint
+                 .last_layout
+@@ -3143,26 +3165,32 @@ impl<M: InputModeKind> Element for TextElement<M> {
+                 .enumerate()
+             {
+                 let height = line.size(&prepaint.last_layout.rows).height;
+-                let bar_x = prepaint
++                let first_row = prepaint
+                     .marker_rows
+                     .get(line_index)
+                     .and_then(|rows| rows.first())
+                     .and_then(|row| row.as_ref())
+-                    .and_then(|row| row.quote_bar_x())
+                     .filter(|_| !prepaint.block_lines.iter().any(|l| l.contains(&buffer_line)));
++                let bar_x = first_row.and_then(|row| row.quote_bar_x());
+                 if let Some(bar_x) = bar_x {
+-                    let x = origin.x
++                    let row_left = origin.x
+                         + prepaint.last_layout.line_number_width
+                         + scroll_offset
+-                        + line.row_paint(0, text_align, Some(content_width)).0
+-                        + bar_x;
++                        + line.row_paint(0, text_align, Some(content_width)).0;
++                    let x = row_left + bar_x;
+                     let right = origin.x
+                         + prepaint.last_layout.line_number_width
+                         + scroll_offset
+                         + content_width;
+                     let top = origin.y + offset_y;
++                    let contiguous = blocks
++                        .last()
++                        .is_some_and(|block| (block.bottom() - top).abs() < px(0.5));
++                    if !contiguous {
++                        lead_mark_done = false;
++                    }
+                     match blocks.last_mut() {
+-                        Some(block) if (block.bottom() - top).abs() < px(0.5) => {
++                        Some(block) if contiguous => {
+                             *block = Bounds::from_corners(
+                                 block.origin,
+                                 point(block.right().max(right), top + height),
+@@ -3173,6 +3201,35 @@ impl<M: InputModeKind> Element for TextElement<M> {
+                             point(right.max(x), top + height),
+                         )),
+                     }
++                    if !lead_mark_done && quote.lead_mark.is_some() {
++                        if let Some((bar_right, marker_end)) =
++                            first_row.and_then(|row| row.top_level_quote_padding())
++                        {
++                            let has_text = self
++                                .state
++                                .read(cx)
++                                .text
++                                .slice_line(buffer_line)
++                                .to_string()
++                                .trim_start()
++                                .strip_prefix('>')
++                                .is_some_and(|rest| !rest.trim().is_empty());
++                            if has_text {
++                                let mark_x = row_left + bar_right;
++                                let mark_w = (marker_end - bar_right + px(6.)).max(px(12.));
++                                lead_marks.push(Bounds::new(
++                                    point(mark_x, top),
++                                    size(mark_w, line_height),
++                                ));
++                                lead_mark_done = true;
++                            }
++                        } else {
++                            // Nested quote (`depth > 1`) gets no lead mark.
++                            lead_mark_done = true;
++                        }
++                    }
++                } else {
++                    lead_mark_done = false;
+                 }
+                 offset_y += height;
+                 if Some(buffer_line) == prepaint.current_row {
+@@ -3182,6 +3239,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             for block in blocks {
+                 quote.paint(block, window);
+             }
++            if let Some(mark) = quote.lead_mark {
++                let text_style = window.text_style();
++                for mark_bounds in lead_marks {
++                    mark.paint(mark_bounds, &text_style, window, cx);
++                }
++            }
+         }
+         let heading_rule = slots
+             .heading_rule
+diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
+index 4df1cc69..8f9a357e 100644
+--- a/crates/base/src/input/base/marker_paint.rs
++++ b/crates/base/src/input/base/marker_paint.rs
+@@ -565,6 +565,25 @@ impl RowPaint {
+             .map(|shape| shape.x + shape.width / 2.)
+             .reduce(|a, b| a.min(b))
+     }
++
++    /// If this row belongs to a top-level quote (depth 1 only, not nested),
++    /// returns `(bar_right_x, marker_end_x)`: the x right after the 2 px quote
++    /// bar and the right edge of the concealed `>` marker (#3483).
++    pub(super) fn top_level_quote_padding(&self) -> Option<(Pixels, Pixels)> {
++        let mut max_depth = 0usize;
++        let mut first_quote: Option<(Pixels, Pixels)> = None;
++        for shape in &self.shapes {
++            if let MarkerKind::Quote { depth } = shape.kind {
++                max_depth = max_depth.max(depth);
++                if depth == 1 && first_quote.is_none() {
++                    let bar_x = shape.x + shape.width / 2.;
++                    let bar_right = bar_x + px(2.).min(shape.width);
++                    first_quote = Some((bar_right, shape.x + shape.width));
++                }
++            }
++        }
++        (max_depth == 1).then_some(first_quote).flatten()
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index ea893ff2..c2ac4256 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -218,14 +218,104 @@ impl HrOrnament {
+     }
+ }
+ 
+-/// Blockquote: an angled background, a left border colour, and short
+-/// gradient bars along the top and bottom edges.
++/// A short bold italic mark painted in a top-level blockquote's left padding
++/// beside the first line of its first paragraph (Obsidianite's
++/// `blockquote p:first-of-type::before` `!!`). Painted out of flow, never
++/// inserted into the text, so selection, copy and find never see it.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct BlockquoteLeadMark {
++    text: [u8; 16],
++    len: u8,
++    pub color: Hsla,
++}
++
++impl BlockquoteLeadMark {
++    /// Creates a lead mark from a short non-empty string (at most 16 UTF-8
++    /// bytes after trimming).
++    pub fn new(text: &str, color: Hsla) -> Option<Self> {
++        let trimmed = text.trim();
++        if trimmed.is_empty() || trimmed.len() > 16 {
++            return None;
++        }
++        let mut buf = [0u8; 16];
++        buf[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
++        Some(Self {
++            text: buf,
++            len: trimmed.len() as u8,
++            color,
++        })
++    }
++
++    pub fn text(&self) -> &str {
++        std::str::from_utf8(&self.text[..usize::from(self.len)]).unwrap_or("")
++    }
++
++    /// Paints the mark in bold italic inside the left-padding box `bounds`,
++    /// right-aligned with a small gap before the paragraph text. If the box is
++    /// narrower than the mark, shrinks the font size to fit without overlapping
++    /// the text.
++    pub fn paint(
++        &self,
++        bounds: Bounds<Pixels>,
++        text_style: &gpui::TextStyle,
++        window: &mut Window,
++        cx: &mut gpui::App,
++    ) {
++        let text = self.text();
++        if text.is_empty() || bounds.size.width <= px(0.) {
++            return;
++        }
++        let mut font = text_style.font();
++        font.weight = gpui::FontWeight::BOLD;
++        font.style = gpui::FontStyle::Italic;
++        let base_font_size = text_style.font_size.to_pixels(window.rem_size());
++        let line_height = text_style.line_height_in_pixels(window.rem_size());
++        let shape = |size: Pixels, window: &mut Window| {
++            let run = gpui::TextRun {
++                len: text.len(),
++                font: font.clone(),
++                color: self.color,
++                background_color: None,
++                underline: None,
++                strikethrough: None,
++            };
++            window.text_system().shape_line(
++                gpui::SharedString::from(text.to_owned()),
++                size,
++                &[run],
++                None,
++            )
++        };
++        let gap = px(3.);
++        let avail = (bounds.size.width - gap).max(px(1.));
++        let mut shaped = shape(base_font_size, window);
++        if shaped.width > avail && shaped.width > px(0.) {
++            let scaled =
++                (base_font_size * (f32::from(avail) / f32::from(shaped.width))).max(px(9.));
++            shaped = shape(scaled, window);
++        }
++        let x = (bounds.right() - shaped.width - gap).max(bounds.left());
++        let _ = shaped.paint(
++            point(x, bounds.top()),
++            line_height,
++            gpui::TextAlign::Left,
++            None,
++            window,
++            cx,
++        );
++    }
++}
++
++/// Blockquote: an angled background, a left border colour, short gradient bars
++/// along the top and bottom edges, and an optional lead mark beside the first
++/// line of the first paragraph.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct BlockquoteDecoration {
+     pub background: Option<Gradient>,
+     pub border: Option<Hsla>,
+     pub top_bar: Option<GradientBar>,
+     pub bottom_bar: Option<GradientBar>,
++    pub lead_mark: Option<BlockquoteLeadMark>,
+ }
+ 
+ impl BlockquoteDecoration {
+diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index 6a3cc17a..9adbeb87 100644
+--- a/crates/base/src/text/document.rs
++++ b/crates/base/src/text/document.rs
+@@ -31,6 +31,8 @@ pub(crate) struct ParsedDocument {
+ pub(crate) struct NodeRenderOptions {
+     pub(crate) ix: usize,
+     pub(crate) in_list: bool,
++    pub(crate) in_blockquote: bool,
++    pub(crate) quote_lead_mark: Option<super::BlockquoteLeadMark>,
+     pub(crate) todo: bool,
+     pub(crate) ordered: bool,
+     /// Number of the first item of the ordered list being rendered.
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index edb15690..b360a84a 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3119,6 +3119,24 @@ impl BlockNode {
+             BlockNode::Paragraph(paragraph) => div()
+                 .id(("p", ix))
+                 .pb(mb)
++                // #3483: optional blockquote lead mark painted in the quote's
++                // left padding beside the first line of its first paragraph.
++                .when_some(options.quote_lead_mark, |d, mark| {
++                    d.relative().child(
++                        gpui::canvas(
++                            |_, _, _| (),
++                            move |bounds, _, window, cx| {
++                                let style = window.text_style();
++                                mark.paint(bounds, &style, window, cx);
++                            },
++                        )
++                        .absolute()
++                        .left(-rems(1.))
++                        .top_0()
++                        .w(rems(1.))
++                        .h_full(),
++                    )
++                })
+                 // A right-to-left paragraph aligns right, as in the editor
+                 // (S6c); list items wait for a bullet-side decision (#1053).
+                 .when(!options.in_list && rtl(&paragraph.text()), |d| d.text_right())
+@@ -3208,10 +3226,31 @@ impl BlockNode {
+                                 })
+                         })
+                         .children({
++                            let lead_mark = (!options.in_blockquote)
++                                .then(|| decoration.and_then(|d| d.lead_mark))
++                                .flatten();
++                            let first_paragraph_ix = lead_mark.and_then(|_| {
++                                children
++                                    .iter()
++                                    .position(|c| matches!(c, BlockNode::Paragraph(_)))
++                            });
+                             let children_len = children.len();
+                             children.into_iter().enumerate().map(move |(index, c)| {
+                                 let is_last = index == children_len - 1;
+-                                c.render_block(options.is_last(is_last), node_cx, window, cx)
++                                c.render_block(
++                                    NodeRenderOptions {
++                                        in_blockquote: true,
++                                        quote_lead_mark: if Some(index) == first_paragraph_ix {
++                                            lead_mark
++                                        } else {
++                                            None
++                                        },
++                                        ..options.is_last(is_last)
++                                    },
++                                    node_cx,
++                                    window,
++                                    cx,
++                                )
+                             })
+                         }),
+                 )
+@@ -3803,6 +3842,34 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn blockquote_lead_mark_never_appears_in_copied_text() {
++        // #3483: the lead mark is painted, not inserted into the text, so
++        // plain and source copies of a blockquote never contain `!!`.
++        let mark = crate::text::BlockquoteLeadMark::new("!!", gpui::rgb(0x0fb6d6).into())
++            .expect("valid lead mark");
++        assert_eq!(mark.text(), "!!");
++        let quote = BlockNode::Blockquote {
++            span: None,
++            children: vec![
++                BlockNode::Paragraph(selected_paragraph("first paragraph")),
++                BlockNode::Paragraph(selected_paragraph("second paragraph")),
++            ],
++        };
++        assert_eq!(quote.text(), "first paragraphsecond paragraph");
++        assert!(!quote.text().contains("!!"));
++        assert_eq!(
++            quote.selected_text(SelectionFormat::Plain),
++            "first paragraph\n\nsecond paragraph"
++        );
++        assert!(!quote.selected_text(SelectionFormat::Plain).contains("!!"));
++        assert_eq!(
++            quote.selected_text(SelectionFormat::Source),
++            "> first paragraph\n>\n> second paragraph\n"
++        );
++        assert!(!quote.selected_text(SelectionFormat::Source).contains("!!"));
++    }
++
+     #[test]
+     fn table_selected_source_pipes_cells_with_alignment_row() {
+         let cell = |text: &str| TableCell {

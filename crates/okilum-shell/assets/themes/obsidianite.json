@@ -185,6 +185,10 @@
           "to": "#fbfafd00",
           "length": 0.25,
           "thickness": 2
+        },
+        "leadMark": {
+          "text": "!!",
+          "color": "#087a91"
         }
       },
       "linkMarker": {
@@ -241,6 +245,10 @@
           "to": "#15131c",
           "length": 0.25,
           "thickness": 2
+        },
+        "leadMark": {
+          "text": "!!",
+          "color": "#0fb6d6"
         }
       },
       "linkMarker": {

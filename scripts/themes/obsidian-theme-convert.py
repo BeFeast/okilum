@@ -1494,6 +1494,20 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                             deco.setdefault("blockquote", {})["border"] = to_hex(opaque(color))
                             used.add((idx, "border-left"))
                             used.add((idx, "border-left-color"))
+                    # Blockquote lead mark (#3483): `blockquote p:first-of-type::before`
+                    # short text mark painted in the quote's left padding.
+                    if (re.search(r"blockquote[\s>]+p:first-(?:of-type|child)::?(?:before)\s*$", selector)
+                            and "content" in props and "color" in props):
+                        mark_text = css_content(props["content"]).strip()
+                        if mark_text and len(mark_text.encode("utf-8")) <= 16:
+                            deco.setdefault("blockquote", {})["leadMark"] = {
+                                "text": mark_text,
+                                "color": to_hex(opaque(resolver.color(props["color"]))),
+                            }
+                            for p in ("content", "color", "font-style", "font-weight",
+                                      "margin-right", "margin-left", "padding-right", "padding-left",
+                                      "position", "left", "top"):
+                                used.add((idx, p))
                 except Unresolved as err:
                     notes.append(f"blockquote (L{rule.line}): {err}")
             # Link marker: a solid gradient band under internal/external links.
@@ -1717,6 +1731,19 @@ def convert(css: str, *, theme_id: str, name: str, credit: str = "",
             report.adjustments.append((mode, "listMarker.color", marker["color"], fixed,
                                        "list marker on canvas below 3:1"))
             marker["color"] = fixed
+
+    # Blockquote lead marks are graphics: 3:1 against the canvas (#3483).
+    for mode in MODES:
+        lead = deco_by_mode.get(mode, {}).get("blockquote", {}).get("leadMark")
+        if not lead:
+            continue
+        canvas = quantize(modes[mode]["canvas"])
+        c = parse_color(lead["color"])
+        if contrast(c, canvas) < 3.01:
+            fixed = to_hex(_nudge(c, [canvas], 3.0))
+            report.adjustments.append((mode, "blockquote.leadMark.color", lead["color"], fixed,
+                                       "blockquote lead mark on canvas below 3:1"))
+            lead["color"] = fixed
 
     # Everything not carried over.
     mapped_vars = set()

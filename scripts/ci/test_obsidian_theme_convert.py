@@ -70,6 +70,12 @@ h1, h2 { font-family: 'Rubik'; font-weight: 600; }
   width: 60%;
   background: linear-gradient(90deg, rgba(13, 185, 215, 0.5), #13111a);
 }
+.markdown-preview-view blockquote p:first-of-type::before {
+  content: '!!';
+  color: var(--text-accent);
+  font-style: italic;
+  font-weight: 700;
+}
 .internal-link { background-image: linear-gradient(to bottom, rgba(14, 210, 247, .55) 0%, rgba(14, 210, 247, .55) 100%); background-size: 5px 5px; }
 strong {
   -webkit-background-clip: text;
@@ -223,6 +229,11 @@ class Conversion(unittest.TestCase):
         self.assertEqual(deco["boldGradient"], {"angle": 62.0, "from": "#87c2fd", "to": "#dcb9fc"})
         self.assertEqual(deco["blockquote"]["angle"], 135.0)
         self.assertEqual(deco["blockquote"]["bars"]["top"]["width"], 0.6)
+        # #3483: Obsidianite's `!!` blockquote lead mark; derived light keeps 3:1.
+        self.assertEqual(deco["blockquote"]["leadMark"], {"text": "!!", "color": "#0fb6d6"})
+        light_lead = light["decorations"]["blockquote"]["leadMark"]
+        self.assertEqual(light_lead["text"], "!!")
+        self.assertGreaterEqual(ratio(light_lead["color"], light["canvas"]), 3.0)
         self.assertEqual(deco["linkMarker"], {"internal": "#0ed2f78c", "heightPx": 5.0})
         self.assertEqual(dark["syntax"], {"keyword": "#66d9ef", "string": "#50fa7b"})
         # #3151: Obsidianite's purple `em`; the derived light italic stays readable.
