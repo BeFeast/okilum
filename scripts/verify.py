@@ -437,7 +437,7 @@ def copy_vault_fixture(vault, fixture):
     shutil.copytree(source, vault, dirs_exist_ok=True)
 
 
-def apply_mtimes(vault, specs, result):
+def apply_mtimes(vault, specs, result, result_key="vault_mtimes"):
     """`mtime: {vault-relative path: days_ago}`: set file mtimes after the vault is built."""
     now = time.time()
     applied = {}
@@ -456,7 +456,7 @@ def apply_mtimes(vault, specs, result):
                          'jerusalem_day': day}
         print(f'verify: mtime {name} = {days} days ago (observed {applied[name]["age_days_observed"]})', flush=True)
     if applied:
-        result['vault_mtimes'] = applied
+        result[result_key] = applied
 
 
 def rebase_jsonl_dates(vault, specs):
@@ -781,6 +781,7 @@ def run(args, scenario, output, result):
                 target.write_bytes(base64.b64decode(spec['base64']))
             else:
                 target.write_text(spec['text'], encoding='utf-8')
+        apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
         require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer'},
                 f'Unknown rig keys: {rig_options}')
@@ -806,6 +807,12 @@ def run(args, scenario, output, result):
                         return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
+                    if not restore and scenario.get('open_state'):
+                        relative = Path(scenario['open_state'])
+                        require(not relative.is_absolute() and '..' not in relative.parts,
+                                'Startup file must stay inside state')
+                        argv.append(str(state / relative))
+                        return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
                     if not restore and not scenario.get('start_screen'):
                         argv.extend(['--vault', str(vault)])
                     if note is not None and not scenario.get('start_screen'):
@@ -986,15 +993,16 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        if 'vault_files' in step:
-                            check['vault_files'] = {}
-                            for pattern, count in step['vault_files'].items():
-                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
-                                        f'File pattern must stay inside the vault: {pattern}')
-                                matches = sorted(str(p.relative_to(vault)) for p in vault.glob(pattern)
-                                                 if p.is_file())
-                                check['vault_files'][pattern] = matches
-                                require(len(matches) == count, check)
+                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                            if key in step:
+                                check[key] = {}
+                                for pattern, count in step[key].items():
+                                    require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                            f'File pattern must stay inside the fixture: {pattern}')
+                                    matches = sorted(str(p.relative_to(directory)) for p in directory.glob(pattern)
+                                                     if p.is_file())
+                                    check[key][pattern] = matches
+                                    require(len(matches) == count, check)
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
                         if 'trash_text' in step:

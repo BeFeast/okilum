@@ -24,21 +24,25 @@ pub(crate) fn pending(file: &Path, cx: &App) -> bool {
 
 #[derive(Debug)]
 pub(super) struct Target {
-    session: PathBuf,
+    pub(super) session: PathBuf,
     pub(super) file: PathBuf,
-    meta: Meta,
+    pub(super) meta: Meta,
 }
 
 impl Target {
     pub(super) fn verify(session: &Path, file: &Path) -> anyhow::Result<Self> {
+        Self::verify_in(session, file, DIRECTORY)
+    }
+
+    pub(super) fn verify_in(session: &Path, file: &Path, directory: &str) -> anyhow::Result<Self> {
         let canonical_session = session.canonicalize()?;
-        let parent = drafts_directory(&canonical_session);
+        let parent = canonical_session.join(directory);
         let folder = file.parent().context("Missing draft folder")?;
         let id = folder.file_name().context("Missing draft identifier")?;
         ensure!(
             file.file_name().is_some_and(|name| name == FILE)
                 && (folder.parent() == Some(parent.as_path())
-                    || folder.parent() == Some(drafts_directory(session).as_path()))
+                    || folder.parent() == Some(session.join(directory).as_path()))
                 && id.to_str().is_some_and(|id| {
                     uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
                 }),
@@ -131,7 +135,7 @@ impl Target {
     }
 }
 
-fn real_directory(path: &Path) -> std::io::Result<bool> {
+pub(super) fn real_directory(path: &Path) -> std::io::Result<bool> {
     Ok(fs::symlink_metadata(path)?.is_dir() && path.canonicalize()? == path)
 }
 

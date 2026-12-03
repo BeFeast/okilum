@@ -1655,6 +1655,7 @@ fn main() {
         }));
         #[cfg(target_os = "macos")]
         let opts = reader_update_restart::with_pending(opts);
+        reader_untitled::archive::install(&opts, cx);
         if !opts.restart_windows.is_empty() {
             reader_update_restart::restore(opts, cx).detach();
             return;

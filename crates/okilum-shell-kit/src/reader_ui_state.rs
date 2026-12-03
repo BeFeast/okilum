@@ -169,6 +169,8 @@ struct Saved {
     tree_auto_reveal: bool,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
+    #[serde(deserialize_with = "lenient_draft_archive_days")]
+    draft_archive_days: Option<u32>,
     /// How a note opens in a new window (#2817): "edit" opens notes in the
     /// editor; anything else, including the absent key of older state and
     /// unknown values from a newer build, keeps Read. A value of another
@@ -267,6 +269,7 @@ impl Default for Saved {
             tree_note_titles: false,
             tree_auto_reveal: false,
             recent_previews: true,
+            draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
             note_open_mode: String::new(),
             code_soft_wrap: false,
             open_in_editor: String::new(),
@@ -322,6 +325,7 @@ struct Store {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     recent_previews_changed: bool,
+    draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
     open_in_editor_changed: bool,
@@ -472,6 +476,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
         recent_previews_changed: false,
+        draft_archive_days_changed: false,
         note_open_mode_changed: false,
         code_soft_wrap_changed: false,
         open_in_editor_changed: false,
@@ -712,6 +717,7 @@ struct WriteJob {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     recent_previews_changed: bool,
+    draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
     open_in_editor_changed: bool,
@@ -823,6 +829,9 @@ impl WriteJob {
         }
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
+        }
+        if self.draft_archive_days_changed {
+            latest.draft_archive_days = self.saved.draft_archive_days;
         }
         if self.recent_previews_changed {
             latest.recent_previews = self.saved.recent_previews;
@@ -998,6 +1007,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
             && !state.recent_previews_changed
+            && !state.draft_archive_days_changed
             && !state.note_open_mode_changed
             && !state.vault_open_changed
             && !state.settings_section_changed
@@ -1047,6 +1057,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
         recent_previews_changed: state.recent_previews_changed,
+        draft_archive_days_changed: state.draft_archive_days_changed,
         note_open_mode_changed: state.note_open_mode_changed,
         code_soft_wrap_changed: state.code_soft_wrap_changed,
         open_in_editor_changed: state.open_in_editor_changed,
@@ -1298,6 +1309,40 @@ pub fn set_recent_previews(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.recent_previews = value;
     state.recent_previews_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub const DEFAULT_DRAFT_ARCHIVE_DAYS: u32 = 30;
+pub const MAX_DRAFT_ARCHIVE_DAYS: u32 = 365;
+
+fn lenient_draft_archive_days<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<u32>, D::Error> {
+    Ok(match serde_json::Value::deserialize(input)? {
+        serde_json::Value::Null => None,
+        value => value
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| (1..=MAX_DRAFT_ARCHIVE_DAYS).contains(value))
+            .or(Some(DEFAULT_DRAFT_ARCHIVE_DAYS)),
+    })
+}
+
+pub fn draft_archive_days(cx: &App) -> Option<u32> {
+    cx.try_global::<Store>()
+        .map_or(Some(DEFAULT_DRAFT_ARCHIVE_DAYS), |state| {
+            state.saved.draft_archive_days
+        })
+}
+
+pub fn set_draft_archive_days(value: Option<u32>, cx: &mut App) {
+    if !installed(cx) || draft_archive_days(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.draft_archive_days = value;
+    state.draft_archive_days_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2083,6 +2128,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
         state.recent_previews_changed = false;
+        state.draft_archive_days_changed = false;
         state.note_open_mode_changed = false;
         state.code_soft_wrap_changed = false;
         state.open_in_editor_changed = false;
@@ -3130,6 +3176,7 @@ mod tests {
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
                 recent_previews_changed: false,
+                draft_archive_days_changed: false,
                 note_open_mode_changed: false,
                 code_soft_wrap_changed: false,
                 open_in_editor_changed: false,
