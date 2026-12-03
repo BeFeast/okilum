@@ -87,6 +87,10 @@ em { color: #bb9af7 !important; font-family: OperatorMonoSSmLig-Book, Rubik !imp
 .cm-em.cm-formatting-em { font-size: 0.6rem; }
 .cm-formatting-list { color: var(--text-accent); }
 .cm-formatting.cm-formatting-header.cm-header { color: var(--text-accent); opacity: 0.45; }
+.cm-s-obsidian span.code-block-flair:not(:empty) {
+  color: var(--text-accent); font-weight: 600; text-transform: uppercase; font-size: 0.6rem;
+  background: rgba(16, 14, 23, 0.86); border-radius: 8px; padding: 0.1em 0.8em;
+}
 .theme-dark .cm-s-obsidian span.cm-keyword { color: #66d9ef; }
 .token.string { color: #50fa7b; }
 @keyframes bounce { from { transform: scale(1); } to { transform: scale(1.2); } }
@@ -247,6 +251,15 @@ class Conversion(unittest.TestCase):
         self.assertEqual(deco["formattingMark"], {"color": "#0fb6d673"})
         self.assertEqual(light["decorations"]["formattingMark"],
                          {"color": light["accent"] + "73"})
+        # #3486: the code language badge: accent capitals on a dark chip
+        # (composited over the canvas); the label stays readable on its chip.
+        self.assertEqual(deco["codeLanguage"]["color"], dark["accent"])
+        self.assertTrue(deco["codeLanguage"]["uppercase"])
+        self.assertGreaterEqual(ratio(deco["codeLanguage"]["color"],
+                                      deco["codeLanguage"]["background"]), 4.5)
+        light_badge = light["decorations"]["codeLanguage"]
+        self.assertTrue(light_badge["uppercase"])
+        self.assertGreaterEqual(ratio(light_badge["color"], light_badge["background"]), 4.5)
         light_bold = light["decorations"]["boldGradient"]
         for end in ("from", "to"):
             self.assertGreaterEqual(ratio(light_bold[end], light["canvas"]), 4.5)

@@ -1578,6 +1578,24 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     used.update(((idx, "color"), (idx, "opacity")))
                 except (Unresolved, ValueError) as err:
                     notes.append(f"formattingMark (L{rule.line}): {err}")
+            # Code block language badge (#3486): Live Preview's `.code-block-flair`
+            # or the Reader's `pre[class*='language-']::before` chip.
+            if ((_selector_has(selector, r"\.code-block-flair(?![\w-])")
+                 or _selector_has(selector, r"pre\[class\*=['\"]?language-['\"]?\]::?before\s*$"))
+                    and "color" in props and not re.search(r"::?selection|:hover", selector)):
+                try:
+                    badge = {"color": to_hex(opaque(resolver.color(props["color"])))}
+                    background = props.get("background-color") or props.get("background")
+                    chip = _color_in(background, resolver) if background else None
+                    if chip:
+                        badge["background"] = to_hex(opaque(chip))
+                    if resolver.substitute(props.get("text-transform", "")).strip() == "uppercase":
+                        badge["uppercase"] = True
+                    deco["codeLanguage"] = badge
+                    for p in ("color", "background", "background-color", "text-transform"):
+                        used.add((idx, p))
+                except Unresolved as err:
+                    notes.append(f"codeLanguage (L{rule.line}): {err}")
             # Syntax palette.
             if "color" in props:
                 for slot, classes in SYNTAX_CLASSES.items():
@@ -1759,6 +1777,21 @@ def convert(css: str, *, theme_id: str, name: str, credit: str = "",
             report.adjustments.append((mode, "blockquote.leadMark.color", lead["color"], fixed,
                                        "blockquote lead mark on canvas below 3:1"))
             lead["color"] = fixed
+
+    # The code language label is text: reading contrast on its chip, or on
+    # the code background without one (#3486).
+    for mode in MODES:
+        badge = deco_by_mode.get(mode, {}).get("codeLanguage")
+        if not badge:
+            continue
+        under = quantize(parse_color(badge["background"]) if "background" in badge
+                         else modes[mode]["codeBg"])
+        c = parse_color(badge["color"])
+        if contrast(c, under) < reading + 0.01:
+            fixed = to_hex(_nudge(c, [under], reading))
+            report.adjustments.append((mode, "codeLanguage.color", badge["color"], fixed,
+                                       f"code language label on its chip below {reading}:1"))
+            badge["color"] = fixed
 
     # Everything not carried over.
     mapped_vars = set()

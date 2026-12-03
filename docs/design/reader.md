@@ -448,7 +448,7 @@ Obsidian community themes are ported offline with
 file that already passes these gates, plus a report of every adjustment and
 every rule it could not carry over.
 
-**Decoration slots** (#3154). Besides colours, a theme may fill up to seven
+**Decoration slots** (#3154). Besides colours, a theme may fill up to nine
 decoration slots under `decorations.light` / `decorations.dark`. Each slot is
 drawn by one renderer path in the Reader (vendor patch 0155, `TextDecorations`
 on the TextView style) and the same values in Live Preview (the projection's
@@ -465,6 +465,7 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | `italic` | `color` | plain italic text in one colour (#3151, vendor patch 0161); bold italic, italic code and italic links keep theirs. An italic span is its own font run, so the colour adds no font-run split |
 | `listMarker` | `color` | list bullets and numbers in the Reader and the painted bullets in Live Preview (#3482, vendor patch 0173); task boxes keep theirs. The marker is its own text element or painted shape, so the colour adds no font-run split |
 | `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
+| `codeLanguage` | `color`, `background`, `uppercase` | the fenced code block's language label in the Reader and in unfocused Live Preview code blocks as a rounded chip (#3486, no vendor patch). The plain label stays as an invisible spacer, so its layout box, the copy button and the code never move; the chip (in capitals with `uppercase`) is painted over it from its right edge. The Live Preview language picker keeps its look |
 
 Gradients are GPUI's two-stop `linear_gradient` (angles in CSS degrees);
 colours interpolate in sRGB with alpha. The bold gradient needs no GPUI patch:

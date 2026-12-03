@@ -474,6 +474,21 @@ pub struct ReaderPalette {
     /// Theme decoration slots (#3154): heading rule, `hr`, blockquote, link
     /// marker, bold gradient. Empty for themes that fill none.
     pub decorations: gpui_base::text::TextDecorations,
+    /// The `codeLanguage` decoration slot (#3486): the fenced code block's
+    /// language label as a chip. `None` keeps the plain muted label.
+    pub code_language: Option<CodeLanguageBadge>,
+}
+
+/// A code block language label drawn as a chip (#3486), e.g. Obsidianite's
+/// uppercase accent badge on a dark background. Paint only: the label keeps
+/// the layout box of its plain text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodeLanguageBadge {
+    pub color: Hsla,
+    /// The rounded chip behind the label; `None` draws no chip.
+    pub background: Option<Hsla>,
+    /// Show the label in capitals.
+    pub uppercase: bool,
 }
 
 /// Status roles may fall back to the brand tokens; every other role must be
@@ -540,6 +555,9 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
                 .unwrap_or_else(|| panic!("theme {} {mode} lacks {key}", theme.key()));
             parse_color(value.as_str().expect("validated color string"))
         };
+        let decorations = layers
+            .iter()
+            .find_map(|layer| layer.get("decorations").and_then(|d| d.get(mode)));
         // Optional per-level heading tokens (#3153) fall back to `heading`.
         let heading_level = |level: usize| -> Hsla {
             layers
@@ -588,11 +606,8 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
                 find_mark_current: color("findMarkCurrent"),
                 find_mark_track: color("findMarkTrack"),
                 scrim: color("scrim"),
-                decorations: parse_decorations(
-                    layers
-                        .iter()
-                        .find_map(|layer| layer.get("decorations").and_then(|d| d.get(mode))),
-                ),
+                decorations: parse_decorations(decorations),
+                code_language: parse_code_language(decorations),
             },
         )
     })
@@ -601,7 +616,7 @@ fn resolve(theme: ThemeId) -> ThemeTokens {
 /// The slot names a theme's `decorations.<mode>` may fill (#3154); the
 /// theme test rejects any other.
 #[cfg(test)]
-const DECORATION_SLOTS: [&str; 8] = [
+const DECORATION_SLOTS: [&str; 9] = [
     "headingRule",
     "hr",
     "blockquote",
@@ -610,6 +625,7 @@ const DECORATION_SLOTS: [&str; 8] = [
     "italic",
     "listMarker",
     "formattingMark",
+    "codeLanguage",
 ];
 
 /// Theme decoration slots from a theme file's `decorations.<mode>` (#3154).
@@ -703,6 +719,22 @@ fn tokens(theme: ThemeId, dark: bool) -> (Palette, ReaderPalette) {
 /// Both variants of a theme, for previews that must not depend on the live mode.
 pub fn theme_palette(theme: ThemeId, dark: bool) -> Palette {
     tokens(theme, dark).0
+}
+
+/// The `codeLanguage` slot (#3486): `{color, background?, uppercase?}`.
+fn parse_code_language(json: Option<&serde_json::Value>) -> Option<CodeLanguageBadge> {
+    let slot = json?.get("codeLanguage")?;
+    let slot_color = |key: &str| {
+        slot.get(key)
+            .map(|c| parse_color(c.as_str().expect("validated decoration colour")))
+    };
+    Some(CodeLanguageBadge {
+        color: slot_color("color")?,
+        background: slot_color("background"),
+        uppercase: slot
+            .get("uppercase")
+            .is_some_and(|u| u.as_bool().expect("validated decoration flag")),
+    })
 }
 
 pub fn reader_palette_for_theme(theme: &Theme) -> ReaderPalette {
@@ -2087,6 +2119,7 @@ mod tests {
                     d.italic.is_some(),
                     d.list_marker.is_some(),
                     d.formatting_mark.is_some(),
+                    tokens(theme, dark).1.code_language.is_some(),
                 ]
                 .into_iter()
                 .filter(|filled| *filled)
@@ -2095,6 +2128,7 @@ mod tests {
                 if theme != obsidianite {
                     // No slot: the renderer draws exactly as before.
                     assert!(d.is_empty(), "{} fills no slot", theme.key());
+                    assert!(tokens(theme, dark).1.code_language.is_none());
                 }
             }
         }
@@ -2116,6 +2150,13 @@ mod tests {
                 "Obsidianite fills all eight slots"
             );
             assert_eq!(d.formatting_mark.unwrap(), p.accent.opacity(115. / 255.));
+            // #3486: the code language badge is accent capitals on a chip,
+            // readable text (4.5:1) on the chip.
+            let badge = r.code_language.expect("Obsidianite fills codeLanguage");
+            assert_eq!(badge.color, p.accent, "code language badge in the accent");
+            assert!(badge.uppercase, "code language badge in capitals");
+            let chip = badge.background.expect("code language chip");
+            assert!(contrast(badge.color, chip) >= 4.5, "badge text on its chip");
             // #3483: blockquote lead mark is Obsidianite's `!!` in accent (3:1 non-text).
             let lead = d
                 .blockquote

@@ -209,6 +209,11 @@
       },
       "formattingMark": {
         "color": "#087a9173"
+      },
+      "codeLanguage": {
+        "color": "#087a91",
+        "background": "#fbfafd",
+        "uppercase": true
       }
     },
     "dark": {
@@ -272,6 +277,11 @@
       },
       "formattingMark": {
         "color": "#0fb6d673"
+      },
+      "codeLanguage": {
+        "color": "#0fb6d6",
+        "background": "#100e17",
+        "uppercase": true
       }
     }
   }
