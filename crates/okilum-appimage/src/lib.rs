@@ -14,6 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -439,11 +440,17 @@ fn client() -> Result<reqwest::blocking::Client> {
         .timeout(Duration::from_secs(300))
         .build()?)
 }
+// Keep the runtime alive across requests. Dropping the last blocking client
+// can wait for system DNS even after the request itself timed out.
+static METADATA_CLIENT: LazyLock<Result<reqwest::blocking::Client>> = LazyLock::new(client);
+
 fn fetch_metadata(key: &str, path: &Path, limit: u64, deadline: Instant) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "The update check timed out");
     let fetch = || -> Result<()> {
-        let response = client()?
+        let response = METADATA_CLIENT
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("Could not create the update HTTP client: {error}"))?
             .get(format!("{ORIGIN}{key}"))
             .timeout(remaining)
             .send()?
@@ -599,6 +606,7 @@ fn verifier_output_before(
     // A file lets the verifier finish even when status exceeds a pipe buffer.
     let mut stdout = tempfile::tempfile_in(directory)?;
     let mut child = verifier
+        .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(Stdio::null())
         .spawn()

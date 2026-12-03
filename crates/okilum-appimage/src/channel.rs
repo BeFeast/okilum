@@ -74,39 +74,81 @@ pub fn save(path: &Path, channel: Channel) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(
+/// Discovery performs network reads. A caller can discard a late result before
+/// applying any preference changes.
+pub enum Resolution {
+    Existing(Channel),
+    FirstUse(Channel),
+    SwitchToBeta,
+}
+
+impl Resolution {
+    pub fn commit(self, path: &Path) -> Result<Channel> {
+        let channel = match self {
+            Self::Existing(channel) => return Ok(read(path)?.unwrap_or(channel)),
+            Self::FirstUse(channel) => channel,
+            Self::SwitchToBeta => {
+                if let Some(saved) = read(path)? {
+                    if saved == Channel::Beta || explicit(path) {
+                        return Ok(saved);
+                    }
+                    prepared_preference(path, Channel::Beta)?.persist(path)?;
+                    return Ok(Channel::Beta);
+                }
+                Channel::Beta
+            }
+        };
+        // Another process may save a choice while descriptors are in flight.
+        match prepared_preference(path, channel)?.persist_noclobber(path) {
+            Ok(_) => Ok(channel),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                read(path)?.context("Channel preference disappeared during discovery")
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub fn discover(
     path: &Path,
     current: u64,
     source: &str,
     gpgv: &Path,
     deadline: Instant,
-) -> Result<Channel> {
-    resolve_with(path, current, source, |key, channel| {
+) -> Result<Resolution> {
+    discover_with(path, current, source, |key, channel| {
         descriptor(key, channel, gpgv, deadline)
     })
 }
 
+#[cfg(test)]
 fn resolve_with(
     path: &Path,
     current: u64,
     source: &str,
-    mut fetch: impl FnMut(&str, &str) -> Result<Release>,
+    fetch: impl FnMut(&str, &str) -> Result<Release>,
 ) -> Result<Channel> {
+    discover_with(path, current, source, fetch)?.commit(path)
+}
+
+fn discover_with(
+    path: &Path,
+    current: u64,
+    source: &str,
+    mut fetch: impl FnMut(&str, &str) -> Result<Release>,
+) -> Result<Resolution> {
     let saved = read(path)?;
     match saved {
         // A Settings choice always wins; an automatic Beta never needs network.
-        Some(saved) if saved == Channel::Beta || explicit(path) => return Ok(saved),
-        // An automatic Stable (#2369 discovery, or a pre-#2369 default) is
-        // re-evaluated: a beta tester whose build was promoted got `stable`
-        // saved, and a beta downloaded later must not stay on Stable (#2455).
+        Some(saved) if saved == Channel::Beta || explicit(path) => {
+            return Ok(Resolution::Existing(saved));
+        }
+        // Re-evaluate an automatic Stable if a later beta was downloaded (#2455).
         Some(saved) => {
             return Ok(match beta_only(current, source, &mut fetch) {
-                Ok(true) if !explicit(path) => {
-                    prepared_preference(path, Channel::Beta)?.persist(path)?;
-                    Channel::Beta
-                }
-                _ => saved,
-            })
+                Ok(true) => Resolution::SwitchToBeta,
+                _ => Resolution::Existing(saved),
+            });
         }
         None => {}
     }
@@ -133,15 +175,7 @@ fn resolve_with(
         );
         Channel::Beta
     };
-    // An offline/failed discovery reaches no writes. Another process can save
-    // an explicit choice while descriptors are in flight: never overwrite it.
-    match prepared_preference(path, channel)?.persist_noclobber(path) {
-        Ok(_) => Ok(channel),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            read(path)?.context("Channel preference disappeared during discovery")
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(Resolution::FirstUse(channel))
 }
 
 /// Whether the running build is newer than signed Stable and its immutable

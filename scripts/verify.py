@@ -791,18 +791,31 @@ def run(args, scenario, output, result):
         t3 = None
         t3_opened_url = None
         update_proxy = None
+        dns_marker = None
         try:
-            if scenario.get('stall_appimage_update'):
-                update_proxy = socket.socket()
-                update_proxy.bind(('127.0.0.1', 0))
-                update_proxy.listen()
-                proxy_url = f'http://127.0.0.1:{update_proxy.getsockname()[1]}'
+            fault = scenario.get('stall_appimage_update')
+            if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.write_bytes(b'AppImage update target fixture')
                 image.chmod(0o700)
-                rig.env.update(APPIMAGE=str(image), https_proxy=proxy_url,
-                               HTTPS_PROXY=proxy_url, no_proxy='', NO_PROXY='')
+                rig.env['APPIMAGE'] = str(image)
+                if fault == 'dns':
+                    shim = root / 'stall-update-dns.so'
+                    command('cc', '-shared', '-fPIC', str(ROOT / 'scripts/appimage/stall-update-dns.c'),
+                            '-o', str(shim), '-ldl')
+                    dns_marker = root / 'dns-lookups'
+                    for name in ('https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'):
+                        rig.env.pop(name, None)
+                        rig.env.pop(name.upper(), None)
+                    rig.env.update(LD_PRELOAD=str(shim), OKILUM_VERIFY_DNS_MARKER=str(dns_marker))
+                else:
+                    update_proxy = socket.socket()
+                    update_proxy.bind(('127.0.0.1', 0))
+                    update_proxy.listen()
+                    proxy_url = f'http://127.0.0.1:{update_proxy.getsockname()[1]}'
+                    rig.env.update(https_proxy=proxy_url, HTTPS_PROXY=proxy_url,
+                                   no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
                 t3 = Fixture(scenario['t3_projects'], vault, state)
@@ -1078,6 +1091,10 @@ def run(args, scenario, output, result):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if dns_marker is not None:
+                lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
+                result['update_dns_attempts'] = lookups.count('lookup')
+                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= 2
             if update_proxy is not None:
                 update_proxy.setblocking(False)
                 # An unanswered connection must have reached the fixture.
