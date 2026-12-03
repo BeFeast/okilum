@@ -9,6 +9,8 @@ use okilum_core::now_feed::{
 use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
 use std::collections::BTreeMap;
 
+const FRESHNESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Default)]
 pub(super) struct Cache {
     root: PathBuf,
@@ -17,7 +19,8 @@ pub(super) struct Cache {
     phase: Phase,
     areas: BTreeMap<String, String>,
     role_names: BTreeMap<String, String>,
-    stamp: String,
+    freshness: Option<now_feed::SnapshotFreshness>,
+    freshness_timer: Option<gpui::Task<()>>,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
     pub(super) ideas: ideas::Panel,
@@ -42,7 +45,8 @@ impl Cache {
             self.phase = Phase::Idle;
             self.areas.clear();
             self.role_names.clear();
-            self.stamp.clear();
+            self.freshness = None;
+            self.freshness_timer = None;
             self.targets = Default::default();
             self.actions = Default::default();
             self.ideas = Default::default();
@@ -67,7 +71,6 @@ impl Cache {
         self.inflight = false;
         self.areas = loaded.areas;
         self.role_names = loaded.role_names;
-        self.stamp = loaded.stamp;
         self.targets = targets;
         self.ideas.loaded = ideas;
         if !matches!((&self.phase, &loaded.outcome),
@@ -75,11 +78,30 @@ impl Cache {
         {
             self.actions.accept_snapshot();
         }
+        self.freshness = match &loaded.outcome {
+            LoadOutcome::Ready(feed) => Some(now_feed::snapshot_freshness(
+                &feed.generated_at,
+                chrono::Local::now(),
+            )),
+            _ => None,
+        };
         self.phase = match loaded.outcome {
             LoadOutcome::Absent => Phase::Absent,
             LoadOutcome::Invalid(error) => Phase::Invalid(error),
             LoadOutcome::Ready(feed) => Phase::Ready(feed),
         };
+        true
+    }
+
+    fn refresh_freshness(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
+        let Phase::Ready(feed) = &self.phase else {
+            return false;
+        };
+        let next = Some(now_feed::snapshot_freshness(&feed.generated_at, now));
+        if self.freshness == next {
+            return false;
+        }
+        self.freshness = next;
         true
     }
 }
@@ -143,15 +165,50 @@ impl Reader {
         self.start_now_feed(true, cx);
     }
 
+    fn showing_now_feed(&self) -> bool {
+        !self.single_file
+            && !self.vault_root.as_os_str().is_empty()
+            && self.sidebar.now_enabled()
+            && self.sidebar.left_mode == reader_sidebar::LeftMode::Now
+    }
+
+    fn ensure_now_feed_freshness_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.showing_now_feed() || !self.now_feed_ready() {
+            self.now_feed.freshness_timer = None;
+            return;
+        }
+        if self.now_feed.freshness_timer.is_some() {
+            return;
+        }
+        self.now_feed.freshness_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(FRESHNESS_CHECK_INTERVAL)
+                    .await;
+                let keep_running = this.update(cx, |this, cx| {
+                    if !this.showing_now_feed() || !this.now_feed_ready() {
+                        this.now_feed.freshness_timer = None;
+                        return false;
+                    }
+                    if this.now_feed.refresh_freshness(chrono::Local::now()) {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn start_now_feed(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.single_file
-            || self.vault_root.as_os_str().is_empty()
-            || !self.sidebar.now_enabled()
-            || self.sidebar.left_mode != reader_sidebar::LeftMode::Now
-        {
+        if !self.showing_now_feed() {
+            self.now_feed.freshness_timer = None;
             return;
         }
         if !force && self.now_feed.covers(&self.vault_root) {
+            self.ensure_now_feed_freshness_timer(cx);
             return;
         }
         let generation = self.now_feed.begin(&self.vault_root);
@@ -179,6 +236,7 @@ impl Reader {
                     .now_feed
                     .accept(&root, generation, loaded, targets, ideas)
                 {
+                    this.ensure_now_feed_freshness_timer(cx);
                     cx.notify();
                 }
             });
@@ -215,12 +273,22 @@ impl Reader {
             &self.now_feed.areas,
             &self.now_feed.role_names,
         );
-        let stamp = if self.now_feed.stamp.is_empty() {
-            "—".to_owned()
-        } else {
-            self.now_feed.stamp.clone()
+        let (stamp, stale_warning) = match &self.now_feed.freshness {
+            Some(freshness) if !freshness.stamp.is_empty() => {
+                (freshness.stamp.as_str(), freshness.warning.as_ref())
+            }
+            Some(freshness) => ("—", freshness.warning.as_ref()),
+            None => ("—", None),
         };
         let mut body = v_flex().w_full().min_w_0().pb_2();
+        if let Some(banner) = stale_warning {
+            body = body.child(widgets::warning(
+                "now-feed-stale",
+                banner.summary.clone(),
+                banner.tooltip.clone(),
+                cx,
+            ));
+        }
         if let Some(banner) = &presented.warnings {
             body = body.child(widgets::warning(
                 "now-feed-warnings",

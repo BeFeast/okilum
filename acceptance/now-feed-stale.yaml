@@ -1,0 +1,71 @@
+# A stale Now feed snapshot (>6h old) shows its date in the header and a
+# warning row above the groups without hiding items (#3493). Rewriting the
+# snapshot with a current generated_at clears the warning.
+note: |
+  # Stale feed fixture
+
+  The editor shows this note. The sidebar feed checks snapshot freshness.
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+  now_collapsed: [changes, pins]
+generate:
+  - path: notes/ship-patch.md
+    kind: text
+    text: |
+      # Ship patch
+
+      A note the urgent row can open.
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-27T18:05:00Z",
+        "warnings": [],
+        "groups": [
+          {
+            "id": "urgent",
+            "items": [
+              {
+                "id": "u1",
+                "group": "urgent",
+                "kind": "task",
+                "title": "Ship patch",
+                "area": "lab",
+                "project": "alpha",
+                "source_path": "notes/ship-patch.md",
+                "due": null,
+                "next_check": null,
+                "overdue": true,
+                "waiting_on": null,
+                "decider": "owner",
+                "response": "act"
+              }
+            ]
+          },
+          {"id": "answer", "items": []},
+          {"id": "hands", "items": []},
+          {"id": "available", "items": []},
+          {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+        ]
+      }
+appearance: light
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Stale feed fixture
+steps:
+  - id: stale-warning-and-date
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text_order: ["27.11", "Feed snapshot is", "Ship patch"]
+  - id: fresh-snapshot-clears-warning
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"generated_at": "2026-11-27T18:05:00Z"'
+      after: '"generated_at": "{now}"'
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: Ship patch
+    text_absent: Feed snapshot is

@@ -3,7 +3,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -331,7 +331,7 @@ def write_fixtures(vault, specs):
             target.symlink_to(os.path.relpath(destination, target.parent))
             continue
         if kind == 'text':
-            target.write_text(spec['text'], encoding='utf-8')
+            target.write_text(expand_now(spec['text']), encoding='utf-8')
             continue
         if kind == 'pdf':
             command(sys.executable, str(ROOT / 'scripts/qa/make-pdf-fixture.py'),
@@ -473,13 +473,20 @@ def rebase_jsonl_dates(vault, specs):
         target.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
+def expand_now(text):
+    if '{now}' not in text:
+        return text
+    now = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+    return text.replace('{now}', now)
+
+
 def replace_vault_text(vault, spec):
     target = (vault / spec['path']).resolve()
     require(target.is_relative_to(vault), f'Path must stay inside the vault: {spec["path"]}')
     source = target.read_text()
     before = spec['before']
     require(before and source.count(before) == 1, f'Expected one match in {spec["path"]}: {before!r}')
-    target.write_text(source.replace(before, spec['after'], 1))
+    target.write_text(source.replace(before, expand_now(spec['after']), 1))
 
 
 def create_vault_text(vault, spec):
@@ -487,7 +494,7 @@ def create_vault_text(vault, spec):
     require(target.is_relative_to(vault), f'Path must stay inside the vault: {spec["path"]}')
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('x', encoding='utf-8') as stream:
-        stream.write(spec['source'])
+        stream.write(expand_now(spec['source']))
 
 
 def check_file_text(root, expected):
