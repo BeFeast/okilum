@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 243600,
+      "max_lines": 242800,
       "measured": {
-        "lines": 238623,
-        "commit": "split 8/8 okilum-shell-sync (#3240)",
-        "date": "2026-11-27",
-        "lowered_from": 253000,
-        "reason": "Extracted okilum-shell-sync (-11,725 lines from okilum-shell, #3240, epic #3241)."
+        "lines": 241749,
+        "commit": "reader tree model split (#3510)",
+        "date": "2026-12-03",
+        "lowered_from": 243600,
+        "reason": "Moved the folder tree model and breadcrumb ancestry into okilum-shell-kit (-2,152 lines from okilum-shell, #3510, epic #3241)."
       },
       "raised": [
         {
