@@ -787,12 +787,15 @@ def run(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        data = Path(rig.env['XDG_DATA_HOME'])
         proc = None
         t3 = None
         t3_opened_url = None
         update_proxy = None
         dns_marker = None
         try:
+            for spec in scenario.get('data_files', ()):
+                create_vault_text(data, spec)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1052,6 +1055,10 @@ def run(args, scenario, output, result):
                                     require(len(matches) == count, check)
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'data_text' in step:
+                            expected = {path: source.replace('{binary}', str(binary))
+                                        for path, source in step['data_text'].items()}
+                            check['data_text'] = check_file_text(data, expected)
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])

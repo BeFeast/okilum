@@ -98,10 +98,14 @@ extern "C" fn pressed(_: *mut c_void, event: EventRef, _: *mut c_void) -> i32 {
 
 gpui::actions!(okilum, [NewDraftWindow]);
 
-pub(super) fn install(sender: async_channel::Sender<Option<String>>, cx: &mut App) {
+pub(super) fn install(
+    sender: async_channel::Sender<Option<String>>,
+    session: Option<PathBuf>,
+    cx: &mut App,
+) {
     let _ = OPEN.set(sender);
-    cx.on_action(|_: &NewDraftWindow, cx| {
-        reader_startup::open_new_draft(Opts::default(), cx);
+    cx.on_action(move |_: &NewDraftWindow, cx| {
+        super::open(session.clone(), None, cx);
     });
     cx.set_dock_menu(vec![gpui::MenuItem::action("New draft", NewDraftWindow)]);
 }

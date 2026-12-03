@@ -49,13 +49,67 @@ impl Store for GSettings {
 
 pub(super) fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
     let binding = shortcut.map(Shortcut::gnome);
-    let command = shortcut
-        .map(|_| {
-            super::linux::executable()
-                .map(|path| format!("{} --new-draft", shell_words::quote(&path)))
-        })
-        .transpose()?;
+    let command = shortcut.map(|_| launch_command()).transpose()?;
     update(&mut GSettings, binding.as_deref().zip(command.as_deref()))
+}
+
+pub(super) fn refresh() -> anyhow::Result<()> {
+    refresh_command(&mut GSettings, launch_command)
+}
+
+fn launch_command() -> anyhow::Result<String> {
+    let path = super::linux::executable()?;
+    Ok(format!("{} --new-draft", shell_words::quote(&path)))
+}
+
+fn refresh_command(
+    store: &mut impl Store,
+    command: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<()> {
+    let schema = format!("{CUSTOM}:{OWN}");
+    if !paths(&store.read(MEDIA, LIST)?)?.contains(&OWN)
+        || store.read(&schema, "name")? != format!("'{NAME}'")
+    {
+        return Ok(());
+    }
+    let command = command()?;
+    if read_command(&store.read(&schema, "command")?).as_deref() != Some(command.as_str()) {
+        store.write(&schema, "command", &command_literal(&command))?;
+    }
+    Ok(())
+}
+
+fn command_literal(command: &str) -> String {
+    format!("\"{}\"", command.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+// gsettings prints a GVariant string with either quote and may escape Unicode
+// format characters. The desired command cannot contain ASCII controls.
+fn read_command(literal: &str) -> Option<String> {
+    let quote = literal
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '\'' | '"'))?;
+    let mut chars = literal.strip_prefix(quote)?.strip_suffix(quote)?.chars();
+    let mut command = String::new();
+    while let Some(ch) = chars.next() {
+        command.push(if ch == '\\' {
+            match chars.next()? {
+                ch @ ('\\' | '\'' | '"') => ch,
+                escape @ ('u' | 'U') => {
+                    let width = if escape == 'u' { 4 } else { 8 };
+                    let code = (0..width).try_fold(0_u32, |code, _| {
+                        Some((code << 4) | chars.next()?.to_digit(16)?)
+                    })?;
+                    char::from_u32(code)?
+                }
+                _ => return None,
+            }
+        } else {
+            ch
+        });
+    }
+    Some(command)
 }
 
 fn paths(value: &str) -> anyhow::Result<Vec<&str>> {
@@ -79,7 +133,7 @@ fn paths(value: &str) -> anyhow::Result<Vec<&str>> {
                     && path.ends_with('/')
                     && path
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b)),
+                        .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b)),
                 "Invalid GNOME custom shortcut path"
             );
             Ok(path)
@@ -124,7 +178,7 @@ fn update(store: &mut impl Store, desired: Option<(&str, &str)>) -> anyhow::Resu
             bail!("Another GNOME custom shortcut uses this combination");
         }
     }
-    let command = format!("{command:?}");
+    let command = command_literal(command);
     let binding = format!("'{binding}'");
     if ours && entries.contains(&OWN) {
         // Editing a registered shortcut only changes its own fields.
@@ -188,6 +242,46 @@ mod tests {
         fn reset(&mut self, schema: &str, key: &str) -> anyhow::Result<()> {
             self.0.remove(&(schema.into(), key.into()));
             Ok(())
+        }
+    }
+
+    #[test]
+    fn draft_shortcut_startup_refreshes_only_the_owned_command() {
+        let mut store = Memory::default();
+        store
+            .write(MEDIA, LIST, "['/custom/com.example/']")
+            .unwrap();
+        update(&mut store, Some(("<Control><Alt>n", "old --new-draft"))).unwrap();
+        let before = store.0.clone();
+        let command = "new\u{200b} --new-draft";
+        refresh_command(&mut store, || Ok(command.into())).unwrap();
+        let own = format!("{CUSTOM}:{OWN}");
+        assert_eq!(
+            store.read(&own, "command").unwrap(),
+            format!("\"{command}\"")
+        );
+        // gsettings get escapes this character even when set used literal UTF-8.
+        store
+            .write(&own, "command", r"'new\u200b --new-draft'")
+            .unwrap();
+        refresh_command(&mut store, || Ok(command.into())).unwrap();
+        assert_eq!(
+            store.read(&own, "command").unwrap(),
+            r"'new\u200b --new-draft'"
+        );
+        store.write(&own, "command", "\"old --new-draft\"").unwrap();
+        assert_eq!(store.0, before);
+    }
+
+    #[test]
+    fn draft_shortcut_rejects_malformed_gnome_lists() {
+        assert!(paths("@as []").unwrap().is_empty());
+        for invalid in [
+            "['/custom/bad']",
+            "[/custom/unquoted/]",
+            "['/custom/bad path/']",
+        ] {
+            assert!(paths(invalid).is_err(), "{invalid}");
         }
     }
 

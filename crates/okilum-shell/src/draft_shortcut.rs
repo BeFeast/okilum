@@ -175,7 +175,7 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         let (send, receive) = async_channel::unbounded();
-        macos::install(send, cx);
+        macos::install(send, session.clone(), cx);
         let session = session.clone();
         cx.spawn(async move |cx| {
             while let Ok(token) = receive.recv().await {
@@ -347,9 +347,13 @@ async fn apply_linux(
 ) -> anyhow::Result<Option<std::sync::Arc<linux::Portal>>> {
     let key = Shortcut::parse(&next.combination)?;
     let backend = if next.enabled {
-        // The OS retains these desktop bindings across application launches.
-        if !user_change && matches!(previous.backend, Some(Kind::Gnome | Kind::Kde)) {
-            return Ok(None);
+        if !user_change {
+            // The desktop retains the binding. Update only its launch target.
+            match previous.backend {
+                Some(Kind::Gnome) => return gnome::refresh().map(|()| None),
+                Some(Kind::Kde) => return kde::refresh().map(|()| None),
+                _ => {}
+            }
         }
         Some(linux::Backend::select(previous.backend).await?)
     } else {
@@ -490,4 +494,19 @@ impl Render for Panel {
 pub(crate) fn panel(window: &mut Window, cx: &mut App) -> Option<Entity<Panel>> {
     cx.has_global::<State>()
         .then(|| cx.new(|cx| Panel::new(window, cx)))
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn draft_shortcut_parses_aliases_and_requires_a_unique_modifier() {
+        let shortcut = Shortcut::parse("option + Control + n").unwrap();
+        assert_eq!(shortcut.label(), "Ctrl+Alt+N");
+        for invalid in ["n", "Shift+n", "Ctrl+Control+n", "Ctrl+é", "Ctrl+F12"] {
+            assert!(Shortcut::parse(invalid).is_err(), "{invalid}");
+        }
+    }
 }

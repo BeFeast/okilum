@@ -1,17 +1,22 @@
 use super::*;
-use anyhow::{bail, Context as _};
+use anyhow::{Context as _, bail};
+use ashpd::desktop::Session;
 use ashpd::desktop::global_shortcuts::{
     BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, NewShortcut,
 };
-use ashpd::desktop::Session;
-use futures_util::{pin_mut, FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, pin_mut};
 use std::sync::Arc;
 
 const ID: &str = "new-draft";
 
 pub(super) fn executable() -> anyhow::Result<String> {
     let path = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
+        .map(|image| {
+            appimage_executable(
+                image.into(),
+                std::env::var_os("HOME").as_deref().map(Path::new),
+            )
+        })
         .map_or_else(std::env::current_exe, Ok)?;
     let path = path
         .to_str()
@@ -21,6 +26,12 @@ pub(super) fn executable() -> anyhow::Result<String> {
         "Okilum executable path contains controls"
     );
     Ok(path.into())
+}
+
+fn appimage_executable(image: PathBuf, home: Option<&Path>) -> PathBuf {
+    home.and_then(|home| okilum_appimage::desktop::launcher(home).ok())
+        .filter(|launcher| launcher.is_file())
+        .unwrap_or(image)
 }
 
 pub(super) enum Backend {
@@ -183,5 +194,22 @@ impl Portal {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn draft_shortcut_prefers_installed_appimage_launcher() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Downloads/Okilum.AppImage");
+        let launcher = okilum_appimage::desktop::launcher(home.path()).unwrap();
+        assert_eq!(appimage_executable(image.clone(), Some(home.path())), image);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        assert_eq!(appimage_executable(image, Some(home.path())), launcher);
     }
 }
