@@ -96,10 +96,10 @@ impl Reader {
                     .min_w_0()
                     .text_size(px(11.))
                     .truncate()
-                    .child("Enable Agents?")
+                    .child("Enable Projects?")
                     .tooltip(|window, cx| {
                         gpui_component::tooltip::Tooltip::new(
-                            "This looks like a project. Enable Projects and Manager?",
+                            "Show Projects in the title bar. Connect to T3 when you first use it.",
                         )
                         .build(window, cx)
                     }),

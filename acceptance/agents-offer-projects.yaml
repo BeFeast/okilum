@@ -1,0 +1,31 @@
+# A checkout with Agents off offers Projects. Enable exposes the Projects
+# picker and leaves the current Markdown note open.
+appearance: light
+rig:
+  persistent_pointer: true
+features: {agents: false}
+note: |
+  # Orchard notebook
+
+  These notes stay open while enabling Projects.
+generate:
+  - path: .git
+    kind: text
+    text: "gitdir: unused-worktree-marker"
+ready_text: Orchard notebook
+region: [300, 90, 800, 540]
+steps:
+  - id: projects-offer
+    wait: 2
+    region: [0, 700, 300, 68]
+    text: Enable Projects
+  - id: enable-projects
+    click_word: Enable
+    click_region: [125, 700, 150, 68]
+    region: [0, 700, 300, 68]
+    text_absent: Not now
+  - id: projects-entry
+    region: [0, 0, 600, 65]
+    text: Projects
+  - id: note-still-open
+    text: Orchard notebook
