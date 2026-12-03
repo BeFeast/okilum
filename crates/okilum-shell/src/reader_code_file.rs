@@ -197,6 +197,9 @@ impl Reader {
 
     /// Code files open in the editor only within the size cap.
     pub(crate) fn code_file_editable(&self, cx: &App) -> bool {
+        if self.read_only {
+            return false;
+        }
         self.pane
             .file_preview
             .as_ref()

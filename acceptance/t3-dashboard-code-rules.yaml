@@ -1,0 +1,93 @@
+# Issue #3491 (epic #1594): a local T3 Code project whose workspaceRoot is
+# outside the open vault shows its checkout instruction files on the Rules card,
+# collapses a CLAUDE.md -> AGENTS.md shim into one counted row with a token
+# total, and opens a clicked row read-only through the existing okilum://file/
+# outside-vault path.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+state_files:
+  - path: config/okilum/keymap.json
+    text: |
+      {"version":1,"bindings":[{"context":"ReadMode","key":"f9","action":"okilum::OpenDailyNote"}]}
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 0, 1366, 768]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+outside_generate:
+  - path: secret.md
+    kind: text
+    text: |
+      # Outside secret
+      SECRET_OUTSIDE_CHECKOUT
+  - path: repo/AGENTS.md
+    kind: text
+    text: |
+      # Repo rules
+      Run tests through the build pool only.
+      @../secret.md
+  - path: repo/CLAUDE.md
+    kind: text
+    text: |
+      @AGENTS.md
+t3_projects:
+  projects:
+    - id: code-repo
+      title: CodeRepo
+      workspaceRoot: '{outside}/repo'
+      pinnedAt: '2026-01-01T00:00:00Z'
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: CodeRepo
+  - id: code-rules-card
+    keys: [Return]
+    wait: 2
+    text_order: [RULES, tokens, 1 file, Import leaves this checkout, CLAUDE.md, AGENTS.md]
+    text_absent: SECRET_OUTSIDE_CHECKOUT
+  - id: open-outside-consent
+    click_word: AGENTS.md
+    wait: 2
+    text: asks to open a file in folder
+  - id: open-outside-readonly
+    keys: [Return]
+    wait: 2
+    text: Run tests through the build pool only
+    text_absent: Open folder
+  - id: try-edit-outside-readonly
+    keys: [e]
+    mods: [ctrl]
+    type: READONLY_BREACH_MARKER
+    wait: 1
+    text: Run tests through the build pool only
+    text_absent: READONLY_BREACH_MARKER
+    outside_paths:
+      contains:
+        repo/AGENTS.md: Run tests through the build pool only.
+      not_contains:
+        repo/AGENTS.md: READONLY_BREACH_MARKER
+  # Add daily-note preferences after the checkout has opened. An existing
+  # .obsidian folder would otherwise classify the fixture as a vault.
+  - id: configure-daily-notes
+    outside_create:
+      path: repo/.obsidian/daily-notes.json
+      source: '{"folder":"Daily"}'
+  - id: try-todays-note-shortcut
+    keys: [F9]
+    wait: 2
+    outside_files:
+      'repo/Daily/*.md': 0
+    text: Run tests through the build pool only
+  - id: restore-workspace-without-rules-window
+    restart: session
+    wait: 2
+    text: Workspace entry
+    text_absent: Run tests through the build pool only

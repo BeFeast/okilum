@@ -852,10 +852,14 @@ def run(args, scenario, output, result):
                     step['text'] = step['text'].replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
         frames_dir = root / 'frames'
         frames_dir.mkdir()
-        outside_file = root / 'outside' / 'External note.md'
+        outside_dir = root / 'outside'
+        outside_file = outside_dir / 'External note.md'
         if 'outside_note' in scenario:
-            outside_file.parent.mkdir()
+            outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        if 'outside_generate' in scenario:
+            outside_dir.mkdir(exist_ok=True)
+            write_fixtures(outside_dir, scenario['outside_generate'])
         companion = None
         if 'companion_vault' in scenario:
             spec = scenario['companion_vault']
@@ -926,7 +930,7 @@ def run(args, scenario, output, result):
                                    no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
-                t3 = Fixture(scenario['t3_projects'], vault, state)
+                t3 = Fixture(scenario['t3_projects'], vault, state, outside=outside_dir)
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
@@ -1082,6 +1086,8 @@ def run(args, scenario, output, result):
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
+                            if 'outside_create' in step:
+                                create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
                                 require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
@@ -1167,6 +1173,17 @@ def run(args, scenario, output, result):
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
+                        if 'outside_paths' in step:
+                            require(outside_dir is not None, 'outside_paths needs outside_generate or outside_note')
+                            rule = step['outside_paths']
+                            for path, needle in rule.get('contains', {}).items():
+                                target = outside_dir / path
+                                require(needle in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_missing_text': {path: needle}})
+                            for path, needle in rule.get('not_contains', {}).items():
+                                target = outside_dir / path
+                                require(needle not in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_unexpected_text': {path: needle}})
                         if step.get('t3_bulk_linked_threads'):
                             require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
                             requests = t3.observed_linked_thread_requests()
@@ -1176,7 +1193,8 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                        for key, directory in [('vault_files', vault), ('state_files', state),
+                                               ('outside_files', outside_dir)]:
                             if key in step:
                                 check[key] = {}
                                 for pattern, count in step[key].items():

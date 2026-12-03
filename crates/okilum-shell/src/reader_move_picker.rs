@@ -191,6 +191,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let blocked = if from.is_empty() {
             Some("Select a note or folder first.")
         } else if window.has_active_dialog(cx) {

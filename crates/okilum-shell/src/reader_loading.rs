@@ -2602,6 +2602,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A Rules window keeps its capabilities for its lifetime.
+        if self.read_only && (!opts.read_only || !opts.single_file) {
+            return;
+        }
         // A deleted note asks before its contents are left behind (#1986).
         let other = opts.vault.as_ref() != Some(&self.vault_root)
             || opts.open_path.is_some()
@@ -2724,7 +2728,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if opts.session_directory.is_none() {
+        if self.read_only || opts.session_directory.is_none() {
             opts.session_directory = self.session_directory.clone();
         }
         if opts.reconcile_recent.is_empty() {
@@ -8453,6 +8457,9 @@ impl Reader {
     }
 
     pub(super) fn switch_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         // A folder view has no file yet and still converts to a vault (#3098);
         // single-file mode needs the file it will show.
         if (!self.single_file && self.selected_file().is_empty())

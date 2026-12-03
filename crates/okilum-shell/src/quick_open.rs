@@ -902,7 +902,8 @@ impl Reader {
             }
         }
         // A folder view has no file yet and still converts to a vault (#3098).
-        if (self.single_file || !self.selected_file().is_empty())
+        if !self.read_only
+            && (self.single_file || !self.selected_file().is_empty())
             && !palette.query.trim().is_empty()
             && self
                 .window_mode_label()
@@ -3017,13 +3018,9 @@ canaryhidden [[Target]]",
                     }
                 }
                 assert!(v.tree.rows.iter().any(|row| row.path == expected_path));
-                assert!(!v.tree.rows.iter().any(|row| [
-                    ".git",
-                    ".obsidian",
-                    ".trash",
-                    "node_modules"
-                ]
-                .contains(&row.path.as_str())));
+                assert!(!v.tree.rows.iter().any(|row| {
+                    [".git", ".obsidian", ".trash", "node_modules"].contains(&row.path.as_str())
+                }));
                 v.toggle_hidden_files(cx);
                 assert!(!v.tree.rows.iter().any(|row| row.path.starts_with('@')));
                 assert!(
