@@ -29,6 +29,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -168,6 +169,12 @@ def classify(log):
     return 'unknown', []
 
 
+# How long a bridged run's producer jobs may take to finish being cancelled
+# (the main-health job has a 5 minute limit).
+BRIDGE_SETTLE_SECONDS = 150
+BRIDGE_SETTLE_POLL = 10
+
+
 class BridgeNotFollowed(Exception):
     """The bridge did not provide enough hosted evidence to classify the failure."""
 
@@ -185,16 +192,27 @@ def classify_bridge(log):
     run_id = runs.pop()
     try:
         github = github_bridge.GitHub()
-        jobs = github.request(f'actions/runs/{run_id}/jobs?per_page=100')['jobs']
         # `linux` only checks the results of linux-checks and appimage. Its own
         # log has no build output. A failed aggregate alone leaves the cause open.
-        producers = [job for job in jobs if job['name'] != 'linux']
+        # A cancelled run reaches this point while its producers are still being
+        # cancelled (run 47032027152: classified 8 s before they finished), so
+        # wait for them to settle before reading their conclusions.
+        deadline = time.monotonic() + BRIDGE_SETTLE_SECONDS
+        while True:
+            jobs = github.request(f'actions/runs/{run_id}/jobs?per_page=100')['jobs']
+            producers = [job for job in jobs if job['name'] != 'linux']
+            running = any(job['conclusion'] is None for job in producers)
+            if not running or time.monotonic() >= deadline:
+                break
+            time.sleep(BRIDGE_SETTLE_POLL)
         failed = [job for job in producers if job['conclusion'] in
                   ('failure', 'cancelled', 'timed_out', 'startup_failure')]
     except Exception as error:
         raise BridgeNotFollowed(f'GitHub run {run_id}: {error_line(error)}') from error
 
     if not failed:
+        if running:
+            raise BridgeNotFollowed(f'GitHub producer jobs are still running in run {run_id}')
         raise BridgeNotFollowed(f'no failed or cancelled GitHub producer jobs in run {run_id}')
     results, unread = [], []
     for job in failed:

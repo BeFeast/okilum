@@ -724,9 +724,13 @@ fn pdf_reopen_rebinds_cached_header_zoom_to_the_new_viewer(cx: &mut TestAppConte
     // Complete the replacement before exposing it to Reader. Otherwise a
     // transient loading/disabled action changes the key for an unrelated
     // reason and hides callbacks retained by an otherwise identical header.
+    // Built as reader_files builds it, with the vault as its write root (the
+    // PDF tools action), so only the viewer entity differs.
+    let root = reader.read_with(visual, |reader, _| reader.vault_root.clone());
     let second = visual.update(|window, cx| {
         cx.new(|cx| {
             crate::reader_pdf::PdfViewer::new(temp.path().join("vault/document.pdf"), window, cx)
+                .with_write_root(root)
         })
     });
     let start = std::time::Instant::now();

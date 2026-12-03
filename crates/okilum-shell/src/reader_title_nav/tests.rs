@@ -565,6 +565,9 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
         assert_eq!(view.tree.scope(), "");
         assert!(view.tree.rows.iter().map(|r| &r.path).eq(&tree_before));
     });
+    // As in `click`: cached views do not replay debug selectors.
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
     assert!(visual.debug_bounds("projects-picker").is_none());
     assert!(visual.debug_bounds("reader-files").is_some());
     assert!(visual.debug_bounds("sidebar-tree-body").is_none());
@@ -575,10 +578,14 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     let switcher_picker = reader.read_with(visual, |view, _| {
         view.project_navigation.switcher.clone().unwrap()
     });
+    // The 01.12 popover lists each project once: no Recent group repeats it.
     switcher_picker.read_with(visual, |picker, _| {
         let groups = picker.model().groups();
-        assert_eq!(groups[0].label, "Recent", "recents first");
-        assert_eq!(groups[0].rows[0].project.name, "App");
+        assert!(groups.iter().all(|group| group.label != "Recent"));
+        assert!(groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .any(|row| row.project.name == "App"));
     });
     visual.simulate_input("studio");
     visual.simulate_keystrokes("enter");

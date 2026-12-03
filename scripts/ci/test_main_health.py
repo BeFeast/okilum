@@ -224,7 +224,8 @@ class MainHealthTests(unittest.TestCase):
             self.assertTrue(url.startswith(base), url)
             path = url.removeprefix(base)
             if path == 'runs/46806753739/jobs' and jobs is not None:
-                return io.BytesIO(json.dumps({'jobs': jobs}).encode())
+                current = jobs() if callable(jobs) else jobs
+                return io.BytesIO(json.dumps({'jobs': current}).encode())
             if path in (logs or {}):
                 return io.BytesIO(logs[path].encode())
             error = urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO())
@@ -288,6 +289,33 @@ class MainHealthTests(unittest.TestCase):
         self.assert_blamed(api, body)
         self.assertIn('unknown (bridge not followed)', body)
         self.assertIn('GitHub job 113', body)
+
+    def test_producers_still_being_cancelled_are_awaited(self):
+        # Run 47032027152: classified while its producers were still being cancelled.
+        cancelling = [{'name': 'linux', 'conclusion': 'failure', 'id': 111},
+                      {'name': 'linux-checks (workspace)', 'conclusion': None, 'id': 113}]
+        settled = [{'name': 'linux', 'conclusion': 'failure', 'id': 111},
+                   {'name': 'linux-checks (workspace)', 'conclusion': 'cancelled', 'id': 113}]
+        reads = iter([cancelling, cancelling, settled])
+        logs = {'jobs/113/logs': '2026Z    \x1b[1;32mRunning\x1b[0m unittests fixture\n'
+                                '2026Z ---- module::test_first stdout ----\n'
+                                '2026Z ---- module::test_second stdout ----\n'
+                                '2026Z test result: FAILED. 817 passed; 2 failed\n'}
+        with patch.object(health.time, 'sleep') as sleep:
+            api, body, _ = self.red_on_bridge(self.BRIDGE_FAILURE, lambda: next(reads), logs)
+        self.assertEqual(sleep.call_count, 2, body)
+        self.assert_blamed(api, body)
+        self.assertIn('- `module::test_first`', body)
+
+    def test_producers_that_never_settle_are_reported_as_running(self):
+        running = [{'name': 'linux', 'conclusion': 'failure', 'id': 111},
+                   {'name': 'linux-checks (workspace)', 'conclusion': None, 'id': 113}]
+        clock = iter(range(0, 10_000, 60))
+        with patch.object(health.time, 'sleep'), \
+             patch.object(health.time, 'monotonic', side_effect=lambda: next(clock)):
+            api, body, _ = self.red_on_bridge(self.BRIDGE_FAILURE, running)
+        self.assertIn('unknown (bridge not followed)', body)
+        self.assertIn('GitHub producer jobs are still running', body)
 
     def test_unfollowed_bridge_is_explicitly_unknown(self):
         for log in ('2026Z Hosted Linux unavailable; no fallback success: queue timeout\n', self.BRIDGE_FAILURE):

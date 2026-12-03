@@ -7652,6 +7652,13 @@ mod autosave_tests {
             source.truncate(bytes);
             let (f, visual) = open(cx, &source);
             let input = input(&f, visual);
+            // The first edit of a clean note enters the sidebar's Open section
+            // (#3464), a one-time Reader notify. Make it before measuring a key;
+            // the measured key edits a later line, not the row's label line.
+            input.update_in(visual, |input, window, cx| {
+                input.replace_text_in_range(Some(0..1), "x", window, cx);
+            });
+            visual.run_until_parked();
             // Warm drawing/observer registrations before measuring a key.
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let notified = Rc::new(std::cell::Cell::new(0));
@@ -7660,7 +7667,7 @@ mod autosave_tests {
                 visual.update(|_, cx| cx.observe(&f.reader, move |_, _| seen.set(seen.get() + 1)));
             work::reset();
             input.update_in(visual, |input, window, cx| {
-                input.replace_text_in_range(Some(0..1), "x", window, cx);
+                input.replace_text_in_range(Some(24..25), "x", window, cx);
             });
             let measured = work::take();
             if measured.largest >= 16 * 1024
