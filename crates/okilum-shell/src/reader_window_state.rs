@@ -367,6 +367,7 @@ impl Reader {
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);
                 reader_open_windows::focused(window.window_handle(), cx);
+                this.recheck_agents_offer(cx);
             }
         })
         .detach();

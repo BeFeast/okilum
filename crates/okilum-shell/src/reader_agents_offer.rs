@@ -5,6 +5,8 @@ use super::*;
 pub(super) struct Offer {
     root: Option<PathBuf>,
     relevant: bool,
+    /// A relevance check for `root` is running off the UI thread.
+    checking: bool,
     generation: u64,
     rules: Option<RulesUi>,
 }
@@ -31,15 +33,38 @@ impl Reader {
         {
             return;
         }
-        let root = self.vault_root.clone();
-        let generation = self.agents_offer.generation.wrapping_add(1);
         let rules = self.agents_offer.rules.take();
         self.agents_offer = Offer {
             rules,
-            root: Some(root.clone()),
-            generation,
+            root: Some(self.vault_root.clone()),
+            generation: self.agents_offer.generation,
             ..Default::default()
         };
+        self.check_agents_offer(cx);
+    }
+
+    /// Window activation: a plain vault opened before local T3 started gets
+    /// one more local look. A positive, answered or still running check is
+    /// left alone, so each activation starts at most one background check.
+    pub(super) fn recheck_agents_offer(&mut self, cx: &mut Context<Self>) {
+        if self.single_file
+            || reader_features::enabled(reader_features::Feature::Agents, cx)
+            || !should_recheck(
+                &self.agents_offer,
+                &self.vault_root,
+                self.sidebar.agents_offer_answered,
+            )
+        {
+            return;
+        }
+        self.check_agents_offer(cx);
+    }
+
+    fn check_agents_offer(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root.clone();
+        let generation = self.agents_offer.generation.wrapping_add(1);
+        self.agents_offer.generation = generation;
+        self.agents_offer.checking = true;
         cx.spawn(async move |this, cx| {
             let folder = root.clone();
             let relevant = cx
@@ -54,6 +79,7 @@ impl Reader {
                     && this.agents_offer.root.as_ref() == Some(&root)
                     && this.agents_offer.generation == generation
                 {
+                    this.agents_offer.checking = false;
                     this.agents_offer.relevant = relevant;
                     cx.notify();
                 }
@@ -391,6 +417,12 @@ impl Reader {
     }
 }
 
+/// Recheck only a finished negative observation of this same root that the
+/// user has not answered.
+fn should_recheck(offer: &Offer, root: &Path, answered: bool) -> bool {
+    offer.root.as_deref() == Some(root) && !offer.relevant && !offer.checking && !answered
+}
+
 /// Plain copy for the saved-rules notice. It never claims the Manager was told.
 pub(super) fn rules_notice(
     path: &str,
@@ -419,6 +451,41 @@ pub(super) fn rules_notice(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn activation_rechecks_only_a_settled_negative_for_the_same_root() {
+        let root = Path::new("/notes");
+        let settled = settled_like(root);
+        assert!(should_recheck(&settled, root, false), "positive control");
+        assert!(!should_recheck(&settled, root, true), "answered");
+        assert!(
+            !should_recheck(&settled, Path::new("/other"), false),
+            "other root"
+        );
+        assert!(
+            !should_recheck(&Offer::default(), root, false),
+            "first check not started"
+        );
+        for offer in [
+            Offer {
+                relevant: true,
+                ..settled_like(root)
+            },
+            Offer {
+                checking: true,
+                ..settled_like(root)
+            },
+        ] {
+            assert!(!should_recheck(&offer, root, false));
+        }
+    }
+
+    fn settled_like(root: &Path) -> Offer {
+        Offer {
+            root: Some(root.into()),
+            ..Default::default()
+        }
+    }
 
     #[gpui::test]
     fn offer_keeps_tree_geometry_and_answers_survive_reopen(cx: &mut TestAppContext) {

@@ -896,6 +896,7 @@ def run(args, scenario, output, result):
         t3 = None
         t3_opened_url = None
         update_proxy = None
+        side_procs = []
         dns_marker = None
         try:
             for spec in scenario.get('data_files', ()):
@@ -1031,6 +1032,26 @@ def run(args, scenario, output, result):
                                 require(key_sequence is not None, 'No key sequence to finish')
                                 require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
                                 key_sequence = None
+                            if 'start_process' in step:
+                                # A local process with this exact name (a copy of
+                                # sleep), e.g. a synthetic `t3-code`. It is
+                                # visible host-wide, so require none beforehand.
+                                name = step['start_process']
+                                require(Path(name).name == name, 'start_process takes a bare name')
+                                require(subprocess.run(['pgrep', '-x', name]).returncode == 1,
+                                        f'A {name} process is already running on this host')
+                                fake = root / 'processes' / name
+                                fake.parent.mkdir(exist_ok=True)
+                                shutil.copy2(shutil.which('sleep'), fake)
+                                side_procs.append(subprocess.Popen([fake, '3600']))
+                            if step.get('focus_round_trip'):
+                                # Empty workspace takes keyboard focus, then back:
+                                # the app window deactivates and reactivates.
+                                command('swaymsg', 'workspace', 'number', '2', env=rig.env,
+                                        capture_output=True, timeout=10)
+                                time.sleep(.5)
+                                command('swaymsg', 'workspace', 'number', '1', env=rig.env,
+                                        capture_output=True, timeout=10)
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -1272,6 +1293,9 @@ def run(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            for side in side_procs:
+                side.kill()
+                side.wait()
             for path in (root / 'home').rglob('reader-diagnostic.log'):
                 shutil.copy2(path, output / 'reader-diagnostic.log')
             rig.close()

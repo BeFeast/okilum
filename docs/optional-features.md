@@ -52,7 +52,7 @@ failed-save local revocation, actual Settings clicks, lazy/disabled Projects wit
 an enabled positive control (#1521), retained HTTP/native/Sync clients, RPC
 permission and scope restoration across executor threads.
 
-## Contextual Agents offer (#2093, #3511)
+## Contextual Agents offer (#2093, #3511, #3512)
 
 With Agents off, an opened folder with a Git checkout (including worktree `.git`
 files), a root project manifest, a code/build manifest or top-level source files
@@ -61,6 +61,11 @@ executable is also a relevance signal. Detection reads local filesystem/process
 metadata on a worker; it does not start processes, inspect command lines or
 credentials, probe ports, resolve hosts or contact T3. A plain notes folder with
 no running T3 Code has no offer. Single-file windows have no offer.
+
+A negative result is not final: when the window becomes active again, the same
+local check runs once more on a worker, so returning to a plain folder after
+starting T3 Code shows the offer. A positive, answered or still running check is
+not repeated (`acceptance/agents-offer-t3-return.yaml`).
 
 The offer occupies a fixed footer slot in the sidebar, so its arrival and dismissal
 do not move the tree. “Not now” persists for the opened folder using its existing
