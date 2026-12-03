@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,15 +35,16 @@ int getaddrinfo(const char *host, const char *service, const struct addrinfo *hi
 
 /* Exercise Retry when both pinned DoH endpoints are unreachable. */
 int connect(int fd, const struct sockaddr *address, socklen_t len) {
-    if (getenv("OKILUM_VERIFY_BLOCK_DOH") && address &&
-        len >= sizeof(struct sockaddr_in) && address->sa_family == AF_INET) {
+    if (address && len >= sizeof(struct sockaddr_in) && address->sa_family == AF_INET) {
         const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)address;
         const uint32_t ip = ntohl(ipv4->sin_addr.s_addr);
         if (ntohs(ipv4->sin_port) == 443 &&
             (ip == 0x01010101 || ip == 0x08080808)) {
             mark_attempt(getenv("OKILUM_VERIFY_DNS_MARKER"), "doh\n");
-            errno = ENETUNREACH;
-            return -1;
+            if (getenv("OKILUM_VERIFY_BLOCK_DOH")) {
+                errno = ENETUNREACH;
+                return -1;
+            }
         }
     }
     int (*real_connect)(int, const struct sockaddr *, socklen_t) =

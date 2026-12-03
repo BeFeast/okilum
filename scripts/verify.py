@@ -1141,9 +1141,14 @@ def run(args, scenario, output, result):
                 lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
                 result['update_dns_attempts'] = lookups.count('lookup')
                 result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= dns_min_attempts
+                result['doh_attempts'] = lookups.count('doh')
                 if fault == 'dns_fallback_blocked':
-                    result['blocked_doh_attempts'] = lookups.count('doh')
-                    result['passed'] = result['passed'] and result['blocked_doh_attempts'] >= 2
+                    result['blocked_doh_attempts'] = result['doh_attempts']
+                    result['passed'] &= result['blocked_doh_attempts'] >= 2
+                elif fault == 'dns_fallback':
+                    result['passed'] &= result['doh_attempts'] >= 1
+                elif fault == 'dns':
+                    result['passed'] &= result['doh_attempts'] == 0
             if update_proxy is not None:
                 update_proxy.setblocking(False)
                 # An unanswered connection must have reached the fixture.

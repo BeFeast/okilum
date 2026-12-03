@@ -110,6 +110,7 @@ static DOH_CLIENT: LazyLock<Result<reqwest::blocking::Client>> = LazyLock::new(|
 fn uses_https_proxy() -> bool {
     // Proxies normally resolve the update host themselves. Honor NO_PROXY
     // before deciding whether this request is direct.
+    // reqwest gives an explicitly empty NO_PROXY precedence over no_proxy.
     let no_proxy = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .unwrap_or_default();
@@ -121,11 +122,14 @@ fn uses_https_proxy() -> bool {
 
 fn bypasses_proxy(no_proxy: &str) -> bool {
     no_proxy.split(',').any(|entry| {
-        let domain = entry.trim().trim_start_matches('.').to_ascii_lowercase();
-        domain == "*"
+        // Match reqwest's automatic proxy rules. A port suffix or a partial
+        // wildcard is a literal entry there, so never bypass a proxy for one.
+        let entry = entry.trim().to_ascii_lowercase();
+        let domain = entry.strip_prefix('.').unwrap_or(&entry);
+        entry == "*"
             || UPDATE_HOST == domain
             || UPDATE_HOST
-                .strip_suffix(domain.as_str())
+                .strip_suffix(domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
     })
 }
@@ -185,6 +189,37 @@ fn live_doh_query(
     String::from_utf8(bytes).context("DoH response is not valid UTF-8")
 }
 
+fn is_public_doh_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, third, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    (first, second, third),
+                    (0 | 224..=255, _, _) // This network, multicast, reserved, broadcast
+                        | (100, 64..=127, _) // Shared address space
+                        | (192, 0, 0) | (192, 88, 99) // Protocol assignments and 6to4 relay
+                        | (198, 18..=19, _) // Benchmarking
+                )
+        }
+        IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            // Require native global unicast (2000::/3). In particular, exclude
+            // IPv4-mapped and IPv4-compatible addresses and well-known NAT64.
+            (0x2000..=0x3fff).contains(&first)
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x01ff) // IETF protocol assignments (including Teredo)
+                        | (0x2001, 0x0db8) | (0x3fff, 0..=0x0fff) // Documentation
+                        | (0x2002, _) // 6to4
+                )
+        }
+    }
+}
+
 fn parse_doh_json(body: &str, record_type: RecordType, port: u16) -> Result<Vec<SocketAddr>> {
     let parsed: DohResponse = serde_json::from_str(body).context("Invalid DoH JSON response")?;
     ensure!(
@@ -199,7 +234,7 @@ fn parse_doh_json(body: &str, record_type: RecordType, port: u16) -> Result<Vec<
         }
         if let Ok(ip) = answer.data.trim().parse::<IpAddr>() {
             let addr = SocketAddr::new(ip, port);
-            if record_type.matches(ip) && !addrs.contains(&addr) {
+            if record_type.matches(ip) && is_public_doh_address(ip) && !addrs.contains(&addr) {
                 addrs.push(addr);
             }
         }
@@ -319,6 +354,29 @@ mod tests {
     use std::net::{Ipv6Addr, TcpListener};
 
     #[test]
+    fn no_proxy_requires_a_match_supported_by_reqwest() {
+        for entry in [
+            "*",
+            "beFeast.com",
+            " , .befeast.com",
+            ".updates.befeast.com",
+        ] {
+            assert!(bypasses_proxy(entry), "{entry:?}");
+        }
+        for entry in [
+            "",
+            "feast.com",
+            "updates.befeast.com:443",
+            "*.befeast.com",
+            "..befeast.com",
+            "befeast.com.evil.example",
+            ".*",
+        ] {
+            assert!(!bypasses_proxy(entry), "{entry:?}");
+        }
+    }
+
+    #[test]
     fn stalled_system_dns_falls_back_to_doh_within_deadline() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut queried = Vec::new();
@@ -334,7 +392,7 @@ mod tests {
             },
             |endpoint, host, rtype, _timeout| {
                 queried.push((endpoint.name, host.to_string(), rtype));
-                Ok(r#"{"Status":0,"Answer":[{"name":"updates.befeast.com.","type":1,"TTL":60,"data":"203.0.113.10"}]}"#.into())
+                Ok(r#"{"Status":0,"Answer":[{"name":"updates.befeast.com.","type":1,"TTL":60,"data":"104.21.39.247"}]}"#.into())
             },
         )
         .unwrap()
@@ -345,7 +403,7 @@ mod tests {
         assert_eq!(
             resolved.addrs,
             vec![SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                IpAddr::V4(Ipv4Addr::new(104, 21, 39, 247)),
                 443
             )]
         );
@@ -373,7 +431,7 @@ mod tests {
                 if rtype == RecordType::A {
                     return Ok(r#"{"Status":0,"Answer":[]}"#.into());
                 }
-                Ok(r#"{"Status":0,"Answer":[{"name":"updates.befeast.com.","type":28,"TTL":60,"data":"2001:db8::42"}]}"#.into())
+                Ok(r#"{"Status":0,"Answer":[{"name":"updates.befeast.com.","type":28,"TTL":60,"data":"2606:4700::42"}]}"#.into())
             },
         )
         .unwrap()
@@ -383,7 +441,7 @@ mod tests {
         assert_eq!(
             resolved.addrs,
             vec![SocketAddr::new(
-                IpAddr::V6("2001:db8::42".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V6("2606:4700::42".parse::<Ipv6Addr>().unwrap()),
                 443
             )]
         );
@@ -393,6 +451,123 @@ mod tests {
                 ("Cloudflare", RecordType::A),
                 ("Google", RecordType::A),
                 ("Google", RecordType::Aaaa),
+            ]
+        );
+    }
+
+    fn dns_response(record_type: RecordType, addresses: &[&str]) -> String {
+        let answers: Vec<_> = addresses
+            .iter()
+            .map(|address| serde_json::json!({ "type": record_type.code(), "data": address }))
+            .collect();
+        serde_json::json!({ "Status": 0, "Answer": answers }).to_string()
+    }
+
+    fn assert_only_public_answer(record_type: RecordType, excluded: &[&str], public: &str) {
+        let mut addresses = excluded.to_vec();
+        addresses.push(public);
+        let body = dns_response(record_type, &addresses);
+        assert_eq!(
+            parse_doh_json(&body, record_type, UPDATE_PORT).unwrap(),
+            [SocketAddr::new(public.parse().unwrap(), UPDATE_PORT)]
+        );
+    }
+
+    #[test]
+    fn review_3500_filters_nonpublic_ipv4() {
+        assert_only_public_answer(
+            RecordType::A,
+            &[
+                "0.0.0.0",
+                "0.1.2.3",
+                "127.9.8.7",
+                "10.2.3.4",
+                "172.31.2.3",
+                "192.168.1.2",
+                "169.254.169.254",
+                "100.64.0.1",
+                "100.127.255.254",
+                "224.0.0.1",
+                "239.255.255.250",
+                "255.255.255.255",
+                "192.0.2.1",
+                "198.51.100.2",
+                "203.0.113.3",
+                "198.19.0.1",
+                "240.0.0.1",
+            ],
+            "104.21.39.247",
+        );
+    }
+
+    #[test]
+    fn review_3500_filters_nonpublic_ipv6() {
+        assert_only_public_answer(
+            RecordType::Aaaa,
+            &[
+                "::",
+                "::1",
+                "fc00::1",
+                "fd00::1",
+                "fe80::1",
+                "febf::1",
+                "ff02::1",
+                "2001:db8::1",
+                "3fff:fff::1",
+            ],
+            "2606:4700::1234",
+        );
+    }
+
+    #[test]
+    fn review_3500_filters_embedded_nonpublic_ipv4() {
+        assert_only_public_answer(
+            RecordType::Aaaa,
+            &[
+                "::ffff:127.0.0.1",
+                "::127.0.0.1",
+                "::ffff:0.0.0.0",
+                "::ffff:192.168.0.1",
+                "::169.254.169.254",
+                "::ffff:100.64.0.1",
+                "::ffff:224.0.0.1",
+                "::255.255.255.255",
+                "::ffff:192.0.2.1",
+            ],
+            "2606:4700::1234",
+        );
+    }
+
+    #[test]
+    fn review_3500_sinkhole_answer_fails_over_to_second_provider() {
+        let mut queries = Vec::new();
+        let resolution = resolve_host_with(
+            true,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(1),
+            |_, _| bail!("system resolver unreachable"),
+            |endpoint, _, record, _| {
+                queries.push((endpoint.name, record));
+                let addresses: &[_] = match (endpoint.name, record) {
+                    ("Cloudflare", RecordType::A) => &["0.0.0.0", "127.0.0.1"],
+                    ("Cloudflare", RecordType::Aaaa) => &["::1", "::ffff:169.254.169.254"],
+                    ("Google", RecordType::A) => &["104.21.39.247"],
+                    _ => panic!("unexpected DoH query"),
+                };
+                Ok(dns_response(record, addresses))
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(resolution.used_fallback_dns);
+        assert_eq!(resolution.addrs, ["104.21.39.247:443".parse().unwrap()]);
+        assert_eq!(
+            queries,
+            [
+                ("Cloudflare", RecordType::A),
+                ("Cloudflare", RecordType::Aaaa),
+                ("Google", RecordType::A),
             ]
         );
     }
@@ -433,18 +608,18 @@ mod tests {
             "Status": 0,
             "Answer": [
                 {"name": "updates.befeast.com.", "type": 5, "TTL": 60, "data": "cdn.example.net."},
-                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "198.51.100.1"},
-                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "198.51.100.1"},
+                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "104.21.39.247"},
+                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "104.21.39.247"},
                 {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "not-an-ip"},
-                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "198.51.100.2"}
+                {"name": "cdn.example.net.", "type": 1, "TTL": 60, "data": "172.67.149.95"}
             ]
         }"#;
         let addrs = parse_doh_json(body, RecordType::A, 443).unwrap();
         assert_eq!(
             addrs,
             vec![
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 21, 39, 247)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 67, 149, 95)), 443),
             ]
         );
         assert!(parse_doh_json(r#"{"Status":3}"#, RecordType::A, 443).is_err());
@@ -453,21 +628,11 @@ mod tests {
     #[test]
     fn fallback_address_is_used_for_update_tls_with_the_original_hostname() {
         // Bind a local listener that replies with plain HTTP instead of a valid
-        // TLS certificate for updates.befeast.com. Using the fallback resolver
-        // must connect to the overridden loopback address AND fail TLS
-        // verification (never silently downgrade or skip cert validation).
+        // TLS certificate for updates.befeast.com. Inject loopback at the HTTPS
+        // client boundary to check the address override and TLS handshake.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let dns = resolve_host_with(
-            true,
-            Instant::now() + Duration::from_secs(5),
-            Duration::from_secs(1),
-            |_, _| bail!("system resolver unreachable"),
-            |_, _, _, _| Ok(r#"{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}"#.into()),
-        )
-        .unwrap()
-        .unwrap();
-        let client = super::super::resolved_client(&dns.addrs).unwrap();
+        let client = super::super::resolved_client(&[addr]).unwrap();
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);

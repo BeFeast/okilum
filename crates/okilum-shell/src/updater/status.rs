@@ -134,9 +134,14 @@ pub(crate) fn text_with_dns(
 ) -> Option<String> {
     let mut line = text(status, now)?;
     if used_fallback_dns
-        && !matches!(
+        && matches!(
             status,
-            CheckStatus::Idle | CheckStatus::Checking | CheckStatus::Failed(_)
+            CheckStatus::UpToDate(_)
+                | CheckStatus::Available(_)
+                | CheckStatus::Downloading(_)
+                | CheckStatus::Preparing
+                | CheckStatus::Ready
+                | CheckStatus::Restarting
         )
     {
         line.push_str(" · via fallback DNS");
@@ -264,6 +269,13 @@ mod tests {
             text_with_dns(&CheckStatus::Checking, true, now).as_deref(),
             Some("Checking for updates…")
         );
+        for status in [
+            CheckStatus::Note("Update cancelled".into()),
+            CheckStatus::RestartRetry("Restart was refused".into()),
+            CheckStatus::Relaunched,
+        ] {
+            assert_eq!(text_with_dns(&status, true, now), text(&status, now));
+        }
         assert_eq!(
             text_with_dns(&CheckStatus::UpToDate(now), false, now).as_deref(),
             Some("Up to date · checked just now")
