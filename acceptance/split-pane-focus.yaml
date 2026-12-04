@@ -1,0 +1,64 @@
+# State: open two notes in a split. Action: focus a side with Ctrl+Alt+Arrow.
+# Visible: unsplitting keeps the note from the selected side.
+note: |
+  # Cedar notebook
+
+  Cedar forest trail.
+generate:
+  - path: Meadow.md
+    kind: text
+    text: |
+      # Meadow notebook
+
+      Meadow river crossing.
+appearance: light
+preferences:
+  note_open_mode: read
+region: [260, 85, 1070, 620]
+ready_text: Cedar forest trail
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    text: Cedar forest trail
+  - id: right-note
+    keys: [k]
+    mods: [ctrl]
+  - id: search-first
+    type: Meadow
+  - id: open-first
+    keys: [Return]
+    text_order: [Cedar forest trail, Meadow river crossing]
+  - id: focus-left
+    keys: [Left]
+    mods: [ctrl, alt]
+  - id: unsplit-left
+    keys: [backslash]
+    mods: [ctrl]
+    text: Cedar forest trail
+    text_absent: Meadow river crossing
+  - id: split-again
+    keys: [backslash]
+    mods: [ctrl]
+  - id: right-note-again
+    keys: [k]
+    mods: [ctrl]
+  - id: search-second
+    type: Meadow
+  - id: open-second
+    keys: [Return]
+    text_order: [Cedar forest trail, Meadow river crossing]
+  - id: focus-left-again
+    keys: [Left]
+    mods: [ctrl, alt]
+  - id: focus-right
+    keys: [Right]
+    mods: [ctrl, alt]
+  - id: focus-right-again
+    keys: [Right]
+    mods: [ctrl, alt]
+  - id: unsplit-right
+    keys: [backslash]
+    mods: [ctrl]
+    text: Meadow river crossing
+    text_absent: Cedar forest trail

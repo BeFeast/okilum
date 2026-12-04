@@ -30,6 +30,7 @@ pub(crate) struct Session {
     published: Published,
     state: Option<Baseline>,
     watcher: Option<VaultWatcher>,
+    network_poll_unavailable: bool,
     pending: okilum_core::Changes,
     busy: bool,
     reload: bool,
@@ -108,6 +109,10 @@ impl Reader {
             },
             state: Some(state),
             watcher: self.watcher.take(),
+            network_poll_unavailable: self
+                .loading
+                .as_ref()
+                .is_some_and(|load| load.network_poll_unavailable),
             pending: std::mem::take(&mut self.deferred_vault_changes),
             busy: false,
             reload: false,
@@ -190,6 +195,7 @@ impl Reader {
                 network: false,
                 limited_external_refresh: false,
                 network_waiting: false,
+                network_poll_unavailable: false,
                 progress_revision: 0,
                 replaced_root: None,
             });
@@ -269,6 +275,7 @@ impl Reader {
         let mut shared = session.lock().unwrap();
         shared.state = Some(state);
         shared.watcher = self.watcher.take();
+        shared.network_poll_unavailable = false;
         shared.published = Published {
             network: self.loading.as_ref().is_some_and(|load| load.network),
             limited_external_refresh: self
@@ -324,6 +331,7 @@ impl Reader {
         self.sync_shared_session(window, cx);
         let session = self.shared_session.as_ref().unwrap().clone();
         let mut shared = session.lock().unwrap();
+        self.update_network_poll_availability(shared.network_poll_unavailable, cx);
         merge(
             &mut shared.pending,
             std::mem::take(&mut self.deferred_vault_changes),
@@ -392,6 +400,10 @@ impl Reader {
                 if let Some(observed) = watcher.as_mut().and_then(VaultWatcher::poll) {
                     merge(&mut changes, observed);
                 }
+                let poll_unavailable = watcher
+                    .as_ref()
+                    .and_then(VaultWatcher::polling_status)
+                    .is_some_and(|status| status.unavailable);
                 let result = if changes.is_empty() {
                     Ok(None)
                 } else if changes.rescan || changes.bulk_topology() {
@@ -409,6 +421,7 @@ impl Reader {
                 };
                 let mut shared = session.lock().unwrap();
                 shared.watcher = watcher;
+                shared.network_poll_unavailable = poll_unavailable;
                 shared.state = Some(state);
                 match result {
                     Ok(Some(mut published)) => {

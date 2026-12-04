@@ -1642,10 +1642,7 @@ fn projected_styles(
                     }
                 }),
                 bold: counts[0] > 0 || counts[4] > 0,
-                italic: counts[1] > 0
-                    || (counts[7] > 0
-                        && counts[3] == 0
-                        && colors.is_some_and(|c| c.decorations.tag.is_some_and(|t| t.italic))),
+                italic: counts[1] > 0,
                 strikethrough: counts[2] > 0,
             });
         }

@@ -1,0 +1,57 @@
+# State: the known vault has one saved Kibana source. A second vault is on screen.
+# Action: open a Discover link with the first vault's id, accept consent and
+# inspect the query and range. Then open a Discover link for an unsaved endpoint.
+# Visible: the saved source window shows the linked query and frozen time.
+# The unsaved endpoint requires explicit import; source files stay byte-identical.
+note: |
+  # Kibana Discover Link Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+wait_for_vault: 30
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  vault_open: current
+companion_vault:
+  dir: orchard
+  generate:
+    - path: index.md
+      kind: text
+      text: '# Orchard workspace'
+kibana:
+  scenario: sync
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: switch-to-another-vault
+    open_args: ["--vault", "{companion}", "--note", "index.md"]
+    text: Orchard workspace
+    wait: 3
+  - id: discover-link-asks-for-consent
+    open_url: 'okilum://logs?v=1&vault={kibana_vault_id}'
+    discover_url: "{kibana_endpoint}/app/discover#/?_a=(index:'remote-*:events',query:(language:kuery,query:'service:Checkout'),columns:!(service),sort:!(!('@timestamp',desc)))&_g=(time:(from:now-15m,to:'2099-01-01T00:00:00Z'),refreshInterval:(pause:!f,value:5000))"
+    text: A link asks to open vault
+    text_absent: service:Checkout
+    wait: 3
+  - id: linked-source-opens
+    keys: [Return]
+    text_order: [Synthetic Kibana, Fixed absolute selection, Linked query and fixed time range loaded]
+    wait: 3
+  - id: linked-range-is-absolute
+    click_word: Advanced
+    text_order: ['service:Checkout', '2099-01-01T00:00:00Z']
+    text_absent: now-15m
+    wait: 1
+    kibana_sources_unchanged: true
+  - id: unsaved-endpoint-requires-explicit-import
+    open_url: 'okilum://logs?v=1&vault={kibana_vault_id}'
+    discover_url: "https://unsaved.example/app/discover#/?_a=(index:'remote-*:events',query:(language:kuery,query:'service:Worker'))"
+    text: import it explicitly
+    wait: 3
+    kibana_sources_unchanged: true

@@ -7,8 +7,9 @@
 //! scrolls on a wall-clock timer while counting every painted frame and all
 //! text layout work until the scenario settles, and records
 //! the CPU time of every frame from `Reader::render` to the end of the Reader
-//! body's paint. It writes one JSON report and quits. Presentation and GPU time
-//! are not included.
+//! body's paint. It also counts text layout from probe creation through the
+//! first document paint. It writes one JSON report and quits. Presentation and
+//! GPU time are not included.
 use gpui::{px, Pixels};
 use gpui_base::text::layout_counters::{self, LayoutCounts};
 use std::{path::PathBuf, time::Instant};
@@ -85,6 +86,7 @@ pub(crate) struct Probe {
     /// Text layout work per phase, counted by the TextView and its inline
     /// elements themselves (#3154), not by this probe's frame count.
     phase_layout_start: LayoutCounts,
+    open_layout: LayoutCounts,
     scroll_layout: LayoutCounts,
     jump_layout: LayoutCounts,
     /// Frames painted during the timed phase, whatever caused them.
@@ -112,7 +114,8 @@ impl Probe {
             end_item: 0,
             jumps: Vec::new(),
             pending_jump: None,
-            phase_layout_start: LayoutCounts::default(),
+            phase_layout_start: layout_counters::snapshot(),
+            open_layout: LayoutCounts::default(),
             scroll_layout: LayoutCounts::default(),
             jump_layout: LayoutCounts::default(),
             timed_frames: Vec::new(),
@@ -157,6 +160,7 @@ impl Probe {
                 self.open_ms = elapsed_ms;
                 self.first_frame_ms = frame_ms;
                 self.first_frame_blocks = blocks;
+                self.open_layout = layout_counters::snapshot().since(self.phase_layout_start);
                 self.phase = Phase::Settling(0);
                 Step::ScrollBy(px(0.))
             }
@@ -255,6 +259,7 @@ impl Probe {
             "scroll": stats(&self.scroll_frames),
             "jump": stats(&self.jump_frames),
             "layout": {
+                "open": counts(self.open_layout),
                 "scroll": counts(self.scroll_layout),
                 "jump": counts(self.jump_layout),
             },

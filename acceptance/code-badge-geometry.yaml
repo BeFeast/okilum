@@ -1,0 +1,54 @@
+# The themed fence keeps its lowercase label and shares the same code inset
+# as the unlabelled control. Check both the Reader and unfocused Live Preview.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  Plain words before the block
+
+  ```rust
+  // Amber marker
+  ```
+
+  ```
+  // Green marker
+  ```
+
+  Closing line of plain text
+region: [300, 60, 800, 540]
+ready_text: Closing line
+steps:
+  - id: reader-code-inset
+    gate: reader-code-inset
+    region: [365, 204, 130, 83]
+    layout: &inset
+      - a: Green
+        b: Amber
+        axis: x
+        more_than: {a: Green, b: Green, axis: x, by: -1}
+        less_than: {a: Green, b: Green, axis: x, by: 2}
+  - id: reader-badge
+    gate: reader-badge
+    region: [810, 145, 180, 65]
+    layout: &lowercase
+      - {a: rust, b: rust, min: 0, max: 0}
+    pixels: &accent
+      region: [900, 145, 88, 65]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 20
+      max: 400
+  - id: live-preview-open
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Closing line
+  - id: live-preview-code-inset
+    gate: live-preview-code-inset
+    region: [365, 178, 130, 95]
+    layout: *inset
+  - id: live-preview-badge
+    gate: live-preview-badge
+    region: [810, 120, 180, 80]
+    layout: *lowercase
+    pixels:
+      <<: *accent
+      region: [900, 120, 88, 80]

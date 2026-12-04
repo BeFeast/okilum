@@ -1,6 +1,6 @@
 # #3487: Obsidianite draws inline #tag pills with a cyan tint background
 # (rgba(14,210,247,.15) over #100e17 -> r~0.06, g~0.17, b~0.22), accent text
-# and italic in both Reader and Live Preview. Headings and inline code are not tags.
+# in both Reader and Live Preview. Headings and inline code are not tags.
 appearance: dark
 preferences: {theme: obsidianite, note_open_mode: read}
 note: |

@@ -575,7 +575,17 @@ impl Reader {
                 // Installed editors for this note or file (#873).
                 menu = super::open_in::submenu(menu, root.clone(), rel.clone(), window, cx);
                 if !is_file {
-                    menu = menu.menu("Open in new window", Box::new(reader_open::NewWindow));
+                    let reader = pin_reader.clone();
+                    let note = rel.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Open in Split").on_click(move |_, window, cx| {
+                                let _ = reader.update(cx, |this, cx| {
+                                    this.open_beside(&note, None, window, cx)
+                                });
+                            }),
+                        )
+                        .menu("Open in new window", Box::new(reader_open::NewWindow));
                 }
                 // Keeps this file in the pinned row; last before Trash (#2789).
                 if let Some(pin) = reader_pin_row::pin_menu_item(&pin_reader, &rel, cx) {

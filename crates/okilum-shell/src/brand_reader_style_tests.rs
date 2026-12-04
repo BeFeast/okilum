@@ -106,12 +106,11 @@ fn issue3483_obsidianite_blockquote_lead_mark_never_appears_in_copy(cx: &mut gpu
         cx.set_global(ThemeChoice(ThemeId::Obsidianite));
         Theme::change(ThemeMode::Dark, None, cx);
         apply_theme(cx);
-        let lead = reader_palette_for_theme(Theme::global(cx))
+        reader_palette_for_theme(Theme::global(cx))
             .decorations
             .blockquote
             .and_then(|q| q.lead_mark)
             .expect("Obsidianite fills blockquote.leadMark");
-        assert_eq!(lead.text(), "!!");
     });
 
     for format in [

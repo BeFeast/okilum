@@ -3,7 +3,8 @@
 Linux, macOS and Windows open `.heic`/`.heif` in the image viewer with the
 platform's own codec, always in a separate bounded process and off the UI
 thread. Before any decoder runs, the snapshot must start with an ISO-BMFF
-`ftyp` box; other bytes are an ordinary unreadable image. On macOS, other
+`ftyp` box; otherwise the file viewer says the file is not a HEIC or HEIF
+image. On macOS, other
 raster file previews come from a Quick Look thumbnail; HEIC/HEIF skip it, so
 an edited file refreshes through this decoder and a broken one shows the
 viewer's message (#3064).
@@ -14,9 +15,9 @@ viewer's message (#3064).
 | macOS | `/usr/bin/sips` (ImageIO) | none; always present |
 | Windows | Windows PowerShell 5.1 + WPF `BitmapDecoder` (WIC) | names Microsoft's HEIF Image Extensions and HEVC Video Extensions |
 
-The viewer's fallback text comes from the last decode that reached a decoder:
-a missing codec is a property of the system, and the next successful or
-ordinary failed decode clears it.
+The viewer uses the selected image's cached result to explain why its preview
+failed. Decoding a different image does not change that explanation. Updating
+the image evicts its result and retries the preview.
 
 ## Windows (#2177)
 
@@ -138,6 +139,14 @@ clap_cropped). Results, method, thresholds and negative controls:
 1.21.2 and 1.23.7, 11 of 12 match. C006's limited-range alpha is not expanded
 by libheif. The AppImage's libheif 1.12.0 matches 9 of 12: no `iden` support
 (C008, C014 show the unreadable message), and 10-bit MIAF002 colours are off.
+
+Run `scripts/verify heif-transformed-primary` to open those three pinned
+controls from Quick Open on the Linux Wayland rig. It checks screenshot
+patches sampled from the independent reference, then checks that a container
+whose primary is the second still displays that still. A file with a valid
+`ftyp` box and no image items must show the unreadable message within 1.5 s
+of opening. The runner downloads the public controls into the test vault
+and validates each byte count and SHA-256 before launching the Reader.
 
 This is bounded product-viewer support, not a whole-HEIF-corpus or T3
 pixel-parity certification.

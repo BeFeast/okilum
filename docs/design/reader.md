@@ -459,15 +459,15 @@ exactly what Okilum drew before; today only Obsidianite fills them.
 | --- | --- | --- |
 | `headingRule` | `from`, `to`, `length` (share of width), `thickness` px | 1 px line under H2–H6, `from` fading into `to` (the canvas) |
 | `hr` | `edge`, `middle`, `thickness` px, optional `ornament` {`glyph`, `color`, `rotate` (CSS degrees, clockwise), `size` (glyph height px), `gap` (px of blank line each side of the glyph box)} | `edge → middle → edge`, two two-stop halves; with an ornament (#3252, vendor patch 0160) the halves stop `size / 2 + gap` short of the centre and the glyph is a rotated vector path centred on the line (only `§` has a path; another glyph draws no ornament) |
-| `blockquote` | `background` {`angle`, `from`, `to`}, `border`, `topBar` / `bottomBar` {`from`, `to`, `length`, `thickness`}, optional `leadMark` {`text`, `color`} | angled background, left border colour, short bars along the top and bottom edges; in Live Preview one background per run of quoted lines. With `leadMark` (#3483, vendor patch 0174), a short bold italic mark is painted out of flow in the left padding beside the first line of each top-level quote's first paragraph (never in text, selection, copy or find; nested quotes and callouts get none) |
+| `blockquote` | `background` {`angle`, `from`, `to`}, `border`, `topBar` / `bottomBar` {`from`, `to`, `length`, `thickness`}, optional `leadMark` {`text`, `color`} | angled background, left border colour, short bars along the top and bottom edges; in Live Preview one background per run of quoted lines. With `leadMark` (#3483, vendor patch 0174), the legacy `"text": "!!"` selects a fixed pair of painted exclamation marks out of flow in the left padding beside the first line of each top-level quote's first paragraph (never in text, selection, copy or find; nested quotes and callouts get none). Other legacy values omit the ornament. |
 | `linkMarker` | `from`, `to`, `height`, `bottom` (shares of the line height) | a band under the lower part of each link line, never the full line height |
 | `bold` | `from`, `to` | bold text coloured letter by letter along the span |
 | `italic` | `color` | plain italic text in one colour (#3151, vendor patch 0161); bold italic, italic code and italic links keep theirs. An italic span is its own font run, so the colour adds no font-run split |
 | `listMarker` | `color` | list bullets and numbers in the Reader and the painted bullets in Live Preview (#3482, vendor patch 0173); task boxes keep theirs. The marker is its own text element or painted shape, so the colour adds no font-run split |
 | `formattingMark` | `color` | revealed heading hashes in Live Preview. With this slot set, ordered markers (`1.`, `1)`) take `listMarker.color` when present and `formattingMark.color` otherwise (#3484, vendor patch 0175). Both use the existing shaped glyphs |
-| `codeLanguage` | `color`, `background`, `uppercase` | the fenced code block's language label in the Reader and in unfocused Live Preview code blocks as a rounded chip (#3486, no vendor patch). The plain label stays as an invisible spacer, so its layout box, the copy button and the code never move; the chip (in capitals with `uppercase`) is painted over it from its right edge. The Live Preview language picker keeps its look |
+| `codeLanguage` | `color`, `background` | paints a rounded chip on the existing language label in the Reader and in unfocused Live Preview code blocks. The label retains its original text, font and layout box (#3555). The copy button and the Live Preview language picker use their usual controls |
 | `taskBox` | `size`, `radius`, `border`, `borderWidth`, `checkedFill`, `checkedText` | Markdown task boxes in the Reader and Live Preview (#3485). The box is painted within the line height using the established marker centre. Checked paragraphs are coloured and struck through without changing the text geometry or Live Preview hit bounds |
-| `tag` | `color`, `background`, `radius`, `italic` | inline Obsidian `#tag` pills (`#word`, `#nested/tag`, not headings, code, links or pure numbers) in the Reader and Live Preview (#3487, vendor patch 0177). Without the slot, tags draw in the theme's accent text colour without a background; with the slot, a rounded tinted background is painted behind the tag |
+| `tag` | `color`, `background`, `radius` | inline Obsidian `#tag` pills in the Reader and Live Preview (#3487, vendor patch 0177). The decoration preserves the note's font style and ignores the legacy `italic` key (#3554). Themes without the slot use plain accent text |
 
 Gradients are GPUI's two-stop `linear_gradient` (angles in CSS degrees);
 colours interpolate in sRGB with alpha. The bold gradient needs no GPUI patch:
@@ -1307,6 +1307,9 @@ warnings are separate. Native SMB acceptance uses only the disposable #516 fixtu
 Network roots are refreshed by the explicit polling fallback described in
 [reader startup diagnostics](../reader-startup-diagnostics.md#polling-fallback-for-network-roots);
 the header shows “Periodic refresh” with Rescan instead of “Auto-refresh limited”.
+A failed periodic listing shows “Network drive unavailable” with Retry while
+the existing document and tree stay visible. Retry starts a Rescan. The next
+successful poll also restores the normal indicator and applies changes.
 
 ### Tree file preview (#704)
 

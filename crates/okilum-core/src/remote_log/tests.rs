@@ -49,6 +49,32 @@ fn full_real_shape_import_preserves_semantics_and_decodes_once() {
     assert!(state.refresh_paused);
 }
 #[test]
+fn filter_summary_keeps_pinned_disabled_and_negated_states() {
+    let (_, state) = discover::import(&sample()).unwrap();
+    assert_eq!(
+        state.filter_summary(),
+        [
+            "pinned NOT service: noise",
+            "disabled message: old",
+            "request_id: a%2Fb"
+        ]
+    );
+    let mut range = state.clone();
+    range.filters = vec![
+        json!({"meta":{"negate":true},"range":{"duration":{"gte":500,"lt":900}}}),
+        json!({"exists":{"field":"trace_id"}}),
+        json!({"meta":{"alias":"Named"},"query":{"match_all":{}}}),
+    ];
+    assert_eq!(
+        range.filter_summary(),
+        [
+            "NOT duration >= 500 and duration < 900",
+            "trace_id exists",
+            "Named"
+        ]
+    );
+}
+#[test]
 fn legacy_index_fallback_and_unknown_semantics_fail_closed() {
     let app = "(index:'remote-*:events',query:(language:kuery,query:''))";
     let (_, state) = discover::import(&url(app, "()")).unwrap();
@@ -72,6 +98,23 @@ fn legacy_index_fallback_and_unknown_semantics_fail_closed() {
         discover::import(&sample().replace("https://logs", "https://key:secret@logs")).is_err()
     );
     assert!(discover::import(&sample().replace("https:", "http:")).is_err());
+    let lucene = discover::import(&url("(index:x,query:(language:lucene,query:a))", "()"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lucene.starts_with("Unsupported query language lucene"),
+        "{lucene}"
+    );
+}
+#[test]
+fn plain_http_import_is_limited_to_loopback_in_debug_builds() {
+    // Same rule as saved sources (`valid_endpoint_scheme`): the verify rig's
+    // fake Kibana is plain HTTP on loopback; release builds require HTTPS.
+    let local = sample().replace("https://logs.example", "http://127.0.0.1:5609");
+    assert_eq!(
+        discover::import(&local).map(|(endpoint, _)| endpoint).ok(),
+        cfg!(any(test, debug_assertions)).then(|| "http://127.0.0.1:5609/s/work".to_owned())
+    );
 }
 #[test]
 fn date_math_freezes_a_single_window_and_rejects_unsupported_forms() {

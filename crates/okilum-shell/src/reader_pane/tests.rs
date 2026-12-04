@@ -816,3 +816,138 @@ fn pane773_unsplit_leaves_no_window_state_from_the_closed_pane(cx: &mut gpui::Te
         );
     });
 }
+
+/// #3522: a vault saved with a split reopens with both notes, the saved active
+/// side and divider; a missing second note leaves the first one alone.
+fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile::TempDir {
+    use okilum_shell_kit::reader_ui_state::{Layout, Position, SplitLayout, Visit};
+    cx.update(crate::test_init);
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    let long = |name: &str| {
+        (0..40)
+            .map(|i| format!("## {name} {i}\n\n{name} paragraph {i}.\n\n"))
+            .collect::<String>()
+    };
+    std::fs::write(root.join("Meadow.md"), long("Meadow")).unwrap();
+    if keep_second {
+        std::fs::write(root.join("Cedar.md"), long("Cedar")).unwrap();
+    }
+    let directory = fixture.path().join("state");
+    let saved = Layout {
+        note: "Meadow.md".into(),
+        position: Position {
+            item: 6,
+            offset: 0.,
+        },
+        history: vec![Visit {
+            note: "Meadow.md".into(),
+            position: Position {
+                item: 6,
+                offset: 0.,
+            },
+        }],
+        split: Some(SplitLayout {
+            note: "Cedar.md".into(),
+            history: vec![Visit {
+                note: "Cedar.md".into(),
+                position: Position {
+                    item: 11,
+                    offset: 0.,
+                },
+            }],
+            position: Position {
+                item: 11,
+                offset: 0.,
+            },
+            active_left: false,
+            left_ratio: 0.25,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        reader_ui_state::install(&directory, cx);
+        reader_ui_state::record(&root, saved, true, cx);
+        reader_ui_state::flush(cx);
+        reader_ui_state::install(&directory, cx);
+    });
+    let mut reader = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            Reader::new(
+                Opts {
+                    vault: Some(root.clone()),
+                    session_directory: Some(directory.clone()),
+                    index_dir: Some(fixture.path().join("index")),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        reader = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let reader = reader.unwrap();
+    for _ in 0..20 {
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        settle(visual);
+    }
+    reader.read_with(visual, |r, cx| {
+        assert_eq!(
+            r.pane.current_rel, "Meadow.md",
+            "the active note is restored"
+        );
+        assert!(r.ui_state.split_restore.is_none(), "the restore finished");
+        if keep_second {
+            let split = r.split.as_ref().expect("the split is restored");
+            assert_eq!(split.other.current_rel, "Cedar.md");
+            assert!(!split.active_left, "the active pane stays on the right");
+            assert_eq!(split.left_ratio, 0.25);
+            assert_eq!(
+                split
+                    .other
+                    .content
+                    .read(cx)
+                    .list_state()
+                    .logical_scroll_top()
+                    .item_ix,
+                11,
+                "the other pane lands at its saved section"
+            );
+            assert_eq!(
+                r.pane
+                    .content
+                    .read(cx)
+                    .list_state()
+                    .logical_scroll_top()
+                    .item_ix,
+                6,
+                "the active pane keeps its own section"
+            );
+            let recorded = r.recorded_split(cx).unwrap();
+            assert_eq!(recorded.note, "Cedar.md");
+            assert!(!recorded.active_left);
+            assert_eq!(recorded.position.item, 11);
+        } else {
+            assert!(r.split.is_none(), "a missing second note restores one pane");
+            assert!(r.document_ready(), "the remaining note is usable");
+        }
+    });
+    fixture
+}
+
+#[gpui::test]
+fn split3522_relaunch_restores_both_panes(cx: &mut gpui::TestAppContext) {
+    let _fixture = restored_split(cx, true);
+}
+
+#[gpui::test]
+fn split3522_missing_second_note_restores_one_pane(cx: &mut gpui::TestAppContext) {
+    let _fixture = restored_split(cx, false);
+}

@@ -54,6 +54,12 @@ webp = { version = "=0.3.1", default-features = false }
 [target.'cfg(windows)'.dependencies]
 okilum-write-authority = { path = "../okilum-write-authority" }
 
+# In-app video on macOS (#3568): AVFoundation/CoreVideo system frameworks
+# through the objc2 versions the workspace already pins; nothing is bundled.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.4"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+
 [dev-dependencies]
 # Private writer state and temp directory per test process (#3271).
 okilum-write-authority = { path = "../okilum-write-authority", features = ["test-isolation"] }

@@ -91,3 +91,4 @@ thread then spends ~55 s after `first_ui_stage` before `note_open_set_text`.
 | `budgets.json` | product budgets and hosted ceilings |
 | `notes.py`, `manifest.json` | the pinned notes |
 | `test_speed.py` | verdict, pairing, controls and pin tests |
+| `typing_phases.py` | #3564: splits each typing sample into inject / apply / tick wait / frame / pacing from the app's own stamps (`frame_start_ns`, `presented_ns`); with a `build-linux-trace.sh` binary and `--trace`, the frame into draw phases and present |

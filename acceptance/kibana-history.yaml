@@ -1,0 +1,54 @@
+# State: an open synthetic vault with one saved Kibana source served by the
+#   debug fake_kibana example (603 synthetic events, 2026-11-01..05); the rig
+#   has no OS Secret Service, so the key cannot be stored.
+# Action: open the source's okilum://logs link, enter the API key, Refresh,
+#   then choose to use the key for this session only.
+# Visible: the Kibana window loads history from the server: status, the
+#   linked source and rows with the synthetic event fields (#3538, #1441).
+note: |
+  # Kibana History Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+kibana:
+  scenario: sync
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: link-opens-kibana-window
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: key-typed
+    # The key field (placeholder 'Encoded API key') under Environment.
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    text: History loaded
+    wait: 8
+  - id: rows-from-server
+    text: Synthetic investigation event
+    wait: 1
+  - id: first-page-of-server-total
+    text: Loaded 200 of
+    wait: .4
+  - id: connected-to-fake-server
+    text: Kibana 10.1.2
+    wait: .4
+  - id: source-field-visible
+    text: Checkout
+    wait: .4

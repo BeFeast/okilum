@@ -1152,6 +1152,7 @@ impl Render for Reader {
         self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
+        self.restore_ui_split(window, cx);
         self.record_ui_state(window.is_window_active(), cx);
         {
             let _timing =
@@ -1812,6 +1813,12 @@ impl Reader {
                     this.focus_other_pane(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &FocusLeftPane, window, cx| {
+                this.focus_pane_side(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusRightPane, window, cx| {
+                this.focus_pane_side(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleBacklinks, window, cx| {
                 this.toggle_panel(reader_layout::Panel::Backlinks, window, cx)
             }))

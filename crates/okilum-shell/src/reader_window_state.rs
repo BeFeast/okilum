@@ -423,7 +423,7 @@ impl Reader {
         let root = self.vault_root.clone();
         let quick_folders = self.single_file.then(|| self.quick_folders.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let (watcher, changes, error) = cx
+            let (watcher, changes, error, poll_unavailable) = cx
                 .background_executor()
                 .spawn(async move {
                     #[cfg(test)]
@@ -434,7 +434,10 @@ impl Reader {
                         .as_ref()
                         .and_then(|folders| watcher.watch_folders(folders).err());
                     let changes = watcher.poll();
-                    (watcher, changes, error)
+                    let poll_unavailable = watcher
+                        .polling_status()
+                        .is_some_and(|status| status.unavailable);
+                    (watcher, changes, error, poll_unavailable)
                 })
                 .await;
             let _ = this.update_in_own_window(cx, |this, window, cx| {
@@ -446,6 +449,7 @@ impl Reader {
                 }
                 this.watcher_poll_active = false;
                 this.watcher = Some(watcher);
+                this.update_network_poll_availability(poll_unavailable, cx);
                 if let Some(error) = error {
                     let message = format!("Automatic folder updates unavailable: {error}");
                     if this.link_notice.as_deref() != Some(message.as_str()) {

@@ -1,0 +1,34 @@
+# A synthetic network vault uses the real metadata poller. Moving its root
+# out of reach makes the next background listing fail without a manual scan.
+appearance: light
+note: |
+  # Network sentinel
+
+  Original text remains visible.
+region: [300, 90, 800, 540]
+ready_text: Original text remains visible
+wait_for_vault: 30
+network_vault: true
+steps:
+  - id: periodic-refresh
+    region: [0, 0, 1366, 120]
+    text_order: [Periodic refresh, Rescan]
+  - id: disconnect
+    network_online: false
+    wait: 12
+    region: [0, 0, 1366, 120]
+    text_order: [Network drive unavailable, Retry]
+  - id: retained-note
+    text: Original text remains visible
+  - id: reconnect
+    network_online: true
+    vault_replace:
+      path: scenario.md
+      before: Original text remains visible.
+      after: Updated from another client.
+    wait: 12
+    text: Updated from another client
+  - id: periodic-refresh-restored
+    region: [0, 0, 1366, 120]
+    text_order: [Periodic refresh, Rescan]
+    text_absent: Network drive unavailable

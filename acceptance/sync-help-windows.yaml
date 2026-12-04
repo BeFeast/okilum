@@ -1,0 +1,49 @@
+# Settings → Sync → Advanced → Help: connect a computer (#3532, Refs #2490).
+# The bundled written guide tells a Windows user to install with Setup.exe
+# and to allow both Windows Firewall prompts. Before the fix the sheet says
+# the guide covers Linux and macOS only and never mentions the firewall.
+note: |
+  # Garden ledger
+
+  Seed orders and planting dates.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: Garden ledger
+steps:
+  - id: settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 2
+    region: [292, 100, 782, 545]
+    text: Features
+  - id: sync-settings
+    click_word: Sync
+    click_region: [300, 380, 160, 40]
+    wait: 2
+    region: [292, 100, 782, 545]
+    text: Add computer
+  - id: sync-scrolled
+    scroll: [770, 500, 2000]
+    wait: 1
+    region: [292, 100, 782, 545]
+    text: Advanced
+  - id: sync-advanced
+    click_word: Advanced
+    click_region: [460, 130, 610, 510]
+    wait: 1
+    region: [292, 100, 782, 545]
+    text_absent: Network, existing
+  - id: help-button
+    scroll: [770, 500, 60]
+    wait: 1
+    region: [292, 100, 782, 545]
+    text: "Help:"
+  - id: sync-help-windows
+    click_word: "Help:"
+    click_region: [460, 130, 610, 510]
+    wait: 1.5
+    text: Firewall

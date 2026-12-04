@@ -56,7 +56,7 @@ fn record_open_readers(cx: &mut App) {
 #[derive(Default)]
 pub(crate) struct Session {
     root: PathBuf,
-    workspace: Option<(PathBuf, u64)>,
+    pub(crate) workspace: Option<(PathBuf, u64)>,
     pub(super) restoring_workspace: bool,
     last: Option<Layout>,
     active: bool,
@@ -86,6 +86,8 @@ pub(crate) struct Session {
     source_reader_position: Option<ListOffset>,
     pub(crate) source_highlight_pending: bool,
     reader_position_pending: bool,
+    /// The saved second pane, reopened once the active pane is restored (#3522).
+    pub(crate) split_restore: Option<reader_pane::SplitRestore>,
     pub(crate) ready: bool,
     pub(crate) interacted: bool,
 }
@@ -167,6 +169,15 @@ impl Reader {
         }
         if known && saved.note.is_empty() && !explicit {
             self.show_empty_vault(window, cx);
+        }
+        if known
+            && saved.note == self.pane.current_rel
+            && !saved.note.is_empty()
+            && (!explicit || replay)
+            && !interacted
+            && self.pane.queued_open_note.is_none()
+        {
+            self.queue_split_restore(saved.split.clone());
         }
         if known && saved.note == self.pane.current_rel {
             let visits: Vec<_> = saved
@@ -436,6 +447,7 @@ impl Reader {
                 self.ui_state.live_preview
             },
             source_scroll: offset,
+            split: self.recorded_split(cx),
         };
         if self.ui_state.last.as_ref() != Some(&saved) || (active && !self.ui_state.active) {
             self.ui_state.last = Some(saved.clone());

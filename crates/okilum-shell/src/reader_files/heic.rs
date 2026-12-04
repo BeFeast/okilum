@@ -7,10 +7,9 @@
 //! A missing decoder is reported in words the reader can act on.
 use super::*;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod primary;
 #[cfg(windows)]
 mod windows;
@@ -36,16 +35,12 @@ impl Asset for HeicImage {
 
 /// Why the platform could not decode at all, independent of the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[allow(dead_code)] // Each platform constructs only its own codec failures.
 enum Missing {
-    LinuxTool = 1,
-    LinuxCodec = 2,
-    WindowsCodec = 3,
+    LinuxTool,
+    LinuxCodec,
+    WindowsCodec,
 }
-
-/// The last decoder verdict. A missing codec is a property of the system, so
-/// the most recent decode that reached a decoder decides the fallback text.
-static MISSING: AtomicU8 = AtomicU8::new(0);
 
 // macOS always has `sips`; only Linux and Windows report a missing decoder.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -54,36 +49,47 @@ struct MissingDecoder(Missing);
 
 impl std::fmt::Display for MissingDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(message(Some(self.0)))
+        f.write_str(missing_decoder_message(self.0))
     }
 }
 
 impl std::error::Error for MissingDecoder {}
 
-fn message(missing: Option<Missing>) -> &'static str {
+fn missing_decoder_message(missing: Missing) -> &'static str {
     match missing {
-        None => "This image couldn’t be read.",
-        Some(Missing::LinuxTool) => {
+        Missing::LinuxTool => {
             "HEIC/HEIF images need libheif’s heif-convert (package libheif-examples or libheif)."
         }
-        Some(Missing::LinuxCodec) => {
+        Missing::LinuxCodec => {
             "This HEIC/HEIF image needs a libheif decoder plugin for its codec (HEVC: libheif-plugin-libde265)."
         }
-        Some(Missing::WindowsCodec) => {
+        Missing::WindowsCodec => {
             "HEIC/HEIF images need Microsoft’s HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store."
         }
     }
 }
 
-/// Fallback text for a HEIC preview that failed: names the missing system
-/// decoder when that is the cause, otherwise the ordinary unreadable message.
-pub(super) fn unreadable_message() -> &'static str {
-    message(match MISSING.load(Ordering::Relaxed) {
-        1 => Some(Missing::LinuxTool),
-        2 => Some(Missing::LinuxCodec),
-        3 => Some(Missing::WindowsCodec),
-        _ => None,
-    })
+#[derive(Debug)]
+struct InvalidHeifHeader;
+
+const INVALID_HEIF_HEADER: &str = "This file is not a HEIC or HEIF image.";
+
+impl std::fmt::Display for InvalidHeifHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(INVALID_HEIF_HEADER)
+    }
+}
+
+impl std::error::Error for InvalidHeifHeader {}
+
+/// Only report authored diagnostics. The asset retains this error with its image.
+pub(super) fn preview_error_message(error: &anyhow::Error) -> Option<&'static str> {
+    if let Some(MissingDecoder(missing)) = error.downcast_ref::<MissingDecoder>() {
+        return Some(missing_decoder_message(*missing));
+    }
+    error
+        .is::<InvalidHeifHeader>()
+        .then_some(INVALID_HEIF_HEADER)
 }
 
 #[cfg(target_os = "linux")]
@@ -137,25 +143,14 @@ fn decode(path: &Path) -> anyhow::Result<Vec<u8>> {
         source.len() <= 50 * 1024 * 1024,
         "HEIC image exceeds the 50 MiB preview limit"
     );
-    anyhow::ensure!(looks_like_heif(&source), "Not a HEIC/HEIF file");
-    // libheif's converter writes every top-level image; keep only the
-    // primary (#2177). sips and WIC already decode the primary image.
-    #[cfg(target_os = "linux")]
+    anyhow::ensure!(looks_like_heif(&source), InvalidHeifHeader);
+    // libheif writes all visible stills and sips can choose the first one
+    // even when pitm names another. Preserve the primary in the snapshot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     primary::primary_only(&mut source);
     let snapshot = directory.path().join("source.heic");
     std::fs::write(&snapshot, source)?;
-    let result = run_platform_decoder(directory.path(), &snapshot);
-    match &result {
-        Ok(()) => MISSING.store(0, Ordering::Relaxed),
-        Err(error) => match error.downcast_ref::<MissingDecoder>() {
-            Some(MissingDecoder(missing)) => MISSING.store(*missing as u8, Ordering::Relaxed),
-            None if error.downcast_ref::<DecoderFailed>().is_some() => {
-                MISSING.store(0, Ordering::Relaxed)
-            }
-            None => {}
-        },
-    }
-    result?;
+    run_platform_decoder(directory.path(), &snapshot)?;
     let png = directory.path().join("preview.png");
     #[cfg(target_os = "linux")]
     let png = if png.is_file() {
@@ -340,7 +335,6 @@ mod tests {
         );
         std::fs::write(&path, FIXTURE).unwrap();
         assert!(decode(&path).is_ok(), "A repaired file must decode again");
-        assert_eq!(unreadable_message(), message(None));
     }
 
     /// The hosted Windows runner has no HEIF/HEVC Store extensions, so CI sets
@@ -357,7 +351,6 @@ mod tests {
             Ok(png) => {
                 assert_ne!(expect, "missing", "expected the missing-codec fallback");
                 assert_still_pixels(&png);
-                assert_eq!(unreadable_message(), message(None));
             }
             Err(error) => {
                 assert_ne!(expect, "decoded", "{error:#}");
@@ -368,7 +361,9 @@ mod tests {
                     ),
                     "a valid HEIC must decode or name the missing codec: {error:#}"
                 );
-                assert!(unreadable_message().contains("HEIF Image Extensions"));
+                assert!(preview_error_message(&error)
+                    .unwrap()
+                    .contains("HEIF Image Extensions"));
             }
         }
         assert_eq!(std::fs::read(&path).unwrap(), FIXTURE);
@@ -381,10 +376,7 @@ mod tests {
         let path = directory.path().join("fake.heic");
         std::fs::write(&path, b"broken HEIC, longer than sixteen bytes").unwrap();
         let error = decode(&path).unwrap_err();
-        assert!(
-            error.to_string().contains("Not a HEIC/HEIF file"),
-            "{error}"
-        );
+        assert!(error.is::<InvalidHeifHeader>(), "{error}");
         assert!(looks_like_heif(FIXTURE));
         assert!(!looks_like_heif(&FIXTURE[..15]));
         let mut zero_length = FIXTURE.to_vec();
@@ -394,9 +386,14 @@ mod tests {
 
     #[test]
     fn issue2177_missing_decoder_messages_name_the_component() {
-        assert!(message(Some(Missing::LinuxTool)).contains("heif-convert"));
-        assert!(message(Some(Missing::LinuxCodec)).contains("libheif-plugin-libde265"));
-        assert!(message(Some(Missing::WindowsCodec)).contains("HEVC Video Extensions"));
+        let no_tool = anyhow::Error::new(MissingDecoder(Missing::LinuxTool)).into();
+        let damaged = anyhow::Error::new(InvalidHeifHeader).into();
+        let no_codec = anyhow::Error::new(MissingDecoder(Missing::LinuxCodec)).into();
+        let no_extensions = anyhow::Error::new(MissingDecoder(Missing::WindowsCodec)).into();
+        assert!(image_error_message(&no_codec).contains("libheif-plugin-libde265"));
+        assert_eq!(image_error_message(&damaged), INVALID_HEIF_HEADER);
+        assert!(image_error_message(&no_extensions).contains("HEVC Video Extensions"));
+        assert!(image_error_message(&no_tool).contains("heif-convert"));
         assert!(linux_codec_missing(
             "Could not decode image: Unsupported feature: Unsupported codec\n"
         ));

@@ -1,0 +1,88 @@
+# State: one Reader note with a link to a heading below the target's first screen.
+# Actions: open the note in a split from Document actions, focus the original,
+# then open the linked heading beside it from the link context menu.
+# Visible: the original note stays on the left and the target heading lands on the right.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 100, 806, 637]
+ready_text: Cedar forest trail
+note: |
+  # Cedar notebook
+
+  Cedar forest trail.
+
+  [[Meadow#River Crossing|Crossing]]
+generate:
+  - path: Meadow.md
+    kind: text
+    text: |
+      # Meadow notebook
+
+      Meadow entrance marker.
+
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+      - North
+      - East
+      - South
+      - West
+
+      ## River Crossing
+
+      Meadow river crossing.
+steps:
+  - id: note-menu
+    click: [1058, 69]
+    region: [740, 92, 610, 670]
+    text: Open in Split
+  - id: duplicate-note
+    click_word: Split
+    click_region: [740, 92, 610, 670]
+    wait: 1
+    text_order: [Cedar forest trail, Cedar forest trail]
+  - id: focus-original
+    keys: [Left]
+    mods: [ctrl, alt]
+  - id: link-menu
+    right_click: [360, 240]
+    region: [355, 242, 370, 350]
+    text: Open in Split
+  - id: open-linked-heading
+    click_word: Split
+    click_region: [355, 242, 370, 350]
+    wait: 1
+    region: [685, 100, 400, 637]
+    text: Meadow river crossing
+    text_absent: Meadow entrance marker
+  - id: original-still-visible
+    region: [280, 100, 400, 637]
+    text: Cedar forest trail

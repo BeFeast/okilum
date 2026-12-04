@@ -57,6 +57,7 @@ KEYS = ["open_ms", "control_open_ms", "open_over_control_ms", "document_stage_ms
         "jump.p50_ms", "jump.p95_ms", "jump.max_ms",
         # Text layout work per phase, counted by the TextView and its inline
         # elements (#3154): extra layout passes show here, not in frame counts.
+        "layout.open.text_view_layouts", "layout.open.inline_layouts", "layout.open.inline_prepaints",
         "layout.scroll.text_view_layouts", "layout.scroll.inline_layouts", "layout.scroll.inline_prepaints",
         "layout.jump.text_view_layouts", "layout.jump.inline_layouts", "layout.jump.inline_prepaints",
         # Timed phase (#3154): input on a wall-clock schedule, so these count
@@ -192,6 +193,10 @@ def controls(data, counts, theme=None, appearance=None):
     if data["scroll"]["frames"] == 0 or data["jump"]["frames"] == 0:
         problems.append("no timed frames")
     layout = data.get("layout") or {}
+    open_layout = layout.get("open") or {}
+    if any(open_layout.get(counter, 0) <= 0 for counter in
+           ("text_view_layouts", "inline_layouts", "inline_prepaints")):
+        problems.append("the probe recorded no open layout work")
     if any((layout.get(phase) or {}).get("inline_layouts", 0) == 0 for phase in ("scroll", "jump")):
         problems.append("the layout counters did not count any inline layout")
     timed = data.get("timed") or {}

@@ -58,7 +58,7 @@ pub fn import(input: &str) -> Result<(String, Discover)> {
     ensure!(input.len() <= 131_072, "Discover URL exceeds 128 KiB");
     let url = Url::parse(input).context("Enter a complete HTTPS Discover URL")?;
     ensure!(
-        url.scheme() == "https" && url.host_str().is_some(),
+        super::valid_endpoint_scheme(&url) && url.host_str().is_some(),
         "A Kibana source requires HTTPS"
     );
     ensure!(
@@ -240,7 +240,8 @@ impl Discover {
         );
         ensure!(
             self.query.language == "kuery",
-            "Only KQL (kuery) is supported; no Lucene substitution is made"
+            "Unsupported query language {}: only KQL (kuery) is supported; no Lucene substitution is made",
+            self.query.language
         );
         ensure!(self.query.query.len() <= 16_384, "KQL exceeds 16 KiB");
         ensure!(
@@ -266,6 +267,68 @@ impl Discover {
         self.filter_clauses()?;
         self.time.resolve(time::OffsetDateTime::now_utc())?;
         Ok(())
+    }
+    /// One readable line per Discover filter, keeping the pinned, disabled
+    /// and negated states visible after an import (#3540).
+    pub fn filter_summary(&self) -> Vec<String> {
+        fn scalar(value: &Value) -> String {
+            value
+                .get("query")
+                .unwrap_or(value)
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned)
+        }
+        fn clause(filter: &Value) -> Option<String> {
+            if let Some(query) = filter.get("query").and_then(Value::as_object) {
+                let (kind, body) = query.iter().next()?;
+                let (field, value) = body.as_object()?.iter().next()?;
+                return Some(match kind.as_str() {
+                    "terms" => format!("{field}: one of {value}"),
+                    _ => format!("{field}: {}", scalar(value)),
+                });
+            }
+            if let Some(range) = filter.get("range").and_then(Value::as_object) {
+                let (field, limits) = range.iter().next()?;
+                let limits = limits.as_object()?;
+                let parts: Vec<_> = [("gte", ">="), ("gt", ">"), ("lte", "<="), ("lt", "<")]
+                    .iter()
+                    .filter_map(|(op, sign)| {
+                        limits
+                            .get(*op)
+                            .map(|v| format!("{field} {sign} {}", scalar(v)))
+                    })
+                    .collect();
+                return (!parts.is_empty()).then(|| parts.join(" and "));
+            }
+            let field = filter.get("exists")?.get("field")?.as_str()?;
+            Some(format!("{field} exists"))
+        }
+        self.filters
+            .iter()
+            .map(|filter| {
+                let meta = filter.get("meta");
+                let flag =
+                    |key| meta.and_then(|m| m.get(key)).and_then(Value::as_bool) == Some(true);
+                let mut line = String::new();
+                if filter["$state"]["store"] == "globalState" {
+                    line.push_str("pinned ");
+                }
+                if flag("disabled") {
+                    line.push_str("disabled ");
+                }
+                if flag("negate") {
+                    line.push_str("NOT ");
+                }
+                let label = meta
+                    .and_then(|m| m.get("alias"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| clause(filter))
+                    .unwrap_or_else(|| "custom filter".into());
+                line.push_str(&label);
+                line
+            })
+            .collect()
     }
     pub fn filter_clauses(&self) -> Result<(Vec<Value>, Vec<Value>)> {
         let mut yes = Vec::new();

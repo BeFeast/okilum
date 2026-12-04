@@ -29,7 +29,8 @@ contract; the compatibility runner does not implement these native features.
 - An absolute time interval stays fixed. Ask before switching it to a rolling
   interval for live following.
 - Preserve imported sort, support reverse sort and lazy paging, and expose
-  reconnecting and caught-up states. A background tab continues until closed.
+  reconnecting and caught-up states. Each source has its own window and keeps
+  following while another source is in front.
 - Include late arrivals whose event time falls inside the selected period.
   Timestamp watermarking alone cannot satisfy this requirement.
 - Keep loaded events in session memory only, including all fields. JSONL export
@@ -91,8 +92,10 @@ rewrite its verdict or establish general KQL/late-event/five-second acceptance.
 
 ## First implementation slice (#1441)
 
-Settings → Logs → Kibana sources opens a vault-scoped remote source window
-using the existing Log view rows, details, columns, histogram and selection.
+Settings → Logs → Kibana sources opens the vault’s source picker. Choosing
+a saved environment opens or raises its window within that vault, with its
+own session and the existing Log view rows, details, columns, histogram and
+selection. An `okilum://logs` link opens or reuses the named source’s window.
 Imported sources are saved under the existing application state directory, in
 `remote-log-sources/<canonical-vault-path-hash>.json`. A moved vault path currently
 has a separate local source scope. Keys use GPUI's OS credential API with a
