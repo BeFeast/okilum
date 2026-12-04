@@ -874,18 +874,8 @@ const OUTLINE_PADDING_Y: f32 = 4.;
 /// Places shown per linking note before «Show N more» (#394).
 const BACKLINK_PLACES_SHOWN: usize = 3;
 
-/// A note's display title from its first 16 KiB: first `# ` heading, then a
-/// frontmatter `title:`, else `None` (callers fall back to the file name).
-fn display_title(path: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let mut head = Vec::with_capacity(16 * 1024);
-    std::fs::File::open(path)
-        .ok()?
-        .take(16 * 1024)
-        .read_to_end(&mut head)
-        .ok()?;
-    display_title_bytes(&head)
-}
+#[cfg(test)]
+use okilum_shell_kit::quick_open::display_title;
 
 fn display_title_source(source: &str) -> Option<String> {
     // Reconciliation already owns these bytes; do not miss an H1 after a long

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 239850,
+      "max_lines": 238800,
       "measured": {
-        "lines": 238751,
-        "commit": "Editor list and fence split (#3515)",
-        "date": "2026-12-03",
-        "lowered_from": 241250,
-        "reason": "Moved pure list continuation, list indent and code fence edits into okilum-shell-editor (-1,402 lines from okilum-shell, #3515, epic #3241)."
+        "lines": 238264,
+        "commit": "Quick Open result presentation split (#3516)",
+        "date": "2026-12-04",
+        "lowered_from": 239850,
+        "reason": "Moved Quick Open result section assembly, title/location/snippet formatting, row presentation helpers and pure unit tests into okilum-shell-kit (-1,097 lines from okilum-shell, #3516, epic #3241)."
       },
       "raised": [
         {
