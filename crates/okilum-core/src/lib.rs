@@ -21,6 +21,7 @@ pub mod canvas;
 pub mod capture;
 mod change_detection;
 pub mod code_language;
+pub mod control_plane;
 #[cfg(any(unix, windows))]
 pub mod daily_notes;
 #[cfg(all(unix, feature = "brain"))]

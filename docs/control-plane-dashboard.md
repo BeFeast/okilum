@@ -161,8 +161,30 @@ reply: {kind: t3_thread, env: "<t3 env>", thread_id: "<manager thread>"}
 answer: null    # {text, at, via: okilum|assistant|telegram, operation_id}
 ```
 
-Rollup: `{version, generated_at, projects: [{project, area, urgent, answer,
-new_results, running, oldest_blocking_at, topics: [{id, title, open, last_at}]}]}`.
+Rollup, as the overseer writes it (`control-plane-rollup/v1`): `{schema,
+generated, generator, open, blocking, projects: {<project>: {open, blocking,
+last_at, topics: {<topic id>: {title, open, blocking, last_at}}}}}`. It covers
+open items and everything touched in the last 7 days. The fields this note
+first proposed (`area`, `new_results`, `running`, `oldest_blocking_at`) are not
+written yet; slice 5 asks for them when the Projects card needs them.
+
+### Reader (#3577)
+
+`okilum_core::control_plane::load` walks the vault (no symlinks, depth ≤ 7,
+hidden folders skipped) for `…/ops/items/YYYY-MM.jsonl`, reads each file up to
+8 MiB and folds it: per `id` the highest `rev` wins (on a tie the later line,
+and a differing tie is reported). Items group by their `project` field, not by
+folder, since the overseer files unmapped projects into a shared folder. Topics
+are ordered by last activity and items by `at`, oldest first; `supersedes`
+is kept and mirrored as `superseded_by`. Each bad line (not UTF-8, not JSON,
+another schema, a non-ULID id, an unknown kind, status, reply or answer channel,
+a non-RFC 3339 `at`) is reported with its file and line, and the rest of the
+file still loads. A dangling `supersedes` is reported too. The fold is rebuilt
+on every load; there is no index on disk to delete. Check it with:
+
+```sh
+okilum-cored control-plane --vault <vault> [--project <slug>] --format json
+```
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 
