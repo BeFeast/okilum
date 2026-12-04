@@ -392,8 +392,12 @@ def generate_video(spec, target):
             '-f', 'lavfi', '-i',
             f'sine=frequency={float(audio_hz)}:sample_rate=48000:duration={total_secs}',
         ]
+    # `noise: N` adds temporal grain, so the clip costs the decoder as much as
+    # real camera footage; the frame still averages to its flat color.
+    noise = spec.get('noise')
+    grain = f',noise=alls={int(noise)}:allf=t' if noise else ''
     args += [
-        '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+        '-filter_complex', f'[0:v][1:v]concat=n=2:v=1:a=0{grain}[v]',
         '-map', '[v]',
     ]
     if audio_hz is not None:
@@ -401,7 +405,21 @@ def generate_video(spec, target):
         args += ['-map', '2:a:0', '-c:a', acodec, '-ac', '2', '-ar', '48000']
     else:
         args += ['-an']
-    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container]
+    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p']
+    if 'preset' in spec:
+        args += ['-preset', str(spec['preset'])]
+    bitrate = spec.get('bitrate')
+    if bitrate is not None:
+        require(vcodec in ('libx264', 'libx265'), f'Fixture bitrate requires libx264/libx265: {spec}')
+        args += ['-b:v', str(bitrate)]
+        if vcodec == 'libx264':
+            # Constant bitrate with HRD filler NAL units, so a flat test pattern still
+            # produces a camera-sized file whose bytes all pass through the decoder.
+            args += ['-minrate', str(bitrate), '-maxrate', str(bitrate), '-bufsize', str(bitrate),
+                     '-x264-params', 'nal-hrd=cbr:force-cfr=1']
+    if 'vtag' in spec:
+        args += ['-tag:v', str(spec['vtag'])]
+    args += ['-f', container]
     rotation = spec.get('rotation')
     if rotation is None:
         command(*args, str(target))
@@ -413,6 +431,11 @@ def generate_video(spec, target):
             command('ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-display_rotation',
                     str(rotation), '-i', str(unrotated), '-map', '0', '-c', 'copy',
                     '-f', container, str(target))
+    min_mib = spec.get('min_mib')
+    if min_mib is not None:
+        size = target.stat().st_size
+        require(size >= float(min_mib) * 1024 * 1024,
+                f'Video fixture is {size} bytes, below min_mib {min_mib}: {target.name}')
 
 
 def write_fixtures(vault, specs):

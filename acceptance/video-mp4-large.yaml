@@ -1,0 +1,95 @@
+# #3583: large camera MP4 files must play inside the AppImage with its
+# bundled decoder. A 150 MB 1080p H.264/AAC clip (25 Mbit/s, index at the
+# end) and an HEVC MP4 play, advance from red to green and stop to silence.
+# A 4K HEVC camera clip with grain must keep pace with its own clock: its
+# green half must be on screen 1.5 s after its timestamp. A decoder slower
+# than real time (FFmpeg without x86 assembly) still shows red there.
+# An AV1 MP4, which the bundle cannot decode, shows the reason under Play
+# and keeps the system-player action.
+appimage: true
+generate:
+  - {path: Production.mp4, kind: video, vcodec: libx264, preset: ultrafast, width: 1920, height: 1080, fps: 30, bitrate: 25M, min_mib: 140, audio_hz: 440, segment_seconds: 24}
+  - {path: Phone.mp4, kind: video, vcodec: libx265, vtag: hvc1, width: 1280, height: 720, fps: 30, audio_hz: 440, segment_seconds: 4}
+  - {path: Camera4K.mp4, kind: video, vcodec: libx265, vtag: hvc1, preset: ultrafast, width: 3840, height: 2160, fps: 30, bitrate: 26M, noise: 12, audio_hz: 440, segment_seconds: 6}
+  - {path: Web.mp4, kind: video, vcodec: libsvtav1, segment_seconds: 2}
+open: Production.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [314, 130, 380, 55]
+ready_text: "0:48"
+wait_for_vault: 20
+steps:
+  - id: large-ready
+    text: Play
+    region: &controls [314, 190, 520, 36]
+  - &play
+    id: large-play
+    click_word: Play
+    click_region: &play_button [314, 190, 200, 36]
+    wait: 1
+    text: Playing
+    appimage_decoder: true
+    region: *controls
+    pixels:
+      region: &center [540, 260, 100, 140]
+      expression: &red 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 14000
+    audio: {duration: 0.6, min_rms: 0.05, tone_hz: 440, min_tone_ratio: 0.5}
+  - &advance
+    id: large-green
+    wait: 24
+    text: Playing
+    region: *controls
+    pixels:
+      region: *center
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 14000
+  - &stop
+    id: large-stop
+    click_word: Stop
+    click_region: [314, 190, 260, 36]
+    wait: 0.4
+    text: Play
+    region: *controls
+    audio: {duration: 0.4, max_rms: 0.01}
+  - {id: find-hevc, keys: [k], mods: [ctrl]}
+  - {id: type-hevc, type: Phone.mp4}
+  - id: open-hevc
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: *controls
+  - {<<: *play, id: hevc-play}
+  - {<<: *advance, id: hevc-green, wait: 4}
+  - {<<: *stop, id: hevc-stop}
+  - {id: find-4k, keys: [k], mods: [ctrl]}
+  - {id: type-4k, type: Camera4K.mp4}
+  - id: open-4k
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: *controls
+  - {<<: *play, id: 4k-play}
+  # Green starts at 0:06 of the clip; 4k-play already waited 1 s after Play.
+  - {<<: *advance, id: 4k-green-on-time, wait: 6.5}
+  - {<<: *stop, id: 4k-stop}
+  - {id: find-av1, keys: [k], mods: [ctrl]}
+  - {id: type-av1, type: Web.mp4}
+  - id: open-av1
+    keys: [Return]
+    wait: 0.8
+    text: Play
+    region: *controls
+  - id: av1-reason
+    click_word: Play
+    click_region: *play_button
+    wait: 1
+    text: does not support the video codec
+    region: [314, 229, 520, 28]
+  - id: av1-fallback
+    text: Open with default app
+    region: [314, 256, 520, 43]

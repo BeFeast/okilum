@@ -33,6 +33,12 @@ const FFMPEG_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const LATE_DROP_THRESHOLD: Duration = Duration::from_millis(250);
 
+/// Video decoder threads: 4K and 1080p60 HEVC camera clips need more than two
+/// to keep real time on a laptop CPU (#3583); four leaves room for the UI.
+fn video_decode_threads(available: Option<usize>) -> usize {
+    available.unwrap_or(2).clamp(2, 4)
+}
+
 fn ffmpeg_command() -> Command {
     // Resolve relative to the running executable so AppImage mounts and
     // extract-and-run work without adding private helpers to PATH.
@@ -899,6 +905,8 @@ fn decode_video(
 ) -> anyhow::Result<()> {
     let (mut reader, writer) = UnixStream::pair()?;
     reader.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let decode_threads =
+        video_decode_threads(thread::available_parallelism().ok().map(usize::from)).to_string();
     // Pass the already checked, seekable file as stdin. A file protocol and
     // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
     let mut child = ffmpeg_command()
@@ -914,7 +922,7 @@ fn decode_video(
         .args(container.ffmpeg_input_args())
         .args([
             "-threads",
-            "2",
+            &decode_threads,
             "-i",
             "/proc/self/fd/0",
             "-map",
@@ -1118,6 +1126,14 @@ mod tests {
             clock.position(None, t0 + Duration::from_millis(5250)),
             Duration::from_millis(1000)
         );
+    }
+
+    #[test]
+    fn video_decode_threads_stay_between_two_and_four() {
+        assert_eq!(video_decode_threads(None), 2);
+        assert_eq!(video_decode_threads(Some(1)), 2);
+        assert_eq!(video_decode_threads(Some(3)), 3);
+        assert_eq!(video_decode_threads(Some(16)), 4);
     }
 
     #[test]
