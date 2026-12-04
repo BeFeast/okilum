@@ -987,13 +987,7 @@ impl Reader {
                     .child(preview.details.clone()),
             );
         if preview.image {
-            let image = super::reader_image::ReaderImage::new(image_source(preview.path.clone()))
-                .with_error_message(image_error_message(&preview.path));
-            if let Some(cache) = &preview.image_cache {
-                view = view.child(image.with_cache(cache.clone()));
-            } else {
-                view = view.child(image);
-            }
+            view = view.children(file_image(preview, window, cx));
         }
         v_flex()
             .id("reader-file-preview")
@@ -1044,14 +1038,40 @@ fn is_heic(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif"))
 }
 
-/// A HEIC that fails because the system has no decoder says which component
-/// to install (#2177); every other failed image keeps the plain message.
-fn image_error_message(path: &Path) -> &'static str {
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    if is_heic(path) {
-        return heic::unreadable_message();
+const UNREADABLE_IMAGE: &str = "This image couldn’t be read.";
+
+fn file_image(preview: &FilePreview, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    // The file viewer can explain the decoder error stored with this asset.
+    // GPUI's generic image fallback does not receive the error.
+    let source = match image_source(preview.path.clone()) {
+        ImageSource::Custom(load) => match load(window, cx)? {
+            Ok(image) => image.into(),
+            Err(error) => {
+                return Some(
+                    div()
+                        .debug_selector(|| "reader-image-unreadable".into())
+                        .child(image_error_message(&error))
+                        .into_any_element(),
+                );
+            }
+        },
+        source => source,
+    };
+    let image = super::reader_image::ReaderImage::new(source).with_error_message(UNREADABLE_IMAGE);
+    Some(match &preview.image_cache {
+        Some(cache) => image.with_cache(cache.clone()).into_any_element(),
+        None => image.into_any_element(),
+    })
+}
+
+fn image_error_message(error: &ImageCacheError) -> &'static str {
+    match error {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        ImageCacheError::Other(error) => {
+            heic::preview_error_message(error).unwrap_or(UNREADABLE_IMAGE)
+        }
+        _ => UNREADABLE_IMAGE,
     }
-    "This image couldn’t be read."
 }
 
 /// What a failed preview tells the reader: the authored reason, or plain
@@ -1116,11 +1136,11 @@ mod tests {
             std::fs::write(&path, b"dispatch checks only; not decoded here").unwrap();
             let preview = FilePreview::load(directory.path(), name).unwrap();
             assert!(preview.image, "HEIC must open the existing image viewer");
-            assert!(matches!(image_source(path.clone()), ImageSource::Custom(_)));
-            assert_eq!(image_error_message(&path), heic::unreadable_message());
+            assert!(matches!(image_source(path), ImageSource::Custom(_)));
         }
+        let unknown = anyhow::anyhow!("decoder failed").into();
         assert_eq!(
-            image_error_message(Path::new("ordinary.png")),
+            image_error_message(&unknown),
             "This image couldn’t be read."
         );
         assert!(matches!(
