@@ -674,7 +674,7 @@ class SprintQuitTests(unittest.TestCase):
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='120 0')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertIn('right before the replacement; reopening the installed Okilum unchanged', result.stdout)
-        self.assertEqual(calls, ['quit', 'open /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit', 'open -g -j /Applications/Okilum.app'])
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -734,14 +734,14 @@ class SprintQuitTests(unittest.TestCase):
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
             idle='0', foreground='t3 t3 okilum okilum')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit', 'open /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit', 'open -g -j /Applications/Okilum.app'])
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
                  dict(foreground='t3 t3 unknown', expected=['quit']),
                  dict(foreground='t3 t3 unknown', call='close_for_replacement',
                       quit='cancel-then-exit', exit_after=2,
-                      expected=['quit', 'open /Applications/Okilum.app'])]
+                      expected=['quit', 'open -g -j /Applications/Okilum.app'])]
         for case in cases:
             expected = case.pop('expected')
             with self.subTest(case=case):
@@ -848,7 +848,16 @@ class SprintQuitTests(unittest.TestCase):
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         self.assertLess(script.index('ditto "$bundle_stage" "$app"'), restart)
         self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage launch'))
-        self.assertLess(restart, script.index('open "$app"\nrestore_on_failure=0'))
+        self.assertLess(restart, script.index('open -g -j "$app"\nrestore_on_failure=0'))
+
+    def test_sprint_never_activates_the_app(self):
+        # #3585: every launch from the Sprint is background and hidden, so Okilum
+        # never takes focus from the app Oleg is using.
+        script = SCRIPT.read_text()
+        opens = [line for line in script.splitlines() if re.match(r'\s*open\b.*\$app', line)]
+        self.assertEqual(len(opens), 2, opens)
+        for line in opens:
+            self.assertIn('open -g -j "$app"', line)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

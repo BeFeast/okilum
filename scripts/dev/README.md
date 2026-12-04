@@ -61,7 +61,9 @@ What it does:
    a probe is unknown, or Okilum stays open, the build is kept and the Sprint
    exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
    guard blocks replacement after Sprint closed Okilum, the installed app is
-   reopened unchanged. The previous app is
+   reopened unchanged. Every Sprint launch (the new build, or the unchanged
+   reopen) uses `open -g -j`: Okilum starts in the background and hidden and
+   never takes focus from the app in use (#3585). The previous app is
    kept in `…/sprint/staging.noindex/previous-Okilum.app`. If the new app fails
    before launch, the previous one is put back. The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets

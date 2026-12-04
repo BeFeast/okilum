@@ -627,7 +627,8 @@ close_for_replacement() {
         defer_for_user "$APP_IDLE" replacement || true
         if ((CLOSED_BY_SPRINT)); then
             echo 'Blocked right before the replacement; reopening the installed Okilum unchanged.'
-            open "$app" || true
+            # Background, hidden, no activation: never take focus from Oleg (#3585).
+            open -g -j "$app" || true
         fi
         return "$SPRINT_DEFERRED"
     fi
@@ -941,7 +942,10 @@ fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
-open "$app"
+# Start the new build in the background and hidden (-g -j): the user keeps focus
+# on whatever app they are using. One start is still needed even when Okilum was
+# not running, because the app moves Sync from the old location on start (#3585).
+open -g -j "$app"
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
 # Report what launchd runs; a missing helper is a warning, not a failure.
