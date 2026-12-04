@@ -14,7 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(startsWith(github.ref, 'refs/heads/sips-reference/') && '["macos-15"]' || '["macos-15","windows-2022"]') }}
+        # Literal labels only: scripts/ci/test_runner_labels.py checks runs-on statically.
+        os: [macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:

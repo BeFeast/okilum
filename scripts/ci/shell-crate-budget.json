@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 238800,
+      "max_lines": 239000,
       "measured": {
         "lines": 238264,
         "commit": "Quick Open result presentation split (#3516)",
@@ -31,6 +31,13 @@
           "pr": "#3351",
           "date": "2026-11-29",
           "reason": "Search palette match count (#3350, critical): main already measured 243,576 after #3335/#3347; the Quick open footer count in quick_open.rs adds +21. The palette has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 239000,
+          "from": 238800,
+          "pr": "#3544",
+          "date": "2026-12-04",
+          "reason": "Red main (#3544): direct pushes after the #3516 split added +629 lines to okilum-shell (split Reader panes 4da9396f2/00bd34f34/21d1f1ecb/11f2e3244 +497, HEIF 4911e1cfd/a7ece4a14 +61, network refresh 55cd2f7e6 +55, Kibana windows 9746d003a +11, layout count 81aaa603f +5), putting main at 238,893 over 238,800; the Linux launcher/shortcut gate fix #3549 adds +37. Split Reader layout and its restore have no okilum-shell-<area> crate yet; follow-up for epic #3241."
         }
       ]
     }
