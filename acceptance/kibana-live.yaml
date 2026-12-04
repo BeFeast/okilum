@@ -48,16 +48,18 @@ steps:
     click_word: Start
     click_region: [360, 180, 200, 36]
     text: Following starts only after you choose
+  # The loaded totals describe the last completed snapshot even if the
+  # screenshot lands during the next traversal's Catching up status.
   - id: initial-traversal
     click_word: fixed
     click_region: [850, 190, 516, 180]
     region: [0, 211, 355, 450]
-    text_order: [Window traversal complete, Already indexed]
+    text_order: [Loaded 604 of 604, Already indexed]
     text_absent: Late arrival
     wait: 2
   - id: late-event-reconciled
     region: [0, 211, 355, 450]
-    text_order: [Window traversal complete, Already indexed, Late arrival]
+    text_order: [Loaded 605 of 605, Already indexed, Late arrival]
     text_absent: Outage arrival
     wait: 10
   - id: disconnected-rows-retained
@@ -67,7 +69,7 @@ steps:
     wait: 16
   - id: reconnected-event-reconciled
     region: [0, 211, 355, 450]
-    text_order: [Window traversal complete, Already indexed, Outage arrival, Late arrival]
+    text_order: [Loaded 606 of 606, Already indexed, Outage arrival, Late arrival]
     wait: 30
   - id: stopped-rows-retained
     click: [526, 198]

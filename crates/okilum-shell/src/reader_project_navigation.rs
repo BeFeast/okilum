@@ -724,7 +724,11 @@ impl Reader {
                             .ghost()
                             .label("Kibana sources…")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                reader_log::remote::show(this.vault_root.clone(), cx)
+                                reader_log::remote::show(
+                                    this.vault_root.clone(),
+                                    crate::linux_sprint::app_id(),
+                                    cx,
+                                )
                             })),
                     )
                     .child(

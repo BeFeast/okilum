@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -804,14 +805,14 @@ def run(args, scenario, output, result):
 
 
 def start_fake_kibana(server, spec, vault, state, log):
-    """Debug `fake_kibana` on a free loopback port plus the vault's saved source.
+    """Debug `fake_kibana` on a free loopback port plus the vault's saved sources.
 
     Writes only what the app itself would have written before: the vault's
-    link identity and one saved source in the isolated state directory. Returns
-    the process, the endpoint and an `okilum://logs` link for that source.
+    link identity and saved sources in the isolated state directory. Returns
+    the process, the endpoint and an `okilum://logs` link for the first source.
     """
     import uuid
-    require(set(spec) <= {'scenario', 'source', 'outage_after', 'outage_for'},
+    require(set(spec) <= {'scenario', 'source', 'sources', 'outage_after', 'outage_for'},
             f'Unknown kibana keys: {spec}')
     mode = spec.get('scenario', 'sync')
     outage_keys = {'outage_after', 'outage_for'}
@@ -824,9 +825,13 @@ def start_fake_kibana(server, spec, vault, state, log):
             require(type(seconds) is int and 0 < seconds < 2**32,
                     f'kibana {key} must be positive integer seconds')
             outage_args.extend(('--' + key.replace('_', '-'), str(seconds)))
-    source_spec = spec.get('source', {})
-    require(set(source_spec) <= {'name', 'pattern', 'time_field', 'columns', 'from', 'to', 'sort'},
-            f'Unknown kibana source keys: {source_spec}')
+    require(not {'source', 'sources'} <= set(spec), 'Use kibana source or sources')
+    source_specs = spec.get('sources', [spec.get('source', {})])
+    require(isinstance(source_specs, list) and source_specs, 'kibana sources must be a nonempty list')
+    for source_spec in source_specs:
+        require(isinstance(source_spec, dict) and
+                set(source_spec) <= {'name', 'pattern', 'time_field', 'columns', 'from', 'to', 'sort'},
+                f'Unknown kibana source keys: {source_spec}')
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
@@ -849,30 +854,33 @@ def start_fake_kibana(server, spec, vault, state, log):
         vault_id = str(uuid.uuid4())
         identity.parent.mkdir(exist_ok=True)
         identity.write_text(json.dumps({'version': 1, 'id': vault_id}))
-    pattern = source_spec.get('pattern', 'remote-*:events')
-    time_field = source_spec.get('time_field', '@timestamp')
-    discover = {
-        'data_view': pattern,
-        'query': {'language': 'kuery', 'query': ''},
-        'filters': [],
-        'columns': source_spec.get('columns', []),
-        'sort': [{'field': time_field, 'order': source_spec.get('sort', 'desc')}],
-        'time': {'from': source_spec.get('from', '2026-11-01T00:00:00Z'),
-                 'to': source_spec.get('to', '2026-11-05T00:00:00Z')},
-        'refresh_paused': True,
-    }
-    source = {
-        'id': str(uuid.uuid4()), 'name': source_spec.get('name', 'Synthetic Kibana'),
-        'endpoint': endpoint, 'discover': discover, 'index_pattern': pattern,
-        'time_field': time_field, 'scope_fields': [],
-    }
+    saved_sources = []
+    for source_spec in source_specs:
+        pattern = source_spec.get('pattern', 'remote-*:events')
+        time_field = source_spec.get('time_field', '@timestamp')
+        discover = {
+            'data_view': pattern,
+            'query': {'language': 'kuery', 'query': ''},
+            'filters': [],
+            'columns': source_spec.get('columns', []),
+            'sort': [{'field': time_field, 'order': source_spec.get('sort', 'desc')}],
+            'time': {'from': source_spec.get('from', '2026-11-01T00:00:00Z'),
+                     'to': source_spec.get('to', '2026-11-05T00:00:00Z')},
+            'refresh_paused': True,
+        }
+        saved_sources.append({
+            'id': str(uuid.uuid4()), 'name': source_spec.get('name', 'Synthetic Kibana'),
+            'endpoint': endpoint, 'discover': discover, 'index_pattern': pattern,
+            'time_field': time_field, 'scope_fields': [],
+        })
     # remote_log::vault_scope: SHA-256 of the canonical vault path.
     scope = hashlib.sha256(os.fsencode(vault.resolve())).hexdigest()
     sources = state / 'remote-log-sources'
     sources.mkdir(parents=True, exist_ok=True)
-    (sources / f'{scope}.json').write_text(json.dumps([source], indent=2))
-    payload = json.dumps({'version': 1, 'vault_id': vault_id, 'source_id': source['id'],
-                          'state': discover}, separators=(',', ':'))
+    (sources / f'{scope}.json').write_text(json.dumps(saved_sources, indent=2))
+    first = saved_sources[0]
+    payload = json.dumps({'version': 1, 'vault_id': vault_id, 'source_id': first['id'],
+                          'state': first['discover']}, separators=(',', ':'))
     link = 'okilum://logs?v=1&payload=' + base64.urlsafe_b64encode(payload.encode()).decode().rstrip('=')
     return proc, endpoint, link
 
@@ -1242,6 +1250,16 @@ def run_app(args, scenario, output, result):
                                         capture_output=True, timeout=10)
                                 time.sleep(.5)
                                 command('swaymsg', 'workspace', 'number', '1', env=rig.env,
+                                        capture_output=True, timeout=10)
+                            if 'mark_window' in step:
+                                mark = step['mark_window']
+                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+                                command('swaymsg', f'mark --add {mark}', env=rig.env,
+                                        capture_output=True, timeout=10)
+                            if 'focus_window' in step:
+                                mark = step['focus_window']
+                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+                                command('swaymsg', f'[con_mark="^{mark}$"] focus', env=rig.env,
                                         capture_output=True, timeout=10)
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))

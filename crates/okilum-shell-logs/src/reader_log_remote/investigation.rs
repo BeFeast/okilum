@@ -53,7 +53,12 @@ impl Panel {
         }
     }
 
-    fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match navigation {
             Navigation::Follow(request) => {
                 if let Some(view) = &self.view {
@@ -121,6 +126,14 @@ impl Panel {
                     cx.notify();
                     return;
                 }
+                if self
+                    .route
+                    .as_ref()
+                    .is_some_and(|key| key.source != Some(compiled.id))
+                {
+                    self.open_source_window(compiled.id, OpenSource::Investigation(saved), cx);
+                    return;
+                }
                 let mut context = saved.remote_guided.clone().unwrap_or_else(|| RemoteGuided {
                     source: compiled.clone(),
                     scope: Default::default(),
@@ -155,6 +168,11 @@ impl Panel {
                     .is_some_and(|old| old.id == compiled.id && old.endpoint == compiled.endpoint);
                 self.choose_navigation(context.source.clone(), context.scope, window, cx);
                 self.guided.chips = saved.filter_chips.clone();
+                if let Some(view) = &self.view {
+                    view.update(cx, |view, cx| view.restore_remote_saved(&saved, window, cx));
+                } else {
+                    self.saved_filter = Some(saved);
+                }
                 self.requested_definition = Some(context.source);
                 if same {
                     self.requested = Some(compiled.clone());

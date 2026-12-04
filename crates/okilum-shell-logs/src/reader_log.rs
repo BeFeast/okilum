@@ -4001,7 +4001,7 @@ impl LogView {
         let Some(saved) = reader_ui_state::saved_log_filters(cx).get(name).cloned() else {
             return;
         };
-        let mut filter = match saved.to_filter() {
+        let filter = match saved.to_filter() {
             Ok(filter) => filter,
             Err(error) => {
                 reader_toast::error(
@@ -4018,8 +4018,35 @@ impl LogView {
         if !self.restore_saved_source(&saved, window, cx) {
             return;
         }
-        self.filter_ui.navigating = saved.remote_source.is_some();
+        if saved.remote_source.is_some() {
+            cx.emit(view_stack::Navigation::Saved(Box::new(saved)));
+            return;
+        }
         self.restore_investigation(&saved, cx);
+        self.apply_saved_filter(&saved, filter, window, cx);
+    }
+
+    pub(crate) fn restore_remote_saved(
+        &mut self,
+        saved: &SavedQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(filter) = saved.to_filter() {
+            self.restore_investigation(saved, cx);
+            self.filter_ui.navigating = true;
+            self.apply_saved_filter(saved, filter, window, cx);
+            self.filter_ui.navigating = false;
+        }
+    }
+
+    fn apply_saved_filter(
+        &mut self,
+        saved: &SavedQuery,
+        mut filter: LogFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (parsed_chips, advanced) = filter
             .query
             .as_ref()
@@ -4053,7 +4080,6 @@ impl LogView {
             self.emit_chip_change(cx);
         }
         self.update_filter(|current| *current = filter, cx);
-        self.filter_ui.navigating = false;
         self.remember_query(cx);
         cx.notify();
     }
