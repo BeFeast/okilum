@@ -1486,7 +1486,8 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    if targets.is_empty() {
+    let hyprland = crate::draft_shortcut::hyprland_binding_files().map_err(|e| format!("{e:#}"));
+    if !okilum_shell_platform::draft_shortcut_uninstall::has_work(&targets, &hyprland) {
         diagnostic_println!("No Okilum data was found for this user. Nothing to remove.");
         return 0;
     }
@@ -1501,6 +1502,19 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     }
     if let Some(shortcut) = &shortcut {
         diagnostic_println!("  {}", crate::draft_shortcut::describe_binding(shortcut));
+    }
+    match &hyprland {
+        Ok(files) => {
+            for file in files {
+                diagnostic_println!(
+                    "  {}",
+                    okilum_shell_platform::draft_shortcut_uninstall::hyprland_item(file)
+                );
+            }
+        }
+        Err(reason) => diagnostic_println!(
+            "  Any Okilum New draft shortcut in Hyprland (its config could not be checked: {reason})"
+        ),
     }
     diagnostic_println!(
         "Your notes stay where they are. Unsaved drafts are saved to Documents first."
@@ -1553,6 +1567,7 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         match okilum_shell_platform::draft_shortcut_uninstall::purge_after_shortcut(
             shortcut.as_ref(),
             crate::draft_shortcut::remove_binding,
+            crate::draft_shortcut::remove_hyprland_binding,
             || purge(&roots(), state.as_deref(), &temp, &documents),
         ) {
             Ok(done) => done,
@@ -1575,21 +1590,6 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     }
     for warning in &shortcut.warnings {
         diagnostic_error!("{warning}");
-    }
-    // The Hyprland New draft binding lives in the user's compositor config.
-    match crate::draft_shortcut::remove_hyprland_binding() {
-        Ok(changed) => {
-            for path in changed {
-                diagnostic_println!(
-                    "Removed the Okilum New draft shortcut from {}",
-                    path.display()
-                );
-            }
-        }
-        Err(error) => report.failed.push((
-            PathBuf::from("Hyprland New draft shortcut"),
-            format!("{error:#}"),
-        )),
     }
     for path in &report.removed {
         diagnostic_println!("Removed {}", path.display());

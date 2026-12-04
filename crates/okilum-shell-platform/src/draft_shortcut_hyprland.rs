@@ -70,7 +70,10 @@ fn config_directory() -> anyhow::Result<PathBuf> {
         .join("hypr"))
 }
 
-fn layout(directory: &Path) -> anyhow::Result<Option<Layout>> {
+/// Every config layout present, the one Hyprland reads first. A user who
+/// moved to `hyprland.lua` may keep the old `hyprland.conf` beside it.
+fn layouts(directory: &Path) -> anyhow::Result<Vec<Layout>> {
+    let mut found = Vec::new();
     for (name, syntax) in [
         ("hyprland.lua", Syntax::Lua),
         ("hyprland.conf", Syntax::Conf),
@@ -79,14 +82,19 @@ fn layout(directory: &Path) -> anyhow::Result<Option<Layout>> {
         if candidate.is_file() {
             let main = fs::canonicalize(&candidate)
                 .with_context(|| format!("Could not resolve {}", candidate.display()))?;
-            return Ok(Some(Layout {
+            found.push(Layout {
                 syntax,
                 main,
                 binding: directory.join(syntax.binding_name()),
-            }));
+            });
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// The layout Hyprland reads.
+fn layout(directory: &Path) -> anyhow::Result<Option<Layout>> {
+    Ok(layouts(directory)?.into_iter().next())
 }
 
 fn lua_string(value: &str) -> String {
@@ -200,25 +208,30 @@ fn binding_file(syntax: Syntax, key: Shortcut, command: &str) -> String {
     }
 }
 
-fn include_block(syntax: Syntax, binding: &Path) -> anyhow::Result<String> {
-    let comment = syntax.comment();
+/// The one line Okilum writes between its markers.
+fn include_line(syntax: Syntax, binding: &Path) -> anyhow::Result<String> {
     let path = checked_path(binding)?;
-    let line = match syntax {
+    Ok(match syntax {
         // A missing or broken binding file must not break the user's config.
         Syntax::Lua => format!("pcall(dofile, {})", lua_string(path)),
-        Syntax::Conf => {
-            ensure!(
-                !path.contains(['#', '$']),
-                "Hyprland cannot source a path containing # or $"
-            );
-            format!("source = {path}")
-        }
-    };
+        Syntax::Conf => format!("source = {path}"),
+    })
+}
+
+fn include_block(syntax: Syntax, binding: &Path) -> anyhow::Result<String> {
+    let comment = syntax.comment();
+    ensure!(
+        syntax == Syntax::Lua || !checked_path(binding)?.contains(['#', '$']),
+        "Hyprland cannot source a path containing # or $"
+    );
+    let line = include_line(syntax, binding)?;
     Ok(format!("{comment} {BEGIN}\n{line}\n{comment} {END}\n"))
 }
 
 /// The config without Okilum's block, or `None` when there is no block.
-fn without_block(config: &str, syntax: Syntax) -> anyhow::Result<Option<String>> {
+/// The block must hold exactly the include line Okilum writes for `binding`:
+/// any other line between the markers is the user's, so it is refused.
+fn without_block(config: &str, syntax: Syntax, binding: &Path) -> anyhow::Result<Option<String>> {
     let begin = format!("{} {BEGIN}", syntax.comment());
     let end = format!("{} {END}", syntax.comment());
     let lines: Vec<&str> = config.split_inclusive('\n').collect();
@@ -233,10 +246,16 @@ fn without_block(config: &str, syntax: Syntax) -> anyhow::Result<Option<String>>
     let Some(length) = lines[start..].iter().position(|line| trimmed(line) == end) else {
         bail!("The Okilum block in the Hyprland config is damaged; remove it by hand");
     };
+    let include = include_line(syntax, binding).ok();
+    ensure!(
+        length == 2 && Some(trimmed(lines[start + 1])) == include,
+        "The Okilum block in the Hyprland config holds lines Okilum did not write; \
+         move them out of the block or remove the block by hand"
+    );
     let mut kept: String = lines[..start].concat();
     kept.push_str(&lines[start + length + 1..].concat());
     ensure!(
-        without_block(&kept, syntax)?.is_none(),
+        without_block(&kept, syntax, binding)?.is_none(),
         "The Hyprland config has more than one Okilum block; remove them by hand"
     );
     Ok(Some(kept))
@@ -411,10 +430,7 @@ pub fn set(
             };
             enable(&layout, key, &command()?, socket.as_deref())
         }
-        None => match layout(&directory)? {
-            Some(layout) => disable(&layout, socket.as_deref()),
-            None => Ok(()),
-        },
+        None => disable(&directory, socket.as_deref()).map(drop),
     }
 }
 
@@ -438,7 +454,7 @@ fn enable(
     let config = fs::read_to_string(&layout.main)?;
     let block = include_block(layout.syntax, &layout.binding)?;
     // Validates that at most one well-formed block exists before any write.
-    let rest = without_block(&config, layout.syntax)?;
+    let rest = without_block(&config, layout.syntax, &layout.binding)?;
     let contents = binding_file(layout.syntax, key, command);
     let binding_changed = previous.as_deref() != Some(contents.as_str());
     if binding_changed {
@@ -484,20 +500,72 @@ fn enable(
     install
 }
 
-fn disable(layout: &Layout, socket: Option<&Path>) -> anyhow::Result<()> {
-    let previous = read_owned(&layout.binding)?;
-    let config = fs::read_to_string(&layout.main)?;
-    let rest = without_block(&config, layout.syntax)?;
-    if let Some(rest) = &rest {
-        replace(&layout.main, Some(&config), rest)?;
+/// What removing the shortcut from one config layout changes.
+struct Removal {
+    layout: Layout,
+    config: String,
+    /// The config without Okilum's block, when it has one.
+    rest: Option<String>,
+    binding: bool,
+}
+
+impl Removal {
+    fn files(&self) -> impl Iterator<Item = &Path> {
+        let main = self.rest.is_some().then_some(self.layout.main.as_path());
+        let binding = self.binding.then_some(self.layout.binding.as_path());
+        main.into_iter().chain(binding)
     }
-    if previous.is_some() {
-        fs::remove_file(&layout.binding)?;
+}
+
+/// Okilum's blocks and binding files in every layout of `directory`, checked
+/// before anything is changed.
+fn removals(directory: &Path) -> anyhow::Result<Vec<Removal>> {
+    layouts(directory)?
+        .into_iter()
+        .map(|layout| {
+            let binding = read_owned(&layout.binding)?.is_some();
+            let config = fs::read_to_string(&layout.main)?;
+            let rest = without_block(&config, layout.syntax, &layout.binding)
+                .with_context(|| layout.main.display().to_string())?;
+            Ok(Removal {
+                layout,
+                config,
+                rest,
+                binding,
+            })
+        })
+        .collect()
+}
+
+/// The files that removing the shortcut would change.
+fn owned(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    Ok(removals(directory)?
+        .iter()
+        .flat_map(Removal::files)
+        .map(Path::to_path_buf)
+        .collect())
+}
+
+/// Removes Okilum's block and binding file from every layout, including one
+/// the user migrated away from. Returns the files it changed.
+fn disable(directory: &Path, socket: Option<&Path>) -> anyhow::Result<Vec<PathBuf>> {
+    let removals = removals(directory)?;
+    let mut changed = Vec::new();
+    for removal in &removals {
+        let layout = &removal.layout;
+        if let Some(rest) = &removal.rest {
+            replace(&layout.main, Some(&removal.config), rest)?;
+            changed.push(layout.main.clone());
+        }
+        if removal.binding {
+            fs::remove_file(&layout.binding)?;
+            changed.push(layout.binding.clone());
+        }
     }
-    if let (Some(socket), true) = (socket, rest.is_some() || previous.is_some()) {
+    if let (Some(socket), false) = (socket, changed.is_empty()) {
         reload(socket)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Keep an existing binding pointing at `command`.
@@ -521,24 +589,19 @@ pub fn refresh(command: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Resu
     Ok(())
 }
 
+/// `--uninstall-data`: the files holding Okilum's Hyprland binding, so a
+/// retry after a partial uninstall still finds a leftover shortcut.
+pub fn owned_for_uninstall() -> anyhow::Result<Vec<PathBuf>> {
+    // Without HOME there is no Hyprland config Okilum could have written.
+    config_directory().map_or(Ok(Vec::new()), |directory| owned(&directory))
+}
+
 /// `--uninstall-data`: remove Okilum's Hyprland binding and include line.
 /// Returns the files it changed.
 pub fn remove_for_uninstall() -> anyhow::Result<Vec<PathBuf>> {
-    let Some(layout) = layout(&config_directory()?)? else {
-        return Ok(Vec::new());
-    };
-    let mut changed = Vec::new();
-    let config = fs::read_to_string(&layout.main)?;
-    if without_block(&config, layout.syntax)?.is_some() {
-        changed.push(layout.main.clone());
-    }
-    if read_owned(&layout.binding)?.is_some() {
-        changed.push(layout.binding.clone());
-    }
-    if !changed.is_empty() {
-        disable(&layout, socket().as_deref())?;
-    }
-    Ok(changed)
+    config_directory().map_or(Ok(Vec::new()), |directory| {
+        disable(&directory, socket().as_deref())
+    })
 }
 
 #[cfg(test)]
@@ -565,7 +628,7 @@ mod tests {
     #[test]
     fn hyprland_lua_binding_is_added_and_removed_byte_for_byte() {
         let original = "require(\"hypr.bindings\")\n-- user line\n";
-        let (_directory, layout) = fixture(Syntax::Lua, original);
+        let (directory, layout) = fixture(Syntax::Lua, original);
         let key = shortcut("Ctrl+Alt+N");
         enable(&layout, key, "'/opt/o k/okilum' --new-draft", None).unwrap();
 
@@ -593,18 +656,18 @@ mod tests {
         );
         assert_eq!(written_key(&binding, Syntax::Lua), Some(other));
 
-        disable(&layout, None).unwrap();
+        disable(directory.path(), None).unwrap();
         assert_eq!(fs::read_to_string(&layout.main).unwrap(), original);
         assert!(!layout.binding.exists());
         // Disabling twice is a no-op.
-        disable(&layout, None).unwrap();
+        disable(directory.path(), None).unwrap();
         assert_eq!(fs::read_to_string(&layout.main).unwrap(), original);
     }
 
     #[test]
     fn hyprland_conf_binding_uses_source_and_bind() {
         let original = "bind = SUPER, Q, exec, kitty\n";
-        let (_directory, layout) = fixture(Syntax::Conf, original);
+        let (directory, layout) = fixture(Syntax::Conf, original);
         let key = shortcut("Ctrl+Alt+N");
         enable(&layout, key, "okilum --new-draft", None).unwrap();
         let binding = fs::read_to_string(&layout.binding).unwrap();
@@ -615,7 +678,7 @@ mod tests {
         assert_eq!(written_key(&binding, Syntax::Conf), Some(key));
         let config = fs::read_to_string(&layout.main).unwrap();
         assert!(config.contains(&format!("\nsource = {}\n", layout.binding.display())));
-        disable(&layout, None).unwrap();
+        disable(directory.path(), None).unwrap();
         assert_eq!(fs::read_to_string(&layout.main).unwrap(), original);
     }
 
@@ -636,7 +699,7 @@ mod tests {
             fs::metadata(&dotfiles).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        disable(&layout, None).unwrap();
+        disable(directory.path(), None).unwrap();
         // A file without a final newline gets one; nothing else changes.
         assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "-- mine\n");
     }
@@ -649,10 +712,16 @@ mod tests {
         assert!(enable(&layout, key, "okilum --new-draft", None).is_err());
         assert_eq!(fs::read_to_string(&layout.main).unwrap(), "-- x\n");
 
+        let binding = Path::new("/h/hypr/okilum-new-draft.lua");
         let damaged = format!("-- {BEGIN}\npcall(dofile, \"x\")\n");
-        assert!(without_block(&damaged, Syntax::Lua).is_err());
-        let twice = format!("-- {BEGIN}\n-- {END}\n-- {BEGIN}\n-- {END}\n");
-        assert!(without_block(&twice, Syntax::Lua).is_err());
+        assert!(without_block(&damaged, Syntax::Lua, binding).is_err());
+        let block = include_block(Syntax::Lua, binding).unwrap();
+        let twice = format!("{block}{block}");
+        assert!(without_block(&twice, Syntax::Lua, binding).is_err());
+        assert_eq!(
+            without_block(&format!("a\n{block}b\n"), Syntax::Lua, binding).unwrap(),
+            Some("a\nb\n".to_owned())
+        );
     }
 
     #[test]
@@ -702,5 +771,64 @@ mod tests {
         compositor.join().unwrap();
         assert_eq!(fs::read_to_string(&layout.main).unwrap(), original);
         assert!(!layout.binding.exists());
+    }
+
+    #[test]
+    fn hyprland_keeps_a_user_line_inside_the_okilum_block() {
+        let (directory, layout) = fixture(Syntax::Conf, "bind = SUPER, Q, exec, kitty\n");
+        enable(&layout, shortcut("Ctrl+Alt+N"), "okilum --new-draft", None).unwrap();
+        let config = fs::read_to_string(&layout.main).unwrap();
+        let source = format!("source = {}\n", layout.binding.display());
+        // A dotfile merge leaves a user binding between Okilum's markers.
+        let edited = config.replace(
+            &source,
+            &format!("{source}bind = SUPER, E, exec, nautilus\n"),
+        );
+        assert_ne!(edited, config);
+        fs::write(&layout.main, &edited).unwrap();
+
+        let error = disable(directory.path(), None).unwrap_err();
+        assert!(format!("{error:#}").contains("did not write"), "{error:#}");
+        assert!(owned(directory.path()).is_err());
+        assert!(enable(&layout, shortcut("Ctrl+Alt+M"), "okilum --new-draft", None).is_err());
+        // Nothing was changed: the user's line and Okilum's binding stay.
+        assert_eq!(fs::read_to_string(&layout.main).unwrap(), edited);
+        assert!(layout.binding.exists());
+
+        // A block with a different include line is not Okilum's either.
+        let foreign = edited
+            .replace("bind = SUPER, E, exec, nautilus\n", "")
+            .replace(&source, "source = ~/.config/hypr/mine.conf\n");
+        fs::write(&layout.main, &foreign).unwrap();
+        assert!(disable(directory.path(), None).is_err());
+        assert_eq!(fs::read_to_string(&layout.main).unwrap(), foreign);
+    }
+
+    #[test]
+    fn hyprland_disable_also_cleans_the_config_the_user_migrated_from() {
+        let original_conf = "bind = SUPER, Q, exec, kitty\n";
+        let (directory, conf) = fixture(Syntax::Conf, original_conf);
+        enable(&conf, shortcut("Ctrl+Alt+N"), "okilum --new-draft", None).unwrap();
+        // The user moves to hyprland.lua and keeps hyprland.conf beside it.
+        let lua_config = directory.path().join("hyprland.lua");
+        fs::write(&lua_config, "-- new config\n").unwrap();
+        assert_eq!(
+            layout(directory.path()).unwrap().unwrap().syntax,
+            Syntax::Lua
+        );
+        let mut expected = vec![conf.main.clone(), conf.binding.clone()];
+        expected.sort();
+        let mut found = owned(directory.path()).unwrap();
+        found.sort();
+        assert_eq!(found, expected);
+
+        let mut changed = disable(directory.path(), None).unwrap();
+        changed.sort();
+        assert_eq!(changed, expected);
+        assert_eq!(fs::read_to_string(&conf.main).unwrap(), original_conf);
+        assert!(!conf.binding.exists());
+        assert_eq!(fs::read_to_string(&lua_config).unwrap(), "-- new config\n");
+        assert!(owned(directory.path()).unwrap().is_empty());
+        assert!(disable(directory.path(), None).unwrap().is_empty());
     }
 }

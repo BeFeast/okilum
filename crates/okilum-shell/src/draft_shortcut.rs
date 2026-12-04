@@ -21,7 +21,9 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
-pub(crate) use hyprland::remove_for_uninstall as remove_hyprland_binding;
+pub(crate) use hyprland::{
+    owned_for_uninstall as hyprland_binding_files, remove_for_uninstall as remove_hyprland_binding,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use wayland::activate_wayland;
 

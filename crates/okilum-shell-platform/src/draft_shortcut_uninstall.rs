@@ -71,6 +71,17 @@ pub fn kde_item(path: &Path) -> String {
     format!("{} (New draft shortcut in KDE)", path.display())
 }
 
+pub fn hyprland_item(path: &Path) -> String {
+    format!("{} (New draft shortcut in Hyprland)", path.display())
+}
+
+/// Whether uninstall has anything to do. `hyprland` lists the files holding
+/// Okilum's Hyprland binding (or why they could not be checked); they live
+/// outside the app data, so an earlier partial uninstall can leave them.
+pub fn has_work(targets: &[PathBuf], hyprland: &Result<Vec<PathBuf>, String>) -> bool {
+    !targets.is_empty() || !matches!(hyprland, Ok(files) if files.is_empty())
+}
+
 pub trait Desktop {
     /// True when Okilum's custom shortcut was there.
     fn remove_gnome(&mut self) -> anyhow::Result<bool>;
@@ -127,14 +138,16 @@ impl PersistentBinding {
     }
 }
 
-/// Removes the recorded shortcut, then purges. A failed removal returns
-/// before the purge, so the preference file stays for a retry.
+/// Removes the recorded shortcut and Okilum's Hyprland binding, then purges.
+/// A failed removal returns before the purge, so the preference file stays
+/// for a retry.
 pub fn purge_after_shortcut<R>(
     shortcut: Option<&PersistentBinding>,
     remove: impl FnOnce(&PersistentBinding) -> anyhow::Result<Removal>,
+    remove_hyprland: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     purge: impl FnOnce() -> R,
 ) -> Result<(R, Removal), String> {
-    let removal = match shortcut {
+    let mut removal = match shortcut {
         Some(shortcut) => remove(shortcut).map_err(|error| {
             format!(
                 "Could not remove the New draft shortcut: {error:#}\n\
@@ -146,6 +159,16 @@ pub fn purge_after_shortcut<R>(
         })?,
         None => Removal::default(),
     };
+    let hyprland = remove_hyprland().map_err(|error| {
+        format!(
+            "Could not remove the New draft shortcut from the Hyprland config: {error:#}\n\
+             Sync services may have been stopped; nothing else was removed.\n\
+             Fix the Hyprland config and run okilum --uninstall-data again."
+        )
+    })?;
+    removal
+        .removed
+        .extend(hyprland.iter().map(|path| hyprland_item(path)));
     Ok((purge(), removal))
 }
 
@@ -290,6 +313,7 @@ mod tests {
         let error = purge_after_shortcut(
             Some(&binding),
             |_| Err(anyhow::anyhow!("gsettings: no session bus")),
+            || panic!("the Hyprland step follows the recorded binding"),
             || purged = true,
         )
         .unwrap_err();
@@ -308,6 +332,7 @@ mod tests {
                     warnings: Vec::new(),
                 })
             },
+            || Ok(Vec::new()),
             || (),
         )
         .unwrap();
@@ -316,10 +341,46 @@ mod tests {
         let (purged, removal) = purge_after_shortcut(
             None,
             |_| panic!("no recorded binding, nothing to remove"),
+            || Ok(Vec::new()),
             || true,
         )
         .unwrap();
         assert!(purged);
         assert_eq!(removal, Removal::default());
+    }
+
+    #[test]
+    fn uninstall_removes_the_hyprland_binding_before_purging() {
+        let config = PathBuf::from("/h/.config/hypr/hyprland.conf");
+        let mut purged = false;
+        let error = purge_after_shortcut(
+            None,
+            |_| panic!("no recorded binding"),
+            || Err(anyhow::anyhow!("Permission denied")),
+            || purged = true,
+        )
+        .unwrap_err();
+        assert!(!purged, "app data must stay for a retry");
+        assert!(error.contains("Permission denied"), "{error}");
+
+        let (purged, removal) = purge_after_shortcut(
+            None,
+            |_| panic!("no recorded binding"),
+            || Ok(vec![config.clone()]),
+            || true,
+        )
+        .unwrap();
+        assert!(purged);
+        assert_eq!(removal.removed, [hyprland_item(&config)]);
+    }
+
+    #[test]
+    fn uninstall_retry_still_finds_a_leftover_hyprland_binding() {
+        let config = PathBuf::from("/h/.config/hypr/hyprland.conf");
+        // The app data is gone after an earlier partial run.
+        assert!(!has_work(&[], &Ok(Vec::new())));
+        assert!(has_work(&[], &Ok(vec![config])));
+        assert!(has_work(&[], &Err("damaged block".into())));
+        assert!(has_work(&[PathBuf::from("/state")], &Ok(Vec::new())));
     }
 }

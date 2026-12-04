@@ -3,7 +3,7 @@
 use super::*;
 use okilum_shell_platform::draft_shortcut_hyprland as imp;
 
-pub(crate) use imp::{detected, remove_for_uninstall};
+pub(crate) use imp::{detected, owned_for_uninstall, remove_for_uninstall};
 
 fn key(shortcut: Shortcut) -> imp::Shortcut {
     imp::Shortcut {
