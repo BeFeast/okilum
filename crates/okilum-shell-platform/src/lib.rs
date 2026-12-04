@@ -10,6 +10,9 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+// #3473: the Hyprland New draft binding in the user's compositor config.
+#[cfg(target_os = "linux")]
+pub mod draft_shortcut_hyprland;
 // #3566: uninstall's New draft shortcut removal (Linux GNOME/KDE bindings).
 #[cfg(any(target_os = "linux", test))]
 pub mod draft_shortcut_uninstall;

@@ -260,9 +260,10 @@ mod tests {
         let with = |backend: &str| {
             format!(r#"{{"enabled":true,"combination":"Ctrl+Alt+N","backend":{backend}}}"#)
         };
-        // Portal and None (or no file) have nothing to remove.
+        // Portal, Hyprland and None (or no file) have nothing to remove here.
         assert!(recorded(None).is_none());
         assert!(recorded(Some(&with(r#""Portal""#))).is_none());
+        assert!(recorded(Some(&with(r#""Hyprland""#))).is_none());
         assert!(recorded(Some(&with("null"))).is_none());
         assert!(matches!(
             recorded(Some(&with(r#""Gnome""#))),
@@ -272,7 +273,7 @@ mod tests {
             recorded(Some(&with(r#""Kde""#))),
             Some(Recorded::Kde)
         ));
-        for unreadable in ["{not json".to_owned(), with(r#""Hyprland""#)] {
+        for unreadable in ["{not json".to_owned(), with(r#""Sway""#)] {
             assert!(
                 matches!(recorded(Some(&unreadable)), Some(Recorded::Unreadable(_))),
                 "{unreadable}"
