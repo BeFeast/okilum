@@ -17,9 +17,12 @@ It does not enable other modules; a failed preferences save keeps Sync off.
 Disabling hides module work surfaces (the Sync setup entry remains available) without deleting notes,
 credentials, pairing records, project manifests, retained messages or drafts.
 
-Second brain controls the existing managed Workspace on supported builds. The
-future Now sidebar (#1927) must observe the same feature; it is not implemented or
-replaced by a placeholder here. Modules not shipped on a platform have a disabled
+Second brain controls the existing managed Workspace on supported builds. Now is
+not a module: it is an opt-in sidebar view chosen beside Tree and remembered per
+vault in sidebar state, independent of the Second brain switch. Settings → Features
+ends with a Now row that says so and names that route (#3513,
+`acceptance/features-now-discovery.yaml`); it has no switch and writes nothing.
+Modules not shipped on a platform have a disabled
 switch and an availability explanation. Existing OS-managed Sync enrollment is
 kept; this preference stops Okilum's controller/requests, not an independently
 installed system service or another application's Syncthing process.
