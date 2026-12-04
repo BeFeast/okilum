@@ -192,6 +192,7 @@ pub fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
     let own = std::env::current_exe()?;
     let own = bundle_of(&own).context("Okilum is outside its app bundle")?;
     adopt_agent(
+        || load(path).is_ok_and(|preference| preference.enabled),
         || {
             Ok(match request(path, Request::Probe)? {
                 None => Agent::Missing,

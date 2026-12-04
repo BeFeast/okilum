@@ -63,9 +63,14 @@ pub enum Agent {
 /// missing or stale agent is replaced by registering the service again from
 /// this bundle. `restarted` bounds that to once until this bundle's agent
 /// answers again, so an agent that cannot start is not restarted in a loop.
+///
+/// `wanted` reads the saved preference. Turn off and uninstall save it before
+/// they unregister, so it is checked again right before registering: a
+/// recovery never brings back a service the user turned off.
 fn adopt(
     service: &impl Service,
     restarted: &AtomicBool,
+    wanted: impl Fn() -> bool,
     query: impl FnOnce() -> Result<Agent>,
     retire: impl FnOnce() -> Result<()>,
 ) -> Result<(ServiceStatus, Option<bool>)> {
@@ -78,7 +83,7 @@ fn adopt(
         restarted.store(false, Ordering::SeqCst);
         return Ok((status, Some(active)));
     }
-    if restarted.swap(true, Ordering::SeqCst) {
+    if !wanted() || restarted.swap(true, Ordering::SeqCst) {
         return Ok((status, None));
     }
     if matches!(agent, Agent::Stale) {
@@ -86,8 +91,19 @@ fn adopt(
         // still replaces it.
         let _ = retire();
     }
-    service.unregister()?;
-    Ok((reconcile(service, Some(true))?, None))
+    let restart = (|| {
+        service.unregister()?;
+        if !wanted() {
+            return service.status();
+        }
+        reconcile(service, Some(true))
+    })();
+    if restart.is_err() {
+        // A failed ServiceManagement call restarted nothing; the next probe
+        // may try again.
+        restarted.store(false, Ordering::SeqCst);
+    }
+    Ok((restart?, None))
 }
 
 #[cfg(target_os = "macos")]
@@ -100,7 +116,10 @@ mod native {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2_foundation::{NSProcessInfo, NSString};
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
-    use std::path::Path;
+    use std::{
+        path::Path,
+        sync::{Mutex, PoisonError},
+    };
 
     const PLIST: &str = "com.befeast.okilum.draft-shortcut.plist";
 
@@ -141,6 +160,11 @@ mod native {
     }
 
     fn with_service<T>(unavailable: T, run: impl FnOnce(&Native) -> Result<T>) -> Result<T> {
+        // Serializes a background recovery with Turn off and uninstall, so
+        // the recovery's check of the saved preference and its registration
+        // cannot straddle their unregister.
+        static SERVICE: Mutex<()> = Mutex::new(());
+        let _serial = SERVICE.lock().unwrap_or_else(PoisonError::into_inner);
         autoreleasepool(|_| {
             if !agent_available() {
                 return Ok(unavailable);
@@ -159,13 +183,14 @@ mod native {
     }
 
     pub fn adopt_agent(
+        wanted: impl Fn() -> bool,
         query: impl FnOnce() -> Result<Agent>,
         retire: impl FnOnce() -> Result<()>,
     ) -> Result<(ServiceStatus, Option<bool>)> {
         // One restart per app process until its agent answers.
         static RESTARTED: AtomicBool = AtomicBool::new(false);
         with_service((ServiceStatus::Unavailable, None), |service| {
-            adopt(service, &RESTARTED, query, retire)
+            adopt(service, &RESTARTED, wanted, query, retire)
         })
     }
 }
@@ -180,6 +205,7 @@ mod tests {
         register_as: ServiceStatus,
         registrations: Cell<u8>,
         removals: Cell<u8>,
+        failing_removals: Cell<u8>,
     }
 
     impl Service for Fake {
@@ -195,6 +221,10 @@ mod tests {
         }
 
         fn unregister(&self) -> Result<()> {
+            if self.failing_removals.get() > 0 {
+                self.failing_removals.set(self.failing_removals.get() - 1);
+                anyhow::bail!("ServiceManagement is busy");
+            }
             self.removals.set(self.removals.get() + 1);
             self.status.set(Unregistered);
             Ok(())
@@ -207,6 +237,7 @@ mod tests {
             register_as: Enabled,
             registrations: Cell::new(0),
             removals: Cell::new(0),
+            failing_removals: Cell::new(0),
         }
     }
 
@@ -217,6 +248,7 @@ mod tests {
         let probe = adopt(
             &service,
             &AtomicBool::new(false),
+            || true,
             || Ok(Agent::Stale),
             || {
                 retired.set(true);
@@ -238,6 +270,7 @@ mod tests {
             adopt(
                 &service,
                 &restarted,
+                || true,
                 || Ok(Agent::Missing),
                 || unreachable!(),
             )
@@ -253,6 +286,7 @@ mod tests {
         let current = adopt(
             &service,
             &restarted,
+            || true,
             || Ok(Agent::Current { active: true }),
             || unreachable!(),
         )
@@ -265,6 +299,67 @@ mod tests {
     }
 
     #[test]
+    fn turn_off_between_unregister_and_register_keeps_the_service_off() {
+        let service = enabled();
+        // Turn off saves the disabled preference while the recovery's
+        // unregister runs, then finds nothing left to unregister.
+        let wanted = || service.removals.get() == 0;
+        let probe = adopt(
+            &service,
+            &AtomicBool::new(false),
+            wanted,
+            || Ok(Agent::Missing),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(probe, (Unregistered, None));
+        assert_eq!(service.registrations.get(), 0);
+        assert_eq!(reconcile(&service, Some(false)).unwrap(), Unregistered);
+        assert_eq!(service.status.get(), Unregistered);
+    }
+
+    #[test]
+    fn disabled_preference_never_starts_a_recovery() {
+        for agent in [Agent::Missing, Agent::Stale] {
+            let service = enabled();
+            let probe = adopt(
+                &service,
+                &AtomicBool::new(false),
+                || false,
+                || Ok(agent),
+                || panic!("retired while disabled"),
+            )
+            .unwrap();
+            assert_eq!(probe, (Enabled, None));
+            assert_eq!(service.removals.get(), 0);
+            assert_eq!(service.registrations.get(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_unregister_does_not_spend_the_recovery() {
+        let service = enabled();
+        service.failing_removals.set(1);
+        let restarted = AtomicBool::new(false);
+        let missing = || {
+            adopt(
+                &service,
+                &restarted,
+                || true,
+                || Ok(Agent::Missing),
+                || unreachable!(),
+            )
+        };
+        assert!(missing().is_err());
+        assert_eq!(service.registrations.get(), 0);
+        assert_eq!(missing().unwrap(), (Enabled, None));
+        assert_eq!(service.removals.get(), 1);
+        assert_eq!(service.registrations.get(), 1);
+        assert_eq!(missing().unwrap(), (Enabled, None));
+        assert_eq!(service.registrations.get(), 1, "still bounded");
+    }
+
+    #[test]
     fn current_agent_is_trusted_without_reregistering() {
         let service = enabled();
         let restarted = AtomicBool::new(false);
@@ -272,6 +367,7 @@ mod tests {
             let probe = adopt(
                 &service,
                 &restarted,
+                || true,
                 || Ok(Agent::Current { active }),
                 || panic!("current agent retired"),
             )
@@ -282,6 +378,7 @@ mod tests {
         let pending = adopt(
             &service,
             &restarted,
+            || true,
             || panic!("queried"),
             || unreachable!(),
         )
@@ -298,6 +395,7 @@ mod tests {
             register_as: Enabled,
             registrations: Cell::new(0),
             removals: Cell::new(0),
+            failing_removals: Cell::new(0),
         };
         assert_eq!(reconcile(&service, Some(true)).unwrap(), Unavailable);
         assert_eq!(reconcile(&service, Some(false)).unwrap(), Unavailable);
@@ -313,6 +411,7 @@ mod tests {
                 register_as: registered,
                 registrations: Cell::new(0),
                 removals: Cell::new(0),
+                failing_removals: Cell::new(0),
             };
             assert_eq!(reconcile(&service, Some(false)).unwrap(), Unregistered);
             assert_eq!(reconcile(&service, Some(true)).unwrap(), registered);
