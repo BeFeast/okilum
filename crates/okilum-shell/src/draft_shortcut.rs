@@ -122,12 +122,7 @@ const fn super_label() -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum Kind {
-    Portal,
-    Gnome,
-    Kde,
-}
+use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Preference {
@@ -244,17 +239,31 @@ fn read_preference(path: &Path) -> anyhow::Result<Preference> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn remove_persistent_binding(state: &Path) -> anyhow::Result<()> {
-    match read_preference(&state.join("draft-shortcut.json"))?.backend {
-        Some(Kind::Gnome) => gnome::set(None),
-        Some(Kind::Kde) => tokio::runtime::Builder::new_current_thread()
+pub(crate) fn describe_binding(binding: &PersistentBinding) -> String {
+    binding.describe(kde::desktop_path().ok().as_deref())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_binding(binding: &PersistentBinding) -> anyhow::Result<Removal> {
+    binding.remove_with(&mut SystemDesktop)
+}
+
+#[cfg(target_os = "linux")]
+struct SystemDesktop;
+
+#[cfg(target_os = "linux")]
+impl Desktop for SystemDesktop {
+    fn remove_gnome(&mut self) -> anyhow::Result<bool> {
+        gnome::remove(&mut gnome::GSettings)
+    }
+
+    fn remove_kde(&mut self) -> anyhow::Result<Option<PathBuf>> {
+        tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?
             .block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), kde::set(None)).await?
-            }),
-        // The portal session ends when Okilum exits.
-        Some(Kind::Portal) | None => Ok(()),
+                tokio::time::timeout(std::time::Duration::from_secs(5), kde::remove()).await?
+            })
     }
 }
 
