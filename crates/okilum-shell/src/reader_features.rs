@@ -332,7 +332,7 @@ pub(crate) fn open_second_brain(cx: &mut App) {
 
 /// Legacy component fixtures exercise modules explicitly. Profile acceptance
 /// tests install the production preferences and are never overridden here.
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn test_init(cx: &mut App) {
     gpui_component::init(cx);
     crate::reader_toast::init(cx);
@@ -509,7 +509,7 @@ pub(crate) fn test_init(cx: &mut App) {
     enable_test_modules(cx);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn enable_test_modules(cx: &mut App) {
     if !cx.has_global::<Features>() {
         cx.set_global(Features::new(

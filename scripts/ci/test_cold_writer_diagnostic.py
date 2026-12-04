@@ -52,7 +52,7 @@ class ColdWriterControls(unittest.TestCase):
                 git.chmod(0o755)
                 cargo = binary / 'cargo'
                 cargo.write_text('''#!/bin/sh
-case " $* " in *" --bin okilum "*) target=okilum;; *) target=okilum_core;; esac
+case " $* " in *" reader_editor::live_preview:: "*) target=okilum_shell;; *) target=okilum_core;; esac
 echo "Running unittests src/lib.rs (target/debug/deps/$target-abc)"
 ''' + f'echo "test result: ok. {passed} passed; 0 failed; 0 ignored;"\nexit {cargo_status}\n')
                 cargo.chmod(0o755)

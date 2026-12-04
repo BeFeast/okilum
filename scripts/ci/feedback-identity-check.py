@@ -8,7 +8,7 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 QA = Path("qa/feedback-identity-2683")
-BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--bin", "okilum"]
+BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 REGRESSION = "reader_feedback::model::tests::feedback2683_identity_uses_private_parts_and_is_omitted_when_name_is_empty"
 FAST_REPORTING = "reader_feedback::ui_tests::feedback2749_"
 
