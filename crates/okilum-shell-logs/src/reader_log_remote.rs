@@ -1461,37 +1461,19 @@ impl Panel {
             Some(OpenSource::Investigation(saved)) => {
                 self.navigate(reader_log::view_stack::Navigation::Saved(saved), window, cx);
             }
-            Some(OpenSource::Link(link)) => {
-                let result = link.validate().and_then(|_| {
-                    let mut source = self
-                        .sources
-                        .iter()
-                        .find(|s| s.id == link.source_id)
-                        .cloned()
-                        .context(
-                            "This source is not saved in the selected vault; import it explicitly",
-                        )?;
-                    anyhow::ensure!(
-                        source.discover.data_view == link.state.data_view,
-                        "The linked data view differs from this saved source"
-                    );
-                    source.discover = link.state;
-                    Ok(source)
-                });
-                match result {
-                    Ok(source) => {
-                        self.guided.scope.clear();
-                        self.guided.chips.clear();
-                        if let Some(view) = &self.view {
-                            view.update(cx, |view, cx| view.reset_remote_filters(window, cx));
-                        }
-                        self.choose(source, window, cx);
-                        self.message="Linked query and fixed time range loaded. Apply re-queries the server; this is not an immutable snapshot.".into();
-                        self.link_notice = true;
+            Some(OpenSource::Link(link)) => match link.source_with_state(&self.sources) {
+                Ok(source) => {
+                    self.guided.scope.clear();
+                    self.guided.chips.clear();
+                    if let Some(view) = &self.view {
+                        view.update(cx, |view, cx| view.reset_remote_filters(window, cx));
                     }
-                    Err(error) => self.error = Some(error.to_string()),
+                    self.choose(source, window, cx);
+                    self.message="Linked query and fixed time range loaded. Apply re-queries the server; this is not an immutable snapshot.".into();
+                    self.link_notice = true;
                 }
-            }
+                Err(error) => self.error = Some(error.to_string()),
+            },
             None => {}
         }
     }

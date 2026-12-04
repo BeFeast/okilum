@@ -848,7 +848,7 @@ def start_fake_kibana(server, spec, vault, state, log):
 
     Writes only what the app itself would have written before: the vault's
     link identity and saved sources in the isolated state directory. Returns
-    the process, the endpoint and an `okilum://logs` link for the first source.
+    the process, the endpoint, the first source link and the vault link id.
     """
     import uuid
     require(set(spec) <= {'scenario', 'source', 'sources', 'outage_after', 'outage_for'},
@@ -921,7 +921,7 @@ def start_fake_kibana(server, spec, vault, state, log):
     payload = json.dumps({'version': 1, 'vault_id': vault_id, 'source_id': first['id'],
                           'state': first['discover']}, separators=(',', ':'))
     link = 'okilum://logs?v=1&payload=' + base64.urlsafe_b64encode(payload.encode()).decode().rstrip('=')
-    return proc, endpoint, link
+    return proc, endpoint, link, vault_id
 
 
 def run_app(args, scenario, output, result):
@@ -1120,10 +1120,12 @@ def run_app(args, scenario, output, result):
                 # The debug example beside the app binary (`--binary` runs need it there too).
                 server = Path(binary).parent / 'examples/fake_kibana'
                 require(server.is_file(), f'fake_kibana not built: {server}')
-                kibana_proc, result['kibana_endpoint'], kibana_link = start_fake_kibana(
+                kibana_proc, result['kibana_endpoint'], kibana_link, kibana_vault_id = start_fake_kibana(
                     str(server), scenario['kibana'], vault, state,
                     (output / 'fake-kibana.log').open('w'))
                 side_procs.append(kibana_proc)
+                source_files = state / 'remote-log-sources'
+                kibana_sources = {p.name: p.read_bytes() for p in source_files.glob('*.json')}
                 # Debug builds save `Export loaded JSONL` here instead of
                 # asking through a file portal the rig does not have.
                 kibana_export = output / 'kibana-export.jsonl'
@@ -1249,6 +1251,13 @@ def run_app(args, scenario, output, result):
                                 if '{kibana_logs_url}' in url:
                                     require(kibana_link is not None, '{kibana_logs_url} needs a kibana fixture')
                                     url = url.replace('{kibana_logs_url}', kibana_link)
+                                if '{kibana_vault_id}' in url:
+                                    require(kibana_link is not None, '{kibana_vault_id} needs a kibana fixture')
+                                    url = url.replace('{kibana_vault_id}', kibana_vault_id)
+                                if 'discover_url' in step:
+                                    require(kibana_link is not None, 'discover_url needs a kibana fixture')
+                                    discover = step['discover_url'].replace('{kibana_endpoint}', result['kibana_endpoint'])
+                                    url += '&discover=' + quote(discover, safe='')
                                 require(url.startswith('okilum://'), 'open_url must be an okilum:// URL')
                                 command(binary, url, env=rig.env, stdout=log, stderr=log, timeout=15)
                             if 'open_args' in step:
@@ -1505,6 +1514,11 @@ def run_app(args, scenario, output, result):
                                 check['vault_file_bytes'][str(matches[0].relative_to(vault))] = digest
                                 require(digest == snapshot_digests[original],
                                         {**check, 'expected_sha256': snapshot_digests[original]})
+                        if step.get('kibana_sources_unchanged'):
+                            require('kibana' in scenario, 'kibana_sources_unchanged needs a kibana fixture')
+                            current = {p.name: p.read_bytes() for p in source_files.glob('*.json')}
+                            require(current == kibana_sources, 'Saved Kibana sources changed')
+                            check['kibana_sources_unchanged'] = True
                         if 'kibana_export' in step:
                             require('kibana' in scenario, 'kibana_export needs a kibana fixture')
                             check['kibana_export'] = check_kibana_export(kibana_export, step['kibana_export'])
