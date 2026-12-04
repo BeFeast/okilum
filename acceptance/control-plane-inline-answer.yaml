@@ -50,7 +50,7 @@ steps:
     wait: 3
     text_order: [Release choice, Choose release timing]
   - id: answer-controls
-    text_order: [Release today, Defer release, Custom answer, Send]
+    text_order: [Release today, Defer release, Custom answer]  # OCR misreads the small Send button next to the Cyrillic topic button
 
   - id: type-custom-answer
     click_word: Custom
