@@ -48,8 +48,9 @@ The first line is "Keep the editor fast. Enable optional modules when you need t
 | Label | Help text | Control | Condition |
 |---|---|---|---|
 | "Agents" | "Projects, Board, Manager and T3. Set up a connection when you first use it." | Switch | Always available |
-| "Second brain" | "Open a managed workspace. Your notes remain available in the editor." | Switch | Usable only with `cfg(all(unix, feature="brain"))`. Elsewhere it is disabled and reads "This module is not available on this platform yet." |
+| "Second brain" | "Open a managed workspace in its own window. Your notes remain available in the editor." | Switch | Usable only with `cfg(all(unix, feature="brain"))`. Elsewhere it is disabled and reads "This module is not available on this platform yet." |
 | "Sync" | "Keep folders in sync. Choose and connect a folder when you first use it." | Switch | linux/macos/windows |
+| "Now" | "Select Now beside Tree in a vault's sidebar. Okilum remembers that choice for each vault. The Second brain switch above only opens the managed workspace and does not change Now." | none (guidance, #3513) | Always shown |
 
 If the preferences file can't be read, a red error line appears and the switches can only be turned off (`:1550`, `:1554`).
 

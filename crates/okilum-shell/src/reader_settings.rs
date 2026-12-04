@@ -1603,6 +1603,12 @@ impl Settings {
                                 .on_click(move |value, _, cx| reader_features::set_enabled(feature, *value, cx)),
                         ), cx)
                 }))
+                // Now is a per-vault sidebar choice, not a module (#3513).
+                .child(
+                    div()
+                        .debug_selector(|| "settings-features-now".into())
+                        .child(setting_row("Now", reader_features::NOW_GUIDANCE, div(), cx)),
+                )
                 .children(reader_features::error(cx).map(|error| div().text_color(p.danger).child(error)))
                 .into_any_element(),
 
@@ -2815,6 +2821,9 @@ mod tests {
         assert!(visual.debug_bounds("settings-section-T3").is_none());
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(visual.debug_bounds("settings-section-Sync").is_some());
+        // Now guidance is shown with every module off and writes nothing (#3513).
+        assert!(visual.debug_bounds("settings-features-now").is_some());
+        assert!(!temp.path().join("features.json").exists());
         for feature in Feature::ALL
             .into_iter()
             .filter(|feature| feature.available())

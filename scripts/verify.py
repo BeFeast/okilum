@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -748,7 +749,50 @@ def timed_step(rig, step, scenario, output, scratch, check):
     return shot
 
 
+def appimage_decoder(pid):
+    """Find the running FFmpeg below the AppImage, including worker-thread children."""
+    pending = [(pid, None)]
+    while pending:
+        pid, parent_exe = pending.pop()
+        process = Path('/proc') / str(pid)
+        try:
+            exe = (process / 'exe').readlink()
+        except OSError:
+            continue
+        if parent_exe and parent_exe.parts[-3:] == ('usr', 'bin', 'okilum'):
+            expected = parent_exe.parents[1] / 'libexec/okilum/ffmpeg'
+            if exe == expected:
+                with (process / 'exe').open('rb') as stream:
+                    return {
+                        'path': str(exe.relative_to(parent_exe.parents[2])),
+                        'sha256': hashlib.file_digest(stream, 'sha256').hexdigest(),
+                    }
+        for thread in (process / 'task').glob('*/children'):
+            try:
+                children = thread.read_text().split()
+            except OSError:
+                continue
+            pending.extend((int(child), exe) for child in children)
+    return None
+
+
 def run(args, scenario, output, result):
+    if scenario.get('appimage') and not args.binary:
+        require(os.environ.get('BUILD_SLOT_PROJECT') == 'okilum',
+                'AppImage builds require an Okilum build slot')
+        (ROOT / 'dist').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='verify-', dir=ROOT / 'dist') as directory:
+            build_env = dict(os.environ, OKILUM_APPIMAGE_QA_DIR=str(Path(directory).relative_to(ROOT)))
+            start = time.monotonic()
+            command('bash', 'scripts/appimage/build.sh', cwd=ROOT, env=build_env)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            args.binary = str(Path(directory) / 'Okilum-x86_64.AppImage')
+            run_app(args, scenario, output, result)
+    else:
+        run_app(args, scenario, output, result)
+
+
+def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
 
@@ -799,8 +843,15 @@ def run(args, scenario, output, result):
             command(sys.executable, str(pdfium_setup), platform, str(profile),
                     str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
+    appimage = scenario.get('appimage', False)
+    appimage_env = {}
+    if appimage:
+        with open(binary, 'rb') as stream:
+            require(stream.read(11)[8:] == b'AI\x02', 'Expected a type 2 AppImage')
+        appimage_env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
+        result['appimage_bytes'] = Path(binary).stat().st_size
     try:
-        require_app_binary(binary)
+        require_app_binary(binary, env={**os.environ, **appimage_env})
     except SystemExit as error:
         raise RuntimeError(f'Native binary guard refused the app (exit {error.code})') from error
     with open(binary, 'rb') as stream:
@@ -895,6 +946,17 @@ def run(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if appimage:
+            # Fixture generation and compositor tools still use the rig host's
+            # PATH. The app and its children get only the ALSA fixture helper.
+            app_path = root / 'app-path'
+            app_path.mkdir()
+            (app_path / 'python3').symlink_to(sys.executable)
+            app_tmp = root / 'app-tmp'
+            app_tmp.mkdir()
+            appimage_env.update(PATH=str(app_path), TMPDIR=str(app_tmp))
+            result['host_ffmpeg_hidden'] = shutil.which('ffmpeg', path=str(app_path)) is None
+            require(result['host_ffmpeg_hidden'], 'Host FFmpeg is visible to the app')
         data = Path(rig.env['XDG_DATA_HOME'])
         proc = None
         t3 = None
@@ -970,7 +1032,12 @@ def run(args, scenario, output, result):
                         argv.extend(['--vault', str(vault)])
                     if note is not None and not scenario.get('start_screen'):
                         argv.extend(['--note', note])
-                    return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
+                    launch_env = {**rig.env, **appimage_env}
+                    if appimage:
+                        for key in ('APPIMAGE', 'APPDIR', 'LD_LIBRARY_PATH'):
+                            launch_env.pop(key, None)
+                    return subprocess.Popen(argv, env=launch_env, stdout=log, stderr=log,
+                                            start_new_session=appimage)
 
                 start = time.monotonic()
                 default_open = None if app == 'okilum-pdf' else 'scenario.md'
@@ -1252,6 +1319,10 @@ def run(args, scenario, output, result):
                             if 'tone_hz' in rule:
                                 min_ratio = float(rule.get('min_tone_ratio', 0.5))
                                 require(metrics['tone_ratio'] >= min_ratio, check)
+                        if step.get('appimage_decoder'):
+                            require(appimage, 'appimage_decoder requires an AppImage scenario')
+                            check['appimage_decoder'] = appimage_decoder(proc.pid)
+                            require(check['appimage_decoder'], check)
                         if 'changed_from' in step:
                             before = output / f"{step['changed_from']}.png"
                             delta = command('convert', before, shot, '-compose', 'difference', '-composite',
@@ -1300,11 +1371,25 @@ def run(args, scenario, output, result):
                     except (OSError, subprocess.SubprocessError):
                         pass
                 if proc.poll() is None:
-                    proc.terminate()
+                    if appimage:
+                        # The extract-and-run parent must stay alive to clean up
+                        # AppDir after the window exits.
+                        try:
+                            rig.keys('q', mods=['ctrl'])
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    else:
+                        proc.terminate()
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    if appimage:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
                     proc.wait()
             if dns_marker is not None:
                 lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []

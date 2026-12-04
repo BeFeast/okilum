@@ -403,7 +403,7 @@ impl Reader {
                     .ghost()
                     .small()
                     .label("Use Now")
-                    .tooltip("Enable Second brain for this vault")
+                    .tooltip("Show Now for this vault")
                     .debug_selector(|| "second-brain-enable".into())
                     .on_click(
                         cx.listener(|this, _, window, cx| this.set_now_enabled(true, window, cx)),
