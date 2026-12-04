@@ -1,0 +1,328 @@
+# State: two long notes side by side, each scrolled, the right one focused and
+# the divider moved left. Action: quit and relaunch the vault. Visible: the
+# same two notes at the same sections, the same active side and pane widths
+# (the relaunch screenshot matches the one taken before quitting). Then the
+# left note is deleted while Okilum is closed: the right note opens alone at
+# its section. (Input after a relaunch that follows vault_remove is not
+# delivered on this rig, also on the base commit, so no step types there.)
+note: |
+  # Cedar notebook
+
+  ## Cedar alpha
+
+  Cedar alpha first line of this section.
+  Cedar alpha second line keeps it tall.
+
+  ## Cedar bravo
+
+  Cedar bravo first line of this section.
+  Cedar bravo second line keeps it tall.
+
+  ## Cedar charlie
+
+  Cedar charlie first line of this section.
+  Cedar charlie second line keeps it tall.
+
+  ## Cedar delta
+
+  Cedar delta first line of this section.
+  Cedar delta second line keeps it tall.
+
+  ## Cedar echo
+
+  Cedar echo first line of this section.
+  Cedar echo second line keeps it tall.
+
+  ## Cedar foxtrot
+
+  Cedar foxtrot first line of this section.
+  Cedar foxtrot second line keeps it tall.
+
+  ## Cedar golf
+
+  Cedar golf first line of this section.
+  Cedar golf second line keeps it tall.
+
+  ## Cedar hotel
+
+  Cedar hotel first line of this section.
+  Cedar hotel second line keeps it tall.
+
+  ## Cedar india
+
+  Cedar india first line of this section.
+  Cedar india second line keeps it tall.
+
+  ## Cedar juliet
+
+  Cedar juliet first line of this section.
+  Cedar juliet second line keeps it tall.
+
+  ## Cedar kilo
+
+  Cedar kilo first line of this section.
+  Cedar kilo second line keeps it tall.
+
+  ## Cedar lima
+
+  Cedar lima first line of this section.
+  Cedar lima second line keeps it tall.
+
+  ## Cedar mike
+
+  Cedar mike first line of this section.
+  Cedar mike second line keeps it tall.
+
+  ## Cedar november
+
+  Cedar november first line of this section.
+  Cedar november second line keeps it tall.
+
+  ## Cedar oscar
+
+  Cedar oscar first line of this section.
+  Cedar oscar second line keeps it tall.
+
+  ## Cedar papa
+
+  Cedar papa first line of this section.
+  Cedar papa second line keeps it tall.
+
+  ## Cedar quebec
+
+  Cedar quebec first line of this section.
+  Cedar quebec second line keeps it tall.
+
+  ## Cedar romeo
+
+  Cedar romeo first line of this section.
+  Cedar romeo second line keeps it tall.
+
+  ## Cedar sierra
+
+  Cedar sierra first line of this section.
+  Cedar sierra second line keeps it tall.
+
+  ## Cedar tango
+
+  Cedar tango first line of this section.
+  Cedar tango second line keeps it tall.
+
+  ## Cedar uniform
+
+  Cedar uniform first line of this section.
+  Cedar uniform second line keeps it tall.
+
+  ## Cedar victor
+
+  Cedar victor first line of this section.
+  Cedar victor second line keeps it tall.
+
+  ## Cedar whiskey
+
+  Cedar whiskey first line of this section.
+  Cedar whiskey second line keeps it tall.
+
+  ## Cedar xray
+
+  Cedar xray first line of this section.
+  Cedar xray second line keeps it tall.
+
+  ## Cedar yankee
+
+  Cedar yankee first line of this section.
+  Cedar yankee second line keeps it tall.
+
+  ## Cedar zulu
+
+  Cedar zulu first line of this section.
+  Cedar zulu second line keeps it tall.
+
+generate:
+  - path: Meadow.md
+    kind: text
+    text: |
+      # Meadow notebook
+
+      ## Meadow alpha
+
+      Meadow alpha first line of this section.
+      Meadow alpha second line keeps it tall.
+
+      ## Meadow bravo
+
+      Meadow bravo first line of this section.
+      Meadow bravo second line keeps it tall.
+
+      ## Meadow charlie
+
+      Meadow charlie first line of this section.
+      Meadow charlie second line keeps it tall.
+
+      ## Meadow delta
+
+      Meadow delta first line of this section.
+      Meadow delta second line keeps it tall.
+
+      ## Meadow echo
+
+      Meadow echo first line of this section.
+      Meadow echo second line keeps it tall.
+
+      ## Meadow foxtrot
+
+      Meadow foxtrot first line of this section.
+      Meadow foxtrot second line keeps it tall.
+
+      ## Meadow golf
+
+      Meadow golf first line of this section.
+      Meadow golf second line keeps it tall.
+
+      ## Meadow hotel
+
+      Meadow hotel first line of this section.
+      Meadow hotel second line keeps it tall.
+
+      ## Meadow india
+
+      Meadow india first line of this section.
+      Meadow india second line keeps it tall.
+
+      ## Meadow juliet
+
+      Meadow juliet first line of this section.
+      Meadow juliet second line keeps it tall.
+
+      ## Meadow kilo
+
+      Meadow kilo first line of this section.
+      Meadow kilo second line keeps it tall.
+
+      ## Meadow lima
+
+      Meadow lima first line of this section.
+      Meadow lima second line keeps it tall.
+
+      ## Meadow mike
+
+      Meadow mike first line of this section.
+      Meadow mike second line keeps it tall.
+
+      ## Meadow november
+
+      Meadow november first line of this section.
+      Meadow november second line keeps it tall.
+
+      ## Meadow oscar
+
+      Meadow oscar first line of this section.
+      Meadow oscar second line keeps it tall.
+
+      ## Meadow papa
+
+      Meadow papa first line of this section.
+      Meadow papa second line keeps it tall.
+
+      ## Meadow quebec
+
+      Meadow quebec first line of this section.
+      Meadow quebec second line keeps it tall.
+
+      ## Meadow romeo
+
+      Meadow romeo first line of this section.
+      Meadow romeo second line keeps it tall.
+
+      ## Meadow sierra
+
+      Meadow sierra first line of this section.
+      Meadow sierra second line keeps it tall.
+
+      ## Meadow tango
+
+      Meadow tango first line of this section.
+      Meadow tango second line keeps it tall.
+
+      ## Meadow uniform
+
+      Meadow uniform first line of this section.
+      Meadow uniform second line keeps it tall.
+
+      ## Meadow victor
+
+      Meadow victor first line of this section.
+      Meadow victor second line keeps it tall.
+
+      ## Meadow whiskey
+
+      Meadow whiskey first line of this section.
+      Meadow whiskey second line keeps it tall.
+
+      ## Meadow xray
+
+      Meadow xray first line of this section.
+      Meadow xray second line keeps it tall.
+
+      ## Meadow yankee
+
+      Meadow yankee first line of this section.
+      Meadow yankee second line keeps it tall.
+
+      ## Meadow zulu
+
+      Meadow zulu first line of this section.
+      Meadow zulu second line keeps it tall.
+
+appearance: light
+preferences:
+  note_open_mode: read
+# Below the pane title rows: a restored note is titled by its first heading,
+# as in a single-pane relaunch.
+region: [284, 90, 798, 670]
+ready_text: Cedar alpha
+steps:
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+  - id: quick-open
+    keys: [k]
+    mods: [ctrl]
+  - id: search-meadow
+    type: Meadow
+  - id: open-meadow
+    keys: [Return]
+    text_order: [Cedar alpha, Meadow alpha]
+  - id: scroll-right
+    keys: [Page_Down]
+    changed_from: open-meadow
+  - id: focus-left
+    keys: [Left]
+    mods: [ctrl, alt]
+  - id: scroll-left
+    keys: [Page_Down, Page_Down]
+    changed_from: focus-left
+  - id: focus-right
+    keys: [Right]
+    mods: [ctrl, alt]
+  - id: drag-left
+    drag: [683, 360, 600, 360]
+    wait: 1
+    text_absent: alpha
+  - id: relaunch
+    restart: true
+    wait: 3
+    text: Cedar
+    text_absent: alpha
+    changed_from: drag-left
+    min_changed_pixels: 0
+    # Room for the two pane scrollbars (~700 px each), which flash after a
+    # scroll and may still be fading in either screenshot. A one-line scroll
+    # or divider shift changes thousands of pixels.
+    max_changed_pixels: 1600
+  - id: relaunch-without-left-note
+    restart: true
+    vault_remove: scenario.md
+    wait: 3
+    text: Meadow hotel
+    text_absent: Cedar

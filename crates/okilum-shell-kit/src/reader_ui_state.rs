@@ -72,6 +72,46 @@ pub struct Layout {
     pub source: bool,
     pub live_preview: bool,
     pub source_scroll: [f32; 2],
+    /// The second Reader pane (#3522). Absent in state written before split
+    /// view, which restores one pane.
+    pub split: Option<SplitLayout>,
+}
+
+/// The current `SplitLayout::version`. A record with another version is
+/// ignored on restore: the window opens with one pane.
+pub const SPLIT_LAYOUT_VERSION: u32 = 1;
+
+/// The inactive pane of a split window and the split's geometry (#3522). The
+/// active pane is the `Layout` itself (`note`, `history`, `position`, mode).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitLayout {
+    pub version: u32,
+    /// The inactive pane's note.
+    pub note: String,
+    pub history: Vec<Visit>,
+    pub history_index: usize,
+    pub position: Position,
+    /// The inactive pane had an editor open; it reopens when that pane is focused.
+    pub source: bool,
+    /// The active pane (the `Layout`'s note) is drawn on the left.
+    pub active_left: bool,
+    /// The left pane's share of the width above both pane minimums.
+    pub left_ratio: f32,
+}
+impl Default for SplitLayout {
+    fn default() -> Self {
+        Self {
+            version: SPLIT_LAYOUT_VERSION,
+            note: String::new(),
+            history: vec![],
+            history_index: 0,
+            position: Default::default(),
+            source: false,
+            active_left: true,
+            left_ratio: 0.5,
+        }
+    }
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -101,6 +141,7 @@ impl Default for Layout {
             source: false,
             live_preview: false,
             source_scroll: [0.; 2],
+            split: None,
         }
     }
 }
@@ -117,6 +158,7 @@ impl Layout {
             history_index: 0,
             position: Default::default(),
             source_scroll: [0.; 2],
+            split: None,
             ..self.clone()
         }
     }
@@ -2306,6 +2348,52 @@ mod tests {
             assert_eq!(restored.project, layout.project);
             assert!(restored.inherited().project.is_none());
         }
+    }
+
+    #[test]
+    fn split_layout_is_versioned_optional_and_never_inherited() {
+        let legacy: Layout = serde_json::from_str(r#"{"note":"home.md"}"#).unwrap();
+        assert!(legacy.split.is_none());
+        let layout = Layout {
+            note: "Meadow.md".into(),
+            split: Some(SplitLayout {
+                note: "Cedar.md".into(),
+                history: vec![Visit {
+                    note: "Cedar.md".into(),
+                    position: Position {
+                        item: 7,
+                        offset: -3.,
+                    },
+                }],
+                position: Position {
+                    item: 7,
+                    offset: -3.,
+                },
+                source: true,
+                active_left: false,
+                left_ratio: 0.25,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let restored: Layout =
+            serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        assert_eq!(restored, layout);
+        assert_eq!(
+            restored.split.as_ref().unwrap().version,
+            SPLIT_LAYOUT_VERSION
+        );
+        assert!(restored.inherited().split.is_none());
+        // Missing fields take their defaults; a newer version stays visible
+        // to the restore, which ignores it.
+        let partial: Layout =
+            serde_json::from_str(r#"{"note":"a.md","split":{"note":"b.md"}}"#).unwrap();
+        let partial = partial.split.unwrap();
+        assert_eq!(partial.version, SPLIT_LAYOUT_VERSION);
+        assert_eq!(partial.left_ratio, 0.5);
+        let newer: Layout =
+            serde_json::from_str(r#"{"note":"a.md","split":{"version":2,"note":"b.md"}}"#).unwrap();
+        assert_eq!(newer.split.unwrap().version, 2);
     }
 
     #[gpui::test]

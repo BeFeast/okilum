@@ -1148,6 +1148,7 @@ impl Render for Reader {
         self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
+        self.restore_ui_split(window, cx);
         self.record_ui_state(window.is_window_active(), cx);
         {
             let _timing =
