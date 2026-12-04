@@ -1116,7 +1116,7 @@ fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     use okilum_core::deep_link::{parse, resolve, Resolution};
     super::reader_startup::supersede(cx);
     // `okilum://logs` claims its route, malformed or not (#1441).
-    if let Some(remote) = okilum_core::remote_log::link::RemoteLink::parse(link) {
+    if let Some(remote) = okilum_core::remote_log::link::IncomingLink::parse(link) {
         match remote {
             Ok(remote) => open_remote_logs(remote, known, cx),
             Err(error) => show_error(error, cx),
@@ -1206,14 +1206,14 @@ fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
 /// Same consent rule as notes: a vault on screen or already trusted for
 /// links opens at once; any other asks first.
 fn open_remote_logs(
-    link: okilum_core::remote_log::link::RemoteLink,
+    link: okilum_core::remote_log::link::IncomingLink,
     known: &[PathBuf],
     cx: &mut App,
 ) {
-    let root = super::reader_ui_state::state_directory(cx)
-        .and_then(|state| link.resolve_vault(known, &state));
-    let root = match root {
-        Ok(root) => root,
+    let resolved = super::reader_ui_state::state_directory(cx)
+        .and_then(|state| link.resolve(known, &state, time::OffsetDateTime::now_utc()));
+    let (root, link) = match resolved {
+        Ok(resolved) => resolved,
         Err(error) => return show_error(error, cx),
     };
     if reusable_roots(cx).contains(&root) || super::reader_ui_state::link_trusted(&root, cx) {
@@ -2423,7 +2423,7 @@ impl Render for LinkConfirm {
             .child(if self.single_file {
                 "The file opens on its own; the folder does not become a vault. Okilum asks once per folder."
             } else {
-                "Links only open notes. Okilum asks once per vault."
+                "Okilum asks once per vault."
             })
             .child(
                 h_flex()

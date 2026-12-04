@@ -153,6 +153,11 @@ Kibana sources (#3538):
   recorded Discover URL into Advanced → Import Discover; debug builds accept plain HTTP only on
   loopback there, as for saved sources. `type_delay_ms: N` spaces the keys of a long string
   (a debug build drops off Wayland when ~1 KiB arrives at full speed).
+- For a Discover link, use `open_url: 'okilum://logs?v=1&vault={kibana_vault_id}'`
+  and `discover_url:` with the complete Discover URL. The runner expands
+  `{kibana_endpoint}` and percent-encodes that URL. Use
+  `kibana_sources_unchanged: true` to check the saved source files byte-for-byte
+  against the initial fixture (`acceptance/kibana-discover-link.yaml`).
 - Kibana scenarios set `OKILUM_VERIFY_SAVE_PATH` (debug builds only; release builds compile the
   hook out and always show the save dialog), so `Export loaded JSONL` writes
   `<evidence>/kibana-export.jsonl`. A step's `kibana_export: {rows, source_keys, source_equals,

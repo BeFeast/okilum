@@ -81,7 +81,13 @@ fn copy_link_reopens_the_applied_query_over_the_loaded_range(cx: &mut TestAppCon
         .and_then(|c| c.text())
         .expect("a link was copied");
     assert!(text.starts_with("okilum://logs?v=1&payload="), "{text}");
-    let link = RemoteLink::parse(&text).unwrap().unwrap();
+    let okilum_core::remote_log::link::IncomingLink::Saved(link) =
+        okilum_core::remote_log::link::IncomingLink::parse(&text)
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("Copy must produce a saved-source link");
+    };
     // The explicit Copy created the vault's portable link identity (#1414).
     let id = okilum_core::vault_link_identity::read(&vault)
         .unwrap()
