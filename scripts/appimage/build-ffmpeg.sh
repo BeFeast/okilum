@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Build and stage the separately invoked Linux video decoder and corresponding source.
+set -euo pipefail
+script=$(realpath "${BASH_SOURCE[0]}")
+appdir=$(realpath -m "${1:?AppDir destination required}")
+version=8.1.4
+archive="ffmpeg-$version.tar.xz"
+url="https://ffmpeg.org/releases/$archive"
+digest=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+jobs=${CARGO_BUILD_JOBS:-2}
+
+# The hosted build already uses this baseline. Keep it for local AppImages too.
+# shellcheck disable=SC1091
+if [[ $(. /etc/os-release; echo "$ID:$VERSION_ID") != ubuntu:22.04 ]]; then
+    image=okilum-ffmpeg-builder:ubuntu-22.04
+    docker build --tag "$image" - <<'DOCKERFILE'
+FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates curl xz-utils && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+    mkdir -p "$appdir"
+    source_mount=()
+    source_arg=()
+    if [[ -n ${2:-} ]]; then
+        source_mount=(--volume "$(realpath "$2"):/source/$archive:ro")
+        source_arg=("/source/$archive")
+    fi
+    docker run --rm --user "$(id -u):$(id -g)" --cpus "$jobs" \
+        --volume "$script:/build-ffmpeg.sh:ro" --volume "$appdir:/appdir" \
+        --env "CARGO_BUILD_JOBS=$jobs" "${source_mount[@]}" "$image" \
+        bash /build-ffmpeg.sh /appdir "${source_arg[@]}"
+    exit
+fi
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+if [[ -n ${2:-} ]]; then
+    cp -- "$2" "$scratch/$archive"
+else
+    curl --fail --silent --show-error --location --retry 3 --retry-all-errors --max-time 120 "$url" -o "$scratch/$archive"
+fi
+cd "$scratch"
+printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+tar -xJf "$archive"
+cd "ffmpeg-$version"
+
+# Link FFmpeg's own libraries into its CLI. Disable host codec autodetection
+# and keep only the input, conversion and output paths used by the player.
+./configure \
+    --disable-gpl --disable-version3 --disable-nonfree \
+    --disable-autodetect --disable-network --disable-doc --disable-debug \
+    --disable-shared --enable-static --enable-small --disable-x86asm \
+    --disable-avdevice --disable-ffplay --disable-ffprobe --disable-everything \
+    --enable-demuxer=mov,avi,matroska \
+    --enable-decoder=h264,mpeg4,aac,pcm_s16le \
+    --enable-parser=h264,mpeg4video,aac \
+    --enable-protocol=file,pipe \
+    --enable-filter=fps,scale,setsar,pad,aresample \
+    --enable-encoder=rawvideo,pcm_f32le \
+    --enable-muxer=rawvideo,pcm_f32le
+make -j "$jobs" ffmpeg
+strip --strip-unneeded ffmpeg
+license=$(./ffmpeg -hide_banner -L)
+if [[ $license != *'GNU Lesser General Public'* || $license != *'version 2.1 of the License'* ]]; then
+    printf 'Expected an LGPL 2.1-or-later FFmpeg build:\n%s\n' "$license" >&2
+    exit 1
+fi
+
+notice="$appdir/usr/share/licenses/ffmpeg"
+decoder="$appdir/usr/libexec/okilum/ffmpeg"
+mkdir -p "$notice"
+install -m755 -D ffmpeg "$decoder"
+install -m644 COPYING.LGPLv2.1 LICENSE.md "$scratch/$archive" "$script" "$notice/"
+cat > "$notice/README.txt" <<EOF
+Okilum invokes FFmpeg $version as a separate program.
+The packaged FFmpeg is licensed under LGPL 2.1 or later.
+The original source archive accompanies this executable and is unmodified.
+Source: $url
+Source SHA-256: $digest
+
+To rebuild into a fresh AppDir on Ubuntu 22.04 with build-essential and xz-utils installed:
+  bash build-ffmpeg.sh /path/to/AppDir $archive
+
+The executable is in usr/libexec/okilum/ffmpeg.
+Its FFmpeg libraries are statically linked into the FFmpeg CLI.
+Okilum does not link to those libraries.
+EOF
+{
+    printf '%s\n' 'Build base: Ubuntu 22.04 x86_64'
+    cc --version
+    ./ffmpeg -version
+    ./ffmpeg -hide_banner -buildconf
+    printf '\n%s\n' "$license"
+    printf '%s  ffmpeg\n' "$(sha256sum ffmpeg | cut -d ' ' -f 1)"
+} > "$notice/build-info.txt" 2>&1

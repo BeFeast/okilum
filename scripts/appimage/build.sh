@@ -15,19 +15,25 @@ case "$app" in
 esac
 work_dir="dist/$distribution"
 local_dev=${OKILUM_LOCAL_DEV:-0}
-if [[ $local_dev == 1 ]]; then
+qa_dir=${OKILUM_APPIMAGE_QA_DIR:-}
+if [[ -n $qa_dir ]]; then
+    # scripts/verify streams a working tree into the build slot without .git.
+    # This unsigned QA image has no CI provenance or fixture trust.
+    [[ $app == okilum && ${BUILD_SLOT_PROJECT:-} == okilum && $qa_dir == dist/verify-* &&
+        $(dirname "$qa_dir") == dist && -d $qa_dir ]]
+    work_dir=$qa_dir
+    source_sha=${OKILUM_SOURCE_COMMIT:?}
+    [[ $source_sha =~ ^[0-9a-f]{40}$ ]]
+    local_dev=1
+    cargo_profile=release
+    export OKILUM_BUILD_VERSION=1
+elif [[ $local_dev == 1 ]]; then
     : "${OKILUM_BUILD_VERSION:?OKILUM_LOCAL_DEV=1 needs OKILUM_BUILD_VERSION}"
     [[ $OKILUM_BUILD_VERSION =~ ^[1-9][0-9]*$ ]] || { echo 'OKILUM_BUILD_VERSION must be a number' >&2; exit 2; }
     # SOURCE_SHA must describe the bytes: committed, unmodified tracked files only.
     git diff --quiet HEAD -- || { echo 'Local dev build needs a clean checkout' >&2; exit 1; }
     source_sha=$(git rev-parse HEAD)
     cargo_profile=${OKILUM_CARGO_PROFILE:-release}
-    # Production identity: never the PR acceptance harness, whatever the shell has.
-    unset GITHUB_REF_NAME
-    export NO_STRIP=1
-    # Link like the CI job (forgejo-linux.yml): check-elf.py needs the
-    # DT_RELACOUNT that GNU bfd writes and mold does not. The last -fuse-ld wins.
-    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=bfd"
     rm -rf "$work_dir/AppDir" "$work_dir/$artifact"
 else
     : "${GITHUB_SHA:?}"
@@ -36,6 +42,13 @@ else
     source_sha=$GITHUB_SHA
     cargo_profile=release
     export OKILUM_BUILD_VERSION="$((5000 + GITHUB_RUN_NUMBER))"
+fi
+if [[ $local_dev == 1 ]]; then
+    # Never enable the PR acceptance harness for local or streamed QA builds.
+    unset GITHUB_REF_NAME
+    export NO_STRIP=1
+    # check-elf.py needs the DT_RELACOUNT written by GNU bfd.
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=bfd"
 fi
 export CC=/usr/bin/cc
 export OKILUM_SOURCE_COMMIT="$source_sha"
@@ -155,6 +168,9 @@ python3 ../../scripts/appimage/check-elf.py AppDir/usr/bin/okilum \
     2>&1 | tee evidence/elf-after-deploy.log
 install -Dm644 ../../LICENSE AppDir/usr/share/licenses/okilum/LICENSE
 install -Dm644 ../../THIRD_PARTY_NOTICES.md AppDir/usr/share/licenses/okilum/THIRD_PARTY_NOTICES.md
+# Stage the separately invoked LGPL decoder after linuxdeploy. Its only shared
+# dependencies are system libraries from the Ubuntu 22.04 build baseline.
+bash ../../scripts/appimage/build-ffmpeg.sh AppDir
 python3 ../../scripts/pdfium-setup.py linux-x64 AppDir/usr/lib AppDir/usr/share/licenses/okilum/PDFium
 printf '%s\n' "$source_sha" > AppDir/SOURCE_SHA
 # Stage after linuxdeploy stripping so the checksum-pinned Go ELF stays exact.

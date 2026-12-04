@@ -1,6 +1,6 @@
-//! Full-length MP4, AVI, and MKV playback on Linux using host FFmpeg
+//! Full-length MP4, AVI, and MKV playback on Linux using FFmpeg
 //! for video frames and the existing rodio/CPAL output path for the primary
-//! audio track (Symphonia for MP4, host FFmpeg PCM for AVI and MKV),
+//! audio track (Symphonia for MP4, FFmpeg PCM for AVI and MKV),
 //! synchronized by a shared playback clock.
 use super::*;
 use async_channel::{Sender, TryRecvError, TrySendError};
@@ -34,6 +34,18 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const LATE_DROP_THRESHOLD: Duration = Duration::from_millis(250);
+
+fn ffmpeg_command() -> Command {
+    // Resolve relative to the running executable so AppImage mounts and
+    // extract-and-run work without adding private helpers to PATH.
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("libexec/okilum/ffmpeg")));
+    match bundled.filter(|path| path.is_file()) {
+        Some(path) => Command::new(path),
+        None => Command::new("ffmpeg"),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoContainer {
@@ -830,7 +842,7 @@ fn decode_audio_ffmpeg(
         return;
     }
     let sample_rate_arg = sample_rate.to_string();
-    let Ok(mut child) = Command::new("ffmpeg")
+    let Ok(mut child) = ffmpeg_command()
         .args([
             "-nostdin",
             "-loglevel",
@@ -1250,7 +1262,7 @@ fn decode_video(
     reader.set_read_timeout(Some(Duration::from_millis(100)))?;
     // Pass the already checked, seekable file as stdin. A file protocol and
     // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
-    let mut child = Command::new("ffmpeg")
+    let mut child = ffmpeg_command()
         .args([
             "-nostdin",
             "-loglevel",

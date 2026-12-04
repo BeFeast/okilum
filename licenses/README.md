@@ -13,6 +13,9 @@ components; this is a conservative superset of any individual release.
   AppImage-runtime.txt. Source pinned in scripts/appimage/build-runtime.sh; the
   per-user extraction namespace modification is runtime-per-user.diff. The
   source archive and patch remain available for rebuilding/relinking.
+- FFmpeg: LGPL 2.1 or later. The Linux Okilum AppImage invokes a separate
+  decoder executable. Its notices, corresponding upstream source archive and
+  rebuild recipe ship in `usr/share/licenses/ffmpeg/`.
 - GPUI and gpui-kit: Apache-2.0; pinned by Cargo.lock and scripts/vendor-setup.sh.
   Okilum's changes are recorded in scripts/patches; retain those modification
   records with redistributed sources. No separate NOTICE exists in the pinned
