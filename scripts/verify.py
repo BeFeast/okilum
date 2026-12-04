@@ -870,19 +870,25 @@ def run_app(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
-        slow_metadata_env = {}
-        if 'slow_metadata' in scenario:
-            require(app == 'okilum-pdf', 'Slow metadata fixture requires the PDF app')
-            target = (vault / scenario['slow_metadata']).resolve()
-            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+        slow_io_env = {}
+        if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
+            require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
-            slow_metadata_env = {
-                'LD_PRELOAD': str(library),
+            slow_io_env['LD_PRELOAD'] = str(library)
+        if 'slow_metadata' in scenario:
+            target = (vault / scenario['slow_metadata']).resolve()
+            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+            slow_io_env.update({
                 'OKILUM_VERIFY_SLOW_METADATA': str(target),
                 'OKILUM_VERIFY_SLOW_METADATA_MARKER': str(vault / '.verify-slow-metadata-started'),
-            }
+            })
+        if scenario.get('slow_pdf_output'):
+            slow_io_env.update({
+                'OKILUM_VERIFY_SLOW_PDF_OUTPUT': str(vault.resolve() / '.okilum-create-'),
+                'OKILUM_VERIFY_SLOW_PDF_OUTPUT_MARKER': str(vault / '.verify-slow-pdf-output-started'),
+            })
         for spec in scenario.get('generate_numbered', ()):
             write_fixtures(vault, ({'kind': 'text', 'path': path, 'text': spec['text'].format(i=i)}
                                    for i, path in enumerate(numbered_paths(spec))))
@@ -1019,7 +1025,7 @@ def run_app(args, scenario, output, result):
                         if note is not None:
                             paths = [note] if isinstance(note, str) else list(note)
                             argv.extend(str(vault / p) for p in paths)
-                        return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
+                        return subprocess.Popen(argv, env={**rig.env, **slow_io_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore and scenario.get('open_state'):
@@ -1361,8 +1367,8 @@ def run_app(args, scenario, output, result):
                                             and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
-            if slow_metadata_env:
-                marker = Path(slow_metadata_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
+            if 'OKILUM_VERIFY_SLOW_METADATA_MARKER' in slow_io_env:
+                marker = Path(slow_io_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
                 result['slow_metadata_observed'] = marker.is_file()
             if proc is not None:
                 if not result.get('passed'):

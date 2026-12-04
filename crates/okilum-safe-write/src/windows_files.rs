@@ -277,13 +277,23 @@ impl<'a> PreparedCreation<'a> {
     }
 
     pub fn publish_no_replace(
+        self,
+        target_name: &OsStr,
+    ) -> std::result::Result<(), PublishCreateError<'a>> {
+        self.publish_no_replace_with(target_name, || Ok(()))
+    }
+
+    /// Run the last fallible check before renaming the staged file handle.
+    pub fn publish_no_replace_with(
         mut self,
         target_name: &OsStr,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<(), PublishCreateError<'a>> {
         let destination = match self.directory.child(target_name) {
             Ok(destination) => destination,
             Err(error) => return Err(PublishCreateError::Other(error)),
         };
+        before_publish().map_err(PublishCreateError::Other)?;
         match rename_handle_no_replace(&self.guard, &destination) {
             Ok(()) => {
                 self.published = true;

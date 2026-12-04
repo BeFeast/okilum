@@ -12,7 +12,9 @@
 
 use crate::doc::OpenError;
 use crate::engine::with_engine;
-use crate::output::{write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput};
+use crate::output::{
+    check_cancel, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
+};
 use crate::save::{save_as_copy, FPDF_INCREMENTAL};
 use crate::signatures::{signature_status, SignatureStatus};
 use pdfium_render::prelude::{
@@ -24,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_ulong};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::atomic::AtomicBool;
 
 // PDFium constants mirrored from `fpdf_formfill.h`, `fpdf_annot.h`,
 // `fpdf_flatten.h`, and ISO 32000-1 Table 221/226/228/231.
@@ -1257,11 +1260,35 @@ pub fn fill_form_to_file(
     options: FormFillOptions,
     output_name: Option<&str>,
 ) -> Result<PublishedOutput, FormWriteError> {
+    fill_form_to_file_inner(source_path, password, values, options, output_name, None)
+}
+
+/// Fill a PDF and verify its new copy with cancellation before publication.
+pub fn fill_form_to_file_with_cancel(
+    source_path: &Path,
+    password: Option<&SecretString>,
+    values: &BTreeMap<String, FormValue>,
+    options: FormFillOptions,
+    cancel: &AtomicBool,
+) -> Result<PublishedOutput, FormWriteError> {
+    fill_form_to_file_inner(source_path, password, values, options, None, Some(cancel))
+}
+
+fn fill_form_to_file_inner(
+    source_path: &Path,
+    password: Option<&SecretString>,
+    values: &BTreeMap<String, FormValue>,
+    options: FormFillOptions,
+    output_name: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PublishedOutput, FormWriteError> {
+    check_cancel(cancel)?;
     if values.is_empty() && !options.flatten {
         return Err(FormError::EmptyFillRequest.into());
     }
     let source_bytes = std::fs::read(source_path)
         .map_err(|err| FormWriteError::Output(OutputError::Io(err.into())))?;
+    check_cancel(cancel)?;
     let (filled_bytes, expected_pages) =
         fill_form_with_page_count(&source_bytes, password, values, options)?;
 
@@ -1313,6 +1340,7 @@ pub fn fill_form_to_file(
     if let Some(pw) = password {
         check = check.with_password(pw);
     }
+    check.cancel = cancel;
 
     let published = write_output(source_path, &target, None, &filled_bytes, check)?;
     Ok(published)
