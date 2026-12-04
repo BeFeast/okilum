@@ -11,9 +11,13 @@
     {
       "path": "../patches/gpui-pre-linux/0002-wayland-client-inset-window-geometry.diff",
       "sha256": "80da407c03bfd96eae5e53e9d0c350bbffdce77e54e8e84ed8d35131a2a853de"
+    },
+    {
+      "path": "../patches/gpui-pre-linux/0003-x11-frame-after-input.diff",
+      "sha256": "89c2d906573742095f63499e15909d02c344ba7c68a6510b7bbf8beafa61c56f"
     }
   ],
-  "tree_sha256": "6e835a8bb0d8bf408a26f59e363e4d2da2d09b2991be5198b5a2755939ec582a",
+  "tree_sha256": "2563120e1da25bd8be134bd7778924e4d2c8c773d6a1d04988c536b6a54cace9",
   "generated_path": "vendor/gpui-pre-linux-0.3.3",
   "changed_files": [
     "src/linux.rs",
