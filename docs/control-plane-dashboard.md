@@ -1,6 +1,18 @@
 # Control plane on the Пульт: per-topic conversation with agents (design, phase 1)
 
-Status: design for review, 2026-12-04. No product code changes yet.
+Status: approved by Oleg on 2026-12-04 (all four questions answered A, see
+Decisions). Phase 2 is tracked in epic #3576 (slices #3577–#3582).
+
+## Decisions (Oleg, 2026-12-04)
+
+1. The control plane lives in the Пульт of the Grove project and Oleg answers
+   there. There is no new "Inbox" entity and no separate `@views/` view.
+2. Data comes from the overseer's log in the vault. T3 is used only for live
+   questions and for sending answers.
+3. An answer in a topic goes straight to that topic's agent; the Assistant
+   gets a copy.
+4. After acceptance, the Assistant thread gets only blocking items, at most
+   one batch per 20 minutes, each with a link to its topic.
 
 ## Problem
 
@@ -75,12 +87,12 @@ the Manager composer and a vault worker that reads `ops/oleg-questions.md` and
 | Latency | turn end → write → Sync, ~10–60 s | ~1 s |
 | 200 projects | one small rollup + lazy logs | hundreds of thread reads per refresh |
 
-The overseer is the only writer of `<project folder>/ops/inbox/YYYY-MM.jsonl`,
+The overseer is the only writer of `<project folder>/ops/items/YYYY-MM.jsonl`,
 one line per full item revision, where the last `rev` for an `id` wins. It
 rebuilds `@views/out/control-plane.json` (counts per project and topic) after
-every append. The overseer currently names these `ops/inbox/` and
-`@views/out/inbox.json`. Proposed rename: `ops/items/` and
-`@views/out/control-plane.json`, so they do not clash with Okilum's Inbox. Okilum never writes these
+every append. These names replace the overseer's first draft (`ops/inbox/`,
+`@views/out/inbox.json`), so they do not clash with Okilum's Inbox; the rename
+was sent to the overseer on 2026-12-04. Okilum never writes these
 files. Its topic index is derived and deletable.
 
 T3 stays the live layer. The Пульт already reads pending questions and waiting
@@ -154,18 +166,18 @@ new_results, running, oldest_blocking_at, topics: [{id, title, open, last_at}]}]
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 
-1. **Contract reader.** `okilum-core` folds the logs and the rollup, reports
+1. **Contract reader (#3577).** `okilum-core` folds the logs and the rollup, reports
    bad lines per line, and `okilum-cored` prints the fold for checks.
-2. **Topic column.** Card rows group by topic and open the topic history in
+2. **Topic column (#3578).** Card rows group by topic and open the topic history in
    the Пульт's reading column, with corrections and «Где посмотреть».
-3. **Inline answer.** Options and text in the topic column through the
+3. **Inline answer (#3579).** Options and text in the topic column through the
    existing retained journal; `t3_thread` replies with the tag; `answered`
    state after the overseer's revision.
-4. **Ask in a topic.** The composer on the right takes the tag and the topic
+4. **Ask in a topic (#3580).** The composer on the right takes the tag and the topic
    context; the reply appears in the topic.
-5. **Grove Пульт at scale.** The Projects card, counts, filters, hidden-by-default
+5. **Grove Пульт at scale (#3581).** The Projects card, counts, filters, hidden-by-default
    rules and «Пройти вопросы»; read state stays local to each machine.
-6. **Cutover.** The overseer writes for all projects; the Assistant thread keeps
+6. **Cutover (#3582).** The overseer writes for all projects; the Assistant thread keeps
    only the blocking batches with topic links.
 
 ## Acceptance (rule of 2026-12-04)
