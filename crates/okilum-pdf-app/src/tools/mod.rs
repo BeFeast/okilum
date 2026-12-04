@@ -8,7 +8,7 @@ pub mod forms;
 mod page_ops;
 
 use okilum_pdf::pages::PageOpError;
-use okilum_pdf::security::{save_unlocked_copy, UnlockError};
+use okilum_pdf::security::{save_unlocked_copy_with_cancel, UnlockError};
 use okilum_pdf::{
     ExtractError, ExtractedImages, ImageFolderSink, ImageSink, OpenError, OutputError,
     OutputTarget, PdfDocument, PublishedOutput, SecretString,
@@ -229,6 +229,15 @@ impl std::fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
+impl From<OutputError> for ToolError {
+    fn from(error: OutputError) -> Self {
+        match error {
+            OutputError::Cancelled => Self::Cancelled,
+            other => Self::Output(other),
+        }
+    }
+}
+
 /// Execute a tool synchronously on the background job thread.
 pub fn run_tool(
     input: ToolInput,
@@ -261,7 +270,12 @@ fn run_remove_password(
     }
     progress(1, 2, "Saving unlocked copy…".into());
     let published =
-        save_unlocked_copy(&source, &bytes, input.password.as_ref()).map_err(ToolError::Unlock)?;
+        save_unlocked_copy_with_cancel(&source, &bytes, input.password.as_ref(), cancel).map_err(
+            |error| match error {
+                UnlockError::Output(OutputError::Cancelled) => ToolError::Cancelled,
+                other => ToolError::Unlock(other),
+            },
+        )?;
     progress(2, 2, "Unlocked copy verified".into());
     Ok(ToolOutcome::PdfWritten {
         published,

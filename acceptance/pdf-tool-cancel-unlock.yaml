@@ -1,0 +1,43 @@
+app: okilum-pdf
+rig:
+  persistent_pointer: true
+open: Locked.pdf
+generate:
+  - {path: Locked.pdf, kind: pdf, variant: a}
+slow_pdf_output: true
+region: [0, 0, 1366, 768]
+ready_text: password-protected
+steps:
+  - id: unlock-viewer
+    type: user123
+    keys_after_type: [Return]
+    wait: 0.8
+    region: [250, 50, 770, 710]
+    text: Okilum sample page 1
+  - id: select-unlock-tool
+    click_word: Unlock
+    click_region: [1026, 44, 340, 140]
+    wait: 0.4
+    region: [1026, 44, 340, 380]
+    text: Locked (unlocked).pdf
+  - id: stage-unlocked-copy
+    click_word: Save
+    click_region: [1026, 200, 340, 200]
+    wait: 0.8
+    vault_files:
+      ".verify-slow-pdf-output-started": 1
+      "Locked (unlocked).pdf": 0
+  - id: cancel-unlocked-copy
+    click: [1310, 386]
+    wait: 8.5
+    # Check the Cancelled banner without relying on OCR of the small label.
+    pixels:
+      region: [1049, 370, 200, 22]
+      expression: 'r>0.99 && g>0.96 && g<0.98 && b>0.76 && b<0.79 ? 1 : 0'
+      min: 2000
+      max: 4400
+    vault_files:
+      "Locked.pdf": 1
+      "Locked (unlocked).pdf": 0
+      ".okilum-create-*": 0
+      ".okilum-create-*/file": 0
