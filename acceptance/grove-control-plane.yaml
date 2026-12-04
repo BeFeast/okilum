@@ -55,3 +55,15 @@ steps:
     click_region: [414, 235, 365, 195]
     wait: 2
     text_order: [Ceramic Studio, Prepare the kiln]
+  - id: restore-grove
+    vault_create:
+      path: .okilum/vault.json
+      source: '{"name":"Grove Desk","start":{"dashboard":true}}'
+    restart: session
+    wait: 3
+    text: Firing Worker
+  - id: explicit-note
+    reopen: scenario.md
+    wait: 7
+    text: Workspace entry
+    text_absent: Firing Worker

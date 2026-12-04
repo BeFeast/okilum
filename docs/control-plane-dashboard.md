@@ -137,6 +137,40 @@ Answers always leave through T3.
   projects). A project's logs load when its topic or Пульт opens. Render does
   no file IO.
 
+### Grove dashboard on launch
+
+Set `start.dashboard` to `true` in the vault's `.okilum/vault.json`, keeping the
+other fields already present in that file. For a descriptor without a
+`start` object, add:
+
+```json
+"start": { "dashboard": true }
+```
+
+Normal vault launches and session restores open the root Пульт with Agents
+enabled. Direct opens of a note or deep link keep their destination. The root
+can show vault data before T3 connects. When the T3 entry for that root arrives
+it supplies the live snapshot and Manager pane. Set `start.dashboard` to
+`false` or remove the key to restore normal startup. Okilum only reads this
+setting.
+
+### S5-min delivery
+
+The first three Grove cards group the item fold and live T3 threads by project,
+then by topic or thread. The Projects card reads only the existing v1 rollup
+for its counts and order. v1 provides `blocking` and `open`; it does not publish
+separate question and new-result counts or an oldest-blocking timestamp. The
+card shows the available counts and orders blocking projects by the earliest
+last-activity timestamp of a blocking topic. Zero-count projects in the
+rollup share one row.
+
+The rollup loads independently on a background worker and refreshes if the
+overseer replaces or edits it. The first three cards load the fold on a
+background worker after entering the dashboard, because v1 has no item
+statuses, kinds, or result titles. The 300 KB target applies to the rollup.
+Resolved and superseded items remain in topic history. The question
+walkthrough, filters and 48-hour read state are outside S5-min.
+
 ## Schema `control-plane-items/v1` (one log line)
 
 ```yaml

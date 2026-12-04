@@ -114,7 +114,9 @@ impl Directory {
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<&T3Entry> {
-        self.all_entries().find(|entry| entry.id == id)
+        self.all_entries()
+            .find(|entry| entry.id == id)
+            .or_else(|| self.vault_dashboard.as_ref().filter(|entry| entry.id == id))
     }
 
     pub fn active_is_linked(&self) -> bool {

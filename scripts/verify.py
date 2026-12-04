@@ -1396,6 +1396,8 @@ def run_app(args, scenario, output, result):
                                 rig.close()
                                 rig = Rig(root, 1366, input_methods=None, **rig_options)
                                 rig.env['OKILUM_STATE_DIR'] = str(state)
+                                if t3 is not None:
+                                    rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',

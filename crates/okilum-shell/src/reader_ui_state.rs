@@ -88,6 +88,7 @@ pub(crate) struct Session {
     reader_position_pending: bool,
     /// The saved second pane, reopened once the active pane is restored (#3522).
     pub(crate) split_restore: Option<reader_pane::SplitRestore>,
+    dashboard_restore_pending: bool,
     pub(crate) ready: bool,
     pub(crate) interacted: bool,
 }
@@ -110,6 +111,9 @@ impl Reader {
             default_edit_pending: true,
             ..Default::default()
         };
+        if !interacted && !self.single_file && self.pane.queued_open_note.is_none() {
+            self.restore_configured_dashboard(cx);
+        }
         let Some((saved, known)) = layout(&self.vault_root, cx) else {
             return;
         };
@@ -211,17 +215,69 @@ impl Reader {
         cx.notify();
     }
 
+    fn restore_configured_dashboard(&mut self, cx: &mut Context<Self>) {
+        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+            return;
+        }
+        if self.loading.as_ref().is_some_and(|load| {
+            load.opts.landing.is_some()
+                || (!load.opts.restore_workspace
+                    && (load.opts.note.is_some()
+                        || load
+                            .opts
+                            .open_path
+                            .as_ref()
+                            .is_some_and(|path| path != &self.vault_root)))
+        }) {
+            return;
+        }
+        self.ui_state.dashboard_restore_pending = true;
+        let root = self.vault_root.clone();
+        let generation = self.project_navigation.generation;
+        let window = self.reader_window;
+        cx.spawn(async move |this, cx| {
+            let read_root = root.clone();
+            let name = cx.background_executor()
+                .spawn(async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) })
+                .await;
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |reader, cx| {
+                    if reader.vault_root != root || reader.project_navigation.generation != generation {
+                        return;
+                    }
+                    if !std::mem::take(&mut reader.ui_state.dashboard_restore_pending)
+                        || reader.ui_state.interacted
+                    {
+                        return;
+                    }
+                    if let Some(name) = name {
+                        okilum_shell_project::reader_project_navigation::t3_picker::start_vault_dashboard(
+                            reader, name, window, cx,
+                        );
+                    } else {
+                        reader.restore_workspace_mode(window, cx);
+                    }
+                });
+            });
+        }).detach();
+    }
+
     /// Cancel before dispatching a newer user intent, not after its async I/O.
     /// Advancing the project generation makes the old validation callback inert.
     pub(crate) fn cancel_workspace_restore(&mut self) {
-        if self.ui_state.workspace.take().is_some() || self.ui_state.restoring_workspace {
+        let dashboard = std::mem::take(&mut self.ui_state.dashboard_restore_pending);
+        let saved = self.ui_state.workspace.take().is_some();
+        if dashboard || saved || self.ui_state.restoring_workspace {
             self.ui_state.restoring_workspace = false;
             self.project_navigation.generation = self.project_navigation.generation.wrapping_add(1);
         }
     }
 
     pub(crate) fn restore_workspace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_state.tree.is_some() || self.restoring_source() {
+        if self.ui_state.dashboard_restore_pending
+            || self.ui_state.tree.is_some()
+            || self.restoring_source()
+        {
             return;
         }
         if let Some((folder, generation)) = self.ui_state.workspace.take() {
@@ -399,6 +455,10 @@ impl Reader {
                     .folder
                     .strip_prefix(&self.vault_root)
                     .ok()
+                    .filter(|relative| {
+                        !relative.as_os_str().is_empty()
+                            || self.project_navigation.t3.active_id.is_none()
+                    })
                     .map(Path::to_path_buf)
             }),
             panels: world.map_or_else(
