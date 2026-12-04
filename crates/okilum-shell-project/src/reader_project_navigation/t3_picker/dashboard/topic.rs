@@ -180,16 +180,38 @@ pub(super) fn render_topic<H: Host>(
         .control_plane
         .as_ref();
     let topic = fold.and_then(|fold| view::topic(fold, topic_id));
-    let header = h_flex().gap_2().child(
-        Button::new("t3-topic-back")
-            .ghost()
-            .small()
-            .label("← Dashboard")
-            .on_click(cx.listener(|this: &mut H, _, _, cx| {
-                this.navigation_mut().t3.dashboard.topic = None;
-                cx.notify();
-            })),
-    );
+    let header = h_flex()
+        .gap_2()
+        .child(
+            Button::new("t3-topic-back")
+                .ghost()
+                .small()
+                .label("← Dashboard")
+                .on_click(cx.listener(|this: &mut H, _, _, cx| {
+                    this.navigation_mut().t3.dashboard.topic = None;
+                    cx.notify();
+                })),
+        )
+        .when(topic.is_some(), |header| {
+            let topic_id = topic_id.to_owned();
+            header.child(
+                Button::new("t3-topic-ask")
+                    .outline()
+                    .small()
+                    .label("Спросить в теме")
+                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                        ask_in_topic(this, &topic_id, window, cx)
+                    })),
+            )
+        });
+    let notice = host
+        .navigation()
+        .t3
+        .dashboard
+        .topic_notice
+        .as_ref()
+        .filter(|(topic, _)| topic == topic_id)
+        .map(|(_, notice)| notice.clone());
     let column = v_flex()
         .w_full()
         .max_w(px(820.))
@@ -197,7 +219,10 @@ pub(super) fn render_topic<H: Host>(
         .px_6()
         .py_3()
         .gap_3()
-        .child(header);
+        .child(header)
+        .when_some(notice, |column, notice| {
+            column.child(div().text_sm().text_color(palette.text_muted).child(notice))
+        });
     let column = match (fold, topic) {
         (Some(fold), Some(topic)) => {
             let entries = view::topic_entries(fold, topic_id);
@@ -483,6 +508,28 @@ fn item_block<H: Host>(
                         )
                 }))
         })
+}
+
+/// «Спросить в теме» (#3580): fills the Manager composer on the right with
+/// the topic tag and the topic's last open items. Nothing is sent; Oleg
+/// writes the question and presses Send, and the overseer files the reply into
+/// the topic by the tag. A draft already in the composer is kept.
+fn ask_in_topic<H: Host>(host: &mut H, topic_id: &str, window: &mut Window, cx: &mut Context<H>) {
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let Some(draft) = fold(host).and_then(|fold| view::ask_draft(fold, topic_id, &operation_id))
+    else {
+        return;
+    };
+    let notice = super::replies::draft_in_manager(
+        host,
+        draft,
+        &crate::project::TOPIC_DRAFT_NOTICES,
+        window,
+        cx,
+    );
+    host.navigation_mut().t3.dashboard.topic_notice =
+        Some((topic_id.to_owned(), notice.to_owned()));
+    cx.notify();
 }
 
 /// A «Где посмотреть» link: a topic link opens the topic here, a vault link

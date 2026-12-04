@@ -162,7 +162,9 @@ fn bad_lines_are_reported_by_line_and_healthy_items_survive() {
     let mut bad_at: serde_json::Value = serde_json::from_str(&good_a).unwrap();
     bad_at["at"] = "yesterday".into();
     let mut bad_answer: serde_json::Value = serde_json::from_str(&good_a).unwrap();
-    bad_answer["answer"] = serde_json::json!({"via": "fax", "operation_id": "op"});
+    // An unknown channel is kept (see overseer_answer_shapes_…); an answer
+    // that is not an object is still a bad line.
+    bad_answer["answer"] = "yes".into();
     let mut no_topic: serde_json::Value = serde_json::from_str(&good_a).unwrap();
     no_topic.as_object_mut().unwrap().remove("topic");
 
@@ -438,10 +440,96 @@ fn reads_and_orders_a_200_project_rollup_within_the_dashboard_budget() {
     let (rows, quiet) = view::rollup_projects(&rollup);
     assert_eq!((rows.len(), quiet), (25, 175));
     assert_eq!((rows[0].0, rows[1].0), ("project-008", "project-004"));
-    println!(
+    diagnostic_println!(
         "200 projects, {} bytes: read + parse {:?}, read + parse + order {:?}",
         encoded.len(),
         parsed,
         start.elapsed()
     );
+}
+
+/// Answered revisions as the overseer writes them on 04.12: `operation_id`
+/// null, channels `t3` and `overseer-policy`, or an answer with no `via`.
+/// Each must win over its open rev 1; dropping it would bring the question
+/// back to «Ждёт тебя».
+#[test]
+fn overseer_answer_shapes_win_over_the_open_revision() {
+    let shapes = [
+        (
+            "01M90DWH000000000000000011",
+            serde_json::json!({"text": "ok", "at": "2026-12-04T16:27:25Z", "via": "assistant", "operation_id": null}),
+            Via::Assistant,
+        ),
+        (
+            "01M90DWH000000000000000012",
+            serde_json::json!({"text": null, "at": "2026-12-04T16:30:00Z", "via": "t3", "operation_id": null}),
+            Via::T3,
+        ),
+        (
+            "01M90DWH000000000000000013",
+            serde_json::json!({"text": "policy", "at": "2026-12-04T14:15:00Z", "via": "overseer-policy", "operation_id": null}),
+            Via::OverseerPolicy,
+        ),
+        (
+            "01M90DWH000000000000000014",
+            serde_json::json!({"by": "oleg", "choice": "a", "at": "2026-12-04T21:24:23Z"}),
+            Via::Unknown,
+        ),
+        (
+            "01M90DWH000000000000000015",
+            serde_json::json!({"text": "later", "via": "pager", "operation_id": "op-9"}),
+            Via::Other("pager".into()),
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (id, _, _) in &shapes {
+        let mut open: serde_json::Value =
+            serde_json::from_str(&item_line(id, 1, "2026-12-04T09:00:00Z", "p/q", "open")).unwrap();
+        open["kind"] = "question".into();
+        lines.push(open.to_string());
+    }
+    for (id, answer, _) in &shapes {
+        let mut answered: serde_json::Value =
+            serde_json::from_str(&item_line(id, 2, "2026-12-04T10:00:00Z", "p/q", "answered"))
+                .unwrap();
+        answered["kind"] = "question".into();
+        answered["answer"] = answer.clone();
+        lines.push(answered.to_string());
+    }
+    let text = lines.join("\n");
+    let fold = fold_logs([("p/ops/items/2026-12.jsonl", text.as_bytes())]);
+    assert!(fold.problems.is_empty(), "{:?}", fold.problems);
+    for (id, _, via) in shapes {
+        let item = find(&fold, id);
+        assert_eq!(
+            (item.item.rev, item.item.status),
+            (2, Status::Answered),
+            "{id}"
+        );
+        assert_eq!(item.item.answer.as_ref().unwrap().via, via, "{id}");
+        assert!(!super::view::is_waiting(item), "{id} still waiting");
+    }
+    assert_eq!(
+        find(&fold, "01M90DWH000000000000000015")
+            .item
+            .answer
+            .as_ref()
+            .unwrap()
+            .operation_id,
+        "op-9"
+    );
+    assert_eq!(
+        find(&fold, "01M90DWH000000000000000012")
+            .item
+            .answer
+            .as_ref()
+            .unwrap()
+            .operation_id,
+        ""
+    );
+    let topic = &fold.projects[0].topics[0];
+    assert_eq!(topic.open, 0);
+    // A known channel serializes back as written.
+    let json = serde_json::to_value(&find(&fold, "01M90DWH000000000000000013").item).unwrap();
+    assert_eq!(json["answer"]["via"], "overseer-policy");
 }

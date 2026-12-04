@@ -108,22 +108,72 @@ pub enum Reply {
     None,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Who recorded the answer. Channels the overseer adds later are kept as
+/// written (`Other`), so a newer answered revision is never dropped in favour
+/// of the older open one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum Via {
     Okilum,
     Assistant,
     Telegram,
+    T3,
+    OverseerPolicy,
+    /// Not written, or a channel this reader does not know yet.
+    #[default]
+    Unknown,
+    Other(String),
 }
 
+impl From<String> for Via {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "okilum" => Self::Okilum,
+            "assistant" => Self::Assistant,
+            "telegram" => Self::Telegram,
+            "t3" => Self::T3,
+            "overseer-policy" => Self::OverseerPolicy,
+            "" => Self::Unknown,
+            _ => Self::Other(value),
+        }
+    }
+}
+
+impl From<Via> for String {
+    fn from(value: Via) -> Self {
+        match value {
+            Via::Okilum => "okilum".into(),
+            Via::Assistant => "assistant".into(),
+            Via::Telegram => "telegram".into(),
+            Via::T3 => "t3".into(),
+            Via::OverseerPolicy => "overseer-policy".into(),
+            Via::Unknown => String::new(),
+            Via::Other(other) => other,
+        }
+    }
+}
+
+/// An answer as the overseer records it. Only answers sent from Okilum carry
+/// an `operation_id`; the overseer writes `null` (or leaves it out) for answers
+/// that arrived another way, read here as an empty string.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub at: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub via: Via,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub operation_id: String,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// One revision of one item, as written. Unknown fields are ignored so that a

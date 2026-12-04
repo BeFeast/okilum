@@ -340,6 +340,48 @@ pub fn parse_topic_link(link: &str) -> Option<Result<String, &'static str>> {
     }
 }
 
+/// How many open items «Спросить в теме» quotes into the Manager draft.
+pub const ASK_CONTEXT_ITEMS: usize = 5;
+
+/// The Manager draft of «Спросить в теме» (#3580): the routing tag the
+/// overseer files the reply by, then the topic's last five open items (newest
+/// last) and an empty line for Oleg's question. `None` for an unknown topic.
+pub fn ask_draft(fold: &Fold, topic_id: &str, operation_id: &str) -> Option<String> {
+    let topic = topic(fold, topic_id)?;
+    let mut draft = format!("[topic:{} item:— op:{operation_id}]\n", topic.id);
+    let open: Vec<_> = topic
+        .items
+        .iter()
+        .filter(|item| item.item.status == Status::Open && !is_superseded(item))
+        .collect();
+    let recent = &open[open.len().saturating_sub(ASK_CONTEXT_ITEMS)..];
+    if recent.is_empty() {
+        draft.push_str("Topic: ");
+        draft.push_str(topic_title(topic));
+        draft.push_str(" (no open items)\n");
+    } else {
+        draft.push_str("Open items in ");
+        draft.push_str(topic_title(topic));
+        draft.push_str(":\n");
+        for item in recent {
+            let kind = match item.item.kind {
+                Kind::Result => "result",
+                Kind::Question => "question",
+                Kind::Decision => "decision",
+                Kind::Incident => "incident",
+            };
+            draft.push_str(&format!(
+                "- {kind}{}: {} (item:{})\n",
+                if item.item.blocking { ", blocking" } else { "" },
+                item.item.title.trim(),
+                item.item.id
+            ));
+        }
+    }
+    draft.push_str("\nMy question:\n");
+    Some(draft)
+}
+
 /// The project key of a topic id (`apertune/issue-2` → `apertune`).
 pub fn topic_project(topic: &str) -> &str {
     topic.split('/').next().unwrap_or(topic)
