@@ -21,6 +21,9 @@ impl Global for TestTrashDir {}
 pub(crate) fn pending(file: &Path, cx: &App) -> bool {
     cx.try_global::<PendingDiscards>()
         .is_some_and(|pending| pending.0.contains(file))
+        || file
+            .parent()
+            .is_some_and(|folder| types::retype_pending(folder, cx))
 }
 
 #[derive(Debug)]
@@ -35,13 +38,21 @@ impl Target {
         Self::verify_in(session, file, DIRECTORY)
     }
 
-    pub(super) fn verify_in(session: &Path, file: &Path, directory: &str) -> anyhow::Result<Self> {
+    pub(super) fn paths(
+        session: &Path,
+        file: &Path,
+        directory: &str,
+    ) -> anyhow::Result<(PathBuf, PathBuf)> {
         let canonical_session = session.canonicalize()?;
         let parent = canonical_session.join(directory);
         let folder = file.parent().context("Missing draft folder")?;
         let id = folder.file_name().context("Missing draft identifier")?;
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         ensure!(
-            file.file_name().is_some_and(|name| name == FILE)
+            is_document_name(name)
                 && (folder.parent() == Some(parent.as_path())
                     || folder.parent() == Some(session.join(directory).as_path()))
                 && id.to_str().is_some_and(|id| {
@@ -49,12 +60,21 @@ impl Target {
                 }),
             "Choose a draft in this session’s untitled folder"
         );
-        let contained = parent.join(id);
-        let file = contained.join(FILE);
+        Ok((canonical_session, parent.join(id).join(name)))
+    }
+
+    pub(super) fn verify_in(session: &Path, file: &Path, directory: &str) -> anyhow::Result<Self> {
+        let (canonical_session, file) = Self::paths(session, file, directory)?;
+        let parent = canonical_session.join(directory);
+        let contained = file.parent().context("Missing draft folder")?;
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         let meta_file = contained.join(META);
         ensure!(
             real_directory(&parent)?
-                && real_directory(&contained)?
+                && real_directory(contained)?
                 && fs::symlink_metadata(&file)?.is_file()
                 && fs::symlink_metadata(&meta_file)?.is_file()
                 && file.canonicalize()? == file
@@ -62,6 +82,10 @@ impl Target {
             "Drafts and their metadata must be inside the untitled folder"
         );
         let meta = serde_json::from_slice(&fs::read(meta_file)?)?;
+        ensure!(
+            document_name_in(contained, &meta).as_deref() == Some(name),
+            "The draft changed its type"
+        );
         Ok(Self {
             session: canonical_session,
             file,
@@ -389,10 +413,10 @@ impl Reader {
     }
 
     fn is_open_draft(&self, file: &Path) -> bool {
-        !self.pane.current_rel.is_empty() && self.vault_root.join(&self.pane.current_rel) == file
+        !self.selected_file().is_empty() && self.vault_root.join(self.selected_file()) == file
     }
 
-    fn release_draft_editor(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
+    pub(super) fn release_draft_editor(&mut self, file: &Path, cx: &mut Context<Self>) -> bool {
         if self
             .loading
             .as_ref()

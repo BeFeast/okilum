@@ -358,13 +358,24 @@ impl Reader {
                 if dirty {
                     row = row.child(self.render_save_status(cx));
                     if show_save {
+                        let is_draft = self.current_draft().is_some();
                         row = row.child(header_icon_button(
                             "source-save",
                             Icon::default().path("icons/save.svg"),
-                            reader_shortcuts::hint("Save", &SaveSource, cx),
+                            reader_shortcuts::hint(
+                                if is_draft { "Save As…" } else { "Save" },
+                                &SaveSource,
+                                cx,
+                            ),
                             false,
                             false,
-                            cx.listener(|this, _, _, cx| this.request_source_save(cx)),
+                            cx.listener(|this, _, window, cx| {
+                                if this.current_draft().is_some() {
+                                    this.save_draft_as(window, cx);
+                                } else {
+                                    this.request_source_save(cx);
+                                }
+                            }),
                             cx,
                         ));
                     }
@@ -432,7 +443,7 @@ impl Reader {
         let pin_reader = cx.entity().downgrade();
         let draft_file = self
             .current_draft()
-            .map(|folder| folder.join(reader_untitled::FILE));
+            .and_then(|folder| reader_untitled::document(&folder));
         row.child(document_more_button(
             move |mut menu: gpui_component::menu::PopupMenu,
                   window: &mut Window,
@@ -579,6 +590,15 @@ impl Reader {
                 // Keeps this file in the pinned row; last before Trash (#2789).
                 if let Some(pin) = reader_pin_row::pin_menu_item(&pin_reader, &rel, cx) {
                     menu = menu.item(pin);
+                }
+                if draft_file.is_some() {
+                    menu = menu
+                        .separator()
+                        .menu("Save As…", Box::new(SaveSource))
+                        .menu(
+                            reader_untitled::types::CHANGE_LABEL,
+                            Box::new(reader_untitled::types::ChangeDraftType),
+                        );
                 }
                 #[cfg(any(unix, windows))]
                 if !read_only {

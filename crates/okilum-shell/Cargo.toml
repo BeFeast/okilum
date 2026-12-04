@@ -35,6 +35,7 @@ kubernetes-ui-harness = ["okilum-shell-logs/kubernetes-ui-harness"]
 welcome-ui-harness = []
 
 [dependencies]
+okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).
 okilum-shell-kit = { path = "../okilum-shell-kit" }
