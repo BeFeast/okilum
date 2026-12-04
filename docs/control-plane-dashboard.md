@@ -197,7 +197,8 @@ supersedes: null
 source: {env: "<t3 env>", thread_id: "<thread>", item_id: null}
 reply: {kind: t3_thread, env: "<t3 env>", thread_id: "<manager thread>"}
 # or {kind: t3_pending_request, env, thread_id, request_id, question_ids}
-answer: null    # {text, at, via: okilum|assistant|telegram, operation_id}
+answer: null    # {text, at, via: okilum|assistant|telegram|t3|overseer-policy, operation_id}
+                # operation_id is null unless the answer was sent from Okilum
 ```
 
 Rollup, as the overseer writes it (`control-plane-rollup/v1`): `{schema,
@@ -216,10 +217,14 @@ and a differing tie is reported). Items group by their `project` field, not by
 folder, since the overseer files unmapped projects into a shared folder. Topics
 are ordered by last activity and items by `at`, oldest first; `supersedes`
 is kept and mirrored as `superseded_by`. Each bad line (not UTF-8, not JSON,
-another schema, a non-ULID id, an unknown kind, status, reply or answer channel,
+another schema, a non-ULID id, an unknown kind, status or reply channel,
 a non-RFC 3339 `at`) is reported with its file and line, and the rest of the
-file still loads. A dangling `supersedes` is reported too. The fold is rebuilt
-on every load; there is no index on disk to delete. Check it with:
+file still loads. An answer is read leniently, because a dropped answered
+revision would bring its open revision back to «Ждёт тебя»: `via` may be any
+string or missing (unknown channels are kept as written), `operation_id` may
+be `null` or missing (the overseer writes `null` for answers that did not
+come from Okilum), and other answer fields are ignored. A dangling
+`supersedes` is reported too. The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
 
 ```sh
 okilum-cored control-plane --vault <vault> [--project <slug>] --format json
