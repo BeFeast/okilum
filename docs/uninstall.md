@@ -205,7 +205,9 @@ sudo pacman -Rns okilum     # the package
     switching to another desktop), uninstall prints the error, the preference
     file and the way out, then exits 2. By then the instance check has passed
     and a confirmed, retired `okilum-syncthing-<id>.service` has been stopped
-    and unregistered; no file has been deleted. Either run
+    and unregistered (its unit file unlinked and its lifecycle journal
+    updated), but the app-data purge has not run: settings, drafts, history
+    and caches remain. Either run
     `okilum --uninstall-data` again from that desktop session, or remove the
     shortcut by hand (GNOME Settings → Keyboard → Custom Shortcuts; KDE System
     Settings → Shortcuts, or delete the `.desktop` file above), delete
