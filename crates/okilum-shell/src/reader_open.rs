@@ -985,6 +985,9 @@ pub(crate) fn picker_path(
 }
 
 pub(crate) fn dispatch_urls(urls: Vec<String>, cx: &mut App) {
+    if !urls.is_empty() {
+        super::window_state::leave_background_launch(cx);
+    }
     for url in urls {
         if has_scheme(&url, "okilum:") {
             open_deep_link(&url, cx);
@@ -1107,6 +1110,7 @@ fn known_roots_from(directory: Option<&Path>, cx: &App) -> Vec<PathBuf> {
 /// Open an external `okilum:` link (#1049). Links only navigate: they open a
 /// vault the user already opened and a note in it, never create anything.
 pub(crate) fn open_deep_link(link: &str, cx: &mut App) {
+    super::window_state::leave_background_launch(cx);
     let known = known_roots(cx);
     open_deep_link_among(link, &known, cx);
 }
@@ -1840,6 +1844,7 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
     let Some((reader, handle, note)) = existing else {
         return false;
     };
+    let background = opts.background_launch || super::window_state::is_background_launch(cx);
     if handle
         .update(cx, |_, window, cx| {
             reader.update(cx, |reader, cx| {
@@ -1864,14 +1869,18 @@ fn focus_existing(opts: &super::Opts, cx: &mut App) -> bool {
                     }
                 }
             });
-            window.activate_window();
+            if !background {
+                window.activate_window();
+            }
         })
         .is_err()
     {
         return false;
     }
     super::reader_startup::supersede(cx);
-    cx.activate(true);
+    if !background {
+        super::window_state::activate_app(cx);
+    }
     true
 }
 
@@ -1908,15 +1917,17 @@ pub(crate) fn open_reader_window(
         Some(duplicate_options) if !restoring => duplicate_options,
         _ => restored_options,
     };
+    let background = opts.background_launch || super::window_state::is_background_launch(cx);
     // The window in front: the one with the keyboard now (the user may
     // have switched while a late window waited), else the restored front.
     let behind = behind
         .map(|front| cx.active_window().unwrap_or(front))
         .filter(|front| cx.windows().contains(front));
-    if behind.is_some() {
+    if behind.is_some() || background {
         options.focus = false;
         // A duplicate's options are not `prepare`d: without this AppKit
-        // would order it in front as it is created (`reveal_behind` shows it).
+        // would order it in front as it is created (`reveal_behind` /
+        // `reveal_background` handles visibility).
         #[cfg(target_os = "macos")]
         {
             options.show = false;
@@ -1925,14 +1936,16 @@ pub(crate) fn open_reader_window(
         // maximized window restored behind would take the front and the
         // keyboard. It fills its display's work area without being zoomed.
         #[cfg(windows)]
-        if let Some(WindowBounds::Maximized(_)) = options.window_bounds {
-            let display = cx
-                .displays()
-                .into_iter()
-                .find(|display| Some(display.id()) == options.display_id)
-                .or_else(|| cx.primary_display());
-            if let Some(display) = display {
-                options.window_bounds = Some(WindowBounds::Windowed(display.visible_bounds()));
+        if behind.is_some() {
+            if let Some(WindowBounds::Maximized(_)) = options.window_bounds {
+                let display = cx
+                    .displays()
+                    .into_iter()
+                    .find(|display| Some(display.id()) == options.display_id)
+                    .or_else(|| cx.primary_display());
+                if let Some(display) = display {
+                    options.window_bounds = Some(WindowBounds::Windowed(display.visible_bounds()));
+                }
             }
         }
     }
@@ -1998,9 +2011,10 @@ pub(crate) fn open_reader_window(
     super::reader_startup::supersede(cx);
     match behind {
         Some(front) => super::window_state::reveal_behind(handle, front, cx),
+        None if background => super::window_state::reveal_background(handle, cx),
         None => {
             super::window_state::reveal(handle, cx);
-            cx.activate(true);
+            super::window_state::activate_app(cx);
         }
     }
     Ok(handle)

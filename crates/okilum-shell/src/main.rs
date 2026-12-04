@@ -515,6 +515,10 @@ struct Opts {
     read_only: bool,
     new_draft: bool,
     draft_activation_token: Option<String>,
+    /// macOS Sprint background start (`OKILUM_BACKGROUND_LAUNCH=1`, #3585):
+    /// skip initial app activation and keep startup windows hidden until an
+    /// explicit user open, reopen, or activation.
+    background_launch: bool,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -1093,6 +1097,10 @@ fn main() {
         diagnostics: Some(diagnostics.clone()),
         vault: std::env::var_os("OKILUM_VAULT").map(PathBuf::from),
         index_dir: std::env::var_os("OKILUM_INDEX_DIR").map(PathBuf::from),
+        background_launch: window_state::should_launch_in_background(
+            cfg!(target_os = "macos"),
+            std::env::var_os("OKILUM_BACKGROUND_LAUNCH").as_deref(),
+        ),
         ..Opts::default()
     };
     #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
@@ -1292,7 +1300,10 @@ fn main() {
         diagnostics.event("app_run_callback", serde_json::json!({}));
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
-        folder_service::install(service_open_tx);
+        {
+            folder_service::install(service_open_tx);
+            folder_service::observe_activation(cx);
+        }
         reader_reminder_notify::install(cx);
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);
@@ -1348,6 +1359,9 @@ fn main() {
             }
         };
         drop(recovery_phase);
+        if opts.background_launch {
+            window_state::set_background_launch(true, cx);
+        }
         reader_fonts::prepare_catalog(cx);
         cx.set_global(platform::ManagedClipboard(clipboard));
         // Notes take images and rich text where the platform can read them (#1602).
@@ -1587,7 +1601,9 @@ fn main() {
             platform::shaped_line_cache::ShapedLineCache::clear_installed()
         })
         .detach();
-        cx.activate(true);
+        if reader_startup::should_activate_on_startup(&opts, cx) {
+            window_state::activate_app(cx);
+        }
         drop(appearance_phase);
 
         // Defer menus, Sync serving, editor icon warming, CLI install and temp

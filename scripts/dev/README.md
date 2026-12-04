@@ -62,8 +62,12 @@ What it does:
    exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
    guard blocks replacement after Sprint closed Okilum, the installed app is
    reopened unchanged. Every Sprint launch (the new build, or the unchanged
-   reopen) uses `open -g -j`: Okilum starts in the background and hidden and
-   never takes focus from the app in use (#3585). The previous app is
+   reopen) uses `open -g -j --env OKILUM_BACKGROUND_LAUNCH=1` (skipped when the
+   bundle is already running): Okilum starts in the background and hidden,
+   skips startup activation and window reveal until an explicit user open or
+   reopen, and never takes focus from the app in use (#3585). Launch-stage
+   diagnostics inspect `okilum --build-info` headlessly without opening AppKit.
+   The previous app is
    kept in `…/sprint/staging.noindex/previous-Okilum.app`. If the new app fails
    before launch, the previous one is put back. The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets

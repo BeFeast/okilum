@@ -34,6 +34,8 @@ pub(crate) struct Request {
     new_draft: Option<uuid::Uuid>,
     #[serde(default)]
     draft_activation_token: Option<String>,
+    #[serde(default)]
+    background: bool,
 }
 
 pub(crate) enum Instance {
@@ -219,10 +221,12 @@ pub(crate) fn connect_reserved(
                         directory.join("reader-instance.json"),
                     )?)?;
                     #[cfg(windows)]
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                            endpoint.pid,
-                        );
+                    if !opts.background_launch {
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                endpoint.pid,
+                            );
+                        }
                     }
                     let mut stream = TcpStream::connect_timeout(
                         &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
@@ -248,6 +252,7 @@ pub(crate) fn connect_reserved(
                             .new_draft
                             .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
                             .flatten(),
+                        background: opts.background_launch,
                     };
                     serde_json::to_writer(&mut stream, &request)?;
                     stream.write_all(b"\n")?;
@@ -273,6 +278,7 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
         while let Ok(request) = receiver.recv().await {
             cx.update(|cx| {
                 if request.new_draft.is_some() {
+                    window_state::leave_background_launch(cx);
                     reader_startup::open_new_draft(
                         Opts {
                             session_directory: request.session_directory,
@@ -282,8 +288,12 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
                         cx,
                     );
                 } else if let Some(link) = &request.link {
+                    window_state::leave_background_launch(cx);
                     reader_open::open_deep_link(link, cx);
                 } else if request.vault.is_some() || request.path.is_some() {
+                    if !request.background {
+                        window_state::leave_background_launch(cx);
+                    }
                     if let Err(error) = reader_open::open_window(
                         Opts {
                             vault: request.vault,
@@ -297,14 +307,16 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
                             jump: request.jump,
                             single_file: request.single_file,
                             prefer_quick_viewer: request.single_file,
+                            background_launch: request.background,
                             ..Default::default()
                         },
                         cx,
                     ) {
                         diagnostic_error!("Cannot open requested document: {error:#}");
                     }
-                } else {
-                    cx.activate(true);
+                } else if !request.background {
+                    window_state::leave_background_launch(cx);
+                    window_state::activate_app(cx);
                     if let Some(window) =
                         cx.active_window().or_else(|| cx.windows().first().copied())
                     {

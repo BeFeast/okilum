@@ -294,12 +294,7 @@ def collect(context, stage, app_log=None):
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         add('Installed Info.plist', f'(unavailable: {error})')
     if stage == 'launch':
-        env = dict(os.environ)
-        state = Path.home() / 'Library/Application Support/com.befeast.okilum.sprint'
-        env.update(OKILUM_STATE_DIR=str(state), OKILUM_SPRINT_KEYS='1',
-                   XDG_CONFIG_HOME=str(state / 'config'), XDG_CACHE_HOME=str(state / 'cache'),
-                   XDG_STATE_HOME=str(state / 'state'), XDG_DATA_HOME=str(state / 'data'))
-        add('Direct binary execution (10 second deadline)', run([str(app / 'Contents/MacOS/okilum')], timeout=10, env=env))
+        add('Binary build-info check (headless)', run([str(app / 'Contents/MacOS/okilum'), '--build-info'], timeout=10))
     add('Unified app log (last 2 minutes)', run(['/usr/bin/log', 'show', '--style', 'compact', '--predicate', 'process == "okilum"', '--last', '2m']))
     if app_log:
         add('App diagnostics', '\n'.join(tail(app_log, 250)))
@@ -628,7 +623,7 @@ close_for_replacement() {
         if ((CLOSED_BY_SPRINT)); then
             echo 'Blocked right before the replacement; reopening the installed Okilum unchanged.'
             # Background, hidden, no activation: never take focus from Oleg (#3585).
-            open -g -j "$app" || true
+            [[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app" || true
         fi
         return "$SPRINT_DEFERRED"
     fi
@@ -942,10 +937,12 @@ fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
-# Start the new build in the background and hidden (-g -j): the user keeps focus
-# on whatever app they are using. One start is still needed even when Okilum was
-# not running, because the app moves Sync from the old location on start (#3585).
-open -g -j "$app"
+# Start the new build in the background and hidden (-g -j --env OKILUM_BACKGROUND_LAUNCH=1):
+# the user keeps focus on whatever app they are using, and Okilum skips startup
+# activation and window reveal until explicitly opened. One start is still needed
+# even when Okilum was not running, because the app moves Sync from the old
+# location on start (#3585).
+[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
 # Report what launchd runs; a missing helper is a warning, not a failure.

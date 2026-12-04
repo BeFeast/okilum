@@ -61,6 +61,46 @@ class SprintTests(unittest.TestCase):
         self.assertNotIn('private clipboard', body)
         self.assertNotIn('not-for-server', body)
 
+    def test_launch_stage_diagnostics_run_headless_build_info_never_gui_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / 'Okilum.app'
+            binary = app / 'Contents/MacOS/okilum'
+            binary.parent.mkdir(parents=True)
+            invocations = root / 'invocations.jsonl'
+            binary.write_text(
+                '#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n'
+                f'Path({str(invocations)!r}).open("a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                'if sys.argv[1:] != ["--build-info"]:\n'
+                '    sys.stderr.write("GUI binary executed without --build-info\\n")\n'
+                '    sys.exit(99)\n'
+                'print("package: okilum\\nsource_commit: abcd1234")\n'
+            )
+            binary.chmod(0o755)
+            for log_name in ('build.log', 'stages.log'):
+                (root / log_name).write_text('stage log\n')
+            context = dict(
+                app=str(app),
+                branch='fix/headless',
+                sha='abcd1234567890',
+                root=str(root),
+                build_log=str(root / 'build.log'),
+                stage_log=str(root / 'stages.log'),
+            )
+            real_run = MODULE['run']
+
+            def selective_run(cmd, **kwargs):
+                if cmd and cmd[0] == str(binary):
+                    return real_run(cmd, **kwargs)
+                return '$ ' + ' '.join(cmd) + '\n(stubbed)'
+
+            with patch.dict(MODULE, {'run': selective_run}):
+                report = MODULE['collect'](context, 'launch')
+            calls = [json.loads(line) for line in invocations.read_text().splitlines()]
+            self.assertEqual(calls, [['--build-info']], report)
+            self.assertIn('source_commit: abcd1234', report)
+            self.assertNotIn('GUI binary executed without --build-info', report)
+
     def test_root_move_removes_only_stale_build_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -579,7 +619,12 @@ sleep() {
     total=$((total + 1)); echo "$total" > "$state/total"
     if [[ -f $state/since_quit ]]; then
         since=$(( $(cat "$state/since_quit") + 1 )); echo "$since" > "$state/since_quit"
-        if [[ $MOCK_QUIT == cancel-then-exit ]] && (( since >= MOCK_EXIT_AFTER )); then drop_pid 501; fi
+        if [[ $MOCK_QUIT == cancel-then-exit ]] && (( since >= MOCK_EXIT_AFTER )); then
+            drop_pid 501
+            if [[ -n ${MOCK_REOPEN_AFTER_EXIT:-} ]]; then
+                echo "$MOCK_REOPEN_AFTER_EXIT UID Sat Nov 14 11:00:05 2026 /Applications/Okilum.app/Contents/MacOS/okilum" >> "$state/processes"
+            fi
+        fi
     fi
     if [[ -n ${MOCK_EXIT_AT:-} ]] && (( total >= MOCK_EXIT_AT )); then drop_pid 501; fi
     if [[ -n ${MOCK_REUSE_AT:-} ]] && (( total == MOCK_REUSE_AT )); then
@@ -674,7 +719,7 @@ class SprintQuitTests(unittest.TestCase):
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='120 0')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertIn('right before the replacement; reopening the installed Okilum unchanged', result.stdout)
-        self.assertEqual(calls, ['quit', 'open -g -j /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -734,14 +779,14 @@ class SprintQuitTests(unittest.TestCase):
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
             idle='0', foreground='t3 t3 okilum okilum')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit', 'open -g -j /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
                  dict(foreground='t3 t3 unknown', expected=['quit']),
                  dict(foreground='t3 t3 unknown', call='close_for_replacement',
                       quit='cancel-then-exit', exit_after=2,
-                      expected=['quit', 'open -g -j /Applications/Okilum.app'])]
+                      expected=['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])]
         for case in cases:
             expected = case.pop('expected')
             with self.subTest(case=case):
@@ -848,16 +893,48 @@ class SprintQuitTests(unittest.TestCase):
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         self.assertLess(script.index('ditto "$bundle_stage" "$app"'), restart)
         self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage launch'))
-        self.assertLess(restart, script.index('open -g -j "$app"\nrestore_on_failure=0'))
+        self.assertLess(
+            restart,
+            script.index('[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"\nrestore_on_failure=0'),
+        )
 
     def test_sprint_never_activates_the_app(self):
-        # #3585: every launch from the Sprint is background and hidden, so Okilum
-        # never takes focus from the app Oleg is using.
+        # #3585: every launch from the Sprint is background, hidden, and passes
+        # OKILUM_BACKGROUND_LAUNCH=1 (skipping open when the bundle already runs),
+        # and no path executes the GUI binary without --build-info.
         script = SCRIPT.read_text()
-        opens = [line for line in script.splitlines() if re.match(r'\s*open\b.*\$app', line)]
+        def invokes_open_app(line):
+            unquoted = re.sub(r"'[^']*'", "''", line)
+            return bool(re.search(r'(?:^|\|\||&&|;)\s*open\b.*\$app', unquoted))
+
+        opens = [line.strip() for line in script.splitlines()
+                 if not line.lstrip().startswith('#') and invokes_open_app(line)]
         self.assertEqual(len(opens), 2, opens)
         for line in opens:
-            self.assertIn('open -g -j "$app"', line)
+            self.assertIn('[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"', line)
+        direct = [line.strip() for line in script.splitlines()
+                  if not line.lstrip().startswith('#') and 'Contents/MacOS/okilum' in line]
+        for line in direct:
+            self.assertNotIn("run([str(app / 'Contents/MacOS/okilum')]", line)
+        self.assertTrue(
+            any("'--build-info'" in line and 'Contents/MacOS/okilum' in line for line in direct),
+            direct,
+        )
+
+    def test_reopen_skips_open_when_user_already_reopened_the_bundle(self):
+        # If the user manually reopened Okilum right as close_for_replacement
+        # re-checked activity, do not send a LaunchServices reopen event.
+        result, calls, _, _, _ = self.run_call(
+            self.APP,
+            call='close_for_replacement',
+            quit='cancel-then-exit',
+            exit_after=2,
+            reopen_after_exit='601',
+            idle='120 0',
+            foreground='okilum',
+        )
+        self.assertIn('RESULT=75', result.stdout, result.stderr)
+        self.assertEqual(calls, ['quit'])
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

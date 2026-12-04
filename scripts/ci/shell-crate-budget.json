@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 239000,
+      "max_lines": 239400,
       "measured": {
         "lines": 238264,
         "commit": "Quick Open result presentation split (#3516)",
@@ -38,6 +38,13 @@
           "pr": "#3544",
           "date": "2026-12-04",
           "reason": "Red main (#3544): direct pushes after the #3516 split added +629 lines to okilum-shell (split Reader panes 4da9396f2/00bd34f34/21d1f1ecb/11f2e3244 +497, HEIF 4911e1cfd/a7ece4a14 +61, network refresh 55cd2f7e6 +55, Kibana windows 9746d003a +11, layout count 81aaa603f +5), putting main at 238,893 over 238,800; the Linux launcher/shortcut gate fix #3549 adds +37. Split Reader layout and its restore have no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 239400,
+          "from": 239000,
+          "pr": "#3586",
+          "date": "2026-12-04",
+          "reason": "P0 macOS Sprint background launch (#3585): main already reached 239,104 after direct control-plane dashboard commits (f80b3e94b..a7d96d474, +109 lines); background window/activation state and unit tests live in okilum-shell-kit, while startup/reopen/URL/single-instance wiring and GPUI restore tests live in okilum-shell (+236 lines, merged total 239,340). Extracting reader_startup/reader_instance is follow-up work for epic #3241."
         }
       ]
     }

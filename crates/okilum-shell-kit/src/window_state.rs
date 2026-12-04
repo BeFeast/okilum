@@ -57,6 +57,9 @@ struct State {
     pending: Option<gpui::Task<()>>,
     dirty: bool,
     windows: Vec<(String, gpui::AnyWindowHandle)>,
+    background_launch: bool,
+    background_windows: Vec<gpui::AnyWindowHandle>,
+    activations: usize,
     #[cfg(target_os = "macos")]
     restoring: BTreeMap<String, Frame>,
 }
@@ -86,6 +89,9 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         pending: None,
         dirty: false,
         windows: Vec::new(),
+        background_launch: false,
+        background_windows: Vec::new(),
+        activations: 0,
         #[cfg(target_os = "macos")]
         restoring: BTreeMap::new(),
     });
@@ -121,6 +127,9 @@ pub fn prepare_slot(
     let Some(state) = cx.try_global::<State>() else {
         return (options, None);
     };
+    if state.background_launch {
+        options.focus = false;
+    }
     // Shown by `track`/`track_with_restore` once the frame is final and drawn.
     #[cfg(target_os = "macos")]
     {
@@ -380,10 +389,119 @@ pub fn record_window(window: &Window, cx: &mut App) {
     }
 }
 
+/// Whether `OKILUM_BACKGROUND_LAUNCH` requests a hidden, non-activating
+/// background start (#3585). Only macOS honours this mode; Linux and Windows
+/// keep their ordinary startup behaviour unchanged.
+pub fn should_launch_in_background(is_macos: bool, env_value: Option<&std::ffi::OsStr>) -> bool {
+    is_macos
+        && env_value
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.trim() == "1")
+}
+
+/// Activate the application in the foreground and record the activation count
+/// when `window_state` is installed.
+pub fn activate_app(cx: &mut App) {
+    if cx.try_global::<State>().is_some() {
+        cx.global_mut::<State>().activations += 1;
+    }
+    cx.activate(true);
+}
+
+pub fn app_activation_count(cx: &App) -> usize {
+    cx.try_global::<State>()
+        .map_or(0, |state| state.activations)
+}
+
+/// Enable or clear Sprint background launch mode (#3585). While active, new
+/// windows are prepared unfocused and held hidden without ordering onto the
+/// screen or activating the application.
+pub fn set_background_launch(background: bool, cx: &mut App) {
+    if cx.try_global::<State>().is_none() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    state.background_launch = background;
+    if !background {
+        state.background_windows.clear();
+    }
+}
+
+pub fn is_background_launch(cx: &App) -> bool {
+    cx.try_global::<State>()
+        .is_some_and(|state| state.background_launch)
+}
+
+pub fn background_window_count(cx: &App) -> usize {
+    cx.try_global::<State>()
+        .map_or(0, |state| state.background_windows.len())
+}
+
+/// Record a window created during a background launch without ordering it onto
+/// the screen or taking keyboard focus (#3585). `leave_background_launch`
+/// orders held windows in once the user explicitly opens or activates Okilum.
+pub fn reveal_background(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    if cx.try_global::<State>().is_some() {
+        let state = cx.global_mut::<State>();
+        if !state.background_windows.contains(&handle) {
+            state.background_windows.push(handle);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = handle.update(cx, |_, window, _| macos::hide_app_if_inactive(window));
+}
+
+/// Exit background launch mode on an explicit user open, reopen, or activation,
+/// ordering in any windows that were held hidden during the background start.
+/// Returns `true` when transitioning out of background launch mode.
+pub fn leave_background_launch(cx: &mut App) -> bool {
+    if !is_background_launch(cx) {
+        return false;
+    }
+    let held = {
+        let state = cx.global_mut::<State>();
+        state.background_launch = false;
+        std::mem::take(&mut state.background_windows)
+    };
+    let open = cx.windows();
+    let mut live = held.into_iter().filter(|handle| open.contains(handle));
+    let Some(first) = live.next() else {
+        return true;
+    };
+    reveal(first, cx);
+    #[cfg(target_os = "macos")]
+    enter_deferred_fullscreen(first, cx);
+    for window in live {
+        reveal_behind(window, first, cx);
+        #[cfg(target_os = "macos")]
+        enter_deferred_fullscreen(window, cx);
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn enter_deferred_fullscreen(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    let wants_fullscreen = cx.try_global::<State>().is_some_and(|state| {
+        state
+            .windows
+            .iter()
+            .find(|(_, tracked)| *tracked == handle)
+            .and_then(|(key, _)| state.restoring.get(key))
+            .is_some_and(|frame| frame.fullscreen)
+    });
+    if wants_fullscreen {
+        let _ = handle.update(cx, |_, window, _| macos::enter_fullscreen_if_needed(window));
+    }
+}
+
 /// Show a window `prepare` created hidden, right after `open_window` returned:
 /// its first frame is drawn and its saved frame applied. Synchronous, so a
 /// window the caller opens next stays in front and keeps the keyboard.
 pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    if is_background_launch(cx) {
+        reveal_background(handle, cx);
+        return;
+    }
     // Also when already visible (a full-screen frame is ordered in before it
     // is restored): the window the user opened takes the keyboard.
     #[cfg(target_os = "macos")]
@@ -396,6 +514,10 @@ pub fn reveal(handle: gpui::AnyWindowHandle, cx: &mut App) {
 /// the one that was in front): shown without taking key status or the front.
 /// Platforms without a z-order request give the keyboard back to `front`.
 pub fn reveal_behind(handle: gpui::AnyWindowHandle, front: gpui::AnyWindowHandle, cx: &mut App) {
+    if is_background_launch(cx) {
+        reveal_background(handle, cx);
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         let number = front
@@ -454,6 +576,7 @@ pub fn track_with_restore(
     }
     #[cfg(target_os = "macos")]
     {
+        let background = cx.global::<State>().background_launch;
         // `prepare` created this window hidden. Frame and zoom are applied
         // before it is ordered in: a visible window showed GPUI's black
         // background, then animated `zoom:` on the main thread (~350 ms per
@@ -467,9 +590,10 @@ pub fn track_with_restore(
             .or_else(|| cx.global::<State>().saved.frames.get(&key).cloned())
             .or_else(|| crate::reader_ui_state::inherited_window_frame(&key, cx))
             .filter(|frame| restore && frame.valid());
-        // AppKit enters full screen only from a visible window.
+        // AppKit enters full screen only from a visible window; during a
+        // background launch fullscreen waits until explicit user activation.
         let fullscreen = frame.as_ref().is_some_and(|frame| frame.fullscreen);
-        if hidden && fullscreen {
+        if hidden && fullscreen && !background {
             // Visible, but not key or in front of a window that has the
             // keyboard: a window restored behind the front one stays behind.
             // `reveal` makes a window the user opened key afterwards.
@@ -481,9 +605,11 @@ pub fn track_with_restore(
                     .restoring
                     .insert(key.clone(), frame.clone());
             }
-            macos::restore(&frame, window, cx);
+            macos::restore(&frame, !background, window, cx);
         }
-        if hidden && !fullscreen {
+        if background {
+            macos::hide_app_if_inactive(window);
+        } else if hidden && !fullscreen {
             // Callers order the window in with `reveal` as soon as
             // `open_window` returns (after its first draw), before they open
             // anything else. This deferred step only catches a caller that
@@ -691,5 +817,91 @@ mod tests {
         let restored: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         assert!(restored.frames["root#0"].fullscreen);
         assert_eq!(restored.frames["root#1"].width, 700.);
+    }
+
+    #[gpui::test]
+    fn background_launch_holds_windows_unfocused_until_explicit_leave(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::div;
+        use gpui::prelude::*;
+        struct Blank;
+        impl gpui::Render for Blank {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("okilum-window-bg-{}", uuid::Uuid::new_v4()));
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(directory.clone(), cx);
+            assert!(!is_background_launch(cx));
+            let (foreground_opts, _) = prepare(WindowOptions::default(), "fg", cx);
+            assert!(
+                foreground_opts.focus,
+                "ordinary launches keep window focus enabled"
+            );
+
+            set_background_launch(true, cx);
+            assert!(is_background_launch(cx));
+            let (first_opts, first_key) = prepare(WindowOptions::default(), "bg", cx);
+            assert!(
+                !first_opts.focus,
+                "background launches must not request focus"
+            );
+            let first = cx
+                .open_window(first_opts, |window, cx| {
+                    let view = cx.new(|_| Blank);
+                    let root = cx.new(|cx| Root::new(view, window, cx));
+                    track(&root, first_key, window, cx);
+                    root
+                })
+                .unwrap()
+                .into();
+            reveal(first, cx);
+
+            let (second_opts, second_key) = prepare(WindowOptions::default(), "bg", cx);
+            assert!(!second_opts.focus);
+            let second = cx
+                .open_window(second_opts, |window, cx| {
+                    let view = cx.new(|_| Blank);
+                    let root = cx.new(|cx| Root::new(view, window, cx));
+                    track(&root, second_key, window, cx);
+                    root
+                })
+                .unwrap()
+                .into();
+            reveal_behind(second, first, cx);
+
+            assert_eq!(background_window_count(cx), 2);
+            assert!(
+                cx.active_window().is_none(),
+                "background windows stay unfocused"
+            );
+
+            assert!(leave_background_launch(cx));
+            assert!(!is_background_launch(cx));
+            assert_eq!(background_window_count(cx), 0);
+            assert!(!leave_background_launch(cx), "leaving is idempotent");
+        });
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn background_launch_env_applies_only_on_macos_with_explicit_one() {
+        use std::ffi::OsStr;
+        assert!(should_launch_in_background(true, Some(OsStr::new("1"))));
+        assert!(should_launch_in_background(true, Some(OsStr::new(" 1\n"))));
+        assert!(!should_launch_in_background(true, None));
+        assert!(!should_launch_in_background(true, Some(OsStr::new(""))));
+        assert!(!should_launch_in_background(true, Some(OsStr::new("0"))));
+        assert!(!should_launch_in_background(true, Some(OsStr::new("true"))));
+        assert!(!should_launch_in_background(false, Some(OsStr::new("1"))));
     }
 }

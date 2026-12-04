@@ -1,8 +1,10 @@
 #import <AppKit/AppKit.h>
 
 typedef void (*OkilumFolderOpen)(const char *url);
+typedef void (*OkilumAppActivated)(void);
 static OkilumFolderOpen folderOpen;
 static OkilumFolderOpen singleFileOpen;
+static OkilumAppActivated appActivated;
 
 static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSString **error) {
     // Finder's legacy filename list and modern file URLs are both supported.
@@ -36,6 +38,7 @@ static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSSt
 @interface OkilumFolderService : NSObject
 - (void)openFolderAsVault:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error;
 - (void)openFileAsSingleFile:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error;
+- (void)applicationDidBecomeActive:(NSNotification *)notification;
 @end
 
 @implementation OkilumFolderService
@@ -76,6 +79,11 @@ static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSSt
     singleFileOpen(url.absoluteString.UTF8String);
     [NSApp activateIgnoringOtherApps:YES];
 }
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    if (appActivated) appActivated();
+}
 @end
 
 void okilum_folder_service_install(OkilumFolderOpen vaultCallback, OkilumFolderOpen singleFileCallback) {
@@ -84,4 +92,16 @@ void okilum_folder_service_install(OkilumFolderOpen vaultCallback, OkilumFolderO
     static OkilumFolderService *provider;
     if (!provider) provider = [OkilumFolderService new];
     [[NSApplication sharedApplication] setServicesProvider:provider];
+}
+
+void okilum_observe_app_activation(OkilumAppActivated callback) {
+    appActivated = callback;
+    static OkilumFolderService *observer;
+    if (!observer) {
+        observer = [OkilumFolderService new];
+        [[NSNotificationCenter defaultCenter] addObserver:observer
+                                                 selector:@selector(applicationDidBecomeActive:)
+                                                     name:NSApplicationDidBecomeActiveNotification
+                                                   object:NSApp];
+    }
 }

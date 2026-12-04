@@ -5,12 +5,20 @@ use std::{
 };
 
 static OPENS: OnceLock<async_channel::Sender<Vec<String>>> = OnceLock::new();
+static ACTIVATIONS: OnceLock<async_channel::Sender<()>> = OnceLock::new();
 
 extern "C" {
     fn okilum_folder_service_install(
         vault_callback: extern "C" fn(*const c_char),
         single_file_callback: extern "C" fn(*const c_char),
     );
+    fn okilum_observe_app_activation(callback: extern "C" fn());
+}
+
+extern "C" fn on_app_activated() {
+    if let Some(sender) = ACTIVATIONS.get() {
+        let _ = sender.try_send(());
+    }
 }
 
 extern "C" fn open(url: *const c_char) {
@@ -48,4 +56,23 @@ pub(crate) fn install(sender: async_channel::Sender<Vec<String>>) {
     if OPENS.set(sender).is_ok() {
         unsafe { okilum_folder_service_install(open, open_single_file) };
     }
+}
+
+pub(crate) fn observe_activation(cx: &mut gpui::App) {
+    let (tx, rx) = async_channel::unbounded();
+    if ACTIVATIONS.set(tx).is_ok() {
+        unsafe { okilum_observe_app_activation(on_app_activated) };
+    }
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(|cx| {
+                if crate::window_state::leave_background_launch(cx) {
+                    if let Some(window) = cx.windows().first().copied() {
+                        let _ = window.update(cx, |_, window, _| window.activate_window());
+                    }
+                }
+            });
+        }
+    })
+    .detach();
 }

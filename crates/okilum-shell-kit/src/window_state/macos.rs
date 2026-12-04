@@ -123,8 +123,8 @@ fn fills_visible(frame: Bounds<Pixels>, visible: Bounds<Pixels>) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) use native::{
-    is_visible, order_behind, order_front, order_front_regardless, prime, restore, snapshot,
-    window_number,
+    enter_fullscreen_if_needed, hide_app_if_inactive, is_visible, order_behind, order_front,
+    order_front_regardless, prime, restore, snapshot, window_number,
 };
 
 #[cfg(target_os = "macos")]
@@ -336,7 +336,31 @@ mod native {
         .flatten()
     }
 
-    pub(crate) fn restore(frame: &Frame, window: &Window, cx: &App) {
+    pub(crate) fn hide_app_if_inactive(window: &Window) {
+        // Only touch AppKit when backed by a real native NSWindow (never in
+        // headless TestPlatform unit tests).
+        let _ = with_window(window, |_| unsafe {
+            let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let Some(app) = app.as_ref() else {
+                return;
+            };
+            let active: Bool = msg_send![app, isActive];
+            let hidden: Bool = msg_send![app, isHidden];
+            if !active.as_bool() && !hidden.as_bool() {
+                let _: () = msg_send![app, hide: std::ptr::null::<AnyObject>()];
+            }
+        });
+    }
+
+    pub(crate) fn enter_fullscreen_if_needed(window: &Window) {
+        if !window.is_fullscreen() {
+            let _ = with_window(window, |native| unsafe {
+                let _: () = msg_send![native, toggleFullScreen: std::ptr::null::<AnyObject>()];
+            });
+        }
+    }
+
+    pub(crate) fn restore(frame: &Frame, enter_fullscreen: bool, window: &Window, cx: &App) {
         let display = cx
             .displays()
             .into_iter()
@@ -371,7 +395,10 @@ mod native {
                     let zoomed = rect(to_appkit(zoom_bounds(frame, visible), screen));
                     let _: () = msg_send![native, setFrame: zoomed, display: Bool::YES];
                 }
-                if matches!(state, WindowBounds::Fullscreen(_)) && !window.is_fullscreen() {
+                if enter_fullscreen
+                    && matches!(state, WindowBounds::Fullscreen(_))
+                    && !window.is_fullscreen()
+                {
                     let _: () = msg_send![native, toggleFullScreen: std::ptr::null::<AnyObject>()];
                 }
             })

@@ -16,6 +16,11 @@ pub(crate) struct Startup {
     entry: Option<AnyWindowHandle>,
 }
 impl Global for Startup {}
+
+/// Whether application startup should bring Okilum to the foreground (#3585).
+pub(crate) fn should_activate_on_startup(opts: &Opts, cx: &App) -> bool {
+    !opts.background_launch && !super::window_state::is_background_launch(cx)
+}
 impl Startup {
     /// The start window, while it is up.
     pub(crate) fn entry_window(&self) -> Option<AnyWindowHandle> {
@@ -68,6 +73,7 @@ impl Global for ReopenBase {}
 /// minimized window back, or runs startup again: the last vault, or the
 /// start screen. Linux and Windows end the app with its last window (#1110).
 pub(crate) fn reopen(cx: &mut App) {
+    super::window_state::leave_background_launch(cx);
     let windows = cx.windows();
     if let Some(trace) = super::reader_diagnostics::trace(cx) {
         trace.event(
@@ -77,12 +83,13 @@ pub(crate) fn reopen(cx: &mut App) {
     }
     if let Some(window) = windows.first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
-        cx.activate(true);
+        super::window_state::activate_app(cx);
         return;
     }
     let Some(base) = cx.try_global::<ReopenBase>().map(|base| base.0.clone()) else {
         return;
     };
+    super::window_state::activate_app(cx);
     cx.set_global(Startup::default());
     launch(base, cx);
 }
@@ -650,8 +657,11 @@ fn restore_session_windows_with_first(
             opened += 1;
             // One window at a time: the next opens once this one has its
             // note, so restored windows never prepare at once. The front
-            // window waits for the frame that shows its note.
-            let painted = front.is_none();
+            // window waits for the frame that shows its note unless started
+            // hidden in the background (#3585), where AppKit does not paint.
+            let painted = front.is_none()
+                && !base.background_launch
+                && !cx.update(|cx| super::window_state::is_background_launch(cx));
             if !painted {
                 behind.push(handle);
             }
@@ -917,7 +927,8 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
         let created = creating.await;
         cx.update(|cx| match created {
             Ok(file) => {
-                cx.activate(true);
+                super::window_state::leave_background_launch(cx);
+                super::window_state::activate_app(cx);
                 for reader in reader_open::readers(cx) {
                     reader.update(cx, |reader, cx| reader.load_open_drafts(cx));
                 }
@@ -2357,6 +2368,162 @@ mod tests {
         entry.read_with(&visual, |entry, _| {
             assert_eq!(entry.state.listing.drafts.len(), 1);
             assert_eq!(entry.state.listing.drafts[0].label, "Important Draft");
+        });
+    }
+
+    #[gpui::test]
+    fn foreground_launch_activates_app_positive_control(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let (root, state) = (fixture.path().join("notes"), fixture.path().join("state"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(root.join("note.md"), "# Foreground\n").unwrap();
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "roots": [&root], "notes": ["note.md"], "single_file": [false]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            crate::window_state::install(state.clone(), cx);
+            reader_open::install(cx);
+            crate::reader_open_windows::install(state.clone(), cx);
+            let opts = Opts {
+                session_directory: Some(state.clone()),
+                cache_base_override: Some(state.join("cache")),
+                ..Default::default()
+            };
+            assert!(should_activate_on_startup(&opts, cx));
+            crate::window_state::activate_app(cx);
+            launch(opts, cx);
+        });
+        for _ in 0..60 {
+            cx.run_until_parked();
+            if cx.update(|cx| {
+                reader_open::readers(cx)
+                    .first()
+                    .is_some_and(|r| r.read(cx).document_ready())
+            }) {
+                break;
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+        }
+        cx.update(|cx| {
+            assert!(!crate::window_state::is_background_launch(cx));
+            assert!(crate::window_state::app_activation_count(cx) >= 2);
+        });
+    }
+
+    #[gpui::test]
+    fn background_startup_skips_activation_until_user_reopen_or_url_delivery(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let [first_root, second_root] = ["first", "second"].map(|name| {
+            let root = fixture.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("note.md"), format!("# {name}\n")).unwrap();
+            root.canonicalize().unwrap()
+        });
+        std::fs::write(
+            state.join("open-windows.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "roots": [&first_root, &second_root],
+                "notes": ["note.md", "note.md"], "single_file": [false, false]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (instance_tx, instance_rx) = async_channel::unbounded();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            crate::window_state::install(state.clone(), cx);
+            crate::window_state::set_background_launch(true, cx);
+            reader_open::install(cx);
+            crate::reader_instance::receive(instance_rx, cx);
+            crate::reader_open_windows::install(state.clone(), cx);
+            let opts = Opts {
+                session_directory: Some(state.clone()),
+                cache_base_override: Some(state.join("cache")),
+                background_launch: true,
+                ..Default::default()
+            };
+            assert!(!should_activate_on_startup(&opts, cx));
+            launch(opts, cx);
+        });
+        for _ in 0..60 {
+            cx.run_until_parked();
+            if cx.update(|cx| {
+                let r = reader_open::readers(cx);
+                r.len() == 2 && r.iter().all(|r| r.read(cx).document_ready())
+            }) {
+                break;
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+        }
+        let front_window = cx.update(|cx| {
+            let readers = reader_open::readers(cx);
+            assert_eq!(readers.len(), 2);
+            assert_eq!(crate::window_state::app_activation_count(cx), 0);
+            assert!(cx.active_window().is_none());
+            assert_eq!(crate::window_state::background_window_count(cx), 2);
+            readers[0].read(cx).reader_window
+        });
+        let send_instance = |background: bool| {
+            instance_tx
+                .try_send(
+                    serde_json::from_value(serde_json::json!({
+                        "nonce": "test", "session_directory": &state,
+                        "use_html": false, "copy_source": false, "jump": false,
+                        "background": background
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        };
+        send_instance(true);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(crate::window_state::app_activation_count(cx), 0);
+            assert!(crate::window_state::is_background_launch(cx));
+        });
+        cx.update(reopen);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!crate::window_state::is_background_launch(cx));
+            assert_eq!(crate::window_state::background_window_count(cx), 0);
+            assert_eq!(crate::window_state::app_activation_count(cx), 1);
+            assert_eq!(cx.active_window(), Some(front_window));
+            crate::window_state::set_background_launch(true, cx);
+            reader_open::dispatch_urls(
+                vec![format!("file://{}/note.md", first_root.display())],
+                cx,
+            );
+        });
+        for _ in 0..30 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+        }
+        let after_url = cx.update(|cx| {
+            assert!(!crate::window_state::is_background_launch(cx));
+            let count = crate::window_state::app_activation_count(cx);
+            assert!(count >= 2);
+            crate::window_state::set_background_launch(true, cx);
+            count
+        });
+        send_instance(false);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!crate::window_state::is_background_launch(cx));
+            assert!(crate::window_state::app_activation_count(cx) > after_url);
         });
     }
 }
