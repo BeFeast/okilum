@@ -1380,6 +1380,14 @@ def run_app(args, scenario, output, result):
                                     vault.rename(offline)
                             if 'vault_replace' in step:
                                 replace_vault_text(vault, step['vault_replace'])
+                            if 't3_answer_revision' in step:
+                                require(t3 is not None, 't3_answer_revision needs a T3 fixture')
+                                spec = step['t3_answer_revision']
+                                target = (vault / spec['path']).resolve()
+                                require(target.is_relative_to(vault) and target.is_file(),
+                                        'Expected an existing item log inside the fixture vault')
+                                with target.open('a', encoding='utf-8') as stream:
+                                    stream.write(t3.with_operation_id(spec['line'], spec['command']))
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
                             if 'outside_create' in step:
@@ -1410,7 +1418,7 @@ def run_app(args, scenario, output, result):
                                               cutover=cutover)
                             time.sleep(step.get('wait', .4))
                             rig.shot(shot)
-                            if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 'cutover', 'restart'}:
+                            if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
                                 deadline = time.monotonic() + 10
                                 while time.monotonic() < deadline and not condition(shot, step, scenario['region'])[0]:
                                     require(proc.poll() is None, f'App exited: {proc.returncode}')
@@ -1440,7 +1448,15 @@ def run_app(args, scenario, output, result):
                         if 't3_commands' in step:
                             require(t3 is not None, 't3_commands needs a t3_projects fixture')
                             check['t3_commands'] = t3.observed_commands()
-                            require(len(check['t3_commands']) == step['t3_commands'], check)
+                            expected = step['t3_commands']
+                            if isinstance(expected, int):
+                                require(len(check['t3_commands']) == expected, check)
+                            else:
+                                require(len(check['t3_commands']) == len(expected), check)
+                                for index, (observed, want) in enumerate(zip(check['t3_commands'], expected)):
+                                    require(all(observed.get(key) == (
+                                        t3.with_operation_id(value, index) if isinstance(value, str)
+                                        else value) for key, value in want.items()), check)
                         if 't3_sends' in step:
                             # Messages sent with t3_thread_send: thread and a text fragment each.
                             require(t3 is not None, 't3_sends needs a t3_projects fixture')

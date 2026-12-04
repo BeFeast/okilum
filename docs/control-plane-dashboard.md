@@ -222,8 +222,8 @@ okilum-cored control-plane --vault <vault> [--project <slug>] --format json
 
 ### Topic column (#3578)
 
-Read-only; answering is #3579. The Пульт's vault worker loads the fold with
-the other dashboard blocks and reloads it when any `ops/items/` log changes.
+The Пульт's vault worker loads the fold with the other dashboard blocks and
+reloads it when any `ops/items/` log changes.
 Choices made here (the simplest that fits the PRD):
 
 - **Which projects a Пульт shows.** The folder's own name plus every
@@ -262,6 +262,21 @@ Choices made here (the simplest that fits the PRD):
   project key (`apertune/issue-2` → `…/apertune`), otherwise the vault-root
   project. A link that arrives before the T3 project list waits for it. Another
   `v`, no topic or two topics are refused with a message.
+
+### Inline answers (S3-min, #3579)
+
+Open questions and decisions with a T3 reply route show recommended options
+first. Choosing an option fills the answer field. Send retains that text and
+an immutable native T3 command in the dashboard journal, scoped to the vault
+and T3 origin. The UUID in its command ID is the operation ID. Thread messages
+also include the operation ID in the topic tag. A response to a pending request
+uses the logged question IDs and sends the answer text as their value.
+
+On the matching paired T3 connection, the dashboard flushes queued replies
+when the live directory connects. An acknowledgement marks the reply `sent`
+locally and prevents further dispatch of that command. Only a later
+`answered` revision with the same operation ID confirms that reply in the
+topic. The legacy `ops/oleg-questions.md` reply path remains available.
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 

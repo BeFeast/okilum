@@ -1,8 +1,9 @@
 //! Control-plane topics on the Пульт (#3578, `docs/control-plane-dashboard.md`):
 //! topic rows of «Waiting for you», «Done today» and «Topics», and the topic
 //! column, which reads the topic's items in order in the dashboard's centered
-//! reading column. Read-only: answering is #3579. Everything comes from the
-//! fold loaded by the vault worker (`Blocks::control_plane`); render does no IO.
+//! reading column. The vault worker loads the fold. Inline answers use the
+//! dashboard outbox and never modify the fold or its source logs.
+use super::replies::topic::{self as answers, TopicReplies};
 use super::*;
 use okilum_core::control_plane::view::{self, Entry};
 use okilum_core::control_plane::{Fold, FoldedItem, Kind, Status, TopicFold};
@@ -164,7 +165,12 @@ pub(super) fn topics_card<H: Host>(fold: &Fold, cx: &mut Context<H>) -> gpui::Di
 
 /// The topic column: every item of the topic in order, corrections under the
 /// item they correct, the earlier answer above a repeated question.
-pub(super) fn render_topic<H: Host>(host: &H, topic_id: &str, cx: &mut Context<H>) -> AnyElement {
+pub(super) fn render_topic<H: Host>(
+    host: &H,
+    topic_id: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> AnyElement {
     let palette = okilum_shell_kit::brand::palette(cx);
     let fold = host
         .navigation()
@@ -195,6 +201,7 @@ pub(super) fn render_topic<H: Host>(host: &H, topic_id: &str, cx: &mut Context<H
     let column = match (fold, topic) {
         (Some(fold), Some(topic)) => {
             let entries = view::topic_entries(fold, topic_id);
+            let outbox = host.navigation().t3.topic_replies.as_ref();
             column
                 .child(
                     div()
@@ -217,7 +224,7 @@ pub(super) fn render_topic<H: Host>(host: &H, topic_id: &str, cx: &mut Context<H
                 .children(
                     entries
                         .iter()
-                        .map(|entry| entry_block::<H>(topic, entry, cx).into_any_element()),
+                        .map(|entry| entry_block::<H>(topic, entry, outbox, window, cx).into_any_element()),
                 )
         }
         (None, _) => column.child(div().text_sm().child("Loading topic…")),
@@ -235,7 +242,13 @@ pub(super) fn render_topic<H: Host>(host: &H, topic_id: &str, cx: &mut Context<H
         .into_any_element()
 }
 
-fn entry_block<H: Host>(topic: &TopicFold, entry: &Entry<'_>, cx: &mut Context<H>) -> gpui::Div {
+fn entry_block<H: Host>(
+    topic: &TopicFold,
+    entry: &Entry<'_>,
+    outbox: Option<&Entity<TopicReplies>>,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     v_flex()
         .gap_1()
@@ -278,7 +291,7 @@ fn entry_block<H: Host>(topic: &TopicFold, entry: &Entry<'_>, cx: &mut Context<H
                     .child(format!("Corrects «{}»", target.item.title)),
             )
         })
-        .child(item_block::<H>(entry.item, cx))
+        .child(item_block::<H>(entry.item, outbox, window, cx))
         .children(entry.corrections.iter().map(|correction| {
             v_flex()
                 .ml(px(24.))
@@ -297,16 +310,25 @@ fn entry_block<H: Host>(topic: &TopicFold, entry: &Entry<'_>, cx: &mut Context<H
                             _ => "Correction".to_string(),
                         }),
                 )
-                .child(item_block::<H>(correction.item, cx))
+                .child(item_block::<H>(correction.item, outbox, window, cx))
         }))
 }
 
-fn item_block<H: Host>(folded: &FoldedItem, cx: &mut Context<H>) -> gpui::Div {
+fn item_block<H: Host>(
+    folded: &FoldedItem,
+    outbox: Option<&Entity<TopicReplies>>,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     let item = &folded.item;
     let struck = view::is_superseded(folded);
     let blocking_open = item.blocking && item.status == Status::Open;
     let (kind, tone) = kind_label(&item.kind);
+    let status = outbox
+        .and_then(|outbox| answers::delivery_status(outbox.read(cx), item))
+        .unwrap_or_else(|| status_label(item.status));
+    let can_answer = answers::can_answer(folded);
     v_flex()
         .gap_1()
         .px(px(14.))
@@ -324,7 +346,7 @@ fn item_block<H: Host>(folded: &FoldedItem, cx: &mut Context<H>) -> gpui::Div {
                 .gap_2()
                 .flex_wrap()
                 .child(pill::<H>(kind, tone, cx))
-                .child(pill::<H>(status_label(item.status), Tone::Neutral, cx))
+                .child(pill::<H>(status, Tone::Neutral, cx))
                 .when(item.blocking, |row| {
                     row.child(pill::<H>(
                         if blocking_open {
@@ -363,30 +385,36 @@ fn item_block<H: Host>(folded: &FoldedItem, cx: &mut Context<H>) -> gpui::Div {
                     .child(item.body_md.trim().to_owned()),
             )
         })
-        .when(!item.options.is_empty(), |block| {
-            block.child(
-                div()
-                    .text_sm()
-                    .text_color(palette.text_muted)
-                    .child(format!(
-                        "Options: {}",
-                        item.options
-                            .iter()
-                            .map(|option| format!(
-                                "{}) {}{}",
-                                option.key,
-                                option.label,
-                                if option.recommended {
-                                    " (recommended)"
-                                } else {
-                                    ""
-                                }
-                            ))
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    )),
-            )
+        .when_some(outbox.filter(|_| can_answer), |block, outbox| {
+            block.child(outbox.update(cx, |outbox, cx| outbox.controls(item, window, cx)))
         })
+        .when(
+            !item.options.is_empty() && (outbox.is_none() || !can_answer),
+            |block| {
+                block.child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "Options: {}",
+                            item.options
+                                .iter()
+                                .map(|option| format!(
+                                    "{}) {}{}",
+                                    option.key,
+                                    option.label,
+                                    if option.recommended {
+                                        " (recommended)"
+                                    } else {
+                                        ""
+                                    }
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        )),
+                )
+            },
+        )
         .when_some(item.answer.as_ref(), |block, answer| {
             block.child(div().text_sm().text_color(palette.success).child(format!(
                     "Answer{}: {}",

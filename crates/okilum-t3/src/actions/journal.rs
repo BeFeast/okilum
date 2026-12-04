@@ -13,6 +13,26 @@ pub struct Record {
     pub command: Command,
     #[serde(deserialize_with = "required_sequence")]
     pub sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_answer: Option<TopicAnswer>,
+}
+
+/// Local correlation data. Only the command is serialized onto the T3 wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAnswer {
+    pub item_id: String,
+    pub item_revision: u64,
+    pub environment_id: String,
+    pub text: String,
+}
+
+impl Record {
+    pub fn operation_id(&self) -> &str {
+        self.command
+            .command_id
+            .strip_prefix("okilum-")
+            .unwrap_or(&self.command.command_id)
+    }
 }
 fn required_sequence<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -32,7 +52,7 @@ fn semantic_target(intent: &Intent) -> Option<(&'static str, &str)> {
 #[derive(Clone)]
 pub struct Journal {
     directory: PathBuf,
-    thread: String,
+    thread: Option<String>,
 }
 impl Journal {
     /// Durable operational state, deliberately outside the disposable index and
@@ -43,13 +63,30 @@ impl Journal {
             directory: state
                 .join("t3-native-commands")
                 .join(format!("{:x}", Sha256::digest(key))),
-            thread: thread.into(),
+            thread: Some(thread.into()),
         }
     }
+
+    /// Dashboard topic answers use the native command journal's durability and
+    /// acknowledgement rules, with a vault/origin scope so the outbox can be
+    /// recovered before opening any individual thread.
+    pub fn topic_answers(state: &Path, environment: &Environment, vault: &Path) -> Self {
+        let key = serde_json::to_vec(&(environment.origin(), vault)).unwrap();
+        Self {
+            directory: state
+                .join("t3-native-commands")
+                .join("topic-answers")
+                .join(format!("{:x}", Sha256::digest(key))),
+            thread: None,
+        }
+    }
+
     fn path(&self, command: &Command) -> Result<PathBuf> {
         command.wire()?;
         ensure!(
-            command.thread_id == self.thread,
+            self.thread
+                .as_ref()
+                .is_none_or(|thread| command.thread_id == *thread),
             "retained command belongs to another manager"
         );
         Ok(self.directory.join(format!("{}.json", command.command_id)))
@@ -91,6 +128,10 @@ impl Journal {
                 "retained command identity changed"
             );
             ensure!(
+                record.topic_answer.is_some() == self.thread.is_none(),
+                "retained command is in the wrong journal"
+            );
+            ensure!(
                 record
                     .sequence
                     .is_none_or(|sequence| sequence <= 9_007_199_254_740_991),
@@ -105,6 +146,10 @@ impl Journal {
     /// Messages require explicit retry while a previous message is uncertain;
     /// identical text after acknowledgement is still a distinct user message.
     pub fn prepare(&self, intent: Intent) -> Result<Record> {
+        let thread = self
+            .thread
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("topic answer requires item metadata"))?;
         ensure!(
             intent.validate(),
             "invalid command intent; nothing was retained"
@@ -133,11 +178,43 @@ impl Journal {
             );
         }
         let record = Record {
-            command: Command::new(&self.thread, intent),
+            command: Command::new(thread, intent),
             sequence: None,
+            topic_answer: None,
         };
         let path = self.path(&record.command)?;
         self.publish(&path, &record, false)?;
+        Ok(record)
+    }
+
+    pub fn prepare_topic_answer(
+        &self,
+        thread: &str,
+        answer: TopicAnswer,
+        build_intent: impl FnOnce(&str) -> Intent,
+    ) -> Result<Record> {
+        ensure!(self.thread.is_none(), "expected a topic answer journal");
+        let _lock = self.lock()?;
+        let records = self.records_unlocked()?;
+        if let Some(existing) = records.into_iter().find(|record| {
+            record
+                .topic_answer
+                .as_ref()
+                .is_some_and(|previous| previous.item_id == answer.item_id)
+        }) {
+            return Ok(existing);
+        }
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let record = Record {
+            command: Command {
+                command_id: format!("okilum-{operation_id}"),
+                thread_id: thread.into(),
+                intent: build_intent(&operation_id),
+            },
+            sequence: None,
+            topic_answer: Some(answer),
+        };
+        self.publish(&self.path(&record.command)?, &record, false)?;
         Ok(record)
     }
     /// Explicit retry only. The original complete command is read back from disk
@@ -157,7 +234,7 @@ impl Journal {
             .find(|disk| disk.command.command_id == record.command.command_id)
             .ok_or_else(|| anyhow::anyhow!("retained command is missing; nothing was sent"))?;
         ensure!(
-            disk.command == record.command,
+            disk.command == record.command && disk.topic_answer == record.topic_answer,
             "retained command changed; nothing was sent"
         );
         if disk.sequence.is_some() {

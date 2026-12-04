@@ -498,6 +498,7 @@ async fn history_failure_stays_connected_and_exact_dismissals_survive_navigation
             Intent::message("retained message".into(), DispatchMode::StartImmediately),
         ),
         sequence: None,
+        topic_answer: None,
     };
     view.update_in(visual, |view, window, cx| {
         view.active = false;

@@ -11,7 +11,7 @@ mod approval_detail;
 mod journal;
 mod question_attachments;
 mod state;
-pub use journal::{Journal, Record};
+pub use journal::{Journal, Record, TopicAnswer};
 pub use question_attachments::{validate_question_attachments, QuestionAttachments};
 pub use state::{
     valid_answers, valid_answers_with_attachments, Request, State, APPROVAL_FALLBACK_OPTIONS,

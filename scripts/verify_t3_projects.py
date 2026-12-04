@@ -245,11 +245,16 @@ class Fixture:
         command = message["payload"]
         self.commands.append(command)
         exit = {"_tag": "Failure", "cause": []}
-        if self.reply and len(self.commands) == self.reply["attempts"]:
+        reply_kind = self.reply.get("kind") if self.reply else None
+        attempts = self.commands if reply_kind is None else [
+            attempt for attempt in self.commands if attempt["type"] == reply_kind
+        ]
+        if (self.reply and (reply_kind is None or command["type"] == reply_kind)
+                and len(attempts) == self.reply["attempts"]):
             expected = self.reply["command"]
-            first = self.commands[0]
+            first = attempts[0]
             if (all(command.get(k) == v for k, v in expected.items())
-                    and all(attempt == first for attempt in self.commands)
+                    and all(attempt == first for attempt in attempts)
                     and command.get("commandId", "").startswith("okilum-")):
                 uuid.UUID(command["commandId"].removeprefix("okilum-"))
                 seq = self.snapshot["snapshotSequence"] + 1
@@ -313,6 +318,15 @@ class Fixture:
     def observed_commands(self):
         with self.lock:
             return self.commands.copy()
+
+    def with_operation_id(self, value, command_index):
+        if "{operation_id}" not in value:
+            return value
+        command_id = self.observed_commands()[command_index]["commandId"]
+        assert command_id.startswith("okilum-")
+        operation_id = command_id.removeprefix("okilum-")
+        uuid.UUID(operation_id)
+        return value.replace("{operation_id}", operation_id)
     def mutate(self, body):
         """T3's `project.update`, limited to what Okilum may send here."""
         with self.lock:

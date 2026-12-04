@@ -15,6 +15,7 @@ mod grove;
 mod replies;
 mod topic;
 use chat::Chat;
+pub(super) use replies::topic::TopicReplies;
 
 const DONE_PREVIEW: usize = 4;
 
@@ -590,7 +591,11 @@ pub fn viewing_t3_dashboard<H: Host>(host: &H) -> bool {
     nav.section == Section::Reader && nav.dashboard_visible && nav.t3.active_id.is_some()
 }
 
-pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement {
+pub fn render_t3_dashboard<H: Host>(
+    host: &H,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> AnyElement {
     let nav = host.navigation();
     let directory = &nav.t3;
     if directory.active_id.is_none() {
@@ -600,7 +605,7 @@ pub fn render_t3_dashboard<H: Host>(host: &H, cx: &mut Context<H>) -> AnyElement
     let content = if let Some(chat) = &directory.dashboard.chat {
         chat.clone().into_any_element()
     } else if let Some(topic) = directory.dashboard.topic.clone() {
-        topic::render_topic(host, &topic, cx)
+        topic::render_topic(host, &topic, window, cx)
     } else if entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
         div().p_6().child("Loading…").into_any_element()
     } else if let Some(entry) = entry {

@@ -1,0 +1,126 @@
+# #3579: an open decision offers recommended options and a custom answer.
+# Press Send with T3 offline, then reconnect. The fake T3 receives one tagged
+# dispatch, and the topic remains sent until the matching overseer revision.
+vault: tests/fixtures/verify-topic-answer
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/dev/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Release Worker, status: waiting, hasPendingUserInput: true}
+  reply:
+    attempts: 1
+    kind: runtime-request.respond
+    command: {type: runtime-request.respond, threadId: worker, requestId: release-request, answers: {branch: Use main}}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: open-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: open-topic
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 3
+    text_order: [Release choice, Choose release timing]
+  - id: answer-controls
+    text_order: [Release today, Defer release, Custom answer, Send]
+
+  - id: type-custom-answer
+    click_word: Custom
+    type: Release on Monday
+    text: Release on Monday
+    t3_commands: 0
+  - id: disconnect
+    t3_disconnect: true
+    wait: 2
+    text: Release on Monday
+  - id: queue-answer
+    click: [748, 245]
+    wait: 1
+    text_order: [decision, queued, Choose release timing, Release on Monday]
+    t3_commands: 0
+  - id: send-after-reconnect
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    t3_reconnect: true
+    wait: 8
+    text_order: [decision, sent, Choose release timing, Release on Monday]
+    text_absent: answered
+    t3_commands:
+      - &thread-answer
+        type: message.dispatch
+        threadId: manager
+        text: |-
+          [topic:cypress/issue-2 item:01JEX4Q8T7MZ1W5C0QF4H2N9RA op:{operation_id}]
+
+          Choose release timing
+
+          Release on Monday
+    vault_text:
+      &log state/dev/cypress/ops/items/2026-12.jsonl: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"2026-12-04T11:16:41Z","project":"cypress","topic":{"id":"cypress/issue-2","title":"Release choice"},"kind":"decision","status":"open","blocking":true,"title":"Choose release timing","options":[{"key":"later","label":"Defer release"},{"key":"now","label":"Release today","recommended":true}],"source":{"env":"fixture","thread_id":"manager"},"reply":{"kind":"t3_thread","env":"fixture","thread_id":"manager"}}
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":1,"at":"2026-12-04T11:17:41Z","project":"cypress","topic":{"id":"cypress/issue-3","title":"Pending request"},"kind":"question","status":"open","blocking":false,"title":"Confirm the working branch","options":[{"key":"a","label":"Use main","recommended":true},{"key":"b","label":"Use staging"}],"source":{"env":"fixture","thread_id":"worker","request_id":"release-request"},"reply":{"kind":"t3_pending_request","env":"fixture","thread_id":"worker","request_id":"release-request","question_ids":["branch"]}}
+  - id: match-overseer-revision
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    t3_answer_revision:
+      path: *log
+      command: 0
+      line: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"at":"2026-12-04T11:18:41Z","project":"cypress","topic":{"id":"cypress/issue-2","title":"Release choice"},"kind":"decision","status":"answered","blocking":true,"title":"Choose release timing","answer":{"text":"Release on Monday","at":"2026-12-04T11:18:41Z","via":"okilum","operation_id":"{operation_id}"}}
+    text: answered
+    text_order: [decision, answered, Choose release timing, Release on Monday]
+    t3_commands: [*thread-answer]
+  - id: disconnect-after-ack
+    t3_disconnect: true
+    wait: 2
+    t3_commands: 1
+  - id: reconnect-with-acknowledged-answer
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    t3_reconnect: true
+    wait: 6
+    text_order: [decision, answered, Choose release timing, Release on Monday]
+    t3_commands: [*thread-answer]
+  - id: open-pending-request-topic
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-3
+    wait: 2
+    text_order: [Pending request, Confirm the working branch, Use main, Use staging, Custom answer]
+  - id: select-recommended-option
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    click: [84, 220]
+    text: Use main
+    t3_commands: 1
+  - id: send-pending-request-answer
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    click: [748, 245]
+    wait: 2
+    text_order: [question, sent, Confirm the working branch, Use main]
+    t3_commands:
+      - *thread-answer
+      - {type: runtime-request.respond, threadId: worker, requestId: release-request, answers: {branch: Use main}}
