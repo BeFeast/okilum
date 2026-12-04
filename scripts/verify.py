@@ -375,6 +375,9 @@ def generate_video(spec, target):
         'avi': 'avi',
         'mkv': 'matroska',
         'mp4': 'mp4',
+        'mov': 'mov',
+        'm4v': 'mp4',
+        'webm': 'webm',
     }.get(ext)
     require(container is not None, f'Unsupported video fixture extension: {target.name}')
     vcodec = spec.get('vcodec') or ('mpeg4' if container == 'avi' else 'libx264')
@@ -398,8 +401,18 @@ def generate_video(spec, target):
         args += ['-map', '2:a:0', '-c:a', acodec, '-ac', '2', '-ar', '48000']
     else:
         args += ['-an']
-    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container, str(target)]
-    command(*args)
+    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container]
+    rotation = spec.get('rotation')
+    if rotation is None:
+        command(*args, str(target))
+    else:
+        # Remux the display matrix without rotating or re-encoding the pixels.
+        with tempfile.TemporaryDirectory(prefix='okilum-verify-video-') as scratch:
+            unrotated = Path(scratch) / target.name
+            command(*args, str(unrotated))
+            command('ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-display_rotation',
+                    str(rotation), '-i', str(unrotated), '-map', '0', '-c', 'copy',
+                    '-f', container, str(target))
 
 
 def write_fixtures(vault, specs):
@@ -1005,19 +1018,25 @@ def run_app(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
-        slow_metadata_env = {}
-        if 'slow_metadata' in scenario:
-            require(app == 'okilum-pdf', 'Slow metadata fixture requires the PDF app')
-            target = (vault / scenario['slow_metadata']).resolve()
-            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+        slow_io_env = {}
+        if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
+            require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
-            slow_metadata_env = {
-                'LD_PRELOAD': str(library),
+            slow_io_env['LD_PRELOAD'] = str(library)
+        if 'slow_metadata' in scenario:
+            target = (vault / scenario['slow_metadata']).resolve()
+            require(target.is_relative_to(vault), 'Slow metadata path must stay inside the vault')
+            slow_io_env.update({
                 'OKILUM_VERIFY_SLOW_METADATA': str(target),
                 'OKILUM_VERIFY_SLOW_METADATA_MARKER': str(vault / '.verify-slow-metadata-started'),
-            }
+            })
+        if scenario.get('slow_pdf_output'):
+            slow_io_env.update({
+                'OKILUM_VERIFY_SLOW_PDF_OUTPUT': str(vault.resolve() / '.okilum-create-'),
+                'OKILUM_VERIFY_SLOW_PDF_OUTPUT_MARKER': str(vault / '.verify-slow-pdf-output-started'),
+            })
         for spec in scenario.get('generate_numbered', ()):
             write_fixtures(vault, ({'kind': 'text', 'path': path, 'text': spec['text'].format(i=i)}
                                    for i, path in enumerate(numbered_paths(spec))))
@@ -1173,7 +1192,7 @@ def run_app(args, scenario, output, result):
                         if note is not None:
                             paths = [note] if isinstance(note, str) else list(note)
                             argv.extend(str(vault / p) for p in paths)
-                        return subprocess.Popen(argv, env={**rig.env, **slow_metadata_env},
+                        return subprocess.Popen(argv, env={**rig.env, **slow_io_env},
                                                 stdout=log, stderr=log)
                     argv = [binary, '--index-dir', str(root / ('index-grove' if cutover else 'index'))]
                     if not restore and scenario.get('open_state'):
@@ -1383,6 +1402,8 @@ def run_app(args, scenario, output, result):
                                 rig.close()
                                 rig = Rig(root, 1366, input_methods=None, **rig_options)
                                 rig.env['OKILUM_STATE_DIR'] = str(state)
+                                if t3 is not None:
+                                    rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
@@ -1578,8 +1599,8 @@ def run_app(args, scenario, output, result):
                                             and abs(check[field] - step[field]) < 1e-6, check)
                 result['passed'] = all(result.get('gates', {}).values())
         finally:
-            if slow_metadata_env:
-                marker = Path(slow_metadata_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
+            if 'OKILUM_VERIFY_SLOW_METADATA_MARKER' in slow_io_env:
+                marker = Path(slow_io_env['OKILUM_VERIFY_SLOW_METADATA_MARKER'])
                 result['slow_metadata_observed'] = marker.is_file()
             if proc is not None:
                 if not result.get('passed'):

@@ -34,12 +34,36 @@ pub(super) struct Machine {
 }
 
 impl Directory {
-    fn all_entries(&self) -> impl Iterator<Item = &T3Entry> {
+    pub(super) fn all_entries(&self) -> impl Iterator<Item = &T3Entry> {
         self.entries.iter().chain(
             self.linked
                 .values()
                 .flat_map(|machine| &machine.snapshot.entries),
         )
+    }
+
+    /// Group the already-loaded snapshots once by environment and project.
+    pub(super) fn dashboard_threads(
+        &self,
+    ) -> BTreeMap<&str, Vec<&okilum_t3::stream::shell::Thread>> {
+        let mut groups = BTreeMap::new();
+        let snapshots = std::iter::once((&self.entries, &self.threads)).chain(
+            self.linked
+                .values()
+                .map(|machine| (&machine.snapshot.entries, &machine.snapshot.threads)),
+        );
+        for (entries, threads) in snapshots {
+            let ids: BTreeMap<_, _> = entries
+                .iter()
+                .map(|entry| (raw_project_id(entry), entry.id.as_str()))
+                .collect();
+            for thread in threads.values() {
+                if let Some(&id) = ids.get(thread.project_id.as_str()) {
+                    groups.entry(id).or_insert_with(Vec::new).push(thread);
+                }
+            }
+        }
+        groups
     }
 
     pub(in crate::reader_project_navigation) fn picker_entries(&self) -> Vec<T3Entry> {
@@ -90,7 +114,9 @@ impl Directory {
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<&T3Entry> {
-        self.all_entries().find(|entry| entry.id == id)
+        self.all_entries()
+            .find(|entry| entry.id == id)
+            .or_else(|| self.vault_dashboard.as_ref().filter(|entry| entry.id == id))
     }
 
     pub fn active_is_linked(&self) -> bool {
@@ -192,7 +218,11 @@ pub(super) fn start_linked_picker<H: Host>(
             let Ok(visible) = this.update(cx, |host, _| {
                 host.navigation().section == Section::Projects
                     || host.project_picker_open()
-                    || (viewing_t3_dashboard(host) && host.navigation().t3.active_is_linked())
+                    || (viewing_t3_dashboard(host)
+                        && (host.navigation().t3.active_is_linked()
+                            || host.navigation().t3.active_entry().is_some_and(|entry| {
+                                entry.vault_folder.as_deref() == Some(host.vault_root())
+                            })))
             }) else {
                 return;
             };

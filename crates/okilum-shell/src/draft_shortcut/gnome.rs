@@ -8,13 +8,13 @@ const LIST: &str = "custom-keybindings";
 const OWN: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/com-befeast-okilum-new-draft/";
 const NAME: &str = "Okilum: New draft";
 
-trait Store {
+pub(super) trait Store {
     fn read(&self, schema: &str, key: &str) -> anyhow::Result<String>;
     fn write(&mut self, schema: &str, key: &str, value: &str) -> anyhow::Result<()>;
     fn reset(&mut self, schema: &str, key: &str) -> anyhow::Result<()>;
 }
 
-struct GSettings;
+pub(super) struct GSettings;
 
 impl GSettings {
     fn run(args: &[&str]) -> anyhow::Result<String> {
@@ -51,6 +51,13 @@ pub(super) fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
     let binding = shortcut.map(Shortcut::gnome);
     let command = shortcut.map(|_| launch_command()).transpose()?;
     update(&mut GSettings, binding.as_deref().zip(command.as_deref()))
+}
+
+/// Removes the owned custom shortcut; true when it was there.
+pub(super) fn remove(store: &mut impl Store) -> anyhow::Result<bool> {
+    let owned = store.read(&format!("{CUSTOM}:{OWN}"), "name")? == format!("'{NAME}'");
+    update(store, None)?;
+    Ok(owned)
 }
 
 pub(super) fn refresh() -> anyhow::Result<()> {
@@ -307,5 +314,16 @@ mod tests {
         assert_eq!(store.read(&own, "binding").unwrap(), "'<Control><Alt>m'");
         update(&mut store, None).unwrap();
         assert_eq!(store.0, before);
+    }
+
+    #[test]
+    fn draft_shortcut_uninstall_reports_only_an_owned_gnome_entry() {
+        let mut store = Memory::default();
+        store.write(MEDIA, LIST, "['/custom/other/']").unwrap();
+        assert!(!remove(&mut store).unwrap());
+        update(&mut store, Some(("<Control><Alt>n", "okilum --new-draft"))).unwrap();
+        assert!(remove(&mut store).unwrap());
+        assert_eq!(store.read(MEDIA, LIST).unwrap(), "['/custom/other/']");
+        assert!(!remove(&mut store).unwrap());
     }
 }

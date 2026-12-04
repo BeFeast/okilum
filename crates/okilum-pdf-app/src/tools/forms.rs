@@ -2,12 +2,12 @@
 
 use super::{ToolError, ToolInput, ToolOutcome};
 use okilum_pdf::{
-    fill_form_to_file, flatten_form_to_file, has_signatures, list_form_fields, FormField,
-    FormFillOptions, FormValue, SecretString,
+    fill_form_to_file_with_cancel, has_signatures, list_form_fields, FormField, FormFillOptions,
+    FormValue, FormWriteError, OutputError, SecretString,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 pub struct FormInspection {
     pub fields: Vec<FormField>,
@@ -47,15 +47,11 @@ pub(super) fn run(
     let password = input.password.as_ref();
     let tag = output_tag(options.flatten);
     progress(0, 1, format!("Saving {tag} copy…"));
-    if cancel.load(Ordering::Acquire) {
-        return Err(ToolError::Cancelled);
-    }
-    let result = if options.flatten && values.is_empty() && !options.allow_invalidate_signatures {
-        flatten_form_to_file(&source, password, None)
-    } else {
-        fill_form_to_file(&source, password, &values, options, None)
-    };
-    let published = result.map_err(ToolError::Form)?;
+    let published = fill_form_to_file_with_cancel(&source, password, &values, options, cancel)
+        .map_err(|error| match error {
+            FormWriteError::Output(OutputError::Cancelled) => ToolError::Cancelled,
+            other => ToolError::Form(other),
+        })?;
     progress(1, 1, format!("Verified {tag} copy"));
     let summary = if options.flatten {
         "Flattened copy saved"
@@ -72,7 +68,7 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::tools::{run_tool, ToolId};
-    use okilum_pdf::{fixture, FormError, FormWriteError};
+    use okilum_pdf::{fixture, FormError};
     use std::{fs, path::PathBuf};
 
     fn run_copy(source: &Path, form: FormRequest) -> Result<PathBuf, ToolError> {

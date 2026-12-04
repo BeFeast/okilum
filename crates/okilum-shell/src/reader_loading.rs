@@ -343,7 +343,19 @@ fn prepare_first_with_last_document(
     cancel.check()?;
     let mut opts = opts.clone();
     if let Some(path) = opts.open_path.as_deref() {
-        let (path, created) = reader_open::resolve_explicit_path(path, opts.vault.as_deref())?;
+        let (path, created) = if opts.existing_path_only {
+            (okilum_core::vault::canonical_root(path)?, false)
+        } else {
+            reader_open::resolve_explicit_path(path, opts.vault.as_deref())?
+        };
+        if let Some(session) = opts.session_directory.as_deref() {
+            if path
+                .parent()
+                .is_some_and(|folder| reader_untitled::draft_folder(session, folder).is_some())
+            {
+                reader_untitled::types::recover_before_open(session, &path)?;
+            }
+        }
         opts.open_path = Some(path);
         opts.created_note |= created;
     }

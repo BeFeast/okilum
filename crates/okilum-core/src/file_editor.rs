@@ -524,6 +524,52 @@ impl FileEditor {
         Self::claim_idle_for_relocation(path, state, true)
     }
 
+    /// Claim the draft's canonical journal key within an already verified
+    /// recovery directory. An unacknowledged revision keeps its old name.
+    #[cfg(unix)]
+    pub fn claim_idle_for_retype(
+        path: &Path,
+        state: &okilum_safe_write::unix_files::Directory,
+    ) -> Result<Option<EditorLock>> {
+        use rustix::fs::{openat, FlockOperation, Mode, OFlags};
+        use std::ffi::OsStr;
+
+        let key = Self::resolved_journal_key(path);
+        let claim = File::from(openat(
+            &state.file,
+            format!("{key}.lock").as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let meta = claim.metadata()?;
+        anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "Invalid editor lock");
+        match flock_retry_interrupted(&claim, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let lock = EditorLock {
+            file: claim,
+            owner_process: std::process::id(),
+        };
+        let name = format!("{key}.json");
+        let name = OsStr::new(&name);
+        let mut record = match directory::open_regular_at(&state.file, name) {
+            Ok(record) => record,
+            Err(error) if missing(&error) => return Ok(Some(lock)),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        record.read_to_end(&mut bytes)?;
+        let draft: Draft = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(draft.path == path, "Invalid editor recovery record");
+        if draft.pending_input || draft.text != draft.base {
+            return Ok(None);
+        }
+        okilum_safe_write::unix_files::clean_owned_temp(&state.file, name, &record)?;
+        Ok(Some(lock))
+    }
+
     fn claim_idle_for_relocation(
         path: &Path,
         state: &Path,
@@ -868,6 +914,30 @@ impl FileEditor {
     pub fn disk_stamp(&self) -> Option<DiskStamp> {
         self.on_disk
     }
+    /// Check the open file a relocation will use against this editor's
+    /// acknowledged save. A save may have replaced the original inode.
+    pub fn verify_saved_file(&self, file: &File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            anyhow::ensure!(
+                self.on_disk == Some(DiskStamp::of(&file.metadata()?)),
+                "The draft source changed after saving"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let mut file = file;
+            file.read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes == self.base_bytes(),
+                "The draft source changed after saving"
+            );
+        }
+        Ok(())
+    }
+
     /// Update the UI-owned snapshot without performing filesystem I/O.
     pub fn queue_text(&mut self, text: String) -> DraftWrite {
         self.queue_snapshot(text.into())
@@ -1754,6 +1824,35 @@ mod tests {
     /// #1363: a refresh does not read the note back after this editor's own
     /// save, its autosave copy's save, or another refresh; any outside write
     /// is still seen, even one that keeps the size and sets the mtime back.
+    #[cfg(unix)]
+    #[test]
+    fn retype_claim_reads_the_pinned_recovery_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let note = temp.path().canonicalize().unwrap().join("draft.md");
+        let state = note.with_file_name("recovery");
+        fs::write(&note, "on disk").unwrap();
+        let mut editor = FileEditor::open(&note, &state).unwrap();
+        editor.set_text("only in the journal".into()).unwrap();
+        drop(editor);
+        let recovery = okilum_safe_write::unix_files::Directory::open(&state).unwrap();
+        let moved = state.with_extension("moved");
+        fs::rename(&state, &moved).unwrap();
+        fs::create_dir(&state).unwrap();
+
+        assert!(FileEditor::claim_idle_for_archive(&note, &state)
+            .unwrap()
+            .is_some());
+        assert!(FileEditor::claim_idle_for_retype(&note, &recovery)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            FileEditor::unsaved_draft_text(&note, &moved)
+                .unwrap()
+                .as_deref(),
+            Some("only in the journal")
+        );
+    }
+
     #[test]
     fn refresh_reads_the_note_only_when_it_changed_on_disk() {
         let root = tempfile::tempdir().unwrap();

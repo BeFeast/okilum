@@ -1,0 +1,189 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -3205,18 +3205,17 @@
+                         if let Some((bar_right, marker_end)) =
+                             first_row.and_then(|row| row.top_level_quote_padding())
+                         {
+-                            let has_text = self
+-                                .state
+-                                .read(cx)
+-                                .text
+-                                .slice_line(buffer_line)
+-                                .to_string()
+-                                .trim_start()
+-                                .strip_prefix('>')
+-                                .is_some_and(|rest| !rest.trim().is_empty());
+-                            if has_text {
++                            if let Some(row) = line.wrapped_lines.first()
++                                && let Some(rest) = row.text.trim_start().strip_prefix('>')
++                                && !rest.trim().is_empty()
++                            {
++                                let content_start = row.text.len() - rest.trim_start().len();
++                                // Use the existing layout of the leading whitespace.
++                                // Keep the gutter local to the marker even on bidi rows.
++                                let gutter_end = row.x_for_index(content_start)
++                                    .clamp(marker_end, marker_end + px(6.));
+                                 let mark_x = row_left + bar_right;
+-                                let mark_w = (marker_end - bar_right + px(6.)).max(px(12.));
++                                let mark_w = gutter_end - bar_right;
+                                 lead_marks.push(Bounds::new(
+                                     point(mark_x, top),
+                                     size(mark_w, line_height),
+@@ -3240,9 +3239,8 @@
+                 quote.paint(block, window);
+             }
+             if let Some(mark) = quote.lead_mark {
+-                let text_style = window.text_style();
+                 for mark_bounds in lead_marks {
+-                    mark.paint(mark_bounds, &text_style, window, cx);
++                    mark.paint(mark_bounds, window);
+                 }
+             }
+         }
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -218,91 +218,38 @@
+     }
+ }
+
+-/// A short bold italic mark painted in a top-level blockquote's left padding
+-/// beside the first line of its first paragraph (Obsidianite's
+-/// `blockquote p:first-of-type::before` `!!`). Painted out of flow, never
+-/// inserted into the text, so selection, copy and find never see it.
++/// A painted pair of exclamation marks in the first paragraph's quote gutter.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct BlockquoteLeadMark {
+-    text: [u8; 16],
+-    len: u8,
+     pub color: Hsla,
+ }
+
+ impl BlockquoteLeadMark {
+-    /// Creates a lead mark from a short non-empty string (at most 16 UTF-8
+-    /// bytes after trimming).
++    /// The legacy theme JSON stores the ornament as `"text": "!!"`.
+     pub fn new(text: &str, color: Hsla) -> Option<Self> {
+-        let trimmed = text.trim();
+-        if trimmed.is_empty() || trimmed.len() > 16 {
+-            return None;
+-        }
+-        let mut buf = [0u8; 16];
+-        buf[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
+-        Some(Self {
+-            text: buf,
+-            len: trimmed.len() as u8,
+-            color,
+-        })
+-    }
+-
+-    pub fn text(&self) -> &str {
+-        std::str::from_utf8(&self.text[..usize::from(self.len)]).unwrap_or("")
+-    }
+-
+-    /// Paints the mark in bold italic inside the left-padding box `bounds`,
+-    /// right-aligned with a small gap before the paragraph text. If the box is
+-    /// narrower than the mark, shrinks the font size to fit without overlapping
+-    /// the text.
+-    pub fn paint(
+-        &self,
+-        bounds: Bounds<Pixels>,
+-        text_style: &gpui::TextStyle,
+-        window: &mut Window,
+-        cx: &mut gpui::App,
+-    ) {
+-        let text = self.text();
+-        if text.is_empty() || bounds.size.width <= px(0.) {
++        (text.trim() == "!!").then_some(Self { color })
++    }
++
++    /// Draws two stems and two dots, fitting inside the available first-line gutter.
++    pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
++        let gap = px(1.);
++        let available = bounds.size.width - gap;
++        let scale = (f32::from(available) / 5.)
++            .min(f32::from(bounds.size.height) / 14.)
++            .min(1.);
++        if scale <= 0. {
+             return;
+         }
+-        let mut font = text_style.font();
+-        font.weight = gpui::FontWeight::BOLD;
+-        font.style = gpui::FontStyle::Italic;
+-        let base_font_size = text_style.font_size.to_pixels(window.rem_size());
+-        let line_height = text_style.line_height_in_pixels(window.rem_size());
+-        let shape = |size: Pixels, window: &mut Window| {
+-            let run = gpui::TextRun {
+-                len: text.len(),
+-                font: font.clone(),
+-                color: self.color,
+-                background_color: None,
+-                underline: None,
+-                strikethrough: None,
+-            };
+-            window.text_system().shape_line(
+-                gpui::SharedString::from(text.to_owned()),
+-                size,
+-                &[run],
+-                None,
+-            )
+-        };
+-        let gap = px(3.);
+-        let avail = (bounds.size.width - gap).max(px(1.));
+-        let mut shaped = shape(base_font_size, window);
+-        if shaped.width > avail && shaped.width > px(0.) {
+-            let scaled =
+-                (base_font_size * (f32::from(avail) / f32::from(shaped.width))).max(px(9.));
+-            shaped = shape(scaled, window);
+-        }
+-        let x = (bounds.right() - shaped.width - gap).max(bounds.left());
+-        let _ = shaped.paint(
+-            point(x, bounds.top()),
+-            line_height,
+-            gpui::TextAlign::Left,
+-            None,
+-            window,
+-            cx,
+-        );
++
++        let unit = px(scale);
++        let x = bounds.right() - gap - unit * 5.;
++        let y = bounds.top() + (bounds.size.height - unit * 14.) / 2.;
++        for x in [x, x + unit * 3.] {
++            let stem = Bounds::new(point(x, y), gpui::size(unit * 2., unit * 10.));
++            let dot = Bounds::new(point(x, y + unit * 12.), gpui::size(unit * 2., unit * 2.));
++            window.paint_quad(gpui::fill(stem, self.color));
++            window.paint_quad(gpui::fill(dot, self.color));
++        }
+     }
+ }
+
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3175,9 +3175,11 @@
+                     d.relative().child(
+                         gpui::canvas(
+                             |_, _, _| (),
+-                            move |bounds, _, window, cx| {
+-                                let style = window.text_style();
+-                                mark.paint(bounds, &style, window, cx);
++                            move |mut bounds, _, window, _| {
++                                let line_height =
++                                    window.text_style().line_height_in_pixels(window.rem_size());
++                                bounds.size.height = bounds.size.height.min(line_height);
++                                mark.paint(bounds, window);
+                             },
+                         )
+                         .absolute()
+@@ -3896,9 +3898,6 @@
+     fn blockquote_lead_mark_never_appears_in_copied_text() {
+         // #3483: the lead mark is painted, not inserted into the text, so
+         // plain and source copies of a blockquote never contain `!!`.
+-        let mark = crate::text::BlockquoteLeadMark::new("!!", gpui::rgb(0x0fb6d6).into())
+-            .expect("valid lead mark");
+-        assert_eq!(mark.text(), "!!");
+         let quote = BlockNode::Blockquote {
+             span: None,
+             children: vec![

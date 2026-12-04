@@ -1490,11 +1490,17 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         diagnostic_println!("No Okilum data was found for this user. Nothing to remove.");
         return 0;
     }
+    let shortcut = state
+        .as_deref()
+        .and_then(okilum_shell_platform::draft_shortcut_uninstall::persistent_binding);
     diagnostic_println!(
         "This removes Okilum's settings, history, caches and search index for this user:"
     );
     for target in &targets {
         diagnostic_println!("  {}", target.display());
+    }
+    if let Some(shortcut) = &shortcut {
+        diagnostic_println!("  {}", crate::draft_shortcut::describe_binding(shortcut));
     }
     diagnostic_println!(
         "Your notes stay where they are. Unsaved drafts are saved to Documents first."
@@ -1543,7 +1549,18 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         diagnostic_error!("{reason}\nNothing was removed.");
         return 2;
     }
-    let mut report = purge(&roots(), state.as_deref(), &temp, &documents);
+    let (mut report, shortcut) =
+        match okilum_shell_platform::draft_shortcut_uninstall::purge_after_shortcut(
+            shortcut.as_ref(),
+            crate::draft_shortcut::remove_binding,
+            || purge(&roots(), state.as_deref(), &temp, &documents),
+        ) {
+            Ok(done) => done,
+            Err(message) => {
+                diagnostic_error!("{message}");
+                return 2;
+            }
+        };
     if let (Some(home), Some(prepared)) = (desktop_home.as_deref(), prepared) {
         apply_appimage_uninstall(home, Ok(prepared), &mut report);
     }
@@ -1552,6 +1569,12 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
             Ok(()) => report.removed.push(lock),
             Err(error) => report.failed.push((lock, error.to_string())),
         }
+    }
+    for item in &shortcut.removed {
+        diagnostic_println!("Removed {item}");
+    }
+    for warning in &shortcut.warnings {
+        diagnostic_error!("{warning}");
     }
     for path in &report.removed {
         diagnostic_println!("Removed {}", path.display());
@@ -4298,6 +4321,10 @@ mod tests {
     /// then update this list.
     const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
         ("crates/okilum-shell/src/linux_sprint.rs", 5),
+        // KDE's marked launcher is removed through the same backend that
+        // writes it. Linux also looks up the installed AppImage launcher.
+        ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
+        ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/main.rs", 1),
@@ -4616,8 +4643,9 @@ mod tests {
             entry
                 .matches(&launcher.to_string_lossy().to_string())
                 .count(),
-            3
+            4
         );
+        assert!(entry.contains("--new-draft"));
         let script = std::fs::read_to_string(&launcher).unwrap();
         assert!(script.contains("updated image.AppImage"));
         assert!(!script.contains("first image.AppImage"));
