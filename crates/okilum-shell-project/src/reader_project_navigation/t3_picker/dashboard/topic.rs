@@ -47,7 +47,7 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-fn topic_row<H: Host>(
+pub(super) fn topic_row<H: Host>(
     id: String,
     tag: gpui::Div,
     title: String,

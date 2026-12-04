@@ -136,6 +136,7 @@ fn waiting_lists_blocking_topics_and_done_today_lists_results() {
             .collect::<Vec<_>>(),
         ["apertune/issue-2", "apertune/t-apertune-manager"]
     );
+    assert!(overview_done_today(&fold, day, &chrono::Utc).is_empty());
     assert!(done_today(&fold, day.succ_opt().unwrap(), &chrono::Utc).is_empty());
     assert_eq!(
         recent_topics(&fold)

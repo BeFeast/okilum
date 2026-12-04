@@ -64,8 +64,13 @@ pub fn is_superseded(item: &FoldedItem) -> bool {
 }
 
 /// Needs Oleg: open and either blocking or a question, decision or incident.
+pub fn overview_visible(item: &FoldedItem) -> bool {
+    !is_superseded(item) && !matches!(item.item.status, Status::Resolved | Status::Withdrawn)
+}
+
 pub fn is_waiting(item: &FoldedItem) -> bool {
     item.item.status == Status::Open
+        && overview_visible(item)
         && (item.item.blocking || !matches!(item.item.kind, Kind::Result))
 }
 
@@ -123,6 +128,26 @@ pub fn done_today<'a, Tz: chrono::TimeZone>(
     today: NaiveDate,
     tz: &Tz,
 ) -> Vec<DoneTopic<'a>> {
+    results_today(fold, today, tz, |item| {
+        !is_superseded(item) && item.item.status != Status::Withdrawn
+    })
+}
+
+/// Results visible on the Grove overview. The topic column retains history.
+pub fn overview_done_today<'a, Tz: chrono::TimeZone>(
+    fold: &'a Fold,
+    today: NaiveDate,
+    tz: &Tz,
+) -> Vec<DoneTopic<'a>> {
+    results_today(fold, today, tz, overview_visible)
+}
+
+fn results_today<'a, Tz: chrono::TimeZone>(
+    fold: &'a Fold,
+    today: NaiveDate,
+    tz: &Tz,
+    visible: impl Fn(&FoldedItem) -> bool,
+) -> Vec<DoneTopic<'a>> {
     let mut rows: Vec<_> = topics(fold)
         .filter_map(|topic| {
             let results: Vec<_> = topic
@@ -130,8 +155,7 @@ pub fn done_today<'a, Tz: chrono::TimeZone>(
                 .iter()
                 .filter(|item| {
                     item.item.kind == Kind::Result
-                        && !is_superseded(item)
-                        && item.item.status != Status::Withdrawn
+                        && visible(item)
                         && parse_at(&item.item.at)
                             .is_some_and(|at| at.with_timezone(tz).date_naive() == today)
                 })

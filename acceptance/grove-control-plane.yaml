@@ -1,0 +1,43 @@
+# The vault-root dashboard shows work from other projects and drills into one.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+region: [0, 38, 1040, 710]
+generate:
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/ceramics/@index.md, kind: text, text: "# Ceramics\n\nPrepare the kiln."}
+  - {path: state/dev/printing/@index.md, kind: text, text: "# Printing\n\nPrepare the press."}
+  - path: state/dev/ceramics/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"2026-12-04T10:00:00Z","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"question","status":"open","blocking":true,"title":"Confirm delivery"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":1,"at":"2026-12-04T09:00:00Z","project":"ceramics","topic":{"id":"ceramics/old","title":"Archived proposal"},"kind":"question","status":"resolved","blocking":false,"title":"Archived proposal"}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-04T12:00:00Z","open":1,"blocking":1,"projects":{"ceramics":{"open":1,"blocking":1,"last_at":"2026-12-04T10:00:00Z","topics":{"ceramics/kiln":{"title":"Kiln delivery","open":1,"blocking":1,"last_at":"2026-12-04T10:00:00Z"}}},"printing":{"open":0,"blocking":0,"last_at":"2026-12-04T09:00:00Z","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+    - {id: ceramics, title: Ceramic Studio, workspaceRoot: '{vault}/state/dev/ceramics'}
+    - {id: printing, title: Printing Room, workspaceRoot: '{vault}/state/dev/printing'}
+  threads:
+    - {id: firing, projectId: ceramics, title: Firing Worker, status: running, updatedAt: '{now}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Grove Desk
+  - id: grove
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text: Firing Worker
+    text_absent: Archived proposal
+  - id: root-index
+    text_order: [Maintain the shared archive, Kiln delivery]

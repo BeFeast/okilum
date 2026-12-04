@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 mod chat;
 mod folder;
+mod grove;
 mod replies;
 mod topic;
 use chat::Chat;
@@ -596,7 +597,89 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let directory = &host.navigation().t3;
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
-    let root = entry.vault_folder.as_deref() == Some(host.vault_root());
+    let is_grove = entry.vault_folder.as_deref() == Some(host.vault_root());
+    let overview = if is_grove {
+        grove::cards(host, entry, cx)
+    } else {
+        project_cards(host, entry, cx)
+    };
+    let rules_card = if let Some(rules) = entry.vault_folder.as_ref().and(blocks.rules.as_ref()) {
+        Some(rules_card::<H>(host, entry, rules, cx))
+    } else if let Some(peer) = entry.peer.as_ref() {
+        Some(linked_rules_card::<H>(&peer.label, cx))
+    } else if let (Some(checkout), Some(rules)) = (
+        directory.dashboard.checkout_root.as_ref(),
+        directory.dashboard.checkout_rules.as_ref(),
+    ) {
+        Some(checkout_rules_card::<H>(checkout, rules, cx))
+    } else {
+        None
+    };
+    let skills_card = entry
+        .vault_folder
+        .as_ref()
+        .and(blocks.skills.as_ref())
+        .map(|skills| skills_card::<H>(skills, cx));
+    div()
+        .id("t3-project-overview")
+        .size_full()
+        .overflow_y_scroll()
+        .child(
+            // The mockup fills the space left of the Manager pane; the cap only
+            // keeps lines readable on very wide windows.
+            v_flex()
+                .w_full()
+                .max_w(px(1600.))
+                .px_6()
+                .py_5()
+                .gap_3()
+                .child(t3_project_header(host, entry, cx))
+                .children(folder::render_folder_offer(host, cx))
+                .when_some(directory.thread_error(entry), |view, error| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .child(format!("Threads unavailable · {error}")),
+                    )
+                })
+                .when_some(blocks.goal.as_ref(), |view, goal| {
+                    view.child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .text_ellipsis()
+                            .child(format!("Stage goal (from @index.md): {goal}")),
+                    )
+                })
+                .when(!blocks.builds.is_empty(), |view| {
+                    view.child(builds_row(host, blocks, cx))
+                })
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_3()
+                        .w_full()
+                        .children(overview)
+                        .when_some(rules_card, |grid, rules| {
+                            grid.child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .child(rules)
+                                    .children(skills_card),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec<gpui::Div> {
+    let directory = &host.navigation().t3;
+    let blocks = &directory.dashboard.vault_blocks;
+    let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let manager = directory.manager_for(entry).thread_id();
     let now = chrono::Local::now();
@@ -649,7 +732,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         || !blocks.reviews.is_empty();
 
     let waiting_card = card(
-        if root { "Ждёт тебя" } else { "Waiting for you" },
+        "Waiting for you",
         if fold.is_some() {
             "topics + questions + waiting threads"
         } else {
@@ -692,7 +775,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
             ))
         });
 
-    let running_card = card(if root { "Работают сейчас" } else { "Running now" }, "project threads in T3", cx)
+    let running_card = card("Running now", "project threads in T3", cx)
         .children(running.iter().map(|(thread, child)| {
             let manager_row = Some(thread.id.as_str()) == manager;
             t3_thread_row::<H>(
@@ -768,7 +851,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
 
     let done_empty = done.is_empty() && topic_done.is_empty();
     let done_card = card(
-        if root { "Сделано сегодня" } else { "Done today" },
+        "Done today",
         if fold.is_some() {
             "topic results + settled threads"
         } else {
@@ -811,9 +894,30 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     });
 
     let notes_card = if let Some(fold) = fold {
-        // A project with item logs: its topics replace the recent notes.
         topic::topics_card::<H>(fold, cx)
-    } else if let Some(folder) = entry.vault_folder.as_deref() {
+    } else {
+        recent_notes_card(host, entry, now, cx)
+    };
+    let threads_available = directory.thread_error(entry).is_none();
+    [
+        (threads_available || has_waiting).then_some(waiting_card),
+        threads_available.then_some(running_card),
+        (threads_available || !topic_done_empty).then_some(done_card),
+        Some(notes_card),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn recent_notes_card<H: Host>(
+    host: &H,
+    entry: &T3Entry,
+    now: chrono::DateTime<chrono::Local>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let blocks = &host.navigation().t3.dashboard.vault_blocks;
+    if let Some(folder) = entry.vault_folder.as_deref() {
         let today = now.date_naive();
         card("Notes", "project folder + log", cx)
             .children(blocks.notes.iter().enumerate().map(|(index, note)| {
@@ -869,89 +973,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                         })),
                 ),
             )
-    };
-    let rules_card = if let Some(rules) = entry.vault_folder.as_ref().and(blocks.rules.as_ref()) {
-        Some(rules_card::<H>(host, entry, rules, cx))
-    } else if let Some(peer) = entry.peer.as_ref() {
-        Some(linked_rules_card::<H>(&peer.label, cx))
-    } else if let (Some(checkout), Some(rules)) = (
-        directory.dashboard.checkout_root.as_ref(),
-        directory.dashboard.checkout_rules.as_ref(),
-    ) {
-        Some(checkout_rules_card::<H>(checkout, rules, cx))
-    } else {
-        None
-    };
-    let skills_card = entry
-        .vault_folder
-        .as_ref()
-        .and(blocks.skills.as_ref())
-        .map(|skills| skills_card::<H>(skills, cx));
-    // Without T3 threads the thread blocks have no source: the error line
-    // above explains it, so they are hidden instead of shown empty.
-    let threads_available = directory.thread_error(entry).is_none();
-
-    div()
-        .id("t3-project-overview")
-        .size_full()
-        .overflow_y_scroll()
-        .child(
-            // The mockup fills the space left of the Manager pane; the cap only
-            // keeps lines readable on very wide windows.
-            v_flex()
-                .w_full()
-                .max_w(px(1600.))
-                .px_6()
-                .py_5()
-                .gap_3()
-                .child(t3_project_header(host, entry, cx))
-                .children(folder::render_folder_offer(host, cx))
-                .when_some(directory.thread_error(entry), |view, error| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.text_muted)
-                            .child(format!("Threads unavailable · {error}")),
-                    )
-                })
-                .when_some(blocks.goal.as_ref(), |view, goal| {
-                    view.child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.text_muted)
-                            .text_ellipsis()
-                            .child(format!("Stage goal (from @index.md): {goal}")),
-                    )
-                })
-                .when(!blocks.builds.is_empty(), |view| {
-                    view.child(builds_row(host, blocks, cx))
-                })
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(2)
-                        .gap_3()
-                        .w_full()
-                        .when(threads_available || has_waiting, |grid| {
-                            grid.child(waiting_card)
-                        })
-                        .when(threads_available, |grid| grid.child(running_card))
-                        .when(threads_available || !topic_done_empty, |grid| {
-                            grid.child(done_card)
-                        })
-                        .child(notes_card)
-                        .when_some(rules_card, |grid, rules| {
-                            grid.child(
-                                v_flex()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .child(rules)
-                                    .children(skills_card),
-                            )
-                        }),
-                ),
-        )
-        .into_any_element()
+    }
 }
 
 /// The instruction stack an agent of this project loads (#3488), outermost
@@ -1678,6 +1700,16 @@ pub(super) fn t3_thread_row<H: Host>(
     now: chrono::DateTime<chrono::Local>,
     cx: &mut Context<H>,
 ) -> gpui::Div {
+    thread_row::<H>(thread, kind, now, None, cx)
+}
+
+fn thread_row<H: Host>(
+    thread: &Thread,
+    kind: RowKind,
+    now: chrono::DateTime<chrono::Local>,
+    project: Option<String>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     let id = thread.id.clone();
     let status = thread.effective_status();
@@ -1823,9 +1855,13 @@ pub(super) fn t3_thread_row<H: Host>(
                             )
                         }),
                 )
-                .on_click(
-                    cx.listener(move |this: &mut H, _, _, cx| open_dashboard_thread(this, &id, cx)),
-                ),
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    if let Some(project) = project.as_deref() {
+                        super::enter_t3_project_thread(this, project, &id, window, cx);
+                    } else {
+                        open_dashboard_thread(this, &id, cx);
+                    }
+                })),
         )
         .child(h_flex().flex_none().pt(px(6.)).gap_1().children(pills))
 }
