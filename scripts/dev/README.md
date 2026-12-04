@@ -60,12 +60,16 @@ What it does:
    open 30 s after SIGTERM, it keeps running. If frontmost Okilum is active,
    a probe is unknown, or Okilum stays open, the build is kept and the Sprint
    exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
-   guard blocks replacement after Sprint closed Okilum, the installed app can
-   be reopened manually. After replacement, Sprint checks the new build's
-   background-launch capability and starts the executable directly with
-   `OKILUM_BACKGROUND_LAUNCH=1`. This keeps startup windows hidden and
-   bypasses LaunchServices reopen events. A build without the capability
-   starts only when opened manually (#3585). Launch-stage
+   guard blocks replacement after Sprint closed Okilum, the installed app stays
+   closed (the log says so) until it is opened manually or the next delivery.
+   After replacement, Sprint runs the new executable's headless
+   `okilum --build-info`; a non-zero exit fails the launch stage (the previous
+   app is restored and the report carries the probe's output). A build that
+   advertises background launch starts with
+   `open -n -g -j --env OKILUM_BACKGROUND_LAUNCH=1`: a new LaunchServices
+   instance, hidden and not activated, never a reopen event to a running one,
+   with its own TCC identity and the user's launchd environment. A build
+   without the capability starts only when opened manually (#3585). Launch-stage
    diagnostics inspect `okilum --build-info` headlessly without opening AppKit.
    The previous app is
    kept in `…/sprint/staging.noindex/previous-Okilum.app`. If the new app fails

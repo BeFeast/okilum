@@ -721,6 +721,7 @@ class SprintQuitTests(unittest.TestCase):
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, '')
+        self.assertIn('Okilum stays closed: Sprint quit it for the replacement', result.stdout)
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -795,6 +796,11 @@ class SprintQuitTests(unittest.TestCase):
                 self.assertIn('RESULT=75', result.stdout, result.stderr)
                 self.assertIn('probe unavailable', result.stdout)
                 self.assertEqual(calls, expected)
+                closed = 'Okilum stays closed: Sprint quit it for the replacement'
+                if case.get('call') == 'close_for_replacement':
+                    self.assertIn(closed, result.stdout)
+                else:
+                    self.assertNotIn(closed, result.stdout)
 
     # Finding 2: only captured identities, re-validated right before the signal.
     def test_a_pid_reused_during_the_quit_wait_is_never_signalled(self):
@@ -896,7 +902,8 @@ class SprintQuitTests(unittest.TestCase):
         self.assertLess(restart, script.index('set_stage launch'))
         self.assertLess(script.index('set_stage launch'), script.rindex('restore_on_failure=0'))
 
-    def test_post_install_launch_executes_detached_without_sending_reopen(self):
+    def run_launch_stage(self, build_info='yes', open_status=0, remove_binary=False):
+        """Runs the script's launch stage with a fake bundle executable and a fake `open`."""
         script = SCRIPT.read_text()
         launch = script.split('\nset_stage launch\n', 1)[1].split('\nrestore_on_failure=0', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
@@ -904,57 +911,85 @@ class SprintQuitTests(unittest.TestCase):
             app = state / 'Okilum Sprint.app'
             binary = app / 'Contents/MacOS/okilum'
             binary.parent.mkdir(parents=True)
-            binary.write_text("""#!/usr/bin/env python3
-import os
-from pathlib import Path
-import sys
-
-if sys.argv[1:] == ['--build-info']:
-    if os.environ.get('SUPPORTS_BACKGROUND') == 'yes':
-        print('macos-background-launch: yes')
+            invocations = state / 'binary.jsonl'
+            binary.write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+open({str(invocations)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')
+if sys.argv[1:] != ['--build-info']:
     sys.exit(0)
-
-probe = Path(os.environ['PROBE'])
-pending = probe.with_suffix('.pending')
-pending.write_text(
-    f"{os.getenv('OKILUM_BACKGROUND_LAUNCH')} {os.getpid() == os.getsid(0)} "
-    f"{os.getenv('OKILUM_VAULT')} {os.getenv('OKILUM_INDEX_DIR')} {os.getenv('OKILUM_STATE_DIR')}"
-)
-pending.rename(probe)
+mode = os.environ['BUILD_INFO']
+if mode == 'dyld':
+    sys.stderr.write('dyld[123]: Library not loaded: @rpath/Sparkle.framework/Versions/B/Sparkle\\n')
+    sys.exit(134)
+print('version: 0.1.1')
+if mode == 'yes':
+    print('macos-background-launch: yes')
 """)
             binary.chmod(0o700)
-            # Simulate a manual launch that became visible to LaunchServices
-            # after the process snapshot returned empty.
-            command = r'''set -euo pipefail
-app=$1
-bundle_processes() { return 0; }
-open() { echo 'LaunchServices sent reopen to the existing instance'; }
-''' + launch
-            probe = state / 'started'
-            argv = ['bash', '-c', command, 'sprint-launch', str(app)]
-            env = dict(os.environ, PROBE=str(probe), SUPPORTS_BACKGROUND='yes',
-                       OKILUM_VAULT='some-vault', OKILUM_INDEX_DIR='some-index',
-                       OKILUM_STATE_DIR='/some-state')
-            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertNotIn('sent reopen', result.stdout)
-            deadline = time.monotonic() + 5
-            while not probe.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(probe.exists(), 'the new bundle executable started')
-            self.assertEqual(probe.read_text(), '1 True None None None')
+            if remove_binary:
+                binary.unlink()
+            tools = state / 'bin'
+            tools.mkdir()
+            opens = state / 'open.jsonl'
+            fake_open = tools / 'open'
+            fake_open.write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+open({str(opens)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')
+sys.exit({open_status})
+""")
+            fake_open.chmod(0o700)
+            command = 'set -euo pipefail\napp=$1\nbundle_processes() { return 0; }\n' + launch
+            env = dict(os.environ, BUILD_INFO=build_info, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+            result = subprocess.run(['bash', '-c', command, 'sprint-launch', str(app)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            read = lambda path: [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            return result, str(app), read(invocations), read(opens)
 
-            probe.unlink()
-            env['SUPPORTS_BACKGROUND'] = 'no'
-            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('open Okilum manually', result.stdout)
-            self.assertFalse(probe.exists(), 'an unsupported build must never be started')
+    def test_post_install_launch_goes_through_launchservices_as_a_new_hidden_instance(self):
+        # r3 #2: a direct exec makes Okilum a child of the Sprint runner (TCC
+        # responsibility, inherited agent environment and cwd). LaunchServices
+        # with -n never sends a reopen event to a running instance.
+        result, app, binary_calls, opens = self.run_launch_stage(build_info='yes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(binary_calls, [['--build-info']], 'the executable runs only for the headless probe')
+        self.assertEqual(opens, [['-n', '-g', '-j', '--env', 'OKILUM_BACKGROUND_LAUNCH=1', app]])
 
-            # An immediate exec failure must still fail the launch stage.
-            binary.unlink()
-            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
-            self.assertNotEqual(result.returncode, 0)
+    def test_post_install_launch_fails_when_open_fails(self):
+        result, _, _, opens = self.run_launch_stage(build_info='yes', open_status=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(opens), 1)
+
+    def test_post_install_launch_leaves_build_without_capability_closed(self):
+        result, _, binary_calls, opens = self.run_launch_stage(build_info='no')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('open Okilum manually', result.stdout)
+        self.assertEqual(binary_calls, [['--build-info']])
+        self.assertEqual(opens, [], 'an unsupported build must never be started')
+
+    def test_post_install_launch_fails_the_stage_when_build_info_crashes(self):
+        # r3 #1: a non-zero --build-info exit is a broken build, not a missing
+        # capability: the stage must fail so the previous app is restored.
+        result, _, _, opens = self.run_launch_stage(build_info='dyld')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('open Okilum manually', result.stdout)
+        self.assertIn('exit 134', result.stderr)
+        self.assertIn('Library not loaded: @rpath/Sparkle.framework', result.stderr)
+        self.assertEqual(opens, [])
+
+    def test_post_install_launch_fails_the_stage_when_the_executable_is_missing(self):
+        result, _, _, opens = self.run_launch_stage(remove_binary=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(opens, [])
+
+    def test_launch_stage_failure_restores_the_previous_app(self):
+        # The launch block runs while restore_on_failure=1; only a successful
+        # launch clears it, so the ERR trap restores the previous bundle.
+        script = SCRIPT.read_text()
+        launch_at = script.index('\nset_stage launch\n')
+        self.assertLess(script.rindex('restore_on_failure=1', 0, launch_at), launch_at)
+        self.assertNotIn('restore_on_failure=0', script[script.rindex('restore_on_failure=1', 0, launch_at):launch_at])
+        launch = script[launch_at:].split('\nrestore_on_failure=0', 1)[0]
+        self.assertNotIn('|| true', launch)
 
     def test_deferred_replacement_leaves_user_reopened_bundle_alone(self):
         # If the user manually reopened Okilum right as close_for_replacement

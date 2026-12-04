@@ -13,6 +13,7 @@ stage=preflight
 stage_started=$SECONDS
 lock_owned=0
 restore_on_failure=0
+QUIT_BY_SPRINT=0
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
 context="$bootstrap/sprint-context.json"
@@ -586,6 +587,7 @@ stop_installed_app() {
         sleep 5
     done
     printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
+    QUIT_BY_SPRINT=1
     # The path form targets this bundle, not a QA copy with the same bundle ID.
     if ! reply=$(osascript -e "if application \"$app\" is running then" \
             -e 'with timeout of 10 seconds' -e "tell application \"$app\" to quit" \
@@ -613,10 +615,14 @@ stop_installed_app() {
 # executable may predate background launch support.
 close_for_replacement() {
     local status=0
+    QUIT_BY_SPRINT=0
     stop_installed_app || status=$?
     ((status == 0)) || return "$status"
     if ! app_is_idle; then
         defer_for_user "$APP_IDLE" replacement || true
+        if ((QUIT_BY_SPRINT)); then
+            echo 'Okilum stays closed: Sprint quit it for the replacement and does not reopen the old build; open it manually or wait for the next delivery.'
+        fi
         return "$SPRINT_DEFERRED"
     fi
 }
@@ -929,25 +935,38 @@ fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
-# Start the supported build directly so LaunchServices cannot redirect this
-# launch into a reopen event. If a manual launch wins the race, the Reader's
-# single-instance lock forwards an empty background request without activating.
-# Start even when Okilum was closed so it can move Sync from the old location.
-python3 - "$app/Contents/MacOS/okilum" <<'PY'
-import os
+# The first run of the new executable is a headless `--build-info` probe; a
+# non-zero exit (dyld/framework load failure, code-signature kill, early
+# panic) fails the launch stage, so the previous app is restored and the
+# failure is reported. A build that advertises background launch starts via
+# LaunchServices: `-n` always makes a new process and never sends a reopen
+# event to a running instance (a racing manual instance only receives an empty
+# background handoff through the single-instance lock), `-g -j` keep it in the
+# background and hidden, and Okilum is its own TCC responsible process with the
+# per-user launchd environment instead of the Sprint runner's. Start even when
+# Okilum was closed so it can move Sync from the old location.
+python3 - "$app" <<'PY'
 import subprocess
 import sys
 
-binary = sys.argv[1]
-info = subprocess.run([binary, '--build-info'], capture_output=True, text=True, timeout=10)
-if info.returncode == 0 and 'macos-background-launch: yes' in info.stdout.splitlines():
-    env = dict(os.environ, OKILUM_BACKGROUND_LAUNCH='1')
-    for override in ('OKILUM_VAULT', 'OKILUM_INDEX_DIR', 'OKILUM_STATE_DIR'):
-        env.pop(override, None)
-    subprocess.Popen([binary], env=env, start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-else:
+app = sys.argv[1]
+binary = app + '/Contents/MacOS/okilum'
+try:
+    info = subprocess.run([binary, '--build-info'], capture_output=True, text=True, timeout=10)
+except (OSError, subprocess.TimeoutExpired) as error:
+    print(f'Installed build failed its --build-info check: {error}', file=sys.stderr)
+    sys.exit(1)
+if info.returncode != 0:
+    print(f'Installed build failed its --build-info check (exit {info.returncode}).', file=sys.stderr)
+    print('--- okilum --build-info stdout ---\n' + info.stdout, file=sys.stderr)
+    print('--- okilum --build-info stderr ---\n' + info.stderr, file=sys.stderr)
+    sys.exit(1)
+if 'macos-background-launch: yes' not in info.stdout.splitlines():
     print('Installed build does not advertise background launch; open Okilum manually.')
+    sys.exit(0)
+command = ['open', '-n', '-g', '-j', '--env', 'OKILUM_BACKGROUND_LAUNCH=1', app]
+print('Starting in the background: ' + ' '.join(command))
+sys.exit(subprocess.run(command).returncode)
 PY
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
