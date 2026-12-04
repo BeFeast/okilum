@@ -33,19 +33,19 @@ same binary pair on both hosts. Each host used one isolated 1366×768
 display session and 16 measured pairs, alternating which binary ran first.
 The probe verified the edit buffer and changed pixels in every round.
 
-| Host and renderer | Before / after load1 range | Mutation → frame start, ms | Full typing metric, ms |
+| Environment and renderer | Before / after load1 range | Mutation → frame start, ms | Full typing metric, ms |
 | --- | --- | ---: | ---: |
-| CT141, Xvfb and Mesa lavapipe | 8.18–11.28 / 8.10–11.39 | 17.19 → 10.39 | 167.97 → 150.65 |
-| idunn, isolated Xwayland and Intel Iris Xe | 1.72–2.41 / 1.72–2.41 | 10.34 → 0.05 | 26.96 → 21.17 |
+| Headless Linux container, Xvfb and Mesa lavapipe | 8.18–11.28 / 8.10–11.39 | 17.19 → 10.39 | 167.97 → 150.65 |
+| Intel Iris Xe Linux laptop, isolated Xwayland | 1.72–2.41 / 1.72–2.41 | 10.34 → 0.05 | 26.96 → 21.17 |
 
-The full metric improved in 16/16 pairs on idunn and 10/16 pairs on CT141.
-CT141 was under contention, and its paired estimate spans both improvement
-and regression (bootstrap 95% interval: −57.27 to +32.02 ms). The
-hardware result is reproducible within the session. Both medians remain
-above the 16 ms budget, so #3564 stays open.
+The full metric improved in 16/16 pairs on the Intel Iris Xe laptop and 10/16
+pairs on the headless container. The headless container was under contention,
+and its paired estimate spans both improvement and regression (bootstrap 95%
+interval: −57.27 to +32.02 ms). The hardware result is reproducible within the
+session. Both medians remain above the 16 ms budget, so #3564 stays open.
 
-The separate 11-round regression run on idunn failed the 2 ms bound on
-the base (10.37 ms) and passed with the patch (0.05 ms).
+The separate 11-round regression run on the Intel Iris Xe laptop failed the
+2 ms bound on the base (10.37 ms) and passed with the patch (0.05 ms).
 
 ## Ownership and upstream plan
 
