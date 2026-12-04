@@ -2519,3 +2519,28 @@ fn issue1029_portable_build_never_serves_sync_at_start(cx: &mut TestAppContext) 
     cx.update(|cx| assert!(cx.has_global::<BackgroundSync>()));
     assert!(*calls.lock().unwrap() >= 1);
 }
+
+#[test]
+fn issue3533_waiting_title_names_the_link_creator_not_an_address() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let controller = Controller::open(directory.path().join("direct"), vec![])?;
+    let invitation =
+        controller.begin_pairing_at("Studio", "127.0.0.1:0".parse()?, "127.0.0.1".parse()?)?;
+    let link = invitation.offer_url.expect("a real pairing link");
+    // Positive control: the link parses, so the address hint has a source.
+    assert_eq!(direct::pairing_computer(&link)?, "127.0.0.1");
+    let title = "Waiting for approval on the computer that created the link";
+    let (parsed_title, parsed_help) = super::view::waiting_step_text("Laptop", &link);
+    assert_eq!(parsed_title, title);
+    assert!(
+        parsed_help.contains("On that computer (127.0.0.1), approve “Laptop wants to connect”"),
+        "{parsed_help}"
+    );
+    let (bare_title, bare_help) = super::view::waiting_step_text("Laptop", "");
+    assert_eq!(bare_title, title);
+    assert!(
+        bare_help.contains("On that computer, approve “Laptop wants to connect”"),
+        "{bare_help}"
+    );
+    Ok(())
+}
