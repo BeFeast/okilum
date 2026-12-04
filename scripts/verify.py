@@ -852,10 +852,14 @@ def run(args, scenario, output, result):
                     step['text'] = step['text'].replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
         frames_dir = root / 'frames'
         frames_dir.mkdir()
-        outside_file = root / 'outside' / 'External note.md'
+        outside_dir = root / 'outside'
+        outside_file = outside_dir / 'External note.md'
         if 'outside_note' in scenario:
-            outside_file.parent.mkdir()
+            outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        if 'outside_generate' in scenario:
+            outside_dir.mkdir(exist_ok=True)
+            write_fixtures(outside_dir, scenario['outside_generate'])
         companion = None
         if 'companion_vault' in scenario:
             spec = scenario['companion_vault']
@@ -898,6 +902,7 @@ def run(args, scenario, output, result):
         update_proxy = None
         side_procs = []
         dns_marker = None
+        dns_min_attempts = 2
         try:
             for spec in scenario.get('data_files', ()):
                 create_vault_text(data, spec)
@@ -908,15 +913,30 @@ def run(args, scenario, output, result):
                 image.write_bytes(b'AppImage update target fixture')
                 image.chmod(0o700)
                 rig.env['APPIMAGE'] = str(image)
-                if fault == 'dns':
+                if fault in ('dns', 'dns_fallback', 'dns_fallback_blocked'):
                     shim = root / 'stall-update-dns.so'
                     command('cc', '-shared', '-fPIC', str(ROOT / 'scripts/appimage/stall-update-dns.c'),
                             '-o', str(shim), '-ldl')
                     dns_marker = root / 'dns-lookups'
+                    dns_min_attempts = 1 if fault == 'dns_fallback' else 2
                     for name in ('https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'):
                         rig.env.pop(name, None)
                         rig.env.pop(name.upper(), None)
                     rig.env.update(LD_PRELOAD=str(shim), OKILUM_VERIFY_DNS_MARKER=str(dns_marker))
+                    if fault == 'dns_fallback_blocked':
+                        rig.env['OKILUM_VERIFY_BLOCK_DOH'] = '1'
+                    if fault == 'dns_fallback':
+                        gpgv_bin = shutil.which('gpgv')
+                        require(gpgv_bin is not None, 'gpgv is required for dns_fallback scenario')
+                        fixture_bin = root / 'appimage-fixture'
+                        fixture_bin.mkdir()
+                        fixture = fixture_bin / 'okilum'
+                        try:
+                            os.link(binary, fixture)
+                        except OSError:
+                            shutil.copy2(binary, fixture)
+                        binary = str(fixture)
+                        (fixture_bin / 'gpgv').symlink_to(gpgv_bin)
                 else:
                     update_proxy = socket.socket()
                     update_proxy.bind(('127.0.0.1', 0))
@@ -926,7 +946,7 @@ def run(args, scenario, output, result):
                                    no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
-                t3 = Fixture(scenario['t3_projects'], vault, state)
+                t3 = Fixture(scenario['t3_projects'], vault, state, outside=outside_dir)
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
@@ -1082,6 +1102,8 @@ def run(args, scenario, output, result):
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
+                            if 'outside_create' in step:
+                                create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
                                 require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
@@ -1167,6 +1189,17 @@ def run(args, scenario, output, result):
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
+                        if 'outside_paths' in step:
+                            require(outside_dir is not None, 'outside_paths needs outside_generate or outside_note')
+                            rule = step['outside_paths']
+                            for path, needle in rule.get('contains', {}).items():
+                                target = outside_dir / path
+                                require(needle in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_missing_text': {path: needle}})
+                            for path, needle in rule.get('not_contains', {}).items():
+                                target = outside_dir / path
+                                require(needle not in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_unexpected_text': {path: needle}})
                         if step.get('t3_bulk_linked_threads'):
                             require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
                             requests = t3.observed_linked_thread_requests()
@@ -1176,7 +1209,8 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                        for key, directory in [('vault_files', vault), ('state_files', state),
+                                               ('outside_files', outside_dir)]:
                             if key in step:
                                 check[key] = {}
                                 for pattern, count in step[key].items():
@@ -1275,7 +1309,15 @@ def run(args, scenario, output, result):
             if dns_marker is not None:
                 lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
                 result['update_dns_attempts'] = lookups.count('lookup')
-                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= 2
+                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= dns_min_attempts
+                result['doh_attempts'] = lookups.count('doh')
+                if fault == 'dns_fallback_blocked':
+                    result['blocked_doh_attempts'] = result['doh_attempts']
+                    result['passed'] &= result['blocked_doh_attempts'] >= 2
+                elif fault == 'dns_fallback':
+                    result['passed'] &= result['doh_attempts'] >= 1
+                elif fault == 'dns':
+                    result['passed'] &= result['doh_attempts'] == 0
             if update_proxy is not None:
                 update_proxy.setblocking(False)
                 # An unanswered connection must have reached the fixture.

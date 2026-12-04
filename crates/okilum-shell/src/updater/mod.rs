@@ -12,7 +12,7 @@ mod restart_feedback;
 #[cfg(any(target_os = "linux", windows, test))]
 mod restart_intent;
 mod scheduler;
-pub(crate) use policy::{mode, Mode};
+pub(crate) use policy::{fallback_dns_enabled, mode, Mode};
 pub(crate) mod status;
 pub(crate) mod whats_new;
 #[cfg(windows)]
@@ -327,6 +327,15 @@ pub(crate) fn set_mode(value: Mode, cx: &mut App) {
     }
     #[cfg(target_os = "macos")]
     macos::configure_mode();
+    cx.refresh_windows();
+}
+
+pub(crate) fn set_fallback_dns_enabled(enabled: bool, cx: &mut App) {
+    if let Err(error) = policy::set_fallback_dns_enabled(enabled) {
+        status::set(status::CheckStatus::Failed(format!(
+            "Could not save fallback DNS setting: {error}"
+        )));
+    }
     cx.refresh_windows();
 }
 

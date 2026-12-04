@@ -118,33 +118,38 @@ pub(super) fn check(download: bool) -> bool {
         let mut replacing = false;
         let result = (|| -> anyhow::Result<()> {
             let metadata_deadline = deadline - (CHECK_TIMEOUT - METADATA_TIMEOUT);
+            let allow_doh = super::policy::fallback_dns_enabled();
             let current = env!("OKILUM_BUILD_VERSION").parse()?;
             let verifier = gpgv()?;
             let preference = preference()?;
-            let (target, resolution) = {
+            let (target, http, resolution) = {
                 let preference = preference.clone();
                 let verifier = verifier.clone();
                 check_before(deadline, move || {
                     // Local recovery holds the per-image transaction lock.
                     okilum_appimage::recover_interrupted()?;
                     let target = okilum_appimage::Target::detect()?;
+                    let http = okilum_appimage::UpdateHttp::for_check(allow_doh, metadata_deadline)?;
                     let resolution = channel::discover(
                         &preference,
                         current,
                         env!("OKILUM_SOURCE_COMMIT"),
                         &verifier,
+                        &http,
                         metadata_deadline,
                     )?;
-                    Ok((target, resolution))
+                    Ok((target, http, resolution))
                 })?
             };
+            status::set_fallback_dns(http.used_fallback_dns());
             let chosen = resolution.commit(&preference)?;
             *CHANNEL.lock().unwrap() = Some(chosen);
             let beta = chosen == Channel::Beta;
             let release = {
                 let verifier = verifier.clone();
+                let http = http.clone();
                 check_before(deadline, move || {
-                    okilum_appimage::check(beta, current, &verifier, metadata_deadline)
+                    okilum_appimage::check(beta, current, &verifier, &http, metadata_deadline)
                 })?
             };
             match release {
@@ -200,6 +205,7 @@ pub(super) fn check(download: bool) -> bool {
                         release,
                         beta,
                         &verifier,
+                        &http,
                         &token,
                         |percent| {
                             if !token.load(Ordering::Acquire) {
@@ -387,7 +393,9 @@ fn restart_verified(cx: &mut gpui::App) {
         Ok(())
     })();
     if let Err(error) = result {
-        super::restart_feedback::refused(format!("Could not restart to update: {error}. Save or close the affected note, then try again."));
+        super::restart_feedback::refused(format!(
+            "Could not restart to update: {error}. Save or close the affected note, then try again."
+        ));
         let reason = format!("Could not restart to update: {error}");
         status::set(if ready() {
             CheckStatus::RestartRetry(reason)
@@ -488,7 +496,7 @@ pub(crate) fn acceptance_stage(staged: okilum_appimage::Staged) {
 #[cfg(all(test, feature = "linux-sprint"))]
 mod sprint_tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[test]
     fn sprint_distribution_refuses_before_engine_or_status_work() {

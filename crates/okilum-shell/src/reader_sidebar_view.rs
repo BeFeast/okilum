@@ -285,7 +285,18 @@ pub(super) fn reader_item_menu(
     window: &mut Window,
     cx: &mut Context<gpui_component::menu::PopupMenu>,
 ) -> gpui_component::menu::PopupMenu {
-    let selection = reader.read(cx).tree.selected_paths();
+    let state = reader.read(cx);
+    if state.read_only {
+        return reader_files::menu(
+            menu,
+            state.vault_root.clone(),
+            relative,
+            state.link_scope(),
+            window,
+            cx,
+        );
+    }
+    let selection = state.tree.selected_paths();
     if selection.len() > 1 && selection.contains(&relative) {
         let mut menu = menu;
         for (label, kind) in [
@@ -1094,7 +1105,9 @@ impl Reader {
         let areas_space = if self.areas_tree().is_some() { 62. } else { 0. };
         let modes_inline = modes_visible && width >= 260. + areas_space;
         let mode = self.left_sidebar_mode();
-        let actions = if mode == reader_sidebar::LeftMode::Areas {
+        let actions = if self.read_only {
+            &SidebarAction::ALL[3..]
+        } else if mode == reader_sidebar::LeftMode::Areas {
             &SidebarAction::ALL[..0]
         } else if mode == reader_sidebar::LeftMode::Now && !self.single_file && project.is_none() {
             // New note and Today's note.
@@ -1240,7 +1253,7 @@ impl Reader {
                     }),
             );
         }
-        let in_vault = project.is_none();
+        let in_vault = project.is_none() && !self.read_only;
         #[cfg(any(unix, windows))]
         let drop_root = self.vault_root.clone();
         let header_reader = reader.clone();
@@ -1425,7 +1438,7 @@ impl Reader {
             };
         let act = Rc::new(act);
         #[cfg(any(unix, windows))]
-        let drag_root = self.vault_root.clone();
+        let drag_root = (!self.read_only).then(|| self.vault_root.clone());
         let render_row = Rc::new(move |item: SideItem, ix: usize, cx: &App| {
             let entity = entity.clone();
             let act = act.clone();
@@ -1725,8 +1738,7 @@ impl Reader {
                     row_base(group.clone())
                         .map(|d| {
                             #[cfg(any(unix, windows))]
-                            let d = {
-                                let root = drag_root.clone();
+                            let d = if let Some(root) = drag_root.clone() {
                                 let d = if selection.len() < 2
                                     && (directory || row.kind == EntryKind::Markdown)
                                 {
@@ -1749,6 +1761,8 @@ impl Reader {
                                 } else {
                                     d
                                 }
+                            } else {
+                                d
                             };
                             d
                         })

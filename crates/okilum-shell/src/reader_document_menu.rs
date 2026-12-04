@@ -338,7 +338,7 @@ impl Reader {
             );
         }
         #[cfg(any(unix, windows))]
-        if !is_file || file_editable {
+        if !self.read_only && (!is_file || file_editable) {
             // Only the action that leaves the current mode is offered (#992):
             // Reader shows Edit (pencil, #871), the editor shows Read.
             let (id, label, icon): (&'static str, &'static str, Icon) = if editing {
@@ -439,6 +439,7 @@ impl Reader {
             ),
         ));
         let width_label = (width_applies && !show_width).then(|| note_width_label(cx));
+        let read_only = self.read_only;
         let pin_reader = cx.entity().downgrade();
         let draft_file = self
             .current_draft()
@@ -485,7 +486,7 @@ impl Reader {
                 }
                 if !is_file {
                     #[cfg(any(unix, windows))]
-                    {
+                    if !read_only {
                         if editing && dirty && !show_save {
                             menu = menu.menu("Save", Box::new(SaveSource));
                         }
@@ -590,7 +591,7 @@ impl Reader {
                         );
                 }
                 #[cfg(any(unix, windows))]
-                {
+                if !read_only {
                     menu = menu.separator().item(if let Some(file) = &draft_file {
                         reader_untitled::discard::menu_item(reader.clone(), file.clone())
                     } else {

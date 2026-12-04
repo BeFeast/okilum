@@ -228,7 +228,7 @@ impl Request {
         input: &Entity<EditorState>,
         state: &EditorState,
     ) -> Option<Self> {
-        if reader.archive_state.is_archive() {
+        if reader.archive_state.is_archive() || reader.read_only {
             return None;
         }
         let source = state.source_snapshot();
@@ -332,7 +332,7 @@ impl Request {
             );
             return false;
         }
-        if reader.archive_state.is_archive() {
+        if reader.archive_state.is_archive() || reader.read_only {
             reader_toast::error(
                 "This vault is a read-only archive; reminders cannot be added.",
                 window,

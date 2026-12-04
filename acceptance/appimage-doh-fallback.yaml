@@ -1,0 +1,31 @@
+appearance: light
+build_version: 8180
+note: |
+  # Update fallback DNS
+
+  The reader is ready.
+region: [300, 90, 800, 540]
+ready_text: The reader is ready
+stall_appimage_update: dns_fallback
+rig:
+  persistent_pointer: true
+preferences:
+  settings_section: about
+state_files:
+  - path: appimage-update-channel
+    text: beta
+  - path: update-mode
+    text: ask
+steps:
+  - id: focus-reader
+    click: [620, 260]
+  - id: open-about
+    keys: [comma]
+    mods: [ctrl]
+    wait: 2
+    region: [470, 165, 580, 420]
+    text: About
+  - id: resolved-via-fallback-dns
+    wait: 12
+    region: [0, 20, 1366, 720]
+    text: via fallback DNS
