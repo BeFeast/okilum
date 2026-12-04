@@ -20,6 +20,10 @@ as a click does and holds each for 8 frames, writes JSON and quits. Frame time i
 CPU time from `Reader::render` to the end of the body's paint; presentation (software
 rasterisation under Xvfb) is not included.
 
+`layout.open` counts TextView layouts, inline layouts and inline prepaints from
+probe creation through the first document paint. The positive counts are
+checked by `scripts/verify reader-open-layout` on an Obsidianite fixture.
+
 | metric | what | budget |
 |---|---|---:|
 | `open_ms` | launch to the first painted frame of the note | 3000 |

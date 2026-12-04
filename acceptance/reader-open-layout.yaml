@@ -1,0 +1,28 @@
+# #3523: On opening a themed note, the Reader's first painted document frame
+# is visible and the opt-in probe reports the layout work through that frame.
+appearance: dark
+preferences: {theme: obsidianite}
+note: |
+  # Benchmark Reader
+
+  Benchmark **bold text** and *emphasis*.
+
+  ## Benchmark Quote
+
+  > Benchmark quotation.
+
+  ## Benchmark List
+
+  - Benchmark list item.
+  - Benchmark list item.
+
+  ## Benchmark Code
+
+  ```text
+  Benchmark example
+  ```
+region: [300, 90, 800, 600]
+ready_text: Benchmark
+steps:
+  - id: first-paint-layout
+    reader_perf_open_layout: true

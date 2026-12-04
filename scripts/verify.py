@@ -946,6 +946,10 @@ def run_app(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        reader_perf = output / 'reader-perf.json'
+        if any(step.get('reader_perf_open_layout') for step in scenario['steps']):
+            reader_perf.unlink(missing_ok=True)
+            rig.env['OKILUM_READER_PERF_PROBE'] = str(reader_perf)
         if appimage:
             # Fixture generation and compositor tools still use the rig host's
             # PATH. The app and its children get only the ALSA fixture helper.
@@ -1275,6 +1279,21 @@ def run_app(args, scenario, output, result):
                             check['t3_linked_thread_requests'] = requests
                             require(requests and all(request.get('allProjects') is True and
                                                      'projectId' not in request for request in requests), check)
+                        if step.get('reader_perf_open_layout'):
+                            require(proc.wait(timeout=90) == 0, 'Reader performance probe failed')
+                            require(reader_perf.is_file(), 'Reader performance probe wrote no report')
+                            report = json.loads(reader_perf.read_text())
+                            require(report['theme']['key'] == scenario['preferences']['theme']
+                                    and report['theme']['dark'] == (scenario['appearance'] == 'dark'),
+                                    'Reader performance probe drew a different theme or appearance')
+                            require(report['open_ms'] > 0 and report['first_frame_ms'] > 0,
+                                    'Reader performance probe did not time the first document paint')
+                            layout = report['layout'].get('open')
+                            check['reader_perf_open_layout'] = layout
+                            require(layout is not None and all(
+                                layout.get(counter, 0) > 0 for counter in (
+                                    'text_view_layouts', 'inline_layouts', 'inline_prepaints')),
+                                'Reader performance probe recorded no open layout work')
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
