@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, ffi::c_void, ptr};
+use std::{
+    cell::Cell,
+    ffi::{c_ulong, c_void},
+    ptr,
+};
 
 type EventRef = *mut c_void;
 type HotKeyRef = *mut c_void;
@@ -27,7 +31,7 @@ unsafe extern "C" {
     fn InstallEventHandler(
         target: *mut c_void,
         handler: extern "C" fn(*mut c_void, EventRef, *mut c_void) -> i32,
-        count: u32,
+        count: c_ulong,
         types: *const EventType,
         context: *mut c_void,
         installed: *mut *mut c_void,
@@ -37,8 +41,8 @@ unsafe extern "C" {
         name: u32,
         kind: u32,
         actual_type: *mut u32,
-        capacity: u32,
-        actual_size: *mut u32,
+        capacity: c_ulong,
+        actual_size: *mut c_ulong,
         data: *mut c_void,
     ) -> i32;
     fn RegisterEventHotKey(
@@ -81,7 +85,7 @@ extern "C" fn released(_: *mut c_void, event: EventRef, _: *mut c_void) -> i32 {
             u32::from_be_bytes(*b"----"),
             u32::from_be_bytes(*b"hkid"),
             ptr::null_mut(),
-            size_of::<HotKeyId>() as u32,
+            size_of::<HotKeyId>() as c_ulong,
             ptr::null_mut(),
             (&raw mut id).cast(),
         )
