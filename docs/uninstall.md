@@ -185,6 +185,13 @@ sudo pacman -Rns okilum     # the package
   - `${XDG_STATE_HOME:-~/.local/state}/okilum/`, `${XDG_CONFIG_HOME:-~/.config}/okilum/`
     (Brain profile and outboxes too), `${XDG_CACHE_HOME:-~/.cache}/okilum/`;
   - `/tmp/okilum-search-session-*` and `/tmp/okilum-sync-enrollment-<uid>`.
+- **New draft shortcut.** The state directory holds `draft-shortcut.json`.
+  For a recorded GNOME or KDE binding, uninstall uses the same desktop backend
+  as Settings to unregister it before purging that preference. KDE removes the
+  owned marker-bearing `${XDG_DATA_HOME:-~/.local/share}/kglobalaccel/com.befeast.Okilum.NewDraft.desktop`;
+  GNOME removes Okilum's custom GSettings entry. The portal session ends when
+  Okilum exits. If the desktop binding cannot be removed, uninstall reports the
+  error and keeps the preference for a retry from the desktop session.
 - **Refuses, removing nothing,** while Okilum runs. The instance lock is
   taken before the first deletion and held until uninstall returns. An active
   `sync/setup.json` (not retired) also refuses: remove that Sync connection in

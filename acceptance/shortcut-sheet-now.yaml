@@ -1,0 +1,22 @@
+# Open a note, then search the shortcut sheet for Now Feed navigation.
+note: |
+  # Cedar notebook
+
+  Cedar forest trail.
+appearance: light
+preferences:
+  note_open_mode: read
+region: [260, 85, 1070, 620]
+ready_text: Cedar forest trail
+steps:
+  - id: open-shortcut-sheet
+    keys: [slash]
+    mods: [ctrl]
+  - id: find-now-navigation
+    type: Now feed row
+    wait: 0.6
+    region: [415, 50, 540, 470]
+    text: Next Now feed row
+  - id: find-previous-row
+    region: [415, 50, 540, 470]
+    text: Previous Now feed row

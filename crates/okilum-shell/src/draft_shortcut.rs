@@ -192,12 +192,7 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         return;
     };
     let path = directory.join("draft-shortcut.json");
-    let loaded = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Preference>(&bytes).map_err(anyhow::Error::from),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
-        Err(error) => Err(error.into()),
-    };
-    let (preference, error) = match loaded {
+    let (preference, error) = match read_preference(&path) {
         Ok(preference) => (preference, None),
         Err(error) => (Preference::default(), Some(error.to_string())),
     };
@@ -237,6 +232,29 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
     let needs_setup = needs_setup || preference.backend.is_some();
     if needs_setup {
         apply(preference, false, cx);
+    }
+}
+
+fn read_preference(path: &Path) -> anyhow::Result<Preference> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_persistent_binding(state: &Path) -> anyhow::Result<()> {
+    match read_preference(&state.join("draft-shortcut.json"))?.backend {
+        Some(Kind::Gnome) => gnome::set(None),
+        Some(Kind::Kde) => tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), kde::set(None)).await?
+            }),
+        // The portal session ends when Okilum exits.
+        Some(Kind::Portal) | None => Ok(()),
     }
 }
 

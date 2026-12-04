@@ -1543,6 +1543,14 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         diagnostic_error!("{reason}\nNothing was removed.");
         return 2;
     }
+    if let Err(error) = state
+        .as_deref()
+        .map(crate::draft_shortcut::remove_persistent_binding)
+        .transpose()
+    {
+        diagnostic_error!("Could not remove the New draft shortcut: {error:#}");
+        return 2;
+    }
     let mut report = purge(&roots(), state.as_deref(), &temp, &documents);
     if let (Some(home), Some(prepared)) = (desktop_home.as_deref(), prepared) {
         apply_appimage_uninstall(home, Ok(prepared), &mut report);
@@ -4298,6 +4306,10 @@ mod tests {
     /// then update this list.
     const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
         ("crates/okilum-shell/src/linux_sprint.rs", 5),
+        // KDE's marked launcher is removed through the same backend that
+        // writes it. Linux also looks up the installed AppImage launcher.
+        ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
+        ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/main.rs", 1),
@@ -4616,8 +4628,9 @@ mod tests {
             entry
                 .matches(&launcher.to_string_lossy().to_string())
                 .count(),
-            3
+            4
         );
+        assert!(entry.contains("--new-draft"));
         let script = std::fs::read_to_string(&launcher).unwrap();
         assert!(script.contains("updated image.AppImage"));
         assert!(!script.contains("first image.AppImage"));
