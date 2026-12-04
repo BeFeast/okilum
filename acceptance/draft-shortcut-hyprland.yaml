@@ -1,0 +1,46 @@
+# Hyprland (#3473): an enabled New draft shortcut with no recorded desktop
+# backend. On Hyprland, Okilum writes its own binding file beside the user's
+# hyprland.lua and one marked include line, so the key also starts a closed
+# Okilum; the binding runs `okilum --new-draft`, exercised in the last step.
+# The rig has no Hyprland IPC socket, so this checks the files only; the
+# reload and the real key press are checked on a Hyprland desktop.
+appearance: light
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [0, 0, 1366, 768]
+wait_for_vault: 15
+env:
+  XDG_CURRENT_DESKTOP: Hyprland
+state_files:
+  - path: draft-shortcut.json
+    text: '{"enabled":true,"combination":"Ctrl+Alt+N"}'
+config_files:
+  - path: hypr/hyprland.lua
+    source: |
+      -- user config
+      require("hypr.bindings")
+steps:
+  - id: startup-writes-hyprland-binding
+    wait: 2
+    text: Golden pears are ready for harvest
+    config_text:
+      hypr/okilum-new-draft.lua: |
+        -- X-Okilum-Managed-Draft-Shortcut
+        -- Okilum writes and removes this file. Change the shortcut in Okilum Settings.
+        hl.bind("CTRL + ALT + N", hl.dsp.exec_cmd("{binary} --new-draft"), { description = "Okilum: New draft" })
+      hypr/hyprland.lua: |
+        -- user config
+        require("hypr.bindings")
+        -- >>> Okilum: New draft shortcut (managed by Okilum; turn it off in Okilum Settings) >>>
+        pcall(dofile, "{config}/hypr/okilum-new-draft.lua")
+        -- <<< Okilum: New draft shortcut <<<
+  - id: binding-command-opens-draft
+    open_args: [--new-draft]
+    wait: 3
+    region: [680, 45, 685, 60]
+    text: Untitled
+    state_files:
+      'untitled/*/Untitled.md': 1
