@@ -803,6 +803,68 @@ def run(args, scenario, output, result):
         run_app(args, scenario, output, result)
 
 
+def start_fake_kibana(server, spec, vault, state, log):
+    """Debug `fake_kibana` on a free loopback port plus the vault's saved source.
+
+    Writes only what the app itself would have written before: the vault's
+    link identity and one saved source in the isolated state directory. Returns
+    the process, the endpoint and an `okilum://logs` link for that source.
+    """
+    import uuid
+    require(set(spec) <= {'scenario', 'source'}, f'Unknown kibana keys: {spec}')
+    source_spec = spec.get('source', {})
+    require(set(source_spec) <= {'name', 'pattern', 'time_field', 'columns', 'from', 'to', 'sort'},
+            f'Unknown kibana source keys: {source_spec}')
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([server, f'127.0.0.1:{port}', spec.get('scenario', 'sync')],
+                            stdout=log, stderr=log)
+    deadline = time.monotonic() + 15
+    while True:
+        require(proc.poll() is None, f'fake_kibana exited: {proc.returncode}')
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=1).close()
+            break
+        except OSError:
+            require(time.monotonic() < deadline, 'fake_kibana did not listen within 15s')
+            time.sleep(.1)
+    endpoint = f'http://127.0.0.1:{port}'
+    identity = vault / '.okilum/link-identity.json'
+    if identity.exists():
+        vault_id = json.loads(identity.read_text())['id']
+    else:
+        vault_id = str(uuid.uuid4())
+        identity.parent.mkdir(exist_ok=True)
+        identity.write_text(json.dumps({'version': 1, 'id': vault_id}))
+    pattern = source_spec.get('pattern', 'remote-*:events')
+    time_field = source_spec.get('time_field', '@timestamp')
+    discover = {
+        'data_view': pattern,
+        'query': {'language': 'kuery', 'query': ''},
+        'filters': [],
+        'columns': source_spec.get('columns', []),
+        'sort': [{'field': time_field, 'order': source_spec.get('sort', 'desc')}],
+        'time': {'from': source_spec.get('from', '2026-11-01T00:00:00Z'),
+                 'to': source_spec.get('to', '2026-11-05T00:00:00Z')},
+        'refresh_paused': True,
+    }
+    source = {
+        'id': str(uuid.uuid4()), 'name': source_spec.get('name', 'Synthetic Kibana'),
+        'endpoint': endpoint, 'discover': discover, 'index_pattern': pattern,
+        'time_field': time_field, 'scope_fields': [],
+    }
+    # remote_log::vault_scope: SHA-256 of the canonical vault path.
+    scope = hashlib.sha256(os.fsencode(vault.resolve())).hexdigest()
+    sources = state / 'remote-log-sources'
+    sources.mkdir(parents=True, exist_ok=True)
+    (sources / f'{scope}.json').write_text(json.dumps([source], indent=2))
+    payload = json.dumps({'version': 1, 'vault_id': vault_id, 'source_id': source['id'],
+                          'state': discover}, separators=(',', ':'))
+    link = 'okilum://logs?v=1&payload=' + base64.urlsafe_b64encode(payload.encode()).decode().rstrip('=')
+    return proc, endpoint, link
+
+
 def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
@@ -844,6 +906,9 @@ def run_app(args, scenario, output, result):
                 finally:
                     source.write_bytes(original)
             args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+            if 'kibana' in scenario:
+                command('cargo', 'build', '-p', 'okilum-core', '--example', 'fake_kibana',
+                        cwd=ROOT, env=build_env)
         pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
         if pdfium_setup.is_file() and (
             app == 'okilum-pdf'
@@ -983,6 +1048,15 @@ def run_app(args, scenario, output, result):
         try:
             for spec in scenario.get('data_files', ()):
                 create_vault_text(data, spec)
+            kibana_link = None
+            if 'kibana' in scenario:
+                # The debug example beside the app binary (`--binary` runs need it there too).
+                server = Path(binary).parent / 'examples/fake_kibana'
+                require(server.is_file(), f'fake_kibana not built: {server}')
+                kibana_proc, result['kibana_endpoint'], kibana_link = start_fake_kibana(
+                    str(server), scenario['kibana'], vault, state,
+                    (output / 'fake-kibana.log').open('w'))
+                side_procs.append(kibana_proc)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1101,6 +1175,9 @@ def run_app(args, scenario, output, result):
                         else:
                             if 'open_url' in step:
                                 url = step['open_url'].replace('{outside_file}', quote(str(outside_file)))
+                                if '{kibana_logs_url}' in url:
+                                    require(kibana_link is not None, '{kibana_logs_url} needs a kibana fixture')
+                                    url = url.replace('{kibana_logs_url}', kibana_link)
                                 require(url.startswith('okilum://'), 'open_url must be an okilum:// URL')
                                 command(binary, url, env=rig.env, stdout=log, stderr=log, timeout=15)
                             if 'open_args' in step:

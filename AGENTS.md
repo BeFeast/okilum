@@ -140,6 +140,16 @@ Fixture vaults and file ages:
   (`chmod a-w`: files 0444, folders 0555) and records `vault_read_only` in `result.json`
   (`acceptance/vault-rename-read-only.yaml`).
 
+Kibana sources (#3538):
+
+- `kibana: {scenario, source: {name, pattern, time_field, columns, from, to, sort}}` builds the
+  debug `fake_kibana` example beside the app, starts it on a free loopback port with that
+  scenario (`sync`, `async`, `partial`, … as in `docs/kibana-internal-search.md`), and writes
+  the vault's link identity plus one saved source into the isolated state. `open_url:
+  '{kibana_logs_url}'` opens that source's `okilum://logs` link (fixed absolute range). The rig
+  has no Secret Service, so a key goes through "Use this key for this session only"
+  (`acceptance/kibana-history.yaml`); no OS keychain is written.
+
 Word geometry:
 
 - `layout:` on a step is a list of `{a, b, axis, min, max, more_than, less_than}` rules
