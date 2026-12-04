@@ -81,6 +81,9 @@ pub struct State {
     /// The contextual Agents offer was answered for this vault folder.
     #[serde(default)]
     pub agents_offer_answered: bool,
+    /// The contextual Sync offer was answered for this vault folder.
+    #[serde(default)]
+    pub sync_offer_answered: bool,
     #[serde(default)]
     pub now_collapsed: BTreeSet<String>,
     #[serde(default)]
@@ -247,7 +250,9 @@ impl State {
         let temporary = parent.join(format!(".sidebar-{}.json", uuid::Uuid::new_v4()));
         // A stale sidebar snapshot from another window cannot undo an opt-out.
         let mut next = self.clone();
-        next.agents_offer_answered |= Self::load(path).agents_offer_answered;
+        let previous = Self::load(path);
+        next.agents_offer_answered |= previous.agents_offer_answered;
+        next.sync_offer_answered |= previous.sync_offer_answered;
         std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
         std::fs::rename(&temporary, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
@@ -434,18 +439,21 @@ mod tests {
     }
 
     #[test]
-    fn agents_offer_decline_survives_a_stale_window_save_and_is_folder_scoped() {
+    fn offer_dismissals_survive_a_stale_window_save_and_are_folder_scoped() {
         let directory = tempfile::tempdir().unwrap();
         let path = State::path(directory.path(), Path::new("/checkout"));
         let stale = State::default();
         let mut declined = stale.clone();
         declined.agents_offer_answered = true;
+        declined.sync_offer_answered = true;
         declined.save(&path).unwrap();
         stale.save(&path).unwrap();
-        assert!(State::load(&path).agents_offer_answered);
-        assert!(
-            !State::load(&State::path(directory.path(), Path::new("/notes"))).agents_offer_answered
-        );
+        let saved = State::load(&path);
+        assert!(saved.agents_offer_answered);
+        assert!(saved.sync_offer_answered);
+        let other = State::load(&State::path(directory.path(), Path::new("/notes")));
+        assert!(!other.agents_offer_answered);
+        assert!(!other.sync_offer_answered);
     }
 
     #[test]

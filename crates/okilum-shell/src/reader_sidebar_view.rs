@@ -1377,7 +1377,10 @@ impl Reader {
                         px(0.)
                     })
                     .children(self.render_open_drafts(cx))
-                    .child(div().flex_1().min_h_0().w_full().child(content)),
+                    .child(div().flex_1().min_h_0().w_full().child(content))
+                    .when_some(self.render_sync_offer(cx), |sidebar, offer| {
+                        sidebar.child(offer)
+                    }),
             )
             .when(self.show_agents_offer(cx), |view| {
                 view.child(
@@ -1390,6 +1393,67 @@ impl Reader {
                 )
             })
             .into_any_element()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn render_sync_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.single_file
+            || self.sidebar.sync_offer_answered
+            || reader_features::enabled(reader_features::Feature::Sync, cx)
+            || !self
+                .loading
+                .as_ref()
+                .is_some_and(|load| !load.active && load.limited_external_refresh)
+        {
+            return None;
+        }
+        Some(
+            v_flex()
+                .id("network-sync-offer")
+                .flex_none()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .px_2()
+                .py_1()
+                .gap_1()
+                .text_xs()
+                .child("Keep a local copy?")
+                .child("Sync can keep a copy on this computer.")
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .child(
+                            Button::new("network-sync-setup")
+                                .small()
+                                .ghost()
+                                .label("Set up Sync")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_sync_offer(cx);
+                                    reader_settings::show_sync(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("network-sync-dismiss")
+                                .small()
+                                .ghost()
+                                .label("Not now")
+                                .on_click(cx.listener(|this, _, _, cx| this.answer_sync_offer(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    fn render_sync_offer(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn answer_sync_offer(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.sync_offer_answered = true;
+        self.save_sidebar(cx);
+        cx.notify();
     }
 
     /// docs/design/reader.md §Sidebar: the real folder hierarchy only
