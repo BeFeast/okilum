@@ -140,6 +140,25 @@ Fixture vaults and file ages:
   (`chmod a-w`: files 0444, folders 0555) and records `vault_read_only` in `result.json`
   (`acceptance/vault-rename-read-only.yaml`).
 
+Kibana sources (#3538):
+
+- `kibana: {scenario, source: {name, pattern, time_field, columns, from, to, sort}}` builds the
+  debug `fake_kibana` example beside the app, starts it on a free loopback port with that
+  scenario (`sync`, `async`, `partial`, … as in `docs/kibana-internal-search.md`), and writes
+  the vault's link identity plus one saved source into the isolated state. `open_url:
+  '{kibana_logs_url}'` opens that source's `okilum://logs` link (fixed absolute range). The rig
+  has no Secret Service, so a key goes through "Use this key for this session only"
+  (`acceptance/kibana-history.yaml`); no OS keychain is written.
+- `type:` expands `{kibana_endpoint}` (the fake server's loopback URL), so a step can paste a
+  recorded Discover URL into Advanced → Import Discover; debug builds accept plain HTTP only on
+  loopback there, as for saved sources. `type_delay_ms: N` spaces the keys of a long string
+  (a debug build drops off Wayland when ~1 KiB arrives at full speed).
+- Kibana scenarios set `OKILUM_VERIFY_SAVE_PATH` (debug builds only; release builds compile the
+  hook out and always show the save dialog), so `Export loaded JSONL` writes
+  `<evidence>/kibana-export.jsonl`. A step's `kibana_export: {rows, source_keys, source_equals,
+  source_below, sorted: {field, order}}` waits for that file and checks one line per loaded row,
+  each with `_index`, `_id` and `_source`, no duplicates (`acceptance/kibana-discover-import.yaml`).
+
 Word geometry:
 
 - `layout:` on a step is a list of `{a, b, axis, min, max, more_than, less_than}` rules

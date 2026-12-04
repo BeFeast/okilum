@@ -451,7 +451,7 @@ fn fake_rejects_nested_body_and_missing_headers_with_positive_control() {
         .request(Method::POST, "/internal/search/es", &[], Some(&bad), false)
         .is_err());
     let mut unsupported = good.clone();
-    unsupported["params"]["query"] = json!({"kql":{"query":"service:checkout"}});
+    unsupported["params"]["query"] = json!({"kql":{"query":"service:("}});
     assert!(client
         .request(
             Method::POST,

@@ -2033,7 +2033,7 @@ impl Settings {
                     .child(Button::new("settings-kibana-sources").debug_selector(|| "settings-kibana-sources".into()).label("Kibana sources…").disabled(self.vault(cx).is_none()).on_click(cx.listener(|this,_,_,cx| {
                         if let Some(reader)=this.vault(cx) {
                             let root=reader.read(cx).vault_root.clone();
-                            reader_log::remote::show(root,cx);
+                            reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
                         }
                     }))))
                     .child(div().text_sm().child("Import Discover URLs for the current vault. API keys stay in OS credential storage; loaded events stay in memory."))

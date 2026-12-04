@@ -1,0 +1,143 @@
+# State: an open synthetic vault with one saved Kibana source served by the
+#   debug fake_kibana example in investigation mode (603 synthetic events,
+#   one per hour slot on 2026-11-01..03, Checkout on even ids, duration = id);
+#   history is loaded with a session-only key (no OS Secret Service in the rig).
+# Action: in Advanced, paste a recorded Discover URL with a pinned filter
+#   (service: Checkout), a disabled filter (service: Worker), a negated range
+#   (NOT duration >= 500), two columns, descending sort and an absolute range,
+#   Import (the source opens in its own window), enter its session key and
+#   Refresh; then paste the same URL with a Lucene query; then Export loaded
+#   JSONL.
+# Visible: the imported filters with their states, columns, sort and range;
+#   251 matching rows (the disabled filter is ignored, the negated one
+#   excludes), newest first; the Lucene URL is rejected as unsupported while
+#   the applied query and rows stay; the export holds exactly the loaded rows
+#   with their index, id and all source fields (#3540, #1441).
+# Debug builds save the export to OKILUM_VERIFY_SAVE_PATH instead of opening
+# the save dialog; scripts/verify sets it for kibana scenarios.
+note: |
+  # Kibana Discover Import Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+kibana:
+  scenario: investigation
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: link-opens-kibana-window
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: key-typed
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    text: History loaded
+    wait: 8
+  - id: advanced-open
+    click_word: Advanced
+    text: Import Discover
+    wait: 1
+  - id: discover-url-typed
+    # The Discover URL field under Advanced.
+    click: [600, 250]
+    type: "{kibana_endpoint}/app/discover#/?_a=(columns:!(service,flow),filters:!((meta:(disabled:!t,negate:!f,key:service),query:(match_phrase:(service:Worker))),(meta:(disabled:!f,negate:!t,key:duration),range:(duration:(gte:500)))),index:'remote-*:events',query:(language:kuery,query:''),sort:!(!('@timestamp',desc)))&_g=(filters:!(('$state':(store:globalState),meta:(disabled:!f,negate:!f,key:service),query:(match_phrase:(service:Checkout)))),refreshInterval:(pause:!t,value:0),time:(from:'2026-11-01T00:00:00Z',to:'2026-11-04T00:00:00Z'))"
+    type_delay_ms: 15
+    # The debug build lays out the growing single-line field per key.
+    wait: 15
+  - id: imported-source-window
+    # Import Discover: the imported source opens in its own window (#3542).
+    click: [1259, 250]
+    text: No history loaded
+    wait: 2
+  - id: discover-imported
+    # Advanced in the new window shows what the URL carried.
+    click: [836, 198]
+    text_order:
+      - 'Filters: pinned service: Checkout'
+      - 'disabled service: Worker'
+      - 'NOT duration >= 500'
+      - 'Columns: service, flow'
+      - 'Sort: @timestamp desc'
+    wait: 1
+  - id: imported-range-visible
+    # The From / To fields of Advanced.
+    region: [0, 374, 1166, 26]
+    text_order: ['2026-11-01T00:00:00Z', '2026-11-04T00:00:00Z']
+    wait: .4
+  - id: imported-key-typed
+    # The new source asks for its own key.
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: imported-key-store-unavailable
+    # Refresh applies the imported query.
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: imported-query-applied
+    click_word: Use
+    text: Loaded 200 of 250
+    wait: 8
+  - id: newest-first-loaded
+    # 250 match; descending sort loads the newest 200 (hours 14:00 on
+    # 2026-11-01 to 22:00 on 2026-11-03); ascending would start at 00:00.
+    # The histogram's first-loaded label.
+    region: [0, 688, 400, 20]
+    text: 2026-11-01 14:00:00.000 UTC
+    wait: .4
+  - id: imported-rows-visible
+    # Advanced closes; the pointer then covers its label.
+    click: [836, 198]
+    # Newest first: 22:00 on 2026-11-03, event 430 (502 and 574 are negated).
+    text_order: [service, flow, '22:00:00', Checkout, 'event 430']
+    text_absent: event 574
+    wait: 1
+  - id: advanced-reopened
+    click: [836, 198]
+    text: Import Discover
+    wait: 1
+  - id: lucene-url-typed
+    click_word: HTTPS
+    type: "{kibana_endpoint}/app/discover#/?_a=(columns:!(service,flow),filters:!((meta:(disabled:!t,negate:!f,key:service),query:(match_phrase:(service:Worker))),(meta:(disabled:!f,negate:!t,key:duration),range:(duration:(gte:500)))),index:'remote-*:events',query:(language:lucene,query:'service:Checkout'),sort:!(!('@timestamp',desc)))&_g=(filters:!(('$state':(store:globalState),meta:(disabled:!f,negate:!f,key:service),query:(match_phrase:(service:Checkout)))),refreshInterval:(pause:!t,value:0),time:(from:'2026-11-01T00:00:00Z',to:'2026-11-04T00:00:00Z'))"
+    type_delay_ms: 15
+    wait: 15
+  - id: lucene-rejected
+    # Import Discover.
+    click: [1259, 250]
+    text: Unsupported query language lucene
+    wait: 1
+  - id: applied-query-and-rows-kept
+    text_order:
+      - 'Filters: pinned service: Checkout'
+      - 'NOT duration >= 500'
+      - 'Loaded 200 of 250'
+    wait: .4
+  - id: loaded-rows-exported
+    click_word: Export
+    click_region: [0, 380, 600, 60]
+    # The Lucene error stays above the status line; the runner reads the
+    # file written to OKILUM_VERIFY_SAVE_PATH instead.
+    wait: 3
+    kibana_export:
+      rows: 200
+      source_keys: ['@timestamp', service, level, category, details, active, text_only,
+                    labels, context, pod.info, flow, duration]
+      source_equals: {service: Checkout}
+      source_below: {duration: 500}
+      sorted: {field: '@timestamp', order: desc}

@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -21,6 +22,7 @@ import tempfile
 import time
 import unicodedata
 from urllib.parse import quote
+from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -425,6 +427,16 @@ def write_fixtures(vault, specs):
         if kind == 'text':
             target.write_text(expand_now(spec['text']), encoding='utf-8')
             continue
+        if kind == 'download':
+            size = spec['bytes']
+            require(0 < size <= 10 * 1024 * 1024, f'Invalid download size: {size}')
+            require(spec['url'].startswith('https://'), 'Fixture downloads require HTTPS')
+            with urlopen(spec['url'], timeout=15) as response:
+                data = response.read(size + 1)
+            require(len(data) == size and hashlib.sha256(data).hexdigest() == spec['sha256'],
+                    f'Fixture size or SHA-256 mismatch: {path}')
+            target.write_bytes(data)
+            continue
         if kind == 'png':
             command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
             continue
@@ -611,6 +623,45 @@ def check_file_text(root, expected):
     return sorted(checked)
 
 
+def check_kibana_export(path, rule):
+    """The `Export loaded JSONL` file (#3540): one line per loaded row, each a
+    complete Elasticsearch hit identity plus its `_source`, nothing more."""
+    require(set(rule) <= {'rows', 'source_keys', 'source_equals', 'source_below', 'sorted', 'wait'},
+            f'Unknown kibana_export keys: {rule}')
+    deadline = time.monotonic() + float(rule.get('wait', 10))
+    while not path.is_file():
+        require(time.monotonic() < deadline, f'No export written to {path}')
+        time.sleep(.2)
+    raw = path.read_bytes()
+    require(raw.endswith(b'\n'), 'Export does not end with a newline')
+    lines = raw.decode('utf-8').split('\n')[:-1]
+    rows = [json.loads(line) for line in lines]
+    check = {'path': str(path), 'rows': len(rows), 'bytes': len(raw)}
+    require(len(rows) == rule['rows'], {**check, 'expected_rows': rule['rows']})
+    identities = set()
+    for number, row in enumerate(rows, 1):
+        where = {**check, 'line': number}
+        require(isinstance(row.get('_index'), str) and row['_index'], {**where, 'missing': '_index'})
+        require(isinstance(row.get('_id'), str) and row['_id'], {**where, 'missing': '_id'})
+        require(isinstance(row.get('_source'), dict), {**where, 'missing': '_source'})
+        identities.add((row['_index'], row['_id']))
+        source = row['_source']
+        missing = [key for key in rule.get('source_keys', ()) if key not in source]
+        require(not missing, {**where, 'missing_source_keys': missing})
+        for key, expected in rule.get('source_equals', {}).items():
+            require(source.get(key) == expected, {**where, key: source.get(key)})
+        for key, limit in rule.get('source_below', {}).items():
+            require(key not in source or source[key] < limit, {**where, key: source.get(key)})
+    require(len(identities) == len(rows), {**check, 'duplicate_rows': len(rows) - len(identities)})
+    if 'sorted' in rule:
+        field, order = rule['sorted']['field'], rule['sorted']['order']
+        values = [row['_source'][field] for row in rows]
+        require(values == sorted(values, reverse=order == 'desc'),
+                {**check, 'not_sorted': field, 'order': order})
+        check['first'], check['last'] = values[0], values[-1]
+    return check
+
+
 def remove_vault_file(vault, relative):
     target = vault / relative
     require(target.resolve().is_relative_to(vault), f'Path must stay inside the vault: {relative}')
@@ -792,6 +843,87 @@ def run(args, scenario, output, result):
         run_app(args, scenario, output, result)
 
 
+def start_fake_kibana(server, spec, vault, state, log):
+    """Debug `fake_kibana` on a free loopback port plus the vault's saved sources.
+
+    Writes only what the app itself would have written before: the vault's
+    link identity and saved sources in the isolated state directory. Returns
+    the process, the endpoint and an `okilum://logs` link for the first source.
+    """
+    import uuid
+    require(set(spec) <= {'scenario', 'source', 'sources', 'outage_after', 'outage_for'},
+            f'Unknown kibana keys: {spec}')
+    mode = spec.get('scenario', 'sync')
+    outage_keys = {'outage_after', 'outage_for'}
+    require(set(spec) & outage_keys == (outage_keys if mode == 'live' else set()),
+            'kibana live requires outage_after and outage_for; other modes omit both')
+    outage_args = []
+    if mode == 'live':
+        for key in ('outage_after', 'outage_for'):
+            seconds = spec[key]
+            require(type(seconds) is int and 0 < seconds < 2**32,
+                    f'kibana {key} must be positive integer seconds')
+            outage_args.extend(('--' + key.replace('_', '-'), str(seconds)))
+    require(not {'source', 'sources'} <= set(spec), 'Use kibana source or sources')
+    source_specs = spec.get('sources', [spec.get('source', {})])
+    require(isinstance(source_specs, list) and source_specs, 'kibana sources must be a nonempty list')
+    for source_spec in source_specs:
+        require(isinstance(source_spec, dict) and
+                set(source_spec) <= {'name', 'pattern', 'time_field', 'columns', 'from', 'to', 'sort'},
+                f'Unknown kibana source keys: {source_spec}')
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    proc = subprocess.Popen([server, f'127.0.0.1:{port}', mode, *outage_args],
+                            stdout=log, stderr=log)
+    deadline = time.monotonic() + 15
+    while True:
+        require(proc.poll() is None, f'fake_kibana exited: {proc.returncode}')
+        try:
+            socket.create_connection(('127.0.0.1', port), timeout=1).close()
+            break
+        except OSError:
+            require(time.monotonic() < deadline, 'fake_kibana did not listen within 15s')
+            time.sleep(.1)
+    endpoint = f'http://127.0.0.1:{port}'
+    identity = vault / '.okilum/link-identity.json'
+    if identity.exists():
+        vault_id = json.loads(identity.read_text())['id']
+    else:
+        vault_id = str(uuid.uuid4())
+        identity.parent.mkdir(exist_ok=True)
+        identity.write_text(json.dumps({'version': 1, 'id': vault_id}))
+    saved_sources = []
+    for source_spec in source_specs:
+        pattern = source_spec.get('pattern', 'remote-*:events')
+        time_field = source_spec.get('time_field', '@timestamp')
+        discover = {
+            'data_view': pattern,
+            'query': {'language': 'kuery', 'query': ''},
+            'filters': [],
+            'columns': source_spec.get('columns', []),
+            'sort': [{'field': time_field, 'order': source_spec.get('sort', 'desc')}],
+            'time': {'from': source_spec.get('from', '2026-11-01T00:00:00Z'),
+                     'to': source_spec.get('to', '2026-11-05T00:00:00Z')},
+            'refresh_paused': True,
+        }
+        saved_sources.append({
+            'id': str(uuid.uuid4()), 'name': source_spec.get('name', 'Synthetic Kibana'),
+            'endpoint': endpoint, 'discover': discover, 'index_pattern': pattern,
+            'time_field': time_field, 'scope_fields': [],
+        })
+    # remote_log::vault_scope: SHA-256 of the canonical vault path.
+    scope = hashlib.sha256(os.fsencode(vault.resolve())).hexdigest()
+    sources = state / 'remote-log-sources'
+    sources.mkdir(parents=True, exist_ok=True)
+    (sources / f'{scope}.json').write_text(json.dumps(saved_sources, indent=2))
+    first = saved_sources[0]
+    payload = json.dumps({'version': 1, 'vault_id': vault_id, 'source_id': first['id'],
+                          'state': first['discover']}, separators=(',', ':'))
+    link = 'okilum://logs?v=1&payload=' + base64.urlsafe_b64encode(payload.encode()).decode().rstrip('=')
+    return proc, endpoint, link
+
+
 def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
@@ -833,6 +965,9 @@ def run_app(args, scenario, output, result):
                 finally:
                     source.write_bytes(original)
             args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum')
+            if 'kibana' in scenario:
+                command('cargo', 'build', '-p', 'okilum-core', '--example', 'fake_kibana',
+                        cwd=ROOT, env=build_env)
         pdfium_setup = ROOT / 'scripts/pdfium-setup.py'
         if pdfium_setup.is_file() and (
             app == 'okilum-pdf'
@@ -952,6 +1087,12 @@ def run_app(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if scenario.get('network_vault'):
+            rig.env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
+        reader_perf = output / 'reader-perf.json'
+        if any(step.get('reader_perf_open_layout') for step in scenario['steps']):
+            reader_perf.unlink(missing_ok=True)
+            rig.env['OKILUM_READER_PERF_PROBE'] = str(reader_perf)
         if appimage:
             # Fixture generation and compositor tools still use the rig host's
             # PATH. The app and its children get only the ALSA fixture helper.
@@ -974,6 +1115,19 @@ def run_app(args, scenario, output, result):
         try:
             for spec in scenario.get('data_files', ()):
                 create_vault_text(data, spec)
+            kibana_link = None
+            if 'kibana' in scenario:
+                # The debug example beside the app binary (`--binary` runs need it there too).
+                server = Path(binary).parent / 'examples/fake_kibana'
+                require(server.is_file(), f'fake_kibana not built: {server}')
+                kibana_proc, result['kibana_endpoint'], kibana_link = start_fake_kibana(
+                    str(server), scenario['kibana'], vault, state,
+                    (output / 'fake-kibana.log').open('w'))
+                side_procs.append(kibana_proc)
+                # Debug builds save `Export loaded JSONL` here instead of
+                # asking through a file portal the rig does not have.
+                kibana_export = output / 'kibana-export.jsonl'
+                rig.env['OKILUM_VERIFY_SAVE_PATH'] = str(kibana_export)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1092,6 +1246,9 @@ def run_app(args, scenario, output, result):
                         else:
                             if 'open_url' in step:
                                 url = step['open_url'].replace('{outside_file}', quote(str(outside_file)))
+                                if '{kibana_logs_url}' in url:
+                                    require(kibana_link is not None, '{kibana_logs_url} needs a kibana fixture')
+                                    url = url.replace('{kibana_logs_url}', kibana_link)
                                 require(url.startswith('okilum://'), 'open_url must be an okilum:// URL')
                                 command(binary, url, env=rig.env, stdout=log, stderr=log, timeout=15)
                             if 'open_args' in step:
@@ -1145,10 +1302,22 @@ def run_app(args, scenario, output, result):
                                 time.sleep(.5)
                                 command('swaymsg', 'workspace', 'number', '1', env=rig.env,
                                         capture_output=True, timeout=10)
+                            if 'mark_window' in step:
+                                mark = step['mark_window']
+                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+                                command('swaymsg', f'mark --add {mark}', env=rig.env,
+                                        capture_output=True, timeout=10)
+                            if 'focus_window' in step:
+                                mark = step['focus_window']
+                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+                                command('swaymsg', f'[con_mark="^{mark}$"] focus', env=rig.env,
+                                        capture_output=True, timeout=10)
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'drag' in step:
+                                rig.drag(*step['drag'])
                             if 'click_word' in step:
                                 rig.shot(shot)
                                 found = words(shot, step.get('click_region', step.get('region', scenario['region'])))
@@ -1165,12 +1334,28 @@ def run_app(args, scenario, output, result):
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
                             if 'type' in step:
+                                typed = step['type']
+                                if '{kibana_endpoint}' in typed:
+                                    require('kibana_endpoint' in result, '{kibana_endpoint} needs a kibana fixture')
+                                    typed = typed.replace('{kibana_endpoint}', result['kibana_endpoint'])
                                 # wtype interprets a standalone hyphen as stdin.
                                 # Feed the whole literal query through a closed pipe.
-                                command('wtype', '-', input=step['type'], text=True,
-                                        env=rig.env, timeout=10)
+                                # A long paste-like string at full speed overflows
+                                # the app's Wayland queue in debug builds; space keys.
+                                delay = int(step.get('type_delay_ms', 0))
+                                command('wtype', *(['-d', str(delay)] if delay else []), '-',
+                                        input=typed, text=True, env=rig.env,
+                                        timeout=10 + len(typed) * delay / 1000)
                             if 'keys_after_type' in step:
                                 rig.keys(*step['keys_after_type'])
+                            if 'network_online' in step:
+                                require(scenario.get('network_vault'),
+                                        'network_online needs a network_vault fixture')
+                                offline = vault.with_name('offline-vault')
+                                if step['network_online']:
+                                    offline.rename(vault)
+                                else:
+                                    vault.rename(offline)
                             if 'vault_replace' in step:
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
@@ -1279,6 +1464,21 @@ def run_app(args, scenario, output, result):
                             check['t3_linked_thread_requests'] = requests
                             require(requests and all(request.get('allProjects') is True and
                                                      'projectId' not in request for request in requests), check)
+                        if step.get('reader_perf_open_layout'):
+                            require(proc.wait(timeout=90) == 0, 'Reader performance probe failed')
+                            require(reader_perf.is_file(), 'Reader performance probe wrote no report')
+                            report = json.loads(reader_perf.read_text())
+                            require(report['theme']['key'] == scenario['preferences']['theme']
+                                    and report['theme']['dark'] == (scenario['appearance'] == 'dark'),
+                                    'Reader performance probe drew a different theme or appearance')
+                            require(report['open_ms'] > 0 and report['first_frame_ms'] > 0,
+                                    'Reader performance probe did not time the first document paint')
+                            layout = report['layout'].get('open')
+                            check['reader_perf_open_layout'] = layout
+                            require(layout is not None and all(
+                                layout.get(counter, 0) > 0 for counter in (
+                                    'text_view_layouts', 'inline_layouts', 'inline_prepaints')),
+                                'Reader performance probe recorded no open layout work')
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
@@ -1305,6 +1505,9 @@ def run_app(args, scenario, output, result):
                                 check['vault_file_bytes'][str(matches[0].relative_to(vault))] = digest
                                 require(digest == snapshot_digests[original],
                                         {**check, 'expected_sha256': snapshot_digests[original]})
+                        if 'kibana_export' in step:
+                            require('kibana' in scenario, 'kibana_export needs a kibana fixture')
+                            check['kibana_export'] = check_kibana_export(kibana_export, step['kibana_export'])
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
                         if 'data_text' in step:
