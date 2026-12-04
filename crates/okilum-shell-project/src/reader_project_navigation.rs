@@ -374,6 +374,10 @@ pub trait Host: Sized + 'static {
     fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn open_t3_settings(&mut self, cx: &mut Context<Self>);
     fn set_link_notice(&mut self, notice: String);
+    /// Opens an `okilum://` link (a vault note or file) as an external link would.
+    fn open_okilum_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>);
+    /// The window this host renders in.
+    fn window_handle(&self) -> gpui::AnyWindowHandle;
 }
 
 pub fn show_app_section<H: Host>(

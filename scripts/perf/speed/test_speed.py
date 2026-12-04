@@ -10,6 +10,7 @@ sys.path.insert(0, str(HERE))
 import collect  # noqa: E402
 import judge  # noqa: E402
 import notes  # noqa: E402
+import typing_phases  # noqa: E402
 
 
 def measured(median):
@@ -147,6 +148,23 @@ class Notes(unittest.TestCase):
         files = notes.checked()
         self.assertEqual(len(files[notes.LARGE]), 10 * 1024 * 1024)
         self.assertEqual(files[notes.SMALL], collect.probe.fixtures.notes()[notes.SMALL])
+
+
+class TypingPhases(unittest.TestCase):
+    EDIT = {"key_received_ns": 3_000_000, "mutation_ns": 5_000_000, "frame_start_ns": 13_000_000,
+            "presented_ns": 33_000_000, "monotonic_ns": 45_000_000}
+
+    def test_phases_sum_to_the_metric(self):
+        row = typing_phases.phases(self.EDIT, 1_000_000)
+        self.assertEqual([row[k] for k in ("inject", "apply", "tick", "frame", "pacing")],
+                         [2.0, 2.0, 8.0, 20.0, 12.0])
+        self.assertEqual(row["total"], 44.0)
+
+    def test_unseparated_present_counts_as_frame_and_disorder_is_no_evidence(self):
+        row = typing_phases.phases(dict(self.EDIT, presented_ns=0), 1_000_000)
+        self.assertEqual((row["frame"], row["pacing"]), (32.0, 0.0))
+        with self.assertRaises(typing_phases.probe.NoEvidence):
+            typing_phases.phases(dict(self.EDIT, frame_start_ns=4_000_000), 1_000_000)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,11 @@
 //! Debug-only synthetic server. Build and run on a development/build host.
 #[cfg(debug_assertions)]
+use okilum_core::remote_log::fake::{record, FakeKibana, Scenario};
+#[cfg(debug_assertions)]
+use std::{thread, time::Duration};
+
+#[cfg(debug_assertions)]
 fn main() -> anyhow::Result<()> {
-    use okilum_core::remote_log::fake::{record, FakeKibana, Scenario};
     let mut args = std::env::args().skip(1);
     let address = args.next().unwrap_or_else(|| "127.0.0.1:5609".into());
     anyhow::ensure!(
@@ -10,7 +14,7 @@ fn main() -> anyhow::Result<()> {
     );
     let mode = args.next().unwrap_or_else(|| "sync".into());
     let scenario = match mode.as_str() {
-        "sync" | "investigation" => Scenario::default(),
+        "sync" | "investigation" | "live" => Scenario::default(),
         "catalog-403" => Scenario { catalog_status: Some(403), ..Default::default() },
         "catalog-404" => Scenario { catalog_status: Some(404), ..Default::default() },
         "catalog-empty" => Scenario { catalog_empty: true, ..Default::default() },
@@ -41,9 +45,31 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         },
         _ => anyhow::bail!(
-            "Scenario: sync | investigation | async | partial-id | partial | timeout | legacy | lower-bound | catalog-403 | catalog-404 | catalog-empty | catalog-malformed"
+            "Scenario: sync | investigation | live | async | partial-id | partial | timeout | legacy | lower-bound | catalog-403 | catalog-404 | catalog-empty | catalog-malformed"
         ),
     };
+    if mode == "live" {
+        let [after_flag, after, for_flag, duration] =
+            args.collect::<Vec<_>>().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "Usage: fake_kibana ADDRESS live --outage-after SECONDS --outage-for SECONDS"
+                )
+            })?;
+        anyhow::ensure!(
+            after_flag == "--outage-after" && for_flag == "--outage-for",
+            "Expected --outage-after and --outage-for in seconds"
+        );
+        let after = after.parse::<u32>()?;
+        let duration = duration.parse::<u32>()?;
+        anyhow::ensure!(after > 0 && duration > 0, "Outage times must be positive");
+        let server = FakeKibana::start(&address, 603, scenario)?;
+        return run_live(
+            &server,
+            Duration::from_secs(after.into()),
+            Duration::from_secs(duration.into()),
+        );
+    }
+    anyhow::ensure!(args.next().is_none(), "Unexpected argument");
     let server = FakeKibana::start(&address, 603, scenario)?;
     println!("Endpoint: {}\nIndex: remote-*:events\nTime: 2026-11-01T00:00:00Z to 2026-11-05T00:00:00Z\nAPI key: test-secret\nSynthetic only; adds one current and one late event every two seconds", server.endpoint);
     if mode == "investigation" {
@@ -53,7 +79,7 @@ fn main() -> anyhow::Result<()> {
     }
     let mut next = 603;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(2));
         let make = |id| {
             if mode == "investigation" {
                 okilum_core::remote_log::fake::investigation_record(id)
@@ -70,6 +96,50 @@ fn main() -> anyhow::Result<()> {
         next += 1;
         server.add(make(next));
         next += 1;
+    }
+}
+
+#[cfg(debug_assertions)]
+fn run_live(server: &FakeKibana, after: Duration, outage: Duration) -> anyhow::Result<()> {
+    use serde_json::json;
+    use time::format_description::well_known::Rfc3339;
+
+    let event = |id, timestamp: &str, details| -> anyhow::Result<_> {
+        let mut hit = record(id);
+        let time = time::OffsetDateTime::parse(timestamp, &Rfc3339)?;
+        hit["_source"]["@timestamp"] = json!(timestamp);
+        hit["_source"]["details"] = json!(details);
+        hit["sort"][0] = json!(i64::try_from(time.unix_timestamp_nanos())?);
+        Ok(hit)
+    };
+    // Both later arrivals sort behind the already loaded marker, but ahead of
+    // the bulk fixture rows so all three can be seen without scrolling.
+    server.add(event(603, "2026-11-04T00:00:03Z", "Already indexed")?);
+    let late = event(604, "2026-11-04T00:00:01Z", "Late arrival")?;
+    let during = event(605, "2026-11-04T00:00:02Z", "Outage arrival")?;
+    println!(
+        "Endpoint: {}\nWaiting for the initial history search",
+        server.endpoint
+    );
+    while server.state.lock().unwrap().searches == 0 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let halfway = after / 2;
+    thread::sleep(halfway);
+    server.add(late);
+    println!("Late arrival indexed");
+    thread::sleep(after - halfway);
+    server.set_disconnected(true);
+    println!("Outage started");
+    let halfway = outage / 2;
+    thread::sleep(halfway);
+    server.add(during);
+    println!("Event indexed during outage");
+    thread::sleep(outage - halfway);
+    server.set_disconnected(false);
+    println!("Outage ended");
+    loop {
+        thread::park();
     }
 }
 #[cfg(not(debug_assertions))]

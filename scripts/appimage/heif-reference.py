@@ -200,7 +200,7 @@ def png_pixels(path):
     return image if 'a' in stream['pix_fmt'] else image[:, :, :3]
 
 
-def compare(viewer, expected):
+def compare(viewer, expected, *, near_share=NEAR_SHARE):
     if viewer.shape[:2] != expected.shape[:2]:
         return {'verdict': 'FAIL', 'reason': f'dimensions {viewer.shape[1]}x{viewer.shape[0]} '
                 f'vs reference {expected.shape[1]}x{expected.shape[0]}'}
@@ -210,7 +210,7 @@ def compare(viewer, expected):
         'rgb_max_absolute_delta': int(delta.max()),
         'rgb_within_8_share': round(float((delta <= NEAR_LEVELS).mean()), 6),
     }
-    ok = result['rgb_mean_absolute_delta'] <= MEAN_LIMIT and result['rgb_within_8_share'] >= NEAR_SHARE
+    ok = result['rgb_mean_absolute_delta'] <= MEAN_LIMIT and result['rgb_within_8_share'] >= near_share
     has_alpha = expected.shape[2] == 4
     if has_alpha != (viewer.shape[2] == 4):
         result['reason'] = 'alpha channel present in only one image'

@@ -1,0 +1,80 @@
+# State: a vault has two saved Kibana sources. Open Primary and load history
+#   with a session-only key.
+# Action: follow Primary, choose Secondary, and return to Primary after
+#   the fake server has indexed a late event and the follower has polled.
+# Visible: Primary still offers Stop and shows the event indexed while
+#   Secondary was in front (#3542).
+note: |
+  # Kibana Background Fixture
+
+  The vault that owns both synthetic Kibana sources.
+region: [0, 0, 1366, 768]
+ready_text: owns both synthetic Kibana sources
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+kibana:
+  scenario: live
+  # The late event appears 24s after the initial history search.
+  outage_after: 48
+  outage_for: 20
+  sources:
+    - name: Primary
+      columns: [service, details]
+    - name: Secondary
+      columns: [service, details]
+steps:
+  - id: open-primary
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: type-session-key
+    click: [600, 83]
+    type: test-secret
+  - id: key-storage-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: load-primary-history
+    click_word: Use
+    click_region: [0, 0, 1366, 768]
+    region: [0, 211, 355, 450]
+    text_order: [History loaded, Already indexed]
+    text_absent: Late arrival
+    wait: 3
+  - id: propose-following
+    click_word: Start
+    click_region: [360, 180, 200, 36]
+    text: Following starts only after you choose
+  - id: primary-following
+    mark_window: kibana-primary
+    click_word: fixed
+    click_region: [850, 190, 516, 180]
+    region: [0, 211, 355, 450]
+    text: Already indexed
+    text_absent: Late arrival
+    wait: 2
+  - id: secondary-in-front
+    click_word: Secondary
+    click_region: [0, 37, 540, 37]
+    region: [0, 211, 650, 225]
+    text: Secondary
+    wait: 2
+  - id: secondary-during-arrival
+    region: [0, 211, 650, 225]
+    text: Secondary
+    wait: 25
+  - id: primary-reconciled-in-background
+    # Switch back through the compositor, as with the OS window switcher.
+    focus_window: kibana-primary
+    region: [0, 211, 355, 450]
+    text_order: [Primary, Already indexed, Late arrival]
+    wait: 0
+  - id: stop-primary-and-retain-rows
+    click: [526, 198]
+    region: [0, 211, 355, 450]
+    text_order: [Stopped, loaded rows retained, Late arrival]
+    wait: 3

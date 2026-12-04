@@ -270,6 +270,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     quick_open::bind_palette_keys(cx);
     #[cfg(any(unix, windows))]
     reader_move_picker::bind_keys(cx);
+    reader_untitled::types::bind_keys(cx);
     reader_log::bind_keys(cx);
     kubernetes_workspace::bind_keys(cx);
     reader_delimited::bind_keys(cx);

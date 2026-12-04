@@ -151,6 +151,10 @@ pub(super) fn reader_more_menu(
                 menu.separator()
                     .menu("New note…", Box::new(NewNote))
                     .menu("New untitled file", Box::new(NewUntitled))
+                    .menu(
+                        reader_untitled::types::NEW_LABEL,
+                        Box::new(reader_untitled::types::NewDraftOfType),
+                    )
                     .menu("New Folder", Box::new(NewFolder))
                     .menu("New note from template…", Box::new(NewFromTemplate))
                     .menu("Today's note", Box::new(OpenDailyNote))
@@ -1148,6 +1152,7 @@ impl Render for Reader {
         self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
+        self.restore_ui_split(window, cx);
         self.record_ui_state(window.is_window_active(), cx);
         {
             let _timing =
@@ -1617,6 +1622,16 @@ impl Reader {
             .on_action(
                 cx.listener(|this, _: &NewUntitled, window, cx| this.new_untitled(window, cx)),
             )
+            .on_action(cx.listener(
+                |this, _: &reader_untitled::types::NewDraftOfType, window, cx| {
+                    this.choose_new_draft_type(window, cx)
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &reader_untitled::types::ChangeDraftType, window, cx| {
+                    this.choose_draft_type(window, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &ShowRecentFiles, window, cx| {
                 this.toggle_recent_gallery(window, cx)
             }))
@@ -2132,6 +2147,7 @@ impl Reader {
                 let view = view.children(self.render_move_picker());
                 view
             })
+            .children(self.render_draft_type_picker(window))
             .children(sheet_layer)
             .children(dialog_layer)
             .children(notification_layer)

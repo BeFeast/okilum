@@ -1,0 +1,22 @@
+# Open non-image bytes with a HEIC extension from Quick Open.
+appearance: light
+note: |
+  # Photo previews
+
+  Open the sample from Quick Open.
+generate:
+  - path: Broken.heic
+    kind: text
+    text: These bytes do not contain a HEIF image.
+region: [300, 90, 990, 560]
+ready_text: Photo previews
+steps:
+  - id: quick-open
+    keys: [k]
+    mods: [ctrl]
+  - id: find-heif
+    type: Broken.heic
+  - id: malformed-heif
+    keys: [Return]
+    wait: 1.0
+    text: This file is not a HEIC or HEIF image

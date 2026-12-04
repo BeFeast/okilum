@@ -365,8 +365,17 @@ impl<'a> PreparedCreation<'a> {
 
     /// Publish a private read-back copy of the verified bytes, exclusively.
     pub fn publish_no_replace(
+        self,
+        target_name: &OsStr,
+    ) -> std::result::Result<(), PublishCreateError<'a>> {
+        self.publish_no_replace_with(target_name, || Ok(()))
+    }
+
+    /// Run the last fallible check after preparing the private copy.
+    pub fn publish_no_replace_with(
         mut self,
         target_name: &OsStr,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<(), PublishCreateError<'a>> {
         let directory = &self.directory.file;
         let publication = Publication::new(directory, ".okilum-create-", &self.bytes)
@@ -395,6 +404,7 @@ impl<'a> PreparedCreation<'a> {
                 &self.bytes,
             )
             .map_err(PublishCreateError::Other)?;
+        before_publish().map_err(PublishCreateError::Other)?;
         match unix_publish::no_replace(
             &publication.directory,
             publication.entry(),

@@ -1115,8 +1115,16 @@ pub(crate) fn open_deep_link(link: &str, cx: &mut App) {
 fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     use okilum_core::deep_link::{parse, resolve, Resolution};
     super::reader_startup::supersede(cx);
+    // `okilum://control-plane` opens a topic in the Пульт (#3578).
+    if let Some(topic) = okilum_core::control_plane::view::parse_topic_link(link) {
+        match topic {
+            Ok(topic) => open_control_plane_topic(topic, cx),
+            Err(message) => show_error(anyhow::anyhow!(message), cx),
+        }
+        return;
+    }
     // `okilum://logs` claims its route, malformed or not (#1441).
-    if let Some(remote) = okilum_core::remote_log::link::RemoteLink::parse(link) {
+    if let Some(remote) = okilum_core::remote_log::link::IncomingLink::parse(link) {
         match remote {
             Ok(remote) => open_remote_logs(remote, known, cx),
             Err(error) => show_error(error, cx),
@@ -1202,22 +1210,44 @@ fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     }
 }
 
-/// Open a Kibana log link in the Kibana window of the one vault it names.
+/// Open a Kibana log link in its source's window in the vault it names.
 /// Same consent rule as notes: a vault on screen or already trusted for
 /// links opens at once; any other asks first.
+/// The topic opens in the most recently registered vault window (topic links
+/// carry no vault): its Пульт selects the topic's project.
+fn open_control_plane_topic(topic: String, cx: &mut App) {
+    let reader = readers(cx).into_iter().rev().find(|reader| {
+        let reader = reader.read(cx);
+        !reader.single_file && cx.windows().contains(&reader.reader_window)
+    });
+    let Some(reader) = reader else {
+        return show_error(
+            anyhow::anyhow!("Open your vault in Okilum first; the topic link opens in its Пульт."),
+            cx,
+        );
+    };
+    let handle = reader.read(cx).reader_window;
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        reader.update(cx, |reader, cx| {
+            reader.open_control_plane_topic(topic, window, cx);
+        });
+    });
+}
+
 fn open_remote_logs(
-    link: okilum_core::remote_log::link::RemoteLink,
+    link: okilum_core::remote_log::link::IncomingLink,
     known: &[PathBuf],
     cx: &mut App,
 ) {
-    let root = super::reader_ui_state::state_directory(cx)
-        .and_then(|state| link.resolve_vault(known, &state));
-    let root = match root {
-        Ok(root) => root,
+    let resolved = super::reader_ui_state::state_directory(cx)
+        .and_then(|state| link.resolve(known, &state, time::OffsetDateTime::now_utc()));
+    let (root, link) = match resolved {
+        Ok(resolved) => resolved,
         Err(error) => return show_error(error, cx),
     };
     if reusable_roots(cx).contains(&root) || super::reader_ui_state::link_trusted(&root, cx) {
-        super::reader_log::remote::show_link(root, link, cx);
+        super::reader_log::remote::show_link(root, link, crate::linux_sprint::app_id(), cx);
     } else {
         let opts = super::Opts {
             vault: Some(root.clone()),
@@ -2235,7 +2265,12 @@ fn open_from_prompt(root: &Path, mut opts: super::Opts, window: &mut Window, cx:
     super::reader_ui_state::trust_for_links(root, cx);
     if let Some(link) = opts.remote_logs.take() {
         // The Kibana window opens synchronously, so the prompt can go now.
-        super::reader_log::remote::show_link(root.to_owned(), link, cx);
+        super::reader_log::remote::show_link(
+            root.to_owned(),
+            link,
+            crate::linux_sprint::app_id(),
+            cx,
+        );
         window.remove_window();
         return;
     }
@@ -2418,7 +2453,7 @@ impl Render for LinkConfirm {
             .child(if self.single_file {
                 "The file opens on its own; the folder does not become a vault. Okilum asks once per folder."
             } else {
-                "Links only open notes. Okilum asks once per vault."
+                "Okilum asks once per vault."
             })
             .child(
                 h_flex()
@@ -5935,7 +5970,9 @@ mod entry_tests {
         let encoded = link.encode().unwrap();
         let known = [other.clone(), root.clone()];
         let kibana = |cx: &mut TestAppContext, vault: &Path| {
-            cx.update(|cx| super::super::reader_log::remote::test_window_state(vault, cx))
+            cx.update(|cx| {
+                super::super::reader_log::remote::test_window_state(vault, source.id, cx)
+            })
         };
 
         // Control: a vault this computer never opened is refused.

@@ -1,6 +1,19 @@
 use super::*;
 use presentation::Step;
 
+/// Title and help for the Waiting step (#3533). The pairing link carries only
+/// the inviter's address, not its name, so the title names the role and the
+/// help line keeps the address as a hint when the link parses.
+pub(super) fn waiting_step_text(local: &str, invitation: &str) -> (String, String) {
+    let hint = direct::pairing_computer(invitation)
+        .map(|ip| format!(" ({ip})"))
+        .unwrap_or_default();
+    (
+        "Waiting for approval on the computer that created the link".into(),
+        format!("{local} has requested a connection. On that computer{hint}, approve “{local} wants to connect”. This window keeps waiting; you do not need to retry."),
+    )
+}
+
 impl Render for SyncSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if super::portable_build(cx) {
@@ -888,7 +901,7 @@ impl SyncSettings {
             Step::Start=>("Start on the computer with your notes".into(),"Create a link if your notes are here. Keep Okilum open on both computers.".into()),
             Step::Paste=>("Paste the link from your other computer".into(),format!("Paste the link created on the computer with your notes. You will approve {local} on that computer.")),
             Step::Link=>("Copy this link to your other computer".into(),format!("Copy the link. On the other computer open Settings → Sync → Add computer → I have a link. Return to {local} to approve its request.")),
-            Step::Waiting=>(format!("Waiting for {remote} to approve"),format!("{local} has requested a connection. On {remote}, approve “{local} wants to connect”. This window keeps waiting; you do not need to retry.")),
+            Step::Waiting=>waiting_step_text(&local, &input_text(&self.invitation, cx)),
             Step::Vaults=>("Choose vaults".into(),"Choose a vault and a local folder. If both folders have files, review what is new, the same or conflicting before confirming a merge. Every version is kept.".into()),
             Step::Merge => ("Review files before first sync".into(),"No merge starts until you confirm. Different versions are kept on both computers.".into()),
             Step::Computer=>(remote.clone(),format!("Vaults shared between {local} and {remote}.")),

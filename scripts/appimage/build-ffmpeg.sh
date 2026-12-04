@@ -52,10 +52,10 @@ cd "ffmpeg-$version"
     --disable-shared --enable-static --enable-small --disable-x86asm \
     --disable-avdevice --disable-ffplay --disable-ffprobe --disable-everything \
     --enable-demuxer=mov,avi,matroska \
-    --enable-decoder=h264,mpeg4,aac,pcm_s16le \
-    --enable-parser=h264,mpeg4video,aac \
+    --enable-decoder=h264,hevc,mpeg4,vp8,vp9,aac,opus,vorbis,pcm_s16le \
+    --enable-parser=h264,hevc,mpeg4video,vp8,vp9,aac,opus,vorbis \
     --enable-protocol=file,pipe \
-    --enable-filter=fps,scale,setsar,pad,aresample \
+    --enable-filter=fps,scale,setsar,pad,aresample,transpose,hflip,vflip,rotate \
     --enable-encoder=rawvideo,pcm_f32le \
     --enable-muxer=rawvideo,pcm_f32le
 make -j "$jobs" ffmpeg

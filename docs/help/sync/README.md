@@ -1,6 +1,6 @@
 # Bundled Sync Help
 
-`setup.md` is the in-app written guide for the current Linux direct setup,
+`setup.md` is the in-app written guide for the current Linux, Windows and macOS direct setup,
 including fresh installations and explicit existing Syncthing reuse. `index.html` and its relative assets are
 an offline video companion, using the owner-supplied first-connection tutorial.
 Media bytes are unchanged; `provenance.json` records their SHA-256 values.

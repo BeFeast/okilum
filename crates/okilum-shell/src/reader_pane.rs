@@ -13,6 +13,9 @@
 use super::*;
 use reader_panes::PaneId;
 
+mod restore;
+pub(super) use restore::SplitRestore;
+
 /// What background work for a surface captures (#773, stage 2): the pane it
 /// was started for and the generation current then. A completion publishes
 /// only while both still match, so a late result can never land in a pane

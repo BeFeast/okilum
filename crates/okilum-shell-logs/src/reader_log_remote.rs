@@ -12,65 +12,106 @@ mod server_filters;
 use guided::Guided;
 #[path = "reader_log_remote/credentials.rs"]
 mod credentials;
+use okilum_core::log::saved_query::SavedQuery;
+use okilum_core::remote_log::link::RemoteLink;
+use uuid::Uuid;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct WindowKey {
+    vault: String,
+    source: Option<Uuid>,
+}
+
 #[derive(Default)]
-struct Windows(std::collections::BTreeMap<String, WindowHandle<Root>>);
+struct Windows(std::collections::BTreeMap<WindowKey, WindowHandle<Root>>);
 impl Global for Windows {}
 
-pub fn show(vault: PathBuf, cx: &mut App) {
-    show_inner(vault, None, cx);
+enum OpenSource {
+    Select(Uuid),
+    Import(Box<Source>),
+    Link(Box<RemoteLink>),
+    Investigation(Box<SavedQuery>),
+}
+
+pub fn show(vault: PathBuf, app_id: &'static str, cx: &mut App) {
+    show_inner(vault, None, None, app_id, cx);
 }
 
 /// `reader_open` resolves `link.vault_id` to this exact root among vaults the
 /// user opened, without guessing a name or writing an identity.
-pub fn show_link(vault: PathBuf, link: remote_log::link::RemoteLink, cx: &mut App) {
-    show_inner(vault, Some(link), cx);
+pub fn show_link(vault: PathBuf, link: RemoteLink, app_id: &'static str, cx: &mut App) {
+    show_inner(
+        vault,
+        Some(link.source_id),
+        Some(OpenSource::Link(Box::new(link))),
+        app_id,
+        cx,
+    );
 }
 
-/// The Kibana window of `vault`, if open: its pending link and status text.
+/// The Kibana window of this source, if open: its pending link and status text.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_window_state(
     vault: &Path,
+    source: Uuid,
     cx: &mut App,
-) -> Option<(Option<remote_log::link::RemoteLink>, String)> {
+) -> Option<(Option<RemoteLink>, String)> {
     let handle = cx
-        .try_global::<Windows>()
-        .and_then(|w| w.0.get(&remote_log::vault_scope(vault)))
+        .try_global::<Windows>()?
+        .0
+        .get(&WindowKey {
+            vault: remote_log::vault_scope(vault),
+            source: Some(source),
+        })
         .copied()?;
     handle
         .update(cx, |root, _, cx| {
             root.view().clone().downcast::<Panel>().ok().map(|panel| {
                 let panel = panel.read(cx);
-                (panel.pending_link.clone(), panel.message.clone())
+                let pending = match &panel.open_source {
+                    Some(OpenSource::Link(link)) => Some((**link).clone()),
+                    _ => None,
+                };
+                (pending, panel.message.clone())
             })
         })
         .ok()
         .flatten()
 }
 
-fn show_inner(vault: PathBuf, link: Option<remote_log::link::RemoteLink>, cx: &mut App) {
-    let scope = remote_log::vault_scope(&vault);
+fn show_inner(
+    vault: PathBuf,
+    source: Option<Uuid>,
+    request: Option<OpenSource>,
+    app_id: &'static str,
+    cx: &mut App,
+) {
+    let key = WindowKey {
+        vault: remote_log::vault_scope(&vault),
+        source,
+    };
     if let Some(handle) = cx
         .try_global::<Windows>()
-        .and_then(|w| w.0.get(&scope))
+        .and_then(|w| w.0.get(&key))
         .copied()
     {
-        let pending = link.clone();
-        if handle
-            .update(cx, move |root, window, cx| {
-                if let Some(link) = pending {
-                    if let Ok(panel) = root.view().clone().downcast::<Panel>() {
-                        panel.update(cx, |panel, cx| {
-                            panel.pending_link = Some(link);
-                            cx.notify();
-                        });
-                    }
+        let _ = handle.update(cx, move |root, window, cx| {
+            // Selecting an existing source window only raises it. Links and
+            // saved investigations explicitly replace that source's query.
+            if request
+                .as_ref()
+                .is_some_and(|request| !matches!(request, OpenSource::Select(_)))
+            {
+                if let Ok(panel) = root.view().clone().downcast::<Panel>() {
+                    panel.update(cx, |panel, cx| {
+                        panel.open_source = request;
+                        cx.notify();
+                    });
                 }
-                window.activate_window();
-            })
-            .is_ok()
-        {
-            return;
-        }
+            }
+            window.activate_window();
+        });
+        return;
     }
     let state = match reader_ui_state::state_directory(cx) {
         Ok(state) => state,
@@ -85,32 +126,50 @@ fn show_inner(vault: PathBuf, link: Option<remote_log::link::RemoteLink>, cx: &m
             cx,
         ))),
         window_min_size: Some(size(px(900.), px(600.))),
+        app_id: Some(app_id.into()),
         ..TitleBar::window_options()
     };
+    if cx.try_global::<Windows>().is_none() {
+        cx.set_global(Windows::default());
+        cx.on_window_closed(|cx, id| {
+            cx.global_mut::<Windows>()
+                .0
+                .retain(|_, handle| handle.window_id() != id);
+        })
+        .detach();
+    }
     if let Ok(handle) = cx.open_window(options, move |window, cx| {
-        window.set_window_title(&format!(
-            "Kibana logs — {}",
-            vault.file_name().unwrap_or_default().to_string_lossy()
-        ));
         let panel = cx.new(|cx| {
             let mut panel = Panel::new(vault, state, window, cx);
-            panel.pending_link = link;
+            panel.set_title(window);
+            panel.route = Some(WindowRoute { source, app_id });
+            panel.open_source = request;
+            cx.observe_window_activation(window, |panel, window, cx| {
+                if window.is_window_active() && panel.sources_loaded {
+                    panel.reload_sources(cx);
+                }
+            })
+            .detach();
             panel
         });
         cx.new(|cx| Root::new(panel, window, cx))
     }) {
-        if cx.try_global::<Windows>().is_none() {
-            cx.set_global(Windows::default());
-        }
-        cx.global_mut::<Windows>().0.insert(scope, handle);
+        cx.global_mut::<Windows>().0.insert(key, handle);
     }
+}
+
+struct WindowRoute {
+    source: Option<Uuid>,
+    app_id: &'static str,
 }
 
 struct Panel {
     credentials: credentials::Credentials,
     guided: Guided,
     _chips: Option<Subscription>,
-    pending_link: Option<remote_log::link::RemoteLink>,
+    route: Option<WindowRoute>,
+    open_source: Option<OpenSource>,
+    saved_filter: Option<Box<SavedQuery>>,
     /// A link was just applied: the Stop acknowledgement of that change keeps
     /// the link notice instead of claiming retained rows (#1441).
     link_notice: bool,
@@ -178,19 +237,71 @@ impl Panel {
                 }
             }
         });
-        let directory = state.clone();
-        let root = vault.clone();
-        let _load = cx.spawn(async move |this, cx| {
+        let guided = Guided::new(window, cx);
+        let mut panel = Self {
+            credentials: Default::default(),
+            _navigation: None,
+            guided,
+            _chips: None,
+            generation: 0,
+            following: false,
+            credential_pending: false,
+            proposal: None,
+            route: None,
+            open_source: None,
+            saved_filter: None,
+            link_notice: false,
+            sources_loaded: false,
+            vault,
+            state,
+            name,
+            url,
+            pattern,
+            time_field,
+            requested: None,
+            requested_definition: None,
+            applied_definition: None,
+            auth_error: false,
+            quality: None,
+            key,
+            kql,
+            filters,
+            from,
+            to,
+            sources: Vec::new(),
+            draft: None,
+            applied: None,
+            range: None,
+            view: None,
+            data: None,
+            busy: false,
+            more: false,
+            exporting: false,
+            message: "Add a source or import Discover, review the query and filters,
+             then Apply to load history. Start never runs automatically."
+                .into(),
+            error: None,
+            worker,
+            _events,
+            _load: Task::ready(()),
+            _credential: None,
+        };
+        panel.reload_sources(cx);
+        panel
+    }
+
+    fn reload_sources(&mut self, cx: &mut Context<Self>) {
+        let directory = self.state.clone();
+        let root = self.vault.clone();
+        self._load = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { remote_log::load_sources(&directory, &root) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.sources_loaded = true;
                 match result {
-                    Ok(sources) => {
-                        this.sources = sources;
-                        this.sources_loaded = true;
-                    }
+                    Ok(sources) => this.sources = sources,
                     Err(error) => {
                         this.error = Some(format!("Cannot load saved sources: {error:#}"))
                     }
@@ -198,9 +309,24 @@ impl Panel {
                 cx.notify();
             });
         });
-        let guided = Guided::new(window, cx);
-        Self{credentials:Default::default(),_navigation:None,guided,_chips:None,generation:0,following:false,credential_pending:false,proposal:None,pending_link:None,link_notice:false,sources_loaded:false,vault,state,name,url,pattern,time_field,requested:None,requested_definition:None,applied_definition:None,auth_error:false,quality:None,key,kql,filters,from,to,sources:Vec::new(),draft:None,applied:None,range:None,view:None,data:None,busy:false,more:false,exporting:false,message:"Add a source or import Discover, review the query and filters, then Apply to load history. Start never runs automatically.".into(),error:None,worker,_events,_load,_credential:None}
     }
+
+    fn set_title(&self, window: &mut Window) {
+        let vault = self.vault.file_name().unwrap_or_default().to_string_lossy();
+        let title = match &self.draft {
+            Some(source) => format!("Kibana logs — {} — {vault}", source.name),
+            None => format!("Kibana logs — {vault}"),
+        };
+        window.set_window_title(&title);
+    }
+
+    fn open_source_window(&self, id: Uuid, request: OpenSource, cx: &mut Context<Self>) {
+        let Some(route) = &self.route else { return };
+        let vault = self.vault.clone();
+        let app_id = route.app_id;
+        cx.defer(move |cx| show_inner(vault, Some(id), Some(request), app_id, cx));
+    }
+
     /// Copy an `okilum://logs` link that reopens this view: applied query and
     /// filters over the loaded absolute range. No endpoint, key or events.
     /// Like every explicit Copy (#1414), this may create the vault's portable
@@ -227,6 +353,7 @@ impl Panel {
     }
     fn choose(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
         self.stop();
+        self.saved_filter = None;
         self.credentials.select(source.credential_url(&self.vault));
         if self
             .draft
@@ -285,6 +412,7 @@ impl Panel {
             }
         );
         self.draft = Some(source);
+        self.set_title(window);
         self.guided.adding = false;
         self.error = None;
         cx.notify();
@@ -323,7 +451,14 @@ impl Panel {
         match result {
             Ok(source) => {
                 self.url.update(cx, |i, cx| i.set_value("", window, cx));
-                self.choose(source, window, cx);
+                if self.route.is_some() {
+                    self.open_source_window(source.id, OpenSource::Import(Box::new(source)), cx);
+                    self.guided.adding = false;
+                    self.error = None;
+                    cx.notify();
+                } else {
+                    self.choose(source, window, cx);
+                }
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -864,12 +999,18 @@ impl Panel {
             return;
         };
         self.exporting = true;
-        let destination = cx.prompt_for_new_path(&self.vault, Some("loaded-kibana-events.jsonl"));
+        let preset = verify_save_path();
+        let destination = preset
+            .is_none()
+            .then(|| cx.prompt_for_new_path(&self.vault, Some("loaded-kibana-events.jsonl")));
         cx.spawn(async move |this, cx| {
-            let selected = match destination.await {
-                Ok(Ok(path)) => Ok(path),
-                Ok(Err(_)) => Err("The export save dialog could not be opened"),
-                Err(_) => Err("The export save dialog closed unexpectedly"),
+            let selected = match destination {
+                None => Ok(preset),
+                Some(destination) => match destination.await {
+                    Ok(Ok(path)) => Ok(path),
+                    Ok(Err(_)) => Err("The export save dialog could not be opened"),
+                    Err(_) => Err("The export save dialog closed unexpectedly"),
+                },
             };
             let path = match selected {
                 Ok(Some(path)) => path,
@@ -912,6 +1053,19 @@ impl Panel {
         })
         .detach();
     }
+}
+
+/// `scripts/verify` has no file portal: debug builds take the export
+/// destination from this variable instead of the save dialog. Release builds
+/// compile the name out, so they always ask through the dialog.
+#[cfg(debug_assertions)]
+const SAVE_PATH_HOOK: Option<&str> = Some("OKILUM_VERIFY_SAVE_PATH");
+#[cfg(not(debug_assertions))]
+const SAVE_PATH_HOOK: Option<&str> = None;
+fn verify_save_path() -> Option<PathBuf> {
+    std::env::var_os(SAVE_PATH_HOOK?)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 impl Panel {
@@ -1167,6 +1321,17 @@ impl Panel {
                 .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.pattern).small())).child(div().flex_1().child(Input::new(&self.time_field).small())))
                 .child(Input::new(&self.kql).small())
                 .child(Input::new(&self.filters).small())
+                .children(self.draft.as_ref().map(|draft| {
+                    let filters = draft.discover.filter_summary();
+                    let columns = &draft.discover.columns;
+                    let sort: Vec<_> = draft.discover.sort.iter().map(|s| format!("{} {}", s.field, s.order)).collect();
+                    div().text_xs().child(format!(
+                        "Filters: {} · Columns: {} · Sort: {}",
+                        if filters.is_empty() { "none".into() } else { filters.join(" · ") },
+                        if columns.is_empty() { "default".into() } else { columns.join(", ") },
+                        sort.join(", "),
+                    ))
+                }))
                 .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.from).small())).child(div().flex_1().child(Input::new(&self.to).small()))
                     .child(Button::new("remote-apply").small().label("Apply query and filters").on_click(cx.listener(|this,_,window,cx|this.apply(window,cx)))))
                 .child(h_flex().gap_2()
@@ -1279,41 +1444,44 @@ impl Panel {
     }
 }
 
-impl Render for Panel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.sources_loaded && !self.busy {
-            if let Some(link) = self.pending_link.take() {
-                let result = link.validate().and_then(|_| {
-                    let mut source = self
-                        .sources
-                        .iter()
-                        .find(|s| s.id == link.source_id)
-                        .cloned()
-                        .context(
-                            "This source is not saved in the selected vault; import it explicitly",
-                        )?;
-                    anyhow::ensure!(
-                        source.discover.data_view == link.state.data_view,
-                        "The linked data view differs from this saved source"
-                    );
-                    source.discover = link.state;
-                    Ok(source)
-                });
-                match result {
-                    Ok(source) => {
-                        self.guided.scope.clear();
-                        self.guided.chips.clear();
-                        if let Some(view) = &self.view {
-                            view.update(cx, |view, cx| view.reset_remote_filters(window, cx));
-                        }
-                        self.choose(source, window, cx);
-                        self.message="Linked query and fixed time range loaded. Apply re-queries the server; this is not an immutable snapshot.".into();
-                        self.link_notice = true;
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
+impl Panel {
+    fn open_requested_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sources_loaded || self.busy {
+            return;
+        }
+        match self.open_source.take() {
+            Some(OpenSource::Select(id)) => {
+                if let Some(source) = self.sources.iter().find(|source| source.id == id).cloned() {
+                    self.select_source(source, window, cx);
+                } else {
+                    self.error = Some("This source is no longer saved in the vault.".into());
                 }
             }
+            Some(OpenSource::Import(source)) => self.choose(*source, window, cx),
+            Some(OpenSource::Investigation(saved)) => {
+                self.navigate(reader_log::view_stack::Navigation::Saved(saved), window, cx);
+            }
+            Some(OpenSource::Link(link)) => match link.source_with_state(&self.sources) {
+                Ok(source) => {
+                    self.guided.scope.clear();
+                    self.guided.chips.clear();
+                    if let Some(view) = &self.view {
+                        view.update(cx, |view, cx| view.reset_remote_filters(window, cx));
+                    }
+                    self.choose(source, window, cx);
+                    self.message="Linked query and fixed time range loaded. Apply re-queries the server; this is not an immutable snapshot.".into();
+                    self.link_notice = true;
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            },
+            None => {}
         }
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.open_requested_source(window, cx);
         if self.view.is_none() {
             if let Some(data) = self.data.clone() {
                 let view = cx.new(|cx| reader_log::LogView::remote(data, window, cx));
@@ -1335,6 +1503,9 @@ impl Render for Panel {
                     },
                 ));
                 self.install_investigation(&view, window, cx);
+                if let Some(saved) = self.saved_filter.take() {
+                    view.update(cx, |view, cx| view.restore_remote_saved(&saved, window, cx));
+                }
                 self.view = Some(view);
                 self.configure_server_counts(cx);
             }
@@ -1386,6 +1557,12 @@ impl Render for Panel {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn export_save_path_hook_exists_only_in_debug_builds() {
+        // Runs under `cargo test --release` too: release export always uses the dialog.
+        assert_eq!(SAVE_PATH_HOOK.is_some(), cfg!(debug_assertions));
+    }
 
     fn source() -> Source {
         Source::import("Work", "https://logs.example/app/discover#/?_a=(index:events,query:(language:kuery,query:''),columns:!(description),sort:!(!('@timestamp',desc)))&_g=(time:(from:'2026-10-20T12:00:00Z',to:'2026-10-20T12:15:00Z'),refreshInterval:(pause:!t,value:0))").unwrap()

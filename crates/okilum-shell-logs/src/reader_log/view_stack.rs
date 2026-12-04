@@ -497,9 +497,6 @@ impl LogView {
                 cx,
             );
         }
-        if saved.remote_source.is_some() {
-            cx.emit(Navigation::Saved(Box::new(saved.clone())));
-        }
     }
 }
 

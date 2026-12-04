@@ -56,6 +56,7 @@ pub(crate) struct Loading {
     pub network: bool,
     pub limited_external_refresh: bool,
     pub network_waiting: bool,
+    pub network_poll_unavailable: bool,
     pub progress_revision: u64,
     /// The bound vault folder of a failed preparation was replaced (#2589).
     /// Only an explicit Retry re-attaches a folder re-created at that path.
@@ -342,7 +343,19 @@ fn prepare_first_with_last_document(
     cancel.check()?;
     let mut opts = opts.clone();
     if let Some(path) = opts.open_path.as_deref() {
-        let (path, created) = reader_open::resolve_explicit_path(path, opts.vault.as_deref())?;
+        let (path, created) = if opts.existing_path_only {
+            (okilum_core::vault::canonical_root(path)?, false)
+        } else {
+            reader_open::resolve_explicit_path(path, opts.vault.as_deref())?
+        };
+        if let Some(session) = opts.session_directory.as_deref() {
+            if path
+                .parent()
+                .is_some_and(|folder| reader_untitled::draft_folder(session, folder).is_some())
+            {
+                reader_untitled::types::recover_before_open(session, &path)?;
+            }
+        }
         opts.open_path = Some(path);
         opts.created_note |= created;
     }
@@ -735,6 +748,9 @@ fn prepare_rest_with_snapshot(
     previous: Option<okilum_core::vault::warm::Snapshot>,
 ) -> Result<Event> {
     let network = okilum_core::watch::is_network_root(root);
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let network = network
+        || std::env::var_os("OKILUM_VERIFY_NETWORK_VAULT").as_deref() == Some(root.as_os_str());
     send.send_blocking(Event::NetworkRoot(network))
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
     send.send_blocking(Event::LimitedExternalRefresh(
@@ -2811,6 +2827,7 @@ impl Reader {
             network,
             limited_external_refresh,
             network_waiting,
+            network_poll_unavailable: false,
             progress_revision: 0,
             replaced_root: None,
         });
@@ -3226,6 +3243,7 @@ impl Reader {
                                     reader_toast::transient("Back online, rescanned", window, cx);
                                 }
                                 this.loading.as_mut().unwrap().network_waiting = false;
+                                this.loading.as_mut().unwrap().network_poll_unavailable = false;
                                 this.loading.as_mut().unwrap().active = false;
                                 this.loading.as_mut().unwrap().warnings = warnings;
                                 this.refresh_quick_open(cx);
@@ -3309,6 +3327,28 @@ impl Reader {
         }
     }
 
+    pub(super) fn update_network_poll_availability(
+        &mut self,
+        unavailable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(load) = self
+            .loading
+            .as_mut()
+            .filter(|load| !load.active && load.network_poll_unavailable != unavailable)
+        else {
+            return;
+        };
+        load.network_poll_unavailable = unavailable;
+        if let Some(trace) = &load.opts.diagnostics {
+            trace.event(
+                "network_poll_availability",
+                serde_json::json!({"unavailable": unavailable}),
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn render_loading(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // docs/design/reader.md §Status text: idle states say nothing; only
         // active loading and failures are visible.
@@ -3333,6 +3373,9 @@ impl Reader {
             .loading
             .as_ref()
             .is_some_and(|load| load.network_waiting);
+        let network_poll_unavailable = self.loading.as_ref().is_some_and(|load| {
+            !load.active && load.phase == "Ready" && load.network_poll_unavailable
+        });
         h_flex()
             .id("reader-loading")
             .flex_shrink(1.)
@@ -3426,21 +3469,28 @@ impl Reader {
                                 .iter()
                                 .any(|warning| warning.operation.starts_with("watch vault"))
                     });
-                    view.child(div().text_color(muted).child(if polled {
-                        "Periodic refresh"
+                    let (status, action, tooltip) = if network_poll_unavailable {
+                        (
+                            "Network drive unavailable",
+                            "Retry",
+                            "Showing last loaded content. Retry checks the network drive now.",
+                        )
+                    } else if polled {
+                        ("Periodic refresh", "Rescan", NETWORK_POLL_TOOLTIP)
                     } else {
-                        "Auto-refresh limited"
-                    }))
+                        (
+                            "Auto-refresh limited",
+                            "Rescan",
+                            "Changes from other devices may need Rescan.",
+                        )
+                    };
+                    view.child(div().text_color(muted).child(status))
                         .child(
                             Button::new("rescan-network-vault")
                                 .debug_selector(|| "rescan-network-vault".into())
                                 .small()
-                                .label("Rescan")
-                                .tooltip(if polled {
-                                    NETWORK_POLL_TOOLTIP
-                                } else {
-                                    "Changes from other devices may need Rescan."
-                                })
+                                .label(action)
+                                .tooltip(tooltip)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.refresh_inventory_with_read(
                                         okilum_core::Changes::default(),

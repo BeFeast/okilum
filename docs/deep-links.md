@@ -221,7 +221,7 @@ API key or event data. Payloads over 128 KiB are refused.
 
 - Producer: the Kibana window's «Copy Okilum link» copies the applied query
   over the loaded range; a relative range («Last 15 min») is frozen to the
-  absolute range that was loaded. T3 «Open logs» emits the same form.
+  absolute range that was loaded.
 - Vault id: the vault's portable link identity, the same
   `.okilum/link-identity.json` id that `okilum://v/…?vault_id=` links carry
   (#1414). «Copy Okilum link» is an explicit Copy, so it creates that file once
@@ -232,11 +232,27 @@ API key or event data. Payloads over 128 KiB are refused.
   error and opens nothing: an unknown vault, several vaults with the same
   identity, or a source that was not saved in that vault (sources and their
   keys stay per computer; import the source there first).
+- For integrations such as T3, Okilum also accepts
+  `okilum://logs?v=1&vault=<vault link id>&discover=<percent-encoded Discover URL>`.
+  Percent-encode the complete Discover URL, including its fragment. Okilum uses
+  the same validation as Import Discover and matches the endpoint (including
+  any Kibana space or base path) and data-view id against the linked vault's
+  saved sources. If there is no match, import the source explicitly first.
+  Multiple matches show an error. Relative time is resolved when Okilum
+  receives the link, and live stays paused. Opening the link fills the view
+  without saving source settings or credentials.
 - Consent: same rule as notes. A vault on screen or already trusted for links
   opens its Kibana window at once (reusing an open one); otherwise the vault
   prompt asks first, and Open trusts the vault. No Reader window opens.
 - Opening fills the source's query and range; loading re-queries the server.
   It is not an immutable snapshot, and live never starts from a link.
+
+## Control-plane topic links (#3578)
+
+`okilum://control-plane?v=1&topic=<percent-encoded topic id>` opens a topic of
+the overseer's item logs in the Пульт's reading column. It names no vault: the
+most recently used vault window takes it. Rules and fallbacks are in
+`docs/control-plane-dashboard.md` («Topic column»).
 
 ## Stable ids
 

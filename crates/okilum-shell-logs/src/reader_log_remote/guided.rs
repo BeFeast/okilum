@@ -500,7 +500,17 @@ impl Panel {
                     ))
                     .selected(self.draft.as_ref().is_some_and(|s| s.id == source.id))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_source(source.clone(), window, cx)
+                        if let Some(key) = &this.route {
+                            if key.source != Some(source.id) {
+                                this.open_source_window(
+                                    source.id,
+                                    OpenSource::Select(source.id),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            this.select_source(source.clone(), window, cx);
+                        }
                     })),
             );
         }

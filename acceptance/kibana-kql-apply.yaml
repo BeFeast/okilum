@@ -1,0 +1,99 @@
+# State: an open synthetic vault with one saved Kibana source served by the
+#   debug fake_kibana example (603 synthetic events, 2026-11-01..05); history
+#   is loaded with a session-only key (no OS Secret Service on the rig).
+# Action: open Advanced, type a valid KQL subset query and Apply; collapse
+#   Advanced to inspect the narrowed rows; reopen Advanced, type an invalid
+#   KQL query (`service:(`) and Apply; collapse Advanced to verify retained rows.
+# Visible: the valid KQL query narrows the loaded rows and server total to the
+#   matching subset; the invalid KQL query shows the HTTP 400 rejection while
+#   retaining the previous applied query and its rows (#3539, #1441).
+note: |
+  # Kibana KQL Apply Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+kibana:
+  scenario: sync
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: link-opens-kibana-window
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: key-typed
+    # The key field (placeholder 'Encoded API key') under Environment.
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    text: History loaded
+    wait: 8
+  - id: initial-unfiltered-rows
+    text: Loaded 200 of 6
+    wait: .4
+  - id: initial-worker-present
+    text: Worker
+    wait: .4
+  - id: advanced-opened
+    click: [835, 198]
+    text: Server KQL
+    wait: 1
+  - id: valid-kql-typed
+    # The Server KQL input inside Advanced.
+    click: [400, 305]
+    type: 'level:INFO and not service:Worker'
+    wait: .6
+  - id: valid-kql-applied
+    # Apply query and filters button.
+    click: [1240, 362]
+    text: History loaded
+    wait: 6
+  - id: valid-kql-subset-count
+    text: Loaded 200 of 3
+    wait: .4
+  - id: advanced-closed-after-valid
+    click: [835, 198]
+    text: Checkout
+    text_absent: Worker
+    wait: 1
+  - id: advanced-reopened
+    click: [835, 198]
+    text: Apply query and filters
+    wait: 1
+  - id: invalid-kql-focused
+    click: [400, 305]
+    wait: .4
+  - id: invalid-kql-typed
+    keys: [a]
+    mods: [ctrl]
+    type: 'service:('
+    wait: .6
+  - id: invalid-kql-rejected
+    click: [1240, 362]
+    text: HTTP 400
+    wait: 6
+  - id: previous-query-retained
+    text: previous applied query and rows retained
+    wait: .4
+  - id: previous-subset-count-retained
+    text: Loaded 200 of 3
+    wait: .4
+  - id: advanced-closed-after-invalid
+    click: [835, 198]
+    text: Checkout
+    text_absent: Worker
+    wait: 1

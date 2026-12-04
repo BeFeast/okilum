@@ -1524,17 +1524,17 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                             used.add((idx, "border-left"))
                             used.add((idx, "border-left-color"))
                     # Blockquote lead mark (#3483): `blockquote p:first-of-type::before`
-                    # short text mark painted in the quote's left padding.
+                    # Only the fixed exclamation pair is drawn in the quote gutter.
                     if (re.search(r"blockquote[\s>]+p:first-(?:of-type|child)::?(?:before)\s*$", selector)
                             and "content" in props and "color" in props):
                         mark_text = css_content(props["content"]).strip()
-                        if mark_text and len(mark_text.encode("utf-8")) <= 16:
+                        if mark_text == "!!":
                             deco.setdefault("blockquote", {})["leadMark"] = {
                                 "text": mark_text,
                                 "color": to_hex(opaque(resolver.color(props["color"]))),
                             }
-                            for p in ("content", "color", "font-style", "font-weight",
-                                      "margin-right", "margin-left", "padding-right", "padding-left",
+                            for p in ("content", "color", "margin-right", "margin-left",
+                                      "padding-right", "padding-left",
                                       "position", "left", "top"):
                                 used.add((idx, p))
                 except Unresolved as err:
@@ -1618,10 +1618,8 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     chip = _color_in(background, resolver) if background else None
                     if chip:
                         badge["background"] = to_hex(opaque(chip))
-                    if resolver.substitute(props.get("text-transform", "")).strip() == "uppercase":
-                        badge["uppercase"] = True
                     deco["codeLanguage"] = badge
-                    for p in ("color", "background", "background-color", "text-transform"):
+                    for p in ("color", "background", "background-color"):
                         used.add((idx, p))
                 except Unresolved as err:
                     notes.append(f"codeLanguage (L{rule.line}): {err}")
@@ -1654,9 +1652,6 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     if "border-radius" in props:
                         tag_pill["radius"] = css_px(resolver.substitute(props["border-radius"]))
                         used.add((idx, "border-radius"))
-                    if resolver.substitute(props.get("font-style", "")).strip() == "italic":
-                        tag_pill["italic"] = True
-                        used.add((idx, "font-style"))
                 except (Unresolved, ValueError) as err:
                     notes.append(f"tag (L{rule.line}): {err}")
             # Syntax palette.
