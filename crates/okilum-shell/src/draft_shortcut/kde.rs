@@ -89,11 +89,9 @@ pub(super) async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
 /// Removes the owned binding; the file it removed, if there was one.
 pub(super) async fn remove() -> anyhow::Result<Option<PathBuf>> {
     let path = desktop_path()?;
-    if read_desktop(&path)?.is_none() {
-        return Ok(None);
-    }
-    set(None).await?;
-    Ok(Some(path))
+    let owned = read_desktop(&path)?.is_some();
+    set(None).await?; // A no-op without the owned file.
+    Ok(owned.then_some(path))
 }
 
 fn write_desktop(path: &Path, existing: Option<&str>, executable: &str) -> anyhow::Result<()> {

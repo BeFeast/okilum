@@ -10,6 +10,9 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+// #3566: uninstall's New draft shortcut removal (Linux GNOME/KDE bindings).
+#[cfg(any(target_os = "linux", test))]
+pub mod draft_shortcut_uninstall;
 pub mod hooks;
 #[cfg(windows)]
 pub mod markdown_handler;
