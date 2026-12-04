@@ -124,6 +124,7 @@ impl Sources {
             return Blocks::default();
         };
         let goal = read_note(&root, &self.state.join("@index.md"))
+            .or_else(|| read_note(&root, &self.state.join("@Index.md")))
             .as_deref()
             .and_then(stage_goal);
         let question_file = self.state.join(QUESTIONS_PATH);

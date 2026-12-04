@@ -596,6 +596,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let directory = &host.navigation().t3;
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
+    let root = entry.vault_folder.as_deref() == Some(host.vault_root());
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let manager = directory.manager_for(entry).thread_id();
     let now = chrono::Local::now();
@@ -648,7 +649,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         || !blocks.reviews.is_empty();
 
     let waiting_card = card(
-        "Waiting for you",
+        if root { "Ждёт тебя" } else { "Waiting for you" },
         if fold.is_some() {
             "topics + questions + waiting threads"
         } else {
@@ -691,7 +692,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
             ))
         });
 
-    let running_card = card("Running now", "project threads in T3", cx)
+    let running_card = card(if root { "Работают сейчас" } else { "Running now" }, "project threads in T3", cx)
         .children(running.iter().map(|(thread, child)| {
             let manager_row = Some(thread.id.as_str()) == manager;
             t3_thread_row::<H>(
@@ -767,7 +768,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
 
     let done_empty = done.is_empty() && topic_done.is_empty();
     let done_card = card(
-        "Done today",
+        if root { "Сделано сегодня" } else { "Done today" },
         if fold.is_some() {
             "topic results + settled threads"
         } else {

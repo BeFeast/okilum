@@ -12,7 +12,7 @@ sidebar_state:
 region: [0, 38, 1366, 710]
 ready_text: Source fixture entry
 generate:
-  - path: '@index.md'
+  - path: '@Index.md'
     kind: text
     text: |
       # Workspace
@@ -43,7 +43,7 @@ generate:
     kind: text
     text: '# Firing journal'
 mtime:
-  '@index.md': 3
+  '@Index.md': 3
   state/garden/@index.md: 3
   state/work/ceramics/@index.md: 3
   log/Archive journal.md: 0
