@@ -101,17 +101,7 @@ impl State {
 }
 
 /// One row of the Recent or Pinned menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Entry {
-    pub path: String,
-    pub label: String,
-    /// The parent folder's name; none at the scope's root.
-    pub location: Option<String>,
-    pub age: Option<String>,
-    pub folder: bool,
-    /// An untitled draft that was never saved (#1528).
-    pub unsaved: bool,
-}
+pub(super) use okilum_shell_kit::quick_open::NavEntry as Entry;
 
 /// `path` is `folder` or lies inside it; an empty folder is the whole vault.
 pub(super) fn in_folder(path: &str, folder: &str) -> bool {

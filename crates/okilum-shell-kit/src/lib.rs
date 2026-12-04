@@ -28,6 +28,7 @@ pub mod now_ideas;
 pub mod project_avatar;
 pub mod project_icon_dialog;
 pub mod projects_picker;
+pub mod quick_open;
 pub mod reader_help_assets;
 pub mod reader_history;
 pub mod reader_layout;
