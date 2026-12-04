@@ -1081,6 +1081,8 @@ def run_app(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if scenario.get('network_vault'):
+            rig.env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
         reader_perf = output / 'reader-perf.json'
         if any(step.get('reader_perf_open_layout') for step in scenario['steps']):
             reader_perf.unlink(missing_ok=True)
@@ -1340,6 +1342,14 @@ def run_app(args, scenario, output, result):
                                         timeout=10 + len(typed) * delay / 1000)
                             if 'keys_after_type' in step:
                                 rig.keys(*step['keys_after_type'])
+                            if 'network_online' in step:
+                                require(scenario.get('network_vault'),
+                                        'network_online needs a network_vault fixture')
+                                offline = vault.with_name('offline-vault')
+                                if step['network_online']:
+                                    offline.rename(vault)
+                                else:
+                                    vault.rename(offline)
                             if 'vault_replace' in step:
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:

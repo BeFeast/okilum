@@ -1307,6 +1307,9 @@ warnings are separate. Native SMB acceptance uses only the disposable #516 fixtu
 Network roots are refreshed by the explicit polling fallback described in
 [reader startup diagnostics](../reader-startup-diagnostics.md#polling-fallback-for-network-roots);
 the header shows “Periodic refresh” with Rescan instead of “Auto-refresh limited”.
+A failed periodic listing shows “Network drive unavailable” with Retry while
+the existing document and tree stay visible. Retry starts a Rescan. The next
+successful poll also restores the normal indicator and applies changes.
 
 ### Tree file preview (#704)
 
