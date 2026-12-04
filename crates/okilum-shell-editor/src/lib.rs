@@ -1,0 +1,10 @@
+//! Pure Markdown editor transformations below the okilum app crate (#3515,
+//! epic #3241): list continuation, list indent/outdent and code fence
+//! assistance. Every function takes the source text and a selection and
+//! returns minimal edits; the app crate (`okilum-shell`, binary `okilum`)
+//! owns Reader actions, `EditorState`, IME, Undo and saving.
+//!
+//! Module names match their former paths in the app crate, so test names stay
+//! the same (`reader_editor::lists::tests::…`,
+//! `reader_editor::format::fences::tests::…`).
+pub mod reader_editor;
