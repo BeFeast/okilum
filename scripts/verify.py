@@ -623,6 +623,45 @@ def check_file_text(root, expected):
     return sorted(checked)
 
 
+def check_kibana_export(path, rule):
+    """The `Export loaded JSONL` file (#3540): one line per loaded row, each a
+    complete Elasticsearch hit identity plus its `_source`, nothing more."""
+    require(set(rule) <= {'rows', 'source_keys', 'source_equals', 'source_below', 'sorted', 'wait'},
+            f'Unknown kibana_export keys: {rule}')
+    deadline = time.monotonic() + float(rule.get('wait', 10))
+    while not path.is_file():
+        require(time.monotonic() < deadline, f'No export written to {path}')
+        time.sleep(.2)
+    raw = path.read_bytes()
+    require(raw.endswith(b'\n'), 'Export does not end with a newline')
+    lines = raw.decode('utf-8').split('\n')[:-1]
+    rows = [json.loads(line) for line in lines]
+    check = {'path': str(path), 'rows': len(rows), 'bytes': len(raw)}
+    require(len(rows) == rule['rows'], {**check, 'expected_rows': rule['rows']})
+    identities = set()
+    for number, row in enumerate(rows, 1):
+        where = {**check, 'line': number}
+        require(isinstance(row.get('_index'), str) and row['_index'], {**where, 'missing': '_index'})
+        require(isinstance(row.get('_id'), str) and row['_id'], {**where, 'missing': '_id'})
+        require(isinstance(row.get('_source'), dict), {**where, 'missing': '_source'})
+        identities.add((row['_index'], row['_id']))
+        source = row['_source']
+        missing = [key for key in rule.get('source_keys', ()) if key not in source]
+        require(not missing, {**where, 'missing_source_keys': missing})
+        for key, expected in rule.get('source_equals', {}).items():
+            require(source.get(key) == expected, {**where, key: source.get(key)})
+        for key, limit in rule.get('source_below', {}).items():
+            require(key not in source or source[key] < limit, {**where, key: source.get(key)})
+    require(len(identities) == len(rows), {**check, 'duplicate_rows': len(rows) - len(identities)})
+    if 'sorted' in rule:
+        field, order = rule['sorted']['field'], rule['sorted']['order']
+        values = [row['_source'][field] for row in rows]
+        require(values == sorted(values, reverse=order == 'desc'),
+                {**check, 'not_sorted': field, 'order': order})
+        check['first'], check['last'] = values[0], values[-1]
+    return check
+
+
 def remove_vault_file(vault, relative):
     target = vault / relative
     require(target.resolve().is_relative_to(vault), f'Path must stay inside the vault: {relative}')
@@ -1077,6 +1116,10 @@ def run_app(args, scenario, output, result):
                     str(server), scenario['kibana'], vault, state,
                     (output / 'fake-kibana.log').open('w'))
                 side_procs.append(kibana_proc)
+                # Debug builds save `Export loaded JSONL` here instead of
+                # asking through a file portal the rig does not have.
+                kibana_export = output / 'kibana-export.jsonl'
+                rig.env['OKILUM_VERIFY_SAVE_PATH'] = str(kibana_export)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1283,10 +1326,18 @@ def run_app(args, scenario, output, result):
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
                             if 'type' in step:
+                                typed = step['type']
+                                if '{kibana_endpoint}' in typed:
+                                    require('kibana_endpoint' in result, '{kibana_endpoint} needs a kibana fixture')
+                                    typed = typed.replace('{kibana_endpoint}', result['kibana_endpoint'])
                                 # wtype interprets a standalone hyphen as stdin.
                                 # Feed the whole literal query through a closed pipe.
-                                command('wtype', '-', input=step['type'], text=True,
-                                        env=rig.env, timeout=10)
+                                # A long paste-like string at full speed overflows
+                                # the app's Wayland queue in debug builds; space keys.
+                                delay = int(step.get('type_delay_ms', 0))
+                                command('wtype', *(['-d', str(delay)] if delay else []), '-',
+                                        input=typed, text=True, env=rig.env,
+                                        timeout=10 + len(typed) * delay / 1000)
                             if 'keys_after_type' in step:
                                 rig.keys(*step['keys_after_type'])
                             if 'vault_replace' in step:
@@ -1426,6 +1477,9 @@ def run_app(args, scenario, output, result):
                                                      if p.is_file())
                                     check[key][pattern] = matches
                                     require(len(matches) == count, check)
+                        if 'kibana_export' in step:
+                            require('kibana' in scenario, 'kibana_export needs a kibana fixture')
+                            check['kibana_export'] = check_kibana_export(kibana_export, step['kibana_export'])
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
                         if 'data_text' in step:

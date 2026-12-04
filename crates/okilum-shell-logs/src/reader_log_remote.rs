@@ -999,12 +999,18 @@ impl Panel {
             return;
         };
         self.exporting = true;
-        let destination = cx.prompt_for_new_path(&self.vault, Some("loaded-kibana-events.jsonl"));
+        let preset = verify_save_path();
+        let destination = preset
+            .is_none()
+            .then(|| cx.prompt_for_new_path(&self.vault, Some("loaded-kibana-events.jsonl")));
         cx.spawn(async move |this, cx| {
-            let selected = match destination.await {
-                Ok(Ok(path)) => Ok(path),
-                Ok(Err(_)) => Err("The export save dialog could not be opened"),
-                Err(_) => Err("The export save dialog closed unexpectedly"),
+            let selected = match destination {
+                None => Ok(preset),
+                Some(destination) => match destination.await {
+                    Ok(Ok(path)) => Ok(path),
+                    Ok(Err(_)) => Err("The export save dialog could not be opened"),
+                    Err(_) => Err("The export save dialog closed unexpectedly"),
+                },
             };
             let path = match selected {
                 Ok(Some(path)) => path,
@@ -1047,6 +1053,19 @@ impl Panel {
         })
         .detach();
     }
+}
+
+/// `scripts/verify` has no file portal: debug builds take the export
+/// destination from this variable instead of the save dialog. Release builds
+/// compile the name out, so they always ask through the dialog.
+#[cfg(debug_assertions)]
+const SAVE_PATH_HOOK: Option<&str> = Some("OKILUM_VERIFY_SAVE_PATH");
+#[cfg(not(debug_assertions))]
+const SAVE_PATH_HOOK: Option<&str> = None;
+fn verify_save_path() -> Option<PathBuf> {
+    std::env::var_os(SAVE_PATH_HOOK?)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 impl Panel {
@@ -1302,6 +1321,17 @@ impl Panel {
                 .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.pattern).small())).child(div().flex_1().child(Input::new(&self.time_field).small())))
                 .child(Input::new(&self.kql).small())
                 .child(Input::new(&self.filters).small())
+                .children(self.draft.as_ref().map(|draft| {
+                    let filters = draft.discover.filter_summary();
+                    let columns = &draft.discover.columns;
+                    let sort: Vec<_> = draft.discover.sort.iter().map(|s| format!("{} {}", s.field, s.order)).collect();
+                    div().text_xs().child(format!(
+                        "Filters: {} · Columns: {} · Sort: {}",
+                        if filters.is_empty() { "none".into() } else { filters.join(" · ") },
+                        if columns.is_empty() { "default".into() } else { columns.join(", ") },
+                        sort.join(", "),
+                    ))
+                }))
                 .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.from).small())).child(div().flex_1().child(Input::new(&self.to).small()))
                     .child(Button::new("remote-apply").small().label("Apply query and filters").on_click(cx.listener(|this,_,window,cx|this.apply(window,cx)))))
                 .child(h_flex().gap_2()
@@ -1545,6 +1575,12 @@ impl Render for Panel {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn export_save_path_hook_exists_only_in_debug_builds() {
+        // Runs under `cargo test --release` too: release export always uses the dialog.
+        assert_eq!(SAVE_PATH_HOOK.is_some(), cfg!(debug_assertions));
+    }
 
     fn source() -> Source {
         Source::import("Work", "https://logs.example/app/discover#/?_a=(index:events,query:(language:kuery,query:''),columns:!(description),sort:!(!('@timestamp',desc)))&_g=(time:(from:'2026-10-20T12:00:00Z',to:'2026-10-20T12:15:00Z'),refreshInterval:(pause:!t,value:0))").unwrap()

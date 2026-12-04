@@ -149,6 +149,15 @@ Kibana sources (#3538):
   '{kibana_logs_url}'` opens that source's `okilum://logs` link (fixed absolute range). The rig
   has no Secret Service, so a key goes through "Use this key for this session only"
   (`acceptance/kibana-history.yaml`); no OS keychain is written.
+- `type:` expands `{kibana_endpoint}` (the fake server's loopback URL), so a step can paste a
+  recorded Discover URL into Advanced → Import Discover; debug builds accept plain HTTP only on
+  loopback there, as for saved sources. `type_delay_ms: N` spaces the keys of a long string
+  (a debug build drops off Wayland when ~1 KiB arrives at full speed).
+- Kibana scenarios set `OKILUM_VERIFY_SAVE_PATH` (debug builds only; release builds compile the
+  hook out and always show the save dialog), so `Export loaded JSONL` writes
+  `<evidence>/kibana-export.jsonl`. A step's `kibana_export: {rows, source_keys, source_equals,
+  source_below, sorted: {field, order}}` waits for that file and checks one line per loaded row,
+  each with `_index`, `_id` and `_source`, no duplicates (`acceptance/kibana-discover-import.yaml`).
 
 Word geometry:
 
