@@ -457,7 +457,8 @@ impl Reader {
     }
 
     /// The left group of the title bar (#3434): Recent ▾ (all vaults, top of
-    /// the hierarchy), then the Vault menu, then [switcher] and Pinned ▾.
+    /// the hierarchy), then [switcher] and Pinned ▾. The vault menu lives only
+    /// in the sidebar header (#3588).
     /// The caller adds the panel toggle before it and search after it.
     pub(super) fn render_title_nav(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let compact = available < COMPACT_BELOW;
@@ -475,7 +476,6 @@ impl Reader {
             // Recent lists every file opened anywhere and the unsaved drafts (#1528, #3434).
             return row;
         }
-        row = row.child(self.render_title_vault(cx));
         if reader_features::enabled(reader_features::Feature::Agents, cx) {
             row = row.child(self.render_title_switcher(cx));
         }
@@ -487,44 +487,6 @@ impl Reader {
             cx,
         ));
         row
-    }
-
-    #[inline(never)]
-    fn render_title_vault(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_component::menu::DropdownMenu as _;
-        let title: SharedString = vault_name::shown(&self.vault_root, cx).into();
-        let accent = reader_ui_state::vault_color(&self.vault_root, cx);
-        let menu_reader = cx.entity().downgrade();
-        let show_hidden = self.sidebar.show_hidden;
-        let face = match accent {
-            Some(color) => Button::new("title-vault").ghost().child(
-                h_flex()
-                    .gap_1p5()
-                    .min_w_0()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(color.color(cx)),
-                    )
-                    .child(div().min_w_0().truncate().child(title)),
-            ),
-            None => Button::new("title-vault").ghost().label(title),
-        };
-        face.dropdown_caret(true)
-            .h(px(28.))
-            .max_w(px(220.))
-            .overflow_hidden()
-            .rounded(px(6.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .tooltip(vault_name::path_tooltip(&self.vault_root))
-            .debug_selector(|| "title-vault".into())
-            .dropdown_menu(move |menu, window, cx| {
-                reader_vaults::menu(menu, menu_reader.clone(), &[], show_hidden, window, cx)
-            })
-            .into_any_element()
     }
 
     #[inline(never)]
