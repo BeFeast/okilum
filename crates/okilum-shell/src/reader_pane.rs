@@ -601,6 +601,21 @@ impl Reader {
         }
     }
 
+    pub(super) fn focus_pane_side(
+        &mut self,
+        left: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|split| split.active_left != left)
+        {
+            self.focus_other_pane(window, cx);
+        }
+    }
+
     /// The window-level views that follow the active pane: Contents and
     /// Linked from, the window title, the session record and the document
     /// itself, re-read in case the source changed while the pane was inactive.

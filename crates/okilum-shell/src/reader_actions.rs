@@ -73,6 +73,8 @@ actions!(
         ToggleNotes,
         ToggleSplit,
         FocusOtherPane,
+        FocusLeftPane,
+        FocusRightPane,
         ToggleBacklinks,
         MaximizeNote,
         ToggleProject,
@@ -518,6 +520,14 @@ pub(super) fn bind_keys(cx: &mut App) {
         // Split view (Oleg, 2026-11-17, #773); the Notes toggle moved to NOTES_KEY.
         KeyBinding::new("secondary-\\", ToggleSplit, ctx),
         KeyBinding::new("secondary-\\", ToggleSplit, Some("Reader > Input")),
+        KeyBinding::new("secondary-alt-left", FocusLeftPane, ctx),
+        KeyBinding::new("secondary-alt-right", FocusRightPane, ctx),
+        KeyBinding::new("secondary-alt-left", FocusLeftPane, Some("Reader > Input")),
+        KeyBinding::new(
+            "secondary-alt-right",
+            FocusRightPane,
+            Some("Reader > Input"),
+        ),
         KeyBinding::new(NOTES_KEY, ToggleNotes, ctx),
         // Layouts that report Shift+backslash as the bar itself.
         #[cfg(not(target_os = "macos"))]

@@ -86,7 +86,9 @@ okilum::FindInNote
 okilum::FindNext
 okilum::FindPrev
 okilum::FocusCurrentFolder
+okilum::FocusLeftPane
 okilum::FocusOtherPane
+okilum::FocusRightPane
 okilum::FormatCode
 okilum::FullTextSearch
 okilum::Heading1

@@ -1798,6 +1798,12 @@ impl Reader {
                     this.focus_other_pane(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &FocusLeftPane, window, cx| {
+                this.focus_pane_side(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusRightPane, window, cx| {
+                this.focus_pane_side(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleBacklinks, window, cx| {
                 this.toggle_panel(reader_layout::Panel::Backlinks, window, cx)
             }))
