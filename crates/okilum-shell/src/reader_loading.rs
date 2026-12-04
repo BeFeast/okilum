@@ -1777,7 +1777,26 @@ impl Reader {
         let Some(pending) = self.pane.pending_open_document.as_ref() else {
             return;
         };
-        let status = pending.content.read(cx).preparation_status();
+        let mut status = pending.content.read(cx).preparation_status();
+        // Before a new window's first draw, Read waits for its parse within
+        // the first-draw budget, so that draw shows the note (#3563).
+        if let Some(deadline) = self.first_draw_deadline.filter(|_| {
+            status.is_none()
+                && !(!self.pane.use_html
+                    && note_opens_in_source(&pending.intent.root, &pending.rel, cx))
+        }) {
+            let content = pending.content.clone();
+            content.update(cx, |state, cx| {
+                state.wait_for_preparation(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    cx,
+                )
+            });
+            status = content.read(cx).preparation_status();
+        }
+        let Some(pending) = self.pane.pending_open_document.as_ref() else {
+            return;
+        };
         // Source does not need the hidden Reader preview. A 10 MiB note's
         // parse is about a second and was the rest of the open after the UI
         // freeze was fixed (#3073). Publish the editor while that parse runs.
@@ -3134,9 +3153,9 @@ impl Reader {
     /// draw shows the note instead of an empty placeholder (#3563). On a
     /// software renderer the placeholder frame blocked the UI thread for
     /// hundreds of milliseconds after the note was ready. Waits at most
-    /// [`FIRST_DOCUMENT_WAIT`] in all, including the code-language and outline
-    /// work a fully parsed note waits for; the remaining events and any work
-    /// past the budget reach the Reader as usual.
+    /// [`FIRST_DOCUMENT_WAIT`] in all, including Read's parse and the
+    /// code-language and outline work a parsed note waits for; the remaining
+    /// events and any work past the budget reach the Reader as usual.
     pub(crate) fn stage_first_before_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(FirstReceiver {
             generation,
