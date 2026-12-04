@@ -8,6 +8,8 @@ mod json_associations;
 mod live;
 #[path = "reader_single_folder_watch.rs"]
 mod single_folder_watch;
+#[cfg(all(test, target_os = "macos"))]
+mod sips_reference;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FileAction {

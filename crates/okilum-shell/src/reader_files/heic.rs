@@ -9,7 +9,7 @@ use super::*;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod primary;
 #[cfg(windows)]
 mod windows;
@@ -144,9 +144,9 @@ fn decode(path: &Path) -> anyhow::Result<Vec<u8>> {
         "HEIC image exceeds the 50 MiB preview limit"
     );
     anyhow::ensure!(looks_like_heif(&source), InvalidHeifHeader);
-    // libheif's converter writes every top-level image; keep only the
-    // primary (#2177). sips and WIC already decode the primary image.
-    #[cfg(target_os = "linux")]
+    // libheif writes all visible stills and sips can choose the first one
+    // even when pitm names another. Preserve the primary in the snapshot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     primary::primary_only(&mut source);
     let snapshot = directory.path().join("source.heic");
     std::fs::write(&snapshot, source)?;

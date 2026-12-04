@@ -97,3 +97,48 @@ Ubuntu 22.04 container.
   fix these, but would also bring the C006 alpha behaviour above.
 - Real pixels on macOS (`sips`) and Windows (WIC) were not part of this
   comparison.
+
+## macOS Reader reference check (#3530)
+
+The `viewers-native` workflow's **macOS HEIF reference pixels** step runs on
+`macos-15`. Its Rust test loads each file through the Reader's HEIF asset
+(including the bounded `sips` conversion and GPUI's PNG decode). The test
+exports the resulting frame or the error string the Reader displays. The
+independent side uses the same pinned C013, MIAF007 and clap_cropped files,
+the repo's `primary-second.heic` and `still.heic`, and the FFmpeg reference
+method above.
+
+The macOS thresholds are exact dimensions, mean absolute RGB delta ≤ 1.5,
+at least 99.5% of RGB samples within 8 levels, and alpha within 1 level.
+The 99.5% threshold allows edge pixels to differ due to chroma upsampling.
+The same comparator requires a mismatch against a mirrored reference for
+every displayed frame. It also requires differences when the reference
+substitutes the first still for the primary or individually perturbs the
+crop, rotation or reflection. A file with a valid `ftyp` box and no image
+items must produce “This image couldn’t be read.”
+
+On the tested ImageIO build, `sips` can pick the first still despite a
+different `pitm`. The Reader marks non-primary items hidden on its private
+snapshot, reusing the Linux HEIF item selection. In the
+[baseline Reader run](https://github.com/BeFeast/okilum/actions/runs/47266596150),
+`primary-second.heic` showed the wrong still (mean RGB delta 126.8332).
+MIAF007 already matched the reference through the full Reader asset path,
+including GPUI's PNG decode.
+
+### Hosted results
+
+GitHub `macos-15` ran macOS **15.8.2 (24H232)**, **sips-316**, and FFmpeg 7.1
+on 2026-12-04. The [Reader run](https://github.com/BeFeast/okilum/actions/runs/47268438194)
+contains the full per-file JSON in the `heif-sips-reference` artifact.
+
+| File | Reader result | Frame | Mean absolute RGB delta | RGB samples within 8 |
+|---|---|---:|---:|---:|
+| C013 | Supported | 300×300 | 0.8549 | 99.8889% |
+| MIAF007 | Supported | 360×640 | 0.7348 | 99.9537% |
+| clap_cropped | Supported | 64×64 | 0.1783 | 100% |
+| primary-second | Supported | 64×48 | 0.1667 | 100% |
+| still | Supported | 64×48 | 0.1667 | 100% |
+| Broken | Malformed, “This image couldn’t be read.” | — | — | — |
+
+All five mirrored references and all eight individual crop, rotation,
+reflection or wrong-primary controls failed the comparator as expected.
