@@ -243,18 +243,139 @@ fn read_preference(path: &Path) -> anyhow::Result<Preference> {
     }
 }
 
+/// A desktop-owned New draft binding that outlives Okilum, which
+/// `--uninstall-data` removes before it purges the preference recording it.
 #[cfg(target_os = "linux")]
-pub(crate) fn remove_persistent_binding(state: &Path) -> anyhow::Result<()> {
-    match read_preference(&state.join("draft-shortcut.json"))?.backend {
-        Some(Kind::Gnome) => gnome::set(None),
-        Some(Kind::Kde) => tokio::runtime::Builder::new_current_thread()
+pub(crate) struct PersistentBinding {
+    file: PathBuf,
+    recorded: Recorded,
+}
+
+#[cfg(target_os = "linux")]
+enum Recorded {
+    Gnome,
+    Kde,
+    /// Malformed, or written by a build with a backend this one lacks.
+    Unreadable(String),
+}
+
+/// What removing a [`PersistentBinding`] did, for the uninstall report.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Removal {
+    pub(crate) removed: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+const GNOME_ITEM: &str = "New draft shortcut in GNOME (custom shortcut \"Okilum: New draft\")";
+
+#[cfg(target_os = "linux")]
+fn kde_item(path: &Path) -> String {
+    format!("{} (New draft shortcut in KDE)", path.display())
+}
+
+/// The binding recorded in `state`. A portal binding has nothing for
+/// Okilum to remove: the portal keeps its own record and offers no unbind.
+#[cfg(target_os = "linux")]
+pub(crate) fn persistent_binding(state: &Path) -> Option<PersistentBinding> {
+    let file = state.join("draft-shortcut.json");
+    let recorded = match read_preference(&file) {
+        Ok(preference) => match preference.backend {
+            Some(Kind::Gnome) => Recorded::Gnome,
+            Some(Kind::Kde) => Recorded::Kde,
+            Some(Kind::Portal) | None => return None,
+        },
+        Err(error) => Recorded::Unreadable(format!("{error:#}")),
+    };
+    Some(PersistentBinding { file, recorded })
+}
+
+#[cfg(target_os = "linux")]
+trait Desktop {
+    /// True when Okilum's custom shortcut was there.
+    fn remove_gnome(&mut self) -> anyhow::Result<bool>;
+    /// The marker-bearing file that was removed, if any.
+    fn remove_kde(&mut self) -> anyhow::Result<Option<PathBuf>>;
+}
+
+#[cfg(target_os = "linux")]
+struct SystemDesktop;
+
+#[cfg(target_os = "linux")]
+impl Desktop for SystemDesktop {
+    fn remove_gnome(&mut self) -> anyhow::Result<bool> {
+        gnome::remove()
+    }
+
+    fn remove_kde(&mut self) -> anyhow::Result<Option<PathBuf>> {
+        tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?
             .block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(5), kde::set(None)).await?
-            }),
-        // The portal session ends when Okilum exits.
-        Some(Kind::Portal) | None => Ok(()),
+                tokio::time::timeout(std::time::Duration::from_secs(5), kde::remove()).await?
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PersistentBinding {
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// One line for the uninstall confirmation list.
+    pub(crate) fn describe(&self) -> String {
+        match &self.recorded {
+            Recorded::Gnome => GNOME_ITEM.into(),
+            Recorded::Kde => kde::desktop_path().map_or_else(
+                |_| "New draft shortcut in KDE".into(),
+                |path| kde_item(&path),
+            ),
+            Recorded::Unreadable(reason) => format!(
+                "Any Okilum New draft shortcut in GNOME or KDE ({} could not be read: {reason})",
+                self.file.display()
+            ),
+        }
+    }
+
+    pub(crate) fn remove(&self) -> anyhow::Result<Removal> {
+        self.remove_with(&mut SystemDesktop)
+    }
+
+    fn remove_with(&self, desktop: &mut impl Desktop) -> anyhow::Result<Removal> {
+        let mut removal = Removal::default();
+        match &self.recorded {
+            Recorded::Gnome => {
+                if desktop.remove_gnome()? {
+                    removal.removed.push(GNOME_ITEM.into());
+                }
+            }
+            Recorded::Kde => removal
+                .removed
+                .extend(desktop.remove_kde()?.as_deref().map(kde_item)),
+            Recorded::Unreadable(reason) => {
+                let file = self.file.display();
+                // The backend is unknown. KDE's marker file proves an owned
+                // binding exists, so a failure there stops uninstall.
+                match desktop.remove_kde() {
+                    Ok(path) => removal.removed.extend(path.as_deref().map(kde_item)),
+                    Err(error) => anyhow::bail!(
+                        "{file} could not be read ({reason}), and the KDE shortcut it may record could not be removed: {error:#}"
+                    ),
+                }
+                // Without GNOME (no gsettings or schema) this check fails on
+                // every other desktop, so it only warns.
+                match desktop.remove_gnome() {
+                    Ok(true) => removal.removed.push(GNOME_ITEM.into()),
+                    Ok(false) => {}
+                    Err(error) => removal.warnings.push(format!(
+                        "{file} could not be read ({reason}), and GNOME could not be checked for an Okilum New draft shortcut: {error:#}. If GNOME Settings → Keyboard → Custom Shortcuts still lists \"Okilum: New draft\", remove it there."
+                    )),
+                }
+            }
+        }
+        Ok(removal)
     }
 }
 
@@ -525,6 +646,127 @@ mod shortcut_tests {
         assert_eq!(shortcut.label(), "Ctrl+Alt+N");
         for invalid in ["n", "Shift+n", "Ctrl+Control+n", "Ctrl+é", "Ctrl+F12"] {
             assert!(Shortcut::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct FakeDesktop {
+        gnome: Option<anyhow::Result<bool>>,
+        kde: Option<anyhow::Result<Option<PathBuf>>>,
+        calls: Vec<&'static str>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Desktop for FakeDesktop {
+        fn remove_gnome(&mut self) -> anyhow::Result<bool> {
+            self.calls.push("gnome");
+            self.gnome.take().expect("unexpected GNOME removal")
+        }
+
+        fn remove_kde(&mut self) -> anyhow::Result<Option<PathBuf>> {
+            self.calls.push("kde");
+            self.kde.take().expect("unexpected KDE removal")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn state_with(json: Option<&str>) -> tempfile::TempDir {
+        let state = tempfile::tempdir().unwrap();
+        if let Some(json) = json {
+            std::fs::write(state.path().join("draft-shortcut.json"), json).unwrap();
+        }
+        state
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn draft_shortcut_uninstall_skips_portal_and_absent_bindings() {
+        for json in [
+            None,
+            Some(r#"{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Portal"}"#),
+            Some(r#"{"enabled":false,"combination":"Ctrl+Alt+N","backend":null}"#),
+        ] {
+            let state = state_with(json);
+            assert!(persistent_binding(state.path()).is_none(), "{json:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn draft_shortcut_uninstall_removes_and_reports_the_recorded_binding() {
+        let state = state_with(Some(
+            r#"{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Kde"}"#,
+        ));
+        let binding = persistent_binding(state.path()).unwrap();
+        let kde = PathBuf::from("/home/u/.local/share/kglobalaccel/x.desktop");
+        let mut desktop = FakeDesktop {
+            kde: Some(Ok(Some(kde.clone()))),
+            ..Default::default()
+        };
+        let removal = binding.remove_with(&mut desktop).unwrap();
+        assert_eq!(desktop.calls, ["kde"]);
+        assert_eq!(removal.removed, [kde_item(&kde)]);
+        assert!(binding.describe().contains("New draft shortcut in KDE"));
+
+        let state = state_with(Some(
+            r#"{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Gnome"}"#,
+        ));
+        let binding = persistent_binding(state.path()).unwrap();
+        assert_eq!(binding.describe(), GNOME_ITEM);
+        let mut desktop = FakeDesktop {
+            gnome: Some(Ok(true)),
+            ..Default::default()
+        };
+        let removal = binding.remove_with(&mut desktop).unwrap();
+        assert_eq!(removal.removed, [GNOME_ITEM]);
+        // An unreachable desktop is an error, so uninstall stops before purging.
+        let mut desktop = FakeDesktop {
+            gnome: Some(Err(anyhow::anyhow!("gsettings: no session bus"))),
+            ..Default::default()
+        };
+        assert!(binding.remove_with(&mut desktop).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn draft_shortcut_uninstall_still_clears_an_unreadable_preference() {
+        for json in [
+            "{not json",
+            r#"{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Hyprland"}"#,
+        ] {
+            let state = state_with(Some(json));
+            let binding = persistent_binding(state.path()).expect(json);
+            let file = state.path().join("draft-shortcut.json");
+            assert!(binding.describe().contains(&file.display().to_string()));
+
+            let kde = PathBuf::from("/k/com.befeast.Okilum.NewDraft.desktop");
+            let mut desktop = FakeDesktop {
+                kde: Some(Ok(Some(kde.clone()))),
+                gnome: Some(Err(anyhow::anyhow!("No such schema"))),
+                ..Default::default()
+            };
+            let removal = binding.remove_with(&mut desktop).unwrap();
+            assert_eq!(desktop.calls, ["kde", "gnome"]);
+            assert_eq!(removal.removed, [kde_item(&kde)]);
+            assert_eq!(removal.warnings.len(), 1);
+            assert!(removal.warnings[0].contains(&file.display().to_string()));
+
+            let mut desktop = FakeDesktop {
+                kde: Some(Ok(None)),
+                gnome: Some(Ok(true)),
+                ..Default::default()
+            };
+            let removal = binding.remove_with(&mut desktop).unwrap();
+            assert_eq!(removal.removed, [GNOME_ITEM]);
+            assert!(removal.warnings.is_empty());
+
+            let mut desktop = FakeDesktop {
+                kde: Some(Err(anyhow::anyhow!("no session bus"))),
+                ..Default::default()
+            };
+            let error = binding.remove_with(&mut desktop).unwrap_err().to_string();
+            assert!(error.contains(&file.display().to_string()), "{error}");
         }
     }
 }

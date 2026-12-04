@@ -1490,11 +1490,17 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         diagnostic_println!("No Okilum data was found for this user. Nothing to remove.");
         return 0;
     }
+    let shortcut = state
+        .as_deref()
+        .and_then(crate::draft_shortcut::persistent_binding);
     diagnostic_println!(
         "This removes Okilum's settings, history, caches and search index for this user:"
     );
     for target in &targets {
         diagnostic_println!("  {}", target.display());
+    }
+    if let Some(shortcut) = &shortcut {
+        diagnostic_println!("  {}", shortcut.describe());
     }
     diagnostic_println!(
         "Your notes stay where they are. Unsaved drafts are saved to Documents first."
@@ -1543,15 +1549,17 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         diagnostic_error!("{reason}\nNothing was removed.");
         return 2;
     }
-    if let Err(error) = state
-        .as_deref()
-        .map(crate::draft_shortcut::remove_persistent_binding)
-        .transpose()
-    {
-        diagnostic_error!("Could not remove the New draft shortcut: {error:#}");
-        return 2;
-    }
-    let mut report = purge(&roots(), state.as_deref(), &temp, &documents);
+    let (mut report, shortcut) = match purge_after_shortcut(
+        shortcut.as_ref(),
+        crate::draft_shortcut::PersistentBinding::remove,
+        || purge(&roots(), state.as_deref(), &temp, &documents),
+    ) {
+        Ok(done) => done,
+        Err(message) => {
+            diagnostic_error!("{message}");
+            return 2;
+        }
+    };
     if let (Some(home), Some(prepared)) = (desktop_home.as_deref(), prepared) {
         apply_appimage_uninstall(home, Ok(prepared), &mut report);
     }
@@ -1560,6 +1568,12 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
             Ok(()) => report.removed.push(lock),
             Err(error) => report.failed.push((lock, error.to_string())),
         }
+    }
+    for item in &shortcut.removed {
+        diagnostic_println!("Removed {item}");
+    }
+    for warning in &shortcut.warnings {
+        diagnostic_error!("{warning}");
     }
     for path in &report.removed {
         diagnostic_println!("Removed {}", path.display());
@@ -1581,6 +1595,31 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     } else {
         1
     }
+}
+
+/// Removes the recorded desktop shortcut, then purges. A failed removal
+/// returns before the purge, so `draft-shortcut.json` stays for a retry.
+#[cfg(target_os = "linux")]
+fn purge_after_shortcut(
+    shortcut: Option<&crate::draft_shortcut::PersistentBinding>,
+    remove: impl FnOnce(
+        &crate::draft_shortcut::PersistentBinding,
+    ) -> anyhow::Result<crate::draft_shortcut::Removal>,
+    purge: impl FnOnce() -> Report,
+) -> Result<(Report, crate::draft_shortcut::Removal), String> {
+    let removal = match shortcut {
+        Some(shortcut) => remove(shortcut).map_err(|error| {
+            format!(
+                "Could not remove the New draft shortcut: {error:#}\n\
+                 Sync services may have been stopped; nothing else was removed.\n\
+                 Run okilum --uninstall-data again from the desktop session, or remove the \
+                 shortcut in the desktop's keyboard settings, delete {}, and run it again.",
+                shortcut.file().display()
+            )
+        })?,
+        None => Default::default(),
+    };
+    Ok((purge(), removal))
 }
 
 /// Sync enrollment serialises through a lock in `/tmp` (see the sync controller).
@@ -4470,6 +4509,65 @@ mod tests {
             production.contains("b dirs::z"),
             "positive control: code after the module stays"
         );
+    }
+
+    /// #3566: a failed shortcut removal stops before the purge; a removed
+    /// binding reaches the report; no recorded binding is a no-op.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uninstall_removes_the_draft_shortcut_before_purging() {
+        use crate::draft_shortcut::{persistent_binding, Removal};
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("draft-shortcut.json");
+        write(
+            &file,
+            r#"{"enabled":true,"combination":"Ctrl+Alt+N","backend":"Gnome"}"#,
+        );
+        let binding = persistent_binding(state.path()).unwrap();
+
+        let mut purged = false;
+        let error = purge_after_shortcut(
+            Some(&binding),
+            |_| Err(anyhow::anyhow!("gsettings: no session bus")),
+            || {
+                purged = true;
+                Report::default()
+            },
+        )
+        .unwrap_err();
+        assert!(!purged, "purge must not run after a failed removal");
+        assert!(error.contains("no session bus"), "{error}");
+        assert!(error.contains(&file.display().to_string()), "{error}");
+
+        let removed = Removal {
+            removed: vec!["New draft shortcut in GNOME".into()],
+            warnings: Vec::new(),
+        };
+        let (_, removal) = purge_after_shortcut(
+            Some(&binding),
+            |_| {
+                Ok(Removal {
+                    removed: removed.removed.clone(),
+                    warnings: Vec::new(),
+                })
+            },
+            Report::default,
+        )
+        .unwrap();
+        assert_eq!(removal, removed);
+
+        let mut purged = false;
+        let (_, removal) = purge_after_shortcut(
+            None,
+            |_| panic!("no recorded binding, nothing to remove"),
+            || {
+                purged = true;
+                Report::default()
+            },
+        )
+        .unwrap();
+        assert!(purged);
+        assert_eq!(removal, Removal::default());
     }
 
     /// #3308: exec denial must return to the running image and leave its launcher.

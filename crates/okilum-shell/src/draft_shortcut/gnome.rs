@@ -53,6 +53,17 @@ pub(super) fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
     update(&mut GSettings, binding.as_deref().zip(command.as_deref()))
 }
 
+/// Removes the owned custom shortcut; true when it was there.
+pub(super) fn remove() -> anyhow::Result<bool> {
+    remove_owned(&mut GSettings)
+}
+
+fn remove_owned(store: &mut impl Store) -> anyhow::Result<bool> {
+    let owned = store.read(&format!("{CUSTOM}:{OWN}"), "name")? == format!("'{NAME}'");
+    update(store, None)?;
+    Ok(owned)
+}
+
 pub(super) fn refresh() -> anyhow::Result<()> {
     refresh_command(&mut GSettings, launch_command)
 }
@@ -307,5 +318,19 @@ mod tests {
         assert_eq!(store.read(&own, "binding").unwrap(), "'<Control><Alt>m'");
         update(&mut store, None).unwrap();
         assert_eq!(store.0, before);
+    }
+
+    #[test]
+    fn draft_shortcut_uninstall_reports_only_an_owned_gnome_entry() {
+        let mut store = Memory::default();
+        store.write(MEDIA, LIST, "['/custom/other/']").unwrap();
+        assert!(!remove_owned(&mut store).unwrap());
+        update(&mut store, Some(("<Control><Alt>n", "okilum --new-draft"))).unwrap();
+        assert!(remove_owned(&mut store).unwrap());
+        assert_eq!(
+            paths(&store.read(MEDIA, LIST).unwrap()).unwrap(),
+            ["/custom/other/"]
+        );
+        assert!(!remove_owned(&mut store).unwrap());
     }
 }
