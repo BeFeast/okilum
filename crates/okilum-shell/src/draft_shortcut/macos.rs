@@ -130,8 +130,8 @@ pub(super) fn start(preference: Preference, cx: &mut App) {
             }
             if let Ok((service, remote)) = probe {
                 let remote_active = remote == Some(true);
-                if (remote.is_some() && !state.macos.agent_has_key)
-                    || (state.macos.agent_has_key && !remote_active)
+                if state.macos.agent_has_key != remote_active
+                    || (remote.is_some() && !remote_active)
                     || service != state.macos.service
                 {
                     update(state.preference.clone(), false, false, cx);
@@ -298,6 +298,7 @@ pub(crate) fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
         !state.busy,
         "Wait for the New draft shortcut update to finish, then retry."
     );
+    local(None)?;
     let state = cx.global_mut::<State>();
     state.macos.uninstalling = true;
     Ok(state.macos.managed.then(|| state.path.clone()))

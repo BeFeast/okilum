@@ -26,12 +26,6 @@ done
 [[ $(lipo -archs "$APP/$SUPERVISOR_RELATIVE") == arm64 ]]
 supervisor_sign "$APP" "$OKILUM_SIGNING_IDENTITY" "$BUNDLE_ID" --timestamp
 codesign -dv --verbose=4 "$APP/$SUPERVISOR_RELATIVE" 2>&1 | grep -Fx "TeamIdentifier=$TEAM_ID" >/dev/null
-DRAFT_AGENT="$APP/Contents/MacOS/okilum-draft-shortcut"
-if [[ -f $DRAFT_AGENT ]]; then
-    [[ $(lipo -archs "$DRAFT_AGENT") == arm64 ]]
-    draft_shortcut_sign "$DRAFT_AGENT" "$OKILUM_SIGNING_IDENTITY" "$BUNDLE_ID"         ${SIGNING_KEYCHAIN_ARGS[@]+"${SIGNING_KEYCHAIN_ARGS[@]}"} --timestamp
-    codesign -dv --verbose=4 "$DRAFT_AGENT" 2>&1 | grep -Fx "TeamIdentifier=$TEAM_ID" >/dev/null
-fi
 codesign ${SIGNING_KEYCHAIN_ARGS[@]+"${SIGNING_KEYCHAIN_ARGS[@]}"} --force --options runtime --timestamp --sign "$OKILUM_SIGNING_IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUTPUT/notarization-app.zip"

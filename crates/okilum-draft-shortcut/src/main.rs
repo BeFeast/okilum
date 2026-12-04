@@ -75,8 +75,12 @@ mod agent {
         }
         let (launch, presses) = std::sync::mpsc::sync_channel(8);
         let app = bundle.clone();
+        let preference_path = path.clone();
         std::thread::spawn(move || {
             while presses.recv().is_ok() {
+                if !load(&preference_path).is_ok_and(|pref| pref.enabled) {
+                    continue;
+                }
                 // LaunchServices always delivers --args to a fresh process
                 // with -n. Okilum's existing single-instance route delivers
                 // the draft to a running UI, including during startup or Quit.
