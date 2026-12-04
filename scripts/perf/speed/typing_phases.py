@@ -15,9 +15,9 @@ CLOCK_MONOTONIC stamps from the ``editor_latency_frame`` event:
 
 With a frame-trace build (scripts/perf/build-linux-trace.sh) and ``--trace``,
 the frame is split further into request_layout/layout/prepaint/paint/present
-from the [frame] line that ends inside it. Report-only, never a gate.
+from the [frame] line that ends inside it. Report-only unless a bound is passed.
 
-usage: typing_phases.py BINARY OUTDIR [--rounds N] [--trace]
+usage: typing_phases.py BINARY OUTDIR [--rounds N] [--trace] [--max-median-tick-ms MS]
 """
 import argparse
 import json
@@ -72,7 +72,11 @@ def main():
     parser.add_argument("outdir", type=Path)
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--trace", action="store_true", help="the binary is a frame-trace build")
+    parser.add_argument("--max-median-tick-ms", type=float,
+                        help="regression check: bound mutation-to-frame-start on an idle X11 display")
     args = parser.parse_args()
+    if args.rounds < 2:
+        parser.error("--rounds must include a warmup and at least one measured round")
     out = args.outdir.resolve()
     out.mkdir(parents=True)
     files = notes.checked()
@@ -111,6 +115,8 @@ def main():
                                         for k in draws[0]} if draws else None
     (out / "phases.json").write_text(json.dumps({"rows": rows, "median": summary}, indent=2))
     print(json.dumps({"median": summary}, indent=2))
+    if args.max_median_tick_ms is not None and summary["tick"] > args.max_median_tick_ms:
+        sys.exit(f"median tick {summary['tick']:.3f} ms exceeds {args.max_median_tick_ms:g} ms")
 
 
 def run(binary, base, files, rnd, deadline, trace):

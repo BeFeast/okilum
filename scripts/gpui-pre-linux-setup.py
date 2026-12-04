@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Recreate/verify checksum-pinned gpui-pre-linux: external data drops (#1615) and the
-Wayland window geometry update on a client inset change (#3261)."""
+"""Recreate/verify checksum-pinned gpui-pre-linux and its approved patches."""
 import argparse
 import importlib.util
 from pathlib import Path
