@@ -87,6 +87,10 @@ impl Sources {
         })
     }
 
+    pub fn is_vault_root(&self) -> bool {
+        self.state.as_os_str().is_empty()
+    }
+
     pub fn changed(&self, changes: &crate::Changes) -> bool {
         let questions = self.state.join(QUESTIONS_PATH);
         crate::now_feed::snapshot_changed(changes)
@@ -181,7 +185,7 @@ impl Sources {
 
     /// Items of this folder's projects; the vault root keeps every project.
     fn control_plane(&self, root: &Path) -> crate::control_plane::Fold {
-        let mut fold = crate::control_plane::load(root, None).fold;
+        let mut fold = crate::control_plane::load_fold(root);
         crate::control_plane::view::retain_folder(&mut fold, &self.state);
         fold
     }

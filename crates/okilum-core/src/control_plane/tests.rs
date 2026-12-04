@@ -391,3 +391,57 @@ fn log_names_are_month_files_only() {
     assert!(!is_log_name("2026-12.json"));
     assert!(!is_log_name("x2026-12.jsonl"));
 }
+
+#[test]
+fn reads_and_orders_a_200_project_rollup_within_the_dashboard_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let projects: serde_json::Map<String, serde_json::Value> = (0..200)
+        .map(|project| {
+            let slug = format!("project-{project:03}");
+            let open = u64::from(project < 25);
+            let blocking = u64::from(project == 4 || project == 8);
+            let stamp = format!("2026-12-04T{:02}:00:00Z", 23 - project % 24);
+            let topics: serde_json::Map<String, serde_json::Value> = (0..4)
+                .map(|topic| {
+                    (
+                        format!("{slug}/topic-{topic}"),
+                        serde_json::json!({
+                            "title": "Prepare the next release and verify it on both platforms",
+                            "open": if topic == 0 { open } else { 0 },
+                            "blocking": if topic == 0 { blocking } else { 0 },
+                            "last_at": stamp
+                        }),
+                    )
+                })
+                .collect();
+            (
+                slug,
+                serde_json::json!({
+                    "open": open, "blocking": blocking, "last_at": stamp, "topics": topics
+                }),
+            )
+        })
+        .collect();
+    let encoded = serde_json::to_vec(&serde_json::json!({
+        "schema": ROLLUP_SCHEMA, "generated": "2026-12-04T23:00:00Z",
+        "open": 25, "blocking": 2, "projects": projects
+    }))
+    .unwrap();
+    assert!(encoded.len() <= 300_000);
+    write(root.path(), ROLLUP_PATH, &encoded);
+
+    let start = std::time::Instant::now();
+    let RollupOutcome::Ready { rollup } = load_rollup(root.path()) else {
+        panic!("expected rollup");
+    };
+    let parsed = start.elapsed();
+    let (rows, quiet) = view::rollup_projects(&rollup);
+    assert_eq!((rows.len(), quiet), (25, 175));
+    assert_eq!((rows[0].0, rows[1].0), ("project-008", "project-004"));
+    println!(
+        "200 projects, {} bytes: read + parse {:?}, read + parse + order {:?}",
+        encoded.len(),
+        parsed,
+        start.elapsed()
+    );
+}

@@ -24,6 +24,7 @@ pub mod view;
 pub const ITEMS_SCHEMA: &str = "control-plane-items/v1";
 pub const ROLLUP_SCHEMA: &str = "control-plane-rollup/v1";
 pub const ROLLUP_NAME: &str = "control-plane.json";
+pub const ROLLUP_PATH: &str = "@views/out/control-plane.json";
 /// One month of one project's revisions. Bodies are capped at 4,000 characters
 /// by the writer, so this holds well over a thousand revisions.
 pub const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -278,6 +279,19 @@ pub struct ControlPlane {
 /// Reads every item log under `vault_root` and the rollup. File IO: call from a
 /// worker, never from render. `project` keeps one project in both results.
 pub fn load(vault_root: &Path, project: Option<&str>) -> ControlPlane {
+    let mut fold = load_fold(vault_root);
+    let mut rollup = load_rollup(vault_root);
+    if let Some(project) = project {
+        fold.retain_project(project);
+        if let RollupOutcome::Ready { rollup } = &mut rollup {
+            rollup.projects.retain(|name, _| name == project);
+        }
+    }
+    ControlPlane { fold, rollup }
+}
+
+/// Reads the item logs. The Projects card can load the rollup independently.
+pub fn load_fold(vault_root: &Path) -> Fold {
     let mut problems = Vec::new();
     let mut inputs = Vec::new();
     for path in find_logs(vault_root, &mut problems) {
@@ -298,14 +312,20 @@ pub fn load(vault_root: &Path, project: Option<&str>) -> ControlPlane {
     );
     problems.append(&mut fold.problems);
     fold.problems = problems;
-    let mut rollup = load_rollup(vault_root);
-    if let Some(project) = project {
-        fold.retain_project(project);
-        if let RollupOutcome::Ready { rollup } = &mut rollup {
-            rollup.projects.retain(|name, _| name == project);
-        }
-    }
-    ControlPlane { fold, rollup }
+    fold
+}
+
+pub fn rollup_changed(changes: &crate::Changes) -> bool {
+    changes.rescan
+        || changes
+            .changed
+            .iter()
+            .chain(&changes.removed)
+            .any(|path| path == ROLLUP_PATH)
+        || changes
+            .directories
+            .iter()
+            .any(|path| matches!(path.as_str(), "@views" | "@views/out" | ROLLUP_PATH))
 }
 
 pub fn load_rollup(vault_root: &Path) -> RollupOutcome {

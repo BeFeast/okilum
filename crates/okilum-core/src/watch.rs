@@ -409,6 +409,13 @@ impl VaultWatcher {
                     relevant = true;
                     continue;
                 }
+                if relative == Path::new(crate::control_plane::ROLLUP_PATH) {
+                    self.pending
+                        .directories
+                        .insert(crate::control_plane::ROLLUP_PATH.into());
+                    relevant = true;
+                    continue;
+                }
                 // View schemas and JSONL sources are attachments. Reconcile
                 // their parent without adding them to the Markdown source bank.
                 if (relative.starts_with("@Schema")

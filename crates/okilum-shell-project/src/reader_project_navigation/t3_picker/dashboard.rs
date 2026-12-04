@@ -90,6 +90,8 @@ pub(super) struct Dashboard {
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
+    rollup: Option<okilum_core::control_plane::RollupOutcome>,
+    rollup_load: Option<Task<()>>,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -338,15 +340,36 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             }));
         }
     }
-    if dashboard.vault_sources != sources {
+    let scope_changed = dashboard.vault_sources != sources;
+    if scope_changed {
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
         dashboard.vault_blocks = Blocks::default();
-    } else if !changes.is_some_and(|changes| {
-        sources
-            .as_ref()
-            .is_some_and(|sources| sources.changed(changes))
-    }) {
+        dashboard.rollup_load.take();
+        dashboard.rollup = None;
+    }
+    if sources.as_ref().is_some_and(Sources::is_vault_root)
+        && (scope_changed || changes.is_some_and(okilum_core::control_plane::rollup_changed))
+    {
+        let rollup_root = root.clone();
+        dashboard.rollup_load = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { okilum_core::control_plane::load_rollup(&rollup_root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.navigation_mut().t3.dashboard.rollup = Some(outcome);
+                cx.notify();
+            });
+        }));
+    }
+    if !scope_changed
+        && !changes.is_some_and(|changes| {
+            sources
+                .as_ref()
+                .is_some_and(|sources| sources.changed(changes))
+        })
+    {
         return;
     }
     let Some(sources) = sources else {

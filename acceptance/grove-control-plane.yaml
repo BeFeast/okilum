@@ -6,6 +6,8 @@ features:
 preferences:
   note_open_mode: read
 ready_text: Workspace entry
+rig:
+  persistent_pointer: true
 region: [0, 38, 1040, 710]
 generate:
   - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
@@ -41,3 +43,15 @@ steps:
     text_absent: Archived proposal
   - id: root-index
     text_order: [Maintain the shared archive, Kiln delivery]
+  - id: refresh-rollup
+    vault_replace:
+      path: '@views/out/control-plane.json'
+      before: '"printing":{"open":0'
+      after: '"printing":{"open":1'
+    wait: 1
+    text: Printing Room
+  - id: project
+    click_word: Ceramic
+    click_region: [414, 235, 365, 195]
+    wait: 2
+    text_order: [Ceramic Studio, Prepare the kiln]

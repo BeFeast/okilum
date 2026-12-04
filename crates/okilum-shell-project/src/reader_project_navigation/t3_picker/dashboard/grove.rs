@@ -1,5 +1,7 @@
 //! The vault-root dashboard joins the active T3 snapshots with the item fold.
+//! Projects counts and priority come exclusively from the overseer's rollup.
 use super::*;
+use okilum_core::control_plane::{Rollup, RollupOutcome};
 
 #[derive(Default)]
 struct Group {
@@ -32,6 +34,7 @@ pub(super) fn cards<H: Host>(
     let blocks = &directory.dashboard.vault_blocks;
     let now = chrono::Local::now();
     let fold = topic::fold(host);
+    let rollup = directory.dashboard.rollup.as_ref();
     let mut entries: Vec<_> = directory.all_entries().collect();
     // Prefer the local T3 entry when the same project is linked twice.
     entries.sort_by_key(|entry| entry.peer.is_some());
@@ -221,12 +224,22 @@ pub(super) fn cards<H: Host>(
             done.push(project_group::<H>(&name, group.done, cx));
         }
     }
-    let notes = recent_notes_card(host, root_entry, now, cx);
+    let projects = match rollup {
+        Some(RollupOutcome::Ready { rollup }) => projects_card::<H>(rollup, &by_slug, cx),
+        Some(RollupOutcome::Invalid { error }) => {
+            card("Проекты", "", cx).child(format!("Не удалось прочитать сводку: {error}"))
+        }
+        Some(RollupOutcome::Absent) if fold.is_none() => {
+            recent_notes_card(host, root_entry, now, cx)
+        }
+        Some(RollupOutcome::Absent) => card("Проекты", "", cx).child("Сводка ещё не появилась."),
+        None => card("Проекты", "", cx).child("Загрузка сводки…"),
+    };
     vec![
         activity_card::<H>("Ждёт тебя", waiting, "Нет открытых вопросов.", cx),
         activity_card::<H>("Работают сейчас", running, "Нет активных задач.", cx),
         activity_card::<H>("Сделано сегодня", done, "Пока нет результатов.", cx),
-        notes,
+        projects,
     ]
 }
 
@@ -263,4 +276,49 @@ fn activity_card<H: Host>(
             )
         })
         .when(empty, |card| card.child(div().text_sm().child(empty_label)))
+}
+
+fn projects_card<H: Host>(
+    rollup: &Rollup,
+    entries: &BTreeMap<String, &T3Entry>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let (rows, quiet) = view::rollup_projects(rollup);
+    let palette = okilum_shell_kit::brand::palette(cx);
+    card(
+        "Проекты",
+        format!("{} срочно · {} открыто", rollup.blocking, rollup.open),
+        cx,
+    )
+    .children(rows.into_iter().map(|(slug, project)| {
+        let entry = entries.get(slug).copied();
+        let row = item_row::<H>(
+            None,
+            entry.map_or_else(|| slug.to_owned(), |entry| entry.project.name.clone()),
+            Some(format!(
+                "{} срочно · {} открыто",
+                project.blocking, project.open
+            )),
+            cx,
+        );
+        div()
+            .id(SharedString::from(format!("grove-project-{slug}")))
+            .child(row)
+            .when_some(entry, |row, entry| {
+                let id = entry.id.clone();
+                row.cursor_pointer()
+                    .hover(|row| row.text_color(palette.link))
+                    .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                        super::super::enter_t3_project(host, &id, window, cx);
+                    }))
+            })
+    }))
+    .when(quiet > 0, |card| {
+        card.child(
+            div()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child(format!("{quiet} проектов без новостей")),
+        )
+    })
 }

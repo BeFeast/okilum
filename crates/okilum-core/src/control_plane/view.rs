@@ -7,7 +7,7 @@ use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 
-use super::{Fold, FoldedItem, Kind, Status, TopicFold};
+use super::{Fold, FoldedItem, Kind, Rollup, RollupProject, Status, TopicFold};
 
 /// Host of `okilum://control-plane?v=1&topic=<topic id>` (the link the overseer
 /// writes into every item's `links` as «тема в Пульте»).
@@ -185,6 +185,43 @@ pub fn recent_topics(fold: &Fold) -> Vec<&TopicFold> {
             .then_with(|| a.id.cmp(&b.id))
     });
     rows
+}
+
+/// Project rows from the rollup alone, with all zero-count projects collapsed.
+pub fn rollup_projects(rollup: &Rollup) -> (Vec<(&str, &RollupProject)>, usize) {
+    let mut rows = Vec::new();
+    let mut quiet = 0;
+    for (slug, project) in &rollup.projects {
+        if project.open == 0 && project.blocking == 0 {
+            quiet += 1;
+            continue;
+        }
+        // v1 gives the last activity, so for a blocking project use the oldest
+        // known activity among blocking topics, then fall back to the project.
+        let activity = project
+            .topics
+            .values()
+            .filter(|topic| topic.blocking > 0)
+            .filter_map(|topic| topic.last_at.as_deref().and_then(parse_at))
+            .min()
+            .or_else(|| project.last_at.as_deref().and_then(parse_at));
+        rows.push((
+            (
+                project.blocking == 0,
+                activity.is_none(),
+                activity,
+                slug.as_str(),
+            ),
+            project,
+        ));
+    }
+    rows.sort_by_key(|(key, _)| *key);
+    (
+        rows.into_iter()
+            .map(|((_, _, _, slug), project)| (slug, project))
+            .collect(),
+        quiet,
+    )
 }
 
 /// One block of the topic column: an item, the corrections shown under it
