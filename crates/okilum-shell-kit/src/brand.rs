@@ -479,16 +479,12 @@ pub struct ReaderPalette {
     pub code_language: Option<CodeLanguageBadge>,
 }
 
-/// A code block language label drawn as a chip (#3486), e.g. Obsidianite's
-/// uppercase accent badge on a dark background. Paint only: the label keeps
-/// the layout box of its plain text.
+/// Paint for the existing code block language label (#3486, #3555).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CodeLanguageBadge {
     pub color: Hsla,
     /// The rounded chip behind the label; `None` draws no chip.
     pub background: Option<Hsla>,
-    /// Show the label in capitals.
-    pub uppercase: bool,
 }
 
 /// Status roles may fall back to the brand tokens; every other role must be
@@ -749,7 +745,8 @@ pub fn theme_palette(theme: ThemeId, dark: bool) -> Palette {
     tokens(theme, dark).0
 }
 
-/// The `codeLanguage` slot (#3486): `{color, background?, uppercase?}`.
+/// The `codeLanguage` slot: `{color, background?}`. Legacy `uppercase`
+/// fields are ignored so the palette never changes the shaped label.
 fn parse_code_language(json: Option<&serde_json::Value>) -> Option<CodeLanguageBadge> {
     let slot = json?.get("codeLanguage")?;
     let slot_color = |key: &str| {
@@ -759,9 +756,6 @@ fn parse_code_language(json: Option<&serde_json::Value>) -> Option<CodeLanguageB
     Some(CodeLanguageBadge {
         color: slot_color("color")?,
         background: slot_color("background"),
-        uppercase: slot
-            .get("uppercase")
-            .is_some_and(|u| u.as_bool().expect("validated decoration flag")),
     })
 }
 
@@ -2211,10 +2205,9 @@ mod tests {
             if dark {
                 assert_eq!(task.checked_text, parse_color("#0ed2f780"));
             }
-            // #3486: accent capitals and reading contrast on the chip.
+            // #3486: accent text and reading contrast on the chip.
             let badge = r.code_language.expect("Obsidianite fills codeLanguage");
             assert_eq!(badge.color, p.accent, "code language badge in the accent");
-            assert!(badge.uppercase, "code language badge in capitals");
             let chip = badge.background.expect("code language chip");
             assert!(contrast(badge.color, chip) >= 4.5, "badge text on its chip");
             // #3483: blockquote lead mark is Obsidianite's `!!` in accent (3:1 non-text).

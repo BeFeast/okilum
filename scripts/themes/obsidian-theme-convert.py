@@ -1618,10 +1618,8 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     chip = _color_in(background, resolver) if background else None
                     if chip:
                         badge["background"] = to_hex(opaque(chip))
-                    if resolver.substitute(props.get("text-transform", "")).strip() == "uppercase":
-                        badge["uppercase"] = True
                     deco["codeLanguage"] = badge
-                    for p in ("color", "background", "background-color", "text-transform"):
+                    for p in ("color", "background", "background-color"):
                         used.add((idx, p))
                 except Unresolved as err:
                     notes.append(f"codeLanguage (L{rule.line}): {err}")

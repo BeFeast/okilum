@@ -212,8 +212,7 @@
       },
       "codeLanguage": {
         "color": "#087a91",
-        "background": "#fbfafd",
-        "uppercase": true
+        "background": "#fbfafd"
       },
       "taskBox": {
         "size": 20,
@@ -293,8 +292,7 @@
       },
       "codeLanguage": {
         "color": "#0fb6d6",
-        "background": "#100e17",
-        "uppercase": true
+        "background": "#100e17"
       },
       "taskBox": {
         "size": 20,
