@@ -1,0 +1,14 @@
+[package]
+name = "okilum-shell-editor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Pure Markdown editor transformations below the okilum app crate (#3515,
+# epic #3241): list continuation, list indent/outdent and code fence
+# assistance over plain text and byte ranges. No GPUI, no editor state, no
+# file access; the app crate applies the edits as one Undo step.
+
+[dependencies]
+okilum-core = { workspace = true, default-features = false }

@@ -12,7 +12,6 @@
 //! one Undo step; Backspace right after a typed autoformat takes back only
 //! the autoformat (patch 0088). Keys are matched by key position, so Russian
 //! and Hebrew layouts reach them too.
-pub(super) mod fences;
 
 use super::ime_guard::Trigger;
 use super::lists::{self, Edit, ListEdit};
@@ -20,6 +19,7 @@ use super::*;
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
 use okilum_core::source_classifier::{self, Style};
 use okilum_core::source_projection::Snapshot;
+use okilum_shell_editor::reader_editor::format::{fences, run_before};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -212,14 +212,6 @@ fn styles(text: &str, block: Range<usize>) -> Vec<(Style, Range<usize>)> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn run_before(text: &str, at: usize, mark: u8) -> usize {
-    text.as_bytes()[..at]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == mark)
-        .count()
 }
 
 fn run_after(text: &str, at: usize, mark: u8) -> usize {
@@ -609,7 +601,11 @@ pub(crate) fn typed(
     let selection = past_bom(text, selection);
     if pairing.fences {
         if let Some(edit) = fences::typed(text, selection.clone(), ch) {
-            return Some(edit);
+            return Some(TypedEdit {
+                insert_typed: edit.insert_typed,
+                edits: edit.edits,
+                selection: edit.selection,
+            });
         }
     }
     if !may_format(ch, !selection.is_empty(), pairing)

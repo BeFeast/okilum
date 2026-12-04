@@ -6503,6 +6503,7 @@ dependencies = [
  "okilum-paste",
  "okilum-safe-write",
  "okilum-shell-brain",
+ "okilum-shell-editor",
  "okilum-shell-kit",
  "okilum-shell-logs",
  "okilum-shell-platform",
@@ -6583,6 +6584,13 @@ dependencies = [
  "time",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "okilum-shell-editor"
+version = "0.1.0"
+dependencies = [
+ "okilum-core",
 ]
 
 [[package]]
