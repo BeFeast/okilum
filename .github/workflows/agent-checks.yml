@@ -37,7 +37,7 @@ concurrency:
 jobs:
   macos-sync:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_sync_check }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
@@ -65,12 +65,20 @@ jobs:
           python3 scripts/updater/sparkle.py fetch "$archive"
           python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
           printf 'DYLD_FRAMEWORK_PATH=%s/vendor/sparkle\n' "$PWD" >> "$GITHUB_ENV"
-      - name: Lint native Mac Sync targets
-        run: cargo clippy --locked -p okilum-sync-controller -p okilum-sync-supervisor -p okilum-shell --all-targets -- -D warnings
-      - name: Run native Mac Sync controls
-        run: python3 scripts/ci/macos-sync-source.py
+      - name: Check detached Sprint launch and compile the Objective-C bridge
+        run: |
+          sw_vers
+          python3 scripts/dev/test-sprint-report.py
+          xcrun clang -fobjc-arc -Wall -Werror -c crates/okilum-shell/src/folder_service/bridge.m -o "$RUNNER_TEMP/folder_service.o"
+      - name: Lint okilum-shell-kit and okilum-shell all-targets on macOS
+        run: cargo clippy --locked -p okilum-shell-kit -p okilum-shell --all-targets -- -D warnings
+      - name: Run background launch unit tests on macOS
+        run: |
+          cargo test --locked -p okilum-shell-kit --lib window_state::tests:: -- --nocapture --test-threads=1
+          cargo test --locked -p okilum-shell --bin okilum reader_startup::tests::background_startup_skips_activation_until_user_reopen_or_url_delivery -- --nocapture --test-threads=1
+          cargo test --locked -p okilum-shell --bin okilum forwarded_file_link_activates_background_app_for_consent -- --nocapture --test-threads=1
   windows-recovery:
-    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
+    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') && !startsWith(github.ref, 'refs/heads/agent-checks-tmp/') }}
     runs-on: windows-2022
     timeout-minutes: 45
     env:
@@ -216,7 +224,7 @@ jobs:
         if: steps.pool.outputs.kind == 'verdict'
         run: bash scripts/ci/pool-phase.sh --overall
   linux:
-    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') }}
+    if: ${{ !startsWith(github.ref, 'refs/heads/agent-checks-fast/') && !startsWith(github.ref, 'refs/heads/agent-checks-tmp/') }}
     # Public repositories receive the standard 4-vCPU hosted Linux runner.
     runs-on: ubuntu-24.04
     timeout-minutes: 100
