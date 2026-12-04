@@ -2014,6 +2014,8 @@ pub(crate) fn open_reader_window(
                 reader.attach_session(session, selected, window, cx)
             });
         }
+        // The draw below is the window's first frame: let it show the note.
+        reader.update(cx, |reader, cx| reader.stage_first_before_draw(window, cx));
         let weak = reader.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             request_reader_close(&weak, "native platform request", window, cx)

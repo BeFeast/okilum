@@ -648,6 +648,10 @@ struct Reader {
     #[cfg(any(unix, windows))]
     move_index: Option<Arc<okilum_core::link_rewrite::CandidateIndex>>,
     loading: Option<reader_loading::Loading>,
+    /// See [`Reader::stage_first_before_draw`].
+    first_receiver: Option<reader_loading::FirstReceiver>,
+    /// Set while a new window waits for its first note before its first draw.
+    first_draw_deadline: Option<std::time::Instant>,
     queued_edit_note: Option<String>,
     /// An external link opened while editing: once its note is accepted, the
     /// editor returns there with the caret on the link's line (#1049).

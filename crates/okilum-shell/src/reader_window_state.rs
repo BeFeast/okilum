@@ -113,6 +113,8 @@ impl Reader {
             panel_capture: Default::default(),
             ui_state: Default::default(),
             loading: None,
+            first_receiver: None,
+            first_draw_deadline: None,
             queued_edit_note: None,
             pending_link_edit: None,
             side_panels: [None, None],
