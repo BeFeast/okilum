@@ -279,10 +279,14 @@ fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
                 || !body["params"]["index"].is_string()
             {
                 (400, json!({"error":"flat params with index required"}))
-            } else if unsupported_kql(&body["params"]["query"]) {
+            } else if let Some(error) = kql_error(&body["params"]["query"]) {
                 (
                     400,
-                    json!({"error":"non-empty KQL is unsupported by the synthetic server"}),
+                    json!({
+                        "statusCode": 400,
+                        "error": "Bad Request",
+                        "message": format!("KQL syntax error: {error}")
+                    }),
                 )
             } else if let Some(status) = s.scenario.failure_status {
                 (status, json!({"error":"synthetic echo test-secret"}))
@@ -477,16 +481,18 @@ fn clauses(value: &Value) -> Vec<&Value> {
         |a| a.iter().collect(),
     )
 }
-fn unsupported_kql(query: &Value) -> bool {
+fn kql_error(query: &Value) -> Option<String> {
     if let Some(kql) = query.get("kql") {
-        return kql["query"]
-            .as_str()
-            .is_none_or(|text| !text.trim().is_empty());
+        let Some(text) = kql["query"].as_str() else {
+            return Some("KQL query must be a string".into());
+        };
+        return kql::parse(text).err();
     }
-    query.get("bool").is_some_and(|b| {
+    query.get("bool").and_then(|b| {
         ["filter", "must", "must_not", "should"]
             .iter()
-            .any(|key| clauses(&b[*key]).into_iter().any(unsupported_kql))
+            .flat_map(|key| clauses(&b[*key]))
+            .find_map(kql_error)
     })
 }
 
@@ -553,12 +559,13 @@ fn matches(source: &Value, query: &Value) -> bool {
             });
         }
     }
+    if let Some(kql) = query.get("kql") {
+        return kql["query"]
+            .as_str()
+            .and_then(|text| kql::parse(text).ok())
+            .is_some_and(|expr| expr.is_none_or(|e| kql::eval(&e, source)));
+    }
     query.get("match_all").is_some()
-        || query.get("kql").is_some_and(|q| {
-            q["query"]
-                .as_str()
-                .is_some_and(|text| text.trim().is_empty())
-        })
 }
 fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
     if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
@@ -707,6 +714,9 @@ fn search_response(records: &[Value], params: &Value, scenario: &Scenario) -> Va
         json!({"isRunning":false,"isPartial":scenario.partial,"rawResponse":raw})
     }
 }
+
+#[path = "fake_kql.rs"]
+mod kql;
 
 #[cfg(test)]
 #[path = "fake_tests.rs"]
