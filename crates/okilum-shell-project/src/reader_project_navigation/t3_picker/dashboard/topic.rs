@@ -326,9 +326,12 @@ fn item_block<H: Host>(
     let blocking_open = item.blocking && item.status == Status::Open;
     let (kind, tone) = kind_label(&item.kind);
     let status = outbox
-        .and_then(|outbox| answers::delivery_status(outbox.read(cx), item))
+        .and_then(|outbox| answers::delivery_status(outbox.read(cx), folded))
         .unwrap_or_else(|| status_label(item.status));
-    let can_answer = answers::can_answer(folded);
+    // A retained answer stays visible after its item is answered elsewhere or
+    // revised, so a superseded or conflicting answer can be read and discarded.
+    let can_answer = answers::can_answer(folded)
+        || outbox.is_some_and(|outbox| answers::has_record(outbox.read(cx), item));
     v_flex()
         .gap_1()
         .px(px(14.))

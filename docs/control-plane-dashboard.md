@@ -272,8 +272,24 @@ and T3 origin. The UUID in its command ID is the operation ID. Thread messages
 also include the operation ID in the topic tag. A response to a pending request
 uses the logged question IDs and sends the answer text as their value.
 
+The operation ID is derived from vault-shared data only: the item's project,
+topic, ID and revision (SHA-256, formatted as a version-8 UUID). The thread
+message ID is `okilum-<operation ID>` too. Two devices that share the vault and
+answer the same revision therefore send the same T3 command, and T3's command
+receipts apply it once. A device never retains a second text for a revision it
+already holds. When a second device sent a different text for the same
+revision, T3 still accepts only the first; the overseer's `answered` revision
+then carries the shared operation ID with the other text, and the losing device
+shows `conflict` with that text instead of `answered`.
+
 On the matching paired T3 connection, the dashboard flushes queued replies
-when the live directory connects. An acknowledgement marks the reply `sent`
+when the live directory connects. Every flush first reloads the vault's item
+logs and dispatches only answers whose retained revision is still the open,
+unsuperseded revision with the same reply target. An item that was answered
+elsewhere (another operation), revised, or is missing from the logs keeps its
+answer unsent; the topic shows it as `superseded` with a «Discard answer»
+button. An answer whose operation the overseer already recorded shows
+`answered` and is not sent again. An acknowledgement marks the reply `sent`
 locally and prevents further dispatch of that command. Only a later
 `answered` revision with the same operation ID confirms that reply in the
 topic. The legacy `ops/oleg-questions.md` reply path remains available.

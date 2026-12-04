@@ -34,6 +34,30 @@ impl Record {
             .unwrap_or(&self.command.command_id)
     }
 }
+/// The operation ID of an inline answer to one control-plane item revision.
+/// It depends only on vault-shared data (the item's project, topic, ULID and
+/// revision), never on the device, its vault path or the answer text, so two
+/// devices that answer the same revision send the same T3 command ID and T3's
+/// command receipts accept it once.
+pub fn topic_operation_id(project: &str, topic: &str, item_id: &str, revision: u64) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        "okilum/control-plane-answer/v1",
+        project,
+        topic,
+        item_id,
+        &revision.to_string(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.finalize()[..16]);
+    // RFC 9562 version 8 (custom), so the ID still parses as a UUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
 fn required_sequence<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error> {
@@ -187,35 +211,82 @@ impl Journal {
         Ok(record)
     }
 
+    /// Retains one answer for one item revision under `operation_id`, which
+    /// callers derive with [`topic_operation_id`] so every device produces the
+    /// same command for the same revision. A different text for an already
+    /// retained revision, or a revision while an older one is still unsent,
+    /// fails closed: nothing new is retained.
     pub fn prepare_topic_answer(
         &self,
         thread: &str,
+        operation_id: &str,
         answer: TopicAnswer,
         build_intent: impl FnOnce(&str) -> Intent,
     ) -> Result<Record> {
         ensure!(self.thread.is_none(), "expected a topic answer journal");
+        ensure!(
+            !operation_id.is_empty(),
+            "topic answer needs an operation ID"
+        );
         let _lock = self.lock()?;
         let records = self.records_unlocked()?;
-        if let Some(existing) = records.into_iter().find(|record| {
-            record
-                .topic_answer
-                .as_ref()
-                .is_some_and(|previous| previous.item_id == answer.item_id)
-        }) {
-            return Ok(existing);
+        for existing in records {
+            let Some(previous) = existing.topic_answer.as_ref() else {
+                continue;
+            };
+            if previous.item_id != answer.item_id {
+                continue;
+            }
+            if existing.operation_id() == operation_id {
+                ensure!(
+                    *previous == answer,
+                    "a different answer is already retained for this item revision; nothing was sent"
+                );
+                return Ok(existing);
+            }
+            ensure!(
+                existing.sequence.is_some(),
+                "an unsent answer for an earlier revision of this item is retained; discard it first"
+            );
         }
-        let operation_id = uuid::Uuid::new_v4().to_string();
         let record = Record {
             command: Command {
                 command_id: format!("okilum-{operation_id}"),
                 thread_id: thread.into(),
-                intent: build_intent(&operation_id),
+                intent: build_intent(operation_id),
             },
             sequence: None,
             topic_answer: Some(answer),
         };
+        ensure!(
+            record.command.intent.validate(),
+            "invalid command intent; nothing was retained"
+        );
         self.publish(&self.path(&record.command)?, &record, false)?;
         Ok(record)
+    }
+
+    /// Drops an unacknowledged topic answer so it is never dispatched. The
+    /// record on disk must still be the one shown; acknowledged ones stay.
+    pub fn discard_topic_answer(&self, record: &Record) -> Result<()> {
+        ensure!(self.thread.is_none(), "expected a topic answer journal");
+        let _lock = self.lock()?;
+        let path = self.path(&record.command)?;
+        let Some(disk) = self
+            .records_unlocked()?
+            .into_iter()
+            .find(|disk| disk.command.command_id == record.command.command_id)
+        else {
+            return Ok(());
+        };
+        ensure!(
+            disk == *record && disk.sequence.is_none(),
+            "retained answer changed or was acknowledged; it was kept"
+        );
+        std::fs::remove_file(&path)?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.directory)?.sync_all()?;
+        Ok(())
     }
     /// Explicit retry only. The original complete command is read back from disk
     /// before every call. Acknowledged operations never hit the network again.
