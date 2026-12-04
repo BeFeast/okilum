@@ -1,6 +1,6 @@
-//! Full-length MP4, AVI, and MKV playback on Linux using FFmpeg
+//! Full-length video playback on Linux using FFmpeg
 //! for video frames and the existing rodio/CPAL output path for the primary
-//! audio track (Symphonia for MP4, FFmpeg PCM for AVI and MKV),
+//! audio track (Symphonia for MP4, FFmpeg PCM for the other formats),
 //! synchronized by a shared playback clock.
 use super::*;
 use async_channel::{Sender, TryRecvError, TrySendError};
@@ -47,38 +47,14 @@ fn ffmpeg_command() -> Command {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VideoContainer {
-    Mp4,
-    Avi,
-    Mkv,
-}
-
 impl VideoContainer {
-    fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?;
-        if ext.eq_ignore_ascii_case("mp4") {
-            Some(Self::Mp4)
-        } else if ext.eq_ignore_ascii_case("avi") {
-            Some(Self::Avi)
-        } else if ext.eq_ignore_ascii_case("mkv") {
-            Some(Self::Mkv)
-        } else {
-            None
-        }
-    }
-
     fn ffmpeg_input_args(self) -> &'static [&'static str] {
         match self {
-            Self::Mp4 => &["-f", "mov", "-enable_drefs", "0"],
+            Self::Mp4 | Self::QuickTime => &["-f", "mov", "-enable_drefs", "0"],
             Self::Avi => &["-f", "avi"],
-            Self::Mkv => &["-f", "matroska"],
+            Self::Matroska => &["-f", "matroska"],
         }
     }
-}
-
-pub(super) fn supports_path(path: &Path) -> bool {
-    VideoContainer::from_path(path).is_some()
 }
 
 pub(super) fn player(
@@ -625,7 +601,7 @@ impl AudioPipeline {
                 };
                 Self::open_with_source(decoder, None)
             }
-            VideoContainer::Avi | VideoContainer::Mkv => {
+            VideoContainer::QuickTime | VideoContainer::Avi | VideoContainer::Matroska => {
                 Self::open_ffmpeg(file, container, paused, session_stopped)
             }
         }
@@ -1301,7 +1277,7 @@ fn decode_video(
         ])
         .stdin(file)
         .stdout(Stdio::from(OwnedFd::from(writer)))
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -1311,28 +1287,43 @@ fn decode_video(
             }
         })?;
 
+    let mut stderr = child.stderr.take().expect("FFmpeg stderr is piped");
+    let diagnostics = thread::spawn(move || {
+        let mut prefix = Vec::new();
+        let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
+        let _ = io::copy(&mut stderr, &mut io::sink());
+        prefix
+    });
+
     let result = (|| {
         let has_frame = read_frames(&mut reader, &frame_tx, &paused, &stopped)?;
         if stopped.load(Ordering::Acquire) || frame_tx.is_closed() {
-            return Ok(());
+            return Ok(true);
         }
         let exit_deadline = Instant::now() + FFMPEG_EXIT_TIMEOUT;
         while !stopped.load(Ordering::Acquire) && Instant::now() < exit_deadline {
             if let Some(status) = child.try_wait()? {
-                anyhow::ensure!(
-                    has_frame && status.success(),
-                    "FFmpeg could not play this video."
-                );
-                return Ok(());
+                return Ok(has_frame && status.success());
             }
             thread::sleep(Duration::from_millis(10));
         }
         anyhow::ensure!(stopped.load(Ordering::Acquire), "Video decoding timed out.");
-        Ok(())
+        Ok(true)
     })();
     let _ = child.kill();
     let _ = child.wait();
-    result
+    let diagnostics = diagnostics.join().unwrap_or_default();
+    if result? {
+        return Ok(());
+    }
+    let diagnostic = String::from_utf8_lossy(&diagnostics);
+    if diagnostic.contains("no decoder found for")
+        || diagnostic.contains("Decoder (codec ")
+        || diagnostic.contains("Decoder not found")
+    {
+        anyhow::bail!("This FFmpeg build does not support the video codec.");
+    }
+    anyhow::bail!("FFmpeg could not play this video.")
 }
 
 fn read_frames(
@@ -1532,16 +1523,27 @@ mod tests {
         );
         assert_eq!(
             VideoContainer::from_path(Path::new("movie.Mkv")),
-            Some(VideoContainer::Mkv)
+            Some(VideoContainer::Matroska)
         );
-        assert_eq!(VideoContainer::from_path(Path::new("clip.mov")), None);
-        assert_eq!(VideoContainer::from_path(Path::new("clip.webm")), None);
+        for name in ["clip.mov", "Portrait.MOV", "export.M4v"] {
+            assert_eq!(
+                VideoContainer::from_path(Path::new(name)),
+                Some(VideoContainer::QuickTime)
+            );
+        }
+        assert_eq!(
+            VideoContainer::from_path(Path::new("clip.webm")),
+            Some(VideoContainer::Matroska)
+        );
         assert_eq!(
             VideoContainer::Mp4.ffmpeg_input_args(),
             &["-f", "mov", "-enable_drefs", "0"]
         );
         assert_eq!(VideoContainer::Avi.ffmpeg_input_args(), &["-f", "avi"]);
-        assert_eq!(VideoContainer::Mkv.ffmpeg_input_args(), &["-f", "matroska"]);
+        assert_eq!(
+            VideoContainer::Matroska.ffmpeg_input_args(),
+            &["-f", "matroska"]
+        );
     }
 
     #[test]
@@ -1621,7 +1623,7 @@ mod tests {
 
         for (path, container) in [
             (&avi_path, VideoContainer::Avi),
-            (&mkv_path, VideoContainer::Mkv),
+            (&mkv_path, VideoContainer::Matroska),
         ] {
             let (frame_tx, frame_rx) = async_channel::bounded(FRAME_QUEUE_CAP);
             let paused = Arc::new(AtomicBool::new(false));
@@ -1668,7 +1670,7 @@ mod tests {
         let paused = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let corrupt = File::open(&corrupt_path).unwrap();
-        let result = decode_video(corrupt, VideoContainer::Mkv, frame_tx, paused, stopped);
+        let result = decode_video(corrupt, VideoContainer::Matroska, frame_tx, paused, stopped);
         drop(frame_rx);
         assert!(
             result.is_err(),

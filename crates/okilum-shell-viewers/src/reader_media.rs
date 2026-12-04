@@ -6,14 +6,28 @@ mod playback;
 mod timing;
 pub use timing::duration_seconds;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoContainer {
+    Mp4,
+    QuickTime,
+    Avi,
+    Matroska,
+}
+
+impl VideoContainer {
+    fn from_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mp4" => Some(Self::Mp4),
+            "mov" | "m4v" => Some(Self::QuickTime),
+            "avi" => Some(Self::Avi),
+            "mkv" | "webm" => Some(Self::Matroska),
+            _ => None,
+        }
+    }
+}
+
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| {
-            ["mp4", "webm", "mov", "m4v", "mkv", "avi"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
+    VideoContainer::from_path(path).is_some()
 }
 
 /// File URLs use ordinary Windows paths; vault roots can retain a verbatim
@@ -131,8 +145,7 @@ impl VideoCard {
             .to_string_lossy()
             .into_owned();
         #[cfg(target_os = "linux")]
-        let playback =
-            (_mode != VideoMode::System && playback::supports_path(&path)).then_some(_mode);
+        let playback = (_mode != VideoMode::System).then_some(_mode);
         let probe_root = root.clone();
         let worker = cx
             .background_executor()

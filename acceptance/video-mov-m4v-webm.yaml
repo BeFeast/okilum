@@ -1,0 +1,88 @@
+# Open generated clips in an isolated fixture directory.
+# Every clip must play, advance from red to green, emit its 440 Hz tone,
+# stop to silence, and start again on the red frame.
+generate:
+  - {path: Camera.mov, kind: video, vcodec: libx264, audio_hz: 440, segment_seconds: 5}
+  - {path: Portrait.MOV, kind: video, vcodec: libx265, rotation: -90, audio_hz: 440, segment_seconds: 5}
+  - {path: Export.m4v, kind: video, vcodec: libx264, audio_hz: 440, segment_seconds: 5}
+  - {path: Browser.webm, kind: video, vcodec: libvpx-vp9, acodec: libopus, audio_hz: 440, segment_seconds: 5}
+open: Camera.mov
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [314, 130, 380, 55]
+ready_text: Camera.mov
+wait_for_vault: 20
+steps:
+  - &ready
+    id: mov-ready
+    text: Play
+    region: &controls [314, 190, 520, 36]
+  - &play
+    id: mov-play
+    click_word: Play
+    click_region: &play_button [314, 190, 200, 36]
+    wait: 0.8
+    text: Playing
+    region: *controls
+    pixels:
+      region: &center [540, 260, 100, 140]
+      expression: &red 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 14000
+    audio: {duration: 0.6, min_rms: 0.05, tone_hz: 440, min_tone_ratio: 0.5}
+  - &advance
+    id: mov-green
+    wait: 5
+    pixels:
+      region: *center
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 10000
+      max: 14000
+  - &stop
+    id: mov-stop
+    click_word: Stop
+    click_region: [314, 190, 260, 36]
+    wait: 0.4
+    text: Play
+    region: *controls
+    audio: {duration: 0.4, max_rms: 0.01}
+  - {<<: *play, id: mov-replay}
+  - {<<: *stop, id: mov-finish}
+  - &quick {id: find-portrait, keys: [k], mods: [ctrl]}
+  - {id: type-portrait, type: Portrait.MOV}
+  - &open
+    <<: *ready
+    id: open-portrait
+    keys: [Return]
+    wait: 0.8
+  - <<: *play
+    id: portrait-play
+    # A 90° display matrix turns 320×180 into a ~152px-wide portrait
+    # inside the 480px frame. Unrotated video would fill this region.
+    pixels: &portrait_geometry
+      region: [316, 260, 480, 140]
+      expression: *red
+      min: 20000
+      max: 22500
+  - {<<: *advance, id: portrait-green, wait: 4.2}
+  - {<<: *stop, id: portrait-stop}
+  - {<<: *play, id: portrait-replay, pixels: *portrait_geometry}
+  - {<<: *stop, id: portrait-finish}
+  - {<<: *quick, id: find-m4v}
+  - {id: type-m4v, type: Export.m4v}
+  - {<<: *open, id: open-m4v}
+  - {<<: *play, id: m4v-play}
+  - {<<: *advance, id: m4v-green}
+  - {<<: *stop, id: m4v-stop}
+  - {<<: *play, id: m4v-replay}
+  - {<<: *stop, id: m4v-finish}
+  - {<<: *quick, id: find-webm}
+  - {id: type-webm, type: Browser.webm}
+  - {<<: *open, id: open-webm}
+  - {<<: *play, id: webm-play}
+  - {<<: *advance, id: webm-green}
+  - {<<: *stop, id: webm-stop}
+  - {<<: *play, id: webm-replay}
+  - {<<: *stop, id: webm-finish}

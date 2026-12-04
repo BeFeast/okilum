@@ -375,6 +375,9 @@ def generate_video(spec, target):
         'avi': 'avi',
         'mkv': 'matroska',
         'mp4': 'mp4',
+        'mov': 'mov',
+        'm4v': 'mp4',
+        'webm': 'webm',
     }.get(ext)
     require(container is not None, f'Unsupported video fixture extension: {target.name}')
     vcodec = spec.get('vcodec') or ('mpeg4' if container == 'avi' else 'libx264')
@@ -398,8 +401,18 @@ def generate_video(spec, target):
         args += ['-map', '2:a:0', '-c:a', acodec, '-ac', '2', '-ar', '48000']
     else:
         args += ['-an']
-    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container, str(target)]
-    command(*args)
+    args += ['-c:v', vcodec, '-pix_fmt', 'yuv420p', '-f', container]
+    rotation = spec.get('rotation')
+    if rotation is None:
+        command(*args, str(target))
+    else:
+        # Remux the display matrix without rotating or re-encoding the pixels.
+        with tempfile.TemporaryDirectory(prefix='okilum-verify-video-') as scratch:
+            unrotated = Path(scratch) / target.name
+            command(*args, str(unrotated))
+            command('ffmpeg', '-y', '-nostdin', '-loglevel', 'error', '-display_rotation',
+                    str(rotation), '-i', str(unrotated), '-map', '0', '-c', 'copy',
+                    '-f', container, str(target))
 
 
 def write_fixtures(vault, specs):
