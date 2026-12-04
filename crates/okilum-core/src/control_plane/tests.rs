@@ -438,7 +438,7 @@ fn reads_and_orders_a_200_project_rollup_within_the_dashboard_budget() {
     let (rows, quiet) = view::rollup_projects(&rollup);
     assert_eq!((rows.len(), quiet), (25, 175));
     assert_eq!((rows[0].0, rows[1].0), ("project-008", "project-004"));
-    println!(
+    diagnostic_println!(
         "200 projects, {} bytes: read + parse {:?}, read + parse + order {:?}",
         encoded.len(),
         parsed,
