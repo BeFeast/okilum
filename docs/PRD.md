@@ -138,8 +138,11 @@ rename and does not modify the vault.
 **System shortcut for scratch drafts (#3473).** `okilum --new-draft` opens a
 focused Markdown draft window and starts Okilum if needed. The running app
 reuses its existing process. Settings → Keyboard Shortcuts can enable, change
-and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N
-while Okilum is running, and its Dock menu includes **New draft**. Linux uses
+and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N.
+The signed app's background agent also handles the shortcut after Quit once
+macOS approves the agent. Until approval, the shortcut works while Okilum is
+open. Turning it off unregisters the agent. The Dock menu includes
+**New draft**. Linux uses
 Ctrl+Alt+N as its requested default. The GlobalShortcuts portal binds a running
 session and may assign a different key. If the portal is unavailable, GNOME and
 KDE custom bindings can launch Okilum from a stopped state. Linux launchers

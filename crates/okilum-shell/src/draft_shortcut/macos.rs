@@ -1,99 +1,49 @@
 use super::*;
-use std::{
-    cell::Cell,
-    ffi::{c_ulong, c_void},
-    ptr,
-    sync::OnceLock,
+use anyhow::{Context as _, Result};
+use okilum_draft_shortcut::{
+    native_key, persist, request, set_service, HotKey, Request, ServiceStatus,
 };
+use std::{cell::OnceCell, sync::OnceLock, time::Duration};
 
 static OPEN: OnceLock<async_channel::Sender<Option<String>>> = OnceLock::new();
 
-type EventRef = *mut c_void;
-type HotKeyRef = *mut c_void;
-
-#[repr(C)]
-struct EventType {
-    class: u32,
-    kind: u32,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct HotKeyId {
-    signature: u32,
-    id: u32,
-}
-
-const SIGNATURE: u32 = u32::from_be_bytes(*b"OkDr");
-const NOT_HANDLED: i32 = -9874;
-
-#[link(name = "Carbon", kind = "framework")]
-unsafe extern "C" {
-    fn GetApplicationEventTarget() -> *mut c_void;
-    fn InstallEventHandler(
-        target: *mut c_void,
-        handler: extern "C" fn(*mut c_void, EventRef, *mut c_void) -> i32,
-        count: c_ulong,
-        types: *const EventType,
-        context: *mut c_void,
-        installed: *mut *mut c_void,
-    ) -> i32;
-    fn GetEventParameter(
-        event: EventRef,
-        name: u32,
-        kind: u32,
-        actual_type: *mut u32,
-        capacity: c_ulong,
-        actual_size: *mut c_ulong,
-        data: *mut c_void,
-    ) -> i32;
-    fn RegisterEventHotKey(
-        code: u32,
-        modifiers: u32,
-        id: HotKeyId,
-        target: *mut c_void,
-        options: u32,
-        registration: *mut HotKeyRef,
-    ) -> i32;
-    fn UnregisterEventHotKey(registration: HotKeyRef) -> i32;
-}
-
-#[derive(Clone, Copy)]
-struct Registration {
-    listening: bool,
-    key: Option<(Shortcut, HotKeyRef, u32)>,
-}
-
 thread_local! {
-    static REGISTRATION: Cell<Registration> = const {
-        Cell::new(Registration { listening: false, key: None })
-    };
+    static LOCAL: OnceCell<HotKey> = const { OnceCell::new() };
 }
 
-extern "C" fn pressed(_: *mut c_void, event: EventRef, _: *mut c_void) -> i32 {
-    let mut id = HotKeyId {
-        signature: 0,
-        id: 0,
-    };
-    // Carbon invokes this handler on AppKit's event thread with a live event.
-    let status = unsafe {
-        GetEventParameter(
-            event,
-            u32::from_be_bytes(*b"----"),
-            u32::from_be_bytes(*b"hkid"),
-            ptr::null_mut(),
-            size_of::<HotKeyId>() as c_ulong,
-            ptr::null_mut(),
-            (&raw mut id).cast(),
-        )
-    };
-    if status != 0 || id.signature != SIGNATURE {
-        return NOT_HANDLED;
+pub(super) struct Status {
+    service: ServiceStatus,
+    managed: bool,
+    agent_has_key: bool,
+    local_has_key: bool,
+    uninstalling: bool,
+}
+
+impl Status {
+    pub(super) fn new(isolated: bool) -> Self {
+        Self {
+            service: ServiceStatus::Unavailable,
+            managed: !isolated && okilum_draft_shortcut::agent_available(),
+            agent_has_key: false,
+            local_has_key: false,
+            uninstalling: false,
+        }
     }
-    if let Some(sender) = OPEN.get() {
-        let _ = sender.try_send(None);
+
+    pub(super) fn description(&self, enabled: bool) -> &'static str {
+        if !enabled {
+            return "Opens a new Markdown draft.";
+        }
+        if self.agent_has_key {
+            return "This shortcut can also start Okilum.";
+        }
+        match (self.local_has_key, self.service) {
+            (true, ServiceStatus::ApprovalRequired) =>
+                "Works while Okilum is open. Allow Okilum under System Settings → General → Login Items & Extensions to use it after Quit.",
+            (true, _) => "Works while Okilum is open.",
+            (false, _) => "The system shortcut is unavailable.",
+        }
     }
-    0
 }
 
 gpui::actions!(okilum, [NewDraftWindow]);
@@ -110,95 +60,263 @@ pub(super) fn install(
     cx.set_dock_menu(vec![gpui::MenuItem::action("New draft", NewDraftWindow)]);
 }
 
-pub(super) fn set(key: Option<Shortcut>) -> anyhow::Result<()> {
-    REGISTRATION.with(|slot| {
-        let mut registration = slot.get();
-        let result = update(&mut registration, key);
-        slot.set(registration);
-        result
+fn local(key: Option<okilum_draft_shortcut::Key>) -> Result<()> {
+    LOCAL.with(|local| {
+        if let Some(hotkey) = local.get() {
+            return hotkey.set(key);
+        }
+        if key.is_none() {
+            return Ok(());
+        }
+        let mtm = objc2::MainThreadMarker::new()
+            .context("Shortcut registration must run on the main thread")?;
+        let hotkey = HotKey::install(mtm, || {
+            if let Some(sender) = OPEN.get() {
+                let _ = sender.try_send(None);
+            }
+        })?;
+        hotkey.set(key)?;
+        let _ = local.set(hotkey);
+        Ok(())
     })
 }
 
-fn update(registration: &mut Registration, key: Option<Shortcut>) -> anyhow::Result<()> {
-    let previous = registration.key;
-    if previous.map(|(key, _, _)| key) == key {
-        return Ok(());
-    }
-    // Carbon hotkeys and their application event handler are main-thread owned.
-    unsafe {
-        let Some(key) = key else {
-            if let Some((_, handle, _)) = previous {
-                check(UnregisterEventHotKey(handle))?;
-                registration.key = None;
-            }
-            return Ok(());
-        };
-        let target = GetApplicationEventTarget();
-        if !registration.listening {
-            let event = EventType {
-                class: u32::from_be_bytes(*b"keyb"),
-                kind: 5,
-            };
-            check(InstallEventHandler(
-                target,
-                pressed,
-                1,
-                &event,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            ))?;
-            registration.listening = true;
-        }
-        let id = previous.map_or(1, |(_, _, id)| 3 - id);
-        let (code, modifiers) = native_key(key);
-        let mut handle = ptr::null_mut();
-        // Reserve the replacement before dropping the previous binding.
-        check(RegisterEventHotKey(
-            code,
-            modifiers,
-            HotKeyId {
-                signature: SIGNATURE,
-                id,
-            },
-            target,
-            1,
-            &mut handle,
-        ))?;
-        if let Some((_, old_handle, _)) = previous {
-            let status = UnregisterEventHotKey(old_handle);
-            if status != 0 {
-                let _ = UnregisterEventHotKey(handle);
-                return check(status);
-            }
-        }
-        registration.key = Some((key, handle, id));
-    }
-    Ok(())
+fn key(preference: &Preference) -> Option<okilum_draft_shortcut::Key> {
+    preference
+        .enabled
+        .then_some(preference.native_key)
+        .flatten()
 }
 
-fn native_key(key: Shortcut) -> (u32, u32) {
-    // Carbon ANSI virtual key positions A–Z and 0–9.
-    const LETTERS: [u32; 26] = [
-        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16,
-        6,
-    ];
-    const DIGITS: [u32; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
-    let code = if key.key.is_ascii_digit() {
-        DIGITS[usize::from(key.key - b'0')]
+fn prepared(mut preference: Preference) -> Result<Preference> {
+    let shortcut = Shortcut::parse(&preference.combination)?;
+    preference.native_key = preference.enabled.then(|| {
+        native_key(
+            shortcut.key,
+            shortcut.control,
+            shortcut.alt,
+            shortcut.shift,
+            shortcut.super_key,
+        )
+    });
+    Ok(preference)
+}
+
+pub(super) fn start(preference: Preference, cx: &mut App) {
+    let state = cx.global::<State>();
+    let managed = state.macos.managed;
+    if state.error.is_none() && (preference.enabled || managed) {
+        apply(preference, false, cx);
+    }
+    if !managed {
+        return;
+    }
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(3)).await;
+        let check = cx.update(|cx| {
+            let state = cx.global::<State>();
+            (state.preference.enabled && !state.busy && !state.macos.uninstalling)
+                .then(|| state.path.clone())
+        });
+        let Some(path) = check else { continue };
+        let probe = cx
+            .background_executor()
+            .spawn(async move { probe(&path) })
+            .await;
+        cx.update(|cx| {
+            let state = cx.global::<State>();
+            if !state.preference.enabled || state.busy || state.macos.uninstalling {
+                return;
+            }
+            if let Ok((service, remote)) = probe {
+                let remote_active = remote == Some(true);
+                if (remote.is_some() && !state.macos.agent_has_key)
+                    || (state.macos.agent_has_key && !remote_active)
+                    || service != state.macos.service
+                {
+                    update(state.preference.clone(), false, false, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
+    let service = set_service(None)?;
+    let remote = if service == ServiceStatus::Enabled {
+        request(path, Request::Probe)?
     } else {
-        LETTERS[usize::from(key.key - b'A')]
+        None
     };
-    let modifiers = (u32::from(key.control) << 12)
-        | (u32::from(key.alt) << 11)
-        | (u32::from(key.shift) << 9)
-        | (u32::from(key.super_key) << 8);
-    (code, modifiers)
+    Ok((service, remote))
 }
 
-fn check(status: i32) -> anyhow::Result<()> {
+pub(super) fn apply(next: Preference, user_change: bool, cx: &mut App) {
+    update(next, user_change, true, cx);
+}
+
+fn update(next: Preference, user_change: bool, register: bool, cx: &mut App) {
+    let state = cx.global_mut::<State>();
+    if state.busy || state.macos.uninstalling {
+        return;
+    }
+    let next = match prepared(next) {
+        Ok(next) => next,
+        Err(error) => {
+            state.error = Some(error.to_string());
+            return;
+        }
+    };
+    let previous = state.preference.clone();
+    let path = state.path.clone();
+    let managed = state.macos.managed;
+    state.busy = true;
+    if register {
+        state.error = None;
+    }
+    cx.spawn(async move |cx| {
+        let mut result = Ok(());
+        let mut applied = previous.clone();
+        let mut service = ServiceStatus::Unavailable;
+        let mut remote_active = false;
+
+        let remote = if managed && next.enabled {
+            let path = path.clone();
+            match cx
+                .background_executor()
+                .spawn(async move { probe(&path) })
+                .await
+            {
+                Ok((status, remote)) => {
+                    service = status;
+                    remote
+                }
+                Err(error) => {
+                    result = Err(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(active) = remote {
+            remote_active = active;
+            result = cx.update(|_| local(None));
+            if result.is_ok() {
+                let target = path.clone();
+                let preference = next.clone();
+                let response = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let outcome = okilum_draft_shortcut::load(&target).and_then(|previous| {
+                            request(
+                                &target,
+                                Request::Apply {
+                                    previous,
+                                    next: preference,
+                                },
+                            )
+                        });
+                        let saved = okilum_draft_shortcut::load(&target);
+                        (outcome, saved)
+                    })
+                    .await;
+                match response {
+                    (Ok(Some(true)), _) => {
+                        applied = next.clone();
+                        remote_active = true;
+                    }
+                    (outcome, saved) => {
+                        // If the agent committed before its reply was lost, retain
+                        // the saved setting and let the next probe refresh ownership.
+                        if let Ok(saved) = saved {
+                            applied = saved;
+                        }
+                        result = outcome.and_then(|_| anyhow::bail!("Shortcut agent disconnected"));
+                        if !remote_active {
+                            let _ = cx.update(|_| local(key(&applied)));
+                        }
+                    }
+                }
+            }
+        } else {
+            let should_save =
+                user_change || (next.enabled && previous.native_key != next.native_key);
+            let local_result = cx.update(|_| {
+                let fallback = LOCAL.with(|local| local.get().and_then(HotKey::key));
+                local(key(&next))?;
+                if should_save {
+                    if let Err(error) = persist(&path, &next) {
+                        local(fallback)?;
+                        return Err(error);
+                    }
+                }
+                Ok(())
+            });
+            if local_result.is_ok() {
+                applied = next.clone();
+                if managed && (register || !applied.enabled) {
+                    match cx
+                        .background_executor()
+                        .spawn(async move { set_service(Some(next.enabled)) })
+                        .await
+                    {
+                        Ok(status) => service = status,
+                        Err(error) => result = Err(error),
+                    }
+                }
+            }
+            result = result.and(local_result);
+        }
+
+        // A polling recovery must not erase the reason a previous edit failed.
+        cx.update(|cx| {
+            let state = cx.global_mut::<State>();
+            state.preference = applied;
+            state.macos.service = service;
+            state.macos.agent_has_key = remote_active;
+            state.macos.local_has_key =
+                LOCAL.with(|local| local.get().is_some_and(|hotkey| hotkey.key().is_some()));
+            state.busy = false;
+            if let Err(error) = result {
+                state.error = Some(format!("{error:#}"));
+            }
+        });
+    })
+    .detach();
+}
+
+// Uninstall keeps the bundle present until its service is unregistered.
+// No Settings change or approval poll can start once this guard is set.
+pub(crate) fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Ok(None);
+    };
     anyhow::ensure!(
-        status == 0,
-        "macOS rejected the shortcut (error {status}). It may already be in use."
+        !state.busy,
+        "Wait for the New draft shortcut update to finish, then retry."
     );
+    let state = cx.global_mut::<State>();
+    state.macos.uninstalling = true;
+    Ok(state.macos.managed.then(|| state.path.clone()))
+}
+
+pub(crate) fn unregister_for_uninstall(path: &Path) -> Result<()> {
+    let mut disabled = okilum_draft_shortcut::load(path).unwrap_or_default();
+    disabled.enabled = false;
+    // Suppress a queued press before removing the service. The preference
+    // is already in the settings purge plan.
+    persist(path, &disabled)?;
+    set_service(Some(false))?;
     Ok(())
+}
+
+pub(crate) fn cancel_uninstall(cx: &mut App) {
+    if cx.has_global::<State>() {
+        let state = cx.global_mut::<State>();
+        state.macos.uninstalling = false;
+        apply(state.preference.clone(), true, cx);
+    }
 }

@@ -92,6 +92,12 @@ ditto vendor/sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framewo
 python3 scripts/updater/sparkle.py verify "$APP/Contents/Frameworks"
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/okilum" "$APP/Contents/MacOS/okilum"
 supervisor_stage "$APP" "$CARGO_TARGET_DIR" aarch64-apple-darwin
+# Older pinned product sources predate this optional background agent.
+if [[ -f crates/okilum-draft-shortcut/Cargo.toml ]]; then
+    source scripts/ci/draft-shortcut-bundle.sh
+    cargo build --release --locked --target aarch64-apple-darwin -p okilum-draft-shortcut
+    draft_shortcut_stage "$APP" "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/okilum-draft-shortcut"
+fi
 python3 scripts/brand-assets.py verify
 okilum_phase icon-rasters
 if [[ -n ${OKILUM_BUNDLE_TOOLS:-} ]]; then

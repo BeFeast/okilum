@@ -66,7 +66,17 @@ jobs:
           python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
           printf 'DYLD_FRAMEWORK_PATH=%s/vendor/sparkle\n' "$PWD" >> "$GITHUB_ENV"
       - name: Lint native Mac Sync targets
-        run: cargo clippy --locked -p okilum-sync-controller -p okilum-sync-supervisor -p okilum-shell --all-targets -- -D warnings
+        run: cargo clippy --locked -p okilum-sync-controller -p okilum-sync-supervisor -p okilum-shell -p okilum-draft-shortcut --all-targets -- -D warnings
+      - name: Verify the native New draft agent and bundle payload
+        run: |
+          cargo test --locked -p okilum-draft-shortcut --lib
+          cargo build --locked -p okilum-draft-shortcut --bin okilum-draft-shortcut
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          source scripts/ci/draft-shortcut-bundle.sh
+          app="$scratch/Okilum.app"
+          draft_shortcut_stage "$app" target/debug/okilum-draft-shortcut
+          draft_shortcut_sign "$app/Contents/MacOS/okilum-draft-shortcut" - com.befeast.okilum
       - name: Run native Mac Sync controls
         run: python3 scripts/ci/macos-sync-source.py
   windows-recovery:
