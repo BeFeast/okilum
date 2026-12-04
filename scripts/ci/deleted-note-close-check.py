@@ -10,7 +10,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = 'reader_deleted_note::close_tests::'
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum']
+COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
 
 
 def run(name, *args):

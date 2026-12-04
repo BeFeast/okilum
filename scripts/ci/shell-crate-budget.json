@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 238800,
+      "max_lines": 238300,
       "measured": {
-        "lines": 238264,
-        "commit": "Quick Open result presentation split (#3516)",
+        "lines": 237906,
+        "commit": "Pilot a separate Reader outline integration test harness (#3517)",
         "date": "2026-12-04",
-        "lowered_from": 239850,
-        "reason": "Moved Quick Open result section assembly, title/location/snippet formatting, row presentation helpers and pure unit tests into okilum-shell-kit (-1,097 lines from okilum-shell, #3516, epic #3241)."
+        "lowered_from": 238800,
+        "reason": "Moved okilum-shell crate root into src/lib.rs with thin src/main.rs and moved 10 Reader outline GPUI tests into tests/reader_outline.rs behind reader-test-support (-443 net lines in crates/okilum-shell/src, #3517, epic #3241)."
       },
       "raised": [
         {

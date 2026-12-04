@@ -11,10 +11,10 @@ SHELL = Path("crates/okilum-shell/src/reader_deleted_note.rs")
 CASES = (
     (CORE, "okilum-core", ["--test", "desktop_editor"],
      "windows_editor_changed_parent_keeps_the_latest_queued_draft", "Vault root replaced"),
-    (SHELL, "okilum-shell", ["--bins"],
+    (SHELL, "okilum-shell", ["--lib"],
      "reader_deleted_note::tests::dont_save_cannot_leave_when_latest_recovery_write_fails",
      "Access is denied"),
-    (SHELL, "okilum-shell", ["--bins"],
+    (SHELL, "okilum-shell", ["--lib"],
      "reader_deleted_note::tests::window_mode_switch_keeps_deleted_editor_on_cancel_and_failed_recovery",
      "Access is denied"),
 )

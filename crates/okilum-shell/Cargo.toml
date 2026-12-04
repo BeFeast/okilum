@@ -5,9 +5,23 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# The application crate root (#3517, epic #3241): owns the shell unit tests
+# (`--lib`) and exposes only feature-gated fixture entry points to `tests/`.
+[lib]
+name = "okilum_shell"
+path = "src/lib.rs"
+doctest = false
+
 [[bin]]
 name = "okilum"
 path = "src/main.rs"
+test = false
+
+# Separate Reader outline integration harness (#3517, epic #3241).
+[[test]]
+name = "reader_outline"
+path = "tests/reader_outline.rs"
+required-features = ["reader-test-support"]
 
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
@@ -33,6 +47,10 @@ kubernetes-ui-harness = ["okilum-shell-logs/kubernetes-ui-harness"]
 # sets the filter, held-modifier numbers or Clear list confirmation for a
 # screenshot without input automation.
 welcome-ui-harness = []
+# Non-publishing Reader integration test support (#3517): exposes fixture entry
+# points on okilum_shell for tests/*.rs harnesses. Never a release feature;
+# normal app builds exclude test support.
+reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation"]
 
 [dependencies]
 okilum-write-authority = { path = "../okilum-write-authority" }

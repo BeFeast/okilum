@@ -11,7 +11,7 @@ import time
 
 TEST = ("reader_editor::code_operations::row_layout_tests::"
         "edit2803_paragraph_direction_does_not_copy_reused_long_note_rows")
-COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--bin", "okilum"]
+COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 STATE = Path("vendor/gpui-component/crates/base/src/input/base/state.rs")
 SUPERVISOR = Path(__file__).with_name("test-group.py").resolve()
 

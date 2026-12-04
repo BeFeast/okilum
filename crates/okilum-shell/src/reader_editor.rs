@@ -537,7 +537,7 @@ impl Editing {
         self.input.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn set_value(&self, value: &str, window: &mut Window, cx: &mut Context<Reader>) {
         self.input
             .update(cx, |input, cx| input.set_value(value, window, cx));

@@ -11,7 +11,7 @@ TEST = ('reader_settings::tests::'
 
 def run(*args):
     result = subprocess.run(
-        ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+        ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
          TEST, '--', '--exact', *args],
         cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=1200)
     print(result.stdout, end='', flush=True)

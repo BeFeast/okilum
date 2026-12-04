@@ -15,7 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/file-edit-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
         '--features', 'data-view-native-harness']
 # brand moved into okilum-shell-kit (#3233): its icon control runs that crate's
 # own test binary.

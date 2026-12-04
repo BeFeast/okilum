@@ -72,7 +72,7 @@ jobs:
         $env:OKILUM_TEST_CLIPBOARD_EXECUTABLE = Join-Path $env:GITHUB_WORKSPACE 'target/debug/okilum.exe'
         $clipboardResult = 0
         foreach ($filter in @('windows_clipboard', 'windows_note_clipboard', 'note_paste::router::tests::', 'note_paste::title::tests::')) {
-          $list = & cargo test --locked -p okilum-shell --bin okilum $filter -- --list
+          $list = & cargo test --locked -p okilum-shell --lib $filter -- --list
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $list
           if (-not ($list | Select-String ': test$')) {
@@ -80,7 +80,7 @@ jobs:
             $clipboardResult = 1
             continue
           }
-          cargo test --locked -p okilum-shell --bin okilum $filter -- --nocapture --test-threads=1
+          cargo test --locked -p okilum-shell --lib $filter -- --nocapture --test-threads=1
           if ($LASTEXITCODE) { $clipboardResult = 1 }
         }
         cargo test --locked -p okilum-paste
@@ -92,7 +92,7 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $a = @('test', '--locked', '-p', 'okilum-shell', '--bins', $env:FILTER)
+        $a = @('test', '--locked', '-p', 'okilum-shell', '--lib', $env:FILTER)
         # Positive control: a renamed test must not leave this lane running nothing.
         $list = & cargo @a -- --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
@@ -105,7 +105,7 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $a = @('test', '--locked', '-p', 'okilum-shell', '--bins', $env:FILTER)
+        $a = @('test', '--locked', '-p', 'okilum-shell', '--lib', $env:FILTER)
         # Positive control: a renamed test must not leave this lane running nothing.
         $list = & cargo @a -- --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
@@ -119,7 +119,7 @@ jobs:
       shell: pwsh
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        cargo test --locked -p okilum-shell --bin okilum updater:: -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --lib updater:: -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run uninstall Sync identity regression
@@ -127,7 +127,7 @@ jobs:
       run: |
         # #3109: the Velopack hook stops Sync first and keeps Okilum\Sync on NTFS.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $list = & cargo test --locked -p okilum-shell --bin okilum app_footprint::tests:: -- --list
+        $list = & cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
         # FIX FIRST on #3112: junctions, 8.3 names and dangling links are resolved or refused.
@@ -144,20 +144,20 @@ jobs:
             Write-Error "Windows uninstall control $name was not discovered"; exit 1
           }
         }
-        cargo test --locked -p okilum-shell --bin okilum app_footprint::tests:: -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run owned non-modal tool regressions
       shell: pwsh
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $list = & cargo test --locked -p okilum-shell --bin okilum owned_ -- --list
+        $list = & cargo test --locked -p okilum-shell --lib owned_ -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
         if (-not ($list | Select-String 'windows_owned_tool_.*: test$')) {
           Write-Error 'Native HWND ownership regression did not match'; exit 1
         }
-        cargo test --locked -p okilum-shell --bin okilum owned_ -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --lib owned_ -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run own-window capture regressions
@@ -166,7 +166,7 @@ jobs:
         # #1502: PrintWindow on our own HWND, GDI and the GPUI-style
         # DirectComposition swap chain, plus the Feedback button route.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        foreach ($pair in @(@('okilum-shell-platform', '--lib', 'own_window_capture'), @('okilum-shell', '--bin', 'okilum', 'feedback1502_'))) {
+        foreach ($pair in @(@('okilum-shell-platform', '--lib', 'own_window_capture'), @('okilum-shell', '--lib', 'feedback1502_'))) {
           $pkg = $pair[0]
           $target = $pair[1..($pair.Length - 2)]
           $filter = $pair[$pair.Length - 1]
@@ -185,10 +185,10 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         foreach ($filter in @('reader_update_restart::tests::', 'reader_editor::tests::update_restart_refuses_unprotected_single_file_then_preserves_latest_draft')) {
-          $list = & cargo test --locked -p okilum-shell --bin okilum $filter -- --list
+          $list = & cargo test --locked -p okilum-shell --lib $filter -- --list
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $list
           if (-not ($list | Select-String ': test$')) { Write-Error "No test matches $filter"; exit 1 }
-          cargo test --locked -p okilum-shell --bin okilum $filter -- --nocapture --test-threads=1
+          cargo test --locked -p okilum-shell --lib $filter -- --nocapture --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }

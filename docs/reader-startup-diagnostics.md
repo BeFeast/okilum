@@ -473,7 +473,7 @@ Benchmark (release profile, 5001 generated notes, 48.45 MB source bank; every
 warm sample asserts zero source reads, 5001 reused and a retained graph):
 
 ```sh
-cargo test --release --locked -p okilum-shell --bin okilum --no-run
+cargo test --release --locked -p okilum-shell --lib --no-run
 target/release/deps/okilum-<hash> warm_startup_tail_profile \
   --ignored --nocapture --test-threads=1
 ```

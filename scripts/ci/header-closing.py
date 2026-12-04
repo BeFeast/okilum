@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/header-closing-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
         '--features', 'data-view-native-harness']
 if '--release' in sys.argv:
     BASE.append('--release')

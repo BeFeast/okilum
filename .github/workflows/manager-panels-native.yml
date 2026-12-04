@@ -60,9 +60,9 @@ jobs:
           grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
           cargo test --locked -p okilum-shell-project --lib project:: -- --nocapture --test-threads=1
           for filter in project:: reader_project_navigation::; do
-            cargo test --locked -p okilum-shell --bin okilum "$filter" -- --list > "$RUNNER_TEMP/manager-tests.txt"
+            cargo test --locked -p okilum-shell --lib "$filter" -- --list > "$RUNNER_TEMP/manager-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
-            cargo test --locked -p okilum-shell --bin okilum "$filter" -- --nocapture --test-threads=1
+            cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
       - uses: actions/upload-artifact@v4
         if: always()

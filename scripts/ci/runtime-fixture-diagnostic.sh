@@ -31,7 +31,7 @@ guarded priority-source-workers okilum_core cargo test --locked "${packages[@]}"
 guarded cancellation-source-workers okilum_core cargo test --locked "${packages[@]}" --lib \
     vault::warm::tests::parallel_cancellation_drops_a_full_result_queue_before_joining \
     -- --exact --nocapture
-guarded reader-editor-live-preview okilum cargo test --locked "${packages[@]}" --bin okilum \
+guarded reader-editor-live-preview okilum_shell cargo test --locked "${packages[@]}" --lib \
     reader_editor::live_preview:: -- --nocapture --test-threads=4
 if ! OKILUM_WORKSPACE_ORDINARY_SHARDS=4 bash scripts/ci/test-group.sh workspace-full 1320 \
         python3 scripts/ci/workspace-rust-tests.py; then
