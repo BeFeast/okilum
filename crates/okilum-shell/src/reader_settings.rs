@@ -952,7 +952,10 @@ impl Settings {
         self.reader
             .as_ref()
             .and_then(WeakEntity::upgrade)
-            .filter(|reader| !reader.read(cx).vault_root.as_os_str().is_empty())
+            .filter(|reader| {
+                let state = reader.read(cx);
+                !state.read_only && !state.vault_root.as_os_str().is_empty()
+            })
     }
     #[cfg(any(unix, windows))]
     fn refresh_template_folder(&mut self, cx: &mut Context<Self>) {
@@ -1398,7 +1401,9 @@ impl Settings {
             TokenState::Unread | TokenState::Reading => None,
         };
         let status = match saved {
-            Some(true) => "A token is saved in the system credential store. Okilum also uses it to show uploaded images.",
+            Some(true) => {
+                "A token is saved in the system credential store. Okilum also uses it to show uploaded images."
+            }
             Some(false) => "No token saved. Uploads and uploaded images need one.",
             None => "Checking the system credential store…",
         };
@@ -1598,6 +1603,12 @@ impl Settings {
                                 .on_click(move |value, _, cx| reader_features::set_enabled(feature, *value, cx)),
                         ), cx)
                 }))
+                // Now is a per-vault sidebar choice, not a module (#3513).
+                .child(
+                    div()
+                        .debug_selector(|| "settings-features-now".into())
+                        .child(setting_row("Now", reader_features::NOW_GUIDANCE, div(), cx)),
+                )
                 .children(reader_features::error(cx).map(|error| div().text_color(p.danger).child(error)))
                 .into_any_element(),
 
@@ -2127,6 +2138,23 @@ impl Settings {
                         })))
                         .child(div().text_sm().text_color(p.text_muted)
                             .child("Downloaded updates are installed only when you choose Restart now."))
+                        .when(cfg!(target_os = "linux"), |content| {
+                            content.child(setting_row(
+                                "Fallback DNS for updates",
+                                "Use DNS-over-HTTPS (Cloudflare 1.1.1.1 / Google dns.google) if the system resolver cannot resolve updates.befeast.com.",
+                                div()
+                                    .debug_selector(|| "settings-update-fallback-dns-control".into())
+                                    .child(
+                                        Switch::new("settings-update-fallback-dns")
+                                            .accessibility_label("Fallback DNS for updates")
+                                            .checked(updater::fallback_dns_enabled())
+                                            .on_click(|value, _, cx| {
+                                                updater::set_fallback_dns_enabled(*value, cx)
+                                            }),
+                                    ),
+                                cx,
+                            ))
+                        })
                         .children(update_status_row("settings", cx))
                         .child(div().text_sm().text_color(p.text_muted).child(match beta {
                             Some(true) => "Beta selected — preview new features and fixes.",
@@ -2600,7 +2628,11 @@ pub(crate) fn render_update_status(
     cx: &App,
 ) -> Option<AnyElement> {
     let restart = std::rc::Rc::new(restart);
-    let line = updater::status::text(&status, std::time::SystemTime::now())?;
+    let line = updater::status::text_with_dns(
+        &status,
+        updater::status::fallback_dns(),
+        std::time::SystemTime::now(),
+    )?;
     let progress = updater::status::progress(&status);
     let p = brand::palette(cx);
     let available = matches!(status, updater::status::CheckStatus::Available(_));
@@ -2789,6 +2821,9 @@ mod tests {
         assert!(visual.debug_bounds("settings-section-T3").is_none());
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         assert!(visual.debug_bounds("settings-section-Sync").is_some());
+        // Now guidance is shown with every module off and writes nothing (#3513).
+        assert!(visual.debug_bounds("settings-features-now").is_some());
+        assert!(!temp.path().join("features.json").exists());
         for feature in Feature::ALL
             .into_iter()
             .filter(|feature| feature.available())

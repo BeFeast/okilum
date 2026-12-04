@@ -73,7 +73,7 @@ pub struct State {
         deserialize_with = "read_saved_left_mode"
     )]
     saved_left_mode: LeftMode,
-    /// Second brain is opt-in. Explicit choices are persisted per vault.
+    /// Now is opt-in. Explicit choices are persisted per vault.
     #[serde(default)]
     pub now_enabled: Option<bool>,
     #[serde(default)]

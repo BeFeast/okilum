@@ -1,0 +1,48 @@
+# #3516: Quick Open result sections, title/location formatting, match count and
+# selection after extracting presentation into okilum-shell-kit.
+open: Start.md
+generate:
+  - path: Start.md
+    kind: text
+    text: |
+      # Start Page
+
+      Opening note before invoking Quick Open.
+  - path: Projects/Roadmap.md
+    kind: text
+    text: |
+      # Quarterly Roadmap
+
+      Milestone plan for the next quarter.
+  - path: Projects/Notes.md
+    kind: text
+    text: |
+      # Project Notes
+
+      Working scratchpad.
+appearance: light
+preferences:
+  note_open_mode: read
+region: [282, 90, 900, 550]
+ready_text: Start Page
+wait_for_vault: 20
+steps:
+  - id: quick-open-empty
+    keys: [k]
+    mods: [ctrl]
+    region: [350, 50, 666, 470]
+    text: Quick open
+  - id: quick-open-files-section
+    region: [350, 50, 666, 470]
+    text: Type to search files
+  - id: quick-open-query-roadmap
+    type: Roadmap
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: Quarterly Roadmap
+  - id: quick-open-location-and-count
+    region: [350, 50, 666, 470]
+    text: 1 file
+  - id: quick-open-accept-roadmap
+    keys: [Return]
+    text: Milestone plan for the next quarter

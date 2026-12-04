@@ -3,6 +3,12 @@ use super::*;
 use okilum_t3::NetworkAccess;
 use serde::{Deserialize, Serialize};
 
+/// Settings → Features names the route to Now (#3513). Now is remembered per
+/// vault in sidebar state and is independent of the Second brain module.
+pub(crate) const NOW_GUIDANCE: &str = "Select Now beside Tree in a vault's sidebar. \
+     Okilum remembers that choice for each vault. The Second brain switch above \
+     only opens the managed workspace and does not change Now.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Feature {
     Agents,
@@ -39,7 +45,7 @@ impl Feature {
         match self {
             Self::Agents => "Projects, Manager and T3. Set up a connection when you first use it.",
             Self::SecondBrain => {
-                "Open a managed workspace. Your notes remain available in the editor."
+                "Open a managed workspace in its own window. Your notes remain available in the editor."
             }
             Self::Sync => {
                 "Keep folders in sync. Choose and connect a folder when you first use it."

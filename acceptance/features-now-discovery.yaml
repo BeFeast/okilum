@@ -1,0 +1,39 @@
+# Settings → Features explains where Now lives (#3513). An ordinary vault in
+# Tree opens Features, which names Now beside Tree and keeps it apart from the
+# managed Workspace switch. Leaving Settings returns to the unchanged Tree;
+# Now appears only after the user selects it in the sidebar.
+note: |
+  # Garden ledger
+
+  Seed orders and planting dates.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: features
+region: [282, 100, 900, 550]
+ready_text: Garden ledger
+steps:
+  - id: tree-before
+    wait: 1
+    region: [0, 45, 279, 690]
+    text: scenario
+    text_absent: Rescan
+  - id: features-now-guidance
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: [480, 160, 590, 480]
+    text: beside Tree
+  - id: tree-unchanged
+    keys: [Escape]
+    wait: 1
+    region: [0, 45, 279, 690]
+    text: scenario
+    text_absent: Rescan
+  - id: select-now
+    click: [245, 70]
+    wait: 1
+    region: [0, 45, 279, 690]
+    text: Rescan

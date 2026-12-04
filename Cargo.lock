@@ -6467,6 +6467,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "ashpd",
  "async-channel",
  "async-io",
  "base64 0.22.1",
@@ -6501,6 +6502,7 @@ dependencies = [
  "okilum-http",
  "okilum-paste",
  "okilum-shell-brain",
+ "okilum-shell-editor",
  "okilum-shell-kit",
  "okilum-shell-logs",
  "okilum-shell-platform",
@@ -6546,6 +6548,7 @@ dependencies = [
  "uuid",
  "velopack",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
  "webp",
  "windows 0.62.2",
@@ -6583,6 +6586,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "okilum-shell-editor"
+version = "0.1.0"
+dependencies = [
+ "okilum-core",
+]
+
+[[package]]
 name = "okilum-shell-kit"
 version = "0.1.0"
 dependencies = [
@@ -6607,6 +6617,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "unicode-segmentation",
  "url",
  "uuid",
 ]

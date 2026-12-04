@@ -3,9 +3,14 @@ use super::*;
 use gpui_component::input::EditorState;
 use okilum_core::document_links::HeadingEntry;
 
-mod draft;
-mod incremental;
-pub(super) use draft::DraftOutline;
+use okilum_shell_text::reader_outline::{DraftCache, Snapshot};
+
+#[derive(Default)]
+pub(super) struct DraftOutline {
+    pub(super) snapshot: Snapshot,
+    cache: Option<DraftCache>,
+    worker: Option<Task<()>>,
+}
 
 const STALE_HEADING: &str = "The outline is updating. Click the heading again when it refreshes.";
 
@@ -45,14 +50,14 @@ async fn hold_outline_publication(source: &str) {
 impl Reader {
     pub(super) fn visible_outline(&self) -> &[HeadingEntry] {
         if self.pane.editing.is_some() {
-            &self.draft_outline.entries
+            self.draft_outline.snapshot.entries()
         } else {
             &self.pane.outline
         }
     }
 
     pub(super) fn refresh_draft_outline(&mut self, cx: &mut Context<Self>) {
-        self.draft_outline.pending = true;
+        self.draft_outline.snapshot.mark_pending();
         // One parser in flight, with no queue of intermediate drafts. Every
         // completion either publishes its exact revision or reads the latest.
         if self.draft_outline.worker.is_some() {
@@ -80,12 +85,12 @@ impl Reader {
             let (snapshot, next_cache) = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = DraftOutline::with_cache(&source, &mut cache);
+                    let snapshot = Snapshot::with_cache(&source, &mut cache);
                     (snapshot, cache)
                 })
                 .await;
             #[cfg(test)]
-            hold_outline_publication(&snapshot.source).await;
+            hold_outline_publication(snapshot.source()).await;
             cache = next_cache;
             let Ok(done) = this.update(cx, |this, cx| {
                 if this
@@ -97,26 +102,19 @@ impl Reader {
                 {
                     return false;
                 }
-                let labels_changed = this.draft_outline.signature != snapshot.signature;
-                this.draft_outline.signature = snapshot.signature;
+                let labels_changed = !this.draft_outline.snapshot.labels_match(&snapshot);
+                let entry_count = snapshot.entries().len();
                 this.draft_outline.cache = Some(std::mem::take(&mut cache));
-                let retired = (
-                    std::mem::replace(&mut this.draft_outline.source, snapshot.source),
-                    std::mem::replace(&mut this.draft_outline.entries, snapshot.entries),
-                    std::mem::replace(&mut this.draft_outline.lines, snapshot.lines),
-                );
+                let retired = std::mem::replace(&mut this.draft_outline.snapshot, snapshot);
                 cx.background_executor()
                     .spawn(async move {
                         drop(retired);
                     })
                     .detach();
-                this.draft_outline.pending = false;
                 this.draft_outline.worker = None;
-                if this.outline_list.item_count() != this.draft_outline.entries.len() {
-                    this.outline_list.reset_with_uniform_height(
-                        this.draft_outline.entries.len(),
-                        px(OUTLINE_ROW_HEIGHT),
-                    );
+                if this.outline_list.item_count() != entry_count {
+                    this.outline_list
+                        .reset_with_uniform_height(entry_count, px(OUTLINE_ROW_HEIGHT));
                 }
                 if labels_changed {
                     cx.notify();
@@ -148,7 +146,11 @@ impl Reader {
         };
         let input = editing.input().clone();
         let current = input.read(cx).value();
-        let line = self.draft_outline.line_for(&current, &heading);
+        let line = self
+            .draft_outline
+            .snapshot
+            .line_for(&current, &heading)
+            .ok_or(STALE_HEADING);
         let untouched = (
             input.read(cx).source_stamp(),
             input.read(cx).selected_range(),
@@ -340,13 +342,13 @@ mod tests {
     #[test]
     fn draft_outline_tracks_added_renamed_removed_and_duplicate_headings() {
         let old = "---\ntitle: Note\n---\n# Old\n\nBody\n";
-        let before = DraftOutline::new(old);
-        assert_eq!(before.entries.len(), 1, "inventory positive control");
+        let before = Snapshot::with_cache(old, &mut DraftCache::default());
+        assert_eq!(before.entries().len(), 1, "inventory positive control");
         let draft = old.replace("# Old", "## QA heading\n\n# Renamed\n\n# Same\n\n# Same");
-        let after = DraftOutline::new(&draft);
+        let after = Snapshot::with_cache(&draft, &mut DraftCache::default());
         assert_eq!(
             after
-                .entries
+                .entries()
                 .iter()
                 .map(|h| h.text.as_str())
                 .collect::<Vec<_>>(),
@@ -355,14 +357,11 @@ mod tests {
         assert_eq!(after.current(0), None);
         assert_eq!(after.current(3), Some(0));
         assert_eq!(after.current(9), Some(3));
-        for (index, heading) in after.entries.iter().enumerate() {
-            assert_eq!(
-                after.line_for(&draft, heading),
-                Ok(after.lines[index] as u32)
-            );
+        for (heading, line) in after.entries().iter().zip([3, 5, 7, 9]) {
+            assert_eq!(after.line_for(&draft, heading), Some(line));
         }
-        let removed = DraftOutline::new("Body only\n");
-        assert!(removed.entries.is_empty());
+        let removed = Snapshot::with_cache("Body only\n", &mut DraftCache::default());
+        assert!(removed.entries().is_empty());
         assert_eq!(removed.current(0), None);
     }
 
@@ -545,10 +544,11 @@ mod tests {
         fixture.reader.read_with(visual, |reader, cx| {
             assert_eq!(fixture.input.read(cx).value().as_ref(), source);
             assert_eq!(
-                reader.draft_outline.source, source,
+                reader.draft_outline.snapshot.source(),
+                source,
                 "exact accepted input snapshot"
             );
-            assert!(!reader.draft_outline.pending);
+            assert!(!reader.draft_outline.snapshot.is_pending());
             assert!(reader.draft_outline.worker.is_none(), "worker completed");
             assert_eq!(
                 reader
@@ -576,7 +576,14 @@ mod tests {
         let (index, line) = fixture.reader.read_with(visual, |reader, _| {
             let index = reader.visible_outline().len() - 1;
             assert_eq!(reader.visible_outline()[index].text, "Tail 🎯");
-            (index, reader.draft_outline.lines[index] as u32)
+            let line = reader
+                .draft_outline
+                .snapshot
+                .source()
+                .lines()
+                .position(|line| line == "## Tail 🎯")
+                .expect("expected an authored Tail heading") as u32;
+            (index, line)
         });
         let selector = match index {
             1 => "reader-outline-row-1",
@@ -722,10 +729,11 @@ mod tests {
         );
         fixture.reader.read_with(visual, |reader, _| {
             assert_eq!(
-                reader.draft_outline.source, fixture.original,
+                reader.draft_outline.snapshot.source(),
+                fixture.original,
                 "obsolete parser result was never installed before the latest publication"
             );
-            assert!(reader.draft_outline.pending);
+            assert!(reader.draft_outline.snapshot.is_pending());
             assert!(reader.draft_outline.worker.is_some());
             assert_eq!(reader.visible_outline().len(), 2);
         });

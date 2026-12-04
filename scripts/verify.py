@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -748,7 +749,50 @@ def timed_step(rig, step, scenario, output, scratch, check):
     return shot
 
 
+def appimage_decoder(pid):
+    """Find the running FFmpeg below the AppImage, including worker-thread children."""
+    pending = [(pid, None)]
+    while pending:
+        pid, parent_exe = pending.pop()
+        process = Path('/proc') / str(pid)
+        try:
+            exe = (process / 'exe').readlink()
+        except OSError:
+            continue
+        if parent_exe and parent_exe.parts[-3:] == ('usr', 'bin', 'okilum'):
+            expected = parent_exe.parents[1] / 'libexec/okilum/ffmpeg'
+            if exe == expected:
+                with (process / 'exe').open('rb') as stream:
+                    return {
+                        'path': str(exe.relative_to(parent_exe.parents[2])),
+                        'sha256': hashlib.file_digest(stream, 'sha256').hexdigest(),
+                    }
+        for thread in (process / 'task').glob('*/children'):
+            try:
+                children = thread.read_text().split()
+            except OSError:
+                continue
+            pending.extend((int(child), exe) for child in children)
+    return None
+
+
 def run(args, scenario, output, result):
+    if scenario.get('appimage') and not args.binary:
+        require(os.environ.get('BUILD_SLOT_PROJECT') == 'okilum',
+                'AppImage builds require an Okilum build slot')
+        (ROOT / 'dist').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='verify-', dir=ROOT / 'dist') as directory:
+            build_env = dict(os.environ, OKILUM_APPIMAGE_QA_DIR=str(Path(directory).relative_to(ROOT)))
+            start = time.monotonic()
+            command('bash', 'scripts/appimage/build.sh', cwd=ROOT, env=build_env)
+            result['build_seconds'] = round(time.monotonic() - start, 3)
+            args.binary = str(Path(directory) / 'Okilum-x86_64.AppImage')
+            run_app(args, scenario, output, result)
+    else:
+        run_app(args, scenario, output, result)
+
+
+def run_app(args, scenario, output, result):
     from native_binary_guard import require_app_binary
     from wayland_rig import Rig
 
@@ -799,8 +843,15 @@ def run(args, scenario, output, result):
             command(sys.executable, str(pdfium_setup), platform, str(profile),
                     str(profile / 'pdfium-licenses'))
     binary = str(Path(args.binary).resolve())
+    appimage = scenario.get('appimage', False)
+    appimage_env = {}
+    if appimage:
+        with open(binary, 'rb') as stream:
+            require(stream.read(11)[8:] == b'AI\x02', 'Expected a type 2 AppImage')
+        appimage_env['APPIMAGE_EXTRACT_AND_RUN'] = '1'
+        result['appimage_bytes'] = Path(binary).stat().st_size
     try:
-        require_app_binary(binary)
+        require_app_binary(binary, env={**os.environ, **appimage_env})
     except SystemExit as error:
         raise RuntimeError(f'Native binary guard refused the app (exit {error.code})') from error
     with open(binary, 'rb') as stream:
@@ -858,10 +909,14 @@ def run(args, scenario, output, result):
                     step['text'] = step['text'].replace('{mtime_day:' + name + '}', mtime['jerusalem_day'])
         frames_dir = root / 'frames'
         frames_dir.mkdir()
-        outside_file = root / 'outside' / 'External note.md'
+        outside_dir = root / 'outside'
+        outside_file = outside_dir / 'External note.md'
         if 'outside_note' in scenario:
-            outside_file.parent.mkdir()
+            outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        if 'outside_generate' in scenario:
+            outside_dir.mkdir(exist_ok=True)
+            write_fixtures(outside_dir, scenario['outside_generate'])
         companion = None
         if 'companion_vault' in scenario:
             spec = scenario['companion_vault']
@@ -897,12 +952,28 @@ def run(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if appimage:
+            # Fixture generation and compositor tools still use the rig host's
+            # PATH. The app and its children get only the ALSA fixture helper.
+            app_path = root / 'app-path'
+            app_path.mkdir()
+            (app_path / 'python3').symlink_to(sys.executable)
+            app_tmp = root / 'app-tmp'
+            app_tmp.mkdir()
+            appimage_env.update(PATH=str(app_path), TMPDIR=str(app_tmp))
+            result['host_ffmpeg_hidden'] = shutil.which('ffmpeg', path=str(app_path)) is None
+            require(result['host_ffmpeg_hidden'], 'Host FFmpeg is visible to the app')
+        data = Path(rig.env['XDG_DATA_HOME'])
         proc = None
         t3 = None
         t3_opened_url = None
         update_proxy = None
+        side_procs = []
         dns_marker = None
+        dns_min_attempts = 2
         try:
+            for spec in scenario.get('data_files', ()):
+                create_vault_text(data, spec)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -910,15 +981,30 @@ def run(args, scenario, output, result):
                 image.write_bytes(b'AppImage update target fixture')
                 image.chmod(0o700)
                 rig.env['APPIMAGE'] = str(image)
-                if fault == 'dns':
+                if fault in ('dns', 'dns_fallback', 'dns_fallback_blocked'):
                     shim = root / 'stall-update-dns.so'
                     command('cc', '-shared', '-fPIC', str(ROOT / 'scripts/appimage/stall-update-dns.c'),
                             '-o', str(shim), '-ldl')
                     dns_marker = root / 'dns-lookups'
+                    dns_min_attempts = 1 if fault == 'dns_fallback' else 2
                     for name in ('https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'):
                         rig.env.pop(name, None)
                         rig.env.pop(name.upper(), None)
                     rig.env.update(LD_PRELOAD=str(shim), OKILUM_VERIFY_DNS_MARKER=str(dns_marker))
+                    if fault == 'dns_fallback_blocked':
+                        rig.env['OKILUM_VERIFY_BLOCK_DOH'] = '1'
+                    if fault == 'dns_fallback':
+                        gpgv_bin = shutil.which('gpgv')
+                        require(gpgv_bin is not None, 'gpgv is required for dns_fallback scenario')
+                        fixture_bin = root / 'appimage-fixture'
+                        fixture_bin.mkdir()
+                        fixture = fixture_bin / 'okilum'
+                        try:
+                            os.link(binary, fixture)
+                        except OSError:
+                            shutil.copy2(binary, fixture)
+                        binary = str(fixture)
+                        (fixture_bin / 'gpgv').symlink_to(gpgv_bin)
                 else:
                     update_proxy = socket.socket()
                     update_proxy.bind(('127.0.0.1', 0))
@@ -928,7 +1014,7 @@ def run(args, scenario, output, result):
                                    no_proxy='', NO_PROXY='')
             if 't3_projects' in scenario:
                 from verify_t3_projects import Fixture, capture_open_url
-                t3 = Fixture(scenario['t3_projects'], vault, state)
+                t3 = Fixture(scenario['t3_projects'], vault, state, outside=outside_dir)
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
@@ -952,7 +1038,12 @@ def run(args, scenario, output, result):
                         argv.extend(['--vault', str(vault)])
                     if note is not None and not scenario.get('start_screen'):
                         argv.extend(['--note', note])
-                    return subprocess.Popen(argv, env=rig.env, stdout=log, stderr=log)
+                    launch_env = {**rig.env, **appimage_env}
+                    if appimage:
+                        for key in ('APPIMAGE', 'APPDIR', 'LD_LIBRARY_PATH'):
+                            launch_env.pop(key, None)
+                    return subprocess.Popen(argv, env=launch_env, stdout=log, stderr=log,
+                                            start_new_session=appimage)
 
                 start = time.monotonic()
                 default_open = None if app == 'okilum-pdf' else 'scenario.md'
@@ -1034,6 +1125,26 @@ def run(args, scenario, output, result):
                                 require(key_sequence is not None, 'No key sequence to finish')
                                 require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
                                 key_sequence = None
+                            if 'start_process' in step:
+                                # A local process with this exact name (a copy of
+                                # sleep), e.g. a synthetic `t3-code`. It is
+                                # visible host-wide, so require none beforehand.
+                                name = step['start_process']
+                                require(Path(name).name == name, 'start_process takes a bare name')
+                                require(subprocess.run(['pgrep', '-x', name]).returncode == 1,
+                                        f'A {name} process is already running on this host')
+                                fake = root / 'processes' / name
+                                fake.parent.mkdir(exist_ok=True)
+                                shutil.copy2(shutil.which('sleep'), fake)
+                                side_procs.append(subprocess.Popen([fake, '3600']))
+                            if step.get('focus_round_trip'):
+                                # Empty workspace takes keyboard focus, then back:
+                                # the app window deactivates and reactivates.
+                                command('swaymsg', 'workspace', 'number', '2', env=rig.env,
+                                        capture_output=True, timeout=10)
+                                time.sleep(.5)
+                                command('swaymsg', 'workspace', 'number', '1', env=rig.env,
+                                        capture_output=True, timeout=10)
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -1064,6 +1175,8 @@ def run(args, scenario, output, result):
                                 replace_vault_text(vault, step['vault_replace'])
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
+                            if 'outside_create' in step:
+                                create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
                                 require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
@@ -1149,6 +1262,17 @@ def run(args, scenario, output, result):
                             for path, needle in rule.get('contains', {}).items():
                                 require(needle in (vault / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
+                        if 'outside_paths' in step:
+                            require(outside_dir is not None, 'outside_paths needs outside_generate or outside_note')
+                            rule = step['outside_paths']
+                            for path, needle in rule.get('contains', {}).items():
+                                target = outside_dir / path
+                                require(needle in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_missing_text': {path: needle}})
+                            for path, needle in rule.get('not_contains', {}).items():
+                                target = outside_dir / path
+                                require(needle not in target.read_text(encoding='utf-8'),
+                                        {**check, 'outside_unexpected_text': {path: needle}})
                         if step.get('t3_bulk_linked_threads'):
                             require(t3 is not None, 't3_bulk_linked_threads needs a t3_projects fixture')
                             requests = t3.observed_linked_thread_requests()
@@ -1158,7 +1282,8 @@ def run(args, scenario, output, result):
                         if 'layout' in step:
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
-                        for key, directory in [('vault_files', vault), ('state_files', state)]:
+                        for key, directory in [('vault_files', vault), ('state_files', state),
+                                               ('outside_files', outside_dir)]:
                             if key in step:
                                 check[key] = {}
                                 for pattern, count in step[key].items():
@@ -1182,6 +1307,10 @@ def run(args, scenario, output, result):
                                         {**check, 'expected_sha256': snapshot_digests[original]})
                         if 'vault_text' in step:
                             check['vault_text'] = check_file_text(vault, step['vault_text'])
+                        if 'data_text' in step:
+                            expected = {path: source.replace('{binary}', str(binary))
+                                        for path, source in step['data_text'].items()}
+                            check['data_text'] = check_file_text(data, expected)
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
@@ -1208,6 +1337,10 @@ def run(args, scenario, output, result):
                             if 'tone_hz' in rule:
                                 min_ratio = float(rule.get('min_tone_ratio', 0.5))
                                 require(metrics['tone_ratio'] >= min_ratio, check)
+                        if step.get('appimage_decoder'):
+                            require(appimage, 'appimage_decoder requires an AppImage scenario')
+                            check['appimage_decoder'] = appimage_decoder(proc.pid)
+                            require(check['appimage_decoder'], check)
                         if 'changed_from' in step:
                             before = output / f"{step['changed_from']}.png"
                             delta = command('convert', before, shot, '-compose', 'difference', '-composite',
@@ -1256,16 +1389,38 @@ def run(args, scenario, output, result):
                     except (OSError, subprocess.SubprocessError):
                         pass
                 if proc.poll() is None:
-                    proc.terminate()
+                    if appimage:
+                        # The extract-and-run parent must stay alive to clean up
+                        # AppDir after the window exits.
+                        try:
+                            rig.keys('q', mods=['ctrl'])
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    else:
+                        proc.terminate()
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    if appimage:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        proc.kill()
                     proc.wait()
             if dns_marker is not None:
                 lookups = dns_marker.read_text().splitlines() if dns_marker.is_file() else []
                 result['update_dns_attempts'] = lookups.count('lookup')
-                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= 2
+                result['passed'] = result.get('passed', False) and result['update_dns_attempts'] >= dns_min_attempts
+                result['doh_attempts'] = lookups.count('doh')
+                if fault == 'dns_fallback_blocked':
+                    result['blocked_doh_attempts'] = result['doh_attempts']
+                    result['passed'] &= result['blocked_doh_attempts'] >= 2
+                elif fault == 'dns_fallback':
+                    result['passed'] &= result['doh_attempts'] >= 1
+                elif fault == 'dns':
+                    result['passed'] &= result['doh_attempts'] == 0
             if update_proxy is not None:
                 update_proxy.setblocking(False)
                 # An unanswered connection must have reached the fixture.
@@ -1283,6 +1438,9 @@ def run(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            for side in side_procs:
+                side.kill()
+                side.wait()
             for path in (root / 'home').rglob('reader-diagnostic.log'):
                 shutil.copy2(path, output / 'reader-diagnostic.log')
             rig.close()

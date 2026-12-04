@@ -1,6 +1,21 @@
 //! Typed fence assistance over the existing exact-source/Undo hook (#1893).
-use super::*;
+use super::run_before;
+use crate::reader_editor::lists::{self, Edit, ListEdit};
 use okilum_core::source_fences;
+use std::ops::Range;
+
+/// What typing a fence character does, in the shape of the editor's typed
+/// text hook result (`gpui_base::input::TypedEdit`), which the app converts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypedEdit {
+    /// Insert the character as typed first, as its own Undo step; `edits`
+    /// and `selection` then refer to the text after it.
+    pub insert_typed: bool,
+    /// Exact source edits, sorted and not overlapping, applied as one step.
+    pub edits: Vec<Edit>,
+    /// The selection after the edits.
+    pub selection: Range<usize>,
+}
 
 fn newline(text: &str) -> &'static str {
     match text.find('\n') {
@@ -15,7 +30,7 @@ fn next_line(text: &str, end: usize) -> Option<(usize, &str)> {
 }
 
 /// Insert the actual key first, then one separately undoable assistance edit.
-pub(super) fn typed(text: &str, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+pub fn typed(text: &str, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
     if !selection.is_empty() || !matches!(ch, '`' | '~') {
         return None;
     }
@@ -58,7 +73,7 @@ pub(super) fn typed(text: &str, selection: Range<usize>, ch: char) -> Option<Typ
 }
 
 /// Enter at an empty block's opener continues its container, not a new item.
-pub(in crate::reader_editor) fn enter(text: &str, selection: Range<usize>) -> Option<ListEdit> {
+pub fn enter(text: &str, selection: Range<usize>) -> Option<ListEdit> {
     if !selection.is_empty() {
         return None;
     }
@@ -94,7 +109,6 @@ pub(in crate::reader_editor) fn enter(text: &str, selection: Range<usize>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
 
     fn type_at(marked: &str, ch: char) -> Option<String> {
         let at = marked.find('|').unwrap();

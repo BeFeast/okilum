@@ -39,6 +39,7 @@ okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
+okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 okilum-shell-viewers = { path = "../okilum-shell-viewers" }
 okilum-shell-logs = { path = "../okilum-shell-logs" }
@@ -159,6 +160,8 @@ mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }
 okilum-sync-controller = { path = "../okilum-sync-controller" }
 wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # Smart paste on X11 reads CLIPBOARD targets GPUI 0.3.3 does not (#2006); already
 # locked through GPUI. `res` names the selection owner's process.

@@ -1,0 +1,33 @@
+appearance: light
+build_version: 8180
+note: |
+  # Update timeout
+
+  The reader is ready.
+region: [300, 90, 800, 540]
+ready_text: The reader is ready
+stall_appimage_update: dns_fallback_blocked
+rig:
+  persistent_pointer: true
+preferences:
+  settings_section: about
+state_files:
+  - path: appimage-update-channel
+    text: beta
+steps:
+  - id: focus-reader
+    click: [620, 260]
+  - id: open-about
+    keys: [comma]
+    mods: [ctrl]
+    wait: 2
+    region: [470, 165, 580, 420]
+    text: About
+  - id: retry-after-dns-failure
+    wait: 8
+    region: [0, 20, 1366, 720]
+    text: fallback DNS
+  - id: retry-checks-again
+    click_word: Retry
+    region: [0, 20, 1366, 720]
+    text: Checking for

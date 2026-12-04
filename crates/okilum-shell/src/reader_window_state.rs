@@ -16,7 +16,12 @@ impl Reader {
         if let (Some(trace), Some(root)) = (&opts.diagnostics, &opts.vault) {
             opts.diagnostics = Some(trace.for_root(root.clone()));
         }
-        if opts.session_directory.is_none() {
+        // Recovery storage admits document mutations. File editors, moves,
+        // creation, Trash, history and daily notes all require it. Withhold it
+        // at construction so shortcuts and other callers share the same gate.
+        if opts.read_only {
+            opts.session_directory = None;
+        } else if opts.session_directory.is_none() {
             #[cfg(not(test))]
             {
                 opts.session_directory = reader_history::state_directory().ok();
@@ -147,6 +152,7 @@ impl Reader {
             #[cfg(test)]
             incremental_hold: None,
             single_file: false,
+            read_only: opts.read_only,
             archive_state: Default::default(),
             archive_successor_root: None,
             archive_successor_ambiguous: Vec::new(),
@@ -367,6 +373,7 @@ impl Reader {
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);
                 reader_open_windows::focused(window.window_handle(), cx);
+                this.recheck_agents_offer(cx);
             }
         })
         .detach();

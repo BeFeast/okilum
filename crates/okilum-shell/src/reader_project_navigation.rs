@@ -185,6 +185,15 @@ impl Host for Reader {
         self.open_note(path, None, window, cx);
     }
 
+    fn open_outside_file(&mut self, path: &Path, _window: &mut Window, cx: &mut Context<Self>) {
+        let path = path.to_path_buf();
+        let weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            reader_open::focused(weak, cx);
+            reader_open::open_outside_file_read_only(&path, cx);
+        });
+    }
+
     fn set_backlinks_panel_open(&mut self, open: bool) {
         if open {
             self.panels.open(reader_layout::Panel::Backlinks);
@@ -301,11 +310,15 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        show_app_section(self, section, window, cx);
+        if !self.read_only {
+            show_app_section(self, section, window, cx);
+        }
     }
 
     pub(super) fn show_project_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        show_project_switcher(self, window, cx);
+        if !self.read_only {
+            show_project_switcher(self, window, cx);
+        }
     }
 
     pub(super) fn ensure_palette_projects(&mut self, cx: &mut Context<Self>) {

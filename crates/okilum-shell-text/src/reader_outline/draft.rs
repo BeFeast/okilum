@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Comrak remains the sole authority for container boundaries and references.
 /// The existing cache handles ordinary notes and ambiguous container revisions.
 #[derive(Default)]
-pub(super) struct DraftCache {
+pub struct DraftCache {
     ordinary: super::incremental::Cache,
     containers: Option<ContainerReferences>,
 }
@@ -523,23 +523,16 @@ fn same_heading(a: &HeadingEntry, b: &HeadingEntry) -> bool {
 
 /// The outline and its click coordinates share one exact editor snapshot.
 #[derive(Default)]
-pub(crate) struct DraftOutline {
-    pub(super) cache: Option<DraftCache>,
-    pub(super) source: String,
-    pub(super) entries: Vec<HeadingEntry>,
-    pub(super) signature: [u8; 32],
-    pub(super) lines: Vec<usize>,
-    pub(crate) pending: bool,
-    pub(super) worker: Option<gpui::Task<()>>,
+pub struct Snapshot {
+    source: String,
+    entries: Vec<HeadingEntry>,
+    signature: [u8; 32],
+    lines: Vec<usize>,
+    pending: bool,
 }
 
-impl DraftOutline {
-    #[cfg(test)]
-    pub(super) fn new(source: &str) -> Self {
-        Self::with_cache(source, &mut DraftCache::default())
-    }
-
-    pub(super) fn with_cache(source: &str, cache: &mut DraftCache) -> Self {
+impl Snapshot {
+    pub fn with_cache(source: &str, cache: &mut DraftCache) -> Self {
         let body = okilum_core::render::without_frontmatter(source);
         let prefix = source.len() - body.len();
         let entries: Vec<_> = cache
@@ -584,33 +577,43 @@ impl DraftOutline {
             })
             .collect();
         Self {
-            cache: None,
             source: source.into(),
             entries,
             signature,
             lines,
             pending: false,
-            worker: None,
         }
     }
 
-    pub(super) fn line_for(
-        &self,
-        current: &str,
-        heading: &HeadingEntry,
-    ) -> Result<u32, &'static str> {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn entries(&self) -> &[HeadingEntry] {
+        &self.entries
+    }
+
+    pub fn labels_match(&self, other: &Self) -> bool {
+        self.signature == other.signature
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn line_for(&self, current: &str, heading: &HeadingEntry) -> Option<u32> {
         if self.pending || self.source != current {
-            return Err(super::STALE_HEADING);
+            return None;
         }
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry == heading)
-            .ok_or(super::STALE_HEADING)?;
-        u32::try_from(self.lines[index]).map_err(|_| super::STALE_HEADING)
+        let index = self.entries.iter().position(|entry| entry == heading)?;
+        u32::try_from(self.lines[index]).ok()
     }
 
-    pub(crate) fn current(&self, line: usize) -> Option<usize> {
+    pub fn current(&self, line: usize) -> Option<usize> {
         if self.pending {
             return None;
         }
@@ -639,7 +642,7 @@ mod tests {
         for source in [
             initial, &renamed, &inserted, &removed, &merged, &fenced, reference, initial, "",
         ] {
-            let snapshot = DraftOutline::with_cache(source, &mut cache);
+            let snapshot = Snapshot::with_cache(source, &mut cache);
             let body = okilum_core::render::without_frontmatter(source);
             let prefix = source.len() - body.len();
             let expected = okilum_core::document_links::HeadingInventory::new(body)
@@ -659,13 +662,13 @@ mod tests {
                     .bytes()
                     .filter(|b| *b == b'\n')
                     .count();
-                assert_eq!(snapshot.line_for(source, heading), Ok(line as u32));
+                assert_eq!(snapshot.line_for(source, heading), Some(line as u32));
             }
         }
     }
 
-    fn draft_parity(cache: &mut DraftCache, source: &str) -> DraftOutline {
-        let outline = DraftOutline::with_cache(source, cache);
+    fn draft_parity(cache: &mut DraftCache, source: &str) -> Snapshot {
+        let outline = Snapshot::with_cache(source, cache);
         let body = okilum_core::render::without_frontmatter(source);
         let prefix = source.len() - body.len();
         let expected = HeadingInventory::new(body)
@@ -685,7 +688,7 @@ mod tests {
                 .bytes()
                 .filter(|b| *b == b'\n')
                 .count();
-            assert_eq!(outline.line_for(source, heading), Ok(line as u32));
+            assert_eq!(outline.line_for(source, heading), Some(line as u32));
         }
         outline
     }
@@ -741,7 +744,7 @@ mod tests {
             assert!(calls.iter().map(String::len).sum::<usize>() < 4096);
             let after = draft_parity(&mut cache, &removed);
             assert!(after.entries[0].text.contains("[Alias][ref]"));
-            assert!(after.line_for(&source, &before.entries[0]).is_err());
+            assert!(after.line_for(&source, &before.entries[0]).is_none());
             draft_parity(&mut cache, &source);
         }
     }
@@ -961,8 +964,8 @@ mod tests {
         );
     }
 
-    fn snapshot() -> DraftOutline {
-        DraftOutline {
+    fn snapshot() -> Snapshot {
+        Snapshot {
             source: "# Same\n\n# Same\n".into(),
             entries: [0, 8]
                 .into_iter()
@@ -989,13 +992,13 @@ mod tests {
         let second = outline.entries[1].clone();
         assert_eq!(
             outline.line_for(&outline.source, &second),
-            Ok(2),
+            Some(2),
             "positive control: second duplicate"
         );
-        assert!(outline.line_for("# Renamed\n\n# Same\n", &second).is_err());
+        assert!(outline.line_for("# Renamed\n\n# Same\n", &second).is_none());
         assert_eq!(outline.current(2), Some(1));
         outline.pending = true;
-        assert!(outline.line_for(&outline.source, &second).is_err());
+        assert!(outline.line_for(&outline.source, &second).is_none());
         assert_eq!(
             outline.current(2),
             None,
@@ -1010,15 +1013,15 @@ mod tests {
         outline.lines.remove(1);
         outline.source = "# Same\n".into();
         assert_eq!(outline.current(2), Some(0));
-        assert!(outline.line_for(&outline.source, &removed).is_err());
+        assert!(outline.line_for(&outline.source, &removed).is_none());
         let old = outline.entries[0].clone();
         outline.entries[0].text = "Renamed".into();
         outline.source = "# Renamed\n".into();
         assert_eq!(outline.current(0), Some(0));
-        assert!(outline.line_for(&outline.source, &old).is_err());
+        assert!(outline.line_for(&outline.source, &old).is_none());
         assert_eq!(
             outline.line_for(&outline.source, &outline.entries[0]),
-            Ok(0)
+            Some(0)
         );
         outline.entries.clear();
         outline.lines.clear();

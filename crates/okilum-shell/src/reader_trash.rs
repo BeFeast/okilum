@@ -149,6 +149,9 @@ impl Reader {
     }
 
     pub(super) fn delete_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.tree_focus.contains_focused(window, cx) && self.tree.selected_paths().len() > 1 {
             self.open_batch_dialog(reader_batch::Kind::Trash, window, cx);
             return;
@@ -167,6 +170,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         self.delete_path_guarded(relative, None, false, window, cx);
     }
 

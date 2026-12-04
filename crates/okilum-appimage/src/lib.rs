@@ -20,6 +20,7 @@ use std::{
 
 pub mod channel;
 pub mod desktop;
+mod doh;
 pub mod installation;
 #[macro_use]
 pub mod recovery;
@@ -409,25 +410,70 @@ impl Target {
     }
 }
 
-fn client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+fn client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
+}
+
+fn client() -> Result<reqwest::blocking::Client> {
+    Ok(client_builder().build()?)
+}
+
+fn resolved_client(addrs: &[std::net::SocketAddr]) -> Result<reqwest::blocking::Client> {
+    // A DNS override changes only the addresses. The HTTPS URL still selects
+    // the SNI and the certificate name to verify.
+    Ok(client_builder()
+        .no_proxy()
+        .resolve_to_addrs(doh::UPDATE_HOST, addrs)
         .build()?)
 }
+
+#[derive(Clone, Default)]
+pub struct UpdateHttp {
+    resolved: Option<reqwest::blocking::Client>,
+    used_fallback_dns: bool,
+}
+
+impl UpdateHttp {
+    pub fn for_check(allow_doh: bool, deadline: Instant) -> Result<Self> {
+        let Some(resolution) = doh::resolve_update_host(allow_doh, deadline)? else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            resolved: Some(resolved_client(&resolution.addrs)?),
+            used_fallback_dns: resolution.used_fallback_dns,
+        })
+    }
+
+    pub fn used_fallback_dns(&self) -> bool {
+        self.used_fallback_dns
+    }
+}
+
 // Keep the runtime alive across requests. Dropping the last blocking client
 // can wait for system DNS even after the request itself timed out.
 static METADATA_CLIENT: LazyLock<Result<reqwest::blocking::Client>> = LazyLock::new(client);
 
-fn fetch_metadata(key: &str, path: &Path, limit: u64, deadline: Instant) -> Result<()> {
+fn fetch_metadata(
+    key: &str,
+    path: &Path,
+    limit: u64,
+    http: &UpdateHttp,
+    deadline: Instant,
+) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "The update check timed out");
     let fetch = || -> Result<()> {
-        let response = METADATA_CLIENT
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("Could not create the update HTTP client: {error}"))?
+        let http = match &http.resolved {
+            Some(client) => client,
+            None => METADATA_CLIENT.as_ref().map_err(|error| {
+                anyhow::anyhow!("Could not create the update HTTP client: {error}")
+            })?,
+        };
+        let response = http
             .get(format!("{ORIGIN}{key}"))
             .timeout(remaining)
             .send()?
@@ -458,6 +504,7 @@ fn download(key: &str, path: &Path, limit: u64) -> Result<()> {
         key,
         path,
         limit,
+        &UpdateHttp::default(),
         &std::sync::atomic::AtomicBool::new(false),
         |_| {},
     )
@@ -497,6 +544,7 @@ fn download_controlled(
     key: &str,
     path: &Path,
     limit: u64,
+    http: &UpdateHttp,
     cancelled: &std::sync::atomic::AtomicBool,
     progress: impl Fn(u8),
 ) -> Result<()> {
@@ -504,10 +552,11 @@ fn download_controlled(
         !cancelled.load(std::sync::atomic::Ordering::Acquire),
         "Update download cancelled"
     );
-    let response = client()?
-        .get(format!("{ORIGIN}{key}"))
-        .send()?
-        .error_for_status()?;
+    let request = match &http.resolved {
+        Some(client) => client.get(format!("{ORIGIN}{key}")),
+        None => client()?.get(format!("{ORIGIN}{key}")),
+    };
+    let response = request.send()?.error_for_status()?;
     ensure!(
         response.content_length().is_none_or(|n| n <= limit),
         "Download exceeds size limit"
@@ -608,12 +657,19 @@ fn verifier_output_before(
     Ok((exit, status))
 }
 
-pub fn check(beta: bool, current: u64, gpgv: &Path, deadline: Instant) -> Result<Option<Release>> {
+pub fn check(
+    beta: bool,
+    current: u64,
+    gpgv: &Path,
+    http: &UpdateHttp,
+    deadline: Instant,
+) -> Result<Option<Release>> {
     let channel = if beta { "beta" } else { "stable" };
     let release = descriptor(
         &format!("okilum/linux/{channel}/latest.json"),
         channel,
         gpgv,
+        http,
         deadline,
     )?;
     Ok(newer_release(release, current))
@@ -623,12 +679,18 @@ fn newer_release(release: Release, current: u64) -> Option<Release> {
     (release.build > current).then_some(release)
 }
 
-fn descriptor(key: &str, channel: &str, gpgv: &Path, deadline: Instant) -> Result<Release> {
+fn descriptor(
+    key: &str,
+    channel: &str,
+    gpgv: &Path,
+    http: &UpdateHttp,
+    deadline: Instant,
+) -> Result<Release> {
     let dir = tempfile::tempdir()?;
     let descriptor = dir.path().join("release.json");
     let sig = dir.path().join("release.json.sig");
-    fetch_metadata(key, &descriptor, 64 * 1024, deadline)?;
-    fetch_metadata(&format!("{key}.sig"), &sig, 16 * 1024, deadline)?;
+    fetch_metadata(key, &descriptor, 64 * 1024, http, deadline)?;
+    fetch_metadata(&format!("{key}.sig"), &sig, 16 * 1024, http, deadline)?;
     verify_authority(
         gpgv,
         &descriptor,
@@ -671,6 +733,7 @@ impl Staged {
         release: Release,
         beta: bool,
         gpgv: &Path,
+        http: &UpdateHttp,
         cancelled: &std::sync::atomic::AtomicBool,
         progress: impl Fn(u8),
     ) -> Result<Self> {
@@ -683,7 +746,7 @@ impl Staged {
             KEY,
             FINGERPRINT,
             |key, path, limit| {
-                download_controlled(key, path, limit, cancelled, |percent| {
+                download_controlled(key, path, limit, http, cancelled, |percent| {
                     if key == image_key {
                         progress(percent);
                     }

@@ -4,6 +4,8 @@ use super::*;
 use anyhow::{bail, Context as _, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) use reader_cache::validate_external_cache;
+
 const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 
 /// How long a history write waits out another window's write before the
@@ -1503,69 +1505,6 @@ impl Drop for Staging {
     }
 }
 
-pub(super) fn validate_external_cache(base: &Path, root: &Path) -> Result<()> {
-    if base
-        .components()
-        .any(|component| component == std::path::Component::ParentDir)
-    {
-        bail!("Search data directory must not contain parent traversal");
-    }
-    let absolute = if base.is_absolute() {
-        base.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(base)
-    };
-    if absolute.starts_with(root) {
-        bail!("Search data must be stored outside the document folder");
-    }
-    let existing = existing_cache_ancestor(&absolute, |path| std::fs::metadata(path).map(|_| ()))?;
-    let resolved = existing
-        .canonicalize()
-        .with_context(|| {
-            format!(
-                "Resolve search cache ancestor {}",
-                okilum_core::vault::display_path(existing)
-            )
-        })?
-        .join(absolute.strip_prefix(existing)?);
-    let canonical_root =
-        okilum_core::vault::canonical_root(root).unwrap_or_else(|_| root.to_path_buf());
-    if absolute.starts_with(root) || resolved.starts_with(canonical_root) {
-        bail!("Search data must be stored outside the document folder");
-    }
-    Ok(())
-}
-
-fn existing_cache_ancestor(
-    absolute: &Path,
-    mut metadata: impl FnMut(&Path) -> std::io::Result<()>,
-) -> Result<&Path> {
-    for candidate in absolute.ancestors() {
-        match metadata(candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Read search cache ancestor metadata {}",
-                        okilum_core::vault::display_path(candidate)
-                    )
-                });
-            }
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "No accessible cache ancestor",
-    ))
-    .with_context(|| {
-        format!(
-            "Locate search cache ancestor for {}",
-            okilum_core::vault::display_path(absolute)
-        )
-    })
-}
-
 /// A document's outline and the milliseconds its scan took.
 type PreparedOutline = (Vec<okilum_core::document_links::HeadingEntry>, f64);
 
@@ -2663,6 +2602,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A Rules window keeps its capabilities for its lifetime.
+        if self.read_only && (!opts.read_only || !opts.single_file) {
+            return;
+        }
         // A deleted note asks before its contents are left behind (#1986).
         let other = opts.vault.as_ref() != Some(&self.vault_root)
             || opts.open_path.is_some()
@@ -2785,7 +2728,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if opts.session_directory.is_none() {
+        if self.read_only || opts.session_directory.is_none() {
             opts.session_directory = self.session_directory.clone();
         }
         if opts.reconcile_recent.is_empty() {
@@ -4911,35 +4854,6 @@ mod tests {
                 && warnings[0].error.contains("os error 5")
         );
         assert_eq!(source_manifest(&root), before);
-    }
-
-    #[test]
-    fn cache_metadata_denial_retains_io_cause_and_exact_operation_path() {
-        let path = PathBuf::from("/locked-cache/reader");
-        let mut probes = 0;
-        let error = existing_cache_ancestor(&path, |candidate| {
-            probes += 1;
-            assert_eq!(candidate, path);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Access is denied. (os error 5)",
-            ))
-        })
-        .unwrap_err();
-        assert_eq!(probes, 1);
-        assert!(
-            error.chain().any(|cause| cause.is::<std::io::Error>()),
-            "Cache-validation denial takes the warning path"
-        );
-        let chain = format!("{error:#}");
-        assert!(
-            chain.contains("Read search cache ancestor metadata")
-                && chain.contains("locked-cache")
-                && chain.contains("os error 5")
-        );
-        let missing = existing_cache_ancestor(&path, |_| Err(std::io::ErrorKind::NotFound.into()))
-            .unwrap_err();
-        assert!(missing.chain().any(|cause| cause.is::<std::io::Error>()));
     }
 
     #[test]
@@ -8543,6 +8457,9 @@ impl Reader {
     }
 
     pub(super) fn switch_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         // A folder view has no file yet and still converts to a vault (#3098);
         // single-file mode needs the file it will show.
         if (!self.single_file && self.selected_file().is_empty())

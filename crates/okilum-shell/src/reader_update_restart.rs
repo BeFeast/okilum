@@ -38,7 +38,8 @@ pub(crate) fn capture(cx: &App) -> Vec<Window> {
         .iter()
         .filter_map(|reader| {
             let reader = reader.read(cx);
-            if !windows.contains(&reader.reader_window) {
+            // Checkout rules are reopened from their dashboard.
+            if reader.read_only || !windows.contains(&reader.reader_window) {
                 return None;
             }
             let root = reader.vault_root.clone();

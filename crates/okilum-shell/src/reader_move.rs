@@ -318,6 +318,9 @@ impl Reader {
     }
 
     pub(super) fn rename_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.pane.file_preview.is_some() {
             self.file_operation_blocked(
                 "rename",
@@ -331,6 +334,9 @@ impl Reader {
     }
 
     pub(super) fn rename_tree_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.tree.selected_paths().len() > 1 {
             self.open_batch_dialog(reader_batch::Kind::Rename, window, cx);
             return;
@@ -362,6 +368,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         // Naming an untitled draft is saving it somewhere (#1528); renaming it
         // inside Okilum's storage would hide it from Recent.
         if self.current_draft().is_some() {
