@@ -283,13 +283,13 @@ class Conversion(unittest.TestCase):
         self.assertEqual(light_task["size"], 20)
         self.assertEqual(light_task["checkedFill"], light["accent"])
         self.assertTrue(light_task["checkedText"].endswith("80"))
-        # #3487: inline tag pill: accent text, cyan tint background, radius, italic.
+        # Inline tag pill styling preserves the note's font runs (#3554).
         self.assertEqual(deco["tag"], {
-            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0, "italic": True,
+            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0,
         })
         light_tag = light["decorations"]["tag"]
         self.assertEqual(light_tag["radius"], 4.0)
-        self.assertTrue(light_tag["italic"])
+        self.assertNotIn("italic", light_tag)
         self.assertTrue(light_tag["background"].endswith("26"))
         light_tag_bg = conv.to_hex(conv.composite(
             conv.parse_color(light_tag["background"]), conv.parse_color(light["canvas"])))
@@ -306,6 +306,7 @@ class Conversion(unittest.TestCase):
         self.assertIn("@font-face (fonts are out of scope)", rendered)
         self.assertIn("@keyframes", rendered)
         self.assertIn("{ font-family }", rendered)
+        self.assertIn("a.tag, .cm-hashtag { font-style }", rendered)
         self.assertIn(".workspace-ribbon { width }", rendered)
         self.assertNotIn(".workspace-ribbon { color }", rendered)  # carried by `text`
         self.assertNotIn("{ border-image-source }", rendered)       # carried by headingRule

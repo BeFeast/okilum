@@ -116,7 +116,7 @@ the last distinct colour (`toAt` keeps where the last colour starts).
 | `formattingMark` `{color}` | `color` and `opacity` on `.cm-formatting-header`, stored as one colour with alpha. With this slot set, Live Preview ordered markers use `listMarker.color` if present (#3484) |
 | `codeLanguage` `{color, background, uppercase}` | `color`, `background(-color)` and `text-transform: uppercase` on `.code-block-flair` / `pre[class*=language-]::before`; the chip is composited over the canvas and the label kept at reading contrast on it (#3486) |
 | `taskBox` `{size, radius, border, borderWidth, checkedFill, checkedText}` | Square `.task-list-item::before` width, height, solid border and radius, the checked pseudo-element border as fill, and the checked item colour with its alpha (#3485) |
-| `tag` `{color, background, radius, italic}` | `color`, `background(-color)` (keeping alpha), `border-radius` and `font-style: italic` on `a.tag` / `.tag` / `.cm-hashtag`; text colour kept at reading contrast on the composited pill background (#3487) |
+| `tag` `{color, background, radius}` | `color`, `background(-color)` (keeping alpha) and `border-radius` on `a.tag` / `.tag` / `.cm-hashtag`; text colour kept at reading contrast on the composited pill background (#3487). The report lists discarded tag font styles under “fonts and text metrics” (#3554) |
 | `syntax` (comment, string, number, keyword, function, variable, type, builtin → function, operator, property, tag, attribute) | `color` on `.cm-*` (CodeMirror) and `.token.*` (Prism) classes |
 
 ## Report

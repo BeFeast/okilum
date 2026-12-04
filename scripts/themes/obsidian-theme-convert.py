@@ -1654,9 +1654,6 @@ def find_decorations(sheet: Sheet, variables: Variables, mode: str,
                     if "border-radius" in props:
                         tag_pill["radius"] = css_px(resolver.substitute(props["border-radius"]))
                         used.add((idx, "border-radius"))
-                    if resolver.substitute(props.get("font-style", "")).strip() == "italic":
-                        tag_pill["italic"] = True
-                        used.add((idx, "font-style"))
                 except (Unresolved, ValueError) as err:
                     notes.append(f"tag (L{rule.line}): {err}")
             # Syntax palette.

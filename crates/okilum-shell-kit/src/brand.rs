@@ -729,9 +729,9 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
                 color: color(v, "color")?,
                 background: color(v, "background"),
                 radius: px(radius),
-                italic: v
-                    .get("italic")
-                    .is_some_and(|flag| flag.as_bool().expect("validated decoration flag")),
+                // Legacy theme files may set `italic`. Keep the Reader's
+                // source font runs independent of the selected palette.
+                italic: false,
             })
         }),
         // Filled from the Reader palette's `highlight`, not a theme slot.
@@ -2114,6 +2114,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_tag_italic_preserves_source_font_style() {
+        let decorations = serde_json::json!({
+            "tag": {"color": "#0fb6d6", "radius": 4, "italic": true}
+        });
+        let tag = parse_decorations(Some(&decorations)).tag.expect("tag slot");
+        assert!(!tag.italic);
+        assert_eq!(tag.color, parse_color("#0fb6d6"));
+        assert_eq!(tag.radius, px(4.));
+    }
+
+    #[test]
     fn issue3154_decoration_slots_parse_strictly_and_obsidianite_fills_all_eight() {
         let obsidianite = ThemeId::from_key("obsidianite").expect("built-in theme");
         for theme in ThemeId::ALL {
@@ -2182,7 +2193,6 @@ mod tests {
                 "Obsidianite fills all ten shared slots"
             );
             let tag = d.tag.expect("Obsidianite fills tag");
-            assert!(tag.italic);
             assert_eq!(tag.radius, px(4.));
             assert!(tag.background.is_some());
             if dark {

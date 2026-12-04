@@ -226,8 +226,7 @@
       "tag": {
         "color": "#066375",
         "background": "#087a9126",
-        "radius": 4,
-        "italic": true
+        "radius": 4
       }
     },
     "dark": {
@@ -308,8 +307,7 @@
       "tag": {
         "color": "#0fb6d6",
         "background": "#0ed2f726",
-        "radius": 4,
-        "italic": true
+        "radius": 4
       }
     }
   }
