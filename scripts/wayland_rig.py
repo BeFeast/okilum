@@ -7,6 +7,11 @@ import socket, struct
 from pathlib import Path
 
 
+def wayland_request(connection, obj, opcode, payload=b''):
+    header = struct.pack('=II', obj, ((len(payload) + 8) << 16) | opcode)
+    connection.sendall(header + payload)
+
+
 def keep_pointer(env):
     """Keep pointer capability on the headless seat between wlrctl calls."""
     connection = socket.socket(socket.AF_UNIX)
@@ -15,7 +20,7 @@ def keep_pointer(env):
     interface = b'zwlr_virtual_pointer_manager_v1\0'
 
     def request(obj, opcode, payload):
-        connection.sendall(struct.pack('=II', obj, ((len(payload) + 8) << 16) | opcode) + payload)
+        wayland_request(connection, obj, opcode, payload)
 
     try:
         connection.connect(str(Path(env['XDG_RUNTIME_DIR']) / env['WAYLAND_DISPLAY']))
@@ -224,6 +229,36 @@ class Rig:
         subprocess.run(['wlrctl', 'pointer', 'click', 'left'], env=self.env, check=True)
         if holder:
             holder.wait(timeout=10)
+        time.sleep(.6)
+
+    def drag(self, x1, y1, x2, y2):
+        """Move with the left button held on one Wayland virtual pointer."""
+        pointer = self.pointer or keep_pointer(self.env)
+
+        def send(opcode, *args):
+            wayland_request(pointer, 4, opcode, struct.pack('=Iii', now(), *args))
+            wayland_request(pointer, 4, 4)  # frame
+
+        def now():
+            return int(time.monotonic() * 1000) & 0xffffffff
+
+        try:
+            self.move_pointer(x1, y1)
+            time.sleep(.15)
+            send(2, 0x110, 1)  # BTN_LEFT pressed
+            try:
+                x, y = x1, y1
+                for step in range(1, 9):
+                    next_x = x1 + (x2 - x1) * step // 8
+                    next_y = y1 + (y2 - y1) * step // 8
+                    send(0, (next_x - x) * 256, (next_y - y) * 256)
+                    x, y = next_x, next_y
+                    time.sleep(.05)
+            finally:
+                send(2, 0x110, 0)  # BTN_LEFT released
+        finally:
+            if pointer is not self.pointer:
+                pointer.close()
         time.sleep(.6)
 
     def scroll(self, x, y, dy):

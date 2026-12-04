@@ -1143,6 +1143,8 @@ def run_app(args, scenario, output, result):
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'drag' in step:
+                                rig.drag(*step['drag'])
                             if 'click_word' in step:
                                 rig.shot(shot)
                                 found = words(shot, step.get('click_region', step.get('region', scenario['region'])))

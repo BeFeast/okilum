@@ -484,7 +484,14 @@ pub(super) struct Split {
     pub other: Surface,
     /// The active pane is drawn on the left.
     pub active_left: bool,
+    /// Left pane's share of the width available above both minimums.
+    left_ratio: f32,
 }
+
+const SPLIT_PANE_MIN_WIDTH: Pixels = px(240.);
+const SPLIT_DIVIDER_WIDTH: Pixels = px(9.);
+
+struct SplitDividerDrag(PaneId);
 
 /// Where a modified click on a resolved local note opens it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -675,6 +682,7 @@ impl Reader {
             self.split = Some(Split {
                 other,
                 active_left: true,
+                left_ratio: 0.5,
             });
         }
         self.focus_other_pane(window, cx);
@@ -686,12 +694,12 @@ impl Reader {
     /// The inactive pane: its note title and its rendered document, read-only.
     /// A layer above it takes the first click and only focuses the pane, so a
     /// click never acts on the active pane's state through this drawing.
-    pub(super) fn render_inactive_pane(
+    fn render_inactive_pane(
         &self,
+        split: &Split,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let split = self.split.as_ref()?;
+    ) -> AnyElement {
         let other = &split.other;
         let pane = other.id;
         let theme = cx.theme();
@@ -704,56 +712,54 @@ impl Reader {
         let mut style = reader_text_zoom::document_style(cx);
         style.heading_base_font_size = px(reader_ui_state::font_size(cx));
         let editing = other.editing.is_some();
-        Some(
-            v_flex()
-                .id("reader-inactive-pane")
-                .debug_selector(|| "reader-inactive-pane".into())
-                .size_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .relative()
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(div().truncate().child(title))
-                        .when(editing, |row| row.child("· Editing")),
-                )
-                .child(
-                    div().flex_1().min_h_0().w_full().child(
-                        TextView::new(&other.content)
-                            .font_family(reader_fonts::note(cx))
-                            .scrollable(true)
-                            .selectable(false)
-                            .selection_format(self.sel_format)
-                            .style(style)
-                            .text_size(px(reader_ui_state::font_size(cx)))
-                            .pl(note_gutter(window))
-                            .pr(px(READER_SIDE_PADDING))
-                            .w_full()
-                            .h_full(),
+        v_flex()
+            .id("reader-inactive-pane")
+            .debug_selector(|| "reader-inactive-pane".into())
+            .size_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .relative()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(div().truncate().child(title))
+                    .when(editing, |row| row.child("· Editing")),
+            )
+            .child(
+                div().flex_1().min_h_0().w_full().child(
+                    TextView::new(&other.content)
+                        .font_family(reader_fonts::note(cx))
+                        .scrollable(true)
+                        .selectable(false)
+                        .selection_format(self.sel_format)
+                        .style(style)
+                        .text_size(px(reader_ui_state::font_size(cx)))
+                        .pl(note_gutter(window))
+                        .pr(px(READER_SIDE_PADDING))
+                        .w_full()
+                        .h_full(),
+                ),
+            )
+            .child(
+                div()
+                    .id("reader-inactive-pane-focus")
+                    .debug_selector(|| "reader-inactive-pane-focus".into())
+                    .absolute()
+                    .inset_0()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.focus_pane(pane, window, cx);
+                        }),
                     ),
-                )
-                .child(
-                    div()
-                        .id("reader-inactive-pane-focus")
-                        .debug_selector(|| "reader-inactive-pane-focus".into())
-                        .absolute()
-                        .inset_0()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.focus_pane(pane, window, cx);
-                            }),
-                        ),
-                )
-                .into_any_element(),
-        )
+            )
+            .into_any_element()
     }
 
     /// The active pane's surface beside the inactive one, in their order.
@@ -763,29 +769,51 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(inactive) = self.render_inactive_pane(window, cx) else {
+        let Some(split) = self.split.as_ref() else {
             return active;
         };
-        let active_left = self.split.as_ref().is_some_and(|split| split.active_left);
+        let inactive = self.render_inactive_pane(split, window, cx);
+        let (left_id, active_ratio, inactive_ratio) = if split.active_left {
+            (self.pane.id(), split.left_ratio, 1. - split.left_ratio)
+        } else {
+            (split.other.id(), 1. - split.left_ratio, split.left_ratio)
+        };
         let border = cx.theme().border;
+        // Both panes start at their minimum. When space is tighter, their
+        // equal bases shrink equally so neither pane clips the other away.
         let active = div()
             .id("reader-active-pane")
             .debug_selector(|| "reader-active-pane".into())
-            .flex_1()
-            .flex_basis(px(0.))
+            .flex_basis(SPLIT_PANE_MIN_WIDTH)
+            .flex_grow(active_ratio)
             .min_w(px(0.))
             .h_full()
             .child(active)
             .into_any_element();
         let inactive = div()
-            .flex_1()
-            .flex_basis(px(0.))
+            .flex_basis(SPLIT_PANE_MIN_WIDTH)
+            .flex_grow(inactive_ratio)
             .min_w(px(0.))
             .h_full()
             .child(inactive)
             .into_any_element();
-        let divider = div().w(px(1.)).h_full().bg(border).into_any_element();
-        let (left, right) = if active_left {
+        let divider = h_flex()
+            .id("reader-split-divider")
+            .flex_none()
+            .w(SPLIT_DIVIDER_WIDTH)
+            .h_full()
+            .justify_center()
+            .cursor_col_resize()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                gpui_base::GlobalState::suppress_text_selection(cx);
+            })
+            .on_drag(SplitDividerDrag(left_id), |_, _, _, cx| {
+                cx.new(|_| gpui::Empty)
+            })
+            .child(div().w(px(1.)).h_full().bg(border));
+        let (left, right) = if split.active_left {
             (active, inactive)
         } else {
             (inactive, active)
@@ -793,6 +821,31 @@ impl Reader {
         h_flex()
             .id("reader-split")
             .size_full()
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<SplitDividerDrag>, _, cx| {
+                    if event.drag(cx).0 != left_id {
+                        return;
+                    }
+                    let adjustable_width = f32::from(
+                        event.bounds.size.width - SPLIT_DIVIDER_WIDTH - SPLIT_PANE_MIN_WIDTH * 2.,
+                    );
+                    if adjustable_width <= 0. {
+                        return;
+                    }
+                    let left_extra = event.event.position.x
+                        - event.bounds.left()
+                        - SPLIT_DIVIDER_WIDTH / 2.
+                        - SPLIT_PANE_MIN_WIDTH;
+                    let ratio = (f32::from(left_extra) / adjustable_width).clamp(0., 1.);
+                    let Some(split) = this.split.as_mut() else {
+                        return;
+                    };
+                    if split.left_ratio != ratio {
+                        split.left_ratio = ratio;
+                        cx.notify();
+                    }
+                },
+            ))
             .child(left)
             .child(divider)
             .child(right)
