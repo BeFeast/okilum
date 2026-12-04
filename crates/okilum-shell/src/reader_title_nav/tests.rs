@@ -259,12 +259,11 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     });
     visual.run_until_parked();
 
-    // #3434: panel toggle, Recent (all vaults), Vault, switcher, Pinned, search;
+    // #3588: panel toggle, Recent (all vaults), switcher, Pinned, search;
     // no «name · Leave project» text button on the right.
     let order: Vec<_> = [
         "reader-notes",
         "title-recent",
-        "title-vault",
         "title-switcher",
         "title-pinned",
         "sidebar-search",
@@ -278,6 +277,7 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     })
     .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(visual.debug_bounds("title-vault").is_none());
     assert!(visual.debug_bounds("leave-vault-project").is_none());
 
     // The vault: everything but hidden notes (#635), no scope switch.

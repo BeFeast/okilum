@@ -1,7 +1,6 @@
 # Issue #3434:
-# 1. Toolbar order: Recent (all vaults) comes before the Vault button.
-# 2. The open vault's menu opens the same gallery scoped to that vault.
-# 3. Recent shows files across vaults with scaled-down readable previews (OCR
+# 1. The sidebar vault menu opens the gallery scoped to that vault.
+# 2. Toolbar Recent shows files across vaults with scaled-down readable previews (OCR
 #    finds multiple words of a fixture note's body) and a persisted toggle to
 #    switch to a compact list without previews.
 appearance: light
@@ -46,17 +45,12 @@ sidebar_state:
     - [orchard.md, 1795000300]
     - [cedar.md, 1795000200]
 steps:
-  - id: toolbar-order
-    wait: 1
-    region: [0, 0, 520, 46]
-    text_order: [Recent, files, AlphaVault]
-  - id: open-vault-menu
-    click_word: AlphaVault
-    click_region: [0, 0, 480, 42]
+  - id: open-sidebar-vault-menu
+    click: [52, 68]
     wait: 0.5
   - id: vault-menu-opens-scoped-gallery
     click_word: Opened
-    click_region: [0, 44, 680, 480]
+    click_region: [0, 65, 680, 480]
     wait: 1
     region: [260, 60, 840, 640]
     text_order: [Opened files in AlphaVault, Autumn Orchard Notes, Cedar Cabin]

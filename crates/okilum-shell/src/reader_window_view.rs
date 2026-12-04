@@ -336,7 +336,6 @@ impl Reader {
                             )),
                         ))
                     })
-                    // Variant A (#1508): switcher, Recent ▾, Pinned ▾, then search.
                     .child(title_nav)
                     .child(
                         div()
