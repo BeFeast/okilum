@@ -43,8 +43,42 @@ fn reconcile(service: &impl Service, enabled: Option<bool>) -> Result<ServiceSta
     }
 }
 
+/// What answered on the agent's control socket.
+pub enum Agent {
+    Missing,
+    Current {
+        active: bool,
+    },
+    /// An agent started from another location, for example before the user
+    /// moved Okilum.app. Its launches target a path that may be gone.
+    Stale,
+}
+
+/// The service status and, when this bundle's agent answers, whether it holds
+/// the shortcut. A stale agent is told to quit and the service is registered
+/// again from this bundle, so launchd starts the agent that belongs to it.
+fn adopt(
+    service: &impl Service,
+    query: impl FnOnce() -> Result<Agent>,
+    retire: impl FnOnce() -> Result<()>,
+) -> Result<(ServiceStatus, Option<bool>)> {
+    let status = service.status()?;
+    if status != ServiceStatus::Enabled {
+        return Ok((status, None));
+    }
+    match query()? {
+        Agent::Missing => Ok((status, None)),
+        Agent::Current { active } => Ok((status, Some(active))),
+        Agent::Stale => {
+            retire()?;
+            service.unregister()?;
+            Ok((reconcile(service, Some(true))?, None))
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub use native::{agent_available, set_service};
+pub use native::{adopt_agent, agent_available, set_service};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -93,15 +127,30 @@ mod native {
                 .is_some_and(|contents| contents.join("Library/LaunchAgents").join(PLIST).is_file())
     }
 
-    pub fn set_service(enabled: Option<bool>) -> Result<ServiceStatus> {
+    fn with_service<T>(unavailable: T, run: impl FnOnce(&Native) -> Result<T>) -> Result<T> {
         autoreleasepool(|_| {
             if !agent_available() {
-                return Ok(ServiceStatus::Unavailable);
+                return Ok(unavailable);
             }
             // The fixed plist name is resolved by ServiceManagement in this app's bundle.
             let service =
                 unsafe { SMAppService::agentServiceWithPlistName(&NSString::from_str(PLIST)) };
-            reconcile(&Native(service), enabled)
+            run(&Native(service))
+        })
+    }
+
+    pub fn set_service(enabled: Option<bool>) -> Result<ServiceStatus> {
+        with_service(ServiceStatus::Unavailable, |service| {
+            reconcile(service, enabled)
+        })
+    }
+
+    pub fn adopt_agent(
+        query: impl FnOnce() -> Result<Agent>,
+        retire: impl FnOnce() -> Result<()>,
+    ) -> Result<(ServiceStatus, Option<bool>)> {
+        with_service((ServiceStatus::Unavailable, None), |service| {
+            adopt(service, query, retire)
         })
     }
 }
@@ -135,6 +184,55 @@ mod tests {
             self.status.set(Unregistered);
             Ok(())
         }
+    }
+
+    fn enabled() -> Fake {
+        Fake {
+            status: Cell::new(Enabled),
+            register_as: Enabled,
+            registrations: Cell::new(0),
+            removals: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn stale_agent_is_retired_and_the_service_registered_again() {
+        let service = enabled();
+        let retired = Cell::new(false);
+        let probe = adopt(
+            &service,
+            || Ok(Agent::Stale),
+            || {
+                retired.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(probe, (Enabled, None), "a stale agent never owns the key");
+        assert!(retired.get());
+        assert_eq!(service.removals.get(), 1);
+        assert_eq!(service.registrations.get(), 1);
+    }
+
+    #[test]
+    fn current_agent_is_trusted_without_reregistering() {
+        let service = enabled();
+        for active in [true, false] {
+            let probe = adopt(
+                &service,
+                || Ok(Agent::Current { active }),
+                || panic!("current agent retired"),
+            )
+            .unwrap();
+            assert_eq!(probe, (Enabled, Some(active)));
+        }
+        let missing = adopt(&service, || Ok(Agent::Missing), || unreachable!()).unwrap();
+        assert_eq!(missing, (Enabled, None));
+        service.status.set(ApprovalRequired);
+        let pending = adopt(&service, || panic!("queried"), || unreachable!()).unwrap();
+        assert_eq!(pending, (ApprovalRequired, None));
+        assert_eq!(service.removals.get(), 0);
+        assert_eq!(service.registrations.get(), 0);
     }
 
     #[test]

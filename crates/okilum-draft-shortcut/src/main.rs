@@ -5,7 +5,7 @@ fn main() {}
 fn main() -> anyhow::Result<()> {
     use objc2::{rc::autoreleasepool, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use okilum_draft_shortcut::{listen, load, serve};
+    use okilum_draft_shortcut::{bundle_of, listen, load, serve};
     use std::path::PathBuf;
 
     autoreleasepool(|_| {
@@ -17,16 +17,34 @@ fn main() -> anyhow::Result<()> {
         if !load(&path)?.enabled {
             return Ok(());
         }
-        let (lock, listener) = listen(&path)?;
+        let bundle = bundle_of(&std::env::current_exe()?)
+            .ok_or_else(|| anyhow::anyhow!("Shortcut agent is outside its Okilum app bundle"))?;
+        // An agent of another Okilum.app location may still hold the lock
+        // until the app retires it; stop waiting once ours is moved or off.
+        let Some((lock, listener)) = listen(&path, || {
+            bundle.exists() && load(&path).is_ok_and(|pref| pref.enabled)
+        })?
+        else {
+            return Ok(());
+        };
         let mtm = MainThreadMarker::new().expect("agent starts on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         anyhow::ensure!(
             app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited),
             "Could not initialize the background shortcut agent"
         );
-        agent::install(mtm, path.clone())?;
+        agent::install(mtm, path.clone(), bundle.clone())?;
         agent::retry_initial_binding();
-        std::thread::spawn(move || serve(listener, path, agent::configure, agent::active));
+        std::thread::spawn(move || serve(listener, path, agent::configure, agent::state));
+        // A moved or deleted bundle cannot be launched any more. Exit
+        // successfully so launchd does not restart this copy and the agent
+        // of the new location can take the lock and the hot key.
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if !bundle.exists() {
+                std::process::exit(0);
+            }
+        });
         app.run();
         drop(lock);
         Ok(())
@@ -37,7 +55,7 @@ fn main() -> anyhow::Result<()> {
 mod agent {
     use anyhow::{Context, Result};
     use objc2::MainThreadMarker;
-    use okilum_draft_shortcut::{load, persist, HotKey, Preference};
+    use okilum_draft_shortcut::{load, persist, AgentState, HotKey, Preference};
     use std::{
         cell::OnceCell,
         path::{Path, PathBuf},
@@ -55,13 +73,7 @@ mod agent {
         static AGENT: OnceCell<Agent> = const { OnceCell::new() };
     }
 
-    pub fn install(mtm: MainThreadMarker, path: PathBuf) -> Result<()> {
-        let bundle = std::env::current_exe()?
-            .ancestors()
-            .nth(3)
-            .filter(|path| path.extension().is_some_and(|extension| extension == "app"))
-            .context("Shortcut agent is outside its Okilum app bundle")?
-            .to_path_buf();
+    pub fn install(mtm: MainThreadMarker, path: PathBuf, bundle: PathBuf) -> Result<()> {
         let hotkey = HotKey::install(mtm, open_draft)?;
         let preference = load(&path)?;
         // The UI may still hold the key until it connects and hands it off.
@@ -159,6 +171,16 @@ mod agent {
                 }
             }
             Ok(())
+        })
+    }
+
+    pub fn state() -> AgentState {
+        AGENT.with(|agent| AgentState {
+            active: active(),
+            bundle: agent
+                .get()
+                .map(|agent| agent.bundle.clone())
+                .unwrap_or_default(),
         })
     }
 

@@ -179,7 +179,7 @@ fn update(next: Preference, user_change: bool, register: bool, cx: &mut App) {
                     })
                     .await;
                 match response {
-                    (Ok(Some(true)), _) => {
+                    (Ok(Some(_)), _) => {
                         applied = next.clone();
                         remote_active = true;
                     }
@@ -213,9 +213,26 @@ fn update(next: Preference, user_change: bool, register: bool, cx: &mut App) {
             if local_result.is_ok() {
                 applied = next.clone();
                 if managed && (register || !applied.enabled) {
+                    let path = path.clone();
                     match cx
                         .background_executor()
-                        .spawn(async move { set_service(Some(next.enabled)) })
+                        .spawn(async move {
+                            if !next.enabled {
+                                // Release the agent's exclusive key first, so a
+                                // failed unregister cannot leave it held while
+                                // Settings shows the shortcut off.
+                                let _ = okilum_draft_shortcut::load(&path).and_then(|previous| {
+                                    request(
+                                        &path,
+                                        Request::Apply {
+                                            previous,
+                                            next: next.clone(),
+                                        },
+                                    )
+                                });
+                            }
+                            set_service(Some(next.enabled))
+                        })
                         .await
                     {
                         Ok(status) => service = status,

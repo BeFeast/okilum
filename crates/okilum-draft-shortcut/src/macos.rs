@@ -1,7 +1,11 @@
 #[path = "carbon.rs"]
 mod carbon;
 
+pub use crate::control::{bundle_of, listen};
 pub use crate::service::{agent_available, set_service, ServiceStatus};
+
+use crate::control::{same_bundle, socket};
+use crate::service::{adopt_agent, Agent};
 pub use carbon::{native_key, HotKey, Key};
 
 use anyhow::{Context, Result};
@@ -9,10 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
-        net::{UnixListener, UnixStream},
-    },
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -60,42 +61,6 @@ pub fn persist(path: &Path, value: &Preference) -> Result<()> {
     Ok(())
 }
 
-fn socket(path: &Path) -> PathBuf {
-    path.with_file_name("draft-agent").join("control")
-}
-
-/// Holds the service's endpoint until process exit. The file lock serializes
-/// startup and makes it safe to replace a socket left behind by a crash.
-pub fn listen(path: &Path) -> Result<(fs::File, UnixListener)> {
-    let socket = socket(path);
-    let directory = socket.parent().expect("control socket has a parent");
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    use std::os::unix::fs::PermissionsExt as _;
-    let metadata = fs::symlink_metadata(directory)?;
-    anyhow::ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-        "Shortcut agent socket directory must be private"
-    );
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("lock"))?;
-    lock.try_lock()?;
-    match fs::remove_file(&socket) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok((lock, UnixListener::bind(socket)?))
-}
-
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Probe,
@@ -103,6 +68,17 @@ pub enum Request {
         previous: Preference,
         next: Preference,
     },
+    /// Sent to an agent from another bundle location; it replies, then exits
+    /// successfully so launchd does not restart it.
+    Quit,
+}
+
+/// Every reply names the bundle the agent launches, so a moved app can tell
+/// that the running agent is not its own.
+#[derive(Serialize, Deserialize)]
+pub struct AgentState {
+    pub active: bool,
+    pub bundle: PathBuf,
 }
 
 fn write_line<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
@@ -118,7 +94,7 @@ fn read_line<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<
     Ok(serde_json::from_str(&line)?)
 }
 
-pub fn request(path: &Path, request: Request) -> Result<Option<bool>> {
+pub fn request(path: &Path, request: Request) -> Result<Option<AgentState>> {
     let mut stream = match UnixStream::connect(socket(path)) {
         Ok(stream) => stream,
         Err(error)
@@ -134,7 +110,7 @@ pub fn request(path: &Path, request: Request) -> Result<Option<bool>> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     write_line(&mut stream, &request)?;
-    let reply: Result<bool, String> = read_line(&mut stream)?;
+    let reply: Result<AgentState, String> = read_line(&mut stream)?;
     reply.map(Some).map_err(anyhow::Error::msg)
 }
 
@@ -142,7 +118,7 @@ pub fn serve(
     listener: UnixListener,
     path: PathBuf,
     configure: fn(&Path, Preference, Preference) -> Result<()>,
-    active: fn() -> bool,
+    state: fn() -> AgentState,
 ) {
     for mut stream in listener.incoming().flatten() {
         if stream.set_read_timeout(Some(TIMEOUT)).is_err()
@@ -157,14 +133,18 @@ pub fn serve(
             let path = path.clone();
             move || {
                 // A timed-out client can re-read the authoritative preference.
+                let quit = matches!(request, Request::Quit);
                 let reply = match request {
-                    Request::Probe => Ok(active()),
-                    Request::Apply { previous, next } => {
-                        configure(&path, previous, next).map(|()| true)
-                    }
+                    Request::Probe | Request::Quit => Ok(()),
+                    Request::Apply { previous, next } => configure(&path, previous, next),
                 }
+                .map(|()| state())
                 .map_err(|error| format!("{error:#}"));
                 let _ = write_line(&mut stream, &reply);
+                if quit {
+                    // Exiting releases the lock, the socket and the hot key.
+                    std::process::exit(0);
+                }
             }
         });
     }
@@ -205,14 +185,24 @@ impl BindingStatus {
     }
 }
 
+/// The service status and, when this bundle's agent answers, whether it holds
+/// the shortcut. An agent started from another location of Okilum.app is
+/// replaced by this bundle's agent.
 pub fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
-    let service = set_service(None)?;
-    let remote = if service == ServiceStatus::Enabled {
-        request(path, Request::Probe)?
-    } else {
-        None
-    };
-    Ok((service, remote))
+    let own = std::env::current_exe()?;
+    let own = bundle_of(&own).context("Okilum is outside its app bundle")?;
+    adopt_agent(
+        || {
+            Ok(match request(path, Request::Probe)? {
+                None => Agent::Missing,
+                Some(agent) if same_bundle(&agent.bundle, &own) => Agent::Current {
+                    active: agent.active,
+                },
+                Some(_) => Agent::Stale,
+            })
+        },
+        || request(path, Request::Quit).map(drop),
+    )
 }
 
 pub fn unregister_for_uninstall(path: &Path) -> Result<()> {
