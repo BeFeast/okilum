@@ -26,7 +26,7 @@ pub(crate) use wayland::activate_wayland;
 #[cfg(target_os = "linux")]
 const DEFAULT: &str = "Ctrl+Alt+N";
 #[cfg(target_os = "macos")]
-use okilum_draft_shortcut::Preference;
+use okilum_draft_shortcut::{BindingStatus, Preference};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Shortcut {
@@ -158,7 +158,7 @@ struct State {
     busy: bool,
     error: Option<String>,
     #[cfg(target_os = "macos")]
-    macos: macos::Status,
+    macos: BindingStatus,
     #[cfg(target_os = "linux")]
     output: async_channel::Sender<Event>,
     #[cfg(target_os = "linux")]
@@ -220,7 +220,7 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         busy: false,
         error,
         #[cfg(target_os = "macos")]
-        macos: macos::Status::new(isolated),
+        macos: BindingStatus::new(isolated),
         #[cfg(target_os = "linux")]
         output,
         #[cfg(target_os = "linux")]

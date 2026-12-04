@@ -169,3 +169,58 @@ pub fn serve(
         });
     }
 }
+
+pub struct BindingStatus {
+    pub service: ServiceStatus,
+    pub managed: bool,
+    pub agent_has_key: bool,
+    pub local_has_key: bool,
+    pub uninstalling: bool,
+}
+
+impl BindingStatus {
+    pub fn new(isolated: bool) -> Self {
+        Self {
+            service: ServiceStatus::Unavailable,
+            managed: !isolated && agent_available(),
+            agent_has_key: false,
+            local_has_key: false,
+            uninstalling: false,
+        }
+    }
+
+    pub fn description(&self, enabled: bool) -> &'static str {
+        if !enabled {
+            return "Opens a new Markdown draft.";
+        }
+        if self.agent_has_key {
+            return "This shortcut can also start Okilum.";
+        }
+        match (self.local_has_key, self.service) {
+            (true, ServiceStatus::ApprovalRequired) =>
+                "Works while Okilum is open. Allow Okilum under System Settings → General → Login Items & Extensions to use it after Quit.",
+            (true, _) => "Works while Okilum is open.",
+            (false, _) => "The system shortcut is unavailable.",
+        }
+    }
+}
+
+pub fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
+    let service = set_service(None)?;
+    let remote = if service == ServiceStatus::Enabled {
+        request(path, Request::Probe)?
+    } else {
+        None
+    };
+    Ok((service, remote))
+}
+
+pub fn unregister_for_uninstall(path: &Path) -> Result<()> {
+    let mut disabled = load(path).unwrap_or_default();
+    disabled.enabled = false;
+    // Suppress a queued press before removing the service. The preference
+    // is already in the settings purge plan.
+    persist(path, &disabled)?;
+    set_service(Some(false))?;
+    Ok(())
+}

@@ -205,7 +205,8 @@ if [[ -f $DRAFT_AGENT ]]; then
     if [[ -n ${OKILUM_SIGNING_KEYCHAIN:-} ]]; then
         draft_keychain=(--keychain "$OKILUM_SIGNING_KEYCHAIN")
     fi
-    draft_shortcut_sign "$DRAFT_AGENT" "$OKILUM_SIGNING_IDENTITY" "$BUNDLE_ID"         ${draft_keychain[@]+"${draft_keychain[@]}"} --timestamp
+    draft_shortcut_sign "$DRAFT_AGENT" "$OKILUM_SIGNING_IDENTITY" "$BUNDLE_ID" \
+        ${draft_keychain[@]+"${draft_keychain[@]}"} --timestamp
     codesign -dv --verbose=4 "$DRAFT_AGENT" 2>&1 | grep -Fx "TeamIdentifier=$TEAM_ID" >/dev/null
 fi
 source "${OKILUM_DELIVERY_TOOLS:-$PWD}/scripts/updater/sign-bundle.sh"

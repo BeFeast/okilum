@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::{Context as _, Result};
 use okilum_draft_shortcut::{
-    native_key, persist, request, set_service, HotKey, Request, ServiceStatus,
+    native_key, persist, probe, request, set_service, HotKey, Request, ServiceStatus,
 };
 use std::{cell::OnceCell, sync::OnceLock, time::Duration};
 
@@ -9,41 +9,6 @@ static OPEN: OnceLock<async_channel::Sender<Option<String>>> = OnceLock::new();
 
 thread_local! {
     static LOCAL: OnceCell<HotKey> = const { OnceCell::new() };
-}
-
-pub(super) struct Status {
-    service: ServiceStatus,
-    managed: bool,
-    agent_has_key: bool,
-    local_has_key: bool,
-    uninstalling: bool,
-}
-
-impl Status {
-    pub(super) fn new(isolated: bool) -> Self {
-        Self {
-            service: ServiceStatus::Unavailable,
-            managed: !isolated && okilum_draft_shortcut::agent_available(),
-            agent_has_key: false,
-            local_has_key: false,
-            uninstalling: false,
-        }
-    }
-
-    pub(super) fn description(&self, enabled: bool) -> &'static str {
-        if !enabled {
-            return "Opens a new Markdown draft.";
-        }
-        if self.agent_has_key {
-            return "This shortcut can also start Okilum.";
-        }
-        match (self.local_has_key, self.service) {
-            (true, ServiceStatus::ApprovalRequired) =>
-                "Works while Okilum is open. Allow Okilum under System Settings → General → Login Items & Extensions to use it after Quit.",
-            (true, _) => "Works while Okilum is open.",
-            (false, _) => "The system shortcut is unavailable.",
-        }
-    }
 }
 
 gpui::actions!(okilum, [NewDraftWindow]);
@@ -140,16 +105,6 @@ pub(super) fn start(preference: Preference, cx: &mut App) {
         });
     })
     .detach();
-}
-
-fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
-    let service = set_service(None)?;
-    let remote = if service == ServiceStatus::Enabled {
-        request(path, Request::Probe)?
-    } else {
-        None
-    };
-    Ok((service, remote))
 }
 
 pub(super) fn apply(next: Preference, user_change: bool, cx: &mut App) {
@@ -302,16 +257,6 @@ pub(crate) fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
     let state = cx.global_mut::<State>();
     state.macos.uninstalling = true;
     Ok(state.macos.managed.then(|| state.path.clone()))
-}
-
-pub(crate) fn unregister_for_uninstall(path: &Path) -> Result<()> {
-    let mut disabled = okilum_draft_shortcut::load(path).unwrap_or_default();
-    disabled.enabled = false;
-    // Suppress a queued press before removing the service. The preference
-    // is already in the settings purge plan.
-    persist(path, &disabled)?;
-    set_service(Some(false))?;
-    Ok(())
 }
 
 pub(crate) fn cancel_uninstall(cx: &mut App) {

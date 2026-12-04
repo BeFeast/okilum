@@ -1824,7 +1824,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                             anyhow::anyhow!(SYNC_STOP_FAILED)
                         })?;
                         if let Some(path) = hotkey.as_deref() {
-                            crate::draft_shortcut::macos::unregister_for_uninstall(path)?;
+                            okilum_draft_shortcut::unregister_for_uninstall(path)?;
                         }
                         Ok(plan)
                     },
