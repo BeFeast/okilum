@@ -24,6 +24,19 @@ card shows an error and still offers **Open with default app**. Okilum invokes
 the separately installed executable, whose license depends on the host build.
 This adds no bundled decoder.
 
+On macOS, standalone MP4, MOV and M4V files and local embeds of those formats
+in Markdown Read mode offer the same **Play**, **Pause** / **Resume** and
+**Stop** controls (#3568). Explicit Play opens the file with the system
+AVFoundation player (`AVPlayer`), which decodes whatever the OS supports
+(H.264, HEVC, AAC, ALAC), plays the sound through CoreAudio and owns the A/V
+clock. An `AVPlayerItemVideoOutput` delivers BGRA frames, which are
+letterboxed into a 960 × 540 frame (480 × 270 points) at up to 24 frames per
+second and painted as ordinary GPUI images, like the Linux frames; no core
+GPUI patch and no bundled library is involved. The embed, scroll-out and
+navigation rules above apply unchanged. Clips without an audio track show
+**No audio track**; a file macOS cannot decode shows its error next to **Open
+with default app**. WebM, MKV and AVI keep the card on macOS.
+
 The video acceptance fixtures are synthetic solid-color clips. They exercise
 MP4 and MOV embeds and a WebM file opened through Quick Open.
 
