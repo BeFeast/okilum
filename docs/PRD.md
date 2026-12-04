@@ -142,8 +142,10 @@ and disable the system shortcut. On macOS the default is Ctrl+Option+Command+N
 while Okilum is running, and its Dock menu includes **New draft**. Linux uses
 Ctrl+Alt+N as its requested default. The GlobalShortcuts portal binds a running
 session and may assign a different key. If the portal is unavailable, GNOME and
-KDE custom bindings can launch Okilum from a stopped state. Linux launchers
-also offer **New draft** as a desktop action.
+KDE custom bindings can launch Okilum from a stopped state. On Hyprland, Okilum
+uses a managed compositor binding so the shortcut can start Okilum. Turning
+the shortcut off in Settings or running `okilum --uninstall-data` removes the
+managed binding. Linux launchers also offer **New draft** as a desktop action.
 
 **Typed note views extension (2026-10-07, #636):** [typed views and Tasks editing](typed-note-views.md) defines native views over plain Markdown, explicit revision-checked task edits and Undo. The reader/MCP protocol remains read-only.
 The app owns the renderer and supported displays and actions, and vaults can supply declarative queries in `type: view` notes under `@views/`.

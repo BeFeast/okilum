@@ -150,8 +150,8 @@ fn binding_file(syntax: Syntax, key: Shortcut, command: &str) -> String {
             )
         }
         Syntax::Conf => format!(
-            "{header}bind = {}, {key_name}, exec, {command}\n",
-            key.hyprland_modifiers().join(" ")
+            "{header}bindd = {}, {key_name}, {DESCRIPTION}, exec, {command}\n",
+            key.hyprland_modifiers().join(" "),
         ),
     }
 }
@@ -164,8 +164,8 @@ fn include_block(syntax: Syntax, binding: &Path) -> anyhow::Result<String> {
         Syntax::Lua => format!("pcall(dofile, {})", lua_string(path)),
         Syntax::Conf => {
             ensure!(
-                !path.contains('#'),
-                "Hyprland cannot source a path containing #"
+                !path.contains(['#', '$']),
+                "Hyprland cannot source a path containing # or $"
             );
             format!("source = {path}")
         }
@@ -239,7 +239,9 @@ fn read_owned(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => {
             ensure!(
-                text.lines().any(|line| line.ends_with(OWNED)),
+                text.lines().next().is_some_and(|line| {
+                    line == format!("-- {OWNED}") || line == format!("# {OWNED}")
+                }),
                 "{} exists and is not Okilum's",
                 path.display()
             );
@@ -272,6 +274,7 @@ fn request(socket: &Path, command: &str) -> anyhow::Result<String> {
     let mut stream =
         std::os::unix::net::UnixStream::connect(socket).context("Could not reach Hyprland")?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
     stream.write_all(command.as_bytes())?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
@@ -307,13 +310,12 @@ fn binds(socket: &Path) -> anyhow::Result<Vec<Bind>> {
 
 /// Check that nothing else uses `key`, ignoring Okilum's own current binding.
 fn ensure_free(socket: &Path, key: Shortcut, ours: Option<Shortcut>) -> anyhow::Result<()> {
-    if ours == Some(key) {
-        return Ok(());
-    }
     let binds = binds(socket)?;
     let taken = bound(&binds, key);
     ensure!(
-        taken.is_empty(),
+        taken
+            .iter()
+            .all(|bind| ours == Some(key) && bind.description == DESCRIPTION),
         "Another Hyprland shortcut uses this combination{}",
         taken
             .iter()
@@ -346,7 +348,10 @@ fn written_key(text: &str, syntax: Syntax) -> Option<Shortcut> {
             .next()?
             .to_owned(),
         Syntax::Conf => {
-            let mut fields = line.strip_prefix("bind = ")?.split(", ");
+            let mut fields = line
+                .strip_prefix("bindd = ")
+                .or_else(|| line.strip_prefix("bind = "))?
+                .split(", ");
             let modifiers = fields.next()?.split(' ').filter(|name| !name.is_empty());
             let key = fields.next()?;
             modifiers.chain([key]).collect::<Vec<_>>().join(" + ")
@@ -378,6 +383,10 @@ fn enable(
     command: &str,
     socket: Option<&Path>,
 ) -> anyhow::Result<()> {
+    ensure!(
+        layout.syntax == Syntax::Lua || !command.contains(['#', '$']),
+        "Hyprland cannot bind a command containing # or $ in hyprland.conf"
+    );
     let previous = read_owned(&layout.binding)?;
     if let Some(socket) = socket {
         let ours = previous
@@ -390,27 +399,48 @@ fn enable(
     // Validates that at most one well-formed block exists before any write.
     let rest = without_block(&config, layout.syntax)?;
     let contents = binding_file(layout.syntax, key, command);
-    if previous.as_deref() != Some(contents.as_str()) {
+    let binding_changed = previous.as_deref() != Some(contents.as_str());
+    if binding_changed {
         replace(&layout.binding, previous.as_deref(), &contents)?;
     }
-    if !config.contains(&block) {
-        let rest = rest.unwrap_or_else(|| config.clone());
-        if let Err(error) = replace(&layout.main, Some(&config), &with_block(&rest, &block)) {
-            if previous.is_none() {
-                let _ = fs::remove_file(&layout.binding);
+    let updated_config =
+        (!config.contains(&block)).then(|| with_block(rest.as_deref().unwrap_or(&config), &block));
+    let mut config_written = false;
+    let install = (|| {
+        if let Some(updated) = &updated_config {
+            replace(&layout.main, Some(&config), updated)?;
+            config_written = true;
+        }
+        if let Some(socket) = socket {
+            reload(socket)?;
+            let binds = binds(socket)?;
+            let matching = bound(&binds, key);
+            ensure!(
+                matching.len() == 1 && matching[0].description == DESCRIPTION,
+                "Hyprland did not load the shortcut; check `hyprctl configerrors`"
+            );
+        }
+        Ok(())
+    })();
+    if install.is_err() {
+        if let Some(updated) = updated_config.as_deref().filter(|_| config_written) {
+            replace(&layout.main, Some(updated), &config)
+                .context("Could not restore the Hyprland configuration")?;
+        }
+        if binding_changed {
+            if let Some(previous) = previous {
+                replace(&layout.binding, Some(&contents), &previous)
+                    .context("Could not restore the previous Hyprland shortcut")?;
+            } else if read_owned(&layout.binding)?.as_deref() == Some(contents.as_str()) {
+                fs::remove_file(&layout.binding)
+                    .context("Could not remove the incomplete Hyprland shortcut")?;
             }
-            return Err(error);
+        }
+        if let Some(socket) = socket {
+            reload(socket)?;
         }
     }
-    if let Some(socket) = socket {
-        reload(socket)?;
-        let binds = binds(socket)?;
-        ensure!(
-            !bound(&binds, key).is_empty(),
-            "Hyprland did not load the shortcut; check `hyprctl configerrors`"
-        );
-    }
-    Ok(())
+    install
 }
 
 fn disable(layout: &Layout, socket: Option<&Path>) -> anyhow::Result<()> {
@@ -534,7 +564,7 @@ mod tests {
         enable(&layout, key, "okilum --new-draft", None).unwrap();
         let binding = fs::read_to_string(&layout.binding).unwrap();
         assert!(
-            binding.contains("bind = CTRL ALT, N, exec, okilum --new-draft\n"),
+            binding.contains("bindd = CTRL ALT, N, Okilum: New draft, exec, okilum --new-draft\n"),
             "{binding}"
         );
         assert_eq!(written_key(&binding, Syntax::Conf), Some(key));
@@ -598,5 +628,40 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].description, "Notes");
         assert!(bound(&binds, Shortcut::parse("Ctrl+Alt+M").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn hyprland_failed_reload_restores_the_original_config() {
+        use std::os::unix::net::UnixListener;
+
+        let original = "-- original\n";
+        let (directory, layout) = fixture(Syntax::Lua, original);
+        let socket = directory.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let compositor = std::thread::spawn(move || {
+            for (request, reply) in [
+                ("j/binds", "[]"),
+                ("reload config-only", "ok"),
+                ("j/binds", "[]"),
+                ("reload config-only", "ok"),
+            ] {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut message = vec![0; request.len()];
+                connection.read_exact(&mut message).unwrap();
+                assert_eq!(message, request.as_bytes());
+                connection.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let error = enable(
+            &layout,
+            Shortcut::parse("Ctrl+Alt+N").unwrap(),
+            "okilum --new-draft",
+            Some(&socket),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("did not load the shortcut"));
+        compositor.join().unwrap();
+        assert_eq!(fs::read_to_string(&layout.main).unwrap(), original);
+        assert!(!layout.binding.exists());
     }
 }
