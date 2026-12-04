@@ -216,3 +216,41 @@ fn parses_topic_links_and_vault_redirects() {
     assert!(okilum_link("https://oklb.uk/mighty-heron-7853").is_none());
     assert!(okilum_link("https://git.oklabs.uk/BeFeast/apertune/issues/2").is_none());
 }
+
+#[test]
+fn ask_draft_tags_the_topic_and_quotes_the_last_five_open_items() {
+    let fold = real();
+    let draft = ask_draft(&fold, "apertune/t-apertune-manager", "op-1").unwrap();
+    assert!(draft.starts_with("[topic:apertune/t-apertune-manager item:— op:op-1]\n"));
+    // The resolved result is left out; the open blocking question stays.
+    assert!(draft.contains("- question, blocking: Настроить живую гитару"));
+    assert!(draft.contains("(item:01M90HBNV6SGZ9Q6QX78BN5KQ6)"));
+    assert!(!draft.contains("01M90DWH8TFG13P2SH"));
+    assert!(draft.ends_with("\nMy question:\n"));
+    // Every item of issue-2 is resolved or superseded.
+    let closed = ask_draft(&fold, "apertune/issue-2", "op-2").unwrap();
+    assert!(closed.contains("(no open items)"));
+    assert!(!closed.contains("item:01"));
+    assert!(ask_draft(&fold, "apertune/none", "op-3").is_none());
+
+    let log = (1..=7)
+        .map(|n| {
+            serde_json::json!({
+                "schema": ITEMS_SCHEMA, "id": format!("01M90DWJ00000000000000000{n}"), "rev": 1,
+                "at": format!("2026-12-04T10:0{n}:00Z"), "project": "p",
+                "topic": {"id": "p/t"}, "kind": "question", "status": "open",
+                "blocking": false, "title": format!("Question {n}"),
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let fold = fold_logs([("p/ops/items/2026-12.jsonl", log.as_bytes())]);
+    let draft = ask_draft(&fold, "p/t", "op").unwrap();
+    let quoted: Vec<_> = draft
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(quoted.len(), ASK_CONTEXT_ITEMS);
+    assert!(quoted[0].contains("Question 3") && quoted[4].contains("Question 7"));
+}

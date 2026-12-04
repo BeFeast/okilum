@@ -115,7 +115,12 @@ Answers always leave through T3.
 2. **Ask in a topic.** «Спросить в теме» fills the right-hand Manager composer
    (the Assistant on Grove, the project manager elsewhere) with the same tag
    and the topic's last five open items. The overseer files the reply into that
-   topic by the tag, without classifying it again.
+   topic by the tag, without classifying it again. The draft is
+   `[topic:<topic.id> item:— op:<uuid>]`, then `Open items in <topic>:` with
+   up to five open, not superseded items (`- <kind>[, blocking]: <title>
+   (item:<id>)`, oldest first) and `My question:`. Okilum only fills the
+   draft: it sends nothing, never replaces a draft already in the composer,
+   and the composer's own send journal handles Send and retries.
 3. **Assistant thread** stays as the fallback and carries the blocking batches.
 
 ## Scale to 200 projects (Grove Пульт)

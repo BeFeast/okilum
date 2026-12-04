@@ -1,0 +1,97 @@
+# Issue #3580 (epic #3576): «Спросить в теме» in the topic column.
+# State: the overseer's real Apertune item lines of 2026-12-04 (fixture vault
+# of #3578); a T3 project tracks state/dev/apertune and has its manager thread.
+# Action: open the manager topic by its link, press «Спросить в теме» (the
+# button right of «← Dashboard»; OCR is English-only, so it is clicked by
+# position), type a question, press the button again.
+# Visible: the Manager composer on the right holds the routing tag
+# [topic:apertune/t-apertune-manager item:— op:<uuid>], the topic's open
+# blocking question with its item id and «My question:»; nothing is sent
+# (no T3 command). A second press keeps the typed draft and says so.
+# Before #3580 there is no button and the composer stays empty.
+vault: tests/fixtures/verify-control-plane
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - id: apertune
+      title: Apertune
+      workspaceRoot: /fixture/apertune
+      trackedFolders: [{path: '{vault}/state/dev/apertune'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+  threads:
+    - id: apertune-manager
+      projectId: apertune
+      title: Apertune Manager
+      status: idle
+      updatedAt: '{now}'
+  conversations:
+    apertune-manager:
+      thread: {id: apertune-manager, projectId: apertune, title: Apertune Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Apertune
+  - id: dashboard
+    keys: [Return]
+    wait: 3
+    text_order: [WAITING FOR YOU, TOPICS]
+  - id: open-topic
+    open_url: okilum://control-plane?v=1&topic=apertune%2Ft-apertune-manager
+    wait: 3
+    region: [0, 38, 800, 710]
+    text_order: [Dashboard, apertune/t-apertune-manager, 1 open, 1 blocking]
+  - id: ask-in-topic
+    click: [175, 66]
+    wait: 2
+    region: [808, 38, 558, 710]
+    text_order: [Apertune Manager, Open items in Apertune manager, question, blocking, HBNV6SGZ9Q6QX78, My question]
+    t3_commands: 0
+  - id: draft-starts-with-tag
+    keys: [Home]
+    mods: [ctrl]
+    wait: 1
+    region: [808, 38, 558, 710]
+    text_order: [apertune/t-apertune-manager, 'item:', Open items in]
+    t3_commands: 0
+  - id: draft-notice
+    region: [0, 38, 800, 140]
+    text: Write your question, then press Send
+  - id: type-question
+    keys: [End]
+    mods: [ctrl]
+    type: Is the Katana step still needed
+    wait: 1
+    region: [808, 38, 558, 710]
+    text: Is the Katana step still needed
+    t3_commands: 0
+  - id: keep-existing-draft
+    click: [175, 66]
+    wait: 1
+    region: [0, 38, 800, 140]
+    text: already has a draft
+    t3_commands: 0
+  - id: draft-survives
+    region: [808, 38, 558, 710]
+    text_order: [My question, Is the Katana step still needed]
+    t3_commands: 0

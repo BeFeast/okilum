@@ -98,6 +98,8 @@ pub(super) struct Dashboard {
     folder: folder::Folder,
     /// The control-plane topic open in the reading column (#3578).
     pub(super) topic: Option<String>,
+    /// The last «Спросить в теме» notice and the topic it belongs to (#3580).
+    topic_notice: Option<(String, String)>,
 }
 
 impl Dashboard {

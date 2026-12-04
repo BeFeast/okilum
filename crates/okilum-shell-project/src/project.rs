@@ -931,14 +931,17 @@ impl ProjectView {
         self.clear_connection(cx);
     }
 
-    pub(crate) fn draft_dashboard_answer(
+    /// Puts `draft` into the Manager composer of `project` when it is the
+    /// visible, idle, empty native Manager; never sends.
+    pub(crate) fn draft_dashboard_message(
         &mut self,
         project: &str,
-        question: &str,
+        draft: String,
+        notices: &DashboardDraftNotices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> &'static str {
-        let unavailable = "Open the project's Manager conversation to draft an answer.";
+        let unavailable = notices.unavailable;
         #[cfg(native_manager)]
         {
             let Some(binding) = self.binding.as_ref() else {
@@ -971,7 +974,7 @@ impl ProjectView {
                 || !input.value().is_empty()
                 || !self.draft_attachments().is_empty()
             {
-                return "The Manager already has a draft. Send or clear it before drafting this answer.";
+                return notices.busy;
             }
             if input.presentation().is_disabled()
                 || !input.is_editable()
@@ -980,7 +983,6 @@ impl ProjectView {
             {
                 return unavailable;
             }
-            let draft = dashboard_answer_draft(question);
             self.compose.update(cx, |input, cx| {
                 input.insert(draft, window, cx);
                 window.focus(&input.focus_handle(cx), cx);
@@ -989,7 +991,7 @@ impl ProjectView {
             cx.notify();
             // Explicit: the `not(native_manager)` tail below follows this block.
             #[allow(clippy::needless_return)]
-            return "Answer draft added to the Manager. Review it before sending.";
+            return notices.review;
         }
         #[cfg(not(native_manager))]
         unavailable
@@ -2374,3 +2376,25 @@ pub mod fixture;
 pub(crate) fn dashboard_answer_draft(question: &str) -> String {
     format!("Answer to the project question:\n\n{question}\n\nMy answer:\n")
 }
+
+/// What the dashboard says after it tries to put a draft into the Manager.
+pub(crate) struct DashboardDraftNotices {
+    pub unavailable: &'static str,
+    pub busy: &'static str,
+    pub copy: &'static str,
+    pub review: &'static str,
+}
+
+pub(crate) const ANSWER_DRAFT_NOTICES: DashboardDraftNotices = DashboardDraftNotices {
+    unavailable: "Open the project's Manager conversation to draft an answer.",
+    busy: "The Manager already has a draft. Send or clear it before drafting this answer.",
+    copy: "Answer draft added to the Manager. Copy it to send in T3.",
+    review: "Answer draft added to the Manager. Review it before sending.",
+};
+
+pub(crate) const TOPIC_DRAFT_NOTICES: DashboardDraftNotices = DashboardDraftNotices {
+    unavailable: "Open the project's Manager conversation to ask in this topic.",
+    busy: "The Manager already has a draft. Send or clear it before asking in this topic.",
+    copy: "Topic question added to the Manager. Copy it to send in T3.",
+    review: "Topic question added to the Manager. Write your question, then press Send.",
+};
