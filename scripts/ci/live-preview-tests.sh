@@ -4,7 +4,7 @@
 set -euo pipefail
 scripts/vendor-setup.sh --verify
 # A renamed filter must fail loudly instead of silently running zero tests.
-cargo test --locked -p okilum-shell --bin okilum reader_editor::live_preview:: -- --list > "$RUNNER_TEMP/live-preview-tests.txt"
+cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --list > "$RUNNER_TEMP/live-preview-tests.txt"
 for test in large_note_native_typing_ime_undo_and_scroll long_note_native_typing_ime_undo_and_scroll; do
     grep -q "::$test: test$" "$RUNNER_TEMP/live-preview-tests.txt"
 done
@@ -18,9 +18,9 @@ run_suite cargo test --locked -p okilum-core --lib source_projection::
 run_suite cargo test --locked -p okilum-core --lib source_classifier::
 run_suite cargo test --locked -p okilum-core --lib file_editor::
 run_suite cargo test --locked -p okilum-shell-text --lib source_presentation::
-run_suite cargo test --locked -p okilum-shell --bin okilum reader_editor::live_preview:: -- --nocapture
-run_suite cargo test --locked -p okilum-shell --bin okilum input_anchor_tests::
-run_suite cargo test --locked -p okilum-shell --bin okilum reader_editor::tables::grid::
+run_suite cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --nocapture
+run_suite cargo test --locked -p okilum-shell --lib input_anchor_tests::
+run_suite cargo test --locked -p okilum-shell --lib reader_editor::tables::grid::
 # Vendor workspace lock resolution follows vendor-tests.sh: patches add deps.
 # Built against the workspace's patched gpui-pre, as vendor-tests.sh does.
 source scripts/ci/vendor-gpui.sh

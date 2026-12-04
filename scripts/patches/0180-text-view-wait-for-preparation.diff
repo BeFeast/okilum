@@ -1,0 +1,136 @@
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 8279ab62..77b431bb 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -173,6 +173,8 @@ pub struct TextViewState {
+     _parse_task: Task<()>,
+     zoom_geometry: Vec<(usize, usize, usize, super::inline_geometry::AlignedLayout)>,
+     zoom_anchor: Option<(usize, usize, Pixels)>,
++    /// The parse results `_receive_task` applies; see `wait_for_preparation`.
++    parse_results: Receiver<ParsedUpdate>,
+     _receive_task: Task<()>,
+ }
+ 
+@@ -244,44 +246,11 @@ impl TextViewState {
+ 
+         let (tx, rx) = unbounded::<UpdateOptions>();
+         let (tx_result, rx_result) = unbounded::<ParsedUpdate>();
++        let parse_results = rx_result.clone();
+         let _receive_task = cx.spawn({
+             async move |weak_self, cx| {
+                 while let Ok(parsed_update) = rx_result.recv().await {
+-                    _ = weak_self.update(cx, |state, cx| {
+-                        if parsed_update.revision != state.revision {
+-                            return;
+-                        }
+-                        if parsed_update.baseline_ack {
+-                            debug_assert!(parsed_update.full_parse);
+-                            return;
+-                        }
+-
+-                        state.prepared_revision = parsed_update.revision;
+-                        match parsed_update.result {
+-                            Ok(content) => {
+-                                state.link_pointer.cancel();
+-                                state.parsed_content = content;
+-                                state.prepare_list_for_document();
+-                                state.displayed_source_copy = state.pending_source_copy.clone();
+-                                state.refresh_search();
+-                                state.parsed_error = None;
+-                                state.compatible_layout_update = parsed_update.selection_compatible;
+-                                if parsed_update.full_parse {
+-                                    state.invalidate_measured_heights();
+-                                }
+-                            }
+-                            Err(err) => {
+-                                state.parsed_error = Some(err);
+-                            }
+-                        }
+-                        // Don't interrupt an active drag-selection; the stored
+-                        // positions remain valid for append-only updates and will
+-                        // self-correct on the next mouse-move event.
+-                        if !parsed_update.selection_compatible && !state.is_selecting {
+-                            state.reset_selection_and_adapter(cx);
+-                        }
+-                        cx.notify();
+-                    });
++                    _ = weak_self.update(cx, |state, cx| state.apply_parsed_update(parsed_update, cx));
+                 }
+             }
+         });
+@@ -350,6 +319,7 @@ impl TextViewState {
+             retain_selection_on_layout: false,
+             tx,
+             _parse_task,
++            parse_results,
+             _receive_task,
+         };
+         this.increment_update(&text, false, cx);
+@@ -509,6 +479,67 @@ impl TextViewState {
+         cx.notify();
+     }
+ 
++    fn apply_parsed_update(&mut self, parsed_update: ParsedUpdate, cx: &mut Context<Self>) {
++        if parsed_update.revision != self.revision {
++            return;
++        }
++        if parsed_update.baseline_ack {
++            debug_assert!(parsed_update.full_parse);
++            return;
++        }
++
++        self.prepared_revision = parsed_update.revision;
++        match parsed_update.result {
++            Ok(content) => {
++                self.link_pointer.cancel();
++                self.parsed_content = content;
++                self.prepare_list_for_document();
++                self.displayed_source_copy = self.pending_source_copy.clone();
++                self.refresh_search();
++                self.parsed_error = None;
++                self.compatible_layout_update = parsed_update.selection_compatible;
++                if parsed_update.full_parse {
++                    self.invalidate_measured_heights();
++                }
++            }
++            Err(err) => {
++                self.parsed_error = Some(err);
++            }
++        }
++        // Don't interrupt an active drag-selection; the stored
++        // positions remain valid for append-only updates and will
++        // self-correct on the next mouse-move event.
++        if !parsed_update.selection_compatible && !self.is_selecting {
++            self.reset_selection_and_adapter(cx);
++        }
++        cx.notify();
++    }
++
++    /// Wait on this thread, at most `timeout`, for the current input's parse
++    /// and apply it, for a host that wants a new window's first frame to show
++    /// the prepared document. Returns whether preparation is complete. Results
++    /// arriving later are applied by the usual task.
++    #[cfg(not(target_family = "wasm"))]
++    pub fn wait_for_preparation(
++        &mut self,
++        timeout: std::time::Duration,
++        cx: &mut Context<Self>,
++    ) -> bool {
++        let deadline = std::time::Instant::now() + timeout;
++        while self.preparation_status().is_none() {
++            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
++            let results = self.parse_results.clone();
++            match cx
++                .foreground_executor()
++                .block_with_timeout(remaining, results.recv())
++            {
++                Ok(Ok(parsed_update)) => self.apply_parsed_update(parsed_update, cx),
++                Ok(Err(_)) | Err(_) => break,
++            }
++        }
++        self.preparation_status().is_some()
++    }
++
+     /// Completion of the current full input, for hosts that keep their old
+     /// document visible until a prepared replacement can be published.
+     pub fn preparation_status(&self) -> Option<Result<(), String>> {

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 239400,
+      "max_lines": 240800,
       "measured": {
-        "lines": 238264,
-        "commit": "Quick Open result presentation split (#3516)",
+        "lines": 240215,
+        "commit": "Pilot a separate Reader outline integration test harness (#3517)",
         "date": "2026-12-04",
-        "lowered_from": 239850,
-        "reason": "Moved Quick Open result section assembly, title/location/snippet formatting, row presentation helpers and pure unit tests into okilum-shell-kit (-1,097 lines from okilum-shell, #3516, epic #3241)."
+        "lowered_from": 240580,
+        "reason": "Moved the crate root into src/lib.rs and 10 Reader outline GPUI tests outside src into tests/reader_outline.rs. Remeasured after integrating main (#3527, epic #3241)."
       },
       "raised": [
         {
@@ -40,11 +40,18 @@
           "reason": "Red main (#3544): direct pushes after the #3516 split added +629 lines to okilum-shell (split Reader panes 4da9396f2/00bd34f34/21d1f1ecb/11f2e3244 +497, HEIF 4911e1cfd/a7ece4a14 +61, network refresh 55cd2f7e6 +55, Kibana windows 9746d003a +11, layout count 81aaa603f +5), putting main at 238,893 over 238,800; the Linux launcher/shortcut gate fix #3549 adds +37. Split Reader layout and its restore have no okilum-shell-<area> crate yet; follow-up for epic #3241."
         },
         {
-          "to": 239400,
+          "to": 240580,
           "from": 239000,
+          "pr": "#3476",
+          "date": "2026-12-04",
+          "reason": "data-write draft retype (#3474) tied to reader_untitled internals; draft storage core split tracked by epic #3241. The type table, recent types and type picker moved to okilum-shell-kit (-433 lines); the PR adds +1,587 lines to okilum-shell (retype, storage.rs, reader_untitled.rs and their tests need Reader), unchanged across the merge of main 542cdda2d (238,945 lines): the merge measures 240,532, with 48 lines headroom."
+        },
+        {
+          "to": 240800,
+          "from": 240550,
           "pr": "#3586",
           "date": "2026-12-04",
-          "reason": "P0 macOS Sprint background launch (#3585): main already reached 239,104 after direct control-plane dashboard commits (f80b3e94b..a7d96d474, +109 lines); background window/activation state and unit tests live in okilum-shell-kit, while startup/reopen/URL/single-instance wiring and GPUI restore tests live in okilum-shell (+236 lines, merged total 239,340). Extracting reader_startup/reader_instance is follow-up work for epic #3241."
+          "reason": "P0 macOS Sprint background launch (#3585): background window/activation state and its unit tests live in okilum-shell-kit; startup/reopen/URL/single-instance wiring and GPUI restore tests stay in okilum-shell (+289 lines over main 5e7d81977 at 240,482, rebased onto the src/lib.rs crate root of #3527: 240,771 with 29 lines headroom). Extracting reader_startup/reader_instance is follow-up work for epic #3241."
         }
       ]
     }

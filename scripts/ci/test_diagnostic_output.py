@@ -18,7 +18,7 @@ class DiagnosticOutputTests(unittest.TestCase):
         self.assertEqual(offenders, [], 'use the best-effort diagnostic macros')
 
     def test_both_crates_install_the_shared_macros_before_other_modules(self):
-        first = {'okilum-core/src/lib.rs': 'pub mod agent_imports;', 'okilum-shell/src/main.rs': 'mod about;',
+        first = {'okilum-core/src/lib.rs': 'pub mod agent_imports;', 'okilum-shell/src/lib.rs': 'mod about;',
                  'okilum-shell-kit/src/lib.rs': 'pub mod brand;'}
         for relative, module in first.items():
             source = (ROOT / 'crates' / relative).read_text()

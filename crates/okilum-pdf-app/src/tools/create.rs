@@ -152,26 +152,8 @@ pub fn run(
     progress(count, total, "Verifying output…".into());
     check_cancel(cancel)?;
 
-    // The writer removes its staged file if verification rejects it.
-    let mut cancelled_before_publish = false;
-    let check = OutputCheck::new()
-        .expected_pages(count)
-        .with_post_condition(|_| {
-            cancelled_before_publish = cancel.load(Ordering::Acquire);
-            if cancelled_before_publish {
-                Err("Operation cancelled.".into())
-            } else {
-                Ok(())
-            }
-        });
-    let result = write_output(&anchor, &output_target(), None, &bytes, check);
-    let published = result.map_err(|error| {
-        if cancelled_before_publish {
-            ToolError::Cancelled
-        } else {
-            ToolError::Output(error)
-        }
-    })?;
+    let check = OutputCheck::new().expected_pages(count).with_cancel(cancel);
+    let published = write_output(&anchor, &output_target(), None, &bytes, check)?;
     progress(total, total, "PDF created".into());
     Ok(ToolOutcome::PdfWritten {
         published,

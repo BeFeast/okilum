@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
            'math_2684_', '--']
 
 

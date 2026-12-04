@@ -17,9 +17,9 @@ run_group() {
 run_group okilum_write_authority cargo test --locked "${packages[@]}" --lib local_writer_admission -- --nocapture
 run_group okilum_core cargo test --locked "${packages[@]}" --lib file_editor::local_writer_admission_tests -- --nocapture
 run_group local_writer_admission cargo test --locked "${packages[@]}" --test local_writer_admission -- --nocapture
-run_group okilum cargo test --locked "${packages[@]}" --bin okilum local_writer_admission -- --nocapture
+run_group okilum_shell cargo test --locked "${packages[@]}" --lib local_writer_admission -- --nocapture
 run_group okilum_t3 cargo test --locked "${packages[@]}" --lib local_writer_admission -- --nocapture
 
 # #2507 data-safety follow-up: every reviewed regression group is non-empty.
 run_group okilum_core cargo test --locked "${packages[@]}" --lib local_writer_review -- --nocapture
-run_group okilum cargo test --locked "${packages[@]}" --bin okilum local_writer_review -- --nocapture
+run_group okilum_shell cargo test --locked "${packages[@]}" --lib local_writer_review -- --nocapture

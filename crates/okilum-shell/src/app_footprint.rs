@@ -4327,7 +4327,7 @@ mod tests {
         ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
-        ("crates/okilum-shell/src/main.rs", 1),
+        ("crates/okilum-shell/src/lib.rs", 1),
         // Roots, the Linux sync units,
         // the drafts export, the macOS home, and the places removed after the
         // purge that exports must avoid (macOS Library, Velopack's install

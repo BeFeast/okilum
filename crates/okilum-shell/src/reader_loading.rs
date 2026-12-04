@@ -68,6 +68,17 @@ impl Drop for Loading {
     }
 }
 
+/// The first preparation's events, kept until the window's first draw (#3563).
+pub(crate) struct FirstReceiver {
+    generation: u64,
+    receive: async_channel::Receiver<Event>,
+}
+
+/// How long a new window's first draw waits for its prepared note (#3563).
+/// The worker usually sends it a few milliseconds after the Reader starts;
+/// a slower preparation keeps the placeholder frame.
+const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 enum Event {
     First {
         intent: reader_open::OpenIntent,
@@ -343,7 +354,19 @@ fn prepare_first_with_last_document(
     cancel.check()?;
     let mut opts = opts.clone();
     if let Some(path) = opts.open_path.as_deref() {
-        let (path, created) = reader_open::resolve_explicit_path(path, opts.vault.as_deref())?;
+        let (path, created) = if opts.existing_path_only {
+            (okilum_core::vault::canonical_root(path)?, false)
+        } else {
+            reader_open::resolve_explicit_path(path, opts.vault.as_deref())?
+        };
+        if let Some(session) = opts.session_directory.as_deref() {
+            if path
+                .parent()
+                .is_some_and(|folder| reader_untitled::draft_folder(session, folder).is_some())
+            {
+                reader_untitled::types::recover_before_open(session, &path)?;
+            }
+        }
         opts.open_path = Some(path);
         opts.created_note |= created;
     }
@@ -1532,6 +1555,32 @@ pub(crate) struct PendingDocument {
     staged_at: std::time::Instant,
 }
 
+/// Install the outline and mark the code languages prepared; the
+/// `note_open_prepare` diagnostic splits the wait by cause (#3073).
+fn mark_languages_prepared(
+    pending: &mut PendingDocument,
+    parsed_at: std::time::Instant,
+    languages_ms: f64,
+    outline: Option<PreparedOutline>,
+    trace: Option<&reader_diagnostics::Trace>,
+) {
+    let outline_ms = outline.as_ref().map(|(_, ms)| *ms);
+    pending.document.outline = outline.map(|(outline, _)| outline);
+    pending.languages_prepared = true;
+    if let Some(trace) = trace {
+        trace.event(
+            "note_open_prepare",
+            serde_json::json!({
+                "duration_ms": pending.staged_at.elapsed().as_secs_f64() * 1000.,
+                "parse_ms": (parsed_at - pending.staged_at).as_secs_f64() * 1000.,
+                "code_languages_ms": languages_ms,
+                "outline_ms": outline_ms,
+                "bytes": pending.document.source.len(),
+            }),
+        );
+    }
+}
+
 /// Saved Source, or Settings → Editor → Open notes in → Edit (#2817).
 fn note_opens_in_source(root: &Path, rel: &str, cx: &App) -> bool {
     if !rel.to_ascii_lowercase().ends_with(".md") {
@@ -1728,7 +1777,26 @@ impl Reader {
         let Some(pending) = self.pane.pending_open_document.as_ref() else {
             return;
         };
-        let status = pending.content.read(cx).preparation_status();
+        let mut status = pending.content.read(cx).preparation_status();
+        // Before a new window's first draw, Read waits for its parse within
+        // the first-draw budget, so that draw shows the note (#3563).
+        if let Some(deadline) = self.first_draw_deadline.filter(|_| {
+            status.is_none()
+                && !(!self.pane.use_html
+                    && note_opens_in_source(&pending.intent.root, &pending.rel, cx))
+        }) {
+            let content = pending.content.clone();
+            content.update(cx, |state, cx| {
+                state.wait_for_preparation(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                    cx,
+                )
+            });
+            status = content.read(cx).preparation_status();
+        }
+        let Some(pending) = self.pane.pending_open_document.as_ref() else {
+            return;
+        };
         // Source does not need the hidden Reader preview. A 10 MiB note's
         // parse is about a second and was the rest of the open after the UI
         // freeze was fixed (#3073). Publish the editor while that parse runs.
@@ -1767,50 +1835,71 @@ impl Reader {
                         .read(cx)
                         .prepare_code_languages(reader_code_language::resolver(), cx);
                     let outline = pending.outline_task.take();
-                    pending.language_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let prepared = async move {
                         work.await;
                         let languages_ms = parsed_at.elapsed().as_secs_f64() * 1000.;
                         let outline = match outline {
                             Some(task) => task.await,
                             None => None,
                         };
-                        let _ = this.update_in_own_window(cx, |this, window, cx| {
-                            // Mark the pane that started the work, even when
-                            // another pane is active now; a closed pane took
-                            // its pending document with it.
-                            let Some(pending) = this
-                                .surface_mut(pane)
-                                .and_then(|surface| surface.pending_open_document.as_mut())
-                            else {
-                                return;
-                            };
-                            if pending.content != content {
-                                return;
-                            }
-                            let outline_ms = outline.as_ref().map(|(_, ms)| *ms);
-                            pending.document.outline = outline.map(|(outline, _)| outline);
-                            pending.languages_prepared = true;
-                            if let Some(trace) = &trace {
-                                // The whole wait between staging the document
-                                // and publishing it, split by cause (#3073).
-                                trace.event(
-                                    "note_open_prepare",
-                                    serde_json::json!({
-                                        "duration_ms": pending.staged_at.elapsed().as_secs_f64() * 1000.,
-                                        "parse_ms": (parsed_at - pending.staged_at).as_secs_f64() * 1000.,
-                                        "code_languages_ms": languages_ms,
-                                        "outline_ms": outline_ms,
-                                        "bytes": pending.document.source.len(),
-                                    }),
+                        (languages_ms, outline)
+                    };
+                    // Before a new window's first draw both run on workers
+                    // within the first-draw budget, so that draw shows the
+                    // note (#3563). Otherwise, or when the budget runs out,
+                    // they finish asynchronously as before.
+                    let prepared = match self.first_draw_deadline {
+                        Some(deadline) => match cx.foreground_executor().block_with_timeout(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                            prepared,
+                        ) {
+                            Ok((languages_ms, outline)) => {
+                                mark_languages_prepared(
+                                    pending,
+                                    parsed_at,
+                                    languages_ms,
+                                    outline,
+                                    trace.as_ref(),
                                 );
+                                None
                             }
-                            if this.is_active_pane(pane) {
-                                this.publish_pending_document(window, cx);
-                            }
-                        });
-                    }));
+                            Err(rest) => Some(futures_util::FutureExt::boxed_local(rest)),
+                        },
+                        None => Some(futures_util::FutureExt::boxed_local(prepared)),
+                    };
+                    if let Some(prepared) = prepared {
+                        pending.language_task = Some(cx.spawn_in(window, async move |this, cx| {
+                            let (languages_ms, outline) = prepared.await;
+                            let _ = this.update_in_own_window(cx, |this, window, cx| {
+                                // Mark the pane that started the work, even when
+                                // another pane is active now; a closed pane took
+                                // its pending document with it.
+                                let Some(pending) = this
+                                    .surface_mut(pane)
+                                    .and_then(|surface| surface.pending_open_document.as_mut())
+                                else {
+                                    return;
+                                };
+                                if pending.content != content {
+                                    return;
+                                }
+                                mark_languages_prepared(
+                                    pending,
+                                    parsed_at,
+                                    languages_ms,
+                                    outline,
+                                    trace.as_ref(),
+                                );
+                                if this.is_active_pane(pane) {
+                                    this.publish_pending_document(window, cx);
+                                }
+                            });
+                        }));
+                    }
                 }
-                return;
+                if !pending.languages_prepared {
+                    return;
+                }
             }
         }
         if self.pane.pending_open_document.is_some() && self.leaving_deleted_note(None, cx) {
@@ -3040,220 +3129,15 @@ impl Reader {
                 }
             })
             .detach();
+        self.first_receiver = (!refresh_worker).then(|| FirstReceiver {
+            generation,
+            receive: receive.clone(),
+        });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = receive.recv().await {
                 if this
                     .update_in_own_window(cx, |this, window, cx| {
-                        if !this
-                            .loading
-                            .as_ref()
-                            .is_some_and(|l| l.active && l.generation == generation)
-                        {
-                            return;
-                        }
-                        if let Event::First { intent, .. } = &event {
-                            let load = this.loading.as_mut().unwrap();
-                            if let Some(trace) = &load.opts.diagnostics {
-                                load.opts.diagnostics = Some(trace.for_root(intent.root.clone()));
-                            }
-                        }
-                        let event_phase = match &event {
-                            Event::First { .. } => Some("first_ui_stage"),
-                            Event::SearchInventory { .. } => Some("inventory_ui_publish"),
-                            Event::Ready { .. } => Some("ready_ui_publish"),
-                            _ => None,
-                        };
-                        if matches!(&event, Event::Ready { .. }) {
-                            if let Some(trace) = &this.loading.as_ref().unwrap().opts.diagnostics {
-                                trace.event("ready_event_received", serde_json::json!({}));
-                            }
-                        }
-                        let _ui_phase = event_phase.and_then(|name| this.loading.as_ref()
-                            .and_then(|load| load.opts.diagnostics.as_ref()).map(|trace| trace.phase(name)));
-                        match event {
-                            Event::First {
-                                intent,
-                                cache_lease,
-                                vault,
-                                document,
-                                searcher,
-                                snapshot: _,
-                                published,
-                                recovery_notice,
-                                log,
-                                path_moves,
-                            } => {
-                                if let Some(trace) = &this.loading.as_ref().unwrap().opts.diagnostics { trace.event("first_event_received", serde_json::json!({})); }
-                                this.loading.as_mut().unwrap().opts.cache_lease = cache_lease;
-                                this.stage_first_document(
-                                    intent, vault, document, searcher, published, log, path_moves, window, cx,
-                                );
-                                #[cfg(target_os = "linux")]
-                                reader_sync_conflicts::show_startup_notice(window, cx);
-                                if let Some(notice) = recovery_notice {
-                                    reader_toast::error(notice, window, cx);
-                                }
-                            }
-                            Event::Siblings(vault, watcher) => {
-                                this.watcher = watcher;
-                                this.quick_folders.insert(String::new());
-                                let selected = this.selected_file().to_owned();
-                                if let Some(parent) = Path::new(&selected).parent() {
-                                    for parent in parent.ancestors() {
-                                        let folder = okilum_core::vault::note_path(parent);
-                                        this.quick_folders.insert(folder.clone());
-                                        this.tree.set_expanded(&folder, true);
-                                    }
-                                }
-                                this.publish_quick_folder(vault, cx);
-                                this.refresh_quick_document(window, cx);
-                                this.loading.as_mut().unwrap().active = false;
-                                this.loading.as_mut().unwrap().phase = "Ready".into();
-                            }
-                            Event::NetworkRoot(network) => {
-                                this.loading.as_mut().unwrap().network |= network;
-                            }
-                            Event::LimitedExternalRefresh(limited) => {
-                                this.loading.as_mut().unwrap().limited_external_refresh |= limited;
-                            }
-                            Event::Progress(phase) => {
-                                let load = this.loading.as_mut().unwrap();
-                                load.progress_revision = load.progress_revision.wrapping_add(1);
-                                if !load.warm {
-                                    load.phase = phase;
-                                }
-                            }
-                            Event::PanelPreferences {
-                                root,
-                                path,
-                                widths,
-                                revision,
-                            } => {
-                                if this.vault_root != root
-                                    || !this.loading.as_ref().unwrap().published
-                                {
-                                    return;
-                                }
-                                this.panel_settings = path;
-                                this.panel_preferences_ready = true;
-                                if this.panel_widths_revision == revision
-                                    && this.resizing_panel.is_none()
-                                {
-                                    this.panel_widths = widths;
-                                }
-                            }
-                            Event::SearchInventory { notes, reconciled } => {
-                                if let Some(vault) = reconciled {
-                                    this.source_publication_epoch = this.source_publication_epoch.wrapping_add(1);
-                                    this.vault = vault;
-                                    this.set_backlinks(this.vault.backlinks(this.selected_file()), false);
-                                }
-                                this.quick_open.inventory = Some(Arc::new(notes));
-                                this.refresh_quick_open(cx);
-                            }
-                            Event::Ready {
-                                move_snapshot,
-                                vault,
-                                searcher,
-                                watcher,
-                                warnings,
-                                index,
-                                sources,
-                                titles,
-                                path_moves,
-                            } => {
-                                if this.loading.as_ref().unwrap().network && vault.unreadable.iter().any(|item| item.path == vault.root) {
-                                    let load = this.loading.as_mut().unwrap();
-                                    load.active = false;
-                                    load.network_waiting = true;
-                                    load.phase = "Vault location is unavailable — showing last loaded content".into();
-                                    this.finish_shared_refresh_error();
-                                    cx.notify();
-                                    return;
-                                }
-                                this.incremental_initializing = true;
-                                let index_root = this.vault_root.clone();
-                                let generation = this.loading.as_ref().map(|load| load.generation);
-                                let epoch = this.incremental_epoch;
-                                let ready_vault = vault;
-                                let state_vault = ready_vault.clone();
-                                let shared_publication = this.shared_session.is_some();
-                                let shared_path_moves = path_moves.clone();
-                                #[cfg(any(unix, windows))]
-                                { this.move_index = None; }
-                                let index_task = cx.background_executor().spawn(async move {
-                                    let tasks = reader_tasks::from_snapshot(&move_snapshot);
-                                    let projects = Arc::new(okilum_core::projects::Index::from_snapshot(&move_snapshot));
-                                    let view_query = reader_view_query::load_index(&state_vault, &move_snapshot);
-                                    let workbench = reader_workbench::from_snapshot(&move_snapshot, &state_vault.root, &view_query);
-                                    let state = okilum_core::vault::warm::incremental::State::new((*state_vault).clone(), *move_snapshot);
-                                    #[cfg(any(unix, windows))]
-                                    let candidates = state.candidates.clone();
-                                    let sources = if shared_publication { reader_publication::snapshot_sources(&state) } else { Arc::default() };
-                                    (state, tasks, projects, view_query, workbench, sources, { #[cfg(any(unix, windows))] { Some(candidates) } #[cfg(not(any(unix, windows)))] { None::<()> } })
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let (state, tasks, projects, view_query, workbench, sources, candidates) = index_task.await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        if this.vault_root == index_root && this.incremental_epoch == epoch
-                                            && this.loading.as_ref().map(|load| load.generation) == generation {
-                                            this.tasks_index = Some(tasks);
-                                            this.projects = projects;
-                                            this.publish_view_query(view_query, cx);
-                                            this.publish_workbench(workbench, cx);
-                                            this.incremental_state = Some(state);
-                                            this.incremental_initializing = false;
-                                            #[cfg(any(unix, windows))]
-                                            { this.move_index = candidates; this.reminder_tick(cx); }
-                                            this.publish_shared_ready(sources, shared_path_moves);
-                                            #[cfg(not(any(unix, windows)))]
-                                            let _ = candidates;
-                                            cx.notify();
-                                        }
-                                    });
-                                }).detach();
-                                this.source_publication_epoch = this.source_publication_epoch.wrapping_add(1);
-                                this.vault = ready_vault;
-                                this.searcher = searcher.map(|searcher| Arc::new(*searcher));
-                                this.watcher = watcher;
-                                this.watcher_generation = this.watcher_generation.wrapping_add(1);
-                                this.index_dir = index;
-                                this.set_backlinks(this.vault.backlinks(this.selected_file()), false);
-                                this.sync_tree();
-                                this.backlink_titles = Arc::new(titles);
-                                if !this.apply_live_moves(&path_moves, window, cx) {
-                                    this.reconcile_inventory_document(&sources, window, cx);
-                                }
-                                if this.loading.as_ref().unwrap().network_waiting {
-                                    if let Some(trace) = &this.loading.as_ref().unwrap().opts.diagnostics {
-                                        trace.event("network_recovered", serde_json::json!({"generation": generation}));
-                                    }
-                                    reader_toast::transient("Back online, rescanned", window, cx);
-                                }
-                                this.loading.as_mut().unwrap().network_waiting = false;
-                                this.loading.as_mut().unwrap().network_poll_unavailable = false;
-                                this.loading.as_mut().unwrap().active = false;
-                                this.loading.as_mut().unwrap().warnings = warnings;
-                                this.refresh_quick_open(cx);
-                                this.check_stignore(window, cx);
-                                this.loading.as_mut().unwrap().phase = "Ready".into();
-                                if let Some(trace) = &this.loading.as_ref().unwrap().opts.diagnostics { trace.event("vault_ready", serde_json::json!({ "notes": this.vault.notes.len(), "unreadable": this.vault.unreadable.len(), "cloud_pending": this.vault.cloud_placeholders.len() })); }
-                            }
-                            Event::Failed(error, replaced_root) => {
-                                this.loading.as_mut().unwrap().active = false;
-                                let load = this.loading.as_mut().unwrap();
-                                load.replaced_root = replaced_root;
-                                load.phase = if load.replaced_root.is_some() {
-                                    "Vault folder changed. Re-attach it to continue.".into()
-                                } else if load.network {
-                                    load.network_waiting = true;
-                                    "Cannot refresh vault — showing last loaded content".into()
-                                } else { error };
-                                load.opts.cache_lease = None;
-                                this.finish_shared_refresh_error();
-                            }
-                        }
-                        cx.notify();
+                        this.apply_preparation_event(generation, event, window, cx)
                     })
                     .is_err()
                 {
@@ -3262,6 +3146,329 @@ impl Reader {
             }
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Stage the prepared first note before the window's first draw, so that
+    /// draw shows the note instead of an empty placeholder (#3563). On a
+    /// software renderer the placeholder frame blocked the UI thread for
+    /// hundreds of milliseconds after the note was ready. Waits at most
+    /// [`FIRST_DOCUMENT_WAIT`] in all, including Read's parse and the
+    /// code-language and outline work a parsed note waits for; the remaining
+    /// events and any work past the budget reach the Reader as usual.
+    pub(crate) fn stage_first_before_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(FirstReceiver {
+            generation,
+            receive,
+        }) = self.first_receiver.take()
+        else {
+            return;
+        };
+        // GPUI's test scheduler times out a blocking wait at random; tests
+        // keep the asynchronous publication they were written against.
+        if cfg!(test) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let deadline = started + FIRST_DOCUMENT_WAIT;
+        let mut outcome = "timeout";
+        self.first_draw_deadline = Some(deadline);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = match cx
+                .foreground_executor()
+                .block_with_timeout(remaining, receive.recv())
+            {
+                Ok(Ok(event)) => event,
+                Ok(Err(_)) => {
+                    outcome = "closed";
+                    break;
+                }
+                Err(_) => break,
+            };
+            let first = matches!(event, Event::First { .. });
+            self.apply_preparation_event(generation, event, window, cx);
+            if first {
+                outcome = "staged";
+                break;
+            }
+        }
+        self.first_draw_deadline = None;
+        if let Some(trace) = self
+            .loading
+            .as_ref()
+            .and_then(|load| load.opts.diagnostics.as_ref())
+        {
+            trace.event(
+                "first_document_before_draw",
+                serde_json::json!({
+                    "outcome": outcome,
+                    "waited_ms": started.elapsed().as_secs_f64() * 1000.,
+                    "published": self.document_ready(),
+                }),
+            );
+        }
+    }
+
+    /// Apply one event of the preparation worker for `generation`.
+    fn apply_preparation_event(
+        &mut self,
+        generation: u64,
+        event: Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.active && l.generation == generation)
+        {
+            return;
+        }
+        if let Event::First { intent, .. } = &event {
+            let load = self.loading.as_mut().unwrap();
+            if let Some(trace) = &load.opts.diagnostics {
+                load.opts.diagnostics = Some(trace.for_root(intent.root.clone()));
+            }
+        }
+        let event_phase = match &event {
+            Event::First { .. } => Some("first_ui_stage"),
+            Event::SearchInventory { .. } => Some("inventory_ui_publish"),
+            Event::Ready { .. } => Some("ready_ui_publish"),
+            _ => None,
+        };
+        if matches!(&event, Event::Ready { .. }) {
+            if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
+                trace.event("ready_event_received", serde_json::json!({}));
+            }
+        }
+        let _ui_phase = event_phase.and_then(|name| {
+            self.loading
+                .as_ref()
+                .and_then(|load| load.opts.diagnostics.as_ref())
+                .map(|trace| trace.phase(name))
+        });
+        match event {
+            Event::First {
+                intent,
+                cache_lease,
+                vault,
+                document,
+                searcher,
+                snapshot: _,
+                published,
+                recovery_notice,
+                log,
+                path_moves,
+            } => {
+                if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
+                    trace.event("first_event_received", serde_json::json!({}));
+                }
+                self.loading.as_mut().unwrap().opts.cache_lease = cache_lease;
+                self.stage_first_document(
+                    intent, vault, document, searcher, published, log, path_moves, window, cx,
+                );
+                #[cfg(target_os = "linux")]
+                reader_sync_conflicts::show_startup_notice(window, cx);
+                if let Some(notice) = recovery_notice {
+                    reader_toast::error(notice, window, cx);
+                }
+            }
+            Event::Siblings(vault, watcher) => {
+                self.watcher = watcher;
+                self.quick_folders.insert(String::new());
+                let selected = self.selected_file().to_owned();
+                if let Some(parent) = Path::new(&selected).parent() {
+                    for parent in parent.ancestors() {
+                        let folder = okilum_core::vault::note_path(parent);
+                        self.quick_folders.insert(folder.clone());
+                        self.tree.set_expanded(&folder, true);
+                    }
+                }
+                self.publish_quick_folder(vault, cx);
+                self.refresh_quick_document(window, cx);
+                self.loading.as_mut().unwrap().active = false;
+                self.loading.as_mut().unwrap().phase = "Ready".into();
+            }
+            Event::NetworkRoot(network) => {
+                self.loading.as_mut().unwrap().network |= network;
+            }
+            Event::LimitedExternalRefresh(limited) => {
+                self.loading.as_mut().unwrap().limited_external_refresh |= limited;
+            }
+            Event::Progress(phase) => {
+                let load = self.loading.as_mut().unwrap();
+                load.progress_revision = load.progress_revision.wrapping_add(1);
+                if !load.warm {
+                    load.phase = phase;
+                }
+            }
+            Event::PanelPreferences {
+                root,
+                path,
+                widths,
+                revision,
+            } => {
+                if self.vault_root != root || !self.loading.as_ref().unwrap().published {
+                    return;
+                }
+                self.panel_settings = path;
+                self.panel_preferences_ready = true;
+                if self.panel_widths_revision == revision && self.resizing_panel.is_none() {
+                    self.panel_widths = widths;
+                }
+            }
+            Event::SearchInventory { notes, reconciled } => {
+                if let Some(vault) = reconciled {
+                    self.source_publication_epoch = self.source_publication_epoch.wrapping_add(1);
+                    self.vault = vault;
+                    self.set_backlinks(self.vault.backlinks(self.selected_file()), false);
+                }
+                self.quick_open.inventory = Some(Arc::new(notes));
+                self.refresh_quick_open(cx);
+            }
+            Event::Ready {
+                move_snapshot,
+                vault,
+                searcher,
+                watcher,
+                warnings,
+                index,
+                sources,
+                titles,
+                path_moves,
+            } => {
+                if self.loading.as_ref().unwrap().network
+                    && vault.unreadable.iter().any(|item| item.path == vault.root)
+                {
+                    let load = self.loading.as_mut().unwrap();
+                    load.active = false;
+                    load.network_waiting = true;
+                    load.phase =
+                        "Vault location is unavailable — showing last loaded content".into();
+                    self.finish_shared_refresh_error();
+                    cx.notify();
+                    return;
+                }
+                self.incremental_initializing = true;
+                let index_root = self.vault_root.clone();
+                let generation = self.loading.as_ref().map(|load| load.generation);
+                let epoch = self.incremental_epoch;
+                let ready_vault = vault;
+                let state_vault = ready_vault.clone();
+                let shared_publication = self.shared_session.is_some();
+                let shared_path_moves = path_moves.clone();
+                #[cfg(any(unix, windows))]
+                {
+                    self.move_index = None;
+                }
+                let index_task = cx.background_executor().spawn(async move {
+                    let tasks = reader_tasks::from_snapshot(&move_snapshot);
+                    let projects =
+                        Arc::new(okilum_core::projects::Index::from_snapshot(&move_snapshot));
+                    let view_query = reader_view_query::load_index(&state_vault, &move_snapshot);
+                    let workbench = reader_workbench::from_snapshot(
+                        &move_snapshot,
+                        &state_vault.root,
+                        &view_query,
+                    );
+                    let state = okilum_core::vault::warm::incremental::State::new(
+                        (*state_vault).clone(),
+                        *move_snapshot,
+                    );
+                    #[cfg(any(unix, windows))]
+                    let candidates = state.candidates.clone();
+                    let sources = if shared_publication {
+                        reader_publication::snapshot_sources(&state)
+                    } else {
+                        Arc::default()
+                    };
+                    (state, tasks, projects, view_query, workbench, sources, {
+                        #[cfg(any(unix, windows))]
+                        {
+                            Some(candidates)
+                        }
+                        #[cfg(not(any(unix, windows)))]
+                        {
+                            None::<()>
+                        }
+                    })
+                });
+                cx.spawn(async move |this, cx| {
+                    let (state, tasks, projects, view_query, workbench, sources, candidates) =
+                        index_task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.vault_root == index_root
+                            && this.incremental_epoch == epoch
+                            && this.loading.as_ref().map(|load| load.generation) == generation
+                        {
+                            this.tasks_index = Some(tasks);
+                            this.projects = projects;
+                            this.publish_view_query(view_query, cx);
+                            this.publish_workbench(workbench, cx);
+                            this.incremental_state = Some(state);
+                            this.incremental_initializing = false;
+                            #[cfg(any(unix, windows))]
+                            {
+                                this.move_index = candidates;
+                                this.reminder_tick(cx);
+                            }
+                            this.publish_shared_ready(sources, shared_path_moves);
+                            #[cfg(not(any(unix, windows)))]
+                            let _ = candidates;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                self.source_publication_epoch = self.source_publication_epoch.wrapping_add(1);
+                self.vault = ready_vault;
+                self.searcher = searcher.map(|searcher| Arc::new(*searcher));
+                self.watcher = watcher;
+                self.watcher_generation = self.watcher_generation.wrapping_add(1);
+                self.index_dir = index;
+                self.set_backlinks(self.vault.backlinks(self.selected_file()), false);
+                self.sync_tree();
+                self.backlink_titles = Arc::new(titles);
+                if !self.apply_live_moves(&path_moves, window, cx) {
+                    self.reconcile_inventory_document(&sources, window, cx);
+                }
+                if self.loading.as_ref().unwrap().network_waiting {
+                    if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
+                        trace.event(
+                            "network_recovered",
+                            serde_json::json!({"generation": generation}),
+                        );
+                    }
+                    reader_toast::transient("Back online, rescanned", window, cx);
+                }
+                self.loading.as_mut().unwrap().network_waiting = false;
+                self.loading.as_mut().unwrap().network_poll_unavailable = false;
+                self.loading.as_mut().unwrap().active = false;
+                self.loading.as_mut().unwrap().warnings = warnings;
+                self.refresh_quick_open(cx);
+                self.check_stignore(window, cx);
+                self.loading.as_mut().unwrap().phase = "Ready".into();
+                if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
+                    trace.event("vault_ready", serde_json::json!({ "notes": self.vault.notes.len(), "unreadable": self.vault.unreadable.len(), "cloud_pending": self.vault.cloud_placeholders.len() }));
+                }
+            }
+            Event::Failed(error, replaced_root) => {
+                self.loading.as_mut().unwrap().active = false;
+                let load = self.loading.as_mut().unwrap();
+                load.replaced_root = replaced_root;
+                load.phase = if load.replaced_root.is_some() {
+                    "Vault folder changed. Re-attach it to continue.".into()
+                } else if load.network {
+                    load.network_waiting = true;
+                    "Cannot refresh vault — showing last loaded content".into()
+                } else {
+                    error
+                };
+                load.opts.cache_lease = None;
+                self.finish_shared_refresh_error();
+            }
+        }
         cx.notify();
     }
 

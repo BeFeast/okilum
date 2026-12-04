@@ -28,7 +28,10 @@ fn files(root: &Path) -> impl Iterator<Item = PathBuf> {
         .flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path().join(FILE))
+        .filter_map(|entry| {
+            let folder = entry.path();
+            Some(folder.join(authoritative_document_name(&folder)?))
+        })
 }
 
 fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
@@ -48,6 +51,7 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
     if metadata.len() != 0 && now.saturating_sub(most_recent) < expiry {
         return Ok(false);
     }
+    let own = target.file.file_name().unwrap_or_default();
     let mut has_attachments = false;
     let mut directories = vec![target.folder().to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -61,9 +65,12 @@ fn eligible(target: &Target, now: u64, days: u32) -> anyhow::Result<bool> {
                 directories.push(entry.path());
             }
             if entry.path().parent() != Some(target.folder())
-                || ![FILE, META, RESTORED]
-                    .iter()
-                    .any(|name| entry.file_name() == *name)
+                || ![
+                    own,
+                    std::ffi::OsStr::new(META),
+                    std::ffi::OsStr::new(RESTORED),
+                ]
+                .contains(&entry.file_name().as_os_str())
             {
                 has_attachments = true;
                 most_recent = most_recent.max(seconds(entry.metadata()?.modified()?));

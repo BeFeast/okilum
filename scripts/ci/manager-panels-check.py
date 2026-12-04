@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 QA = ROOT / 'qa/manager-panels-2693-2694'
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum']
+COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
 WARM = 'project::panel_tests::manager_2693_reader_toggle_rearms_retained_cached_paint_once'
 DETAILS = 'project::panel_tests::manager_2694_expanded_details_clip_before_history_at_narrow_short_sizes'
 

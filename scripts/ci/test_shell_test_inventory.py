@@ -39,6 +39,20 @@ class ShellTestInventoryTests(unittest.TestCase):
         self.assertEqual(INVENTORY.target_flags(package("lib", "bin", "test", "bench")),
                          ["--lib", "--bins", "--tests"])
 
+    def test_test_support_library_and_feature_gated_harness(self):
+        # okilum-shell since #3517: the app library owns unit tests, the thin
+        # binary has test = false, and Reader integration harnesses sit behind
+        # required-features.
+        package = {"targets": [
+            {"kind": ["lib"], "test": True},
+            {"kind": ["bin"], "test": False},
+            {"kind": ["test"], "test": True, "required-features": ["reader-test-support"]},
+            {"kind": ["test"], "test": True, "required-features": ["reader-test-support"]},
+            {"kind": ["example"], "test": False, "required-features": ["other-harness"]},
+        ]}
+        self.assertEqual(INVENTORY.target_flags(package),
+                         ["--lib", "--tests", "--features", "reader-test-support"])
+
     def test_moved_module_keeps_its_name_and_passes(self):
         f = self.files(base="a::x\nb::y\n", head="b::y\na::x\nc::new\n")
         code, out = self.run_compare(f["base"], f["head"])

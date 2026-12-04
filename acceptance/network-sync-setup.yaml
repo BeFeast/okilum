@@ -1,0 +1,28 @@
+# Opening Sync from the network vault offer reaches the normal setup pane.
+appearance: light
+features: {sync: false}
+network_vault: true
+rig:
+  persistent_pointer: true
+note: |
+  # Network notebook
+
+  This note stays open.
+ready_text: Network notebook
+region: [300, 90, 800, 540]
+wait_for_vault: 30
+steps:
+  - id: sync-offer
+    region: [0, 640, 300, 128]
+    text: Keep a local copy
+  - id: open-sync-settings
+    click: [46, 724]
+    region: [0, 0, 1366, 768]
+    wait: 2
+    text: Add computer
+  - id: original-note
+    keys: [Escape]
+    text: Network notebook
+  - id: enabled-sync-hides-offer
+    region: [0, 640, 300, 128]
+    text_absent: Keep a local copy
