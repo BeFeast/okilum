@@ -33,6 +33,9 @@ pub struct Blocks {
     /// the project folder, with their imports. `None` until loaded.
     pub rules: Option<crate::agent_rules::RuleStack>,
     pub skills: Option<Snapshot>,
+    /// The overseer's items for this folder's projects (#3578), folded from
+    /// every `ops/items/` log in the vault. `None` until loaded.
+    pub control_plane: Option<crate::control_plane::Fold>,
 }
 
 pub struct Questions {
@@ -87,6 +90,12 @@ impl Sources {
     pub fn changed(&self, changes: &crate::Changes) -> bool {
         let questions = self.state.join(QUESTIONS_PATH);
         crate::now_feed::snapshot_changed(changes)
+            || changes
+                .changed
+                .iter()
+                .chain(&changes.removed)
+                .chain(&changes.directories)
+                .any(|path| is_item_log(path))
             || changes.changed.iter().chain(&changes.removed).any(|path| {
                 // Agent documents include ancestor rules and SKILL.md files,
                 // which can live outside the project folder.
@@ -165,7 +174,15 @@ impl Sources {
             notes: self.recent_notes(&root),
             rules: Some(crate::agent_rules::discover(&root, &project)),
             skills: Some(agent_skills::discover(&root, &project, &[])),
+            control_plane: Some(self.control_plane(&root)),
         }
+    }
+
+    /// Items of this folder's projects; the vault root keeps every project.
+    fn control_plane(&self, root: &Path) -> crate::control_plane::Fold {
+        let mut fold = crate::control_plane::load(root, None).fold;
+        crate::control_plane::view::retain_folder(&mut fold, &self.state);
+        fold
     }
 
     fn recent_notes(&self, root: &Path) -> Vec<NoteRow> {
@@ -211,6 +228,15 @@ impl Sources {
             .map(|(_, row)| row)
             .collect()
     }
+}
+
+/// A control-plane item log or a folder on its way (`…/ops/items/…`).
+fn is_item_log(path: &str) -> bool {
+    let path = Path::new(path);
+    let parts: Vec<_> = path.components().collect();
+    parts.windows(2).any(|pair| {
+        matches!(pair, [Component::Normal(ops), Component::Normal(items)] if *ops == "ops" && *items == "items")
+    }) || path.ends_with("ops")
 }
 
 fn read_note(root: &Path, path: &Path) -> Option<String> {

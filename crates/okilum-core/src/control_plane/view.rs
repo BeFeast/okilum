@@ -1,0 +1,304 @@
+//! What one project's Пульт shows from the fold (#3578): which projects belong
+//! to a vault folder, the topic rows of «Waiting for you», «Done today» and
+//! «Topics», and the ordered entries of the topic column. Pure functions over
+//! [`Fold`], so render code does no IO and the rules are unit tested.
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use chrono::{DateTime, FixedOffset, NaiveDate};
+
+use super::{Fold, FoldedItem, Kind, Status, TopicFold};
+
+/// Host of `okilum://control-plane?v=1&topic=<topic id>` (the link the overseer
+/// writes into every item's `links` as «тема в Пульте»).
+pub const LINK_HOST: &str = "control-plane";
+
+/// The project keys a vault folder's Пульт shows: the folder's own name and
+/// every `project` written into its own `ops/items/` logs (the overseer can key
+/// a folder by another slug, e.g. `state/dev/scribe-service` holds `scribe`).
+/// The vault root (`folder` empty) shows every project.
+pub fn folder_projects(fold: &Fold, folder: &Path) -> Option<BTreeSet<String>> {
+    if folder.as_os_str().is_empty() {
+        return None;
+    }
+    let own_logs = format!("{}/ops/items/", crate::vault::note_path(folder));
+    let mut keys: BTreeSet<String> = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .into_iter()
+        .collect();
+    keys.extend(
+        fold.items()
+            .filter(|item| item.path.starts_with(&own_logs))
+            .map(|item| item.item.project.clone()),
+    );
+    Some(keys)
+}
+
+/// Keeps the projects of `folder` (see [`folder_projects`]).
+pub fn retain_folder(fold: &mut Fold, folder: &Path) {
+    if let Some(keys) = folder_projects(fold, folder) {
+        fold.projects
+            .retain(|project| keys.contains(&project.project));
+    }
+}
+
+pub fn topics(fold: &Fold) -> impl Iterator<Item = &TopicFold> {
+    fold.projects
+        .iter()
+        .flat_map(|project| project.topics.iter())
+}
+
+pub fn topic<'a>(fold: &'a Fold, id: &str) -> Option<&'a TopicFold> {
+    topics(fold).find(|topic| topic.id == id)
+}
+
+pub fn topic_title(topic: &TopicFold) -> &str {
+    topic.title.as_deref().unwrap_or(&topic.id)
+}
+
+/// Struck through in the topic column: replaced by a correction or marked
+/// superseded by the overseer.
+pub fn is_superseded(item: &FoldedItem) -> bool {
+    item.item.status == Status::Superseded || !item.superseded_by.is_empty()
+}
+
+/// Needs Oleg: open and either blocking or a question, decision or incident.
+pub fn is_waiting(item: &FoldedItem) -> bool {
+    item.item.status == Status::Open
+        && (item.item.blocking || !matches!(item.item.kind, Kind::Result))
+}
+
+pub fn parse_at(at: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(at).ok()
+}
+
+/// A topic row of «Waiting for you»: blocking topics first, then the oldest
+/// waiting item first.
+pub struct WaitingTopic<'a> {
+    pub topic: &'a TopicFold,
+    pub waiting: usize,
+    pub blocking: usize,
+    /// The newest waiting item, shown under the topic title.
+    pub latest: &'a FoldedItem,
+}
+
+pub fn waiting_topics(fold: &Fold) -> Vec<WaitingTopic<'_>> {
+    let mut rows: Vec<_> = topics(fold)
+        .filter_map(|topic| {
+            let waiting: Vec<_> = topic.items.iter().filter(|item| is_waiting(item)).collect();
+            let latest = *waiting.last()?;
+            let oldest = waiting.first().and_then(|item| parse_at(&item.item.at));
+            Some((
+                oldest,
+                WaitingTopic {
+                    topic,
+                    waiting: waiting.len(),
+                    blocking: waiting.iter().filter(|item| item.item.blocking).count(),
+                    latest,
+                },
+            ))
+        })
+        .collect();
+    rows.sort_by(|(a_at, a), (b_at, b)| {
+        (b.blocking > 0)
+            .cmp(&(a.blocking > 0))
+            .then_with(|| a_at.cmp(b_at))
+            .then_with(|| a.topic.id.cmp(&b.topic.id))
+    });
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// A topic row of «Done today»: results written on `today` (local date of
+/// `at` in `offset`), newest topic first. Superseded and withdrawn results
+/// are left out; the correction counts instead.
+pub struct DoneTopic<'a> {
+    pub topic: &'a TopicFold,
+    pub results: usize,
+    pub latest: &'a FoldedItem,
+}
+
+pub fn done_today<'a, Tz: chrono::TimeZone>(
+    fold: &'a Fold,
+    today: NaiveDate,
+    tz: &Tz,
+) -> Vec<DoneTopic<'a>> {
+    let mut rows: Vec<_> = topics(fold)
+        .filter_map(|topic| {
+            let results: Vec<_> = topic
+                .items
+                .iter()
+                .filter(|item| {
+                    item.item.kind == Kind::Result
+                        && !is_superseded(item)
+                        && item.item.status != Status::Withdrawn
+                        && parse_at(&item.item.at)
+                            .is_some_and(|at| at.with_timezone(tz).date_naive() == today)
+                })
+                .collect();
+            let latest = *results.last()?;
+            Some(DoneTopic {
+                topic,
+                results: results.len(),
+                latest,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        parse_at(&b.latest.item.at)
+            .cmp(&parse_at(&a.latest.item.at))
+            .then_with(|| a.topic.id.cmp(&b.topic.id))
+    });
+    rows
+}
+
+/// Every topic, last activity first (the «Topics» card).
+pub fn recent_topics(fold: &Fold) -> Vec<&TopicFold> {
+    let mut rows: Vec<_> = topics(fold).collect();
+    rows.sort_by(|a, b| {
+        parse_at(&b.last_at)
+            .cmp(&parse_at(&a.last_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+/// One block of the topic column: an item, the corrections shown under it
+/// (transitively, oldest first), and for a repeated question the earlier
+/// answered item with the same `dedupe_key`.
+pub struct Entry<'a> {
+    pub item: &'a FoldedItem,
+    pub corrections: Vec<Correction<'a>>,
+    pub earlier_answer: Option<&'a FoldedItem>,
+    /// Set when this item corrects an item of another topic.
+    pub corrects_elsewhere: Option<&'a FoldedItem>,
+}
+
+pub struct Correction<'a> {
+    pub item: &'a FoldedItem,
+    /// The topic title when the correction lives in another topic.
+    pub other_topic: Option<&'a TopicFold>,
+}
+
+/// The topic's items in order (oldest first). A correction of an item in the
+/// same topic is shown under that item instead of at its own place.
+pub fn topic_entries<'a>(fold: &'a Fold, topic_id: &str) -> Vec<Entry<'a>> {
+    let Some(topic) = topic(fold, topic_id) else {
+        return Vec::new();
+    };
+    let mut by_id: HashMap<&str, (&TopicFold, &FoldedItem)> = HashMap::new();
+    for topic in topics(fold) {
+        for item in &topic.items {
+            by_id.insert(item.item.id.as_str(), (topic, item));
+        }
+    }
+    let same_topic = |id: &str| by_id.get(id).is_some_and(|(t, _)| t.id == topic.id);
+    topic
+        .items
+        .iter()
+        .filter(|item| !item.item.supersedes.as_deref().is_some_and(&same_topic))
+        .map(|item| {
+            let mut corrections = Vec::new();
+            let mut queue: Vec<&str> = item.superseded_by.iter().map(String::as_str).collect();
+            let mut seen = BTreeSet::new();
+            while let Some(id) = queue.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some((owner, correction)) = by_id.get(id) {
+                    corrections.push(Correction {
+                        item: correction,
+                        other_topic: (owner.id != topic.id).then_some(*owner),
+                    });
+                    queue.extend(correction.superseded_by.iter().map(String::as_str));
+                }
+            }
+            corrections.sort_by(|a, b| {
+                parse_at(&a.item.item.at)
+                    .cmp(&parse_at(&b.item.item.at))
+                    .then_with(|| a.item.item.id.cmp(&b.item.item.id))
+            });
+            let corrects_elsewhere = item
+                .item
+                .supersedes
+                .as_deref()
+                .and_then(|target| by_id.get(target))
+                .map(|(_, target)| *target);
+            Entry {
+                item,
+                corrections,
+                earlier_answer: earlier_answer(fold, item),
+                corrects_elsewhere,
+            }
+        })
+        .collect()
+}
+
+/// The latest answered item with the same `dedupe_key` written before this
+/// one (a repeated question).
+pub fn earlier_answer<'a>(fold: &'a Fold, item: &FoldedItem) -> Option<&'a FoldedItem> {
+    let key = item.item.dedupe_key.as_deref()?;
+    let at = parse_at(&item.item.at)?;
+    fold.items()
+        .filter(|other| {
+            other.item.id != item.item.id
+                && other.item.dedupe_key.as_deref() == Some(key)
+                && other.item.answer.is_some()
+                && parse_at(&other.item.at).is_some_and(|other_at| other_at < at)
+        })
+        .max_by_key(|other| parse_at(&other.item.at))
+}
+
+/// The topic id of `okilum://control-plane?v=1&topic=<percent-encoded id>`.
+/// `None` for another link; `Some(Err)` for a malformed control-plane link.
+pub fn parse_topic_link(link: &str) -> Option<Result<String, &'static str>> {
+    let url = url::Url::parse(link).ok()?;
+    if !url.scheme().eq_ignore_ascii_case("okilum")
+        || !url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(LINK_HOST))
+    {
+        return None;
+    }
+    let mut version = None;
+    let mut topic = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "v" => version = Some(value.into_owned()),
+            "topic" if topic.is_none() => topic = Some(value.into_owned()),
+            "topic" => return Some(Err("The topic link names more than one topic.")),
+            _ => {}
+        }
+    }
+    if version.as_deref() != Some("1") {
+        return Some(Err("This topic link needs a newer Okilum."));
+    }
+    match topic.filter(|topic| !topic.trim().is_empty()) {
+        Some(topic) => Some(Ok(topic)),
+        None => Some(Err("The topic link names no topic.")),
+    }
+}
+
+/// The project key of a topic id (`apertune/issue-2` → `apertune`).
+pub fn topic_project(topic: &str) -> &str {
+    topic.split('/').next().unwrap_or(topic)
+}
+
+/// A «Где посмотреть» link that opens in Okilum instead of the browser:
+/// `okilum://…` as is, and the `https://oklb.uk/okl/<route>` redirect the
+/// overseer uses for vault notes, rewritten to `okilum://<route>`.
+pub fn okilum_link(url: &str) -> Option<String> {
+    if url
+        .get(..9)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("okilum://"))
+    {
+        return Some(url.to_owned());
+    }
+    url.strip_prefix("https://oklb.uk/okl/")
+        .filter(|route| route.starts_with("v/") || route.starts_with("file/"))
+        .map(|route| format!("okilum://{route}"))
+}
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

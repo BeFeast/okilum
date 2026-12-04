@@ -186,6 +186,49 @@ on every load; there is no index on disk to delete. Check it with:
 okilum-cored control-plane --vault <vault> [--project <slug>] --format json
 ```
 
+### Topic column (#3578)
+
+Read-only; answering is #3579. The Пульт's vault worker loads the fold with
+the other dashboard blocks and reloads it when any `ops/items/` log changes.
+Choices made here (the simplest that fits the PRD):
+
+- **Which projects a Пульт shows.** The folder's own name plus every
+  `project` written into the folder's own `ops/items/` logs (so
+  `state/dev/scribe-service` shows `scribe`). Items filed in a shared folder
+  follow their `project` field. The vault-root Пульт (Grove) shows every
+  project. `ops/project.toml` slugs and `goals.yaml` keys are not read yet.
+- **Waiting for you.** One row per topic with an open item that is blocking
+  or is a question, decision or incident; blocking topics first, then the
+  oldest. The row shows the newest waiting item. Live T3 pending questions
+  and waiting threads stay below it unchanged, so a new question shows before
+  its log line arrives.
+- **Done today.** One row per topic with results written today (local
+  date), superseded and withdrawn results left out; settled threads stay
+  below.
+- **Topics** replaces Notes when the folder's projects have items; every
+  topic, last activity first. Notes stays for projects without logs.
+- **Topic column.** A row opens the topic in the dashboard's centered
+  reading column (where a thread opens). Items are in order of their winning
+  revision. Each shows kind, status, a `blocking` marker (red while open),
+  time, title, body (Markdown shown as text), options and answer. A
+  superseded item (status `superseded` or named by another item's
+  `supersedes`) is struck through with its body muted, and its
+  corrections follow under it; a correction in the same topic is shown only
+  there, one in another topic says which topic. A question with a
+  `dedupe_key` shows the latest earlier answered item with that key above it.
+- **«Где посмотреть».** Each link shows `opened by agent` (`verified: true`)
+  or `not opened`. `okilum://` links and the overseer's
+  `https://oklb.uk/okl/v/…` note redirects open in Okilum (as `okilum://v/…`),
+  `t3-thread://v2/<env>/<thread>` opens the thread in the reading column when
+  it is one of this project's threads, everything else opens in the browser.
+- **Topic link.** `okilum://control-plane?v=1&topic=<percent-encoded
+  topic.id>` (the overseer's «тема в Пульте») opens the topic in the most
+  recently used vault window. The Пульт is the active one if its fold has the
+  topic, otherwise the T3 project whose vault folder is named like the topic's
+  project key (`apertune/issue-2` → `…/apertune`), otherwise the vault-root
+  project. A link that arrives before the T3 project list waits for it. Another
+  `v`, no topic or two topics are refused with a message.
+
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 
 1. **Contract reader (#3577).** `okilum-core` folds the logs and the rollup, reports

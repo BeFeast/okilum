@@ -19,6 +19,8 @@ use std::path::Path;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+pub mod view;
+
 pub const ITEMS_SCHEMA: &str = "control-plane-items/v1";
 pub const ROLLUP_SCHEMA: &str = "control-plane-rollup/v1";
 pub const ROLLUP_NAME: &str = "control-plane.json";
