@@ -1,0 +1,99 @@
+# Open each public HEIF control from Quick Open in the native Reader.
+# The 6x6 patches sample the independent FFmpeg reference at native size.
+# The image starts at (301, 137) in the fixed Wayland viewport.
+# See docs/evidence/heif-viewer-reference/README.md for the reference method.
+vault: crates/okilum-core/tests/fixtures/viewers/images
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  # HEIF photo controls
+region: [300, 75, 1000, 635]
+ready_text: HEIF photo controls
+wait_for_vault: 20
+generate:
+  - path: nokia-C013.heic
+    kind: download
+    url: https://raw.githubusercontent.com/nokiatech/heif_conformance/6ff1e33481d325296d8a787432453ef3fa91f591/conformance_files/C013.heic
+    bytes: 224534
+    sha256: 433057d6ee4faf13490fd616921889eabd7194e9e1bea9748be7e941d880255e
+  - path: nokia-MIAF007.heic
+    kind: download
+    url: https://raw.githubusercontent.com/nokiatech/heif_conformance/6ff1e33481d325296d8a787432453ef3fa91f591/conformance_files/MIAF007.heic
+    bytes: 113861
+    sha256: 370489520fd6f97dab4dbf2e81c1d77f9e19b0bfb28996245a2dc313af8ea81c
+  - path: clap_cropped.heic
+    kind: download
+    url: https://raw.githubusercontent.com/strukturag/libheif/12a259a5882dd99d45ec5fc77e296a3b620d1e2e/tests/data/clap_cropped.heic
+    bytes: 2060
+    sha256: 54c62d0cb9e3ee09537788f9af59fff245791a681a80a16b27da1c23488a8e29
+  # An intact ftyp box with no image items reaches the bounded decoder.
+  - path: Broken.heic
+    kind: text
+    text: "\0\0\0\x18ftypheic\0\0\0\0mif1heic"
+steps:
+  - id: quick-open-c013
+    keys: [k]
+    mods: [ctrl]
+  - id: find-c013
+    type: nokia-C013.heic
+  # 300x300 primary crop, source patch at (180, 64), RGB (53, 76, 87).
+  - id: show-c013
+    keys: [Return]
+    wait: 0.8
+    pixels:
+      region: [481, 201, 6, 6]
+      expression: "abs(255*r-53)<=12 && abs(255*g-76)<=12 && abs(255*b-87)<=12?1:0"
+      min: 30
+      max: 36
+  - id: quick-open-miaf007
+    keys: [k]
+    mods: [ctrl]
+  - id: find-miaf007
+    type: nokia-MIAF007.heic
+  # 360x640 crop/rotation/mirror, patch at (302, 104), RGB (51, 76, 86).
+  - id: show-miaf007
+    keys: [Return]
+    wait: 0.8
+    pixels:
+      region: [603, 241, 6, 6]
+      expression: "abs(255*r-51)<=12 && abs(255*g-76)<=12 && abs(255*b-86)<=12?1:0"
+      min: 30
+      max: 36
+  - id: quick-open-clap
+    keys: [k]
+    mods: [ctrl]
+  - id: find-clap
+    type: clap_cropped.heic
+  # 64x64 clean aperture, patch at (24, 54), RGB (123, 153, 233).
+  - id: show-clap
+    keys: [Return]
+    wait: 0.8
+    pixels:
+      region: [325, 191, 6, 6]
+      expression: "abs(255*r-123)<=12 && abs(255*g-153)<=12 && abs(255*b-233)<=12?1:0"
+      min: 30
+      max: 36
+  - id: quick-open-primary-second
+    keys: [k]
+    mods: [ctrl]
+  - id: find-primary-second
+    type: primary-second.heic
+  # The second still has red here, where the first still has blue.
+  - id: show-primary-second
+    keys: [Return]
+    wait: 0.8
+    pixels:
+      region: [327, 177, 6, 6]
+      expression: "abs(255*r-240)<=12 && abs(255*g-20)<=12 && abs(255*b-20)<=12?1:0"
+      min: 30
+      max: 36
+  - id: quick-open-malformed
+    keys: [k]
+    mods: [ctrl]
+  - id: find-malformed
+    type: Broken.heic
+  - id: show-malformed
+    keys: [Return]
+    max_ms: 1500
+    text: "This image couldn't be read."

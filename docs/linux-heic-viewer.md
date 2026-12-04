@@ -140,6 +140,14 @@ clap_cropped). Results, method, thresholds and negative controls:
 by libheif. The AppImage's libheif 1.12.0 matches 9 of 12: no `iden` support
 (C008, C014 show the unreadable message), and 10-bit MIAF002 colours are off.
 
+Run `scripts/verify heif-transformed-primary` to open those three pinned
+controls from Quick Open on the Linux Wayland rig. It checks screenshot
+patches sampled from the independent reference, then checks that a container
+whose primary is the second still displays that still. A file with a valid
+`ftyp` box and no image items must show the unreadable message within 1.5 s
+of opening. The runner downloads the public controls into the test vault
+and validates each byte count and SHA-256 before launching the Reader.
+
 This is bounded product-viewer support, not a whole-HEIF-corpus or T3
 pixel-parity certification.
 The historical [HEIF reports](evidence/composer-heif-parity/README.md), failed

@@ -21,6 +21,7 @@ import tempfile
 import time
 import unicodedata
 from urllib.parse import quote
+from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -424,6 +425,16 @@ def write_fixtures(vault, specs):
             continue
         if kind == 'text':
             target.write_text(expand_now(spec['text']), encoding='utf-8')
+            continue
+        if kind == 'download':
+            size = spec['bytes']
+            require(0 < size <= 10 * 1024 * 1024, f'Invalid download size: {size}')
+            require(spec['url'].startswith('https://'), 'Fixture downloads require HTTPS')
+            with urlopen(spec['url'], timeout=15) as response:
+                data = response.read(size + 1)
+            require(len(data) == size and hashlib.sha256(data).hexdigest() == spec['sha256'],
+                    f'Fixture size or SHA-256 mismatch: {path}')
+            target.write_bytes(data)
             continue
         if kind == 'png':
             command('convert', '-size', '400x500', f'xc:{spec["color"]}', str(target))
