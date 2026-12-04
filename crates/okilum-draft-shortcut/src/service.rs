@@ -1,4 +1,5 @@
 use anyhow::{ensure, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceStatus {
@@ -55,10 +56,16 @@ pub enum Agent {
 }
 
 /// The service status and, when this bundle's agent answers, whether it holds
-/// the shortcut. A stale agent is told to quit and the service is registered
-/// again from this bundle, so launchd starts the agent that belongs to it.
+/// the shortcut.
+///
+/// launchd does not restart an agent that exited successfully, for example
+/// one that saw its bundle moved, so `Enabled` can mean no agent runs. A
+/// missing or stale agent is replaced by registering the service again from
+/// this bundle. `restarted` bounds that to once until this bundle's agent
+/// answers again, so an agent that cannot start is not restarted in a loop.
 fn adopt(
     service: &impl Service,
+    restarted: &AtomicBool,
     query: impl FnOnce() -> Result<Agent>,
     retire: impl FnOnce() -> Result<()>,
 ) -> Result<(ServiceStatus, Option<bool>)> {
@@ -66,15 +73,21 @@ fn adopt(
     if status != ServiceStatus::Enabled {
         return Ok((status, None));
     }
-    match query()? {
-        Agent::Missing => Ok((status, None)),
-        Agent::Current { active } => Ok((status, Some(active))),
-        Agent::Stale => {
-            retire()?;
-            service.unregister()?;
-            Ok((reconcile(service, Some(true))?, None))
-        }
+    let agent = query()?;
+    if let Agent::Current { active } = agent {
+        restarted.store(false, Ordering::SeqCst);
+        return Ok((status, Some(active)));
     }
+    if restarted.swap(true, Ordering::SeqCst) {
+        return Ok((status, None));
+    }
+    if matches!(agent, Agent::Stale) {
+        // The agent may already have exited on its own; registering again
+        // still replaces it.
+        let _ = retire();
+    }
+    service.unregister()?;
+    Ok((reconcile(service, Some(true))?, None))
 }
 
 #[cfg(target_os = "macos")]
@@ -149,8 +162,10 @@ mod native {
         query: impl FnOnce() -> Result<Agent>,
         retire: impl FnOnce() -> Result<()>,
     ) -> Result<(ServiceStatus, Option<bool>)> {
+        // One restart per app process until its agent answers.
+        static RESTARTED: AtomicBool = AtomicBool::new(false);
         with_service((ServiceStatus::Unavailable, None), |service| {
-            adopt(service, query, retire)
+            adopt(service, &RESTARTED, query, retire)
         })
     }
 }
@@ -201,10 +216,11 @@ mod tests {
         let retired = Cell::new(false);
         let probe = adopt(
             &service,
+            &AtomicBool::new(false),
             || Ok(Agent::Stale),
             || {
                 retired.set(true);
-                Ok(())
+                anyhow::bail!("agent exited before replying")
             },
         )
         .unwrap();
@@ -215,21 +231,61 @@ mod tests {
     }
 
     #[test]
+    fn enabled_service_without_agent_is_registered_again_once() {
+        let service = enabled();
+        let restarted = AtomicBool::new(false);
+        let missing = || {
+            adopt(
+                &service,
+                &restarted,
+                || Ok(Agent::Missing),
+                || unreachable!(),
+            )
+        };
+        // The old agent exited successfully after its bundle moved.
+        assert_eq!(missing().unwrap(), (Enabled, None));
+        assert_eq!(service.removals.get(), 1);
+        assert_eq!(service.registrations.get(), 1);
+        // Still missing: no restart loop.
+        assert_eq!(missing().unwrap(), (Enabled, None));
+        assert_eq!(service.registrations.get(), 1);
+        // Once this bundle's agent has answered, a later exit is recovered too.
+        let current = adopt(
+            &service,
+            &restarted,
+            || Ok(Agent::Current { active: true }),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(current, (Enabled, Some(true)));
+        assert_eq!(service.registrations.get(), 1);
+        missing().unwrap();
+        assert_eq!(service.removals.get(), 2);
+        assert_eq!(service.registrations.get(), 2);
+    }
+
+    #[test]
     fn current_agent_is_trusted_without_reregistering() {
         let service = enabled();
+        let restarted = AtomicBool::new(false);
         for active in [true, false] {
             let probe = adopt(
                 &service,
+                &restarted,
                 || Ok(Agent::Current { active }),
                 || panic!("current agent retired"),
             )
             .unwrap();
             assert_eq!(probe, (Enabled, Some(active)));
         }
-        let missing = adopt(&service, || Ok(Agent::Missing), || unreachable!()).unwrap();
-        assert_eq!(missing, (Enabled, None));
         service.status.set(ApprovalRequired);
-        let pending = adopt(&service, || panic!("queried"), || unreachable!()).unwrap();
+        let pending = adopt(
+            &service,
+            &restarted,
+            || panic!("queried"),
+            || unreachable!(),
+        )
+        .unwrap();
         assert_eq!(pending, (ApprovalRequired, None));
         assert_eq!(service.removals.get(), 0);
         assert_eq!(service.registrations.get(), 0);
