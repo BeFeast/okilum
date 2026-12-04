@@ -37,6 +37,30 @@ It exercises the real project and WebSocket transports with synthetic records.
 Run `scripts/verify t3-projects-picker-activity` to check the order with dated
 and undated projects.
 
+## Vault portfolio
+
+When the open vault has `state/dev/portfolio/goals.yaml`, Groups shows
+**Сейчас** for `hot` projects and **Активные** for `daily` projects after
+Pinned. Priority groups can include local and linked T3 projects. They use
+the same newest-first activity order as **By activity**. Weekly projects
+remain in their ordinary sections. Parked projects are searchable in Groups.
+
+A `projects` entry can name explicit T3 IDs in `t3` and scope them to an
+environment with `env`. The next match is a workspace inside its declared
+`vault` folder, preferring the closest folder, followed by a repository
+or workspace folder whose name matches the entry key. `title` supplies the
+display name when set. An entry with a local vault folder can open that folder's
+dashboard even when it has no T3 project. When an entry omits `vault`, a sibling
+area named after the project key can supply the folder.
+
+Workspaces in read-only or archived vaults and workspaces under a
+`qa-evidence` or `fixture-*` path component appear only in search with an
+`archived` tag. A linked workspace can use lifecycle metadata from its
+resolved local vault copy. T3's own archive and delete flags still apply.
+
+Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
+with a synthetic vault and T3 directory.
+
 ## Dashboard vault blocks (#3396)
 
 The stage goal comes from the goal heading or goal line in the tracked

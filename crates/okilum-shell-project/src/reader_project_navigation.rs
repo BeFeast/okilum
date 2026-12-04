@@ -1146,6 +1146,8 @@ fn projects_picker_model<H: Host>(host: &H) -> PickerModel {
 }
 
 pub fn sync_projects_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let vault = host.vault_root().to_path_buf();
+    host.navigation_mut().t3.update_portfolio_entries(&vault);
     let entries = host.navigation().t3.picker_entries();
     let linked_groups = host.navigation().t3.linked_groups();
     let error = host.navigation().t3.error.clone();

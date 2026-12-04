@@ -6,6 +6,7 @@ pub mod icon;
 pub mod local_binding;
 pub mod local_manager;
 pub mod picker;
+pub mod portfolio;
 pub mod vault_folder;
 pub mod waiting;
 

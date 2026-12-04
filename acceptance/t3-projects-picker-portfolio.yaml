@@ -1,0 +1,110 @@
+# Open Projects with a portfolio in the current vault. Pinned projects lead,
+# then hot projects newest first, then daily projects including a vault-only area.
+appearance: light
+note: '# Portfolio workspace'
+features:
+  agents: true
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [0, 38, 1366, 725]
+ready_text: Portfolio workspace
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        studio:
+          t3: [studio-id]
+          title: Studio Alpha
+          cadence: hot
+        orchard:
+          vault: state/dev/orchard
+          title: Orchard Beta
+          cadence: hot
+        homelab:
+          vault: state/homelab
+          cadence: daily
+        remote:
+          t3: [remote-studio]
+          env: build-peer
+          title: Remote Atlas
+          cadence: daily
+        parked:
+          cadence: parked
+  - {path: state/dev/orchard/index.md, kind: text, text: '# Orchard'}
+  - path: state/homelab/@index.md
+    kind: text
+    text: |
+      ---
+      area: HomeLab
+      ---
+      # HomeLab
+outside_generate:
+  - path: retired/.okilum/vault.json
+    kind: text
+    text: '{"name":"Retired","read_only":true,"lifecycle":{"state":"archive"}}'
+  - {path: retired/project/index.md, kind: text, text: '# Retired'}
+t3_projects:
+  projects:
+    - {id: pinned, title: Pinned Desk, workspaceRoot: /work/desk, pinnedAt: '2026-01-01T00:00:00Z'}
+    - {id: studio-id, title: Old Studio, workspaceRoot: /work/studio}
+    - {id: orch, title: Old Orchard, workspaceRoot: '{vault}/state/dev/orchard'}
+    - {id: archive, title: Retired Workspace, workspaceRoot: '{outside}/retired/project'}
+    - {id: scratch, title: Scratch Workspace, workspaceRoot: /work/qa-evidence/check}
+    - {id: parked, title: Parked Workspace, workspaceRoot: /work/parked}
+  threads:
+    - {id: newer, projectId: studio-id, title: Recent work, status: running, updatedAt: '2026-12-04T09:00:00Z'}
+    - {id: older, projectId: orch, title: Earlier work, status: running, updatedAt: '2026-12-03T09:00:00Z'}
+  linked:
+    - id: build-peer
+      label: Build Peer
+      projects:
+        - {id: remote-studio, title: Old Atlas, workspaceRoot: /work/remote, updatedAt: '2026-12-04T08:00:00Z'}
+steps:
+  - id: portfolio-groups
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text_order: [PINNED, Pinned Desk, Studio Alpha, Orchard Beta, Remote Atlas, HomeLab]
+    text_absent: Retired Workspace
+  - id: scratch-is-hidden
+    text_absent: Scratch Workspace
+  - id: parked-is-hidden
+    text_absent: Parked Workspace
+  - id: search-finds-archive
+    type: Retired
+    text: Retired Workspace
+  - id: retired-archive-tag
+    region: [975, 187, 75, 30]
+    text: archived
+  - id: clear-archive-query
+    keys: [Escape]
+  - id: search-finds-scratch
+    type: Scratch
+    text: Scratch Workspace
+  - id: scratch-archive-tag
+    region: [975, 187, 75, 30]
+    text: archived
+  - id: clear-scratch-query
+    keys: [Escape]
+  - id: activity-keeps-date-order
+    click_word: activity
+    wait: 1
+    text_order: [Studio Alpha, Remote Atlas, Orchard Beta, Parked Workspace]
+    text_absent: Retired Workspace
+  - id: activity-hides-scratch
+    text_absent: Scratch Workspace
+  - id: return-to-groups
+    click_word: Groups
+    wait: 1
+    text: HomeLab
+  - id: groups-show-folder-only-project
+    type: HomeLab
+    text_order: [HomeLab, state/homelab]
+  - id: open-folder-dashboard
+    keys: [Return]
+    wait: 1
+    text_order: [HomeLab, state/homelab]
+    text_absent: No vault

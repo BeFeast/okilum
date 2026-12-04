@@ -1,0 +1,430 @@
+//! Read-only portfolio projection for the Projects picker.
+use super::{catalog, picker::T3Entry, Kind, Manager, Project};
+use okilum_core::vault_descriptor::{self, Lifecycle};
+use serde::Deserialize;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
+
+const GOALS: &str = "state/dev/portfolio/goals.yaml";
+const FOLDER_PREFIX: &str = "portfolio-folder/";
+type MatchRank = (u8, usize, bool);
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Cadence {
+    Hot,
+    Daily,
+    #[default]
+    Weekly,
+    Parked,
+}
+
+impl Cadence {
+    pub(super) fn priority(self) -> Option<&'static str> {
+        match self {
+            Self::Hot => Some("Сейчас"),
+            Self::Daily => Some("Активные"),
+            Self::Weekly | Self::Parked => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct Portfolio {
+    projects: BTreeMap<String, Goal>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct Goal {
+    t3: Vec<String>,
+    vault: Option<PathBuf>,
+    env: Option<String>,
+    cadence: Cadence,
+    title: Option<String>,
+    #[serde(skip)]
+    area: Option<String>,
+}
+
+impl Portfolio {
+    pub fn load(vault: &Path) -> Option<Self> {
+        let root = vault.canonicalize().ok()?;
+        let source = root.join(GOALS).canonicalize().ok()?;
+        if !source.starts_with(&root) {
+            return None;
+        }
+        let mut portfolio: Self =
+            serde_yaml::from_str(&std::fs::read_to_string(source).ok()?).ok()?;
+        let dev_areas = Path::new(GOALS)
+            .ancestors()
+            .nth(2)
+            .expect("portfolio has a parent area");
+        for (key, goal) in &mut portfolio.projects {
+            let relative = goal.vault.take().or_else(|| {
+                let key = Path::new(key);
+                (key.file_name() == Some(key.as_os_str())).then(|| dev_areas.join(key))
+            });
+            goal.vault = relative.and_then(|relative| {
+                if !relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                {
+                    return None;
+                }
+                let folder = root.join(relative).canonicalize().ok()?;
+                let relative = folder.strip_prefix(&root).ok()?;
+                folder.is_dir().then(|| vault.join(relative))
+            });
+            if goal.title.is_none() {
+                goal.area = goal
+                    .vault
+                    .as_deref()
+                    .and_then(area_name)
+                    .filter(|area| area.eq_ignore_ascii_case(key));
+            }
+        }
+        Some(portfolio)
+    }
+
+    pub fn project(
+        &self,
+        vault: &Path,
+        local_environment: Option<&str>,
+        mut entries: Vec<T3Entry>,
+    ) -> Vec<T3Entry> {
+        let mut matches: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if entry.archived {
+                    return None;
+                }
+                let (key, goal, rank) = self.find_goal(entry, local_environment)?;
+                Some((index, key, goal, rank))
+            })
+            .collect();
+        matches.sort_by_cached_key(|&(index, _, _, rank)| {
+            (
+                Reverse(rank),
+                Reverse(entries[index].activity.last_activity_at),
+                entries[index].id.clone(),
+            )
+        });
+        for entry in &mut entries {
+            entry.cadence = Some(Cadence::Weekly);
+        }
+
+        let mut matched = BTreeSet::new();
+        for (index, key, goal, (tier, _, _)) in matches {
+            let first = matched.insert(key.as_str());
+            // Several explicit T3 IDs may represent one portfolio project.
+            // A fallback supplies only the strongest available T3 match.
+            if !first && tier != 3 {
+                continue;
+            }
+            let entry = &mut entries[index];
+            entry.cadence = Some(goal.cadence);
+            if let Some(title) = &goal.title {
+                entry.project.name.clone_from(title);
+            }
+            if let (true, Some(folder)) = (entry.vault_folder.is_none(), &goal.vault) {
+                entry.project.folder.clone_from(folder);
+                entry.vault_folder = Some(folder.clone());
+                entry.vault_root = Some(vault.into());
+                entry.linked_vault_issue = None;
+            }
+        }
+        entries.extend(self.projects.iter().filter_map(|(key, goal)| {
+            if matched.contains(key.as_str()) {
+                return None;
+            }
+            let folder = goal.vault.clone()?;
+            let title = goal
+                .title
+                .as_deref()
+                .or(goal.area.as_deref())
+                .unwrap_or(key);
+            Some(T3Entry {
+                id: format!("{FOLDER_PREFIX}{key}"),
+                peer: None,
+                group: catalog::Group::Brain,
+                vault_folder: Some(folder.clone()),
+                vault_root: Some(vault.into()),
+                vault_name: None,
+                linked_vault_issue: None,
+                workspace_root: None,
+                workspace_vault_folder: None,
+                repository: None,
+                repository_name: None,
+                project: Project {
+                    folder,
+                    name: title.into(),
+                    kind: Kind::Knowledge,
+                    environment: None,
+                    manager_project: None,
+                    manager: Manager::NotStarted,
+                    appearance: Default::default(),
+                },
+                activity: Default::default(),
+                threads: Vec::new(),
+                cadence: Some(goal.cadence),
+                archived: false,
+            })
+        }));
+        entries
+    }
+
+    fn find_goal(
+        &self,
+        entry: &T3Entry,
+        local_environment: Option<&str>,
+    ) -> Option<(&String, &Goal, MatchRank)> {
+        let environment = entry
+            .peer
+            .as_ref()
+            .map(|peer| peer.environment_id.as_str())
+            .or(local_environment);
+        let id = entry
+            .project
+            .appearance
+            .executor_project
+            .as_deref()
+            .unwrap_or(&entry.id);
+        let root = entry
+            .workspace_root
+            .as_deref()
+            .unwrap_or_default()
+            .replace('\\', "/");
+        let named = |key: &str| {
+            [
+                entry.repository_name.as_deref(),
+                entry.repository.as_deref(),
+                Some(root.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.trim_end_matches('/').rsplit('/').next())
+            .any(|name| name.trim_end_matches(".git").eq_ignore_ascii_case(key))
+        };
+        self.projects
+            .iter()
+            .filter(|(_, goal)| {
+                goal.env
+                    .as_deref()
+                    .is_none_or(|env| Some(env) == environment)
+            })
+            .filter_map(|(key, goal)| {
+                let name_match = named(key);
+                // A tracked folder alone cannot establish a workspace-root match.
+                let workspace_match = goal.vault.as_ref().filter(|folder| {
+                    Path::new(&root).starts_with(folder)
+                        || entry
+                            .workspace_vault_folder
+                            .as_ref()
+                            .is_some_and(|path| path.starts_with(folder))
+                });
+                let rank = if goal.t3.iter().any(|candidate| candidate == id) {
+                    (3, 0, name_match)
+                } else if let Some(folder) = workspace_match {
+                    (2, folder.components().count(), name_match)
+                } else if name_match {
+                    (1, 0, true)
+                } else {
+                    return None;
+                };
+                Some((key, goal, rank))
+            })
+            .fold(None, |best, (key, goal, rank)| match best {
+                Some((previous, _)) if previous > rank => best,
+                Some((previous, _)) if previous == rank => Some((rank, None)),
+                _ => Some((rank, Some((key, goal, rank)))),
+            })
+            .and_then(|(_, matched)| matched)
+    }
+}
+
+fn area_name(folder: &Path) -> Option<String> {
+    let source = std::fs::read_to_string(folder.join("@index.md")).ok()?;
+    let yaml = okilum_core::properties::frontmatter_block(&source)?;
+    let fields: serde_yaml::Mapping = serde_yaml::from_str(yaml).ok()?;
+    fields.get("area")?.as_str().map(str::to_owned)
+}
+
+pub fn is_folder_entry(id: &str) -> bool {
+    id.starts_with(FOLDER_PREFIX)
+}
+
+/// Classify scratch roots lexically, including remote paths. Lifecycle is
+/// available for a local workspace or a resolved local copy of a linked vault.
+pub fn archived_workspace(root: &str, local_workspace: Option<&Path>) -> bool {
+    root.split(['/', '\\'])
+        .any(|part| part == "qa-evidence" || part.starts_with("fixture-"))
+        || local_workspace.is_some_and(|path| {
+            [Some(path), path.canonicalize().ok().as_deref()]
+                .into_iter()
+                .flatten()
+                .flat_map(Path::ancestors)
+                .filter(|parent| parent.is_absolute())
+                .any(|parent| {
+                    Lifecycle::load(parent) == Lifecycle::Archive
+                        || vault_descriptor::read(parent).is_some_and(|value| {
+                            value["read_only"].as_bool() == Some(true)
+                                || value["lifecycle"]["state"].as_str() == Some("read_only")
+                        })
+                })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, root: &str) -> T3Entry {
+        T3Entry {
+            id: id.into(),
+            peer: None,
+            group: catalog::Group::Code,
+            vault_folder: None,
+            vault_root: None,
+            vault_name: None,
+            linked_vault_issue: None,
+            workspace_root: Some(root.into()),
+            workspace_vault_folder: None,
+            repository: None,
+            repository_name: None,
+            project: Project {
+                folder: PathBuf::new(),
+                name: id.into(),
+                kind: Kind::Code,
+                environment: None,
+                manager_project: None,
+                manager: Manager::NotStarted,
+                appearance: Default::default(),
+            },
+            activity: Default::default(),
+            threads: Vec::new(),
+            cadence: None,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn matches_id_then_most_specific_workspace_then_repository_or_root_name() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        for path in [
+            "state/dev/portfolio",
+            "state/dev/lab",
+            "state/dev/fruit/tools",
+            "state/homelab",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join(GOALS),
+            "
+projects:
+  grove: {vault: state, cadence: hot}
+  fruit: {vault: state/dev/fruit, cadence: daily}
+  tools: {vault: state/dev/fruit/tools, cadence: parked}
+  music: {t3: [studio], cadence: hot, title: Music Studio}
+  linked: {t3: [shared], env: remote, cadence: hot}
+  repo: {cadence: parked}
+  root-name: {cadence: daily}
+  homelab: {vault: state/homelab, cadence: daily}
+  lab: {cadence: hot}
+  escape: {vault: ../outside}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("state/homelab/@index.md"),
+            "---\narea: HomeLab\n---\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let workspace = root.join("state/dev/fruit/tools/subproject");
+        let studio = entry("studio", workspace.to_str().unwrap());
+        let mut folder = entry("in-folder", workspace.to_str().unwrap());
+        folder.activity.last_activity_at = Some("2026-12-04T10:00:00Z".parse().unwrap());
+        let duplicate = entry("older-in-folder", workspace.to_str().unwrap());
+        let mut repo = entry("checkout", "/work/feature-branch");
+        repo.repository = Some("Repository label".into());
+        repo.repository_name = Some("repo".into());
+        let local = entry("shared", "/workspace/other");
+        let mut remote = entry("linked/6/remote/shared", "/remote/elsewhere");
+        remote.project.appearance.executor_project = Some("shared".into());
+        remote.peer = Some(crate::ServerIdentity {
+            environment_id: "remote".into(),
+            label: "Remote".into(),
+        });
+        let mut linked_folder = entry("resolved-copy", "/remote/vaults/grove/state/dev/fruit");
+        linked_folder.peer.clone_from(&remote.peer);
+        linked_folder.workspace_vault_folder = Some(root.join("state/dev/fruit"));
+        let mut tracked = entry("tracked-only", "/work/unrelated");
+        tracked.vault_folder = Some(root.join("state/dev/fruit"));
+        let entries = portfolio.project(
+            root,
+            Some("local"),
+            vec![
+                studio,
+                folder,
+                duplicate,
+                repo,
+                local,
+                remote,
+                linked_folder,
+                tracked,
+                entry("another", r"C:\work\root-name"),
+            ],
+        );
+        let by_id = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(by_id("studio").project.name, "Music Studio");
+        assert_eq!(by_id("in-folder").cadence, Some(Cadence::Parked));
+        assert_eq!(by_id("older-in-folder").cadence, Some(Cadence::Weekly));
+        assert_eq!(by_id("portfolio-folder/homelab").project.name, "HomeLab");
+        assert_eq!(by_id("checkout").cadence, Some(Cadence::Parked));
+        assert_eq!(by_id("shared").cadence, Some(Cadence::Weekly));
+        assert_eq!(by_id("linked/6/remote/shared").cadence, Some(Cadence::Hot));
+        assert_eq!(by_id("resolved-copy").cadence, Some(Cadence::Daily));
+        assert_eq!(by_id("tracked-only").cadence, Some(Cadence::Weekly));
+        assert_eq!(by_id("another").cadence, Some(Cadence::Daily));
+        assert_eq!(
+            by_id("portfolio-folder/homelab").project.folder,
+            root.join("state/homelab")
+        );
+        assert_eq!(
+            by_id("portfolio-folder/lab").project.folder,
+            root.join("state/dev/lab")
+        );
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.id == "portfolio-folder/escape"));
+    }
+
+    #[test]
+    fn identifies_archive_and_scratch_without_matching_similar_folder_names() {
+        let vault = tempfile::tempdir().unwrap();
+        let directory = vault.path().join("nested/project");
+        std::fs::create_dir_all(&directory).unwrap();
+        let descriptor = vault_descriptor::path(vault.path());
+        std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        for content in [
+            r#"{"lifecycle":{"state":"archive"}}"#,
+            r#"{"lifecycle":{"state":"active","read_only":true}}"#,
+            r#"{"read_only":true}"#,
+            r#"{"lifecycle":{"state":"read_only"}}"#,
+        ] {
+            std::fs::write(&descriptor, content).unwrap();
+            assert!(archived_workspace("", Some(&directory)));
+        }
+        std::fs::write(&descriptor, r#"{"lifecycle":{"state":"active"}}"#).unwrap();
+        assert!(!archived_workspace("", Some(&directory)));
+        assert!(archived_workspace("/build/qa-evidence/screenshot", None));
+        assert!(archived_workspace(r"C:\build\fixture-mock\project", None));
+        assert!(!archived_workspace("/fixture/qa-evidence-tools", None));
+    }
+}
