@@ -97,9 +97,17 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "okilum-draft-{name}-{}-{nanos}",
-                std::process::id()
+            // macOS's per-user TMPDIR is long enough to push the socket
+            // past the 104-byte sun_path limit.
+            let base = if cfg!(target_os = "macos") {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let root = base.join(format!(
+                "okd-{name}-{}-{}",
+                std::process::id(),
+                nanos % 1_000_000_000
             ));
             fs::create_dir_all(&root).unwrap();
             Self(root)
