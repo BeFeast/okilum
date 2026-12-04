@@ -1116,6 +1116,15 @@ def run_app(args, scenario, output, result):
             result['host_ffmpeg_hidden'] = shutil.which('ffmpeg', path=str(app_path)) is None
             require(result['host_ffmpeg_hidden'], 'Host FFmpeg is visible to the app')
         data = Path(rig.env['XDG_DATA_HOME'])
+        # Fixtures under XDG_CONFIG_HOME (`config_files`), with `{config}`
+        # expanded to that folder, and extra app environment (`env`).
+        config_home = Path(rig.env['XDG_CONFIG_HOME'])
+        config_home.mkdir(parents=True, exist_ok=True)
+        for spec in scenario.get('config_files', ()):
+            create_vault_text(config_home, {**spec, 'source': spec['source'].replace('{config}', str(config_home))})
+        for key, value in scenario.get('env', {}).items():
+            require(isinstance(value, str) and key.isidentifier(), f'Invalid env entry: {key}')
+            rig.env[key] = value
         proc = None
         t3 = None
         t3_opened_url = None
@@ -1507,7 +1516,8 @@ def run_app(args, scenario, output, result):
                             check_layout(words(shot, step.get('region', scenario['region'])),
                                          step['layout'], check)
                         for key, directory in [('vault_files', vault), ('state_files', state),
-                                               ('outside_files', outside_dir)]:
+                                               ('outside_files', outside_dir),
+                                               ('config_files', config_home)]:
                             if key in step:
                                 check[key] = {}
                                 for pattern, count in step[key].items():
@@ -1531,6 +1541,11 @@ def run_app(args, scenario, output, result):
                             expected = {path: source.replace('{binary}', str(binary))
                                         for path, source in step['data_text'].items()}
                             check['data_text'] = check_file_text(data, expected)
+                        if 'config_text' in step:
+                            expected = {path: source.replace('{binary}', str(binary))
+                                        .replace('{config}', str(config_home))
+                                        for path, source in step['config_text'].items()}
+                            check['config_text'] = check_file_text(config_home, expected)
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
