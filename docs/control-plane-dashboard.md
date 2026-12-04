@@ -1,0 +1,185 @@
+# Control plane on the Пульт: per-topic conversation with agents (design, phase 1)
+
+Status: design for review, 2026-12-04. No product code changes yet.
+
+## Problem
+
+Every project manager and supervisor reports into one T3 chat, the Assistant
+thread. On 2026-12-04 it held 4,735 items from about 15 projects. A question
+gets buried under later reports. A decision is asked again because nobody finds
+the earlier answer: on 2026-12-04 an `OLEG-OK` was requested again for PR #3500
+only because its head moved after a no-conflict merge. A correction ("the 14
+closed issues were not checked on real songs") lands far from the report it
+corrects.
+
+## Where it lives: the existing Пульт, no new entity
+
+The Projects dashboard («Пульт», #3393 / #3428, variant A approved 01.12;
+`docs/projects-picker.md`) already opens when a T3 project is selected. It shows
+the stage goal, builds, four cards (Waiting for you, Running now, Done today,
+Notes) and the Manager on the right with a composer. The T3 project whose
+workspace root is the vault root (Grove; Brain in the old vault, the «Brain»
+group in the picker) gets the same Пульт. That Пульт becomes the control plane:
+
+- **Grove Пульт** (vault root): the cards cover all projects. The Manager pane
+  on the right is the Assistant thread.
+- **Project Пульт**: the same cards for that project only, with its own
+  manager on the right.
+- **Topic column**: clicking a card row opens the topic in the dashboard's
+  existing centered reading column (where a thread opens today), with the
+  topic's item history and inline answers.
+
+Alternative considered: a `type: view` note in `@views/`. Views are read-only,
+with a closed action list (`check`, `set`, `open: thread`). They have no T3
+answer path, no live T3 overlay and no composer, so all of that would have to
+be added to the view engine. The Пульт already has the T3 connection, the
+pending-question replies with a retained send journal (`dashboard/replies.rs`),
+the Manager composer and a vault worker that reads `ops/oleg-questions.md` and
+`@views/out/now.json`. Extending the Пульт is the smaller change.
+
+## Model
+
+- **Project.** The key in `state/dev/portfolio/goals.yaml`, equal to the
+  `ops/project.toml` slug. If neither exists, the T3 project title slug.
+- **Topic.** One line of work inside a project. The topic holds the history.
+  The overseer assigns `topic.id`; the first rule that matches wins:
+  1. a `[topic:<id> item:<id> op:<operation_id>]` tag in Oleg's message;
+  2. `TOPIC: <slug>` in the agent's final message;
+  3. exactly one issue or PR in the turn → `<project>/issue-<n>`;
+  4. otherwise the top-level thread → `<project>/t-<title slug>`.
+- **Item.** One thing addressed to Oleg, short Russian text.
+  - `kind`: `result` (done, with what was verified), `question` (needs his
+    answer), `decision` (a recorded answer or rule), `incident` (something broke
+    or stalled).
+  - `status`: `open`, `answered`, `resolved`, `superseded`, `withdrawn`.
+  - `blocking: true`: work waits on Oleg. Only these page Telegram (ok-gobot
+    pager), and only these count as urgent. Every open blocking item also goes
+    to the Assistant thread, at most one batch per 20 minutes.
+  - `links`: the «Где посмотреть» list. Each link says whether the agent opened
+    it (`verified`).
+  - `answer`: stored inline: text, time, channel, operation id. The overseer
+    also writes it into the project's decisions log.
+  - `dedupe_key` = `<project>/<normalized title slug>`. A matching item within
+    30 days updates the existing item instead of opening a new one. The Пульт
+    shows the earlier answer above a repeated question.
+  - `supersedes`: a correction links to the item it corrects. The old item stays
+    in the topic, struck through, with the correction under it.
+
+## Source: files for history, T3 for live state and answers
+
+| Need | Vault file contract | T3 connector only |
+|---|---|---|
+| Offline (M4 away from the LAN) | full history, already synced | nothing without the server |
+| Okilum Sync to M4 | same path as every note | needs the LAN-only T3 origin |
+| Rebuildable | fold of append-only logs | scan of 4,700+ item threads |
+| Latency | turn end → write → Sync, ~10–60 s | ~1 s |
+| 200 projects | one small rollup + lazy logs | hundreds of thread reads per refresh |
+
+The overseer is the only writer of `<project folder>/ops/inbox/YYYY-MM.jsonl`,
+one line per full item revision, where the last `rev` for an `id` wins. It
+rebuilds `@views/out/control-plane.json` (counts per project and topic) after
+every append. The overseer currently names these `ops/inbox/` and
+`@views/out/inbox.json`. Proposed rename: `ops/items/` and
+`@views/out/control-plane.json`, so they do not clash with Okilum's Inbox. Okilum never writes these
+files. Its topic index is derived and deletable.
+
+T3 stays the live layer. The Пульт already reads pending questions and waiting
+threads from T3, so a new question shows before Sync delivers its log line.
+Answers always leave through T3.
+
+## Answering and asking per topic
+
+1. **Answer an item.** Oleg picks an option or types in the item. The Пульт
+   records the send in its retained journal with an `operation_id` before
+   dispatch (durable intent outside the index, `docs/ai-brain-contracts.md`):
+   - `reply.kind: t3_pending_request`: respond to `request_id`/`question_ids`,
+     as Waiting for you does today;
+   - `reply.kind: t3_thread`: `t3_thread_send` to `reply.thread_id` (usually the
+     project manager), prefixed `[topic:<topic.id> item:<id> op:<operation_id>]`,
+     with the question title and the answer.
+   Offline, the intent waits and is sent on reconnect. It is never resent after
+   an acknowledgement. The overseer appends `status: answered` with
+   `answer.operation_id`; every Пульт on every machine shows it after Sync.
+2. **Ask in a topic.** «Спросить в теме» fills the right-hand Manager composer
+   (the Assistant on Grove, the project manager elsewhere) with the same tag
+   and the topic's last five open items. The overseer files the reply into that
+   topic by the tag, without classifying it again.
+3. **Assistant thread** stays as the fallback and carries the blocking batches.
+
+## Scale to 200 projects (Grove Пульт)
+
+- **Waiting for you**: blocking items first, then questions, grouped
+  project → topic, oldest first. Header counts: urgent / to answer.
+- **Running now**: per project, running lanes and the last progress time.
+  Stalls are shown as incidents.
+- **Done today**: results grouped by project. Corrections replace the item
+  they correct.
+- **Projects** (replaces Notes on Grove): one row per project with urgent, to
+  answer and new results. Sorted by oldest blocking item. Projects with all
+  counts at zero collapse into one row («N проектов без новостей»).
+- **Hidden by default**: resolved and superseded items, read results older than
+  48 h, topics idle for 14 days.
+- **Filters**: kind, blocking only, area, project, text. «Пройти вопросы» walks
+  every open question one card at a time, like the T3 question tool.
+- **Budget**: the Grove Пульт reads only the rollup (target ≤ 300 KB for 200
+  projects). A project's logs load when its topic or Пульт opens. Render does
+  no file IO.
+
+## Schema `control-plane-items/v1` (one log line)
+
+```yaml
+schema: control-plane-items/v1
+id: 01JEX4Q8T7MZ1W5C0QF4H2N9RA     # ULID, stable across revisions
+rev: 2
+at: 2026-12-04T11:16:41Z
+project: toroid
+topic: {id: toroid/t-acceptance-real-songs, title: "Приёмка на песнях Олега"}
+kind: question                      # result | question | decision | incident
+status: open                        # open | answered | resolved | superseded | withdrawn
+blocking: false
+title: "Послушать SD3 с реальным drum MIDI из backtrack"
+body_md: "17 ms измерено на одиночных ударах snare…"
+options: [{key: a, label: "Проверю сегодня", recommended: true}, {key: b, label: "Позже"}]
+links: [{label: "daily Toroid 04.12", url: "https://…", verified: true}]
+dedupe_key: toroid/sd3-live-drum-midi
+supersedes: null
+source: {env: "<t3 env>", thread_id: "<thread>", item_id: null}
+reply: {kind: t3_thread, env: "<t3 env>", thread_id: "<manager thread>"}
+# or {kind: t3_pending_request, env, thread_id, request_id, question_ids}
+answer: null    # {text, at, via: okilum|assistant|telegram, operation_id}
+```
+
+Rollup: `{version, generated_at, projects: [{project, area, urgent, answer,
+new_results, running, oldest_blocking_at, topics: [{id, title, open, last_at}]}]}`.
+
+## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
+
+1. **Contract reader.** `okilum-core` folds the logs and the rollup, reports
+   bad lines per line, and `okilum-cored` prints the fold for checks.
+2. **Topic column.** Card rows group by topic and open the topic history in
+   the Пульт's reading column, with corrections and «Где посмотреть».
+3. **Inline answer.** Options and text in the topic column through the
+   existing retained journal; `t3_thread` replies with the tag; `answered`
+   state after the overseer's revision.
+4. **Ask in a topic.** The composer on the right takes the tag and the topic
+   context; the reply appears in the topic.
+5. **Grove Пульт at scale.** The Projects card, counts, filters, hidden-by-default
+   rules and «Пройти вопросы»; read state stays local to each machine.
+6. **Cutover.** The overseer writes for all projects; the Assistant thread keeps
+   only the blocking batches with topic links.
+
+## Acceptance (rule of 2026-12-04)
+
+Oleg runs one real working day through the Пульт on idunn and on the M4, with
+live projects and real agents. It passes when, for that day:
+
+- every Oleg-facing item the overseer produced appears in its topic on both
+  machines within 2 minutes of the agent's turn (on the LAN);
+- every answer he gives in Okilum reaches its agent: the item turns `answered`
+  and the agent's next turn refers to it; none is lost or sent twice;
+- he does not scroll the Assistant thread to find a question, an answer or a
+  result;
+- at the end of the day he says it works for him.
+
+Unit tests, synthetic fixtures and a generated 200-project rollup are
+development checks, not acceptance.
