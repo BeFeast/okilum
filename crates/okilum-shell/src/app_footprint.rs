@@ -1576,6 +1576,21 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     for warning in &shortcut.warnings {
         diagnostic_error!("{warning}");
     }
+    // The Hyprland New draft binding lives in the user's compositor config.
+    match crate::draft_shortcut::remove_hyprland_binding() {
+        Ok(changed) => {
+            for path in changed {
+                diagnostic_println!(
+                    "Removed the Okilum New draft shortcut from {}",
+                    path.display()
+                );
+            }
+        }
+        Err(error) => report.failed.push((
+            PathBuf::from("Hyprland New draft shortcut"),
+            format!("{error:#}"),
+        )),
+    }
     for path in &report.removed {
         diagnostic_println!("Removed {}", path.display());
     }

@@ -10,10 +10,13 @@ pub enum Kind {
     Portal,
     Gnome,
     Kde,
+    Hyprland,
 }
 
 /// The binding uninstall removes from `state`. A portal binding has nothing
-/// to remove: the portal keeps its own record and offers no unbind. Only
+/// to remove: the portal keeps its own record and offers no unbind. The
+/// Hyprland binding lives in the user's compositor config, which uninstall
+/// cleans up separately whatever the record says. Only
 /// `backend` is read, so another damaged field does not hide a binding.
 pub fn persistent_binding(state: &Path) -> Option<PersistentBinding> {
     #[derive(Deserialize)]
@@ -28,7 +31,7 @@ pub fn persistent_binding(state: &Path) -> Option<PersistentBinding> {
     let recorded = match read {
         Ok(Some(Kind::Gnome)) => self::Recorded::Gnome,
         Ok(Some(Kind::Kde)) => self::Recorded::Kde,
-        Ok(Some(Kind::Portal) | None) => return None,
+        Ok(Some(Kind::Portal | Kind::Hyprland) | None) => return None,
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()

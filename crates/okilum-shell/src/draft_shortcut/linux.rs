@@ -38,6 +38,7 @@ pub(super) enum Backend {
     Portal(GlobalShortcuts),
     Gnome,
     Kde,
+    Hyprland,
 }
 
 impl Backend {
@@ -45,7 +46,13 @@ impl Backend {
         match saved {
             Some(Kind::Gnome) => return Ok(Self::Gnome),
             Some(Kind::Kde) => return Ok(Self::Kde),
+            Some(Kind::Hyprland) => return Ok(Self::Hyprland),
             _ => (),
+        }
+        // Hyprland's portal reports success but fires only while Okilum runs,
+        // and only after the user binds it by hand in the Hyprland config.
+        if hyprland::detected() {
+            return Ok(Self::Hyprland);
         }
         match GlobalShortcuts::new().await {
             Ok(portal) => match portal
@@ -90,6 +97,7 @@ impl Backend {
             Self::Portal(_) => Kind::Portal,
             Self::Gnome => Kind::Gnome,
             Self::Kde => Kind::Kde,
+            Self::Hyprland => Kind::Hyprland,
         }
     }
 
@@ -98,6 +106,7 @@ impl Backend {
             Self::Portal(portal) => Portal::bind(portal, key).await.map(Arc::new).map(Some),
             Self::Gnome => gnome::set(Some(key)).map(|()| None),
             Self::Kde => kde::set(Some(key)).await.map(|()| None),
+            Self::Hyprland => hyprland::set(Some(key)).map(|()| None),
         }
     }
 }
@@ -112,6 +121,7 @@ pub(super) async fn disable(kind: Option<Kind>, portal: Option<&Portal>) -> anyh
         }
         Some(Kind::Gnome) => gnome::set(None),
         Some(Kind::Kde) => kde::set(None).await,
+        Some(Kind::Hyprland) => hyprland::set(None),
         None => Ok(()),
     }
 }
