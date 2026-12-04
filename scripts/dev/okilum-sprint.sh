@@ -504,7 +504,6 @@ TERM_GRACE=${OKILUM_SPRINT_TERM_GRACE:-30}
 SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
-CLOSED_BY_SPRINT=0
 APP_ACTIVITY=unknown
 APP_IDLE=0
 # "pid start-time" of this user's processes running exactly
@@ -587,7 +586,6 @@ stop_installed_app() {
         sleep 5
     done
     printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
-    CLOSED_BY_SPRINT=1
     # The path form targets this bundle, not a QA copy with the same bundle ID.
     if ! reply=$(osascript -e "if application \"$app\" is running then" \
             -e 'with timeout of 10 seconds' -e "tell application \"$app\" to quit" \
@@ -611,20 +609,14 @@ stop_installed_app() {
     return "$SPRINT_DEFERRED"
 }
 # Closes Okilum for the replacement. Recheck foreground app/activity right
-# before replacing the bundle. If blocked, reopen it only if Sprint closed it.
-# (Closed by the user before any Quit was sent: nothing to reopen.)
+# before replacing the bundle. Leave the old bundle alone if deferred: its
+# executable may predate background launch support.
 close_for_replacement() {
     local status=0
-    CLOSED_BY_SPRINT=0
     stop_installed_app || status=$?
     ((status == 0)) || return "$status"
     if ! app_is_idle; then
         defer_for_user "$APP_IDLE" replacement || true
-        if ((CLOSED_BY_SPRINT)); then
-            echo 'Blocked right before the replacement; reopening the installed Okilum unchanged.'
-            # Background, hidden, no activation: never take focus from Oleg (#3585).
-            [[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app" || true
-        fi
         return "$SPRINT_DEFERRED"
     fi
 }
@@ -937,12 +929,26 @@ fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
-# Start the new build in the background and hidden (-g -j --env OKILUM_BACKGROUND_LAUNCH=1):
-# the user keeps focus on whatever app they are using, and Okilum skips startup
-# activation and window reveal until explicitly opened. One start is still needed
-# even when Okilum was not running, because the app moves Sync from the old
-# location on start (#3585).
-[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"
+# Start the supported build directly so LaunchServices cannot redirect this
+# launch into a reopen event. If a manual launch wins the race, the Reader's
+# single-instance lock forwards an empty background request without activating.
+# Start even when Okilum was closed so it can move Sync from the old location.
+python3 - "$app/Contents/MacOS/okilum" <<'PY'
+import os
+import subprocess
+import sys
+
+binary = sys.argv[1]
+info = subprocess.run([binary, '--build-info'], capture_output=True, text=True, timeout=10)
+if info.returncode == 0 and 'macos-background-launch: yes' in info.stdout.splitlines():
+    env = dict(os.environ, OKILUM_BACKGROUND_LAUNCH='1')
+    for override in ('OKILUM_VAULT', 'OKILUM_INDEX_DIR', 'OKILUM_STATE_DIR'):
+        env.pop(override, None)
+    subprocess.Popen([binary], env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+else:
+    print('Installed build does not advertise background launch; open Okilum manually.')
+PY
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
 # Report what launchd runs; a missing helper is a warning, not a failure.

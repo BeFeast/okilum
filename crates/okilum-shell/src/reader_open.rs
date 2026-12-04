@@ -5776,6 +5776,54 @@ mod entry_tests {
         });
     }
 
+    #[gpui::test]
+    fn forwarded_file_link_activates_background_app_for_consent(cx: &mut TestAppContext) {
+        use okilum_core::deep_link::{build_file_copy, Position};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = fixture.path().canonicalize().unwrap();
+        let file = outside.join("External note.md");
+        std::fs::write(&file, "# External note\n").unwrap();
+        let link = build_file_copy(&file, &Position::default()).unwrap();
+        let state = outside.join("state");
+        let (tx, rx) = async_channel::unbounded();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            install(cx);
+            crate::reader_ui_state::install(&state, cx);
+            crate::window_state::install(state, cx);
+            crate::window_state::set_background_launch(true, cx);
+            crate::reader_instance::receive(rx, cx);
+            assert!(cx.windows().is_empty());
+            assert_eq!(crate::window_state::app_activation_count(cx), 0);
+        });
+
+        tx.try_send(
+            serde_json::from_value(serde_json::json!({
+                "nonce": "test", "link": link, "use_html": false,
+                "copy_source": false, "jump": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let (prompt, _) = cx.global::<LinkPrompts>().0.get(&outside).unwrap();
+            assert_eq!(cx.windows(), vec![*prompt], "consent is the first window");
+            assert!(
+                readers(cx).is_empty(),
+                "the file stays closed until consent"
+            );
+            assert!(!crate::window_state::is_background_launch(cx));
+            assert_eq!(
+                crate::window_state::app_activation_count(cx),
+                1,
+                "activate the app for the consent prompt"
+            );
+        });
+    }
+
     /// #1414, #1439: in a single-file view, «Copy Okilum link» and «Copy
     /// link to heading» copy links that reopen this file on its own and land
     /// on the heading; its folder never becomes a vault and nothing is

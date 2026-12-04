@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -715,11 +716,11 @@ class SprintQuitTests(unittest.TestCase):
 
     def test_self_exit_after_quit_still_rechecks_idle_before_replacement(self):
         # -128, then Okilum exits by itself 20 s later; the user is back at the replacement.
-        result, calls, sleeps, _, _ = self.run_call(
+        result, calls, sleeps, processes, _ = self.run_call(
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='120 0')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertIn('right before the replacement; reopening the installed Okilum unchanged', result.stdout)
-        self.assertEqual(calls, ['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit'])
+        self.assertEqual(processes, '')
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -774,19 +775,19 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, self.APP)
 
-    def test_return_to_active_okilum_before_replacement_reopens_old_bundle(self):
+    def test_return_to_active_okilum_before_replacement_leaves_old_bundle_closed(self):
         result, calls, _, _, _ = self.run_call(
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
             idle='0', foreground='t3 t3 okilum okilum')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit'])
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
                  dict(foreground='t3 t3 unknown', expected=['quit']),
                  dict(foreground='t3 t3 unknown', call='close_for_replacement',
                       quit='cancel-then-exit', exit_after=2,
-                      expected=['quit', 'open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 /Applications/Okilum.app'])]
+                      expected=['quit'])]
         for case in cases:
             expected = case.pop('expected')
             with self.subTest(case=case):
@@ -892,39 +893,73 @@ class SprintQuitTests(unittest.TestCase):
         self.assertLess(snapshot, script.index('mv "$app" "$backup"'))
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         self.assertLess(script.index('ditto "$bundle_stage" "$app"'), restart)
-        self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage launch'))
-        self.assertLess(
-            restart,
-            script.index('[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"\nrestore_on_failure=0'),
-        )
+        self.assertLess(restart, script.index('set_stage launch'))
+        self.assertLess(script.index('set_stage launch'), script.rindex('restore_on_failure=0'))
 
-    def test_sprint_never_activates_the_app(self):
-        # #3585: every launch from the Sprint is background, hidden, and passes
-        # OKILUM_BACKGROUND_LAUNCH=1 (skipping open when the bundle already runs),
-        # and no path executes the GUI binary without --build-info.
+    def test_post_install_launch_executes_detached_without_sending_reopen(self):
         script = SCRIPT.read_text()
-        def invokes_open_app(line):
-            unquoted = re.sub(r"'[^']*'", "''", line)
-            return bool(re.search(r'(?:^|\|\||&&|;)\s*open\b.*\$app', unquoted))
+        launch = script.split('\nset_stage launch\n', 1)[1].split('\nrestore_on_failure=0', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            app = state / 'Okilum Sprint.app'
+            binary = app / 'Contents/MacOS/okilum'
+            binary.parent.mkdir(parents=True)
+            binary.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
 
-        opens = [line.strip() for line in script.splitlines()
-                 if not line.lstrip().startswith('#') and invokes_open_app(line)]
-        self.assertEqual(len(opens), 2, opens)
-        for line in opens:
-            self.assertIn('[[ -n $(bundle_processes okilum) ]] || open -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app"', line)
-        direct = [line.strip() for line in script.splitlines()
-                  if not line.lstrip().startswith('#') and 'Contents/MacOS/okilum' in line]
-        for line in direct:
-            self.assertNotIn("run([str(app / 'Contents/MacOS/okilum')]", line)
-        self.assertTrue(
-            any("'--build-info'" in line and 'Contents/MacOS/okilum' in line for line in direct),
-            direct,
-        )
+if sys.argv[1:] == ['--build-info']:
+    if os.environ.get('SUPPORTS_BACKGROUND') == 'yes':
+        print('macos-background-launch: yes')
+    sys.exit(0)
 
-    def test_reopen_skips_open_when_user_already_reopened_the_bundle(self):
+probe = Path(os.environ['PROBE'])
+pending = probe.with_suffix('.pending')
+pending.write_text(
+    f"{os.getenv('OKILUM_BACKGROUND_LAUNCH')} {os.getpid() == os.getsid(0)} "
+    f"{os.getenv('OKILUM_VAULT')} {os.getenv('OKILUM_INDEX_DIR')} {os.getenv('OKILUM_STATE_DIR')}"
+)
+pending.rename(probe)
+""")
+            binary.chmod(0o700)
+            # Simulate a manual launch that became visible to LaunchServices
+            # after the process snapshot returned empty.
+            command = r'''set -euo pipefail
+app=$1
+bundle_processes() { return 0; }
+open() { echo 'LaunchServices sent reopen to the existing instance'; }
+''' + launch
+            probe = state / 'started'
+            argv = ['bash', '-c', command, 'sprint-launch', str(app)]
+            env = dict(os.environ, PROBE=str(probe), SUPPORTS_BACKGROUND='yes',
+                       OKILUM_VAULT='some-vault', OKILUM_INDEX_DIR='some-index',
+                       OKILUM_STATE_DIR='/some-state')
+            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('sent reopen', result.stdout)
+            deadline = time.monotonic() + 5
+            while not probe.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(probe.exists(), 'the new bundle executable started')
+            self.assertEqual(probe.read_text(), '1 True None None None')
+
+            probe.unlink()
+            env['SUPPORTS_BACKGROUND'] = 'no'
+            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('open Okilum manually', result.stdout)
+            self.assertFalse(probe.exists(), 'an unsupported build must never be started')
+
+            # An immediate exec failure must still fail the launch stage.
+            binary.unlink()
+            result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_deferred_replacement_leaves_user_reopened_bundle_alone(self):
         # If the user manually reopened Okilum right as close_for_replacement
         # re-checked activity, do not send a LaunchServices reopen event.
-        result, calls, _, _, _ = self.run_call(
+        result, calls, _, processes, _ = self.run_call(
             self.APP,
             call='close_for_replacement',
             quit='cancel-then-exit',
@@ -935,6 +970,7 @@ class SprintQuitTests(unittest.TestCase):
         )
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertEqual(calls, ['quit'])
+        self.assertIn('601 UID', processes)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

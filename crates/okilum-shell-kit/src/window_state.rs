@@ -452,7 +452,7 @@ pub fn reveal_background(handle: gpui::AnyWindowHandle, cx: &mut App) {
 }
 
 /// Exit background launch mode on an explicit user open, reopen, or activation,
-/// ordering in any windows that were held hidden during the background start.
+/// activating the app and ordering in any windows held hidden at startup.
 /// Returns `true` when transitioning out of background launch mode.
 pub fn leave_background_launch(cx: &mut App) -> bool {
     if !is_background_launch(cx) {
@@ -463,6 +463,9 @@ pub fn leave_background_launch(cx: &mut App) -> bool {
         state.background_launch = false;
         std::mem::take(&mut state.background_windows)
     };
+    // An explicit request may open a consent or error window before any Reader
+    // exists. Ordering held windows alone cannot give that prompt app focus.
+    activate_app(cx);
     let open = cx.windows();
     let mut live = held.into_iter().filter(|handle| open.contains(handle));
     let Some(first) = live.next() else {

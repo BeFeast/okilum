@@ -73,7 +73,7 @@ impl Global for ReopenBase {}
 /// minimized window back, or runs startup again: the last vault, or the
 /// start screen. Linux and Windows end the app with its last window (#1110).
 pub(crate) fn reopen(cx: &mut App) {
-    super::window_state::leave_background_launch(cx);
+    let was_background = super::window_state::leave_background_launch(cx);
     let windows = cx.windows();
     if let Some(trace) = super::reader_diagnostics::trace(cx) {
         trace.event(
@@ -83,13 +83,17 @@ pub(crate) fn reopen(cx: &mut App) {
     }
     if let Some(window) = windows.first() {
         let _ = window.update(cx, |_, window, _| window.activate_window());
-        super::window_state::activate_app(cx);
+        if !was_background {
+            super::window_state::activate_app(cx);
+        }
         return;
     }
     let Some(base) = cx.try_global::<ReopenBase>().map(|base| base.0.clone()) else {
         return;
     };
-    super::window_state::activate_app(cx);
+    if !was_background {
+        super::window_state::activate_app(cx);
+    }
     cx.set_global(Startup::default());
     launch(base, cx);
 }

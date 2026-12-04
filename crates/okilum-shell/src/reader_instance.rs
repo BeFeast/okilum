@@ -288,7 +288,6 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
                         cx,
                     );
                 } else if let Some(link) = &request.link {
-                    window_state::leave_background_launch(cx);
                     reader_open::open_deep_link(link, cx);
                 } else if request.vault.is_some() || request.path.is_some() {
                     if !request.background {
@@ -315,8 +314,9 @@ pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) 
                         diagnostic_error!("Cannot open requested document: {error:#}");
                     }
                 } else if !request.background {
-                    window_state::leave_background_launch(cx);
-                    window_state::activate_app(cx);
+                    if !window_state::leave_background_launch(cx) {
+                        window_state::activate_app(cx);
+                    }
                     if let Some(window) =
                         cx.active_window().or_else(|| cx.windows().first().copied())
                     {
