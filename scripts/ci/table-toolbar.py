@@ -127,7 +127,7 @@ pub mod hooks;''')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name']=='okilum')
+    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name'] == 'okilum_shell')
     result = run('positive', [binary, 'table2812_', '--nocapture', '--test-threads=1'])
     assert result.returncode == 0 and re.search(r'test result: ok\. (1[7-9]|[2-9]\d) passed; 0 failed', result.stdout)
     for control, suffix in CONTROLS:

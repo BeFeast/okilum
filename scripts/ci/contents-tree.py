@@ -171,7 +171,7 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
     binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum')
+                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
     for prefix in TESTS:
         result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
         assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix

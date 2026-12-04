@@ -201,7 +201,7 @@ reader.editing.as_ref().map(|e| if crate::file2811_control("source-header") {for
         assert build.returncode == 0, 'compiled controls must compile before any negative can count'
         artifacts = [json.loads(s) for s in build.stdout.splitlines() if s.startswith('{')]
         binary = next(x['executable'] for x in artifacts if x.get('reason') == 'compiler-artifact'
-                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum')
+                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
         kit_build = run('compile-kit-controls', KIT + ['--no-run', '--message-format=json-render-diagnostics'])
         assert kit_build.returncode == 0, 'compiled kit controls must compile before any negative can count'
         kit_binary = next(x['executable'] for x in (json.loads(s) for s in kit_build.stdout.splitlines() if s.startswith('{'))
