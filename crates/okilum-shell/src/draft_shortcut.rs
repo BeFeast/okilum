@@ -11,6 +11,8 @@ use std::io::Write as _;
 #[cfg(target_os = "linux")]
 mod gnome;
 #[cfg(target_os = "linux")]
+mod hyprland;
+#[cfg(target_os = "linux")]
 mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -18,6 +20,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) use hyprland::remove_for_uninstall as remove_hyprland_binding;
 #[cfg(target_os = "linux")]
 pub(crate) use wayland::activate_wayland;
 
@@ -127,6 +131,7 @@ enum Kind {
     Portal,
     Gnome,
     Kde,
+    Hyprland,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -352,6 +357,7 @@ async fn apply_linux(
             match previous.backend {
                 Some(Kind::Gnome) => return gnome::refresh().map(|()| None),
                 Some(Kind::Kde) => return kde::refresh().map(|()| None),
+                Some(Kind::Hyprland) => return hyprland::refresh().map(|()| None),
                 _ => {}
             }
         }
@@ -446,7 +452,9 @@ impl Render for Panel {
             Some(Kind::Portal) => {
                 "The desktop portal handles this shortcut while Okilum is running."
             }
-            Some(Kind::Gnome | Kind::Kde) => "This desktop shortcut can also start Okilum.",
+            Some(Kind::Gnome | Kind::Kde | Kind::Hyprland) => {
+                "This desktop shortcut can also start Okilum."
+            }
             None => "Opens a Markdown draft. Startup support depends on your desktop.",
         };
         #[cfg(target_os = "linux")]
