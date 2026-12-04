@@ -811,14 +811,26 @@ def start_fake_kibana(server, spec, vault, state, log):
     the process, the endpoint and an `okilum://logs` link for that source.
     """
     import uuid
-    require(set(spec) <= {'scenario', 'source'}, f'Unknown kibana keys: {spec}')
+    require(set(spec) <= {'scenario', 'source', 'outage_after', 'outage_for'},
+            f'Unknown kibana keys: {spec}')
+    mode = spec.get('scenario', 'sync')
+    outage_keys = {'outage_after', 'outage_for'}
+    require(set(spec) & outage_keys == (outage_keys if mode == 'live' else set()),
+            'kibana live requires outage_after and outage_for; other modes omit both')
+    outage_args = []
+    if mode == 'live':
+        for key in ('outage_after', 'outage_for'):
+            seconds = spec[key]
+            require(type(seconds) is int and 0 < seconds < 2**32,
+                    f'kibana {key} must be positive integer seconds')
+            outage_args.extend(('--' + key.replace('_', '-'), str(seconds)))
     source_spec = spec.get('source', {})
     require(set(source_spec) <= {'name', 'pattern', 'time_field', 'columns', 'from', 'to', 'sort'},
             f'Unknown kibana source keys: {source_spec}')
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
-    proc = subprocess.Popen([server, f'127.0.0.1:{port}', spec.get('scenario', 'sync')],
+    proc = subprocess.Popen([server, f'127.0.0.1:{port}', mode, *outage_args],
                             stdout=log, stderr=log)
     deadline = time.monotonic() + 15
     while True:

@@ -59,6 +59,7 @@ pub struct State {
 pub struct FakeKibana {
     pub endpoint: String,
     pub state: Arc<Mutex<State>>,
+    disconnect: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -73,11 +74,16 @@ impl FakeKibana {
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let disconnect = Arc::new(AtomicBool::new(false));
+        let offline = disconnect.clone();
         let (shared, done) = (state.clone(), stop.clone());
         let thread = thread::spawn(move || {
             let mut children = Vec::new();
             while !done.load(Ordering::Acquire) {
                 match listener.accept() {
+                    // Keep the port reserved across the outage, but close new
+                    // sockets before they can exchange any HTTP data.
+                    Ok(_) if offline.load(Ordering::Acquire) => {}
                     Ok((stream, _)) => {
                         let state = shared.clone();
                         children.push(thread::spawn(move || {
@@ -105,12 +111,16 @@ impl FakeKibana {
         Ok(Self {
             endpoint,
             state,
+            disconnect,
             stop,
             thread: Some(thread),
         })
     }
     pub fn add(&self, record: Value) {
         self.state.lock().unwrap().records.push(record);
+    }
+    pub fn set_disconnected(&self, disconnected: bool) {
+        self.disconnect.store(disconnected, Ordering::Release);
     }
 }
 impl Drop for FakeKibana {

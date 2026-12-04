@@ -1,0 +1,76 @@
+# State: a saved synthetic Kibana source opens with a fixed historical range.
+# Action: load history with a session-only key, explicitly follow the fixed
+#   range, wait through a connection outage, then Stop.
+# Visible: an older event appears in a later traversal, stays visible during
+#   Reconnecting, and is joined by an event indexed during the outage (#3541).
+note: |
+  # Kibana Live Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+kibana:
+  scenario: live
+  # The first history search starts the clock. The late event is indexed
+  # halfway to the outage and the second event halfway through it.
+  outage_after: 34
+  outage_for: 20
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: link-opens-kibana-window
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: key-typed
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    click_region: [0, 0, 1366, 768]
+    region: [0, 211, 355, 450]
+    text_order: [History loaded, Already indexed]
+    text_absent: Late arrival
+    wait: 3
+  - id: start-asks-for-consent
+    click_word: Start
+    click_region: [360, 180, 200, 36]
+    text: Following starts only after you choose
+  - id: initial-traversal
+    click_word: fixed
+    click_region: [850, 190, 516, 180]
+    region: [0, 211, 355, 450]
+    text_order: [Window traversal complete, Already indexed]
+    text_absent: Late arrival
+    wait: 2
+  - id: late-event-reconciled
+    region: [0, 211, 355, 450]
+    text_order: [Window traversal complete, Already indexed, Late arrival]
+    text_absent: Outage arrival
+    wait: 10
+  - id: disconnected-rows-retained
+    region: [0, 211, 355, 450]
+    text_order: [Reconnecting, Already indexed, Late arrival]
+    text_absent: Outage arrival
+    wait: 16
+  - id: reconnected-event-reconciled
+    region: [0, 211, 355, 450]
+    text_order: [Window traversal complete, Already indexed, Outage arrival, Late arrival]
+    wait: 30
+  - id: stopped-rows-retained
+    click: [526, 198]
+    region: [0, 211, 355, 450]
+    text_order: [Stopped, loaded rows retained, Outage arrival]
+    wait: 3
