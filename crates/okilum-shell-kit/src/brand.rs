@@ -685,8 +685,7 @@ fn parse_decorations(json: Option<&serde_json::Value>) -> gpui_base::text::TextD
             border: color(v, "border"),
             top_bar: v.get("topBar").and_then(|b| bar(b, 0.6, 2.)),
             bottom_bar: v.get("bottomBar").and_then(|b| bar(b, 0.25, 2.)),
-            // #3483: optional short mark beside the first line of the first
-            // paragraph, e.g. Obsidianite's `!!` in accent.
+            // Legacy theme JSON uses "text": "!!" for the fixed ornament.
             lead_mark: v.get("leadMark").and_then(|m| {
                 BlockquoteLeadMark::new(m.get("text")?.as_str()?, color(m, "color")?)
             }),
@@ -1325,6 +1324,25 @@ mod tests {
     use core::prelude::v1::test;
     use gpui_component::IconNamed;
     use gpui_component::ThemeMode;
+
+    #[test]
+    fn quote_lead_mark_accepts_legacy_exclamation_pair() {
+        for (text, paints_ornament) in [("!!", true), (" !! ", true), ("«", false), ("", false)] {
+            let decorations = serde_json::json!({
+                "blockquote": {
+                    "border": "#123456",
+                    "leadMark": { "text": text, "color": "#0fb6d6" },
+                },
+            });
+            let quote = parse_decorations(Some(&decorations)).blockquote.unwrap();
+            assert_eq!(quote.border, Some(parse_color("#123456")));
+            assert_eq!(
+                quote.lead_mark.map(|mark| mark.color),
+                paints_ornament.then(|| parse_color("#0fb6d6")),
+                "{text:?}",
+            );
+        }
+    }
 
     #[test]
     fn applied_theme_set_by_another_test_thread_does_not_repaint_this_one() {
@@ -2216,7 +2234,6 @@ mod tests {
                 .unwrap()
                 .lead_mark
                 .expect("Obsidianite fills blockquote.leadMark");
-            assert_eq!(lead.text(), "!!");
             assert_eq!(lead.color, p.accent, "blockquote lead mark in the accent");
             assert!(
                 contrast(lead.color, p.canvas) >= 3.,

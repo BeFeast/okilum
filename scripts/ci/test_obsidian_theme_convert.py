@@ -371,6 +371,19 @@ class AppSyntaxSchema(unittest.TestCase):
 
 
 class ReviewFixes(unittest.TestCase):
+    def test_quote_lead_import_reports_unsupported_content_and_font_styles(self):
+        selector = ".markdown-preview-view blockquote p:first-of-type::before"
+        css = PRE_1_0_DARK.replace("content: '!!';", "content: '«';")
+        theme, report = conv.convert(css, theme_id="quote", name="Quote")
+        quote = theme["modes"]["dark"]["decorations"]["blockquote"]
+        self.assertNotIn("leadMark", quote)
+        self.assertIn(f"{selector} {{ content }}", conv.render_report(report, theme, "quote.css"))
+
+        theme, report = conv.convert(PRE_1_0_DARK, theme_id="quote", name="Quote")
+        rendered = conv.render_report(report, theme, "quote.css")
+        for prop in ("font-style", "font-weight"):
+            self.assertIn(f"{selector} {{ {prop} }}", rendered)
+
     def test_hr_without_ornament_is_reported_and_other_glyphs_are_flagged(self):
         css = PRE_1_0_DARK[: PRE_1_0_DARK.index(".markdown-preview-view hr::after")] \
             + PRE_1_0_DARK[PRE_1_0_DARK.index(".markdown-preview-view blockquote {"):]
