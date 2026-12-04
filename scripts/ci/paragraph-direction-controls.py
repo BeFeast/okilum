@@ -65,7 +65,7 @@ def compile_binary(evidence, label):
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     binaries = [row["executable"] for row in rows if row.get("reason") == "compiler-artifact"
                 and row.get("executable") and row.get("profile", {}).get("test")
-                and row.get("target", {}).get("name") == "okilum"]
+                and row.get("target", {}).get("name") == "okilum_shell"]
     assert len(binaries) == 1, f"expected one shell test artifact: {binaries}"
     return str(Path(binaries[0]).resolve())
 
