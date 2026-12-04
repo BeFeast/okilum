@@ -418,6 +418,7 @@ impl Reader {
             .get(url)
             .and_then(|s| s.action_url.as_deref())
             .unwrap_or(url);
+        let split_url = (resolved && action_url.starts_with(WIKI_SCHEME)).then(|| url.to_owned());
         let rel = action_url
             .strip_prefix("okilum://attachment/")
             .map(okilum_core::document_links::decode)
@@ -454,6 +455,22 @@ impl Reader {
                 );
             }
             m = reader_read_menu::selection(m.separator(), &reader, selection.clone());
+            if let Some(url) = split_url.clone() {
+                let reader = reader.clone();
+                m = m
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Open in Split").on_click(move |_, window, cx| {
+                            reader_link_navigation::handle_link_to(
+                                &reader,
+                                &url,
+                                reader_pane::Destination::Beside,
+                                window,
+                                cx,
+                            );
+                        }),
+                    );
+            }
             match rel.clone() {
                 Some(rel) => menu(m.separator(), root.clone(), rel, scope, window, cx),
                 None => m,
