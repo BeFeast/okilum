@@ -171,7 +171,7 @@ steps:
     type: befeast/okilum
     wait: 3
     keys_after_type: [Return]
-    text_order: [Okilum, BeFeast/okilum, state/dev/okilum, Open in T3, Stage goal (from @index.md), Projects and Sync in daily use]
+    text_order: [Okilum, BeFeast/okilum, state/dev/okilum, Open, in, T3, Stage goal (from @index.md), Projects and Sync in daily use]
   - id: builds
     wait: 0.2
     region: [0, 130, 800, 50]
@@ -202,7 +202,7 @@ steps:
     text_order: [Manager, Okilum manager, 'Landing #3392', Write to manager]
   - id: picker-again
     # The project chip in the title bar opens the picker popover.
-    click: [306, 22]
+    click: [250, 22]
     wait: 2
     text: Scribe
   - id: no-vault-empty-states

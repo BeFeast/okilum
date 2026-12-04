@@ -167,7 +167,7 @@ steps:
     wait: 1
     text: Workspace entry
   - id: linked-reply-picker
-    click: [284, 22]
+    click: [238, 22]
     t3_linked:
       - id: remote-machine
         label: Remote Machine

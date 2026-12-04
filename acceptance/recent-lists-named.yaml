@@ -68,16 +68,21 @@ steps:
     wait: 2
     region: [683, 45, 683, 700]
     text: Lantern scratch note
-  - id: vault-menu-links-to-file-history
-    click: [127, 22]
+  - id: show-orchard-sidebar
+    click: [26, 22]
+    region: [0, 44, 190, 50]
+    text: OrchardVa
+  - id: sidebar-vault-menu-links-to-file-history
+    click: [54, 68]
     wait: 0.8
   - id: vault-menu-has-one-entry-point
-    region: [0, 44, 680, 500]
+    region: [0, 65, 680, 500]
+    text: Known vaults
     text_absent: Cedar Cabin
   - id: vault-menu-opens-scoped-gallery
     region: [0, 55, 680, 640]
     click_word: Opened
-    click_region: [0, 44, 680, 500]
+    click_region: [0, 65, 680, 500]
     wait: 1.5
     text_order: [Opened files in OrchardVault, Drafts, Lantern scratch note, Autumn Orchard]
     text_absent: Harbor Beacon

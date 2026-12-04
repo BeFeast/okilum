@@ -45,10 +45,11 @@ vault the instance is launched on and is not inherited by windows opened later.
 
 ## Known vaults in the name menu (#2002, slice 1)
 
-The vault-name menu lists known full vaults with a check beside the current one
-and an absolute path tooltip. Clicking a row follows the same destination policy
-and save/conflict guard as Open folder. Open folder, Reveal and Vault settings
-remain available; the project-name menu keeps its project actions.
+The vault-name menu in the sidebar header lists known full vaults with a check
+beside the current one and an absolute path tooltip. Clicking a row follows the
+same destination policy and save/conflict guard as Open folder. Open folder,
+Reveal and Vault settings remain available; the project-name menu keeps its
+project actions.
 
 The list uses the existing application-state `update-session.json` reading
 history, outside the vault and disposable caches. Quick-viewer folders do not
@@ -173,7 +174,7 @@ and scroll after duplication.
 | Entry point | Display label | What it shows | Where the list lives |
 | --- | --- | --- | --- |
 | Reader toolbar | **Recent files** | Files opened across vaults and on their own, with scratch drafts first under **Drafts** | Opens the shared **Recent (all vaults)** gallery |
-| Vault menu | `Opened files in <vault>…` | Opened files from the current vault, with the gallery's **Drafts** section above them | The former menu rows are folded into the same gallery with the vault filter selected. **All vaults** returns to the global view. |
+| Sidebar vault menu | `Opened files in <vault>…` | Opened files from the current vault, with the gallery's **Drafts** section above them | The former menu rows are folded into the same gallery with the vault filter selected. **All vaults** returns to the global view. |
 | File menu (More on Linux) and Keyboard shortcuts | **Recent (all vaults)** | The same file history and **Drafts** section as the toolbar | Opens the same gallery. **New scratch** is available here and through the existing shortcut. |
 | Start screen | **Recent vaults** and **Drafts** | Vault folders and scratch drafts available for recovery at launch | Keeps the vault picker and the startup **Drafts** section. Opened file history is available from a Reader window. |
 

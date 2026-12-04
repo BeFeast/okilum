@@ -1,0 +1,42 @@
+# #3588: use the sidebar toggle to reach the only vault menu.
+appearance: light
+rig:
+  persistent_pointer: true
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+open: orchard.md
+region: [310, 46, 1010, 670]
+ready_text: Apples ripen in the quiet meadow
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "AlphaVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Apples ripen in the quiet meadow.
+steps:
+  - id: vault-name-absent-from-title-bar
+    region: [0, 0, 710, 40]
+    text_order: [Recent, files, Projects, Pinned]
+    text_absent: AlphaVault
+  - id: hide-sidebar
+    click: [26, 22]
+    wait: 0.4
+    region: [0, 42, 300, 400]
+    text_absent: AlphaVault
+  - id: show-sidebar
+    click: [26, 22]
+    wait: 0.4
+    region: [0, 42, 300, 90]
+    text: AlphaVault
+  - id: sidebar-header-opens-vault-menu
+    click_word: AlphaVault
+    click_region: [0, 42, 300, 90]
+    wait: 0.6
+    region: [0, 65, 520, 400]
+    text_order: [Opened files in AlphaVault, Known vaults]

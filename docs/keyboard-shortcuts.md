@@ -131,11 +131,10 @@ the draft on screen and keeps its text. Both can be rebound here. Design:
 Okilum keeps each recent list distinctly named and groups scratch drafts under a
 single **Drafts** section shown first wherever drafts appear: **Recent (all
 vaults)** holds scratch drafts (under **Drafts**) followed by recently opened
-notes and standalone files across all vaults, opened from the toolbar **Recent**
+notes and standalone files across all vaults, opened from the toolbar **Recent files**
 button, **File → Recent (all vaults)…**, or the window menu (`okilum::ShowRecentFiles`);
-**Recent in `<vault>`** holds only the open vault's own recent notes with a
-**Drafts & Recent (all vaults)…** pointer to open all-vault recents and drafts,
-opened from the toolbar `<vault> ▾` menu (and shown on the empty vault page);
+**Opened files in `<vault>`…** in the sidebar header's vault menu opens the same
+gallery filtered to the current vault. **All vaults** restores the global view;
 the **Start screen** groups scratch drafts under **Drafts** ahead of **Recent
 vaults**, opened on launch or via **New Window**; **Recent in this window**
 cycles notes and drafts opened in the current window via `Ctrl+Tab` /
