@@ -5,10 +5,10 @@ The Okilum AppImage runs its private FFmpeg executable from
 `PATH`. The viewer keeps **Open with default app** available when a file cannot
 be decoded.
 
-The bundle covers H.264 video and AAC audio in MP4 and MKV, and MPEG-4 Part 2
-video and signed 16-bit PCM in AVI. Container extensions alone do not identify
-the codecs in a file. The bundled tool implements only the codecs and
-conversions needed for these playback paths.
+The bundle includes H.264, HEVC, MPEG-4 Part 2, VP8 and VP9 video decoders,
+plus AAC, Opus, Vorbis and signed 16-bit PCM audio decoders. FFmpeg applies
+the file's display rotation before fitting the frame into the viewer.
+Container extensions alone do not identify the codecs in a file.
 
 ## Source and notices
 
