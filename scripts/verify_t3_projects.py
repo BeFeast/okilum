@@ -54,6 +54,13 @@ class Fixture:
         self.conversations = expand(spec.get("conversations", {}))
         self.reply = expand(spec.get("reply"))
         self.commands = []
+        # T3 command receipts (OrchestrationEngine): a known command ID returns
+        # its first result. While `lost_acks` is positive, each accepted
+        # command (new or replayed) is committed and the connection dropped
+        # instead of acknowledging it; a step's `t3_lost_acks` resets it.
+        self.receipts = {}
+        self.lost_acks = spec.get("lost_acks", 0)
+        self.post_commit_failures = spec.get("post_commit_failures", 0)
         # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
         self.pending = expand(spec.get("pending"))
         self.sends = []
@@ -244,12 +251,21 @@ class Fixture:
     def respond(self, handler, message):
         command = message["payload"]
         self.commands.append(command)
+        receipt = self.receipts.get(command.get("commandId"))
+        if receipt is not None:
+            self.acknowledge(handler, message, receipt)
+            return
         exit = {"_tag": "Failure", "cause": []}
-        if self.reply and len(self.commands) == self.reply["attempts"]:
+        reply_kind = self.reply.get("kind") if self.reply else None
+        attempts = self.commands if reply_kind is None else [
+            attempt for attempt in self.commands if attempt["type"] == reply_kind
+        ]
+        if (self.reply and (reply_kind is None or command["type"] == reply_kind)
+                and len(attempts) == self.reply["attempts"]):
             expected = self.reply["command"]
-            first = self.commands[0]
+            first = attempts[0]
             if (all(command.get(k) == v for k, v in expected.items())
-                    and all(attempt == first for attempt in self.commands)
+                    and all(attempt == first for attempt in attempts)
                     and command.get("commandId", "").startswith("okilum-")):
                 uuid.UUID(command["commandId"].removeprefix("okilum-"))
                 seq = self.snapshot["snapshotSequence"] + 1
@@ -304,6 +320,24 @@ class Fixture:
                         },
                     }],
                 })
+        if exit["_tag"] == "Success":
+            self.receipts[command["commandId"]] = exit
+        self.acknowledge(handler, message, exit)
+
+    def acknowledge(self, handler, message, exit):
+        if exit["_tag"] == "Success" and self.lost_acks:
+            self.lost_acks -= 1
+            handler.connection.shutdown(socket.SHUT_RDWR)
+            return
+        if exit["_tag"] == "Success" and self.post_commit_failures:
+            self.post_commit_failures -= 1
+            exit = {
+                "_tag": "Failure",
+                "cause": [{"_tag": "Fail", "error": {
+                    "_tag": "OrchestrationDispatchCommandError",
+                    "message": "Post-commit step failed",
+                }}],
+            }
         handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
 
     def observed_sends(self):
@@ -313,6 +347,15 @@ class Fixture:
     def observed_commands(self):
         with self.lock:
             return self.commands.copy()
+
+    def with_operation_id(self, value, command_index):
+        if "{operation_id}" not in value:
+            return value
+        command_id = self.observed_commands()[command_index]["commandId"]
+        assert command_id.startswith("okilum-")
+        operation_id = command_id.removeprefix("okilum-")
+        uuid.UUID(operation_id)
+        return value.replace("{operation_id}", operation_id)
     def mutate(self, body):
         """T3's `project.update`, limited to what Okilum may send here."""
         with self.lock:

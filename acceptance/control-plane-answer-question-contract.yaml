@@ -1,0 +1,80 @@
+# #3591 review, findings 3 and 4.
+# A pending request with two questions cannot be answered from one field: the
+# topic says "Answer in T3" and offers no Send. Before the fix the same text
+# was sent to both questions.
+# A draft belongs to one item revision: when the overseer revises the item,
+# the field starts empty, so Send cannot pair the old draft with the new
+# revision. Before the fix the draft survived the revision.
+vault: tests/fixtures/verify-topic-answer
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/dev/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Release Worker, status: waiting, hasPendingUserInput: true}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: two-question-request
+    vault_create:
+      path: state/dev/cypress/ops/items/2026-11.jsonl
+      source: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RC","rev":1,"at":"2026-11-30T11:17:41Z","project":"cypress","topic":{"id":"cypress/issue-4","title":"Release form"},"kind":"question","status":"open","blocking":false,"title":"Fill in the release form","source":{"env":"fixture","thread_id":"worker","request_id":"form-request"},"reply":{"kind":"t3_pending_request","env":"fixture","thread_id":"worker","request_id":"form-request","question_ids":["version","date"]}}
+    wait: 1
+  - id: open-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: open-two-question-topic
+    region: [0, 38, 800, 710]  # topic column
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-4
+    wait: 3
+    text_order: [Release form, the release form, Answer in T3]
+    text_absent: Custom answer
+    t3_commands: 0
+  - id: open-topic
+    region: [0, 38, 800, 710]  # topic column
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 3
+    text_order: [Release choice, Choose release timing, Custom answer]
+  - id: type-draft
+    click_word: Custom
+    type: Release on Monday
+    text: Release on Monday
+    t3_commands: 0
+  - id: revised-item-clears-draft
+    region: [0, 38, 800, 710]  # topic column
+    t3_answer_revision:
+      path: state/dev/cypress/ops/items/2026-12.jsonl
+      command: 0
+      line: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"at":"2026-12-04T11:19:41Z","project":"cypress","topic":{"id":"cypress/issue-2","title":"Release choice"},"kind":"decision","status":"open","blocking":true,"title":"Choose release timing again","options":[{"key":"later","label":"Defer release"},{"key":"now","label":"Release today","recommended":true}],"source":{"env":"fixture","thread_id":"manager"},"reply":{"kind":"t3_thread","env":"fixture","thread_id":"manager"}}
+    text_order: [Choose release timing again, Custom answer]
+    text_absent: Release on Monday
+    t3_commands: 0

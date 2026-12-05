@@ -474,7 +474,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.viewing_t3_dashboard() {
-            t3_picker::render_t3_dashboard(self, cx)
+            t3_picker::render_t3_dashboard(self, window, cx)
         } else {
             self.render_document_surface(window, cx)
         }

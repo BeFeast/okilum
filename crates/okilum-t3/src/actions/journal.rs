@@ -13,6 +13,68 @@ pub struct Record {
     pub command: Command,
     #[serde(deserialize_with = "required_sequence")]
     pub sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_answer: Option<TopicAnswer>,
+    /// Topic answers only: persisted before the first RPC. From then on T3 may
+    /// hold a receipt for this command ID even without an acknowledgement, so
+    /// the payload is immutable and only a retry of it can settle the outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_started: bool,
+    /// Topic answers only: T3 confirmed a rejected receipt for this command.
+    /// Older records used `rejected` for any failed exit. Ignore that field
+    /// so an unsettled answer can be retried with its original command ID.
+    #[serde(
+        default,
+        rename = "rejected_receipt",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub rejected: bool,
+    /// A discarded answer whose dispatch had started. Kept as a tombstone so no
+    /// other text is ever retained under the command ID T3 may have recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discarded: bool,
+}
+
+/// Local correlation data. Only the command is serialized onto the T3 wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAnswer {
+    pub item_id: String,
+    pub item_revision: u64,
+    pub environment_id: String,
+    pub text: String,
+}
+
+impl Record {
+    pub fn operation_id(&self) -> &str {
+        self.command
+            .command_id
+            .strip_prefix("okilum-")
+            .unwrap_or(&self.command.command_id)
+    }
+}
+/// The operation ID of an inline answer to one control-plane item revision.
+/// It depends only on vault-shared data (the item's project, topic, ULID and
+/// revision), never on the device, its vault path or the answer text, so two
+/// devices that answer the same revision send the same T3 command ID and T3's
+/// command receipts accept it once.
+pub fn topic_operation_id(project: &str, topic: &str, item_id: &str, revision: u64) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        "okilum/control-plane-answer/v1",
+        project,
+        topic,
+        item_id,
+        &revision.to_string(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.finalize()[..16]);
+    // RFC 9562 version 8 (custom), so the ID still parses as a UUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 fn required_sequence<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -32,7 +94,7 @@ fn semantic_target(intent: &Intent) -> Option<(&'static str, &str)> {
 #[derive(Clone)]
 pub struct Journal {
     directory: PathBuf,
-    thread: String,
+    thread: Option<String>,
 }
 impl Journal {
     /// Durable operational state, deliberately outside the disposable index and
@@ -43,13 +105,30 @@ impl Journal {
             directory: state
                 .join("t3-native-commands")
                 .join(format!("{:x}", Sha256::digest(key))),
-            thread: thread.into(),
+            thread: Some(thread.into()),
         }
     }
+
+    /// Dashboard topic answers use the native command journal's durability and
+    /// acknowledgement rules, with a vault/origin scope so the outbox can be
+    /// recovered before opening any individual thread.
+    pub fn topic_answers(state: &Path, environment: &Environment, vault: &Path) -> Self {
+        let key = serde_json::to_vec(&(environment.origin(), vault)).unwrap();
+        Self {
+            directory: state
+                .join("t3-native-commands")
+                .join("topic-answers")
+                .join(format!("{:x}", Sha256::digest(key))),
+            thread: None,
+        }
+    }
+
     fn path(&self, command: &Command) -> Result<PathBuf> {
         command.wire()?;
         ensure!(
-            command.thread_id == self.thread,
+            self.thread
+                .as_ref()
+                .is_none_or(|thread| command.thread_id == *thread),
             "retained command belongs to another manager"
         );
         Ok(self.directory.join(format!("{}.json", command.command_id)))
@@ -91,10 +170,21 @@ impl Journal {
                 "retained command identity changed"
             );
             ensure!(
+                record.topic_answer.is_some() == self.thread.is_none(),
+                "retained command is in the wrong journal"
+            );
+            ensure!(
                 record
                     .sequence
                     .is_none_or(|sequence| sequence <= 9_007_199_254_740_991),
                 "retained command acknowledgement is invalid; nothing was resent"
+            );
+            ensure!(
+                (!record.dispatch_started || record.topic_answer.is_some())
+                    && (!record.rejected || (record.dispatch_started && record.sequence.is_none()))
+                    && (!record.discarded
+                        || (record.dispatch_started && record.sequence.is_none())),
+                "retained command state is invalid; nothing was resent"
             );
             result.push(record);
         }
@@ -105,6 +195,10 @@ impl Journal {
     /// Messages require explicit retry while a previous message is uncertain;
     /// identical text after acknowledgement is still a distinct user message.
     pub fn prepare(&self, intent: Intent) -> Result<Record> {
+        let thread = self
+            .thread
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("topic answer requires item metadata"))?;
         ensure!(
             intent.validate(),
             "invalid command intent; nothing was retained"
@@ -133,12 +227,134 @@ impl Journal {
             );
         }
         let record = Record {
-            command: Command::new(&self.thread, intent),
+            command: Command::new(thread, intent),
             sequence: None,
+            topic_answer: None,
+            dispatch_started: false,
+            rejected: false,
+            discarded: false,
         };
         let path = self.path(&record.command)?;
         self.publish(&path, &record, false)?;
         Ok(record)
+    }
+
+    /// Retains one answer for one item revision under `operation_id`, which
+    /// callers derive with [`topic_operation_id`] so every device produces the
+    /// same command for the same revision. A different text for an already
+    /// retained revision, or a revision while an older one is still unsent,
+    /// fails closed: nothing new is retained.
+    pub fn prepare_topic_answer(
+        &self,
+        thread: &str,
+        operation_id: &str,
+        answer: TopicAnswer,
+        build_intent: impl FnOnce(&str) -> Intent,
+    ) -> Result<Record> {
+        ensure!(self.thread.is_none(), "expected a topic answer journal");
+        ensure!(
+            !operation_id.is_empty(),
+            "topic answer needs an operation ID"
+        );
+        let _lock = self.lock()?;
+        let records = self.records_unlocked()?;
+        for existing in records {
+            let Some(previous) = existing.topic_answer.as_ref() else {
+                continue;
+            };
+            if previous.item_id != answer.item_id {
+                continue;
+            }
+            if existing.operation_id() == operation_id {
+                // A discarded answer whose dispatch had started reserves the
+                // command ID: T3 may hold its receipt, and would report that
+                // earlier answer for any new text sent under the same ID.
+                ensure!(
+                    !existing.discarded,
+                    "an answer to this item revision may already have reached T3; answer it in T3"
+                );
+                ensure!(
+                    *previous == answer,
+                    "a different answer is already retained for this item revision; nothing was sent"
+                );
+                return Ok(existing);
+            }
+            // Keyed by item, not revision: an answer T3 may already hold
+            // blocks every later revision until it is settled, so a new
+            // revision never gets a second answer under a new command ID.
+            ensure!(
+                existing.sequence.is_some()
+                    || existing.discarded
+                    || !existing.dispatch_started
+                    || existing.rejected,
+                "an earlier answer to this item may already be in T3; resend it or answer in T3"
+            );
+            ensure!(
+                existing.sequence.is_some() || existing.discarded,
+                "an unsent answer for an earlier revision of this item is retained; discard it first"
+            );
+        }
+        let record = Record {
+            command: Command {
+                command_id: format!("okilum-{operation_id}"),
+                thread_id: thread.into(),
+                intent: build_intent(operation_id),
+            },
+            sequence: None,
+            topic_answer: Some(answer),
+            dispatch_started: false,
+            rejected: false,
+            discarded: false,
+        };
+        ensure!(
+            record.command.intent.validate(),
+            "invalid command intent; nothing was retained"
+        );
+        self.publish(&self.path(&record.command)?, &record, false)?;
+        Ok(record)
+    }
+
+    /// Drops an unacknowledged topic answer so it is never dispatched. The
+    /// record on disk must still be the one shown; acknowledged ones stay.
+    /// An answer whose dispatch never started is removed. Once dispatch has
+    /// started, T3 may hold a receipt for its command ID: such an answer can
+    /// be discarded only after T3 explicitly refused it (`rejected`, read from
+    /// disk under the lock, never from the caller), and then stays as a
+    /// tombstone: it is never sent again, and no other text can be retained
+    /// for that item revision. Returns the tombstone, if kept.
+    pub fn discard_topic_answer(&self, record: &Record) -> Result<Option<Record>> {
+        ensure!(self.thread.is_none(), "expected a topic answer journal");
+        let _lock = self.lock()?;
+        let path = self.path(&record.command)?;
+        let Some(mut disk) = self
+            .records_unlocked()?
+            .into_iter()
+            .find(|disk| disk.command.command_id == record.command.command_id)
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            disk.command == record.command
+                && disk.topic_answer == record.topic_answer
+                && disk.sequence.is_none(),
+            "retained answer changed or was acknowledged; it was kept"
+        );
+        if disk.discarded {
+            return Ok(Some(disk));
+        }
+        ensure!(
+            !disk.dispatch_started || disk.rejected,
+            "T3 may already have this answer; it was kept. Resend it or answer in T3"
+        );
+        if disk.dispatch_started {
+            disk.discarded = true;
+            self.publish(&path, &disk, true)?;
+            return Ok(Some(disk));
+        }
+        std::fs::remove_file(&path)?;
+        #[cfg(unix)]
+        std::fs::File::open(&self.directory)?.sync_all()?;
+        Ok(None)
     }
     /// Explicit retry only. The original complete command is read back from disk
     /// before every call. Acknowledged operations never hit the network again.
@@ -149,6 +365,21 @@ impl Journal {
         record: &Record,
         dispatch: impl FnOnce(&Command) -> crate::stream::StreamResult<u64>,
     ) -> Result<Record> {
+        self.send_guarded(record, |_| Ok::<(), std::convert::Infallible>(()), dispatch)?
+            .map_err(|never| match never {})
+    }
+
+    /// [`Self::send`] with a `guard` that runs under the journal lock, after
+    /// the disk record is re-read and immediately before the dispatch-started
+    /// marker is written. A guard that stops returns `Ok(Err(stop))` and
+    /// writes nothing, so an aborted send never looks as if it reached T3.
+    /// An acknowledged record returns without calling the guard.
+    pub fn send_guarded<E>(
+        &self,
+        record: &Record,
+        guard: impl FnOnce(&Record) -> std::result::Result<(), E>,
+        dispatch: impl FnOnce(&Command) -> crate::stream::StreamResult<u64>,
+    ) -> Result<std::result::Result<Record, E>> {
         let _lock = self.lock()?;
         let path = self.path(&record.command)?;
         let mut disk = self
@@ -157,20 +388,48 @@ impl Journal {
             .find(|disk| disk.command.command_id == record.command.command_id)
             .ok_or_else(|| anyhow::anyhow!("retained command is missing; nothing was sent"))?;
         ensure!(
-            disk.command == record.command,
+            disk.command == record.command && disk.topic_answer == record.topic_answer,
             "retained command changed; nothing was sent"
         );
         if disk.sequence.is_some() {
-            return Ok(disk);
+            return Ok(Ok(disk));
         }
-        let sequence = dispatch(&disk.command)?;
+        ensure!(
+            !disk.discarded,
+            "retained answer was discarded; nothing was sent"
+        );
+        if let Err(stop) = guard(&disk) {
+            return Ok(Err(stop));
+        }
+        if disk.topic_answer.is_some() && !disk.dispatch_started {
+            // Durable before the RPC: if the acknowledgement is lost after T3
+            // commits, a restart still knows this payload may be on record.
+            disk.dispatch_started = true;
+            self.publish(&path, &disk, true)?;
+        }
+        let sequence = match dispatch(&disk.command) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                // T3 can return a failed exit after committing the command.
+                // Only a rejected receipt proves the answer was not delivered.
+                if disk.topic_answer.is_some()
+                    && error == crate::stream::StreamError::CommandReceiptRejected
+                    && !disk.rejected
+                {
+                    disk.rejected = true;
+                    self.publish(&path, &disk, true)?;
+                }
+                return Err(error.into());
+            }
+        };
         ensure!(
             sequence <= 9_007_199_254_740_991,
             "command acknowledgement is invalid; delivery remains unconfirmed"
         );
         disk.sequence = Some(sequence);
+        disk.rejected = false;
         self.publish(&path, &disk, true)?;
-        Ok(disk)
+        Ok(Ok(disk))
     }
     fn publish(&self, path: &Path, record: &Record, replace: bool) -> Result<()> {
         let tmp = self
@@ -356,6 +615,243 @@ mod tests {
             })
             .unwrap();
     }
+    const OP1: &str = "6f1c2a3e-1b2c-8d4e-9f00-112233445566";
+    const OP2: &str = "6f1c2a3e-1b2c-8d4e-9f00-112233445577";
+
+    fn topic_answer(revision: u64, text: &str) -> TopicAnswer {
+        TopicAnswer {
+            item_id: "01JEX4Q8T7MZ1W5C0QF4H2N9RA".into(),
+            item_revision: revision,
+            environment_id: "fixture".into(),
+            text: text.into(),
+        }
+    }
+
+    fn topic_message(op: &str, text: &str) -> Intent {
+        Intent::Message {
+            text: text.into(),
+            attachments: Vec::new(),
+            message_id: format!("okilum-{op}"),
+            mode: DispatchMode::QueueAfterActive,
+        }
+    }
+
+    /// #3591 review: T3 commits answer A, the acknowledgement is lost, and
+    /// Okilum restarts. A must stay the only payload under its command ID:
+    /// no discard-and-replace, and a retry settles it with A's receipt.
+    #[test]
+    fn topic_answer_committed_without_acknowledgement_survives_restart_unchanged() {
+        use std::{cell::RefCell, collections::BTreeMap};
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        // T3's command receipts: a known command ID returns its first result.
+        let receipts = RefCell::new(BTreeMap::<String, (Value, u64)>::new());
+        let commit = |command: &Command| {
+            let mut receipts = receipts.borrow_mut();
+            let sequence = receipts.len() as u64 + 40;
+            receipts
+                .entry(command.command_id.clone())
+                .or_insert((command.wire().unwrap(), sequence))
+                .1
+        };
+        let a = journal()
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        assert!(!a.dispatch_started);
+        assert!(journal()
+            .send(&a, |command| {
+                // Durable before the RPC, so a crash here is not "never sent".
+                // (`send` holds the journal lock: read the file directly.)
+                let path = journal().path(command).unwrap();
+                let disk: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(disk.dispatch_started);
+                commit(command);
+                Err(crate::stream::StreamError::Closed)
+            })
+            .is_err());
+
+        // Restart: the retained record says dispatch may have started.
+        let retained = journal().records().unwrap().pop().unwrap();
+        assert!(retained.dispatch_started && retained.sequence.is_none());
+        assert_eq!(retained.command, a.command);
+        assert!(journal()
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "B"), |op| {
+                topic_message(op, "B")
+            })
+            .is_err());
+
+        // Reconcile: a retry of the same payload returns A's receipt.
+        let original = a.command.wire().unwrap();
+        let sent = journal()
+            .send(&retained, |command| {
+                assert_eq!(command.wire().unwrap(), original);
+                Ok(commit(command))
+            })
+            .unwrap();
+        assert_eq!(sent.sequence, Some(40));
+        assert_eq!(receipts.borrow().len(), 1);
+        assert_eq!(receipts.borrow()[&a.command.command_id].0, original);
+    }
+
+    /// Discarding an answer whose dispatch had started keeps a tombstone: it
+    /// is never sent, and no text (not even the same one) is retained again
+    /// for that revision, because T3 may hold the first command's receipt or
+    /// its rejection. An answer that never reached dispatch is simply removed.
+    #[test]
+    fn discarding_a_possibly_delivered_topic_answer_reserves_its_command_id() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let prepare = |op: &str, revision, text: &str| {
+            journal().prepare_topic_answer("manager", op, topic_answer(revision, text), |op| {
+                topic_message(op, text)
+            })
+        };
+        let never_sent = prepare(OP1, 1, "A").unwrap();
+        assert_eq!(journal().discard_topic_answer(&never_sent).unwrap(), None);
+        assert!(journal().records().unwrap().is_empty());
+
+        let a = prepare(OP1, 1, "A").unwrap();
+        for failure in [
+            crate::stream::StreamError::Closed,
+            crate::stream::StreamError::CommandReceiptRejected,
+        ] {
+            assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
+        }
+        let tombstone = journal().discard_topic_answer(&a).unwrap().unwrap();
+        assert!(tombstone.discarded && tombstone.dispatch_started);
+        assert_eq!(journal().records().unwrap(), vec![tombstone.clone()]);
+        assert!(prepare(OP1, 1, "B").is_err());
+        assert!(prepare(OP1, 1, "A").is_err());
+        assert!(journal()
+            .send(&tombstone, |_| panic!("a discarded answer was dispatched"))
+            .is_err());
+        // The next revision is another operation and may be answered.
+        let next = prepare(OP2, 2, "B").unwrap();
+        assert_ne!(next.command.command_id, tombstone.command.command_id);
+    }
+
+    /// #3591 review 105762, finding 1: an answer whose dispatch started is
+    /// discardable only after T3 explicitly refused it, whatever the caller
+    /// shows. A lost acknowledgement or a pairing error is not a refusal, and
+    /// a later revision of the item cannot be answered until it is settled.
+    #[test]
+    fn an_unconfirmed_topic_answer_is_discardable_only_after_an_explicit_refusal() {
+        use crate::stream::StreamError;
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let prepare = |op: &str, revision, text: &str| {
+            journal().prepare_topic_answer("manager", op, topic_answer(revision, text), |op| {
+                topic_message(op, text)
+            })
+        };
+        let a = prepare(OP1, 1, "A").unwrap();
+        let path = journal().path(&a.command).unwrap();
+        for failure in [
+            StreamError::Closed,
+            StreamError::PairingRequired,
+            StreamError::Rejected,
+            StreamError::CommandUnconfirmed,
+        ] {
+            assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
+            let bytes = std::fs::read(&path).unwrap();
+            let disk = journal().records().unwrap().pop().unwrap();
+            assert!(disk.dispatch_started && !disk.rejected);
+            assert!(journal().discard_topic_answer(&disk).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "kept unchanged");
+            // A new revision of the same item derives another command ID.
+            assert!(prepare(OP2, 2, "B").is_err());
+        }
+        assert!(journal()
+            .send(&a, |_| Err(StreamError::CommandReceiptRejected))
+            .is_err());
+        let refused = journal().records().unwrap().pop().unwrap();
+        assert!(refused.rejected && refused.sequence.is_none());
+        let tombstone = journal().discard_topic_answer(&refused).unwrap().unwrap();
+        assert!(tombstone.discarded);
+        assert!(prepare(OP2, 2, "B").is_ok());
+    }
+
+    /// An older journal could call a committed answer rejected after any
+    /// failed exit. Reopen it as unconfirmed and settle it with its receipt.
+    #[test]
+    fn legacy_rejected_answer_can_settle_with_its_original_receipt() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let a = journal
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        let mut legacy = serde_json::to_value(&a).unwrap();
+        legacy["dispatch_started"] = Value::Bool(true);
+        legacy["rejected"] = Value::Bool(true);
+        std::fs::write(journal.path(&a.command).unwrap(), legacy.to_string()).unwrap();
+        let retained = journal.records().unwrap().pop().unwrap();
+        assert!(retained.dispatch_started && !retained.rejected);
+        assert!(journal.discard_topic_answer(&retained).is_err());
+        let sent = journal
+            .send(&retained, |command| {
+                assert_eq!(*command, a.command);
+                Ok(5)
+            })
+            .unwrap();
+        assert_eq!(sent.sequence, Some(5));
+        assert!(!sent.rejected);
+        assert_eq!(journal.records().unwrap(), vec![sent]);
+    }
+
+    /// #3591 review 105762, finding 2: the guard runs under the lock right
+    /// before the marker. A guard that stops writes nothing and dispatches
+    /// nothing, so the answer stays discardable; a passing guard dispatches.
+    #[test]
+    fn a_stopping_guard_writes_no_marker_and_dispatches_nothing() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let a = journal
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        let path = journal.path(&a.command).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let stopped = journal
+            .send_guarded(
+                &a,
+                |disk| {
+                    assert_eq!(disk, &a);
+                    Err("revision 2")
+                },
+                |_| panic!("a stopped send was dispatched"),
+            )
+            .unwrap();
+        assert_eq!(stopped, Err("revision 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!journal.records().unwrap()[0].dispatch_started);
+        let sent = journal
+            .send_guarded(&a, |_| Ok::<(), &str>(()), |_| Ok(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.sequence, Some(3));
+        // Acknowledged: the guard is not consulted again.
+        assert_eq!(
+            journal
+                .send_guarded(
+                    &a,
+                    |_| -> Result<(), &str> { panic!("guard") },
+                    |_| { panic!("resent") }
+                )
+                .unwrap(),
+            Ok(sent)
+        );
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {

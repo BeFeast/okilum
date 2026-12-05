@@ -233,8 +233,8 @@ okilum-cored control-plane --vault <vault> [--project <slug>] --format json
 
 ### Topic column (#3578)
 
-Read-only; answering is #3579. The Пульт's vault worker loads the fold with
-the other dashboard blocks and reloads it when any `ops/items/` log changes.
+The Пульт's vault worker loads the fold with the other dashboard blocks and
+reloads it when any `ops/items/` log changes.
 Choices made here (the simplest that fits the PRD):
 
 - **Which projects a Пульт shows.** The folder's own name plus every
@@ -273,6 +273,113 @@ Choices made here (the simplest that fits the PRD):
   project key (`apertune/issue-2` → `…/apertune`), otherwise the vault-root
   project. A link that arrives before the T3 project list waits for it. Another
   `v`, no topic or two topics are refused with a message.
+
+### Inline answers (S3-min, #3579)
+
+Open questions and decisions with a T3 reply route show recommended options
+first. Choosing an option fills the answer field. Send retains that text and
+an immutable native T3 command in the dashboard journal, scoped to the vault
+and T3 origin. The UUID in its command ID is the operation ID. Thread messages
+also include the operation ID in the topic tag. The answer field belongs to
+one item revision: when the overseer revises the item, the field starts empty.
+
+A pending request is answered inline only when it asks exactly one question;
+a request with several questions shows «Answer in T3» and no Send, because one
+field cannot answer them. Send reads the thread from T3 first and builds the
+response from the live question: a chosen option sends its exact `value`, a
+multi-select question receives a one-element array, and custom text is sent
+only where the question allows it. A request that T3 no longer holds, that
+asks other questions, or that refuses the answer is not retained.
+
+The operation ID is derived from vault-shared data only: the item's project,
+topic, ID and revision (SHA-256, formatted as a version-8 UUID). The thread
+message ID is `okilum-<operation ID>` too. Two devices that share the vault and
+answer the same revision therefore send the same T3 command, and T3's command
+receipts apply it once. A device never retains a second text for a revision it
+already holds. When a second device sent a different text for the same
+revision, T3 still accepts only the first; the overseer's `answered` revision
+then carries the shared operation ID with the other text, and the losing device
+shows `conflict` with that text instead of `answered`.
+
+On the matching paired T3 connection, the dashboard flushes queued replies
+when the live directory connects. Answers are delivered one at a time, and the
+vault's item logs are reloaded right before each dispatch. Only answers whose
+retained revision is still the open, unsuperseded revision with the same reply
+target are sent. While any item log is unreadable or has an unreadable line,
+nothing is sent: that line may be the item's newer revision. The topic shows
+why the answer is held, and the next flush or «Retry answer» checks again. A
+queued pending-request response is also checked against T3's live request
+right before dispatch. An item that was answered elsewhere (another
+operation), revised, or is missing from the logs keeps its answer unsent; the
+topic shows it as `superseded` with a «Discard answer» button, unless its
+dispatch had started (see the state machine below). An answer whose
+operation the overseer already recorded shows `answered` and is not sent
+again. An acknowledgement marks the reply `sent` locally and prevents further
+dispatch of that command. Only a later `answered` revision with the same
+operation ID confirms that reply in the topic. The legacy
+`ops/oleg-questions.md` reply path remains available.
+
+#### Answer journal state machine
+
+One retained answer is one journal record for one item revision, keyed by
+its command ID (`okilum-<operation ID>`). Records are also grouped by item
+ID: while any record of an item is unacknowledged and not discarded, no
+answer to any revision of that item can be retained. The record's state comes
+from durable fields only (`dispatch_started`, `rejected`, `sequence`,
+`discarded`); in-memory errors never widen what the user may do.
+
+| State | Fields | Meaning |
+|---|---|---|
+| `queued` | not started | Retained, never handed to T3 |
+| `unconfirmed` | started, no sequence, not rejected | T3 may hold a receipt for the command ID |
+| `refused` | started, `rejected` | T3 explicitly refused the command (non-success exit) |
+| `sent` | sequence | T3 acknowledged it |
+| `discarded` | started, `discarded` | Tombstone: never sent again, reserves the command ID |
+| (removed) | no file | Discarded before dispatch started |
+
+The topic shows these against the item's latest folded revision: `queued`
+becomes `superseded` and `unconfirmed` stays `unconfirmed` (with «the item
+changed») when the retained revision is no longer the open, unsuperseded
+revision with the same reply target. `sent` becomes `answered` or `conflict`
+when the overseer records the operation.
+
+Events, and what each state does with them:
+
+| Event | `queued` | `unconfirmed` | `refused` | `sent` / `discarded` |
+|---|---|---|---|---|
+| Flush or Retry, same revision open | guard, then marker, then RPC | guard, then RPC with the same command | not dispatched | not dispatched |
+| Guard finds a newer revision, a changed status or an incomplete fold | aborts before the marker: stays `queued`, held, the new revision shown | not dispatched, stays `unconfirmed` | — | — |
+| New revision (Sync) | `superseded`: never dispatched, Discard offered | stays `unconfirmed`: no automatic dispatch, no Discard, no new answer for the item; «Resend answer» only by explicit click against the revision shown | Discard offered | no change |
+| «Resend answer» on revision N | — | guard requires the latest revision to still be N and open, then RPC with the original command | — | — |
+| Acknowledgement | `sent` | `sent` (T3 returns the original receipt for a known command ID) | `sent` | — |
+| Lost acknowledgement, transport error, HTTP 401/5xx, pairing error | `unconfirmed` (the marker is durable) | stays `unconfirmed` | — | — |
+| Explicit T3 rejection (non-success exit) | `refused` | `refused` | stays | — |
+| Live request check refuses (pending requests, before the marker) | stays `queued`, error shown, Discard offered | not checked: retried as is | — | — |
+| Crash before the marker | stays `queued` | — | — | — |
+| Crash after the marker, before the acknowledgement is saved | `unconfirmed` | stays `unconfirmed` | — | — |
+| Discard | file removed | refused by the journal under its lock | tombstone `discarded` | refused / no change |
+| New answer for the same item | refused: discard first | refused: resend it or answer in T3 | refused: discard first | allowed for a later revision only |
+
+The guard runs inside the journal lock, after the disk record is re-read and
+immediately before the dispatch-started marker is written. It reloads the
+vault's item logs and requires a complete fold whose latest revision of the
+item is still the one the send was for. A guard failure writes nothing, so an
+aborted send never looks as if it might have reached T3. Between the guard and
+the RPC there is only the marker's fsync.
+
+A pending request's response to a question with options names the chosen
+option by its index in the item's options and takes the exact `value` of the
+live T3 option at that index. The live request must have the same number of
+options and the same label at that index; otherwise the answer is refused and
+must be given in T3. Typed text that equals any live option's label or value is
+refused too: the option button must be used, so a label that equals another
+option's value can never select the wrong option.
+
+T3 reports a command it refused with a non-success exit. Okilum treats that as
+an explicit rejection and persists `rejected`: T3's receipt for that command ID
+is then rejected, so a retry cannot deliver it. A discarded refused answer stays
+as a tombstone, because T3 would report the earlier rejection for any text sent
+under the same command ID; that revision must be answered in T3.
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 

@@ -50,6 +50,8 @@ pub struct Directory {
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
+    topic_replies: Option<Entity<dashboard::TopicReplies>>,
+    topic_replies_observation: Option<Subscription>,
     /// A control-plane topic link that arrived before the project list.
     pending_topic: Option<String>,
     rules_reread: dashboard::RulesReread,
@@ -99,6 +101,8 @@ impl Directory {
         self.identity = None;
         self.portfolio_load.take();
         self.dashboard = Default::default();
+        self.topic_replies = None;
+        self.topic_replies_observation = None;
         self.clear_activity();
         self.loading = false;
     }
@@ -197,6 +201,17 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         false
                     }
                 };
+                let directory = &host.navigation().t3;
+                if let (true, None, Some(state)) =
+                    (directory.epoch == epoch, &directory.topic_replies, &state)
+                {
+                    let outbox =
+                        cx.new(|cx| dashboard::TopicReplies::new(state, &environment, &vault, cx));
+                    let observation = cx.observe(&outbox, |_, _, cx| cx.notify());
+                    let directory = &mut host.navigation_mut().t3;
+                    directory.topic_replies = Some(outbox);
+                    directory.topic_replies_observation = Some(observation);
+                }
                 if changed {
                     sync_projects_picker(host, cx);
                     host.refresh_palette_sections(cx);
@@ -360,6 +375,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                 })?;
                             }
                         }
+                        let mut first_batch = true;
                         loop {
                             let (returned, updates, result) = cx
                                 .background_executor()
@@ -393,6 +409,12 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     publish_t3_picker(host, epoch, Some(rows), None, cx)
                                 })?;
                             }
+                            if first_batch {
+                                first_batch = false;
+                                this.update(cx, |host, cx| {
+                                    set_topic_reply_connection(host, epoch, Some(&client), cx);
+                                })?;
+                            }
                             if !access.allowed() {
                                 return Ok(());
                             }
@@ -400,6 +422,9 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     }
                     Err(error) => error,
                 };
+                this.update(cx, |host, cx| {
+                    set_topic_reply_connection(host, epoch, None, cx);
+                })?;
                 if matches!(
                     error,
                     StreamError::Expired
@@ -680,6 +705,19 @@ fn refresh_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     host.refresh_palette_sections(cx);
     sync_t3_dashboard_manager(host, cx);
     cx.notify();
+}
+
+fn set_topic_reply_connection<H: Host>(
+    host: &H,
+    epoch: u64,
+    client: Option<&Arc<okilum_t3::stream::NativeClient>>,
+    cx: &mut Context<H>,
+) {
+    let directory = &host.navigation().t3;
+    if let (true, Some(outbox)) = (directory.epoch == epoch, &directory.topic_replies) {
+        let target = client.cloned().zip(directory.identity.clone());
+        outbox.update(cx, |outbox, cx| outbox.connect(target, cx));
+    }
 }
 
 fn picker_origin(state: Option<&Path>) -> anyhow::Result<okilum_t3::Environment> {

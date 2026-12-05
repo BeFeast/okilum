@@ -174,6 +174,34 @@ impl NativeClient {
             .map_err(|_| StreamError::Protocol("invalid Manager thread metadata"))
     }
 
+    /// Command availability of one thread, read once from its bounded
+    /// snapshot. Requests outside the snapshot are absent, so they grant
+    /// nothing.
+    pub fn thread_action_state(&self, thread_id: &str) -> StreamResult<crate::actions::State> {
+        let projection = self.manager_rpc(
+            "orchestration.subscribeThread",
+            json!({"threadId":thread_id,"requestCompletionMarker":true,"acceptBoundedSnapshot":true}),
+            true,
+        )?;
+        let thread = &projection["thread"];
+        if thread["id"] != thread_id || !thread["deletedAt"].is_null() {
+            return Err(StreamError::Protocol("thread is not available"));
+        }
+        let project = thread["projectId"]
+            .as_str()
+            .ok_or(StreamError::Protocol("invalid Manager thread metadata"))?
+            .to_owned();
+        let mut live = crate::projection::Projection::new(thread_id, project);
+        live.apply(&[ThreadUpdate::Snapshot {
+            sequence: 0,
+            projection,
+            history_cursor: None,
+            has_more_history: false,
+            latest_local_turn_ordinal: None,
+        }])?;
+        Ok(live.action_state())
+    }
+
     pub fn manager_models(
         &self,
         target: &crate::models::Target,

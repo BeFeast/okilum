@@ -1,0 +1,95 @@
+# #3591 review, finding 1: T3 commits an answer but the acknowledgement is
+# lost. The answer is "unconfirmed" (T3 may already hold it), Discard is not
+# offered, and it survives a restart unchanged. Every retry replays the same
+# command ID, so T3 keeps one receipt and reports the original answer.
+# Before the fix the answer showed as "queued" with Discard, so it could be
+# replaced by another text under the same command ID.
+vault: tests/fixtures/verify-topic-answer
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/dev/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Release Worker, status: waiting, hasPendingUserInput: true}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: open-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: open-topic
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 3
+    text_order: [Release choice, Choose release timing]
+  - id: type-custom-answer
+    click_word: Custom
+    type: Release on Monday
+    text: Release on Monday
+    t3_commands: 0
+  - id: send-ack-lost
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    t3_lost_acks: 1
+    click: [748, 245]
+    wait: 3
+    text_order: [decision, unconfirmed, Choose release timing, Release on Monday, Delivery unconfirmed]
+    text_absent: Discard
+    t3_commands: 1
+    t3_receipts: 1
+  - id: restart-ack-lost-again
+    region: [0, 38, 800, 710]
+    t3_lost_acks: 1
+    restart: session
+    wait: 3
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: reopen-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: reopen-topic-unconfirmed
+    region: [0, 38, 800, 710]
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 4
+    text_order: [decision, unconfirmed, Choose release timing, Release on Monday, Delivery unconfirmed]
+    text_absent: Discard
+    t3_command_ids: 1
+    t3_receipts: 1
+  - id: retry-settles-original
+    region: [0, 38, 800, 710]
+    t3_lost_acks: 0
+    click_word: Retry
+    wait: 3
+    text_order: [decision, sent, Choose release timing, Release on Monday]
+    text_absent: Discard
+    t3_command_ids: 1
+    t3_receipts: 1

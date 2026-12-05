@@ -1,0 +1,92 @@
+# #3591 review: an answer queued while T3 is offline must not be dispatched
+# after the item was answered elsewhere (the Assistant or another device).
+# Queue offline, let the overseer log a different `answered` revision, then
+# reconnect: the fake T3 receives nothing, the answer shows as superseded and
+# can be discarded. Before the fix the reconnect dispatched it.
+vault: tests/fixtures/verify-topic-answer
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/dev/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Release Worker, status: waiting, hasPendingUserInput: true}
+  reply:
+    attempts: 1
+    kind: runtime-request.respond
+    command: {type: runtime-request.respond, threadId: worker, requestId: release-request, answers: {branch: Use main}}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: open-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: open-topic
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 3
+    text_order: [Release choice, Choose release timing]
+  - id: answer-controls
+    text_order: [Release today, Defer release, Custom answer]  # OCR misreads the small Send button next to the Cyrillic topic button
+
+  - id: type-custom-answer
+    click_word: Custom
+    type: Release on Monday
+    text: Release on Monday
+    t3_commands: 0
+  - id: disconnect
+    t3_disconnect: true
+    wait: 2
+    text: Release on Monday
+  - id: queue-answer
+    click: [748, 245]
+    wait: 1
+    text_order: [decision, queued, Choose release timing, Release on Monday]
+    t3_commands: 0
+  - id: answered-elsewhere
+    region: [0, 38, 800, 710]  # topic column
+    t3_answer_revision:
+      path: &log state/dev/cypress/ops/items/2026-12.jsonl
+      command: 0
+      line: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"at":"2026-12-04T11:18:41Z","project":"cypress","topic":{"id":"cypress/issue-2","title":"Release choice"},"kind":"decision","status":"answered","blocking":true,"title":"Choose release timing","answer":{"text":"Defer release","at":"2026-12-04T11:18:41Z","via":"assistant","operation_id":"assistant-op-1"}}
+    text: Defer release
+    t3_commands: 0
+  - id: reconnect-does-not-send
+    region: [0, 38, 800, 710]  # topic column; the manager pane would show a dispatch
+    t3_reconnect: true
+    wait: 8
+    text_order: [decision, superseded, Choose release timing, Release on Monday, Not sent]
+    t3_commands: 0
+  - id: discard-superseded-answer
+    region: [0, 38, 800, 710]  # topic column
+    click_word: Discard
+    wait: 2
+    text: Defer release
+    text_absent: superseded
+    t3_commands: 0
