@@ -637,6 +637,7 @@ impl AudioView {
         let waveform = file.waveform.clone();
         let bounds = file.bounds.clone();
         let stereo = file.waveform.as_ref().is_some_and(|wave| wave.stereo());
+        let gutter = if stereo { px(23.) } else { px(0.) };
         let focus = file.timeline_focus.is_focused(window);
         let timeline = div()
             .id("audio-waveform")
@@ -724,27 +725,23 @@ impl AudioView {
                 )
                 .absolute()
                 .inset_0()
-                .size_full(),
+                .left(gutter),
             )
             .when(stereo, |view| {
                 view.child(
-                    div()
+                    v_flex()
                         .absolute()
-                        .top_2()
-                        .left_2()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(gutter)
+                        .items_center()
+                        .justify_around()
                         .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_muted)
-                        .child("L"),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(relative(0.5))
-                        .mt_2()
-                        .left_2()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("R"),
+                        .child(div().child("L"))
+                        .child(div().child("R")),
                 )
             });
 
@@ -767,6 +764,7 @@ impl AudioView {
                     .child(timeline)
                     .child(
                         h_flex()
+                            .pl(gutter)
                             .justify_between()
                             .text_xs()
                             .text_color(palette.text_muted)
@@ -799,7 +797,10 @@ impl AudioView {
                                     .accessibility_label(play_label)
                                     .tooltip(play_label)
                                     .debug_selector(|| "audio-toggle".into())
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(|this, event, window, cx| {
+                                        if matches!(event, ClickEvent::Mouse(_)) {
+                                            this.focus_handle.focus(window, cx);
+                                        }
                                         this.toggle_play(window, cx)
                                     })),
                             )
@@ -1217,6 +1218,54 @@ mod tests {
         assert!(p1.snapshot().playing, "player 1 resumed");
 
         coordinator.release(id1);
+    }
+
+    #[gpui::test]
+    fn file_audio_play_click_routes_space_from_outside_focus(cx: &mut TestAppContext) {
+        struct AudioAndSibling {
+            audio: Entity<AudioView>,
+            sibling: FocusHandle,
+        }
+
+        impl Render for AudioAndSibling {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .child(div().id("sibling").track_focus(&self.sibling))
+                    .child(self.audio.clone())
+            }
+        }
+
+        cx.executor().allow_parking();
+        cx.update(crate::test_init);
+        let (send, receive) = mpsc::channel();
+        let mut audio = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let player = cx.new(|cx| {
+                let mut player = AudioView::new_file(root(), "tone.wav".into(), window, cx);
+                player.send = Some(send);
+                player
+            });
+            audio = Some(player.clone());
+            let sibling = cx.focus_handle();
+            sibling.focus(window, cx);
+            let view = cx.new(|_| AudioAndSibling {
+                audio: player,
+                sibling,
+            });
+            Root::new(view, window, cx)
+        });
+        visual.run_until_parked();
+        let play = visual.debug_bounds("audio-toggle").expect("Play button");
+        visual.simulate_click(play.center(), Modifiers::default());
+        assert!(matches!(receive.try_recv(), Ok(Command::Play)));
+
+        audio.unwrap().update_in(visual, |player, _, cx| {
+            player.state.lock().unwrap().playing = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("space");
+        assert!(matches!(receive.try_recv(), Ok(Command::Pause)));
     }
 
     #[gpui::test]

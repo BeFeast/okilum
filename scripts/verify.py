@@ -640,7 +640,14 @@ def replace_vault_text(vault, spec):
     source = target.read_text()
     before = spec['before']
     require(before and source.count(before) == 1, f'Expected one match in {spec["path"]}: {before!r}')
-    target.write_text(source.replace(before, expand_now(spec['after']), 1))
+    updated = source.replace(before, expand_now(spec['after']), 1)
+    if spec.get('atomic'):
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            replacement = Path(staging) / target.name
+            replacement.write_text(updated, encoding='utf-8')
+            replacement.replace(target)
+    else:
+        target.write_text(updated)
 
 
 def create_vault_text(vault, spec):

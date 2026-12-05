@@ -1,0 +1,46 @@
+# The light reader still uses a dark, inset transport over the picture.
+generate:
+  - path: Portrait.mp4
+    kind: video
+    width: 464
+    height: 848
+    segment_seconds: 5
+    audio_hz: 440
+open: Portrait.mp4
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [280, 45, 800, 700]
+ready_text: Portrait
+wait_for_vault: 20
+steps:
+  - id: paused-poster
+    wait: 0.7
+    pixels:
+      region: [655, 409, 10, 24]
+      expression: 'r>0.12 && max(r,max(g,b))<0.48 ? 1 : 0'
+      min: 200
+      max: 240
+  - id: inset-dark-transport
+    click: [683, 421]
+    wait: 0.8
+    pixels:
+      region: [355, 690, 250, 25]
+      expression: 'max(r,max(g,b))<0.4 ? 1 : 0'
+      min: 5500
+      max: 6250
+  - id: white-seek-fill
+    keys: [space]
+    wait: 0.7
+    pixels:
+      region: [332, 665, 65, 25]
+      expression: 'min(r,min(g,b))>0.85 ? 1 : 0'
+      min: 35
+      max: 400
+  - id: visible-stage-edge
+    pixels:
+      region: [304, 691, 7, 24]
+      expression: 'r>0.2 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 140
+      max: 168

@@ -17,10 +17,10 @@ mod manager;
 #[cfg(test)]
 mod snapshot_tests;
 pub use dashboard::{
-    close_t3_dashboard_chat, has_t3_dashboard_manager, note_t3_dashboard_rules_saved,
-    open_t3_dashboard_topic, open_t3_project_in_desktop, render_t3_dashboard,
-    render_t3_dashboard_manager, reset_t3_dashboard, sync_t3_dashboard_manager,
-    sync_t3_dashboard_vault, viewing_t3_dashboard,
+    close_t3_dashboard_chat, has_t3_dashboard_manager, inbox_manager_button,
+    note_t3_dashboard_rules_saved, open_t3_dashboard_topic, open_t3_project_in_desktop,
+    render_t3_dashboard, render_t3_dashboard_manager, reset_t3_dashboard,
+    sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
 };
 
 #[derive(Default, PartialEq)]

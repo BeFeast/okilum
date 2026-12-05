@@ -321,6 +321,11 @@ impl Reader {
 
 #[cfg(all(unix, feature = "brain"))]
 pub(crate) fn open_second_brain(cx: &mut App) {
+    open_brain_window(None, cx);
+}
+
+#[cfg(all(unix, feature = "brain"))]
+pub(crate) fn open_brain_window(inbox: Option<(PathBuf, String)>, cx: &mut App) {
     if !enabled(Feature::SecondBrain, cx) {
         return;
     }
@@ -333,15 +338,16 @@ pub(crate) fn open_second_brain(cx: &mut App) {
     };
     let _ = cx.open_window(options, |window, cx| {
         window.set_window_title("Okilum — Second brain");
-        let view = cx.new(|cx| {
-            workspace::Workspace::new(
+        let view = cx.new(|cx| match inbox {
+            Some((root, path)) => workspace::Workspace::for_inbox(root, path, window, cx),
+            None => workspace::Workspace::new(
                 Opts {
                     managed_workspace: true,
                     ..Opts::default()
                 },
                 window,
                 cx,
-            )
+            ),
         });
         cx.new(|cx| Root::new(view, window, cx))
     });
