@@ -30,6 +30,14 @@ pub(in crate::reader_project_navigation::t3_picker) struct TopicReplies {
     /// Drafts per item revision: a new revision starts with an empty field,
     /// so Send never pairs an old draft with the revision rendered now.
     inputs: BTreeMap<(String, u64), Entity<TextareaState>>,
+    /// The option a button put in the field, by its index in the item's
+    /// options, with the label it wrote. Send uses the index only while the
+    /// field still holds exactly that label; labels never identify options.
+    chosen: BTreeMap<(String, u64), (usize, String)>,
+    /// «Resend answer» clicks: command ID -> the item revision shown then.
+    /// An unconfirmed answer whose item changed is dispatched only against
+    /// that revision, and only once per click.
+    resend: BTreeMap<String, u64>,
     busy: bool,
     flush_on_finish: bool,
     loaded: bool,
@@ -72,6 +80,8 @@ impl TopicReplies {
             held: BTreeMap::new(),
             connection_error: None,
             inputs: BTreeMap::new(),
+            chosen: BTreeMap::new(),
+            resend: BTreeMap::new(),
             busy: false,
             flush_on_finish: false,
             loaded: false,
@@ -162,7 +172,7 @@ impl TopicReplies {
         cx.notify();
     }
 
-    fn prepare(&mut self, item: Item, text: String, cx: &mut Context<Self>) {
+    fn prepare(&mut self, item: Item, text: String, choice: Option<usize>, cx: &mut Context<Self>) {
         if !self.loaded || self.busy || self.record(&item).is_some() || text.trim().is_empty() {
             return;
         }
@@ -208,7 +218,7 @@ impl TopicReplies {
                         Some(client) => {
                             let state = client.thread_action_state(&thread)?;
                             Some(
-                                pending_answer(&state, &item, &answer.text)
+                                pending_answer(&state, &item, &answer.text, choice)
                                     .map_err(anyhow::Error::msg)?,
                             )
                         }
@@ -253,6 +263,7 @@ impl TopicReplies {
             .filter(|record| {
                 record.sequence.is_none()
                     && !record.discarded
+                    && !record.rejected
                     && record.topic_answer.as_ref().is_some_and(|answer| {
                         accepts_environment(&answer.environment_id, &identity, &self.alias)
                             && !self.errors.contains_key(&answer.item_id)
@@ -265,6 +276,7 @@ impl TopicReplies {
         }
         let journal = self.journal.clone();
         let vault = self.vault.clone();
+        let resend = std::mem::take(&mut self.resend);
         self.busy = true;
         self.flush_on_finish = false;
         cx.spawn(async move |this, cx| {
@@ -273,12 +285,15 @@ impl TopicReplies {
                 .spawn(async move {
                     let results = deliver(
                         pending,
+                        &resend,
                         || okilum_core::control_plane::load_fold(&vault),
                         |record| {
                             let state = client.thread_action_state(&record.command.thread_id)?;
                             Ok(state.allows(&record.command.intent))
                         },
-                        |record| journal.send(record, |command| client.dispatch(command)),
+                        |record, guard| {
+                            journal.send_guarded(record, guard, |command| client.dispatch(command))
+                        },
                     );
                     // A dispatch that may have started is persisted as such;
                     // show that state, not the pre-send record.
@@ -375,6 +390,21 @@ impl TopicReplies {
                         "Delivery unconfirmed: T3 may already have this answer. Okilum retries the same answer until T3 confirms it.",
                     );
                 }
+                Delivery::Changed => {
+                    controls = controls.child(
+                        "Delivery unconfirmed: T3 may already have this answer, and the item changed after it was sent. Okilum keeps it and does not send it again on its own.",
+                    );
+                    controls = controls.child(if resendable(&record, item, false) {
+                        "Resend answer sends the same command: T3 keeps one copy, and if it never received it, the answer is delivered for the revision shown. Otherwise answer in T3."
+                    } else {
+                        "Answer in T3."
+                    });
+                }
+                Delivery::Refused => {
+                    controls = controls.child(
+                        "T3 refused this answer; it was not delivered. Discard it and answer in T3.",
+                    );
+                }
                 Delivery::Discarded => {
                     controls = controls.child(
                         "Discarded. T3 may already have this answer, so this revision cannot be answered here again; answer it in T3.",
@@ -399,15 +429,29 @@ impl TopicReplies {
                         })),
                 );
             }
-            // While its revision is open, an answer that may have reached T3
-            // is settled by retrying it, never replaced: T3 keeps a receipt
-            // per command ID and would report it for any other text. Only a
-            // definite refusal lets it be discarded, and then as a tombstone
-            // that keeps the revision answerable in T3 alone.
-            if record.sequence.is_none()
-                && (matches!(delivery, Delivery::Queued | Delivery::Superseded)
-                    || (delivery == Delivery::Unconfirmed && self.errors.contains_key(&id)))
-            {
+            if delivery == Delivery::Changed && resendable(&record, item, false) {
+                let id = id.clone();
+                let command = record.command.command_id.clone();
+                let revision = item.rev;
+                buttons = buttons.child(
+                    Button::new(SharedString::from(format!("topic-answer-resend-{id}")))
+                        .small()
+                        .outline()
+                        .label("Resend answer")
+                        .disabled(self.busy || self.target.is_none())
+                        .on_click(cx.listener(move |outbox, _, _, cx| {
+                            outbox.errors.remove(&id);
+                            outbox.resend.insert(command.clone(), revision);
+                            outbox.flush(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            // An answer that may have reached T3 is settled by retrying it,
+            // never replaced, whatever revision the item has now. Only T3's
+            // explicit refusal, persisted in the journal, lets it be discarded
+            // (as a tombstone); the journal checks that again under its lock.
+            if record.sequence.is_none() && discardable(delivery) {
                 buttons = buttons.child(
                     Button::new(SharedString::from(format!("topic-answer-discard-{id}")))
                         .small()
@@ -438,12 +482,18 @@ impl TopicReplies {
                     })
                 })
                 .clone();
-            let mut options: Vec<_> = item.options.iter().collect();
-            options.sort_by_key(|option| !option.recommended);
+            self.chosen
+                .retain(|(id, rev), _| *id != item.id || *rev == item.rev);
+            let key = (item.id.clone(), item.rev);
+            // `index` is the option's position in the item, kept through the
+            // display sort so the choice never depends on label text.
+            let mut options: Vec<_> = item.options.iter().enumerate().collect();
+            options.sort_by_key(|(_, option)| !option.recommended);
             let mut buttons = h_flex().flex_wrap().gap_2();
-            for (index, option) in options.into_iter().enumerate() {
+            for (index, option) in options {
                 let label = option.label.clone();
                 let input = input.clone();
+                let key = key.clone();
                 buttons = buttons.child(
                     Button::new(SharedString::from(format!(
                         "topic-answer-{}-{index}",
@@ -456,8 +506,9 @@ impl TopicReplies {
                     } else {
                         label.clone()
                     })
-                    .on_click(cx.listener(move |_, _, window, cx| {
+                    .on_click(cx.listener(move |outbox, _, window, cx| {
                         input.update(cx, |state, cx| state.set_value(label.clone(), window, cx));
+                        outbox.chosen.insert(key.clone(), (index, label.clone()));
                     })),
                 );
             }
@@ -474,7 +525,12 @@ impl TopicReplies {
                             .disabled(self.busy)
                             .on_click(cx.listener(move |outbox, _, _, cx| {
                                 let text = input.read(cx).value().to_string();
-                                outbox.prepare(item.clone(), text, cx);
+                                let choice = outbox
+                                    .chosen
+                                    .get(&key)
+                                    .filter(|(_, label)| *label == text)
+                                    .map(|(index, _)| *index);
+                                outbox.prepare(item.clone(), text, choice, cx);
                             })),
                     ),
             );
@@ -569,6 +625,34 @@ enum Delivery {
     /// Discarded after a dispatch had started: never sent again, and this
     /// revision cannot be answered here.
     Discarded,
+    /// Dispatch started without an acknowledgement, and the item is no
+    /// longer that open revision. Never dispatched automatically, never
+    /// discardable; only an explicit resend against the shown revision, or
+    /// the overseer recording the operation, settles it.
+    Changed,
+    /// T3 explicitly refused the command: discardable.
+    Refused,
+}
+
+/// Whether «Discard answer» is offered. Never for an answer T3 may hold.
+fn discardable(delivery: Delivery) -> bool {
+    matches!(
+        delivery,
+        Delivery::Queued | Delivery::Superseded | Delivery::Refused
+    )
+}
+
+fn same_target(record: &Record, item: &Item) -> bool {
+    record.topic_answer.as_ref().is_some_and(|retained| {
+        target(item).is_some_and(|(env, thread)| {
+            env == retained.environment_id && thread == record.command.thread_id
+        })
+    })
+}
+
+/// Whether an unconfirmed answer may be resent to the item as it is now.
+fn resendable(record: &Record, item: &Item, superseded: bool) -> bool {
+    item.status == Status::Open && !superseded && same_target(record, item)
 }
 
 impl Delivery {
@@ -581,6 +665,8 @@ impl Delivery {
             Self::Conflict => "conflict",
             Self::Superseded => "superseded",
             Self::Discarded => "discarded",
+            Self::Changed => "unconfirmed",
+            Self::Refused => "refused",
         }
     }
 }
@@ -605,21 +691,15 @@ fn reconcile(record: &Record, item: &Item, superseded: bool) -> Delivery {
     if record.discarded {
         return Delivery::Discarded;
     }
-    let same_target = target(item).is_some_and(|(env, thread)| {
-        env == retained.environment_id && thread == record.command.thread_id
-    });
-    if item.status == Status::Open
-        && !superseded
-        && item.rev == retained.item_revision
-        && same_target
-    {
-        if record.dispatch_started {
-            Delivery::Unconfirmed
-        } else {
-            Delivery::Queued
-        }
-    } else {
-        Delivery::Superseded
+    if record.rejected {
+        return Delivery::Refused;
+    }
+    let current = item.rev == retained.item_revision && resendable(record, item, superseded);
+    match (record.dispatch_started, current) {
+        (true, true) => Delivery::Unconfirmed,
+        (true, false) => Delivery::Changed,
+        (false, true) => Delivery::Queued,
+        (false, false) => Delivery::Superseded,
     }
 }
 
@@ -650,41 +730,110 @@ fn incomplete(problems: &[Problem]) -> Option<String> {
     ))
 }
 
-/// Delivers retained answers one at a time. The logs are reloaded right
-/// before each dispatch, so an item answered elsewhere while an earlier
-/// record was in flight is not sent. A pending-request response is checked
-/// against T3's live request before dispatch, unless T3 may already hold it.
+/// The stop a send guard reports: why the answer was not dispatched now.
+type Guard<'a> = &'a dyn Fn(&Record) -> Result<(), Outcome>;
+
+/// Delivers retained answers one at a time. The logs are reloaded before
+/// each record, and again by the journal's guard under its lock right before
+/// the dispatch-started marker, after any live request check and any wait for
+/// the lock. A revision, withdrawal or partial line that arrives meanwhile
+/// stops the send before anything is written. A pending-request response is
+/// checked against T3's live request first, unless T3 may already hold it.
+/// `resend` holds explicit «Resend answer» clicks (command ID -> revision).
 fn deliver(
     pending: Vec<Record>,
+    resend: &BTreeMap<String, u64>,
     load: impl Fn() -> Fold,
     live_allows: impl Fn(&Record) -> anyhow::Result<bool>,
-    send: impl Fn(&Record) -> anyhow::Result<Record>,
+    send: impl Fn(&Record, Guard<'_>) -> anyhow::Result<Result<Record, Outcome>>,
 ) -> Vec<(Record, Outcome)> {
     pending
         .into_iter()
         .map(|record| {
-            let fold = load();
-            let outcome = if let Some(reason) = incomplete(&fold.problems) {
-                Outcome::Held(reason)
-            } else if dispatchable(&record, &fold).is_none() {
-                Outcome::Skipped
-            } else if matches!(record.command.intent, Intent::Respond { .. })
-                && !record.dispatch_started
-            {
-                match live_allows(&record) {
-                    Ok(true) => Outcome::Sent(Box::new(send(&record))),
-                    Ok(false) => Outcome::Refused(
-                        "T3's request no longer accepts this answer; it was not sent. Discard it and answer in T3."
-                            .into(),
-                    ),
-                    Err(error) => Outcome::Held(format!("Held: {error:#}")),
+            let confirmed = resend.get(&record.command.command_id).copied();
+            let outcome = match check(&record, &load(), confirmed) {
+                Err(outcome) => outcome,
+                Ok(()) => {
+                    let live = (matches!(record.command.intent, Intent::Respond { .. })
+                        && !record.dispatch_started)
+                        .then(|| live_allows(&record));
+                    match live {
+                        Some(Ok(false)) => Outcome::Refused(
+                            "T3's request no longer accepts this answer; it was not sent. Discard it and answer in T3."
+                                .into(),
+                        ),
+                        Some(Err(error)) => Outcome::Held(format!("Held: {error:#}")),
+                        Some(Ok(true)) | None => {
+                            let guard = |disk: &Record| {
+                                let fold = load();
+                                check(disk, &fold, confirmed).map_err(|outcome| match outcome {
+                                    Outcome::Skipped => Outcome::Held(changed(disk, &fold)),
+                                    other => other,
+                                })
+                            };
+                            match send(&record, &guard) {
+                                Ok(Ok(sent)) => Outcome::Sent(Box::new(Ok(sent))),
+                                Ok(Err(stop)) => stop,
+                                Err(error) => Outcome::Sent(Box::new(Err(error))),
+                            }
+                        }
+                    }
                 }
-            } else {
-                Outcome::Sent(Box::new(send(&record)))
             };
             (record, outcome)
         })
         .collect()
+}
+
+/// Whether `record` may be dispatched against `fold`: a complete fold whose
+/// latest revision of the item is still the one it was retained for, or, for
+/// an explicit resend of an unconfirmed answer, still the revision shown.
+fn check(record: &Record, fold: &Fold, confirmed: Option<u64>) -> Result<(), Outcome> {
+    if let Some(reason) = incomplete(&fold.problems) {
+        return Err(Outcome::Held(reason));
+    }
+    if dispatchable(record, fold).is_some() {
+        return Ok(());
+    }
+    let (Some(confirmed), Some(folded)) = (confirmed, latest(record, fold)) else {
+        return Err(Outcome::Skipped);
+    };
+    let superseded = view::is_superseded(folded);
+    match reconcile(record, &folded.item, superseded) {
+        Delivery::Changed
+            if folded.item.rev == confirmed && resendable(record, &folded.item, superseded) =>
+        {
+            Ok(())
+        }
+        Delivery::Changed => Err(Outcome::Held(format!(
+            "Held: the item changed again (now revision {}); review it before resending.",
+            folded.item.rev
+        ))),
+        _ => Err(Outcome::Skipped),
+    }
+}
+
+/// Why a send that passed its first check was stopped by the guard.
+fn changed(record: &Record, fold: &Fold) -> String {
+    match latest(record, fold) {
+        Some(folded) => {
+            let status = format!("{:?}", folded.item.status).to_lowercase();
+            format!(
+                "Held: the item changed while the answer was being sent (now revision {}, {status}); it was not sent.",
+                folded.item.rev
+            )
+        }
+        None => {
+            "Held: the item left the logs while the answer was being sent; it was not sent.".into()
+        }
+    }
+}
+
+fn latest<'a>(record: &Record, fold: &'a Fold) -> Option<&'a FoldedItem> {
+    let retained = record.topic_answer.as_ref()?;
+    fold.items()
+        .filter(|folded| folded.item.id == retained.item_id)
+        .max_by_key(|folded| folded.item.rev)
 }
 
 /// The record's delivery state against `fold`, if it may be dispatched. An
@@ -693,11 +842,7 @@ fn dispatchable(record: &Record, fold: &Fold) -> Option<Delivery> {
     if !fold.problems.is_empty() {
         return None;
     }
-    let retained = record.topic_answer.as_ref()?;
-    let folded = fold
-        .items()
-        .filter(|folded| folded.item.id == retained.item_id)
-        .max_by_key(|folded| folded.item.rev)?;
+    let folded = latest(record, fold)?;
     Some(reconcile(record, &folded.item, view::is_superseded(folded)))
         .filter(|delivery| matches!(delivery, Delivery::Queued | Delivery::Unconfirmed))
 }
@@ -707,7 +852,12 @@ fn dispatchable(record: &Record, fold: &Fold) -> Option<Delivery> {
 /// sends its exact value, a multi-select sends a one-element array, and a
 /// custom text needs a question that allows one. Anything else is answered in
 /// T3, never approximated.
-fn pending_answer(state: &State, item: &Item, text: &str) -> Result<Intent, String> {
+fn pending_answer(
+    state: &State,
+    item: &Item,
+    text: &str,
+    choice: Option<usize>,
+) -> Result<Intent, String> {
     let Some(Reply::T3PendingRequest {
         request_id,
         question_ids,
@@ -735,13 +885,51 @@ fn pending_answer(state: &State, item: &Item, text: &str) -> Result<Intent, Stri
         return Err("The live request asks another question; answer it in T3.".into());
     }
     let text = text.trim();
-    let option = question["options"].as_array().and_then(|options| {
-        options.iter().find_map(|option| {
-            let value = option["value"].as_str().or(option["label"].as_str())?;
-            (option["label"].as_str().map(str::trim) == Some(text) || value == text)
-                .then(|| value.to_owned())
-        })
-    });
+    let live_options = question["options"].as_array().cloned().unwrap_or_default();
+    let value_of = |option: &serde_json::Value| {
+        option["value"]
+            .as_str()
+            .or(option["label"].as_str())
+            .map(str::to_owned)
+    };
+    // An option is identified by its position, never by label text: a label
+    // can equal another option's value. The live request must list the same
+    // options (count, and the label at that position, as a guard only).
+    let option = match choice {
+        Some(index) => {
+            let shown = item
+                .options
+                .get(index)
+                .ok_or("The chosen option is not in this item; answer in T3.")?;
+            let live = live_options
+                .get(index)
+                .filter(|_| live_options.len() == item.options.len())
+                .filter(|live| live["label"].as_str().map(str::trim) == Some(shown.label.trim()))
+                .ok_or("T3's options for this request differ from the item's; answer in T3.")?;
+            let value = value_of(live).ok_or("T3's option has no value; answer in T3.")?;
+            if live_options
+                .iter()
+                .filter(|option| value_of(option).as_deref() == Some(value.as_str()))
+                .count()
+                != 1
+            {
+                return Err("Two of T3's options share this value; answer in T3.".into());
+            }
+            Some(value)
+        }
+        None => {
+            if live_options.iter().any(|option| {
+                option["label"].as_str().map(str::trim) == Some(text)
+                    || value_of(option).as_deref().map(str::trim) == Some(text)
+            }) {
+                return Err(
+                    "This text matches one of the listed options; use that option's button instead."
+                        .into(),
+                );
+            }
+            None
+        }
+    };
     let value = match option {
         Some(value)
             if question["multiSelect"] == true
@@ -1086,18 +1274,41 @@ mod tests {
 
     // ---- #3591 review regressions ----
 
-    use super::{deliver, inline_send, pending_answer, Outcome, State};
+    use super::{deliver, discardable, inline_send, pending_answer, Guard, Outcome, State};
     use okilum_t3::actions::{Intent, Request};
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    /// `send` for `deliver` without a journal: the guard runs, then `send`.
+    fn guarded(
+        send: impl Fn(&Record) -> anyhow::Result<Record>,
+    ) -> impl Fn(&Record, Guard<'_>) -> anyhow::Result<Result<Record, Outcome>> {
+        move |record, guard| {
+            Ok(match guard(record) {
+                Ok(()) => Ok(send(record)?),
+                Err(stop) => Err(stop),
+            })
+        }
+    }
+
+    fn none() -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
 
     fn pending_item(question_ids: &[&str]) -> Item {
-        item(json!({
+        let mut item = item(json!({
             "kind": "t3_pending_request",
             "env": "fixture",
             "thread_id": "worker",
             "request_id": "req-1",
             "question_ids": question_ids
-        }))
+        }));
+        item.options = serde_json::from_value(json!([
+            {"key": "a", "label": "Use main", "recommended": true},
+            {"key": "b", "label": "Use staging"}
+        ]))
+        .unwrap();
+        item
     }
 
     fn live(question: serde_json::Value, mode: &str) -> State {
@@ -1132,25 +1343,37 @@ mod tests {
     fn a_pending_request_is_answered_per_its_live_question_contract() {
         let several = pending_item(&["first", "second"]);
         assert!(!inline_send(&several));
-        assert!(pending_answer(&State::default(), &several, "Confirmed").is_err());
+        assert!(pending_answer(&State::default(), &several, "Confirmed", None).is_err());
         assert!(inline_send(&pending_item(&["branch"])));
 
         let one = pending_item(&["branch"]);
         let options = json!([{"label": "Use main", "value": "main"},
                              {"label": "Use staging", "value": "staging"}]);
         let question = json!({"id": "branch", "question": "Which branch?", "options": options});
-        // An option label sends the option's value, not the label.
-        let intent = pending_answer(&live(question.clone(), "live"), &one, "Use main").unwrap();
+        // A chosen option sends the option's value, not the label.
+        let intent =
+            pending_answer(&live(question.clone(), "live"), &one, "Use main", Some(0)).unwrap();
         assert_eq!(answers(&intent), json!({"branch": "main"}));
         // Custom text is allowed unless the question forbids it.
-        let intent =
-            pending_answer(&live(question.clone(), "live"), &one, "Use a fix branch").unwrap();
+        let intent = pending_answer(
+            &live(question.clone(), "live"),
+            &one,
+            "Use a fix branch",
+            None,
+        )
+        .unwrap();
         assert_eq!(answers(&intent), json!({"branch": "Use a fix branch"}));
         let mut closed = question.clone();
         closed["allowCustomAnswer"] = json!(false);
-        assert!(pending_answer(&live(closed.clone(), "live"), &one, "Use a fix branch").is_err());
+        assert!(pending_answer(
+            &live(closed.clone(), "live"),
+            &one,
+            "Use a fix branch",
+            None
+        )
+        .is_err());
         assert_eq!(
-            answers(&pending_answer(&live(closed, "live"), &one, "Use staging").unwrap()),
+            answers(&pending_answer(&live(closed, "live"), &one, "Use staging", Some(1)).unwrap()),
             json!({"branch": "staging"})
         );
         // A multi-select sends an array of exact values.
@@ -1158,22 +1381,22 @@ mod tests {
         multi["multiSelect"] = json!(true);
         multi["allowCustomAnswer"] = json!(false);
         assert_eq!(
-            answers(&pending_answer(&live(multi, "live"), &one, "Use main").unwrap()),
+            answers(&pending_answer(&live(multi, "live"), &one, "Use main", Some(0)).unwrap()),
             json!({"branch": ["main"]})
         );
         // The live request asking another or several questions: answer in T3.
         let mut renamed = question.clone();
         renamed["id"] = json!("other");
-        assert!(pending_answer(&live(renamed, "live"), &one, "Use main").is_err());
+        assert!(pending_answer(&live(renamed, "live"), &one, "Use main", Some(0)).is_err());
         let mut state = live(question.clone(), "live");
         state.requests[0].item["questions"] =
             json!([question.clone(), {"id": "extra", "question": "And?"}]);
-        assert!(pending_answer(&state, &one, "Use main").is_err());
+        assert!(pending_answer(&state, &one, "Use main", Some(0)).is_err());
         // No live request, or not answerable: nothing is built.
-        assert!(pending_answer(&State::default(), &one, "Use main").is_err());
+        assert!(pending_answer(&State::default(), &one, "Use main", Some(0)).is_err());
         let mut gone = live(question, "live");
         gone.requests[0].answerable = false;
-        assert!(pending_answer(&gone, &one, "Use main").is_err());
+        assert!(pending_answer(&gone, &one, "Use main", Some(0)).is_err());
     }
 
     fn line(item: &Item) -> String {
@@ -1235,7 +1458,13 @@ mod tests {
         ] {
             let logs = fold(&logs);
             assert!(!logs.problems.is_empty());
-            let results = deliver(vec![queued.clone()], || logs.clone(), |_| Ok(true), send);
+            let results = deliver(
+                vec![queued.clone()],
+                &none(),
+                || logs.clone(),
+                |_| Ok(true),
+                guarded(send),
+            );
             assert!(matches!(results[0].1, Outcome::Held(_)));
             assert!(dispatchable(&queued, &logs).is_none());
         }
@@ -1250,15 +1479,22 @@ mod tests {
             });
         let results = deliver(
             vec![queued.clone()],
+            &none(),
             || unreadable.clone(),
             |_| Ok(true),
-            send,
+            guarded(send),
         );
         assert!(matches!(results[0].1, Outcome::Held(_)));
         assert_eq!(*sent.borrow(), 0);
         // Positive control: the complete fold sends it.
         let complete = fold(&[("state/dev/demo/ops/items/2026-12.jsonl", line(&open))]);
-        let results = deliver(vec![queued], || complete.clone(), |_| Ok(true), send);
+        let results = deliver(
+            vec![queued],
+            &none(),
+            || complete.clone(),
+            |_| Ok(true),
+            guarded(send),
+        );
         assert!(matches!(results[0].1, Outcome::Sent(ref sent) if sent.is_ok()));
         assert_eq!(*sent.borrow(), 1);
     }
@@ -1282,6 +1518,7 @@ mod tests {
         let sent = RefCell::new(Vec::new());
         let results = deliver(
             records,
+            &none(),
             || {
                 let text = logs.borrow().join(
                     "
@@ -1293,7 +1530,7 @@ mod tests {
                 )])
             },
             |_| Ok(true),
-            |record| {
+            guarded(|record| {
                 sent.borrow_mut().push(record.command.command_id.clone());
                 // The Assistant answers the second item meanwhile.
                 let mut by_assistant = second.clone();
@@ -1305,7 +1542,7 @@ mod tests {
                 );
                 logs.borrow_mut().push(line(&by_assistant));
                 Ok(record.clone())
-            },
+            }),
         );
         assert_eq!(sent.borrow().len(), 1);
         assert!(matches!(results[0].1, Outcome::Sent(ref sent) if sent.is_ok()));
@@ -1322,8 +1559,9 @@ mod tests {
         let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
         let open = pending_item(&["branch"]);
         let question = json!({"id": "branch", "question": "Which branch?",
-            "options": [{"label": "Use main", "value": "main"}]});
-        let intent = pending_answer(&live(question, "live"), &open, "Use main").unwrap();
+            "options": [{"label": "Use main", "value": "main"},
+                        {"label": "Use staging", "value": "staging"}]});
+        let intent = pending_answer(&live(question, "live"), &open, "Use main", Some(0)).unwrap();
         let answer = TopicAnswer {
             item_id: open.id.clone(),
             item_revision: open.rev,
@@ -1335,22 +1573,30 @@ mod tests {
             .unwrap();
         let logs = fold(&[("state/dev/demo/ops/items/2026-12.jsonl", line(&open))]);
         let never = |_: &Record| -> anyhow::Result<Record> { panic!("refused answer was sent") };
-        let refused = deliver(vec![queued.clone()], || logs.clone(), |_| Ok(false), never);
+        let refused = deliver(
+            vec![queued.clone()],
+            &none(),
+            || logs.clone(),
+            |_| Ok(false),
+            guarded(never),
+        );
         assert!(matches!(refused[0].1, Outcome::Refused(_)));
         let offline = deliver(
             vec![queued.clone()],
+            &none(),
             || logs.clone(),
             |_| Err(anyhow::anyhow!("T3 is unreachable")),
-            never,
+            guarded(never),
         );
         assert!(matches!(offline[0].1, Outcome::Held(_)));
         let mut started = queued;
         started.dispatch_started = true;
         let retried = deliver(
             vec![started],
+            &none(),
             || logs.clone(),
             |_| panic!("an answer T3 may hold is retried as is"),
-            |record| Ok(record.clone()),
+            guarded(|record| Ok(record.clone())),
         );
         assert!(matches!(retried[0].1, Outcome::Sent(ref sent) if sent.is_ok()));
     }
@@ -1373,7 +1619,17 @@ mod tests {
         assert_eq!(reconcile(&retained, &open, false), Delivery::Unconfirmed);
         let logs = fold(&[("state/dev/demo/ops/items/2026-12.jsonl", line(&open))]);
         assert_eq!(dispatchable(&retained, &logs), Some(Delivery::Unconfirmed));
-        let tombstone = journal().discard_topic_answer(&retained).unwrap().unwrap();
+        assert!(!discardable(Delivery::Unconfirmed));
+        assert!(journal().discard_topic_answer(&retained).is_err());
+        // Only T3's explicit refusal makes it discardable.
+        assert!(journal()
+            .send(&retained, |_| Err(okilum_t3::stream::StreamError::Rejected))
+            .is_err());
+        let refused = journal().records().unwrap().pop().unwrap();
+        assert_eq!(reconcile(&refused, &open, false), Delivery::Refused);
+        assert!(discardable(Delivery::Refused));
+        assert!(dispatchable(&refused, &logs).is_none());
+        let tombstone = journal().discard_topic_answer(&refused).unwrap().unwrap();
         assert_eq!(reconcile(&tombstone, &open, false), Delivery::Discarded);
         assert!(dispatchable(&tombstone, &logs).is_none());
         let answer = TopicAnswer {
@@ -1387,5 +1643,216 @@ mod tests {
                 answer_intent(&open, "Defer release", op)
             })
             .is_err());
+    }
+    fn revised(item: &Item, title: &str) -> Item {
+        let mut next = item.clone();
+        next.rev += 1;
+        next.title = title.into();
+        next
+    }
+
+    /// #3591 review 105762, finding 1: T3 committed A, the acknowledgement
+    /// was lost, then Sync delivered an open rev 2 (a wording correction).
+    /// A stays `unconfirmed` (not "Not sent"), is never dispatched on its
+    /// own, cannot be discarded, and blocks a new answer for rev 2. An
+    /// explicit resend against rev 2 replays A's command ID (T3 returns A's
+    /// receipt); a resend confirmed against an older revision is held.
+    #[test]
+    fn an_unconfirmed_answer_survives_a_new_revision_and_settles_by_its_command_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let open = item(json!({"kind": "t3_thread", "env": "fixture", "thread_id": "manager"}));
+        let a = queue(&journal(), &open, "Release on Monday");
+        // T3's receipts: a known command ID returns its first sequence.
+        let receipts = RefCell::new(BTreeMap::<String, u64>::new());
+        let commit = |command: &okilum_t3::actions::Command| {
+            let mut receipts = receipts.borrow_mut();
+            let next = receipts.len() as u64 + 40;
+            *receipts.entry(command.command_id.clone()).or_insert(next)
+        };
+        assert!(journal()
+            .send(&a, |command| {
+                commit(command);
+                Err(okilum_t3::stream::StreamError::Closed)
+            })
+            .is_err());
+        let retained = journal().records().unwrap().pop().unwrap();
+
+        let rev2 = revised(&open, "Choose release timing (corrected)");
+        let logs = RefCell::new(fold(&[(
+            "state/dev/demo/ops/items/2026-12.jsonl",
+            format!("{}\n{}", line(&open), line(&rev2)),
+        )]));
+        let delivery = reconcile(&retained, &rev2, false);
+        assert_eq!(delivery, Delivery::Changed);
+        assert_eq!(delivery.label(), "unconfirmed");
+        assert!(!discardable(delivery));
+        assert!(journal().discard_topic_answer(&retained).is_err());
+        let b = TopicAnswer {
+            item_id: rev2.id.clone(),
+            item_revision: rev2.rev,
+            environment_id: "fixture".into(),
+            text: "Defer release".into(),
+        };
+        assert!(journal()
+            .prepare_topic_answer("manager", &operation(&rev2), b, |op| {
+                answer_intent(&rev2, "Defer release", op)
+            })
+            .is_err());
+
+        let dispatches = RefCell::new(0);
+        let send = &|record: &Record, guard: Guard<'_>| {
+            journal().send_guarded(record, guard, |command| {
+                *dispatches.borrow_mut() += 1;
+                assert_eq!(command, &a.command, "the original command, unchanged");
+                Ok(commit(command))
+            })
+        };
+        // Reconnect: no automatic dispatch against the changed item.
+        let results = deliver(
+            vec![retained.clone()],
+            &none(),
+            || logs.borrow().clone(),
+            |_| panic!("no live check for a started answer"),
+            send,
+        );
+        assert!(matches!(results[0].1, Outcome::Skipped));
+        assert_eq!(*dispatches.borrow(), 0);
+        // A resend confirmed against rev 1 while the logs show rev 2: held.
+        let stale = BTreeMap::from([(a.command.command_id.clone(), open.rev)]);
+        let results = deliver(
+            vec![retained.clone()],
+            &stale,
+            || logs.borrow().clone(),
+            |_| panic!("no live check for a started answer"),
+            send,
+        );
+        assert!(matches!(results[0].1, Outcome::Held(_)));
+        assert_eq!(*dispatches.borrow(), 0);
+        // Resend against rev 2: same command ID, T3 reports A's receipt.
+        let shown = BTreeMap::from([(a.command.command_id.clone(), rev2.rev)]);
+        let results = deliver(
+            vec![retained],
+            &shown,
+            || logs.borrow().clone(),
+            |_| panic!("no live check for a started answer"),
+            send,
+        );
+        assert!(
+            matches!(&results[0].1, Outcome::Sent(sent) if sent.as_ref().as_ref().is_ok_and(|r| r.sequence == Some(40)))
+        );
+        assert_eq!(*dispatches.borrow(), 1);
+        assert_eq!(receipts.borrow().len(), 1);
+    }
+
+    /// #3591 review 105762, finding 2: Sync appends a newer revision (or a
+    /// partial line of one) while the live T3 check is in flight. The guard
+    /// reloads the logs under the journal lock right before the marker, so
+    /// nothing is dispatched or marked, and the answer stays discardable.
+    #[test]
+    fn a_revision_written_during_the_live_check_is_not_dispatched() {
+        let question = json!({"id": "branch", "question": "Which branch?",
+            "options": [{"label": "Use main", "value": "main"},
+                        {"label": "Use staging", "value": "staging"}]});
+        let open = pending_item(&["branch"]);
+        let mut withdrawn = revised(&open, "Confirm the working branch");
+        withdrawn.status = Status::Withdrawn;
+        for appended in [
+            line(&withdrawn),
+            line(&revised(&open, "Confirm the branch again")),
+            r#"{"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"#
+                .to_string(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+            let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+            let intent =
+                pending_answer(&live(question.clone(), "live"), &open, "Use main", Some(0))
+                    .unwrap();
+            let answer = TopicAnswer {
+                item_id: open.id.clone(),
+                item_revision: open.rev,
+                environment_id: "fixture".into(),
+                text: "Use main".into(),
+            };
+            let queued = journal
+                .prepare_topic_answer("worker", &operation(&open), answer, |_| intent)
+                .unwrap();
+            let logs = RefCell::new(vec![line(&open)]);
+            let dispatches = RefCell::new(0);
+            let results = deliver(
+                vec![queued.clone()],
+                &none(),
+                || {
+                    let text = logs.borrow().join("\n");
+                    okilum_core::control_plane::fold_logs([(
+                        "state/dev/demo/ops/items/2026-12.jsonl",
+                        text.as_bytes(),
+                    )])
+                },
+                |_| {
+                    // T3 still holds the request; Sync writes meanwhile.
+                    logs.borrow_mut().push(appended.clone());
+                    Ok(true)
+                },
+                |record, guard| {
+                    journal.send_guarded(record, guard, |_| {
+                        *dispatches.borrow_mut() += 1;
+                        Ok(1)
+                    })
+                },
+            );
+            assert_eq!(*dispatches.borrow(), 0, "dispatched after {appended}");
+            assert!(matches!(results[0].1, Outcome::Held(_)));
+            let disk = journal.records().unwrap().pop().unwrap();
+            assert!(!disk.dispatch_started, "an aborted send left a marker");
+            assert_eq!(reconcile(&disk, &open, false), Delivery::Queued);
+        }
+    }
+
+    /// #3591 review 105762, finding 3: one option's label equals another's
+    /// value. The button is identified by its position, so it sends its own
+    /// value; typed text equal to any label or value is refused; a live
+    /// request whose options differ from the item's is answered in T3.
+    #[test]
+    fn an_option_is_sent_by_its_position_never_by_its_label() {
+        let mut one = pending_item(&["branch"]);
+        one.options = serde_json::from_value(json!([
+            {"key": "a", "label": "Public staging"},
+            {"key": "b", "label": "staging"}
+        ]))
+        .unwrap();
+        let options = json!([{"label": "Public staging", "value": "staging"},
+                             {"label": "staging", "value": "private-staging"}]);
+        let question = json!({"id": "branch", "question": "Where?", "options": options});
+        let state = live(question.clone(), "live");
+        assert_eq!(
+            answers(&pending_answer(&state, &one, "staging", Some(1)).unwrap()),
+            json!({"branch": "private-staging"})
+        );
+        assert_eq!(
+            answers(&pending_answer(&state, &one, "Public staging", Some(0)).unwrap()),
+            json!({"branch": "staging"})
+        );
+        for typed in ["staging", "Public staging", "private-staging"] {
+            assert!(
+                pending_answer(&state, &one, typed, None).is_err(),
+                "{typed}"
+            );
+        }
+        let mut reordered = question.clone();
+        reordered["options"] = json!([{"label": "staging", "value": "private-staging"},
+                                      {"label": "Public staging", "value": "staging"}]);
+        assert!(pending_answer(&live(reordered, "live"), &one, "staging", Some(1)).is_err());
+        let mut extra = question.clone();
+        extra["options"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"label": "prod", "value": "prod"}));
+        assert!(pending_answer(&live(extra, "live"), &one, "staging", Some(1)).is_err());
+        let mut shared = question;
+        shared["options"][1]["value"] = json!("staging");
+        assert!(pending_answer(&live(shared, "live"), &one, "staging", Some(1)).is_err());
     }
 }

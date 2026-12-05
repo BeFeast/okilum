@@ -310,23 +310,75 @@ why the answer is held, and the next flush or «Retry answer» checks again. A
 queued pending-request response is also checked against T3's live request
 right before dispatch. An item that was answered elsewhere (another
 operation), revised, or is missing from the logs keeps its answer unsent; the
-topic shows it as `superseded` with a «Discard answer» button. An answer whose
+topic shows it as `superseded` with a «Discard answer» button, unless its
+dispatch had started (see the state machine below). An answer whose
 operation the overseer already recorded shows `answered` and is not sent
 again. An acknowledgement marks the reply `sent` locally and prevents further
 dispatch of that command. Only a later `answered` revision with the same
 operation ID confirms that reply in the topic. The legacy
 `ops/oleg-questions.md` reply path remains available.
 
-The journal marks an answer as dispatch-started, durably, before its first RPC.
-From then on T3 may hold a receipt for that command ID even if the
-acknowledgement was lost, so the answer is `unconfirmed`: its payload is
-immutable, «Discard answer» is not offered, and only a retry of the same
-command settles it (T3 returns the original receipt for a known command ID).
-An unconfirmed answer is retried as is, without the live request check, which
-it already passed. If T3 definitely refuses it, the answer can be discarded,
-but it stays in the journal as a `discarded` tombstone: it is never sent, and
-no other text can be retained for that revision, which must then be answered
-in T3. An answer discarded before its dispatch started is removed.
+#### Answer journal state machine
+
+One retained answer is one journal record for one item revision, keyed by
+its command ID (`okilum-<operation ID>`). Records are also grouped by item
+ID: while any record of an item is unacknowledged and not discarded, no
+answer to any revision of that item can be retained. The record's state comes
+from durable fields only (`dispatch_started`, `rejected`, `sequence`,
+`discarded`); in-memory errors never widen what the user may do.
+
+| State | Fields | Meaning |
+|---|---|---|
+| `queued` | not started | Retained, never handed to T3 |
+| `unconfirmed` | started, no sequence, not rejected | T3 may hold a receipt for the command ID |
+| `refused` | started, `rejected` | T3 explicitly refused the command (non-success exit) |
+| `sent` | sequence | T3 acknowledged it |
+| `discarded` | started, `discarded` | Tombstone: never sent again, reserves the command ID |
+| (removed) | no file | Discarded before dispatch started |
+
+The topic shows these against the item's latest folded revision: `queued`
+becomes `superseded` and `unconfirmed` stays `unconfirmed` (with «the item
+changed») when the retained revision is no longer the open, unsuperseded
+revision with the same reply target. `sent` becomes `answered` or `conflict`
+when the overseer records the operation.
+
+Events, and what each state does with them:
+
+| Event | `queued` | `unconfirmed` | `refused` | `sent` / `discarded` |
+|---|---|---|---|---|
+| Flush or Retry, same revision open | guard, then marker, then RPC | guard, then RPC with the same command | not dispatched | not dispatched |
+| Guard finds a newer revision, a changed status or an incomplete fold | aborts before the marker: stays `queued`, held, the new revision shown | not dispatched, stays `unconfirmed` | — | — |
+| New revision (Sync) | `superseded`: never dispatched, Discard offered | stays `unconfirmed`: no automatic dispatch, no Discard, no new answer for the item; «Resend answer» only by explicit click against the revision shown | Discard offered | no change |
+| «Resend answer» on revision N | — | guard requires the latest revision to still be N and open, then RPC with the original command | — | — |
+| Acknowledgement | `sent` | `sent` (T3 returns the original receipt for a known command ID) | `sent` | — |
+| Lost acknowledgement, transport error, HTTP 401/5xx, pairing error | `unconfirmed` (the marker is durable) | stays `unconfirmed` | — | — |
+| Explicit T3 rejection (non-success exit) | `refused` | `refused` | stays | — |
+| Live request check refuses (pending requests, before the marker) | stays `queued`, error shown, Discard offered | not checked: retried as is | — | — |
+| Crash before the marker | stays `queued` | — | — | — |
+| Crash after the marker, before the acknowledgement is saved | `unconfirmed` | stays `unconfirmed` | — | — |
+| Discard | file removed | refused by the journal under its lock | tombstone `discarded` | refused / no change |
+| New answer for the same item | refused: discard first | refused: resend it or answer in T3 | refused: discard first | allowed for a later revision only |
+
+The guard runs inside the journal lock, after the disk record is re-read and
+immediately before the dispatch-started marker is written. It reloads the
+vault's item logs and requires a complete fold whose latest revision of the
+item is still the one the send was for. A guard failure writes nothing, so an
+aborted send never looks as if it might have reached T3. Between the guard and
+the RPC there is only the marker's fsync.
+
+A pending request's response to a question with options names the chosen
+option by its index in the item's options and takes the exact `value` of the
+live T3 option at that index. The live request must have the same number of
+options and the same label at that index; otherwise the answer is refused and
+must be given in T3. Typed text that equals any live option's label or value is
+refused too: the option button must be used, so a label that equals another
+option's value can never select the wrong option.
+
+T3 reports a command it refused with a non-success exit. Okilum treats that as
+an explicit rejection and persists `rejected`: T3's receipt for that command ID
+is then rejected, so a retry cannot deliver it. A discarded refused answer stays
+as a tombstone, because T3 would report the earlier rejection for any text sent
+under the same command ID; that revision must be answered in T3.
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 

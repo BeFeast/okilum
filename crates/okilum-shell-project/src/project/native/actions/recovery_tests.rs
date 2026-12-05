@@ -500,6 +500,7 @@ async fn history_failure_stays_connected_and_exact_dismissals_survive_navigation
         sequence: None,
         topic_answer: None,
         dispatch_started: false,
+        rejected: false,
         discarded: false,
     };
     view.update_in(visual, |view, window, cx| {

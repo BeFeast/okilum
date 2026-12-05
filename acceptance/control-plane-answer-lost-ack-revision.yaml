@@ -1,0 +1,94 @@
+# #3591 review 105762, finding 1: T3 commits an answer but the acknowledgement
+# is lost, and before the overseer records it, Sync delivers an open rev 2 (a
+# wording correction). The answer stays "unconfirmed" with no Discard and no
+# new answer field, and is not sent again on its own. «Resend answer» replays
+# the original command ID: T3 keeps one receipt and reports the original,
+# which settles A; only then does rev 2 offer a new answer field.
+# On e6a180abb the rev 2 view showed "superseded" / "Not sent" with Discard,
+# so the user could tombstone A and send B under rev 2's new command ID.
+vault: tests/fixtures/verify-topic-answer
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - {id: cypress, title: Cypress Desk, workspaceRoot: '{vault}/state/dev/cypress'}
+  threads:
+    - {id: manager, projectId: cypress, title: Cypress Desk Manager, status: idle}
+    - {id: worker, projectId: cypress, title: Release Worker, status: waiting, hasPendingUserInput: true}
+  conversations:
+    manager:
+      thread: {id: manager, projectId: cypress, title: Cypress Desk Manager}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cypress Desk
+  - id: open-dashboard
+    keys: [Return]
+    wait: 3
+    text: Choose release timing
+  - id: open-topic
+    open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2
+    wait: 3
+    text_order: [Release choice, Choose release timing]
+  - id: type-custom-answer
+    click_word: Custom
+    type: Release on Monday
+    text: Release on Monday
+    t3_commands: 0
+  - id: send-ack-lost
+    region: [0, 38, 800, 710]  # topic column; the manager pane shows the dispatch
+    t3_lost_acks: 1
+    click: [748, 245]
+    wait: 3
+    text_order: [decision, unconfirmed, Choose release timing, Release on Monday, Delivery unconfirmed]
+    text_absent: Discard
+    t3_commands: 1
+    t3_receipts: 1
+  - id: revision-keeps-unconfirmed
+    region: [0, 38, 800, 710]
+    t3_answer_revision:
+      path: state/dev/cypress/ops/items/2026-12.jsonl
+      command: 0
+      line: |
+        {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"at":"2026-12-04T11:19:41Z","project":"cypress","topic":{"id":"cypress/issue-2","title":"Release choice"},"kind":"decision","status":"open","blocking":true,"title":"Choose release timing again","options":[{"key":"later","label":"Defer release"},{"key":"now","label":"Release today","recommended":true}],"source":{"env":"fixture","thread_id":"manager"},"reply":{"kind":"t3_thread","env":"fixture","thread_id":"manager"}}
+    wait: 3
+    text_order: [decision, unconfirmed, Choose release timing again, Release on Monday, Delivery unconfirmed, Resend answer]
+    text_absent: Discard
+    t3_command_ids: 1
+    t3_receipts: 1
+  - id: no-new-answer-field
+    region: [0, 38, 800, 710]
+    wait: 1
+    text_absent: Custom answer
+    t3_command_ids: 1
+  - id: resend-settles-original
+    region: [0, 38, 800, 710]
+    t3_lost_acks: 0
+    click_word: Resend
+    wait: 3
+    # T3 reported A's receipt: settled, so rev 2 is answerable again (an
+    # acknowledged answer for an older revision is not shown on an open item).
+    text_order: [Choose release timing again, Custom answer]
+    text_absent: unconfirmed
+    t3_command_ids: 1
+    t3_receipts: 1

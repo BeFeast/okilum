@@ -20,6 +20,11 @@ pub struct Record {
     /// the payload is immutable and only a retry of it can settle the outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dispatch_started: bool,
+    /// Topic answers only: T3 explicitly refused this command (a non-success
+    /// exit). T3's receipt for the command ID is then a rejection, so a
+    /// retry cannot deliver it, and only now may a started answer be discarded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
     /// A discarded answer whose dispatch had started. Kept as a tombstone so no
     /// other text is ever retained under the command ID T3 may have recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -172,6 +177,7 @@ impl Journal {
             );
             ensure!(
                 (!record.dispatch_started || record.topic_answer.is_some())
+                    && (!record.rejected || (record.dispatch_started && record.sequence.is_none()))
                     && (!record.discarded
                         || (record.dispatch_started && record.sequence.is_none())),
                 "retained command state is invalid; nothing was resent"
@@ -221,6 +227,7 @@ impl Journal {
             sequence: None,
             topic_answer: None,
             dispatch_started: false,
+            rejected: false,
             discarded: false,
         };
         let path = self.path(&record.command)?;
@@ -268,6 +275,16 @@ impl Journal {
                 );
                 return Ok(existing);
             }
+            // Keyed by item, not revision: an answer T3 may already hold
+            // blocks every later revision until it is settled, so a new
+            // revision never gets a second answer under a new command ID.
+            ensure!(
+                existing.sequence.is_some()
+                    || existing.discarded
+                    || !existing.dispatch_started
+                    || existing.rejected,
+                "an earlier answer to this item may already be in T3; resend it or answer in T3"
+            );
             ensure!(
                 existing.sequence.is_some() || existing.discarded,
                 "an unsent answer for an earlier revision of this item is retained; discard it first"
@@ -282,6 +299,7 @@ impl Journal {
             sequence: None,
             topic_answer: Some(answer),
             dispatch_started: false,
+            rejected: false,
             discarded: false,
         };
         ensure!(
@@ -295,9 +313,11 @@ impl Journal {
     /// Drops an unacknowledged topic answer so it is never dispatched. The
     /// record on disk must still be the one shown; acknowledged ones stay.
     /// An answer whose dispatch never started is removed. Once dispatch has
-    /// started, T3 may hold a receipt for its command ID, so the record stays
-    /// as a discarded tombstone: it is never sent again, and no other text
-    /// can be retained for that item revision. Returns the tombstone, if kept.
+    /// started, T3 may hold a receipt for its command ID: such an answer can
+    /// be discarded only after T3 explicitly refused it (`rejected`, read from
+    /// disk under the lock, never from the caller), and then stays as a
+    /// tombstone: it is never sent again, and no other text can be retained
+    /// for that item revision. Returns the tombstone, if kept.
     pub fn discard_topic_answer(&self, record: &Record) -> Result<Option<Record>> {
         ensure!(self.thread.is_none(), "expected a topic answer journal");
         let _lock = self.lock()?;
@@ -315,11 +335,16 @@ impl Journal {
                 && disk.sequence.is_none(),
             "retained answer changed or was acknowledged; it was kept"
         );
+        if disk.discarded {
+            return Ok(Some(disk));
+        }
+        ensure!(
+            !disk.dispatch_started || disk.rejected,
+            "T3 may already have this answer; it was kept. Resend it or answer in T3"
+        );
         if disk.dispatch_started {
-            if !disk.discarded {
-                disk.discarded = true;
-                self.publish(&path, &disk, true)?;
-            }
+            disk.discarded = true;
+            self.publish(&path, &disk, true)?;
             return Ok(Some(disk));
         }
         std::fs::remove_file(&path)?;
@@ -336,6 +361,21 @@ impl Journal {
         record: &Record,
         dispatch: impl FnOnce(&Command) -> crate::stream::StreamResult<u64>,
     ) -> Result<Record> {
+        self.send_guarded(record, |_| Ok::<(), std::convert::Infallible>(()), dispatch)?
+            .map_err(|never| match never {})
+    }
+
+    /// [`Self::send`] with a `guard` that runs under the journal lock, after
+    /// the disk record is re-read and immediately before the dispatch-started
+    /// marker is written. A guard that stops returns `Ok(Err(stop))` and
+    /// writes nothing, so an aborted send never looks as if it reached T3.
+    /// An acknowledged record returns without calling the guard.
+    pub fn send_guarded<E>(
+        &self,
+        record: &Record,
+        guard: impl FnOnce(&Record) -> std::result::Result<(), E>,
+        dispatch: impl FnOnce(&Command) -> crate::stream::StreamResult<u64>,
+    ) -> Result<std::result::Result<Record, E>> {
         let _lock = self.lock()?;
         let path = self.path(&record.command)?;
         let mut disk = self
@@ -348,26 +388,45 @@ impl Journal {
             "retained command changed; nothing was sent"
         );
         if disk.sequence.is_some() {
-            return Ok(disk);
+            return Ok(Ok(disk));
         }
         ensure!(
             !disk.discarded,
             "retained answer was discarded; nothing was sent"
         );
+        if let Err(stop) = guard(&disk) {
+            return Ok(Err(stop));
+        }
         if disk.topic_answer.is_some() && !disk.dispatch_started {
             // Durable before the RPC: if the acknowledgement is lost after T3
             // commits, a restart still knows this payload may be on record.
             disk.dispatch_started = true;
             self.publish(&path, &disk, true)?;
         }
-        let sequence = dispatch(&disk.command)?;
+        let sequence = match dispatch(&disk.command) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                // Only T3's own non-success exit is a refusal. A lost
+                // acknowledgement, a transport or pairing error keeps the
+                // answer unconfirmed.
+                if disk.topic_answer.is_some()
+                    && error == crate::stream::StreamError::Rejected
+                    && !disk.rejected
+                {
+                    disk.rejected = true;
+                    self.publish(&path, &disk, true)?;
+                }
+                return Err(error.into());
+            }
+        };
         ensure!(
             sequence <= 9_007_199_254_740_991,
             "command acknowledgement is invalid; delivery remains unconfirmed"
         );
         disk.sequence = Some(sequence);
+        disk.rejected = false;
         self.publish(&path, &disk, true)?;
-        Ok(disk)
+        Ok(Ok(disk))
     }
     fn publish(&self, path: &Path, record: &Record, replace: bool) -> Result<()> {
         let tmp = self
@@ -670,6 +729,108 @@ mod tests {
         // The next revision is another operation and may be answered.
         let next = prepare(OP2, 2, "B").unwrap();
         assert_ne!(next.command.command_id, tombstone.command.command_id);
+    }
+
+    /// #3591 review 105762, finding 1: an answer whose dispatch started is
+    /// discardable only after T3 explicitly refused it, whatever the caller
+    /// shows. A lost acknowledgement or a pairing error is not a refusal, and
+    /// a later revision of the item cannot be answered until it is settled.
+    #[test]
+    fn an_unconfirmed_topic_answer_is_discardable_only_after_an_explicit_refusal() {
+        use crate::stream::StreamError;
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let prepare = |op: &str, revision, text: &str| {
+            journal().prepare_topic_answer("manager", op, topic_answer(revision, text), |op| {
+                topic_message(op, text)
+            })
+        };
+        let a = prepare(OP1, 1, "A").unwrap();
+        let path = journal().path(&a.command).unwrap();
+        for failure in [StreamError::Closed, StreamError::PairingRequired] {
+            assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
+            let bytes = std::fs::read(&path).unwrap();
+            let disk = journal().records().unwrap().pop().unwrap();
+            assert!(disk.dispatch_started && !disk.rejected);
+            assert!(journal().discard_topic_answer(&disk).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "kept unchanged");
+            // A new revision of the same item derives another command ID.
+            assert!(prepare(OP2, 2, "B").is_err());
+        }
+        assert!(journal().send(&a, |_| Err(StreamError::Rejected)).is_err());
+        let refused = journal().records().unwrap().pop().unwrap();
+        assert!(refused.rejected && refused.sequence.is_none());
+        let tombstone = journal().discard_topic_answer(&refused).unwrap().unwrap();
+        assert!(tombstone.discarded);
+        assert!(prepare(OP2, 2, "B").is_ok());
+    }
+
+    /// An acknowledgement after an earlier refusal (T3 had in fact accepted
+    /// the command) settles the answer: it is sent, no longer refused.
+    #[test]
+    fn a_later_acknowledgement_clears_a_refusal() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let a = journal
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        assert!(journal
+            .send(&a, |_| Err(crate::stream::StreamError::Rejected))
+            .is_err());
+        let sent = journal.send(&a, |_| Ok(5)).unwrap();
+        assert_eq!(sent.sequence, Some(5));
+        assert!(!sent.rejected);
+        assert_eq!(journal.records().unwrap(), vec![sent]);
+    }
+
+    /// #3591 review 105762, finding 2: the guard runs under the lock right
+    /// before the marker. A guard that stops writes nothing and dispatches
+    /// nothing, so the answer stays discardable; a passing guard dispatches.
+    #[test]
+    fn a_stopping_guard_writes_no_marker_and_dispatches_nothing() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let a = journal
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        let path = journal.path(&a.command).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let stopped = journal
+            .send_guarded(
+                &a,
+                |disk| {
+                    assert_eq!(disk, &a);
+                    Err("revision 2")
+                },
+                |_| panic!("a stopped send was dispatched"),
+            )
+            .unwrap();
+        assert_eq!(stopped, Err("revision 2"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!journal.records().unwrap()[0].dispatch_started);
+        let sent = journal
+            .send_guarded(&a, |_| Ok::<(), &str>(()), |_| Ok(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.sequence, Some(3));
+        // Acknowledged: the guard is not consulted again.
+        assert_eq!(
+            journal
+                .send_guarded(
+                    &a,
+                    |_| -> Result<(), &str> { panic!("guard") },
+                    |_| { panic!("resent") }
+                )
+                .unwrap(),
+            Ok(sent)
+        );
     }
 
     struct Directory(PathBuf);

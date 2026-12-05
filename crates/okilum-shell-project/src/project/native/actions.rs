@@ -1832,6 +1832,7 @@ mod tests {
                 sequence: None,
                 topic_answer: None,
                 dispatch_started: false,
+                rejected: false,
                 discarded: false,
             });
             assert!(
@@ -2257,7 +2258,7 @@ mod tests {
         });
         view.update_in(visual,|v,_,cx|v.native.actions.update(cx,|a,_| {
             a.state=State{ready:true,active_run:Some("new-run".into()),..Default::default()};
-            let response=Record{command:okilum_t3::actions::Command::new("thread",Intent::Respond{ attachments_by_question_id: Default::default(),request_id:"resolved".into(),decision:Some("accept".into()),answers:None}),sequence:Some(17),topic_answer:None,dispatch_started:false,discarded:false};
+            let response=Record{command:okilum_t3::actions::Command::new("thread",Intent::Respond{ attachments_by_question_id: Default::default(),request_id:"resolved".into(),decision:Some("accept".into()),answers:None}),sequence:Some(17),topic_answer:None,dispatch_started:false,rejected:false,discarded:false};
             a.records=vec![response.clone()];
             assert!(a.request_retained("resolved"));
             assert!(a.retry_allowed(&response),"acknowledged receipt is local only");
