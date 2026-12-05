@@ -286,7 +286,9 @@ impl AudioOutput {
     fn open(path: &Path, from: Duration, rate: f32, volume: f32) -> anyhow::Result<Self> {
         let mut decoder = Decoder::try_from(File::open(path)?)?;
         if !from.is_zero() {
-            decoder.try_seek(from)?;
+            decoder
+                .try_seek(from)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
         let mut stream = OutputStreamBuilder::open_default_stream()?;
         stream.log_on_drop(false);
