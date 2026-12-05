@@ -30,7 +30,10 @@ impl Directory {
         }
         let threads: Vec<_> = self.threads_for(entry).collect();
         match match_unique_thread(&threads, Thread::is_pinned) {
-            ManagerMatch::None => find_named_manager(entry, &threads),
+            ManagerMatch::None => {
+                let original = self.all_entries().find(|original| original.id == entry.id);
+                find_named_manager(original.unwrap_or(entry), &threads)
+            }
             pinned => pinned,
         }
     }

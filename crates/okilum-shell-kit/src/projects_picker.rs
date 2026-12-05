@@ -526,7 +526,11 @@ impl ProjectsPicker {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let name = group.label.to_uppercase();
+        let name = if matches!(group.key, GroupKey::Priority(_)) {
+            group.label.clone()
+        } else {
+            group.label.to_uppercase()
+        };
         let t3 = self.model.is_t3();
         let label = if group.key == GroupKey::Recent || t3 {
             name
@@ -699,6 +703,15 @@ impl ProjectsPicker {
                             .child(detail),
                     ),
             )
+            .when(t3.archived_in_picker(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child("archived"),
+                )
+            })
             .child(t3_status(&t3.activity, cx))
             .when(active, |r| {
                 r.child(Icon::new(IconName::Check).small().text_color(muted))
@@ -1132,16 +1145,22 @@ impl Render for ProjectsPicker {
                         )
                     })
                     .child(div().flex_1())
-                    .when(popover && self.active_t3.is_some(), |d| {
-                        d.child(
-                            Button::new("projects-picker-open-t3")
-                                .ghost()
-                                .small()
-                                .label("Open in T3 ↗")
-                                .debug_selector(|| "projects-picker-open-t3".into())
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenInT3))),
-                        )
-                    })
+                    .when(
+                        popover
+                            && self.active_t3.as_deref().is_some_and(|id| {
+                                !okilum_t3::projects::portfolio::is_folder_entry(id)
+                            }),
+                        |d| {
+                            d.child(
+                                Button::new("projects-picker-open-t3")
+                                    .ghost()
+                                    .small()
+                                    .label("Open in T3 ↗")
+                                    .debug_selector(|| "projects-picker-open-t3".into())
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenInT3))),
+                            )
+                        },
+                    )
                     .when(popover && self.active_t3.is_none(), |d| {
                         d.child(
                             div()

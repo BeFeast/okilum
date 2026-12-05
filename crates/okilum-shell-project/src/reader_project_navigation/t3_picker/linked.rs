@@ -67,7 +67,9 @@ impl Directory {
     }
 
     pub(in crate::reader_project_navigation) fn picker_entries(&self) -> Vec<T3Entry> {
-        self.all_entries().cloned().collect()
+        self.portfolio_entries
+            .clone()
+            .unwrap_or_else(|| self.all_entries().cloned().collect())
     }
 
     pub(in crate::reader_project_navigation) fn linked_groups(&self) -> Vec<LinkedGroup> {
@@ -85,7 +87,10 @@ impl Directory {
     }
 
     pub fn has_entries(&self) -> bool {
-        self.all_entries().next().is_some()
+        self.portfolio_entries.as_ref().map_or_else(
+            || self.all_entries().next().is_some(),
+            |entries| entries.iter().any(|entry| !entry.archived_in_picker()),
+        )
     }
 
     pub(super) fn thread_error(&self, entry: &T3Entry) -> Option<&str> {
@@ -114,9 +119,20 @@ impl Directory {
     }
 
     pub(super) fn entry(&self, id: &str) -> Option<&T3Entry> {
-        self.all_entries()
-            .find(|entry| entry.id == id)
-            .or_else(|| self.vault_dashboard.as_ref().filter(|entry| entry.id == id))
+        if let Some(entries) = &self.portfolio_entries {
+            entries.iter().find(|entry| entry.id == id).or_else(|| {
+                self.selected_portfolio_folder
+                    .as_ref()
+                    .filter(|entry| entry.id == id)
+            })
+        } else {
+            self.all_entries().find(|entry| entry.id == id).or_else(|| {
+                self.selected_portfolio_folder
+                    .as_ref()
+                    .filter(|entry| entry.id == id)
+            })
+        }
+        .or_else(|| self.vault_dashboard.as_ref().filter(|entry| entry.id == id))
     }
 
     pub fn active_is_linked(&self) -> bool {
