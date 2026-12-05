@@ -247,6 +247,13 @@ API key or event data. Payloads over 128 KiB are refused.
 - Opening fills the source's query and range; loading re-queries the server.
   It is not an immutable snapshot, and live never starts from a link.
 
+## Control-plane topic links (#3578)
+
+`okilum://control-plane?v=1&topic=<percent-encoded topic id>` opens a topic of
+the overseer's item logs in the Пульт's reading column. It names no vault: the
+most recently used vault window takes it. Rules and fallbacks are in
+`docs/control-plane-dashboard.md` («Topic column»).
+
 ## Stable ids
 
 `note/<id>`, `task/<id>` and `project/<id>` (projects of the server model) are

@@ -36,6 +36,13 @@ pub fn start_note(root: &Path) -> Option<String> {
     target
 }
 
+/// A vault can open its existing root project dashboard on a normal launch.
+pub fn start_project_dashboard(root: &Path) -> Option<String> {
+    let descriptor = read(root)?;
+    let selected = descriptor.get("start")?.get("dashboard")?.as_bool()?;
+    selected.then(|| display_name(descriptor.get("name").and_then(Value::as_str), root))
+}
+
 fn resolve_start_note(root: &Path, note: &str) -> Option<String> {
     if note.trim().is_empty() || note.contains('\\') || note.chars().any(char::is_control) {
         return None;

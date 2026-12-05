@@ -1,0 +1,26 @@
+{
+ "schema": "control-plane-rollup/v1",
+ "generated": "2026-12-04T11:46:03Z",
+ "generator": "overseer",
+ "open": 3,
+ "blocking": 1,
+ "projects": {
+  "demo": {
+   "open": 2,
+   "blocking": 0,
+   "last_at": "2026-12-04T11:43:58Z",
+   "topics": {
+    "demo/issue-3336": {"title": "#3336", "open": 1, "blocking": 0, "last_at": "2026-12-04T11:43:58Z"},
+    "demo/t-design-control-plane": {"title": "Демо: design control plane, прототип", "open": 1, "blocking": 0, "last_at": "2026-12-04T11:43:58Z"}
+   }
+  },
+  "other": {
+   "open": 1,
+   "blocking": 1,
+   "last_at": "2026-12-04T11:40:12Z",
+   "topics": {
+    "other/issue-2": {"title": "#2", "open": 1, "blocking": 1, "last_at": "2026-12-04T11:40:12Z"}
+   }
+  }
+ }
+}

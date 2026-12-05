@@ -129,17 +129,17 @@ impl Render for SidePanel {
 // subtrees it draws, not for a cached one it reuses, so a test looking up a
 // panel row after a reused frame would find nothing, and an `is_none()`
 // check would pass for the wrong reason.
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static CACHE_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(super) fn cache_panels() -> bool {
     CACHE_IN_TESTS.with(std::cell::Cell::get)
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "reader-test-support")))]
 pub(super) fn cache_panels() -> bool {
     true
 }

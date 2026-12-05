@@ -11,6 +11,7 @@ use okilum_safe_write::windows_files as safe_fs;
 use secrecy::SecretString;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where a PDF operation publishes its verified output bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +116,7 @@ pub struct OutputCheck<'a> {
     pub(crate) require_unencrypted: bool,
     pub(crate) password: Option<&'a SecretString>,
     pub(crate) post_condition: Option<PostCondition<'a>>,
+    pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> OutputCheck<'a> {
@@ -139,6 +141,12 @@ impl<'a> OutputCheck<'a> {
 
     pub fn with_password(mut self, password: &'a SecretString) -> Self {
         self.password = Some(password);
+        self
+    }
+
+    /// Stop verification or discard a new copy if cancelled before publication.
+    pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -297,6 +305,7 @@ pub(crate) fn replace_bound_with_hooks(
 /// Errors returned by [`write_output`].
 #[derive(Debug)]
 pub enum OutputError {
+    Cancelled,
     InvalidFileName(String),
     SymlinkOrHardLink(String),
     RevisionConflict,
@@ -308,6 +317,7 @@ pub enum OutputError {
 impl std::fmt::Display for OutputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("operation cancelled"),
             Self::InvalidFileName(reason) => write!(f, "invalid output filename: {reason}"),
             Self::SymlinkOrHardLink(reason) => write!(f, "refused unsafe target: {reason}"),
             Self::RevisionConflict => {
@@ -327,6 +337,13 @@ impl std::fmt::Display for OutputError {
 }
 
 impl std::error::Error for OutputError {}
+
+pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), OutputError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(OutputError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Prepare found a different file than the bound read at the path.
 #[derive(Debug)]
@@ -526,6 +543,10 @@ fn resolve_source_and_parent(source_path: &Path) -> Result<(PathBuf, PathBuf), O
 }
 
 fn classify_fs_error(error: anyhow::Error) -> OutputError {
+    let error = match error.downcast::<OutputError>() {
+        Ok(output_error) => return output_error,
+        Err(error) => error,
+    };
     let text = format!("{error:#}");
     if error
         .chain()
@@ -573,9 +594,11 @@ fn publish_create<'d>(
     mut prepared: safe_fs::PreparedCreation<'d>,
     stem: &str,
     ext: &str,
+    cancel: Option<&AtomicBool>,
     mut before_candidate: impl FnMut(&str),
 ) -> Result<String, OutputError> {
     for index in 1u32.. {
+        check_cancel(cancel)?;
         let candidate = candidate_name(stem, ext, index);
         validate_single_name_chars(&candidate)?;
         if directory
@@ -585,7 +608,9 @@ fn publish_create<'d>(
             continue;
         }
         before_candidate(&candidate);
-        match prepared.publish_no_replace(OsStr::new(&candidate)) {
+        match prepared.publish_no_replace_with(OsStr::new(&candidate), || {
+            check_cancel(cancel).map_err(Into::into)
+        }) {
             Ok(()) => return Ok(candidate),
             Err(safe_fs::PublishCreateError::AlreadyExists(still_prepared)) => {
                 prepared = still_prepared;
@@ -603,6 +628,7 @@ fn verify_staged_pdf(
     expected_proposed: &[u8],
     check: OutputCheck<'_>,
 ) -> Result<usize, OutputError> {
+    check_cancel(check.cancel)?;
     if staged_bytes != expected_proposed {
         return Err(OutputError::VerificationFailed(
             "staged file read back from disk differs from proposed bytes".into(),
@@ -640,6 +666,7 @@ fn verify_staged_pdf(
     }
     let mut page_ink = Vec::with_capacity(pages);
     for index in 0..pages {
+        check_cancel(check.cancel)?;
         let ink = verification_ink(&document, index)?;
         if check.require_ink_every_page && ink == 0 {
             return Err(OutputError::VerificationFailed(format!(
@@ -658,6 +685,7 @@ fn verify_staged_pdf(
         ));
     }
     if let Some(post_condition) = check.post_condition {
+        check_cancel(check.cancel)?;
         let verified = VerifiedPdf {
             bytes: &staged_bytes,
             document: &document,
@@ -692,6 +720,8 @@ fn write_output_inner(
     bound: Option<&BoundSource>,
     #[cfg_attr(not(test), allow(unused_mut))] mut hooks: WriteHooks<'_>,
 ) -> Result<PublishedOutput, OutputError> {
+    let cancel = check.cancel;
+    check_cancel(cancel)?;
     let (abs_source, parent) = resolve_source_and_parent(source_path)?;
     let return_parent = source_parent_for_return(source_path, &parent);
     // Every later step, including the final publication, revalidates this
@@ -730,7 +760,10 @@ fn write_output_inner(
             }
             let name = if matches!(target, OutputTarget::ExactNextTo(_)) {
                 let name = format!("{stem}{ext}");
-                match prepared.publish_no_replace(OsStr::new(&name)) {
+                check_cancel(cancel)?;
+                match prepared.publish_no_replace_with(OsStr::new(&name), || {
+                    check_cancel(cancel).map_err(Into::into)
+                }) {
                     Ok(()) => name,
                     Err(safe_fs::PublishCreateError::AlreadyExists(_)) => {
                         return Err(OutputError::Io(anyhow::anyhow!(
@@ -742,8 +775,8 @@ fn write_output_inner(
                     }
                 }
             } else {
-                publish_create(&directory, prepared, &stem, &ext, |candidate| {
-                    hooks.candidate(candidate)
+                publish_create(&directory, prepared, &stem, &ext, cancel, |candidate| {
+                    hooks.candidate(candidate);
                 })?
             };
             Ok(PublishedOutput {
@@ -843,7 +876,10 @@ fn write_output_inner(
                     )));
                 }
             };
-            let pages = match verify_staged_pdf(staged_bytes, proposed, check) {
+            let pages = match verify_staged_pdf(staged_bytes, proposed, check).and_then(|pages| {
+                check_cancel(cancel)?;
+                Ok(pages)
+            }) {
                 Ok(pages) => pages,
                 Err(err) => {
                     let _ = plan.discard();
@@ -1001,7 +1037,7 @@ impl ImageSink for ImageFolderSink {
         if let Some(after_verify) = self.after_verify.as_mut() {
             after_verify(prepared.staged_path());
         }
-        let name = publish_create(&self.directory, prepared, &stem, &ext, |_| {})?;
+        let name = publish_create(&self.directory, prepared, &stem, &ext, None, |_| {})?;
         self.written.push(self.return_folder.join(name));
         Ok(())
     }
@@ -1097,6 +1133,31 @@ mod tests {
         assert_eq!(u1.path, dir.path().join("SCAN.PDF"));
         assert_eq!(u2.path, dir.path().join("SCAN 2.PDF"));
         assert!(service_entries(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cancellation_after_verification_discards_staged_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.pdf");
+        let pdf = one_page_blue();
+        fs::write(&source, &pdf).unwrap();
+        for target in [
+            OutputTarget::NextTo("copy.pdf".into()),
+            OutputTarget::ExactNextTo("copy.pdf".into()),
+        ] {
+            let cancel = AtomicBool::new(false);
+            let check = OutputCheck::new()
+                .with_cancel(&cancel)
+                .with_post_condition(|_| {
+                    cancel.store(true, Ordering::Release);
+                    Ok(())
+                });
+            let result = write_output(&source, &target, None, &pdf, check);
+            assert!(matches!(result, Err(OutputError::Cancelled)), "{result:?}");
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert_eq!(fs::read(&source).unwrap(), pdf);
+        }
     }
 
     #[test]

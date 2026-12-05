@@ -185,6 +185,31 @@ sudo pacman -Rns okilum     # the package
   - `${XDG_STATE_HOME:-~/.local/state}/okilum/`, `${XDG_CONFIG_HOME:-~/.config}/okilum/`
     (Brain profile and outboxes too), `${XDG_CACHE_HOME:-~/.cache}/okilum/`;
   - `/tmp/okilum-search-session-*` and `/tmp/okilum-sync-enrollment-<uid>`.
+- **New draft shortcut.** The state directory holds `draft-shortcut.json`.
+  For a recorded GNOME or KDE binding, uninstall uses the same desktop backend
+  as Settings to unregister it before purging that preference, lists it in the
+  confirmation and prints a `Removed …` line for it. KDE removes the
+  owned marker-bearing `${XDG_DATA_HOME:-~/.local/share}/kglobalaccel/com.befeast.Okilum.NewDraft.desktop`;
+  GNOME removes Okilum's custom GSettings entry ("Okilum: New draft").
+  - A portal binding has nothing for uninstall to remove. GNOME 48+ and KDE
+    portal backends keep their own per-app-id record of the shortcut, and the
+    GlobalShortcuts portal has no unbind call. That record never starts
+    Okilum; delete it in the desktop's shortcut settings if wanted.
+  - If `draft-shortcut.json` cannot be read (damaged, or written by a newer
+    Okilum with a backend this build does not know), uninstall still removes
+    an Okilum-owned KDE file (its marker proves ownership) and an
+    Okilum-owned GNOME entry. When GNOME cannot be checked (no `gsettings`,
+    schema or session), it prints a warning naming the file and continues.
+  - If the recorded desktop cannot be reached (a GNOME binding with no
+    `gsettings` or session bus, as over ssh or on a tty, or a KDE binding after
+    switching to another desktop), uninstall prints the error, the preference
+    file and the way out, then exits 2. By then the instance check has passed
+    and a confirmed, retired `okilum-syncthing-<id>.service` has been stopped
+    and unregistered; no file has been deleted. Either run
+    `okilum --uninstall-data` again from that desktop session, or remove the
+    shortcut by hand (GNOME Settings → Keyboard → Custom Shortcuts; KDE System
+    Settings → Shortcuts, or delete the `.desktop` file above), delete
+    `draft-shortcut.json` from the state directory, and run it again.
 - **Refuses, removing nothing,** while Okilum runs. The instance lock is
   taken before the first deletion and held until uninstall returns. An active
   `sync/setup.json` (not retired) also refuses: remove that Sync connection in

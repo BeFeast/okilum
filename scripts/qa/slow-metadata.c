@@ -1,20 +1,17 @@
-/* Linux verify fixture. Delay the first metadata request for one exact path. */
+/* Linux verify fixture. Delay the first matching metadata request or staging flush. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-static void delay_metadata(const char *path) {
-    const char *target = getenv("OKILUM_VERIFY_SLOW_METADATA");
-    if (!target || !path || strcmp(path, target) != 0)
-        return;
-
-    const char *marker = getenv("OKILUM_VERIFY_SLOW_METADATA_MARKER");
+static void delay_once(const char *marker, time_t seconds) {
     if (!marker)
         return;
     int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -22,9 +19,33 @@ static void delay_metadata(const char *path) {
         return;
     close(fd);
 
-    struct timespec delay = {.tv_sec = 4};
+    struct timespec delay = {.tv_sec = seconds};
     while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
     }
+}
+
+static void delay_metadata(const char *path) {
+    const char *target = getenv("OKILUM_VERIFY_SLOW_METADATA");
+    if (target && path && strcmp(path, target) == 0)
+        delay_once(getenv("OKILUM_VERIFY_SLOW_METADATA_MARKER"), 4);
+}
+
+int fsync(int fd) {
+    int (*real_fsync)(int) = dlsym(RTLD_NEXT, "fsync");
+    const char *prefix = getenv("OKILUM_VERIFY_SLOW_PDF_OUTPUT");
+    if (prefix) {
+        char descriptor[64], path[PATH_MAX];
+        snprintf(descriptor, sizeof descriptor, "/proc/self/fd/%d", fd);
+        ssize_t length = readlink(descriptor, path, sizeof path - 1);
+        if (length >= 0) {
+            path[length] = '\0';
+            const char *entry = strrchr(path, '/');
+            if (strncmp(path, prefix, strlen(prefix)) == 0 &&
+                entry && strcmp(entry, "/file") == 0)
+                delay_once(getenv("OKILUM_VERIFY_SLOW_PDF_OUTPUT_MARKER"), 8);
+        }
+    }
+    return real_fsync(fd);
 }
 
 int statx(int dirfd, const char *path, int flags, unsigned mask, struct statx *info) {

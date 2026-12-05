@@ -241,25 +241,27 @@ impl Chat {
             .clone()
     }
 
-    pub(super) fn draft_answer(
+    /// Puts `draft` into the empty composer for Oleg to review; never sends.
+    pub(super) fn draft_message(
         &mut self,
-        question: &str,
+        draft: String,
+        notices: &crate::project::DashboardDraftNotices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> &'static str {
         let input = self.composer_input(window, cx);
         if !input.read(cx).value().is_empty() {
-            return "The Manager already has a draft. Send or clear it before drafting this answer.";
+            return notices.busy;
         }
         input.update(cx, |input, cx| {
-            input.insert(crate::project::dashboard_answer_draft(question), window, cx);
+            input.insert(draft, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
         if self.composer.is_none() {
-            "Answer draft added to the Manager. Copy it to send in T3."
+            notices.copy
         } else {
-            "Answer draft added to the Manager. Review it before sending."
+            notices.review
         }
     }
 

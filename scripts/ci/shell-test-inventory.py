@@ -27,8 +27,14 @@ ROOT = Path(__file__).resolve().parents[2]
 def target_flags(package: dict) -> list[str]:
     """Unit tests of every lib and bin target plus integration tests, for the
     targets this package has (cargo refuses `--lib` without a library).
-    Examples and doctests are not part of the suites the split moves."""
-    kinds = {kind for target in package["targets"] for kind in target["kind"]}
+    Examples and doctests are not part of the suites the split moves.
+
+    A target with `test = false` has no unit-test harness of its own
+    (okilum-shell's thin `okilum` binary, #3517), so it is skipped.
+    Integration harnesses behind `required-features` (Reader harnesses,
+    #3517) are listed with those features on, so Cargo does not skip them."""
+    targets = [target for target in package["targets"] if target.get("test", True)]
+    kinds = {kind for target in targets for kind in target["kind"]}
     flags = []
     if kinds & {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}:
         flags.append("--lib")
@@ -36,6 +42,10 @@ def target_flags(package: dict) -> list[str]:
         flags.append("--bins")
     if "test" in kinds:
         flags.append("--tests")
+    features = sorted({feature for target in targets if "test" in target["kind"]
+                       for feature in target.get("required-features", [])})
+    if features:
+        flags += ["--features", ",".join(features)]
     return flags
 
 

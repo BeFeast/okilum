@@ -37,7 +37,7 @@ def main():
         for name, source in variants(original.decode()).items():
             SOURCE.write_text(source)
             result = subprocess.run([
-                'cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+                'cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
                 CASE, '--', '--exact', '--nocapture', '--test-threads=1',
             ], capture_output=True, text=True, timeout=600)
             output = result.stdout + result.stderr

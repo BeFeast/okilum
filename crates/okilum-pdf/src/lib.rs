@@ -41,8 +41,9 @@ pub use engine::{
     configure_library_location, library_location, with_engine, Engine, LibraryLocation,
 };
 pub use forms::{
-    fill_form, fill_form_to_file, flatten_form, flatten_form_to_file, list_form_fields, FormError,
-    FormField, FormFieldKind, FormFillOptions, FormValue, FormWriteError, UnsupportedFormFeature,
+    fill_form, fill_form_to_file, fill_form_to_file_with_cancel, flatten_form,
+    flatten_form_to_file, list_form_fields, FormError, FormField, FormFieldKind, FormFillOptions,
+    FormValue, FormWriteError, UnsupportedFormFeature,
 };
 pub use image;
 pub use images::{

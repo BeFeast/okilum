@@ -1,0 +1,297 @@
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -105,6 +105,7 @@
+     PeriodicRefresh {
+         refresh_rate: Duration,
+         event_loop_token: RegistrationToken,
++        input_frame_deadline: Option<Instant>,
+     },
+ }
+
+@@ -566,6 +567,7 @@
+         &self,
+         xcb_connection: &XCBConnection,
+     ) -> Result<(), EventHandlerError> {
++        let mut handled_events = false;
+         loop {
+             let mut events = Vec::new();
+             let mut windows_to_refresh = HashSet::new();
+@@ -657,6 +659,7 @@
+                 break;
+             }
+
++            handled_events |= !events.is_empty();
+             for event in events.into_iter() {
+                 let mut state = self.0.borrow_mut();
+                 if !state.has_xim() {
+@@ -722,9 +725,55 @@
+                 }
+             }
+         }
++        if handled_events {
++            self.refresh_after_input();
++        }
+         Ok(())
+     }
+
++    fn refresh_after_input(&self) {
++        // Wait for the X11 batch and GPUI's input callbacks to finish before drawing.
++        let windows: Vec<_> = self
++            .0
++            .borrow()
++            .windows
++            .iter()
++            .filter_map(|(&id, window)| window.input_frame_requested.replace(false).then_some(id))
++            .collect();
++        for id in windows {
++            let window = {
++                let mut state = self.0.borrow_mut();
++                let Some(window) = state.windows.get_mut(&id) else {
++                    continue;
++                };
++                let Some(RefreshState::PeriodicRefresh {
++                    refresh_rate,
++                    input_frame_deadline,
++                    ..
++                }) = &mut window.refresh_state
++                else {
++                    continue;
++                };
++                let now = Instant::now();
++                let last_present_finished = window.window.state.borrow().last_present_finished;
++                if input_frame_deadline.is_some_and(|deadline| now < deadline)
++                    || last_present_finished.is_some_and(|last| now - last < *refresh_rate)
++                {
++                    continue;
++                }
++                // This frame takes the place of the upcoming timer frame.
++                *input_frame_deadline = Some(now + *refresh_rate);
++                window.window.clone()
++            };
++            let force_render =
++                std::mem::take(&mut window.state.borrow_mut().force_render_after_recovery);
++            window.refresh(RequestFrameOptions {
++                require_presentation: false,
++                force_render,
++            });
++        }
++    }
++
+     pub fn enable_ime(&self) {
+         let mut state = self.0.borrow_mut();
+         if !state.has_xim() {
+@@ -1902,6 +1951,7 @@
+                 Some(RefreshState::PeriodicRefresh {
+                     refresh_rate,
+                     event_loop_token,
++                    ..
+                 }),
+             ) => {
+                 self.loop_handle.remove(event_loop_token);
+@@ -1915,6 +1965,7 @@
+                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                     refresh_rate,
+                     event_loop_token,
++                    input_frame_deadline: None,
+                 });
+             }
+             (true, None) => {
+@@ -1961,6 +2012,7 @@
+                 window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                     refresh_rate,
+                     event_loop_token,
++                    input_frame_deadline: None,
+                 });
+             }
+         }
+@@ -1979,6 +2031,21 @@
+                         let mut state = client.0.borrow_mut();
+                         let xcb_connection = state.xcb_connection.clone();
+                         if let Some(window) = state.windows.get_mut(&x_window) {
++                            if let Some(RefreshState::PeriodicRefresh {
++                                input_frame_deadline: Some(deadline),
++                                ..
++                            }) = window.refresh_state
++                                && instant < deadline
++                            {
++                                // An input frame replaced this tick. Skip any other ticks
++                                // it overran, just as after a periodic frame.
++                                let mut next = deadline;
++                                let now = Instant::now();
++                                while next < now {
++                                    next += refresh_rate;
++                                }
++                                return calloop::timer::TimeoutAction::ToInstant(next);
++                            }
+                             let force_render = std::mem::take(
+                                 &mut window.window.state.borrow_mut().force_render_after_recovery,
+                             );
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -29,7 +29,14 @@
+ };
+
+ use std::{
+-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
++    cell::{Cell, RefCell},
++    ffi::c_void,
++    fmt::Display,
++    num::NonZeroU32,
++    ptr::NonNull,
++    rc::Rc,
++    sync::Arc,
++    time::Instant,
+ };
+
+ use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+@@ -288,6 +295,7 @@
+     active: bool,
+     hovered: bool,
+     pub(crate) force_render_after_recovery: bool,
++    pub(crate) last_present_finished: Option<Instant>,
+     fullscreen: bool,
+     client_side_decorations_supported: bool,
+     decorations: WindowDecorations,
+@@ -307,6 +315,8 @@
+ pub(crate) struct X11WindowStatePtr {
+     pub state: Rc<RefCell<X11WindowState>>,
+     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
++    input_dispatch: Rc<Cell<bool>>,
++    pub(crate) input_frame_requested: Rc<Cell<bool>>,
+     xcb: Rc<XCBConnection>,
+     pub(crate) x_window: xproto::Window,
+ }
+@@ -838,6 +848,7 @@
+                 active: false,
+                 hovered: false,
+                 force_render_after_recovery: false,
++                last_present_finished: None,
+                 fullscreen: false,
+                 maximized_vertical: false,
+                 maximized_horizontal: false,
+@@ -958,6 +969,8 @@
+                 is_bgr,
+             )?)),
+             callbacks: Rc::new(RefCell::new(Callbacks::default())),
++            input_dispatch: Rc::default(),
++            input_frame_requested: Rc::default(),
+             xcb: xcb.clone(),
+             x_window,
+         };
+@@ -1184,6 +1197,7 @@
+     }
+
+     pub fn refresh(&self, request_frame_options: RequestFrameOptions) {
++        self.input_frame_requested.set(false);
+         let callback = self.callbacks.borrow_mut().request_frame.take();
+         if let Some(mut fun) = callback {
+             fun(request_frame_options);
+@@ -1195,6 +1209,16 @@
+         if self.is_blocked() {
+             return;
+         }
++        self.with_input_dispatch(|| self.dispatch_input(input));
++    }
++
++    fn with_input_dispatch(&self, dispatch: impl FnOnce()) {
++        let nested = self.input_dispatch.replace(true);
++        dispatch();
++        self.input_dispatch.set(nested);
++    }
++
++    fn dispatch_input(&self, input: PlatformInput) {
+         let callback = self.callbacks.borrow_mut().input.take();
+         if let Some(mut fun) = callback {
+             let result = fun(input.clone());
+@@ -1220,54 +1244,35 @@
+     }
+
+     pub fn handle_ime_commit(&self, text: String) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.replace_text_in_range(None, &text);
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
++        self.dispatch_ime_input(|handler| handler.replace_text_in_range(None, &text));
+     }
+
+     pub fn handle_ime_preedit(&self, text: String) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.replace_and_mark_text_in_range(None, &text, None);
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
++        self.dispatch_ime_input(|handler| {
++            handler.replace_and_mark_text_in_range(None, &text, None)
++        });
+     }
+
+     pub fn handle_ime_unmark(&self) {
+-        if self.is_blocked() {
+-            return;
+-        }
+-        let mut state = self.state.borrow_mut();
+-        if let Some(mut input_handler) = state.input_handler.take() {
+-            drop(state);
+-            input_handler.unmark_text();
+-            let mut state = self.state.borrow_mut();
+-            state.input_handler = Some(input_handler);
+-        }
++        self.dispatch_ime_input(|handler| handler.unmark_text());
+     }
+
+     pub fn handle_ime_delete(&self) {
++        self.dispatch_ime_input(|handler| {
++            if let Some(marked) = handler.marked_text_range() {
++                handler.replace_text_in_range(Some(marked), "");
++            }
++        });
++    }
++
++    fn dispatch_ime_input(&self, dispatch: impl FnOnce(&mut PlatformInputHandler)) {
+         if self.is_blocked() {
+             return;
+         }
+         let mut state = self.state.borrow_mut();
+         if let Some(mut input_handler) = state.input_handler.take() {
+             drop(state);
+-            if let Some(marked) = input_handler.marked_text_range() {
+-                input_handler.replace_text_in_range(Some(marked), "");
+-            }
++            self.with_input_dispatch(|| dispatch(&mut input_handler));
+             let mut state = self.state.borrow_mut();
+             state.input_handler = Some(input_handler);
+         }
+@@ -1684,6 +1689,12 @@
+         self.0.callbacks.borrow_mut().request_frame = Some(callback);
+     }
+
++    fn schedule_frame(&self) {
++        if self.0.input_dispatch.get() {
++            self.0.input_frame_requested.set(true);
++        }
++    }
++
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
+         self.0.callbacks.borrow_mut().input = Some(callback);
+     }
+@@ -1747,6 +1758,7 @@
+         }
+
+         inner.renderer.draw(scene);
++        inner.last_present_finished = Some(Instant::now());
+
+         if inner.renderer.needs_redraw() {
+             inner.force_render_after_recovery = true;

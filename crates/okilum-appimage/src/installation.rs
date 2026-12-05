@@ -725,9 +725,10 @@ mod tests {
             assert!(!entry.contains("Applications/"));
             assert_eq!(
                 entry.matches(&launch.to_string_lossy().to_string()).count(),
-                3
+                4
             );
             assert!(entry.contains("--vault %f"));
+            assert!(entry.contains("--new-draft"));
             assert!(fs::read_to_string(&launch)
                 .unwrap()
                 .contains("Okilum.AppImage"));
@@ -813,8 +814,12 @@ mod tests {
         let launch = crate::desktop::launcher(home.path()).unwrap();
         let launcher = crate::recovery::launcher_path(&image);
         let entry = fs::read_to_string(&desktop).unwrap();
-        assert!(entry.matches(&launch.to_string_lossy().to_string()).count() == 3);
+        assert_eq!(
+            entry.matches(&launch.to_string_lossy().to_string()).count(),
+            4
+        );
         assert!(entry.contains("--vault %f") && entry.contains("--single-file %f"));
+        assert!(entry.contains("--new-draft"));
         assert!(!entry.contains("Applications/"));
         assert!(fs::read_to_string(&launch)
             .unwrap()

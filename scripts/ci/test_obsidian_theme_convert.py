@@ -269,10 +269,10 @@ class Conversion(unittest.TestCase):
         self.assertEqual(deco["formattingMark"], {"color": "#0fb6d673"})
         self.assertEqual(light["decorations"]["formattingMark"],
                          {"color": light["accent"] + "73"})
-        # #3486: the code language badge: accent capitals on a dark chip
+        # #3486: the code language badge: accent text on a dark chip
         # (composited over the canvas); the label stays readable on its chip.
         self.assertEqual(deco["codeLanguage"]["color"], dark["accent"])
-        self.assertTrue(deco["codeLanguage"]["uppercase"])
+        self.assertNotIn("uppercase", deco["codeLanguage"])
         self.assertGreaterEqual(ratio(deco["codeLanguage"]["color"],
                                       deco["codeLanguage"]["background"]), 4.5)
         self.assertEqual(deco["taskBox"], {
@@ -283,19 +283,19 @@ class Conversion(unittest.TestCase):
         self.assertEqual(light_task["size"], 20)
         self.assertEqual(light_task["checkedFill"], light["accent"])
         self.assertTrue(light_task["checkedText"].endswith("80"))
-        # #3487: inline tag pill: accent text, cyan tint background, radius, italic.
+        # Inline tag pill styling preserves the note's font runs (#3554).
         self.assertEqual(deco["tag"], {
-            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0, "italic": True,
+            "color": "#0fb6d6", "background": "#0ed2f726", "radius": 4.0,
         })
         light_tag = light["decorations"]["tag"]
         self.assertEqual(light_tag["radius"], 4.0)
-        self.assertTrue(light_tag["italic"])
+        self.assertNotIn("italic", light_tag)
         self.assertTrue(light_tag["background"].endswith("26"))
         light_tag_bg = conv.to_hex(conv.composite(
             conv.parse_color(light_tag["background"]), conv.parse_color(light["canvas"])))
         self.assertGreaterEqual(ratio(light_tag["color"], light_tag_bg), 4.5)
         light_badge = light["decorations"]["codeLanguage"]
-        self.assertTrue(light_badge["uppercase"])
+        self.assertNotIn("uppercase", light_badge)
         self.assertGreaterEqual(ratio(light_badge["color"], light_badge["background"]), 4.5)
         light_bold = light["decorations"]["boldGradient"]
         for end in ("from", "to"):
@@ -306,6 +306,9 @@ class Conversion(unittest.TestCase):
         self.assertIn("@font-face (fonts are out of scope)", rendered)
         self.assertIn("@keyframes", rendered)
         self.assertIn("{ font-family }", rendered)
+        self.assertIn("a.tag, .cm-hashtag { font-style }", rendered)
+        self.assertIn("span.code-block-flair:not(:empty) { text-transform }", rendered)
+        self.assertIn("span.code-block-flair:not(:empty) { font-weight }", rendered)
         self.assertIn(".workspace-ribbon { width }", rendered)
         self.assertNotIn(".workspace-ribbon { color }", rendered)  # carried by `text`
         self.assertNotIn("{ border-image-source }", rendered)       # carried by headingRule
@@ -368,6 +371,19 @@ class AppSyntaxSchema(unittest.TestCase):
 
 
 class ReviewFixes(unittest.TestCase):
+    def test_quote_lead_import_reports_unsupported_content_and_font_styles(self):
+        selector = ".markdown-preview-view blockquote p:first-of-type::before"
+        css = PRE_1_0_DARK.replace("content: '!!';", "content: '«';")
+        theme, report = conv.convert(css, theme_id="quote", name="Quote")
+        quote = theme["modes"]["dark"]["decorations"]["blockquote"]
+        self.assertNotIn("leadMark", quote)
+        self.assertIn(f"{selector} {{ content }}", conv.render_report(report, theme, "quote.css"))
+
+        theme, report = conv.convert(PRE_1_0_DARK, theme_id="quote", name="Quote")
+        rendered = conv.render_report(report, theme, "quote.css")
+        for prop in ("font-style", "font-weight"):
+            self.assertIn(f"{selector} {{ {prop} }}", rendered)
+
     def test_hr_without_ornament_is_reported_and_other_glyphs_are_flagged(self):
         css = PRE_1_0_DARK[: PRE_1_0_DARK.index(".markdown-preview-view hr::after")] \
             + PRE_1_0_DARK[PRE_1_0_DARK.index(".markdown-preview-view blockquote {"):]

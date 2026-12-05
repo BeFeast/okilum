@@ -78,3 +78,12 @@ remains available after declining.
 “Enable” persists Agents on, reveals Projects in the title bar and keeps the
 current note open. T3 setup is available when the user first opens Projects.
 If the profile save fails, Agents stays off and a settings error appears.
+
+## Contextual Sync offer (#3550)
+
+When Sync is off, a desktop Reader for a network or remote FUSE vault shows
+“Keep a local copy?” in the sidebar. The offer uses the existing background
+mount detection. Either response is saved for that vault in application sidebar state.
+“Set up Sync” opens the existing Sync settings entry and gives it the same
+first-use consent as choosing Sync from the Settings sidebar. The user still
+chooses whether to pair and which vaults to share in the existing setup.

@@ -884,6 +884,14 @@ impl Reader {
         // callback is after that draw/present returned, before a later frame.
         // This is a conservative software post-frame boundary, never scanout.
         cx.on_next_frame(window, move |_, window, cx| {
+            // Phase stamps for the breakdown (#3564): the frame that carries
+            // the change starts now; a foreground task queued here first runs
+            // once that frame's draw/present has returned to the event loop.
+            let frame_ns = latency_now_ns();
+            let presented = Rc::new(Cell::new(0));
+            let presented_at = presented.clone();
+            cx.spawn(async move |_, _| presented_at.set(latency_now_ns()))
+                .detach();
             cx.on_next_frame(window, move |this, _, cx| {
                 let matching = this.pane.editing.as_ref().filter(|e| e.input == input);
                 let editor = input.read(cx);
@@ -910,6 +918,7 @@ impl Reader {
                     "mutation_ns": mutation_ns, "key_received_ns": key_ns,
                     "key_boundary": "gpui-before-key-bindings-and-text-input",
                     "monotonic_ns": latency_now_ns(),
+                    "frame_start_ns": frame_ns, "presented_ns": presented.get(),
                     "live": live, "limited": limited,
                 }));
             });
@@ -1104,6 +1113,13 @@ mod tests {
                     key_ns > 0 && key_ns <= mutation_ns,
                     "the app key-dispatch positive control must precede mutation"
                 );
+                // #3564 phase stamps: the carrying frame starts after the
+                // mutation and before the post-frame endpoint.
+                let frame_ns = measured["details"]["frame_start_ns"].as_u64().unwrap();
+                let end_ns = measured["details"]["monotonic_ns"].as_u64().unwrap();
+                assert!(mutation_ns <= frame_ns && frame_ns <= end_ns);
+                let presented_ns = measured["details"]["presented_ns"].as_u64().unwrap();
+                assert!(presented_ns == 0 || (frame_ns..=end_ns).contains(&presented_ns));
                 assert!(
                     events
                         .iter()

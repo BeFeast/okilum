@@ -14,7 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(startsWith(github.ref, 'refs/heads/sips-reference/') && '["macos-15"]' || '["macos-15","windows-2022"]') }}
+        # Literal labels only: scripts/ci/test_runner_labels.py checks runs-on statically.
+        os: [macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -75,15 +76,19 @@ jobs:
           name: heif-sips-reference
           path: ${{ runner.temp }}/heif-sips-reference.json
           if-no-files-found: ignore
-      - name: Clippy for the macOS Reader
-        if: ${{ runner.os == 'macOS' && startsWith(github.ref, 'refs/heads/sips-reference/') }}
-        run: cargo clippy --locked -p okilum-shell --all-targets -- -D warnings
+      - name: Clippy for the macOS Reader and viewers
+        if: ${{ runner.os == 'macOS' }}
+        run: cargo clippy --locked -p okilum-shell -p okilum-shell-viewers --all-targets -- -D warnings
       - name: Decode and playback-state controls
         shell: bash
         run: python scripts/ci/viewers-native-check.py audio
       - name: Image and explicit video-action controls
         shell: bash
         run: python scripts/ci/viewers-native-check.py media
+      - name: macOS AVFoundation video playback controls
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python scripts/ci/viewers-native-check.py video
       - name: Reader inline/file dispatch and Canvas navigation
         shell: bash
         run: python scripts/ci/viewers-native-check.py reader

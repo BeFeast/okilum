@@ -1,0 +1,42 @@
+# The fixed pair of exclamation marks is visible in both renderers. The
+# second paragraph starts at the same x coordinate as the decorated first.
+# Compare the second words so OCR can ignore the nearby ornament.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  Plain words before the quote
+
+  > Quoted Amber paragraph of the note
+  >
+  > Quoted Green paragraph of the note
+
+  Closing line of plain text
+region: [300, 90, 800, 540]
+ready_text: Closing line
+steps:
+  - id: reader-ornament
+    gate: reader-ornament
+    pixels:
+      region: [363, 176, 14, 20]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 40
+      max: 56
+    layout: &quote_alignment
+      - a: Green
+        b: Amber
+        axis: x
+        more_than: {a: Green, b: Green, axis: x, by: -2}
+        less_than: {a: Green, b: Green, axis: x, by: 3}
+  - id: live-preview-open
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Closing line
+  - id: live-preview-ornament
+    gate: live-preview-ornament
+    pixels:
+      region: [367, 151, 8, 20]
+      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      min: 40
+      max: 56
+    layout: *quote_alignment

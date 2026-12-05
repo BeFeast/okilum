@@ -1,0 +1,40 @@
+# Opening the note and entering Live Preview preserve the tag's text width.
+# The matching internal link label is a control because it cannot be tagged.
+# Comparing the horizontal gap to Green's own width checks left-edge alignment
+# of the following words within one pixel.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  # Tag geometry
+
+  Start #f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f Amber
+
+  Start [#f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f-f](scenario.md) Green
+
+  Closing line
+region: [300, 90, 800, 490]
+ready_text: Closing line
+steps:
+  - id: reader-tag-advance
+    gate: reader-tag-advance
+    region: [570, 125, 180, 150]
+    layout:
+      - a: Green
+        b: Amber
+        axis: x
+        more_than: {a: Green, b: Green, axis: x, by: -1}
+        less_than: {a: Green, b: Green, axis: x, by: 2}
+  - id: live-preview-open
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Closing line
+  - id: live-preview-tag-advance
+    gate: live-preview-tag-advance
+    region: [570, 125, 180, 150]
+    layout:
+      - a: Green
+        b: Amber
+        axis: x
+        more_than: {a: Green, b: Green, axis: x, by: -1}
+        less_than: {a: Green, b: Green, axis: x, by: 2}

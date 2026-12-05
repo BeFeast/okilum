@@ -1,19 +1,33 @@
 //! Read-only local media surfaces. Opening a document never launches another app.
 use crate::prelude::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod playback;
 mod timing;
 pub use timing::duration_seconds;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoContainer {
+    Mp4,
+    QuickTime,
+    Avi,
+    Matroska,
+}
+
+impl VideoContainer {
+    fn from_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mp4" => Some(Self::Mp4),
+            "mov" | "m4v" => Some(Self::QuickTime),
+            "avi" => Some(Self::Avi),
+            "mkv" | "webm" => Some(Self::Matroska),
+            _ => None,
+        }
+    }
+}
+
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| {
-            ["mp4", "webm", "mov", "m4v", "mkv", "avi"]
-                .iter()
-                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
-        })
+    VideoContainer::from_path(path).is_some()
 }
 
 /// File URLs use ordinary Windows paths; vault roots can retain a verbatim
@@ -117,7 +131,7 @@ impl VideoDetails {
 struct VideoCard {
     root: PathBuf,
     name: String,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     playback: Option<VideoMode>,
     details: Option<anyhow::Result<VideoDetails>>,
     _load: Task<()>,
@@ -130,7 +144,7 @@ impl VideoCard {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let playback =
             (_mode != VideoMode::System && playback::supports_path(&path)).then_some(_mode);
         let probe_root = root.clone();
@@ -147,7 +161,7 @@ impl VideoCard {
         Self {
             root,
             name,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             playback,
             details: None,
             _load: load,
@@ -182,7 +196,7 @@ impl Render for VideoCard {
         if let Some(Ok(details)) = &self.details {
             let root = self.root.clone();
             let rel = details.relative.clone();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(mode) = self.playback {
                 card = card.child(playback::player(&root, &rel, mode, _window, cx));
             }
@@ -272,6 +286,57 @@ mod tests {
             visual.opened_url().as_deref(),
             Some("https://sentinel.invalid")
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct FileCard(PathBuf, bool);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Render for FileCard {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let root = self.0.parent().unwrap();
+            if self.1 {
+                video_card(root, &self.0, Some((0, 0)), window, cx)
+            } else {
+                video_file_card(root, &self.0, window, cx)
+            }
+        }
+    }
+
+    /// #3568: macOS showed only "Open with default app" because playback was
+    /// compiled for Linux alone. Files and Read-mode embeds must offer Play.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn video_files_and_embeds_offer_inline_play(cx: &mut TestAppContext) {
+        // Linux plays every video container through FFmpeg; macOS plays
+        // what AVFoundation decodes and keeps the card for the rest.
+        let all = [
+            "clip.mp4",
+            "clip.MOV",
+            "clip.m4v",
+            "clip.AVI",
+            "clip.mkv",
+            "clip.webm",
+        ];
+        let playable = |file: &str| {
+            cfg!(target_os = "linux") || ["clip.mp4", "clip.MOV", "clip.m4v"].contains(&file)
+        };
+        cx.update(crate::test_init);
+        for (file, embed) in all.iter().flat_map(|file| [(*file, false), (*file, true)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            std::fs::write(&path, b"synthetic movie identity").unwrap();
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                let card = cx.new(|_| FileCard(path.clone(), embed));
+                Root::new(card, window, cx)
+            });
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("video-open-system").is_some(), "{file}");
+            assert_eq!(
+                visual.debug_bounds("video-playback-toggle").is_some(),
+                playable(file),
+                "{file} embed={embed}"
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! JSON-lines sidecar over stdin/stdout, plus `index`, `mcp`, `view` and `brain`
-//! subcommands.
+//! JSON-lines sidecar over stdin/stdout, plus `index`, `mcp`, `view`,
+//! `control-plane` and `brain` subcommands.
 //!
 //! This is the reusable half of Okilum: any second client - a web view, an MCP
 //! adapter for agent tooling - reaches the vault through this frozen, read-only
@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+mod control_plane_cmd;
 mod mcp;
 mod view_cmd;
 
@@ -24,6 +25,7 @@ USAGE:
     okilum-cored render --profile mobile <NOTE> --vault <PATH>
     okilum-cored render --profile mobile --view-snapshot <FILE.json>
     okilum-cored view --help
+    okilum-cored control-plane --vault <PATH> [--project <SLUG>] [--format json]
     okilum-cored brain --brain-id <ID> --vault <PATH> --operational-dir <PATH>
                        --records-dir <PATH> --listen <ADDR> [--managed-brain]
                        [--config <PATH>] [--connector-config <PATH>]
@@ -34,6 +36,7 @@ USAGE:
             the same operations as tools, for agent clients.
     `render` prints a complete HTML document for a vault-relative note or sealed view snapshot.
     `view`  runs or validates a read-only declarative vault view.
+    `control-plane` prints the fold of the overseer's control-plane item logs.
     `brain` (Unix only) serves the separate ai-brain/v1 JSON-lines service on a loopback
             TCP address (docs/ai-brain-service.md). It is not part of the
             read-only reader protocol and takes its own options.
@@ -57,6 +60,9 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|arg| arg == "view") {
         std::process::exit(i32::from(view_cmd::run_cli(&args[2..])));
+    }
+    if args.get(1).is_some_and(|arg| arg == "control-plane") {
+        std::process::exit(i32::from(control_plane_cmd::run_cli(&args[2..])));
     }
     if args.get(1).is_some_and(|arg| arg == "render") {
         return render_cli(&args[2..]);
