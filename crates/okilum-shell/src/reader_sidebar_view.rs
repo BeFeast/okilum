@@ -340,8 +340,15 @@ impl Reader {
         }
         let item = self.inbox.iter().find(|item| item.path == path)?.clone();
         let root = self.vault_root.clone();
+        let ai_root = root.clone();
+        let ai_path = path.to_owned();
+        let manager_path = ai_path.clone();
         let actions = [
-            reader_project_navigation::t3_picker::inbox_manager_button(self, path, cx),
+            reader_project_navigation::t3_picker::inbox_manager_button(
+                path,
+                move |reader: &Reader| reader.selected_file() == manager_path,
+                cx,
+            ),
             Button::new("ask-inbox-ai")
                 .ghost()
                 .small()
