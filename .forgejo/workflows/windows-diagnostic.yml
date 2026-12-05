@@ -250,6 +250,7 @@ jobs:
       - name: Sign, package and verify
         env:
           RESIGN_SOURCE: ${{ needs.select.outputs.resign != '' && needs.select.outputs.source || '' }}
+          OKILUM_WINDOWS_REPLAY_PAYLOAD: ${{ needs.select.outputs.resign != '' && 'true' || 'false' }}
         run: |
           export OKILUM_RELEASE_VERSION="0.1.$((5000 + GITHUB_RUN_NUMBER))"
           cat /etc/ssl/certs/ca-certificates.crt scripts/windows/certs/certum-code-signing-2021-ca.pem > "$RUNNER_TEMP/ca.pem"

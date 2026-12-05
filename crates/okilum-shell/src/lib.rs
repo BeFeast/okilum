@@ -968,6 +968,16 @@ OPTIONS:
     -h, --help           Print this help
 ";
 
+#[cfg(windows)]
+fn install_windows_registrations() {
+    markdown_handler::install();
+    okilum_core::folder_registration::install_current();
+    url_protocol::install();
+    if let Err(error) = okilum_shell_platform::windows_cli_path::install() {
+        diagnostic_error!("Okilum CLI PATH registration: {error}");
+    }
+}
+
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
@@ -1060,16 +1070,8 @@ pub fn run() {
                 .is_some_and(|reservation| reservation.allows_auto_apply())
                 && updater::apply_pending_at_start(),
         )
-        .on_after_install_fast_callback(|_| {
-            markdown_handler::install();
-            okilum_core::folder_registration::install_current();
-            url_protocol::install();
-        })
-        .on_after_update_fast_callback(|_| {
-            markdown_handler::install();
-            okilum_core::folder_registration::install_current();
-            url_protocol::install();
-        })
+        .on_after_install_fast_callback(|_| install_windows_registrations())
+        .on_after_update_fast_callback(|_| install_windows_registrations())
         .on_before_uninstall_fast_callback(|_| app_footprint::uninstall())
         .run();
     let process_start = std::time::Instant::now();

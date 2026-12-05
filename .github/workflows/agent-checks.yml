@@ -113,6 +113,9 @@ jobs:
       - name: Run Windows uninstall cleanup controls
         shell: pwsh
         run: cargo test --locked -p okilum-shell-platform --lib windows_cleanup_powershell_behavior -- --ignored --nocapture
+      - name: Run Windows CLI PATH controls
+        shell: pwsh
+        run: cargo test --locked -p okilum-shell-platform --lib windows_cli_path::tests
       - name: Run native Windows delta console controls
         shell: pwsh
         run: |

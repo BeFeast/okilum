@@ -1350,9 +1350,14 @@ pub(crate) fn uninstall() {
     let _ = okilum_shell_platform::windows_uninstall::hook_step(
         "callback",
         std::time::Duration::from_secs(58),
-        || match windows_hook(&windows::Installed) {
-            Ok(report) => diagnostic_error!("Okilum uninstall: {report:?}"),
-            Err(error) => diagnostic_error!("Okilum uninstall cleanup incomplete: {error:#}"),
+        || {
+            if let Err(error) = okilum_shell_platform::windows_cli_path::uninstall() {
+                diagnostic_error!("Okilum CLI PATH cleanup: {error}");
+            }
+            match windows_hook(&windows::Installed) {
+                Ok(report) => diagnostic_error!("Okilum uninstall: {report:?}"),
+                Err(error) => diagnostic_error!("Okilum uninstall cleanup incomplete: {error:#}"),
+            }
         },
     );
 }
