@@ -11,7 +11,7 @@ $payload = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist'
 $env:OKILUM_WINDOWS_ICON = Join-Path $payload 'okilum.ico'
 if (!(Test-Path $env:OKILUM_WINDOWS_ICON)) { throw 'Approved icon artifact is missing' }
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-# GPUI runtime shaders must resolve inside the installed payload, not D:\a\...
+# GPUI runtime shaders must resolve inside the installed payload.
 $wrapper = Join-Path $env:RUNNER_TEMP 'okilum-rustc-wrapper.exe'
 Checked { rustc --edition=2021 scripts/ci/windows-rustc.rs -o $wrapper }
 # Regression control: cmd.exe used to split quoted --check-cfg values.
@@ -29,6 +29,7 @@ Checked { bash scripts/vendor-setup.sh }
 Checked { bash scripts/vendor-setup.sh --verify }
 Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-shell --bin okilum --bin okilum-cli --no-default-features }
 Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum.exe $payload
+Checked { python scripts/ci/check-windows-shader-path.py (Join-Path $payload 'okilum.exe') }
 $cliDir = Join-Path $payload 'cli'
 New-Item -ItemType Directory -Force $cliDir | Out-Null
 $cli = Join-Path $cliDir 'okilum.exe'
