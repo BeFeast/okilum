@@ -1468,12 +1468,6 @@ fn tree_mode_is_the_folder_tree_only_even_with_recent_and_pins(cx: &mut gpui::Te
             .filter(|item| !matches!(item, SideItem::Tree(_)))
             .count()
     };
-    let entries = |v: &Reader| {
-        v.sidebar_items()
-            .iter()
-            .filter(|item| matches!(item, SideItem::Entry { .. }))
-            .count()
-    };
     view.update(visual, |v, _| {
         v.loading = None;
         v.vault = Arc::new(Vault::from_note_paths(["Work/Plan.md".to_string()]));
@@ -1487,7 +1481,6 @@ fn tree_mode_is_the_folder_tree_only_even_with_recent_and_pins(cx: &mut gpui::Te
         v.sidebar.toggle_pin("Work/Plan.md");
         v.sidebar.toggle_pin("Work");
         assert_eq!(not_tree(v), 0);
-        assert_eq!(entries(v), 0);
         assert_eq!(v.sidebar.pinned, ["Work/Plan.md", "Work"]);
         assert_eq!(v.sidebar.recent.len(), 1);
         // Positive control: the tree rows are there.

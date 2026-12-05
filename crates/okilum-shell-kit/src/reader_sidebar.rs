@@ -140,7 +140,9 @@ pub struct State {
 
 pub mod cutover;
 pub mod identity;
+pub mod inbox;
 pub mod moves;
+pub mod tree_chrome;
 
 fn read_saved_left_mode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -330,6 +332,7 @@ pub struct InboxItem {
     pub reason: InboxReason,
     /// The top-level folder for `DomainRoot`.
     pub domain: Option<String>,
+    identity: Option<identity::Identity>,
 }
 
 /// Recently created notes not yet built into the structure: created within
@@ -383,6 +386,7 @@ pub fn compute_inbox(
                 path: note.path.clone(),
                 created,
                 reason,
+                identity: None,
             });
         }
     }
