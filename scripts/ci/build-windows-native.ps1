@@ -42,6 +42,14 @@ $info = & $cli --build-info | Out-String
 if ($LASTEXITCODE -ne 0 -or $info -notmatch "(?m)^source: $env:OKILUM_SOURCE_COMMIT\s*$") {
     throw "Okilum console launcher lost --build-info output: $info"
 }
+$signIn = & $cli t3-sign-in --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $signIn -notmatch 'Usage: okilum t3-sign-in') {
+    throw "Okilum console launcher lost t3-sign-in help: $signIn"
+}
+$servicePath = & $cli service-path 2>&1 | Out-String
+if ($LASTEXITCODE -ne 64 -or $servicePath -notmatch 'Usage: okilum service-path') {
+    throw "Okilum console launcher lost service-path stderr or exit status: $servicePath"
+}
 # The sync supervisor (#1013) ships in the package, exactly as the cross-build packs it;
 # without this the PR lane would pass while never building it. Same profile and flags.
 Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-sync-supervisor }

@@ -73,26 +73,26 @@ fn edit_registration(
         .unwrap_or_default();
     let owner = read_value(owner_key, owner_name)?.map(|(_, value)| value);
     if install {
-        if !add_entry(&mut path, entry) {
+        // An existing record also preserves the user's choice to remove the
+        // entry. This means an interrupted first registration between the
+        // two registry writes has the same effect as opting out.
+        if owner.is_some() || !add_entry(&mut path, entry) {
             return Ok(false);
         }
         // Record ownership first so a hook interrupted after writing PATH
         // can still remove its entry on uninstall.
         write_value(owner_key, owner_name, REG_SZ, entry)?;
         if let Err(error) = write_value(environment, w!("Path"), REG_EXPAND_SZ, &path) {
-            match owner {
-                Some(previous) => write_value(owner_key, owner_name, REG_SZ, &previous)?,
-                None => clear_owner(owner_key)?,
-            }
+            clear_owner(owner_key)?;
             return Err(error);
         }
         return Ok(true);
     }
 
-    if owner.as_deref() != Some(entry) {
+    let Some(owner) = owner.filter(|owner| same_directory(owner, entry)) else {
         return Ok(false);
-    }
-    let changed = remove_entry(&mut path, entry);
+    };
+    let changed = remove_entry(&mut path, &owner);
     if changed {
         write_value(environment, w!("Path"), REG_EXPAND_SZ, &path)?;
     }
@@ -301,6 +301,27 @@ mod tests {
         value.encode_utf16().collect()
     }
 
+    struct TestKey(Vec<u16>);
+
+    impl TestKey {
+        fn new() -> Self {
+            Self(wide(&format!(
+                "Software\\Okilum-CliPath-Test-{}\0",
+                uuid::Uuid::new_v4()
+            )))
+        }
+
+        fn as_ptr(&self) -> *const u16 {
+            self.0.as_ptr()
+        }
+    }
+
+    impl Drop for TestKey {
+        fn drop(&mut self) {
+            clear_owner(self.as_ptr()).unwrap();
+        }
+    }
+
     #[test]
     fn preserves_path_entries_and_adds_only_once() {
         let original = wide(r#"%LOCALAPPDATA%\bin;;"C:\Tools;With spaces";C:\Other\"#);
@@ -338,22 +359,10 @@ mod tests {
 
     #[test]
     fn registry_round_trip_preserves_unexpanded_path_and_ownership() {
-        struct TestKey(Vec<u16>);
-        impl Drop for TestKey {
-            fn drop(&mut self) {
-                clear_owner(self.0.as_ptr()).unwrap();
-            }
-        }
-        let environment = TestKey(wide(&format!(
-            "Software\\Okilum-CliPath-Test-{}\0",
-            uuid::Uuid::new_v4()
-        )));
-        let owner = TestKey(wide(&format!(
-            "Software\\Okilum-CliPath-Test-{}\0",
-            uuid::Uuid::new_v4()
-        )));
-        let environment = environment.0.as_ptr();
-        let owner = owner.0.as_ptr();
+        let environment = TestKey::new();
+        let owner = TestKey::new();
+        let environment = environment.as_ptr();
+        let owner = owner.as_ptr();
         let entry = wide(r"C:\Apps\Okilum\current\cli");
         let original = wide(r#""C:\Other Tools";%LOCALAPPDATA%\Tools;;"#);
         let expected = [original.clone(), vec![SEPARATOR], entry.clone()].concat();
@@ -372,5 +381,54 @@ mod tests {
         assert!(!edit_registration(environment, owner, &entry, true).unwrap());
         assert!(!edit_registration(environment, owner, &entry, false).unwrap());
         assert_eq!(path(), (REG_EXPAND_SZ, expected));
+    }
+
+    #[test]
+    fn registry_update_preserves_user_removal() {
+        let environment = TestKey::new();
+        let owner = TestKey::new();
+        let environment = environment.as_ptr();
+        let owner = owner.as_ptr();
+        let entry = wide(r"C:\Apps\Okilum\current\cli");
+        let original = wide(r"%LOCALAPPDATA%\Tools;;");
+        write_value(environment, w!("Path"), REG_EXPAND_SZ, &original).unwrap();
+        assert!(edit_registration(environment, owner, &entry, true).unwrap());
+
+        write_value(environment, w!("Path"), REG_EXPAND_SZ, &original).unwrap();
+        assert!(!edit_registration(environment, owner, &entry, true).unwrap());
+        assert_eq!(
+            read_value(environment, w!("Path")).unwrap(),
+            Some((REG_EXPAND_SZ, original))
+        );
+        assert_eq!(
+            read_value(owner, w!("Entry")).unwrap(),
+            Some((REG_SZ, entry))
+        );
+    }
+
+    #[test]
+    fn registry_uninstall_matches_equivalent_install_path_and_removes_only_recorded_token() {
+        let environment = TestKey::new();
+        let owner = TestKey::new();
+        let environment = environment.as_ptr();
+        let owner = owner.as_ptr();
+        let recorded = wide(r"%LOCALAPPDATA%/Okilum/current/cli/");
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        let entry: Vec<_> = std::path::Path::new(&local)
+            .join(r"OKILUM\CURRENT\CLI")
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        let original = wide(r#""%LOCALAPPDATA%\Okilum\current\cli";C:\Other"#);
+        let path = [original.clone(), vec![SEPARATOR], recorded.clone()].concat();
+        write_value(environment, w!("Path"), REG_EXPAND_SZ, &path).unwrap();
+        write_value(owner, w!("Entry"), REG_SZ, &recorded).unwrap();
+
+        assert!(edit_registration(environment, owner, &entry, false).unwrap());
+        assert_eq!(
+            read_value(environment, w!("Path")).unwrap(),
+            Some((REG_EXPAND_SZ, original))
+        );
+        assert!(read_value(owner, w!("Entry")).unwrap().is_none());
     }
 }
