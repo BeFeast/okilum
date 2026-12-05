@@ -196,6 +196,15 @@ sudo pacman -Rns okilum     # the package
     (`okilum-new-draft.lua` or `.conf`, only with the bytes Okilum wrote) and
     its marked include block in `hyprland.lua`/`hyprland.conf`, lists them in
     the confirmation, and leaves anything it did not write.
+    The state directory also holds `draft-shortcut-hyprland-reload-pending`
+    (a binding change Hyprland has not been seen to reload); the state-directory
+    purge removes it.
+    Okilum stages each Hyprland edit as a `.okilum-new-draft-*` file beside the
+    file it changes. After an interrupted write, or when a displaced entry could
+    not be restored, such a file can remain there. For a symlinked
+    `hyprland.lua`/`hyprland.conf` that is beside the symlink's target, which can
+    be outside `hypr/`. Uninstall leaves these files in place because they can
+    hold the user's config; delete them by hand once checked.
   - A portal binding has nothing for uninstall to remove. GNOME 48+ and KDE
     portal backends keep their own per-app-id record of the shortcut, and the
     GlobalShortcuts portal has no unbind call. That record never starts
