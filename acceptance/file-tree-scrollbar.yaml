@@ -1,0 +1,103 @@
+# #3638: expand a folder that fills the file tree, scroll by dragging and
+# by wheel, then collapse it and check that the thumb disappears.
+note: '# Acceptance Reader'
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [0, 50, 760, 690]
+ready_text: Acceptance Reader
+generate:
+  - {path: Projects/Folder 01/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 02/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 03/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 04/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 05/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 06/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 07/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 08/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 09/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 10/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 11/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 12/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 13/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 14/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 15/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 16/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 17/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 18/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 19/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 20/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 21/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 22/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 23/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 24/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 25/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 26/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 27/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 28/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 29/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 30/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 31/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 32/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 33/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 34/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 35/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 36/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 37/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 38/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 39/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 40/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 41/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 42/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 43/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 44/Entry.md, kind: text, text: "# Fixture entry"}
+  - {path: Projects/Folder 45/Entry.md, kind: text, text: "# Fixture entry"}
+steps:
+  - id: collapsed-tree
+    region: [0, 50, 260, 680]
+    text: Projects
+    text_absent: Folder 01
+    pixels:
+      region: [260, 154, 9, 558]
+      expression: 'abs(r-196/255)<0.008 && abs(g-199/255)<0.008 && abs(b-204/255)<0.008 ? 1 : 0'
+      min: 0
+      max: 0
+  - id: select-projects
+    click_word: Projects
+    click_region: [0, 50, 260, 160]
+  - id: overflowing-tree
+    keys: [Right]
+    region: [0, 50, 260, 680]
+    text: Folder 01
+    text_absent: Folder 45
+    pixels:
+      region: [260, 154, 9, 558]
+      expression: 'abs(r-196/255)<0.008 && abs(g-199/255)<0.008 && abs(b-204/255)<0.008 ? 1 : 0'
+      min: 300
+      max: 4000
+  - id: drag-thumb
+    drag: [265, 220, 265, 740]
+    region: [0, 50, 260, 680]
+    text: Folder 45
+    text_absent: Folder 01
+    changed_from: overflowing-tree
+    min_changed_pixels: 1000
+  - id: wheel-up
+    scroll: [170, 370, -1200]
+    region: [0, 50, 260, 680]
+    text: Folder 01
+    text_absent: Folder 45
+    changed_from: drag-thumb
+    min_changed_pixels: 1000
+  - id: collapse-projects
+    keys: [Left]
+    region: [0, 50, 260, 680]
+    text: Projects
+    text_absent: Folder 01
+    pixels:
+      region: [260, 154, 9, 558]
+      expression: 'abs(r-196/255)<0.008 && abs(g-199/255)<0.008 && abs(b-204/255)<0.008 ? 1 : 0'
+      min: 0
+      max: 0
