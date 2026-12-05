@@ -27,6 +27,9 @@ mod backend;
 #[path = "playback/macos.rs"]
 mod backend;
 
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+pub use backend::check_macos_paused_video_start;
+
 /// Logical size of the inline picture; frames are letterboxed into it.
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 270;

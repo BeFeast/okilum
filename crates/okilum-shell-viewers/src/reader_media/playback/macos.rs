@@ -630,6 +630,67 @@ pub(super) fn run_session(
     }
 }
 
+// The main thread runs CoreFoundation while the ordinary playback worker
+// opens the asset and polls the AVPlayer video output.
+#[cfg(feature = "test-support")]
+pub fn check_macos_paused_video_start() -> anyhow::Result<()> {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source: u8) -> i32;
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../okilum-core/tests/fixtures/viewers/video-playback");
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ui_tx, ui_rx) = async_channel::bounded(8);
+    let worker = thread::spawn(move || {
+        run_session(
+            &root,
+            "Prism.mp4",
+            SessionOptions {
+                frame_size: Some((64, 36)),
+                from: Duration::ZERO,
+                playing: false,
+                rate: 1.,
+                volume: 0.,
+            },
+            cmd_rx,
+            &ui_tx,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    });
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT + Duration::from_secs(3);
+    let mut paused = false;
+    let mut red_frame = false;
+    while Instant::now() < deadline && !(paused && red_frame) {
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 1) };
+        match ui_rx.try_recv() {
+            Ok(UiEvent::Started { playing, .. }) => paused = !playing,
+            Ok(UiEvent::Frame(frame)) => {
+                red_frame = frame.as_bytes(0).is_some_and(|bytes| {
+                    bytes
+                        .chunks_exact(4)
+                        .any(|bgra| bgra[2] > 200 && bgra[1] < 40 && bgra[0] < 40)
+                });
+            }
+            Err(async_channel::TryRecvError::Closed) => break,
+            _ => {}
+        }
+    }
+    let _ = cmd_tx.send(PlayerCommand::Stop);
+    drop(ui_rx);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("video worker panicked"))??;
+    anyhow::ensure!(
+        paused && red_frame,
+        "paused={paused}, first red frame={red_frame}"
+    );
+    println!("AVFoundation delivered the first red frame at 0:00 while paused");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
