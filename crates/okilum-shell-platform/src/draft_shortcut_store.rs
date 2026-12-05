@@ -277,16 +277,11 @@ mod store_tests {
         let mut next = preference(true, "Ctrl+Alt+N", Some(Kind::Hyprland));
         next.persist(&path).unwrap();
         reconcile(&mut next, None, &path).unwrap();
-        reconcile(
-            &mut next,
-            Preference {
-                combination: "ctrl+alt+n".into(),
-                ..next.clone()
-            }
-            .key(),
-            &path,
-        )
-        .unwrap();
+        let lower = Preference {
+            combination: "ctrl+alt+n".into(),
+            ..next.clone()
+        };
+        reconcile(&mut next, lower.key(), &path).unwrap();
         assert_eq!(stored(&path).1, "Ctrl+Alt+N");
         // Stopped after the binding became M but before the setting was stored.
         reconcile(&mut next, Some(1), &path).unwrap();
