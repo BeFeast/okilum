@@ -59,24 +59,23 @@ steps:
     click_word: Remove
     click_region: [310, 42, 1010, 150]
     wait: 0.8
-    region: [0, 0, 1366, 768]
+    region: [900, 540, 466, 228]
     text: Removed from Inbox
     vault_file_bytes:
       inbox/Field capture.md: inbox/Field capture.md
+  - id: undo-removal
+    click_word: Undo
+    click_region: [900, 540, 466, 228]
+    wait: 0.8
+    text: Remove from Inbox
   - id: return-to-inbox-menu
     click: [1312, 22]
     hover: [700, 400]
     wait: 0.8
     region: [900, 30, 466, 600]
     text: Inbox
-  - id: removal-leaves-other-items-pending
+  - id: undo-restores-the-row
     click: [1126, 74]
-    wait: 0.8
-    text: Pending sketch
-    text_absent: Field capture
-  - id: undo-removal
-    click_word: Undo
-    click_region: [960, 540, 406, 228]
     wait: 0.8
     text: Field capture
   - id: reopen-restored-note
@@ -88,8 +87,19 @@ steps:
     click_word: Remove
     click_region: [310, 42, 1010, 150]
     wait: 0.8
-    region: [0, 0, 1366, 768]
+    region: [900, 540, 466, 228]
     text: Removed from Inbox
+  - id: removed-item-inbox-menu
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: removal-leaves-other-items-pending
+    click: [1126, 74]
+    wait: 0.8
+    text: Pending sketch
+    text_absent: Field capture
   - id: restart
     restart: true
     wait: 1.5
