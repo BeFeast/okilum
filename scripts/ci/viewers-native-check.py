@@ -27,6 +27,7 @@ GROUPS = {
         "avfoundation_backend_accepts_mp4_mov_and_m4v_only",
     ] if sys.platform == "darwin" else [
         "windows_media_foundation_decodes_poster_and_seeks",
+        "windows_video_crop_keeps_the_padded_stride_and_row_order",
     ]),
     "reader": ("okilum-shell", None, "reader_viewer_tests", [
         "local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_writes",
