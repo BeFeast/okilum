@@ -11,8 +11,10 @@ use std::collections::BTreeSet;
 
 mod ai_news;
 mod chat;
+mod feed;
 mod folder;
 mod grove;
+mod life_today;
 mod replies;
 mod topic;
 use chat::Chat;
@@ -95,6 +97,8 @@ pub(super) struct Dashboard {
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     ai_news: ai_news::State,
+    life_today: life_today::State,
+    life_today_clock: Option<Task<()>>,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -346,12 +350,26 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         }
     }
     let scope_changed = dashboard.vault_sources != sources;
-    let news_root = sources
+    let grove_root = sources
         .as_ref()
         .filter(|sources| sources.is_vault_root())
         .map(|_| root.as_path());
-    dashboard.ai_news.sync(news_root, changes, cx);
+    dashboard.ai_news.sync(
+        grove_root,
+        changes.is_some_and(okilum_core::ai_news::changed),
+        okilum_core::ai_news::load,
+        |host| &mut host.navigation_mut().t3.dashboard.ai_news,
+        cx,
+    );
+    dashboard.life_today.sync(
+        grove_root,
+        changes.is_some_and(okilum_core::life_today::changed),
+        okilum_core::life_today::load,
+        |host| &mut host.navigation_mut().t3.dashboard.life_today,
+        cx,
+    );
     if scope_changed {
+        dashboard.life_today_clock = grove_root.map(|_| life_today::watch_date(cx));
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
         dashboard.vault_blocks = Blocks::default();
@@ -688,7 +706,8 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
                 .when(is_grove, |view| {
-                    view.child(ai_news::render(&directory.dashboard.ai_news, cx))
+                    view.child(life_today::render(&directory.dashboard.life_today, cx))
+                        .child(ai_news::render(&directory.dashboard.ai_news, cx))
                 })
                 .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {

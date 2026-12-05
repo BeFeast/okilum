@@ -1,0 +1,28 @@
+# Shortly after Jerusalem midnight, yesterday’s plan is dated and its rows are hidden.
+vault: tests/fixtures/verify-life-today
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 710]
+env:
+  OKILUM_VERIFY_LIFE_TODAY_UTC: '2031-02-13T22:30:00Z'
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: stale-plan
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text: '2031-02-13'
+    text_absent: Draft exhibit labels

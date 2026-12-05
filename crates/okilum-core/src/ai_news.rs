@@ -1,20 +1,15 @@
 //! Read-only projection of the Gardener's AI news rollup.
 use std::path::Path;
 
-use chrono::NaiveDate;
 use serde::Deserialize;
+
+use crate::dashboard_feed::{self, parse_date, validate_note};
 
 const NAME: &str = "ai-news.json";
 pub const PATH: &str = "@views/out/ai-news.json";
 const MAX_HIGHLIGHTS: usize = 5;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Missing,
-    Invalid(String),
-    Unsupported(u64),
-    Ready(News),
-}
+pub type Outcome = dashboard_feed::Outcome<News>;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct News {
@@ -56,48 +51,23 @@ pub struct Previous {
 }
 
 pub fn load(root: &Path) -> Outcome {
-    match crate::now_feed::read_output(root, NAME) {
-        Ok(None) => Outcome::Missing,
-        Ok(Some(bytes)) => parse(&bytes),
-        Err(error) => Outcome::Invalid(error),
-    }
+    dashboard_feed::load(root, NAME, parse)
 }
 
 pub fn changed(changes: &crate::Changes) -> bool {
-    changes.rescan
-        || changes
-            .changed
-            .iter()
-            .chain(&changes.removed)
-            .any(|path| path == PATH)
-        || changes
-            .directories
-            .iter()
-            .any(|path| matches!(path.as_str(), "@views" | "@views/out" | PATH))
+    dashboard_feed::changed(changes, PATH)
 }
 
 fn parse(bytes: &[u8]) -> Outcome {
-    let value: serde_json::Value = match serde_json::from_slice(bytes) {
-        Ok(value) => value,
-        Err(error) => return Outcome::Invalid(error.to_string()),
-    };
-    match value.get("version").and_then(serde_json::Value::as_u64) {
-        Some(1) => {}
-        Some(version) => return Outcome::Unsupported(version),
-        None => return Outcome::Invalid("missing or invalid version".into()),
-    }
-    if value.get("issue").is_none() {
-        return Outcome::Invalid("missing field `issue`".into());
-    }
-    let mut news: News = match serde_json::from_value(value) {
-        Ok(news) => news,
-        Err(error) => return Outcome::Invalid(error.to_string()),
-    };
-    if let Err(error) = news.validate() {
-        return Outcome::Invalid(error.into());
-    }
-    news.highlights.truncate(MAX_HIGHLIGHTS);
-    Outcome::Ready(news)
+    dashboard_feed::parse_v1(bytes, |value| {
+        if value.get("issue").is_none() {
+            return Err("missing field `issue`".into());
+        }
+        let mut news: News = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        news.validate()?;
+        news.highlights.truncate(MAX_HIGHLIGHTS);
+        Ok(news)
+    })
 }
 
 impl News {
@@ -129,25 +99,8 @@ impl News {
     }
 }
 
-fn validate_note(path: &str) -> Result<(), &'static str> {
-    if crate::frontmatter_edit::validate_relative_path(path).is_err()
-        || path.chars().any(char::is_control)
-        || crate::vault::service_path(Path::new(path))
-        || !Path::new(path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    {
-        return Err("invalid vault-relative Markdown path");
-    }
-    Ok(())
-}
-
 fn validate_date(date: &str) -> Result<(), &'static str> {
-    NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .ok()
-        .filter(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
-        .map(|_| ())
-        .ok_or("invalid issue date")
+    parse_date(date).map(|_| ()).ok_or("invalid issue date")
 }
 
 #[cfg(test)]
