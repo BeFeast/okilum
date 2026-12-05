@@ -1,8 +1,9 @@
 # Hyprland (#3473): the New draft shortcut was turned off, but Okilum quit
 # before removing its binding (the disable intent keeps the backend). The
 # next launch finishes the removal: the binding file is deleted and the
-# user's hyprland.lua is back to its own bytes, and the reload-pending
-# record a launch without Hyprland IPC left in Okilum's state goes too.
+# user's hyprland.lua is back to its own bytes. The reload-pending record a
+# launch without Hyprland IPC left in Okilum's state stays: only a reload
+# Okilum checked clears it, and the rig has no IPC (review 105767).
 appearance: light
 note: |
   Orchard Ledger
@@ -38,7 +39,7 @@ steps:
     config_files:
       'hypr/okilum-new-draft.lua': 0
     state_files:
-      draft-shortcut-hyprland-reload-pending: 0
+      draft-shortcut-hyprland-reload-pending: 1
     config_text:
       hypr/hyprland.lua: |
         -- user config

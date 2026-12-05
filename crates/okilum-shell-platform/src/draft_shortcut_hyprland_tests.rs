@@ -222,10 +222,10 @@ fn run(op: Op, dir: &Path, pending: Pending) -> anyhow::Result<()> {
         Op::ChangeKey => enable(dir, key_m(), CMD, None, pending),
         Op::Refresh => refresh_in(dir, || Ok(NEW_CMD.to_owned()), None, pending),
         Op::RefreshHash => refresh_in(dir, || Ok(HASH_CMD.to_owned()), None, pending),
-        Op::Disable => disable(dir, None).map(drop),
+        Op::Disable => disable(dir, None, Some(pending)).map(drop),
         Op::Uninstall => {
             let mut listed = owned(dir)?;
-            let mut changed = disable(dir, None)?;
+            let mut changed = disable(dir, None, None)?;
             listed.sort();
             changed.sort();
             ensure!(listed == changed, "owned {listed:?} != removed {changed:?}");
@@ -250,15 +250,15 @@ struct Row {
 
 impl Row {
     /// Without IPC, enable and refresh record a reload as pending when they
-    /// change a file, and refresh then reports it. Nothing else touches the
-    /// record here; refused operations change nothing.
+    /// change a file, and then report it ([`ReloadPending`]) instead of
+    /// success. Without IPC nothing removes the record: not a refusal, not a
+    /// disable, not an enable that changed nothing (review 105767).
     fn new(tag: String, op: Op, before: State, after: Option<State>, flagged: bool) -> Self {
         let changes = matches!(
             op,
             Op::Enable | Op::ChangeKey | Op::Refresh | Op::RefreshHash
         );
         let pending = flagged || (changes && after.is_some_and(|after| after != before));
-        let refresh = matches!(op, Op::Refresh | Op::RefreshHash);
         // Without a main config refresh has nothing to keep current.
         let installed = |(m, _): (M, B)| m != M::M0;
         let read = if installed(before.0) {
@@ -272,7 +272,7 @@ impl Row {
             before,
             after,
             flag: [flagged, pending],
-            reports_pending: refresh && after.is_some() && pending && installed(read),
+            reports_pending: changes && after.is_some() && pending && installed(read),
         }
     }
 }
@@ -528,12 +528,60 @@ fn table() -> Vec<Row> {
         Some((M0, B1)),
         true,
     );
+    // Review 105767 finding 1: saving the same combination changes no file
+    // and must not clear a reload nobody checked; without IPC it reports the
+    // pending reload. The fake-IPC test covers the reload that is checked.
     one_flagged(
         r,
         "enable M2 B1, reload pending: no change, stays pending",
         &[Enable],
         (M2, B1),
         Some((M2, B1)),
+        true,
+    );
+    one_flagged(
+        r,
+        "enable M2 B1: same key, new command, reload pending",
+        &[Enable],
+        (M2, B1NewCmd),
+        Some((M2, B1)),
+        true,
+    );
+    // Review 105767 finding 2: a key change without IPC leaves the new key
+    // in B and reports the pending reload, so the app stores the new key and
+    // keeps the record instead of showing a key the binding does not have.
+    one_flagged(
+        r,
+        "key change M2 B1, reload pending: replace B, stays pending",
+        &[ChangeKey],
+        (M2, B1),
+        Some((M2, B1KeyM)),
+        true,
+    );
+    one_flagged(
+        r,
+        "key change M2 BT, reload pending: refused, stays pending",
+        &[ChangeKey],
+        (M2, BEdited),
+        None,
+        true,
+    );
+    // Only a checked reload clears the record; a disable without IPC has
+    // none, also when there is nothing to remove.
+    one_flagged(
+        r,
+        "remove M2 B1, reload pending, no IPC: record stays",
+        &removal,
+        (M2, B1),
+        Some((M1, B0)),
+        true,
+    );
+    one_flagged(
+        r,
+        "remove M1 B0, reload pending, no IPC: nothing, record stays",
+        &removal,
+        (M1, B0),
+        Some((M1, B0)),
         true,
     );
 
@@ -760,9 +808,17 @@ impl Record {
 }
 
 fn is_reload_pending(error: &anyhow::Error) -> bool {
-    error
-        .to_string()
-        .contains("will apply after Hyprland reloads its config")
+    reload_is_pending(error)
+        && error
+            .to_string()
+            .contains("will apply after Hyprland reloads its config")
+}
+
+/// An enable without IPC: the files changed and the reload is pending.
+fn applied(result: anyhow::Result<()>) {
+    if let Err(error) = result {
+        assert!(is_reload_pending(&error), "{error:#}");
+    }
 }
 
 #[test]
@@ -770,7 +826,7 @@ fn hyprland_lua_binding_is_written_as_documented() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     build(dir, ((M::M1, B::B0), (M::M0, B::B0)));
-    enable(dir, key_n(), NEW_CMD, None, Record::new().get()).unwrap();
+    applied(enable(dir, key_n(), NEW_CMD, None, Record::new().get()));
     let binding = fs::read_to_string(dir.join("okilum-new-draft.lua")).unwrap();
     assert!(
         binding.starts_with(&format!("-- {OWNED} sha256=")),
@@ -793,7 +849,7 @@ fn hyprland_conf_binding_uses_source_and_bind() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     build(dir, ((M::M0, B::B0), (M::M1, B::B0)));
-    enable(dir, key_n(), CMD, None, Record::new().get()).unwrap();
+    applied(enable(dir, key_n(), CMD, None, Record::new().get()));
     let binding = fs::read_to_string(dir.join("okilum-new-draft.conf")).unwrap();
     assert!(
         binding.ends_with("bindd = CTRL ALT, N, Okilum: New draft, exec, okilum --new-draft\n"),
@@ -814,7 +870,13 @@ fn hyprland_config_through_symlink_stays_a_symlink() {
     fs::write(&dotfiles, "-- mine").unwrap();
     fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o640)).unwrap();
     std::os::unix::fs::symlink(&dotfiles, directory.path().join("hyprland.lua")).unwrap();
-    enable(directory.path(), key_n(), CMD, None, Record::new().get()).unwrap();
+    applied(enable(
+        directory.path(),
+        key_n(),
+        CMD,
+        None,
+        Record::new().get(),
+    ));
     assert!(fs::symlink_metadata(directory.path().join("hyprland.lua"))
         .unwrap()
         .file_type()
@@ -823,7 +885,7 @@ fn hyprland_config_through_symlink_stays_a_symlink() {
         fs::metadata(&dotfiles).unwrap().permissions().mode() & 0o777,
         0o640
     );
-    disable(directory.path(), None).unwrap();
+    disable(directory.path(), None, None).unwrap();
     // A file without a final newline gets one; nothing else changes.
     assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "-- mine\n");
 }
@@ -897,11 +959,17 @@ fn hyprland_failed_reload_restores_the_original_config() {
     let record = Record::new();
     let error = enable(dir, key_n(), CMD, Some(&socket), record.get()).unwrap_err();
     fake.join().unwrap();
-    assert!(error.to_string().contains("did not load the shortcut"));
+    assert!(
+        error
+            .to_string()
+            .contains("has not loaded the New draft shortcut"),
+        "{error:#}"
+    );
     assert!(!rollback_incomplete(&error));
     assert_eq!(snapshot(dir), expected(dir, state));
-    // Undone completely: nothing of Okilum's waits for a reload.
-    assert!(!record.is_set());
+    // Hyprland may have loaded the files before they were undone; only a
+    // checked reload clears the record.
+    assert!(record.is_set());
 }
 
 #[test]
@@ -922,7 +990,7 @@ fn hyprland_disable_waits_until_the_compositor_drops_the_bind() {
             ("reload config-only", "ok"),
         ],
     );
-    let error = disable(dir, Some(&socket)).unwrap_err();
+    let error = disable(dir, Some(&socket), None).unwrap_err();
     fake.join().unwrap();
     assert!(
         error.to_string().contains("kept the Okilum shortcut"),
@@ -941,7 +1009,7 @@ fn hyprland_disable_waits_until_the_compositor_drops_the_bind() {
             ("reload config-only", "ok"),
         ],
     );
-    assert!(disable(dir, Some(&socket)).is_err());
+    assert!(disable(dir, Some(&socket), None).is_err());
     fake.join().unwrap();
     assert_eq!(snapshot(dir), expected(dir, installed));
     fs::remove_file(&socket).unwrap();
@@ -958,7 +1026,7 @@ fn hyprland_disable_waits_until_the_compositor_drops_the_bind() {
             ("j/binds", "[]"),
         ],
     );
-    let mut changed = disable(dir, Some(&socket)).unwrap();
+    let mut changed = disable(dir, Some(&socket), None).unwrap();
     changed.sort();
     let mut want = vec![
         fs::canonicalize(dir.join("hyprland.lua")).unwrap(),
@@ -970,7 +1038,7 @@ fn hyprland_disable_waits_until_the_compositor_drops_the_bind() {
         snapshot(dir),
         expected(dir, ((M::M1, B::B0), (M::M0, B::B0)))
     );
-    assert!(disable(dir, Some(&socket)).unwrap().is_empty());
+    assert!(disable(dir, Some(&socket), None).unwrap().is_empty());
     fake.join().unwrap();
 }
 
@@ -1028,8 +1096,13 @@ fn hyprland_keeps_a_file_replaced_at_the_moment_of_the_change() {
             no_race();
             assert!(result.is_err(), "{syntax:?} {case}: succeeded");
             assert_eq!(snapshot(dir), want, "{syntax:?} {case}");
-            // Nothing changed, so nothing waits for a reload.
-            assert!(!record.is_set(), "{syntax:?} {case}: reload pending");
+            // Enable records the reload before it changes a file, and
+            // only a checked reload clears it; disable never sets it.
+            assert_eq!(
+                record.is_set(),
+                !matches!(op, Op::Disable),
+                "{syntax:?} {case}: reload pending"
+            );
         }
 
         // A dangling symlink appears where the binding is about to be created.
@@ -1085,7 +1158,7 @@ fn hyprland_disable_rollback_restores_the_binding_before_its_include() {
             ("reload config-only", "ok", None),
         ],
     );
-    let error = disable(&dir, Some(&socket)).unwrap_err();
+    let error = disable(&dir, Some(&socket), None).unwrap_err();
     fake.join().unwrap();
     assert!(rollback_incomplete(&error), "{error:#}");
     let message = error.to_string();
@@ -1119,7 +1192,7 @@ fn hyprland_disable_rollback_restores_the_binding_before_its_include() {
             ("reload config-only", "ok", None),
         ],
     );
-    let error = disable(&dir, Some(&socket)).unwrap_err();
+    let error = disable(&dir, Some(&socket), None).unwrap_err();
     fake.join().unwrap();
     assert!(rollback_incomplete(&error), "{error:#}");
     assert!(
@@ -1376,4 +1449,142 @@ fn hyprland_refresh_keeps_the_reload_pending_when_the_reload_fails() {
         snapshot(dir),
         expected(dir, ((M::M2, B::B1NewCmd), (M::M0, B::B0)))
     );
+}
+
+/// Review 105767 finding 1: a startup refresh without a working reload left
+/// the new path in `B` and the record set (here: a Lua syntax error outside
+/// the block, so Hyprland keeps the old bind). Saving the same combination
+/// changes no file; Hyprland answers `ok` to `reload` and still lists the old
+/// bind with Okilum's key and description. Enable must run the refresh check
+/// (`j/configerrors` on Lua, the bind's command on conf) before it clears the
+/// record, and the next launch without IPC still reports the pending reload.
+#[test]
+fn hyprland_same_key_save_keeps_an_unchecked_reload_pending() {
+    for syntax in SYNTAXES {
+        let (moved, live, stale) = match syntax {
+            Syntax::Lua => (
+                ((M::M2, B::B1NewCmd), (M::M0, B::B0)),
+                LUA_LIVE,
+                vec![("j/configerrors", LUA_ERROR)],
+            ),
+            Syntax::Conf => (((M::M0, B::B0), (M::M2, B::B1NewCmd)), CONF_OLD, Vec::new()),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let record = Record::new();
+        build(dir, moved);
+        record.get().set().unwrap();
+        let socket = dir.join("test.sock");
+        let save = |socket: &Path| enable(dir, key_n(), NEW_CMD, Some(socket), record.get());
+
+        // The old bind is still loaded: the save fails and the record stays.
+        let mut script = vec![
+            ("j/binds", live),
+            ("reload config-only", "ok"),
+            ("j/binds", live),
+        ];
+        script.extend(stale);
+        let fake = compositor(&socket, script);
+        let error = save(&socket).unwrap_err();
+        fake.join().unwrap();
+        assert!(!rollback_incomplete(&error), "{syntax:?}: {error:#}");
+        assert!(record.is_set(), "{syntax:?}: the save cleared the record");
+        assert_eq!(snapshot(dir), expected(dir, moved), "{syntax:?}");
+        fs::remove_file(&socket).unwrap();
+        let error = refresh_in(dir, || Ok(NEW_CMD.to_owned()), None, record.get()).unwrap_err();
+        assert!(is_reload_pending(&error), "{syntax:?}: {error:#}");
+
+        // Fixed: the reload is checked, and only then the record goes.
+        let current = match syntax {
+            Syntax::Lua => vec![
+                ("j/binds", LUA_LIVE),
+                ("reload config-only", "ok"),
+                ("j/binds", LUA_LIVE),
+                ("j/configerrors", NO_ERRORS),
+            ],
+            Syntax::Conf => vec![
+                ("j/binds", CONF_OLD),
+                ("reload config-only", "ok"),
+                ("j/binds", CONF_NEW),
+            ],
+        };
+        let fake = compositor(&socket, current);
+        save(&socket).unwrap();
+        fake.join().unwrap();
+        assert!(!record.is_set(), "{syntax:?}");
+        assert_eq!(snapshot(dir), expected(dir, moved), "{syntax:?}");
+    }
+}
+
+/// Disable with IPC: a pending record forces a reload even when no file
+/// changed and the compositor shows no Okilum bind, and the record goes only
+/// after the check; a failed check keeps it.
+#[test]
+fn hyprland_disable_clears_the_record_only_after_a_checked_reload() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let installed = ((M::M2, B::B1), (M::M0, B::B0));
+    build(dir, installed);
+    let record = Record::new();
+    record.get().set().unwrap();
+    let socket = dir.join("test.sock");
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "ok"),
+            ("j/binds", LIVE),
+            ("reload config-only", "ok"),
+        ],
+    );
+    assert!(disable(dir, Some(&socket), Some(record.get())).is_err());
+    fake.join().unwrap();
+    assert!(record.is_set());
+    assert_eq!(snapshot(dir), expected(dir, installed));
+    fs::remove_file(&socket).unwrap();
+
+    // Nothing left on disk and no bind listed: the record still reloads.
+    let empty = ((M::M1, B::B0), (M::M0, B::B0));
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    build(dir, empty);
+    let socket = dir.join("test.sock");
+    let fake = compositor(
+        &socket,
+        vec![("reload config-only", "ok"), ("j/binds", "[]")],
+    );
+    assert!(disable(dir, Some(&socket), Some(record.get()))
+        .unwrap()
+        .is_empty());
+    fake.join().unwrap();
+    assert!(!record.is_set());
+}
+
+/// Review 105767 finding 2: the key the app reconciles its stored setting
+/// with is the key of the installed `M2 B1` binding, and nothing else.
+#[test]
+fn hyprland_installed_names_the_key_of_the_installed_binding() {
+    let cases = [
+        ((M::M2, B::B1KeyM), Some(key_m())),
+        ((M::M2Indented, B::B1), Some(key_n())),
+        ((M::M2, B::B1NewCmd), Some(key_n())),
+        ((M::M1, B::B1KeyM), None),
+        ((M::M2, B::B0), None),
+        ((M::M2, B::BEdited), None),
+        ((M::MExtra, B::B1), None),
+        ((M::M0, B::B1), None),
+    ];
+    for (state, want) in cases {
+        for syntax in SYNTAXES {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            build(
+                dir,
+                match syntax {
+                    Syntax::Lua => (state, (M::M0, B::B0)),
+                    Syntax::Conf => ((M::M0, B::B0), state),
+                },
+            );
+            assert_eq!(installed_in(dir), want, "{syntax:?} {state:?}");
+        }
+    }
 }

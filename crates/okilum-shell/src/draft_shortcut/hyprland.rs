@@ -3,7 +3,9 @@
 use super::*;
 use okilum_shell_platform::draft_shortcut_hyprland as imp;
 
-pub(crate) use imp::{detected, owned_for_uninstall, remove_for_uninstall, rollback_incomplete};
+pub(crate) use imp::{
+    detected, owned_for_uninstall, reload_is_pending, remove_for_uninstall, rollback_incomplete,
+};
 
 fn key(shortcut: Shortcut) -> imp::Shortcut {
     imp::Shortcut {
@@ -13,6 +15,17 @@ fn key(shortcut: Shortcut) -> imp::Shortcut {
         super_key: shortcut.super_key,
         key: shortcut.key,
     }
+}
+
+/// The key of the binding Okilum installed, when there is one.
+pub(super) fn installed() -> Option<Shortcut> {
+    imp::installed().map(|key| Shortcut {
+        control: key.control,
+        alt: key.alt,
+        shift: key.shift,
+        super_key: key.super_key,
+        key: key.key,
+    })
 }
 
 fn launch_command() -> anyhow::Result<String> {

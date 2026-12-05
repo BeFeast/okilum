@@ -346,7 +346,7 @@ fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
             let state = cx.global_mut::<State>();
             state.busy = false;
             match result {
-                Ok(portal) => {
+                Ok(Applied { portal, notice }) => {
                     let executor = cx.background_executor().clone();
                     let listener = portal.clone().map(|portal| {
                         executor.spawn(async move {
@@ -357,6 +357,7 @@ fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
                     });
                     let state = cx.global_mut::<State>();
                     state.preference = next;
+                    state.error = notice;
                     state.portal_description = portal
                         .as_ref()
                         .map_or_else(String::new, |portal| portal.description.clone());
@@ -370,6 +371,14 @@ fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
     .detach();
 }
 
+/// What a Linux change leaves for Settings.
+#[cfg(target_os = "linux")]
+struct Applied {
+    portal: Option<std::sync::Arc<linux::Portal>>,
+    /// Shown in place of success: the change is stored but not active yet.
+    notice: Option<String>,
+}
+
 #[cfg(target_os = "linux")]
 async fn apply_linux(
     next: &mut Preference,
@@ -377,15 +386,25 @@ async fn apply_linux(
     path: &Path,
     portal: Option<&linux::Portal>,
     user_change: bool,
-) -> anyhow::Result<Option<std::sync::Arc<linux::Portal>>> {
+) -> anyhow::Result<Applied> {
     let key = Shortcut::parse(&next.combination)?;
     let backend = if next.enabled {
         if !user_change {
             // The desktop retains the binding. Update only its launch target.
+            let done = |()| Applied {
+                portal: None,
+                notice: None,
+            };
             match previous.backend {
-                Some(Kind::Gnome) => return gnome::refresh().map(|()| None),
-                Some(Kind::Kde) => return kde::refresh().map(|()| None),
-                Some(Kind::Hyprland) => return hyprland::refresh(path).map(|()| None),
+                Some(Kind::Gnome) => return gnome::refresh().map(done),
+                Some(Kind::Kde) => return kde::refresh().map(done),
+                Some(Kind::Hyprland) => {
+                    reconcile(next, hyprland::installed(), path)?;
+                    return Ok(Applied {
+                        portal: None,
+                        notice: hyprland::refresh(path).err().map(|error| error.to_string()),
+                    });
+                }
                 _ => {}
             }
         }
@@ -398,33 +417,92 @@ async fn apply_linux(
     next.backend = backend
         .as_ref()
         .map_or(previous.backend, |backend| Some(backend.kind()));
-    if user_change {
-        persist(path, next)?;
-    }
-    let result = match backend {
-        Some(backend) => backend.bind(key, path).await,
-        None => linux::disable(previous.backend, portal, path)
-            .await
-            .map(|()| None),
+    let recorded = previous.backend;
+    let change = async move {
+        match backend {
+            Some(backend) => backend.bind(key, path).await,
+            None => linux::disable(recorded, portal, path).await.map(|()| None),
+        }
     };
-    // A Hyprland change that could not be undone completely keeps the new
-    // record: a disable intent is retried at the next launch, and an enabled
-    // shortcut makes refresh report what is missing.
-    let incomplete = result
-        .as_ref()
-        .err()
-        .is_some_and(hyprland::rollback_incomplete);
-    if result.is_err() && user_change && !incomplete {
-        persist(path, previous)?;
+    store(next, previous, path, user_change, change).await
+}
+
+/// A Save interrupted after the Hyprland binding changed but before the
+/// setting was stored leaves the binding newer than `draft-shortcut.json`.
+/// The binding is what the key does, so the setting follows it.
+#[cfg(target_os = "linux")]
+fn reconcile(
+    next: &mut Preference,
+    installed: Option<Shortcut>,
+    path: &Path,
+) -> anyhow::Result<()> {
+    if let Some(key) = installed {
+        if Shortcut::parse(&next.combination).ok() != Some(key) {
+            next.combination = key.label();
+            persist(path, next)?;
+        }
     }
-    if result.is_ok() && !next.enabled && next.backend.take().is_some() {
+    Ok(())
+}
+
+/// Runs the binding `change` and stores `draft-shortcut.json` around it, so
+/// the stored combination never names a key the binding does not have:
+/// - Enable and key change store `next` only after `change` applied it. A
+///   Hyprland [`hyprland::reload_is_pending`] result counts as applied: the
+///   binding has the new key, the reload record stays, and its message is
+///   the notice. Before the change only a new backend is recorded, with the
+///   previous combination, so a launch after an interruption still finds
+///   (and for a disabled shortcut removes) what was written. A failure
+///   stores `previous` again, unless an incomplete Hyprland rollback left
+///   files changed; then the recorded backend stays and the next launch
+///   reports or removes what is left.
+/// - Disable stores its intent (`enabled: false`, backend kept) first, so an
+///   interrupted removal is finished at the next launch, and clears the
+///   backend once the binding is gone.
+#[cfg(target_os = "linux")]
+async fn store(
+    next: &mut Preference,
+    previous: &Preference,
+    path: &Path,
+    user_change: bool,
+    change: impl std::future::Future<Output = anyhow::Result<Option<std::sync::Arc<linux::Portal>>>>,
+) -> anyhow::Result<Applied> {
+    let intent = match user_change {
+        false => None,
+        true if next.enabled => (previous.backend != next.backend).then(|| Preference {
+            backend: next.backend,
+            ..previous.clone()
+        }),
+        true => Some(next.clone()),
+    };
+    if let Some(intent) = &intent {
+        persist(path, intent)?;
+    }
+    let (portal, notice) = match change.await {
+        Ok(portal) => (portal, None),
+        Err(error) if hyprland::reload_is_pending(&error) => (None, Some(error.to_string())),
+        Err(error) => {
+            if intent.is_some() && !hyprland::rollback_incomplete(&error) {
+                persist(path, previous)?;
+            }
+            return Err(error);
+        }
+    };
+    if user_change && next.enabled {
+        persist(path, next).map_err(|error| {
+            anyhow::anyhow!(
+                "The shortcut changed, but Okilum could not save the setting: {error:#}"
+            )
+        })?;
+    }
+    if !next.enabled && next.backend.take().is_some() {
         // The disabled intent is already durable. A later launch can repeat
         // the removal if clearing the recorded backend failed.
         persist(path, next).unwrap_or_else(|error| {
             diagnostic_error!("Could not clear the shortcut backend: {error:#}");
         });
     }
-    result
+    Ok(Applied { portal, notice })
 }
 
 pub(crate) struct Panel {
@@ -551,5 +629,116 @@ mod shortcut_tests {
         for invalid in ["n", "Shift+n", "Ctrl+Control+n", "Ctrl+é", "Ctrl+F12"] {
             assert!(Shortcut::parse(invalid).is_err(), "{invalid}");
         }
+    }
+}
+
+/// Review 105767 finding 2: `draft-shortcut.json` never names a key the
+/// binding does not have, whatever moment Okilum stops at.
+#[cfg(all(test, target_os = "linux"))]
+mod store_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_shell_platform::draft_shortcut_hyprland::ReloadPending;
+
+    fn preference(enabled: bool, combination: &str, backend: Option<Kind>) -> Preference {
+        Preference {
+            enabled,
+            combination: combination.into(),
+            backend,
+        }
+    }
+
+    fn stored(path: &Path) -> (bool, String, Option<Kind>) {
+        let value = read_preference(path).unwrap();
+        (value.enabled, value.combination, value.backend)
+    }
+
+    type Change = anyhow::Result<Option<std::sync::Arc<linux::Portal>>>;
+
+    /// Runs `store` for `next` over `previous` (already stored). `change`
+    /// sees what is stored at the moment the binding changes, as a launch
+    /// after a crash there would.
+    fn run(
+        previous: &Preference,
+        mut next: Preference,
+        change: impl FnOnce(&Path) -> Change,
+    ) -> (anyhow::Result<Applied>, (bool, String, Option<Kind>)) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("draft-shortcut.json");
+        persist(&path, previous).unwrap();
+        let result = futures::executor::block_on(store(&mut next, previous, &path, true, async {
+            change(&path)
+        }));
+        (result, stored(&path))
+    }
+
+    #[test]
+    fn draft_shortcut_key_change_is_stored_after_the_binding_changed() {
+        let previous = preference(true, "Ctrl+Alt+N", Some(Kind::Hyprland));
+        let next = preference(true, "Ctrl+Alt+M", Some(Kind::Hyprland));
+        let old = (true, "Ctrl+Alt+N".to_owned(), Some(Kind::Hyprland));
+        let new = (true, "Ctrl+Alt+M".to_owned(), Some(Kind::Hyprland));
+
+        // Applied: stored afterwards; before the change the old key is stored.
+        let (result, after) = run(&previous, next.clone(), |path| {
+            assert_eq!(stored(path), old, "stored before the binding changed");
+            Ok(None)
+        });
+        assert!(result.unwrap().notice.is_none());
+        assert_eq!(after, new);
+
+        // Failed or undone: the old key stays and the error is shown.
+        let (result, after) = run(&previous, next.clone(), |_| Err(anyhow::anyhow!("busy")));
+        assert!(result.is_err());
+        assert_eq!(after, old);
+
+        // Written, reload pending: the new key is stored and the pending
+        // message is shown instead of success.
+        let (result, after) = run(&previous, next, |_| Err(ReloadPending.into()));
+        let notice = result.unwrap().notice.unwrap();
+        assert!(notice.contains("after Hyprland reloads"), "{notice}");
+        assert_eq!(after, new);
+    }
+
+    #[test]
+    fn draft_shortcut_first_enable_records_only_the_backend_before_the_change() {
+        let previous = preference(false, "Ctrl+Alt+N", None);
+        let next = preference(true, "Ctrl+Alt+M", Some(Kind::Hyprland));
+        let intent = (false, "Ctrl+Alt+N".to_owned(), Some(Kind::Hyprland));
+        let (result, after) = run(&previous, next.clone(), |path| {
+            // A crash here: the next launch removes what was written.
+            assert_eq!(stored(path), intent);
+            Err(anyhow::anyhow!("busy"))
+        });
+        assert!(result.is_err());
+        assert_eq!(after, (false, "Ctrl+Alt+N".to_owned(), None));
+        let (result, after) = run(&previous, next, |_| Ok(None));
+        assert!(result.is_ok());
+        assert_eq!(after, (true, "Ctrl+Alt+M".to_owned(), Some(Kind::Hyprland)));
+    }
+
+    #[test]
+    fn draft_shortcut_refresh_adopts_the_installed_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("draft-shortcut.json");
+        let mut next = preference(true, "Ctrl+Alt+N", Some(Kind::Hyprland));
+        persist(&path, &next).unwrap();
+        reconcile(&mut next, None, &path).unwrap();
+        reconcile(
+            &mut next,
+            Some(Shortcut::parse("ctrl+alt+n").unwrap()),
+            &path,
+        )
+        .unwrap();
+        assert_eq!(stored(&path).1, "Ctrl+Alt+N");
+        // Stopped after the binding became M but before the setting was stored.
+        reconcile(
+            &mut next,
+            Some(Shortcut::parse("Ctrl+Alt+M").unwrap()),
+            &path,
+        )
+        .unwrap();
+        assert_eq!(next.combination, "Ctrl+Alt+M");
+        assert_eq!(stored(&path).1, "Ctrl+Alt+M");
     }
 }
