@@ -1,6 +1,7 @@
 //! Descriptor-bound Unix directory pinning, exclusive creation, and atomic
 //! replacement with displaced `.okilum-save-*` backup (#354, #1915, #3202, #3372).
 
+use crate::check_replacement_cancel;
 use crate::unix_publish::{self, flagged_rename as renameat_with};
 pub use crate::StagingChanged;
 use anyhow::{bail, ensure, Context, Result};
@@ -13,6 +14,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,9 +508,18 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
 
-    /// Check both sides of the exchange before syncing either directory.
-    /// Reverse a displaced-source conflict only while our proposal is intact.
     pub fn commit_before(self, before_exchange: impl FnOnce()) -> Result<Replacement> {
+        self.commit_before_with_cancel(before_exchange, None)
+    }
+
+    /// Honor cancellation at the last checkpoint before the exchange.
+    /// Check both sides afterwards and reverse a displaced-source conflict
+    /// only while our proposal is intact.
+    pub fn commit_before_with_cancel(
+        self,
+        before_exchange: impl FnOnce(),
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Replacement> {
         self.directory.validate(&self.parent)?;
         before_exchange();
         let directory = &self.directory.file;
@@ -555,6 +566,7 @@ impl PreparedReplacement<'_> {
                 RenameFlags::EXCHANGE,
             )
         };
+        check_replacement_cancel(cancel)?;
         match exchange() {
             Ok(()) => {}
             Err(error) if unix_publish::unsupported(error) => {
@@ -813,6 +825,47 @@ mod tests {
             Replacement::Saved { .. }
         ));
         assert!(AFTER_EXCHANGE.with(|hook| hook.borrow().is_none()));
+    }
+
+    #[test]
+    fn replacement_cancellation_stops_at_the_exchange() {
+        use std::sync::{atomic::Ordering, Arc};
+
+        for after_exchange in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path().canonicalize().unwrap();
+            let name = OsStr::new("note");
+            let note = parent.join(name);
+            fs::write(&note, b"original").unwrap();
+            let directory = Directory::open(&parent).unwrap();
+            let identity = directory.regular_file_identity(name).unwrap();
+            let plan = directory
+                .prepare_replace(&parent, name, identity, b"original", b"verified")
+                .unwrap()
+                .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&cancel);
+            let hook = Box::new(move || hook_flag.store(true, Ordering::Release));
+            if after_exchange {
+                AFTER_EXCHANGE.with(|slot| *slot.borrow_mut() = Some(hook));
+            } else {
+                BEFORE_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
+            }
+
+            let result = plan.commit_before_with_cancel(|| {}, Some(&cancel));
+            assert!(cancel.load(Ordering::Acquire), "the boundary hook ran");
+            if after_exchange {
+                let Replacement::Saved { preimage } = result.unwrap() else {
+                    panic!("expected a saved replacement");
+                };
+                assert_eq!(fs::read(&note).unwrap(), b"verified");
+                assert_eq!(fs::read(preimage).unwrap(), b"original");
+            } else {
+                assert!(result.unwrap_err().is::<crate::ReplacementCancelled>());
+                assert_eq!(fs::read(&note).unwrap(), b"original");
+                assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            }
+        }
     }
 
     #[test]

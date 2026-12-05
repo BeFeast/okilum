@@ -24,7 +24,7 @@ use gpui::{
     Task, UTF16Selection, UniformListScrollHandle, Window,
 };
 use okilum_pdf::pages::Rotation;
-use okilum_pdf::{copy_image, EncryptionInfo, ExtractedImages, OpenError, PageSize, SecretString};
+use okilum_pdf::{copy_image, ExtractedImages, OpenError, PageSize, PdfDocument, SecretString};
 use secrecy::ExposeSecret;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -42,8 +42,8 @@ enum DocState {
     Idle,
     Opening,
     Ready {
-        sizes: Vec<PageSize>,
-        encryption: Option<EncryptionInfo>,
+        document: Arc<PdfDocument>,
+        can_replace: bool,
     },
     Locked {
         wrong: bool,
@@ -66,7 +66,7 @@ struct OpenDoc {
 impl OpenDoc {
     fn page_count(&self) -> Option<usize> {
         match &self.state {
-            DocState::Ready { sizes, .. } => Some(sizes.len()),
+            DocState::Ready { document, .. } => Some(document.sizes().len()),
             _ => None,
         }
     }
@@ -76,13 +76,17 @@ impl OpenDoc {
     }
 
     fn is_encrypted(&self) -> bool {
-        matches!(
-            self.state,
+        matches!(&self.state, DocState::Ready { document, .. } if document.encryption().is_some())
+    }
+
+    fn replace_source(&self, mode: PageMode) -> Option<&Arc<PdfDocument>> {
+        match &self.state {
             DocState::Ready {
-                encryption: Some(_),
-                ..
-            }
-        )
+                document,
+                can_replace: true,
+            } if mode.can_replace() => Some(document),
+            _ => None,
+        }
     }
 
     fn store_thumbnail(
@@ -169,6 +173,7 @@ pub struct PdfAppView {
     page_rotation: Rotation,
     create_request: CreateRequest,
     create_skipped_images: bool,
+    replace_original: bool,
     output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
     active_job: Option<ActiveJob>,
@@ -237,6 +242,7 @@ impl PdfAppView {
             page_rotation: Rotation::Clockwise90,
             create_request: CreateRequest::default(),
             create_skipped_images: false,
+            replace_original: false,
             output_preview: None,
             job_queue,
             active_job: None,
@@ -316,6 +322,7 @@ impl PdfAppView {
 
     fn activate_doc(&mut self, index: usize) {
         if self.active_doc != Some(index) {
+            self.replace_original = false;
             self.form_editor = None;
             self.page_selection.edit.clear();
             if let Some(previous) = self.active_doc.and_then(|i| self.docs.get_mut(i)) {
@@ -353,6 +360,7 @@ impl PdfAppView {
         if index >= self.docs.len() {
             return;
         }
+        self.replace_original = false;
         let mut removed = self.docs.remove(index);
         removed.worker.take();
         removed.release_images(&mut self.released_images);
@@ -409,14 +417,17 @@ impl PdfAppView {
         match event {
             DocEvent::Opened {
                 doc_id,
-                sizes,
-                encryption,
+                document,
+                can_replace,
             } => {
                 let Some(index) = self.docs.iter().position(|d| d.id == doc_id) else {
                     return;
                 };
                 let doc = &mut self.docs[index];
-                doc.state = DocState::Ready { sizes, encryption };
+                doc.state = DocState::Ready {
+                    document,
+                    can_replace,
+                };
                 if self.active_doc == Some(index) {
                     self.request_active_renders();
                     if self.docs[index].current_page > 0 {
@@ -548,6 +559,12 @@ impl PdfAppView {
                         incomplete: None,
                     },
                     Ok(ToolOutcome::PdfsWritten { files, incomplete }) => {
+                        if let Some(file) = files
+                            .iter()
+                            .find(|file| file.published.displaced_backup.is_some())
+                        {
+                            self.reload_document(&file.published.path);
+                        }
                         LastResult::Pdfs { files, incomplete }
                     }
                     Err(ToolError::Cancelled) => LastResult::Cancelled,
@@ -555,6 +572,22 @@ impl PdfAppView {
                 });
                 cx.notify();
             }
+        }
+    }
+
+    fn reload_document(&mut self, path: &std::path::Path) {
+        let Some(index) = self.docs.iter().position(|doc| doc.path == path) else {
+            return;
+        };
+        let doc = &mut self.docs[index];
+        doc.worker.take();
+        doc.release_images(&mut self.released_images);
+        doc.state = DocState::Idle;
+        doc.id = DocId(0);
+        if self.active_doc == Some(index) {
+            self.form_editor = None;
+            self.thumbnail_scroll = UniformListScrollHandle::default();
+            self.open_active_doc();
         }
     }
 
@@ -570,10 +603,10 @@ impl PdfAppView {
         let Some(doc) = self.docs.get_mut(index) else {
             return;
         };
-        let DocState::Ready { sizes, .. } = &doc.state else {
+        let DocState::Ready { document, .. } = &doc.state else {
             return;
         };
-        let page_count = sizes.len();
+        let page_count = document.sizes().len();
         if page_count == 0 {
             return;
         }
@@ -656,6 +689,17 @@ impl PdfAppView {
             selection: self.page_selection.text().to_owned(),
             selected_page: active.map_or(0, |d| d.current_page),
             rotation: self.page_rotation,
+            replace_original: if self.replace_original {
+                let Some(preview) = active.and_then(|doc| doc.replace_source(self.page_mode))
+                else {
+                    self.replace_original = false;
+                    cx.notify();
+                    return;
+                };
+                Some(Arc::clone(preview))
+            } else {
+                None
+            },
         };
         let password = if tool == ToolId::PageOps {
             None
@@ -682,6 +726,7 @@ impl PdfAppView {
         } else {
             CreateRequest::default()
         };
+        self.replace_original = false;
         self.last_result = None;
         self.clipboard_notice = None;
         let id = self.job_queue.submit(ToolInput {
@@ -907,7 +952,7 @@ impl PdfAppView {
                 let badge = match &doc.state {
                     DocState::Idle => String::new(),
                     DocState::Opening => "…".to_string(),
-                    DocState::Ready { sizes, .. } => format!("{}p", sizes.len()),
+                    DocState::Ready { document, .. } => format!("{}p", document.sizes().len()),
                     DocState::Locked { .. } => "Locked".to_string(),
                     DocState::Failed(_) => "Error".to_string(),
                 };
@@ -1034,7 +1079,7 @@ impl PdfAppView {
         let Some(doc) = self.active_doc.and_then(|index| self.docs.get(index)) else {
             return Vec::new();
         };
-        let DocState::Ready { sizes, .. } = &doc.state else {
+        let DocState::Ready { document, .. } = &doc.state else {
             return Vec::new();
         };
         if let Some(worker) = &doc.worker {
@@ -1047,7 +1092,7 @@ impl PdfAppView {
         }
         range
             .filter_map(|page| {
-                let size = sizes.get(page)?;
+                let size = document.sizes().get(page)?;
                 let ratio = if size.width > 0.0 {
                     size.height / size.width
                 } else {
@@ -1282,11 +1327,16 @@ impl PdfAppView {
                     .text_color(rgb(0xcf222e))
                     .child(message.clone())
                     .into_any_element(),
-                DocState::Ready { sizes, .. } => {
-                    let page_size = sizes.get(doc.current_page).copied().unwrap_or(PageSize {
-                        width: 612.0,
-                        height: 792.0,
-                    });
+                DocState::Ready { document, .. } => {
+                    let page_size =
+                        document
+                            .sizes()
+                            .get(doc.current_page)
+                            .copied()
+                            .unwrap_or(PageSize {
+                                width: 612.0,
+                                height: 792.0,
+                            });
                     let logical_w = (BASE_PREVIEW_WIDTH * ZOOM_STEPS[self.zoom_index]).round();
                     let logical_h = if page_size.width > 0.0 {
                         (logical_w * page_size.height / page_size.width).round()
@@ -1396,9 +1446,14 @@ impl PdfAppView {
     fn render_tool_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let active_doc = self.active_doc.and_then(|i| self.docs.get(i));
         let tool = self.selected_tool;
-        let output_line = match &self.output_preview {
-            Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
-            None => tool.preview_without_source(),
+        let replacing = tool == ToolId::PageOps && self.replace_original;
+        let output_line = if replacing {
+            "Replaces the original PDF and keeps a backup next to it."
+        } else {
+            match &self.output_preview {
+                Some(preview) => preview.line.as_deref().unwrap_or("Checking output folder…"),
+                None => tool.preview_without_source(),
+            }
         };
         let active_ready = active_doc.is_some_and(|d| matches!(d.state, DocState::Ready { .. }));
         let has_pdf = active_doc.is_some();
@@ -1446,6 +1501,7 @@ impl PdfAppView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.selected_tool != candidate {
                             this.owner_password_entry.clear();
+                            this.replace_original = false;
                         }
                         this.selected_tool = candidate;
                         cx.notify();
@@ -1652,7 +1708,11 @@ impl PdfAppView {
                         .on_click(cx.listener(|this, _, _, cx| this.run_selected_tool(cx)))
                 })
                 .child(if tool == ToolId::PageOps {
-                    format!("Run {}", self.page_mode.label())
+                    if replacing {
+                        format!("{} and Replace Original", self.page_mode.label())
+                    } else {
+                        format!("Run {}", self.page_mode.label())
+                    }
                 } else if tool == ToolId::FillForms
                     && self.form_editor.as_ref().is_some_and(|form| form.flatten)
                 {
@@ -1876,8 +1936,19 @@ impl PdfAppView {
                 div()
                     .text_xs()
                     .text_color(rgb(0x116329))
-                    .child(format!("{}: {name} ({} pages)", file.summary, file.published.pages)),
+                    .child(format!(
+                        "{}: {name} ({} {})",
+                        file.summary,
+                        file.published.pages,
+                        if file.published.pages == 1 { "page" } else { "pages" },
+                    )),
             )
+            .children(file.published.displaced_backup.iter().map(|backup| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x116329))
+                    .child(format!("Backup: {}", backup.display()))
+            }))
             .children(file.dropped.iter().map(|summary| {
                 div().text_xs().text_color(rgb(0x694210)).child(summary.clone())
             }))
@@ -1940,6 +2011,7 @@ impl PdfAppView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.page_mode != mode {
                         this.page_mode = mode;
+                        this.replace_original = false;
                         this.page_selection.edit.clear();
                     }
                     cx.notify();
@@ -2054,6 +2126,32 @@ impl PdfAppView {
                 );
             }
             controls = controls.child(rotations);
+        }
+        if active
+            .and_then(|doc| doc.replace_source(self.page_mode))
+            .is_some()
+        {
+            let mut destinations = div().flex().gap(px(4.));
+            for (index, (replace, label)) in [(false, "New file"), (true, "Replace original")]
+                .into_iter()
+                .enumerate()
+            {
+                destinations = destinations.child(
+                    page_option(
+                        "page-destination",
+                        index,
+                        label,
+                        self.replace_original == replace,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.active_job.is_none() {
+                            this.replace_original = replace;
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
+            controls = controls.child(destinations);
         }
         controls.into_any_element()
     }

@@ -164,6 +164,7 @@ pub enum ToolError {
     Create(okilum_pdf::ops::create::CreateError),
     Output(OutputError),
     PageOp(PageOpError),
+    Replace(okilum_pdf::replace::ReplaceError),
     PageSelection(&'static str),
     Io(String),
 }
@@ -219,6 +220,7 @@ impl std::fmt::Display for ToolError {
                 )
             }
             Self::PageOp(error) => write!(f, "{error}."),
+            Self::Replace(error) => write!(f, "Could not replace original: {error}"),
             Self::PageSelection(message) => f.write_str(message),
             Self::Create(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),

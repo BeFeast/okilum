@@ -1400,6 +1400,42 @@ fn cancel_before_or_during_replace_leaves_the_original() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+#[test]
+fn cancel_after_verification_preserves_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = plain(2);
+    let path = write_source(dir.path(), "doc.pdf", &bytes);
+    let source = BoundSource::read(&path).unwrap();
+    let plan = prepare_replace(&source, &PageEdit::Delete(vec![0]), &mut none()).unwrap();
+    let flag = AtomicBool::new(false);
+
+    let result = plan.replace_with(
+        &mut OpControl::new().with_cancel(&flag),
+        |source, bytes, check| {
+            crate::output::replace_bound_with_hooks(
+                source,
+                bytes,
+                check,
+                TestHooks {
+                    before_publish: Some(Box::new(|| flag.store(true, Ordering::Release))),
+                    ..Default::default()
+                },
+            )
+        },
+    );
+
+    assert!(flag.load(Ordering::Acquire), "the publication hook ran");
+    assert!(
+        fs::read(&path).unwrap() == bytes,
+        "the original changed: {result:?}"
+    );
+    assert!(
+        matches!(result, Err(ReplaceError::PageOp(PageOpError::Cancelled))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 /// A failed verification after staging leaves no staging file, backup or
 /// replacement, on every platform's atomic writer.
 #[test]

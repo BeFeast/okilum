@@ -49,6 +49,21 @@ impl PdfDocument {
         self.id
     }
 
+    /// Compare against the exact bytes opened by this document.
+    pub fn matches_source_bytes(&self, bytes: &[u8]) -> Result<bool, OpenError> {
+        with_engine(|engine| engine.matches_document_bytes(self.id, bytes))
+    }
+
+    /// Whether PDFium reports an AcroForm or XFA form.
+    pub fn has_form(&self) -> Result<bool, OpenError> {
+        with_engine(|engine| {
+            let handle = engine
+                .document_handle(self.id)
+                .ok_or(OpenError::Unreadable)?;
+            Ok(unsafe { engine.bindings().FPDF_GetFormType(handle) } != 0)
+        })?
+    }
+
     pub fn sizes(&self) -> &[PageSize] {
         &self.sizes
     }

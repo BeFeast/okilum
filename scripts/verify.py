@@ -1041,6 +1041,12 @@ def run_app(args, scenario, output, result):
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
         write_fixtures(vault, scenario.get('generate', ()))
+        snapshot_digests = {}
+        for name in scenario.get('snapshot_vault_files', ()):
+            path = (vault / name).resolve()
+            require(path.is_relative_to(vault), f'Snapshot must stay inside the vault: {name}')
+            with path.open('rb') as stream:
+                snapshot_digests[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
         slow_io_env = {}
         if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
             require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
@@ -1540,6 +1546,18 @@ def run_app(args, scenario, output, result):
                                                      if p.is_file())
                                     check[key][pattern] = matches
                                     require(len(matches) == count, check)
+                        if 'vault_file_bytes' in step:
+                            check['vault_file_bytes'] = {}
+                            for pattern, original in step['vault_file_bytes'].items():
+                                require(not Path(pattern).is_absolute() and '..' not in Path(pattern).parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = [path for path in vault.glob(pattern) if path.is_file()]
+                                require(len(matches) == 1, {**check, 'expected_one_file': pattern})
+                                with matches[0].open('rb') as stream:
+                                    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                                check['vault_file_bytes'][str(matches[0].relative_to(vault))] = digest
+                                require(digest == snapshot_digests[original],
+                                        {**check, 'expected_sha256': snapshot_digests[original]})
                         if step.get('kibana_sources_unchanged'):
                             require('kibana' in scenario, 'kibana_sources_unchanged needs a kibana fixture')
                             current = {p.name: p.read_bytes() for p in source_files.glob('*.json')}
