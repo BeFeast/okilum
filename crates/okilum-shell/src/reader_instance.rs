@@ -209,6 +209,13 @@ pub(crate) fn connect_reserved(
                 })?;
             Ok(Instance::Primary(lock, receive))
         }
+        Err(std::fs::TryLockError::WouldBlock) if quiet_background_start(opts) => {
+            // A Sprint background start (#3585) asks for nothing. The lock
+            // owner may predate the `background` field: it drops the unknown
+            // field and treats an empty request as a user reopen that
+            // activates the app. Exit without contacting it.
+            Ok(Instance::Forwarded)
+        }
         Err(std::fs::TryLockError::WouldBlock) => {
             let cwd = std::env::current_dir()?;
             // The owner may still be writing its endpoint immediately after
@@ -271,6 +278,16 @@ pub(crate) fn connect_reserved(
         }
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
+}
+
+/// A background start that carries no open target has nothing to hand to an
+/// existing instance.
+fn quiet_background_start(opts: &Opts) -> bool {
+    opts.background_launch
+        && !opts.new_draft
+        && opts.link.is_none()
+        && opts.vault.is_none()
+        && opts.open_path.is_none()
 }
 
 pub(crate) fn receive(receiver: async_channel::Receiver<Request>, cx: &mut App) {
@@ -508,6 +525,41 @@ mod tests {
             Some(std::env::current_dir().unwrap().join("vault/Beta.md"))
         );
         assert!(request.vault.is_none());
+    }
+
+    #[test]
+    fn targetless_background_start_never_contacts_the_lock_owner() {
+        // r4 #1: an owner that predates the `background` field reads an empty
+        // request as a user reopen and activates. The background secondary
+        // must not send one; the owner here records whatever arrives.
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let primary = PrimaryFixture::start(
+            &Opts {
+                session_directory: Some(state.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let background = Opts {
+            session_directory: Some(state.clone()),
+            background_launch: true,
+            ..Default::default()
+        };
+        assert!(matches!(connect(&background).unwrap(), Instance::Forwarded));
+        assert!(
+            primary.requests.try_recv().is_err(),
+            "a background start sent the lock owner a request"
+        );
+        // Positive control: the same targetless launch in the foreground is a
+        // user reopen and does reach the owner.
+        let foreground = Opts {
+            session_directory: Some(state),
+            ..Default::default()
+        };
+        assert!(matches!(connect(&foreground).unwrap(), Instance::Forwarded));
+        let request = primary.requests.try_recv().unwrap();
+        assert!(!request.background);
     }
 
     #[cfg(target_os = "linux")]

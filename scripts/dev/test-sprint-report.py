@@ -991,6 +991,79 @@ sys.exit({open_status})
         launch = script[launch_at:].split('\nrestore_on_failure=0', 1)[0]
         self.assertNotIn('|| true', launch)
 
+    def run_cancelled_launch(self, signal_from):
+        """Runs the real EXIT/TERM traps, rollback and launch block; TERM goes only to the Sprint shell.
+
+        signal_from='probe': `--build-info` sends TERM to the shell, then reports the capability.
+        signal_from='open': the fake `open` sends TERM to the shell, then succeeds.
+        """
+        script = SCRIPT.read_text()
+        restore = 'restore_sprint_app() {' + script.split('restore_sprint_app() {', 1)[1].split('\n# Bundle copies', 1)[0]
+        handler = 'sprint_exit() {' + script.split('\nsprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT\n', 1)[0]
+        traps = "trap sprint_exit EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n"
+        self.assertIn('\n' + traps, script)
+        launch = script.split('\nset_stage launch\n', 1)[1].split('\nrestore_on_failure=0\n', 1)[0] + '\nrestore_on_failure=0\n'
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            app = state / 'Okilum Sprint.app'
+            backup = state / 'previous-Okilum.app'
+            (app / 'Contents/MacOS').mkdir(parents=True)
+            backup.mkdir()
+            (backup / 'working').write_text('previous')
+            kill = 'os.kill(int(os.environ["SPRINT_SHELL_PID"]), signal.SIGTERM); time.sleep(0.5)'
+            binary = app / 'Contents/MacOS/okilum'
+            binary.write_text(f"""#!/usr/bin/env python3
+import os, signal, sys, time
+{kill if signal_from == 'probe' else ''}
+print('version: 0.1.1')
+print('macos-background-launch: yes')
+""")
+            binary.chmod(0o700)
+            tools = state / 'bin'
+            tools.mkdir()
+            opens = state / 'open.jsonl'
+            fake_open = tools / 'open'
+            fake_open.write_text(f"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+open({str(opens)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')
+{kill if signal_from == 'open' else ''}
+""")
+            fake_open.chmod(0o700)
+            reporter = state / 'reporter.py'
+            reporter.write_text('')
+            bootstrap = state / 'bootstrap'
+            bootstrap.mkdir()
+            command = ('set -Eeuo pipefail\nexport SPRINT_SHELL_PID=$$\n'
+                       'app=$1; backup=$2; reporter=$3; bootstrap=$4; context=/dev/null\n'
+                       'stage=launch; lock_owned=0; bundle_stage=; lsregister=; SPRINT_DEFERRED=75\n'
+                       'write_context() { :; }\nunregister() { :; }\n'
+                       + restore + '\n' + handler + '\n' + traps + 'restore_on_failure=1\n' + launch
+                       + 'echo LAUNCH-BLOCK-COMPLETED\n')
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+            result = subprocess.run(['bash', '-c', command, 'sprint-launch', str(app), str(backup), str(reporter), str(bootstrap)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            read = [json.loads(line) for line in opens.read_text().splitlines()] if opens.exists() else []
+            restored = (app / 'working').exists() and not (app / 'Contents').exists()
+            return result, read, restored
+
+    def test_term_during_build_info_restores_previous_app_without_open(self):
+        # r4 #2: Bash defers TERM while the probe runs. The candidate must not
+        # be started before the trap removes it and restores the previous app.
+        result, opens, restored = self.run_cancelled_launch('probe')
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertEqual(opens, [], 'a cancelled Sprint must never start the candidate')
+        self.assertTrue(restored, 'the previous app is restored')
+        self.assertNotIn('LAUNCH-BLOCK-COMPLETED', result.stdout)
+
+    def test_term_during_open_keeps_the_started_build_and_exits_cancelled(self):
+        # Once LaunchServices has started the candidate, cancellation must not
+        # delete its bundle from under the starting process.
+        result, opens, restored = self.run_cancelled_launch('open')
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertEqual(len(opens), 1)
+        self.assertFalse(restored, 'the started candidate stays installed')
+        self.assertNotIn('LAUNCH-BLOCK-COMPLETED', result.stdout)
+
     def test_deferred_replacement_leaves_user_reopened_bundle_alone(self):
         # If the user manually reopened Okilum right as close_for_replacement
         # re-checked activity, do not send a LaunchServices reopen event.

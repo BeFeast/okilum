@@ -940,12 +940,15 @@ set_stage launch
 # panic) fails the launch stage, so the previous app is restored and the
 # failure is reported. A build that advertises background launch starts via
 # LaunchServices: `-n` always makes a new process and never sends a reopen
-# event to a running instance (a racing manual instance only receives an empty
-# background handoff through the single-instance lock), `-g -j` keep it in the
-# background and hidden, and Okilum is its own TCC responsible process with the
-# per-user launchd environment instead of the Sprint runner's. Start even when
-# Okilum was closed so it can move Sync from the old location.
-python3 - "$app" <<'PY'
+# event to a running instance, `-g -j` keep it in the background and hidden,
+# and Okilum is its own TCC responsible process with the per-user launchd
+# environment instead of the Sprint runner's. A targetless background start
+# that finds another instance exits without contacting it, so an older primary
+# never sees a request it would treat as a user reopen. Start even when Okilum
+# was closed so it can move Sync from the old location.
+# Probe exit: 0 = start it, 3 = no capability (leave closed), other = broken.
+probe_status=0
+python3 - "$app" <<'PY' || probe_status=$?
 import subprocess
 import sys
 
@@ -961,13 +964,35 @@ if info.returncode != 0:
     print('--- okilum --build-info stdout ---\n' + info.stdout, file=sys.stderr)
     print('--- okilum --build-info stderr ---\n' + info.stderr, file=sys.stderr)
     sys.exit(1)
-if 'macos-background-launch: yes' not in info.stdout.splitlines():
-    print('Installed build does not advertise background launch; open Okilum manually.')
-    sys.exit(0)
-command = ['open', '-n', '-g', '-j', '--env', 'OKILUM_BACKGROUND_LAUNCH=1', app]
-print('Starting in the background: ' + ' '.join(command))
-sys.exit(subprocess.run(command).returncode)
+sys.exit(0 if 'macos-background-launch: yes' in info.stdout.splitlines() else 3)
 PY
+# Cancellation boundary: Bash defers a TERM/INT trap while the probe runs and
+# handles it here, before `open`, so a cancelled Sprint restores the previous
+# app without ever starting the candidate it is about to delete.
+case $probe_status in
+    0) ;;
+    3) echo 'Installed build does not advertise background launch; open Okilum manually.' ;;
+    *) exit "$probe_status" ;;
+esac
+if ((probe_status == 0)); then
+    # From here a cancellation must not roll back a bundle whose process may
+    # already be starting: hold TERM/INT until `open` has returned and the
+    # rollback is disarmed, then exit with the held signal.
+    held_signal=0
+    trap 'held_signal=130' INT
+    trap 'held_signal=143' TERM
+    echo 'Starting in the background: open -n -g -j --env OKILUM_BACKGROUND_LAUNCH=1 '"$app"
+    open_status=0
+    open -n -g -j --env OKILUM_BACKGROUND_LAUNCH=1 "$app" || open_status=$?
+    if ((open_status == 0)); then restore_on_failure=0; fi
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if ((held_signal)); then exit "$held_signal"; fi
+    if ((open_status)); then
+        printf 'LaunchServices could not start the installed build (open exit %s).\n' "$open_status" >&2
+        exit "$open_status"
+    fi
+fi
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
 # Report what launchd runs; a missing helper is a warning, not a failure.

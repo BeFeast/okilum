@@ -68,7 +68,12 @@ What it does:
    advertises background launch starts with
    `open -n -g -j --env OKILUM_BACKGROUND_LAUNCH=1`: a new LaunchServices
    instance, hidden and not activated, never a reopen event to a running one,
-   with its own TCC identity and the user's launchd environment. A build
+   with its own TCC identity and the user's launchd environment. If another
+   instance already holds the single-instance lock, that background start exits
+   without contacting it, so an older running build cannot read it as a reopen.
+   A TERM or INT during the probe is handled before `open`: the candidate is
+   never started and the previous app is restored. A cancellation during `open`
+   is held until it returns, so a started build is not deleted. A build
    without the capability starts only when opened manually (#3585). Launch-stage
    diagnostics inspect `okilum --build-info` headlessly without opening AppKit.
    The previous app is
