@@ -13,7 +13,54 @@ pub(super) fn uses_native_view(folder: &Path, binding: &catalog::ManagerBinding)
 }
 
 impl Directory {
+    pub(super) fn portfolio_manager<'a>(
+        &'a self,
+        entry: &T3Entry,
+    ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
+        self.portfolio.as_ref().map_or(Ok(None), |portfolio| {
+            portfolio.manager_goal(
+                entry,
+                self.identity.as_ref().map(|identity| identity.environment_id.as_str()),
+            )
+        })
+    }
+
     pub(super) fn manager_for<'a>(&'a self, entry: &'a T3Entry) -> ManagerMatch<'a> {
+        match self.portfolio_manager(entry) {
+            Err(error) => return ManagerMatch::InvalidBinding(error),
+            Ok(Some((_, manager))) => {
+                let project = linked::raw_project_id(entry);
+                let manifest = match self.manager_binding(entry) {
+                    Some(Ok(manifest)) => Some(manifest),
+                    Some(Err(error)) => return ManagerMatch::InvalidBinding(error),
+                    None => None,
+                };
+                if let Some(manifest) = manifest.filter(|manifest| {
+                    Some(manifest.thread_id.as_str()) != manager
+                        || manifest.project_id.as_deref().is_some_and(|id| id != project)
+                }) {
+                    return ManagerMatch::Conflict {
+                        portfolio: manager,
+                        manifest: &manifest.thread_id,
+                        manifest_project: manifest.project_id.as_deref().unwrap_or(project),
+                    };
+                }
+                let Some(id) = manager else {
+                    return ManagerMatch::None;
+                };
+                return match self.thread_for(entry, id) {
+                    Some(thread)
+                        if thread.project_id == project
+                            && thread.archived_at.is_none()
+                            && thread.deleted_at.is_none() =>
+                    {
+                        ManagerMatch::Found(thread)
+                    }
+                    _ => ManagerMatch::Unavailable(id),
+                };
+            }
+            Ok(None) => {}
+        }
         if let Some(binding) = self.manager_binding(entry) {
             let binding = match binding {
                 Ok(binding) => binding,
@@ -44,7 +91,7 @@ impl<'a> ManagerMatch<'a> {
         match self {
             Self::Found(thread) => Some(&thread.id),
             Self::Unavailable(id) => Some(id),
-            Self::None | Self::Ambiguous | Self::InvalidBinding(_) => None,
+            Self::None | Self::Ambiguous | Self::InvalidBinding(_) | Self::Conflict { .. } => None,
         }
     }
 }
@@ -56,6 +103,11 @@ pub(super) enum ManagerMatch<'a> {
     Ambiguous,
     Unavailable(&'a str),
     InvalidBinding(&'a str),
+    Conflict {
+        portfolio: Option<&'a str>,
+        manifest: &'a str,
+        manifest_project: &'a str,
+    },
 }
 
 fn match_unique_thread<'a>(

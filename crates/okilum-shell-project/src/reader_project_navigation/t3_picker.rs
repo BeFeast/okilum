@@ -40,6 +40,7 @@ pub struct Directory {
     // The root keeps its vault dashboard while the T3 directory is offline.
     vault_dashboard: Option<T3Entry>,
     portfolio: Option<Portfolio>,
+    portfolio_loaded: bool,
     portfolio_load: Option<Task<()>>,
     portfolio_entries: Option<Vec<T3Entry>>,
     selected_portfolio_folder: Option<T3Entry>,
@@ -75,7 +76,13 @@ impl Directory {
     pub fn uses_local_manager(&self) -> bool {
         self.active_id
             .as_ref()
-            .is_none_or(|id| self.local_managers.contains(id))
+            .is_none_or(|id| {
+                self.portfolio_loaded
+                    && self.local_managers.contains(id)
+                    && self.entry(id).is_some_and(|entry| {
+                        matches!(self.portfolio_manager(entry), Ok(None))
+                    })
+            })
     }
 
     pub fn gateway_for(&self, project: &Project) -> Option<Arc<dyn okilum_t3::ManagerGateway>> {
@@ -478,7 +485,9 @@ fn load_portfolio<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 return;
             }
             directory.portfolio_load.take();
-            if directory.portfolio != portfolio {
+            let changed = !directory.portfolio_loaded || directory.portfolio != portfolio;
+            directory.portfolio_loaded = true;
+            if changed {
                 directory.portfolio = portfolio;
                 refresh_t3_picker(host, cx);
             }

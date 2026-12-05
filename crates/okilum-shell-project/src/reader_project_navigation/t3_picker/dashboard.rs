@@ -229,7 +229,7 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let directory = &host.navigation().t3;
         directory
             .active_entry()
-            .filter(|_| !directory.uses_local_manager())
+            .filter(|_| directory.portfolio_loaded && !directory.uses_local_manager())
             .and_then(|entry| match directory.manager_for(entry) {
                 ManagerMatch::Found(thread) => Some(thread.clone()),
                 _ => None,
@@ -459,6 +459,13 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             ManagerMatch::InvalidBinding(error) => {
                 ("Invalid manager binding".to_owned(), error.to_owned())
             }
+            ManagerMatch::Conflict { portfolio, manifest, manifest_project } => (
+                "Conflicting manager bindings".to_owned(),
+                format!(
+                    "Portfolio: {}. Manifest: {manifest} (project {manifest_project}).",
+                    portfolio.unwrap_or("no thread"),
+                ),
+            ),
             ManagerMatch::Ambiguous => (
                 "Multiple manager threads".to_owned(),
                 format!(
