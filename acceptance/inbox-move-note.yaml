@@ -45,14 +45,13 @@ steps:
     wait: 3
     text: Original field observation
   - id: move-action
-    region: [550, 90, 560, 32]
-    text: Move to
+    region: [722, 90, 72, 32]
+    text: Move
   - id: choose-folder
-    click_word: Move
-    click_region: [550, 90, 560, 32]
+    click: [757, 104]
     wait: 2.5
-    region: [520, 90, 800, 450]
-    text: Search folders
+    region: [767, 140, 150, 95]
+    text: Filed
   - id: select-archive
     type: Filed
     keys_after_type: [Return]
@@ -74,14 +73,13 @@ steps:
     vault_file_bytes:
       inbox/Field capture.md: inbox/Field capture.md
   - id: move-again
-    click_word: Move
-    click_region: [550, 90, 545, 32]
+    click: [757, 104]
     wait: 2.5
   - id: reselect-archive
     type: Filed
     keys_after_type: [Return]
-    wait: 3
-    region: [900, 89, 185, 33]
+    wait: 6
+    region: [939, 89, 143, 33]
     text: Remove from Inbox
     vault_file_bytes:
       Filed/Field capture.md: inbox/Field capture.md
