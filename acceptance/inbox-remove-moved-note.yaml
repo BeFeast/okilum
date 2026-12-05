@@ -50,23 +50,25 @@ steps:
     text: Field capture
   - id: open-moved-note
     click_word: capture
-    click_region: [310, 42, 1010, 670]
+    click_region: [550, 85, 265, 140]
     wait: 1
     text_order: [Visit record, Full transcript]
   - id: removal-is-visible
+    region: [936, 90, 145, 31]
     text: Remove from Inbox
   - id: remove-from-inbox
     click_word: Remove
-    click_region: [310, 42, 1010, 150]
+    click_region: [936, 90, 145, 31]
     wait: 0.8
-    region: [900, 540, 466, 228]
+    region: [975, 692, 145, 25]
     text: Removed from Inbox
     vault_file_bytes:
       inbox/Field capture.md: inbox/Field capture.md
   - id: undo-removal
     click_word: Undo
-    click_region: [900, 540, 466, 228]
+    click_region: [1265, 693, 65, 28]
     wait: 0.8
+    region: [936, 90, 145, 31]
     text: Remove from Inbox
   - id: return-to-inbox-menu
     click: [1312, 22]
@@ -80,14 +82,15 @@ steps:
     text: Field capture
   - id: reopen-restored-note
     click_word: capture
-    click_region: [310, 42, 1010, 670]
+    click_region: [550, 85, 265, 140]
     wait: 0.8
+    region: [936, 90, 145, 31]
     text: Remove from Inbox
   - id: remove-again
     click_word: Remove
-    click_region: [310, 42, 1010, 150]
+    click_region: [936, 90, 145, 31]
     wait: 0.8
-    region: [900, 540, 466, 228]
+    region: [975, 692, 145, 25]
     text: Removed from Inbox
   - id: removed-item-inbox-menu
     click: [1312, 22]

@@ -676,20 +676,6 @@ impl Reader {
         items
     }
 
-    fn activate_side_entry(
-        &mut self,
-        path: &str,
-        folder: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if folder {
-            self.reveal_in_tree(path, window, cx);
-        } else {
-            self.select_panel_note(reader_layout::Panel::Notes, path, None, window, cx);
-        }
-    }
-
     pub(super) fn sync_tree(&mut self) {
         if !self
             .tree_source
