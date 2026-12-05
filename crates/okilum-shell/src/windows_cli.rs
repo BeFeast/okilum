@@ -8,7 +8,9 @@ fn main() -> std::process::ExitCode {
     match launch() {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("okilum: {error}");
+            // Best effort: a closed stderr pipe must not panic (#2787).
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "okilum: {error}");
             std::process::ExitCode::FAILURE
         }
     }
