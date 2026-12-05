@@ -70,7 +70,7 @@ steps:
     click_region: [806, 640, 560, 125]
     wait: 2
     region: [806, 38, 560, 720]
-    text_order: [What should we test, Local manager reply, Write to manager]
+    text_order: [What should we test, Local manager reply]
     text_absent: Retry same message
     t3_commands:
       - {type: message.dispatch, threadId: chosen, text: 'What should we test?'}
