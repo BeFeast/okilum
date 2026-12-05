@@ -92,9 +92,16 @@ impl Identity {
             // One byte past the observed size detects growth, but never past the cap;
             // growth at the cap is caught by the metadata comparison below.
             let limit = size.saturating_add(1).min(cap);
-            if io::copy(&mut file.take(limit), &mut digest).ok() != Some(size)
-                || Self::metadata(path, native_ids).as_ref() != Some(&current)
+            let copied = io::copy(&mut file.take(limit), &mut digest).ok();
+            let after = Self::metadata(path, native_ids);
+            if after
+                .as_ref()
+                .and_then(|after| after.size)
+                .is_some_and(|size| size > cap)
             {
+                return Err(Oversized);
+            }
+            if copied != Some(size) || after.as_ref() != Some(&current) {
                 return Ok(None);
             }
             current.hash = Some(digest.finalize().into());
