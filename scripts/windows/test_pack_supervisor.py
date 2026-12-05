@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 import pe  # noqa: E402
 
 HELPER = "okilum-sync-supervisor.exe"
+LAUNCHER = "cli/okilum.exe"
 
 
 def image(subsystem=pe.SUBSYSTEM_GUI, machine=pe.MACHINE_AMD64, magic=pe.PE32_PLUS):
@@ -81,9 +82,11 @@ import sys, zipfile, pathlib
 directory, out, version, channel, drop = sys.argv[1:6]
 with zipfile.ZipFile(f"{out}/BeFeast.Okilum-{version}-{channel}-full.nupkg", "w") as package:
     package.writestr("BeFeast.Okilum.nuspec", "<package/>")
-    for path in sorted(pathlib.Path(directory).iterdir()):
-        if path.is_file() and path.name != drop:
-            package.write(path, "lib/app/" + path.name)
+    root = pathlib.Path(directory)
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_file() and rel != drop:
+            package.write(path, "lib/app/" + rel)
 PY
 """
 
@@ -102,6 +105,7 @@ class Pack(unittest.TestCase):
             payload.mkdir()
             output.mkdir()
             for name, data in payload_files.items():
+                (payload / name).parent.mkdir(parents=True, exist_ok=True)
                 (payload / name).write_bytes(data)
             log = root / "calls.log"
             log.write_text("")
@@ -116,7 +120,10 @@ class Pack(unittest.TestCase):
             return done, log.read_text().count("called"), packages
 
     def payload(self, **overrides):
-        files = {"okilum.exe": image() + b"app", "okilum.ico": b"ico", HELPER: image() + b"helper"}
+        files = {
+            "okilum.exe": image() + b"app", "okilum.ico": b"ico",
+            HELPER: image() + b"helper", LAUNCHER: image(pe.SUBSYSTEM_CONSOLE),
+        }
         files.update(overrides)
         return {name: data for name, data in files.items() if data is not None}
 
@@ -141,6 +148,16 @@ class Pack(unittest.TestCase):
         done, calls, _ = self.run_pack(self.payload(), drop=HELPER)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn(HELPER, done.stderr)
+        self.assertEqual(calls, 1)
+
+    def test_launcher_must_be_console_subsystem_and_present_in_package(self):
+        done, calls, _ = self.run_pack(self.payload(**{LAUNCHER: image()}))
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("not Windows console", done.stderr)
+        self.assertEqual(calls, 0)
+        done, calls, _ = self.run_pack(self.payload(), drop=LAUNCHER)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(LAUNCHER, done.stderr)
         self.assertEqual(calls, 1)
 
 

@@ -24,8 +24,21 @@ $env:RUSTC_WRAPPER = $wrapper
 Checked { rustc -Vv }
 Checked { bash scripts/vendor-setup.sh }
 Checked { bash scripts/vendor-setup.sh --verify }
-Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-shell --no-default-features }
+Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-shell --bin okilum --bin okilum-cli --no-default-features }
 Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum.exe $payload
+$cliDir = Join-Path $payload 'cli'
+New-Item -ItemType Directory -Force $cliDir | Out-Null
+$cli = Join-Path $cliDir 'okilum.exe'
+Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum-cli.exe $cli
+Checked { python scripts/windows/pe.py console $cli }
+$help = & $cli --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $help -notmatch 'USAGE:' -or $help -notmatch '--build-info') {
+    throw "Okilum console launcher lost --help output: $help"
+}
+$info = & $cli --build-info | Out-String
+if ($LASTEXITCODE -ne 0 -or $info -notmatch "(?m)^source: $env:OKILUM_SOURCE_COMMIT\s*$") {
+    throw "Okilum console launcher lost --build-info output: $info"
+}
 # The sync supervisor (#1013) ships in the package, exactly as the cross-build packs it;
 # without this the PR lane would pass while never building it. Same profile and flags.
 Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-sync-supervisor }
@@ -61,5 +74,8 @@ try {
     }
     if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/pdfium.dll' })) {
         throw 'pdfium.dll is not in the package'
+    }
+    if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/cli/okilum.exe' })) {
+        throw 'The console launcher is not in the package'
     }
 } finally { $zip.Dispose() }

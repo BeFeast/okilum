@@ -24,8 +24,10 @@ export RC_x86_64_pc_windows_msvc="$PWD/scripts/windows-rc.py"
 # overwrites. Only this Windows cross-build uses the per-file libwebp adapter.
 windows_cc="CC_x86_64-pc-windows-msvc=$PWD/scripts/windows-clang-cl.py"
 env "$windows_cc" cargo xwin build --locked --target x86_64-pc-windows-msvc \
-    --profile windows-diagnostic -p okilum-shell --no-default-features
+    --profile windows-diagnostic -p okilum-shell --bin okilum --bin okilum-cli --no-default-features
 cp "${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/windows-diagnostic/okilum.exe" "$output/okilum.exe"
+mkdir -p "$output/cli"
+cp "${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/windows-diagnostic/okilum-cli.exe" "$output/cli/okilum.exe"
 # The sync supervisor (#1013) ships in the package; the Enable flow stages it outside
 # `current`. Same profile and flags as the shell, so shared dependencies are reused.
 env "$windows_cc" cargo xwin build --locked --target x86_64-pc-windows-msvc \

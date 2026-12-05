@@ -32,20 +32,25 @@ def read_header(data: bytes) -> tuple[int, int]:
 
 
 def require_gui_x64(path: str) -> None:
+    require_x64(path, SUBSYSTEM_GUI, "GUI")
+
+
+def require_x64(path: str, expected: int, label: str) -> None:
     with open(path, "rb") as handle:
         machine, subsystem = read_header(handle.read(4096))
     if machine != MACHINE_AMD64:
         raise ValueError(f"{path}: machine 0x{machine:x} is not x86-64")
-    if subsystem != SUBSYSTEM_GUI:
-        raise ValueError(f"{path}: subsystem {subsystem} is not Windows GUI ({SUBSYSTEM_GUI})")
+    if subsystem != expected:
+        raise ValueError(f"{path}: subsystem {subsystem} is not Windows {label} ({expected})")
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or argv[1] != "gui":
-        print("usage: pe.py gui <file.exe>", file=sys.stderr)
+    if len(argv) != 3 or argv[1] not in ("gui", "console"):
+        print("usage: pe.py {gui|console} <file.exe>", file=sys.stderr)
         return 2
     try:
-        require_gui_x64(argv[2])
+        label, expected = ("GUI", SUBSYSTEM_GUI) if argv[1] == "gui" else ("console", SUBSYSTEM_CONSOLE)
+        require_x64(argv[2], expected, label)
     except (OSError, ValueError) as error:
         print(f"pe.py: {error}", file=sys.stderr)
         return 1
