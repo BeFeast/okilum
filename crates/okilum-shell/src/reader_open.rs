@@ -4863,7 +4863,7 @@ mod entry_tests {
                     r.delete_note(window, cx);
                     assert!(!r.trash_pending);
                     assert!(
-                        r.move_to_folder(&repo, "AGENTS.md", "docs", window, cx)
+                        r.move_to_folder(&repo, "AGENTS.md", "docs", None, window, cx)
                             .unwrap_err()
                             .to_string()
                             .contains("recovery storage"),

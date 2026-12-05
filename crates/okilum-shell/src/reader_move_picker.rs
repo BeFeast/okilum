@@ -89,7 +89,8 @@ pub(super) fn drop_target(
     })
     .on_drop(move |drag: &TreeDrag, window, cx| {
         let _ = reader.update(cx, |r, cx| {
-            if let Err(error) = r.move_to_folder(&drag.root, &drag.from, &folder, window, cx) {
+            if let Err(error) = r.move_to_folder(&drag.root, &drag.from, &folder, None, window, cx)
+            {
                 r.trace_file_operation(
                     "move",
                     "failed",
@@ -119,6 +120,8 @@ fn move_error(error: &anyhow::Error) -> &'static str {
     }
     if text.contains("exist") || text.contains("occupied") {
         "This folder already contains that name."
+    } else if text.contains("read-only") {
+        "This vault is read-only."
     } else if text.contains("unsaved") || text.contains("draft") {
         "Save or recover unsaved edits first."
     } else if text.contains("operation") {
@@ -149,10 +152,16 @@ impl Reader {
         root: &Path,
         from: &str,
         folder: &str,
+        expected: Option<[u8; 32]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.read_only, "This vault is read-only.");
         anyhow::ensure!(root == self.vault_root, "The open vault changed");
+        anyhow::ensure!(
+            expected.is_none() || self.selected_file() == from,
+            "The open note changed"
+        );
         anyhow::ensure!(
             [from, folder].iter().all(|p| Path::new(p)
                 .components()
@@ -183,11 +192,12 @@ impl Reader {
         let name = Path::new(from)
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("Missing item name"))?;
-        self.start_move_preview(&root.join(folder).join(name), from, window, cx)
+        self.start_move_preview(&root.join(folder).join(name), from, expected, window, cx)
     }
     pub(super) fn choose_move_folder(
         &mut self,
         from: String,
+        expected: Option<[u8; 32]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -233,8 +243,17 @@ impl Reader {
         }
         let reader = cx.weak_entity();
         let root = self.vault_root.clone();
-        let picker = cx
-            .new(|cx| FolderPicker::new(reader, root, Purpose::Move(from), folders, 0, window, cx));
+        let picker = cx.new(|cx| {
+            FolderPicker::new(
+                reader,
+                root,
+                Purpose::Move(from, expected),
+                folders,
+                0,
+                window,
+                cx,
+            )
+        });
         self.move_picker.active = Some((picker, window.mouse_position()));
         cx.notify();
     }
@@ -294,7 +313,7 @@ impl Reader {
 /// What a chosen folder is for.
 enum Purpose {
     /// Move this item into the folder.
-    Move(String),
+    Move(String, Option<[u8; 32]>),
     /// Create the inline New note / New folder there; `scope` is the tree's
     /// root, shown as «/».
     Create { scope: String },
@@ -374,7 +393,7 @@ impl FolderPicker {
     }
     fn label(&self, folder: &str) -> String {
         match &self.purpose {
-            Purpose::Move(_) => folder_label(folder),
+            Purpose::Move(..) => folder_label(folder),
             Purpose::Create { scope } => creation_folder_label(scope, folder),
         }
     }
@@ -424,8 +443,8 @@ impl FolderPicker {
         let Some(folder) = self.matches.get(self.selected) else {
             return;
         };
-        let from = match &self.purpose {
-            Purpose::Move(from) => from.clone(),
+        let (from, expected) = match &self.purpose {
+            Purpose::Move(from, expected) => (from.clone(), *expected),
             Purpose::Create { .. } => {
                 let folder = folder.clone();
                 let _ = self.reader.update(cx, |reader, cx| {
@@ -436,7 +455,7 @@ impl FolderPicker {
             }
         };
         let result = self.reader.update(cx, |r, cx| {
-            let result = r.move_to_folder(&self.root, &from, folder, window, cx);
+            let result = r.move_to_folder(&self.root, &from, folder, expected, window, cx);
             if let Err(error) = &result {
                 r.trace_file_operation("move", "failed", &from, Some(&format!("{error:#}")), cx);
             }
@@ -590,7 +609,7 @@ mod tests {
         reader.update_in(visual, |r, window, cx| {
             // Guards must be visible without starting a write. The remainder of
             // this test positively exercises move, rename and exact Undo.
-            r.choose_move_folder(String::new(), window, cx);
+            r.choose_move_folder(String::new(), None, window, cx);
             assert_eq!(
                 r.link_notice.as_deref(),
                 Some("Select a note or folder first.")
@@ -598,7 +617,7 @@ mod tests {
             assert!(r.move_picker.active.is_none());
             r.note_move_pending = true;
             r.link_notice = None;
-            r.choose_move_folder("Source/Note.md".into(), window, cx);
+            r.choose_move_folder("Source/Note.md".into(), None, window, cx);
             assert_eq!(
                 r.link_notice.as_deref(),
                 Some("Finish the current file operation first.")
@@ -624,7 +643,7 @@ mod tests {
                 std::fs::read(root.join("Source/Note.md")).unwrap(),
                 b"# Note\r\n"
             );
-            r.choose_move_folder("Source/Note.md".into(), window, cx);
+            r.choose_move_folder("Source/Note.md".into(), None, window, cx);
             let folders = &r.move_picker.active.as_ref().unwrap().0.read(cx).folders;
             assert!(
                 folders.iter().any(|path| path == "_Target"),
@@ -650,7 +669,7 @@ mod tests {
         assert!(root.join("Source/Note.md").exists());
         assert!(!root.join("Target/Note.md").exists());
         reader.update_in(visual, |r, window, cx| {
-            r.choose_move_folder("Source/Note.md".into(), window, cx);
+            r.choose_move_folder("Source/Note.md".into(), None, window, cx);
             let folders = &r.move_picker.active.as_ref().unwrap().0.read(cx).folders;
             assert!(
                 folders.iter().any(|path| path == "_Target"),
@@ -684,10 +703,10 @@ mod tests {
         );
         reader.update_in(visual, |r, window, cx| {
             assert!(r
-                .move_to_folder(&root, "Source", "Source/Child", window, cx)
+                .move_to_folder(&root, "Source", "Source/Child", None, window, cx)
                 .is_err());
             assert!(r
-                .move_to_folder(temp.path(), "Source", "Target", window, cx)
+                .move_to_folder(temp.path(), "Source", "Target", None, window, cx)
                 .is_err());
             r.reveal_in_tree("Source", window, cx);
         });
@@ -742,7 +761,7 @@ mod tests {
         // Recent destinations outrank alphabetical entries; outside click dismisses
         // without intercepting the rest of the window or opening a modal.
         reader.update_in(visual, |r, window, cx| {
-            r.choose_move_folder("Source/Note.md".into(), window, cx);
+            r.choose_move_folder("Source/Note.md".into(), None, window, cx);
             let picker = &r.move_picker.active.as_ref().unwrap().0;
             assert_eq!(picker.read(cx).matches.first().unwrap(), "Target");
             assert!(!window.has_active_dialog(cx));
@@ -764,7 +783,7 @@ mod tests {
                 FolderPicker::new(
                     reader.downgrade(),
                     root.clone(),
-                    Purpose::Move("Source/Note.md".into()),
+                    Purpose::Move("Source/Note.md".into(), None),
                     vec!["Target".into(), "Target alternate".into()],
                     0,
                     window,

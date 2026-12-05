@@ -269,6 +269,19 @@ impl Preview {
         preview.timings.total_ms = started.elapsed().as_secs_f64() * 1000.;
         Ok(preview)
     }
+    /// The exact source in this preview must match the revision opened by Inbox.
+    /// Application already rechecks this snapshot through the journaled move.
+    pub fn check_source_hash(&self, expected: [u8; 32]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        ensure!(
+            self.snapshots.get(&self.from).is_some_and(|source| {
+                <[u8; 32]>::from(Sha256::digest(source.as_bytes())) == expected
+            }),
+            "The note changed. Open it from Inbox again."
+        );
+        Ok(())
+    }
+
     pub fn changed_notes(&self) -> usize {
         self.changes
             .iter()
@@ -780,6 +793,35 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn inbox_move_checks_the_opened_bytes_and_never_overwrites_a_target() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let from = "Capture.md";
+        let to = "Filed/Capture.md";
+        std::fs::create_dir(root.join("Filed")).unwrap();
+        let opened = b"\xef\xbb\xbf# Captured\r\n";
+        std::fs::write(root.join(from), opened).unwrap();
+        let revision = Sha256::digest(opened).into();
+        let plan = Preview::prepare(root, from, to).unwrap();
+        plan.check_source_hash(revision).unwrap();
+
+        let changed = b"\xef\xbb\xbf# Changed!\r\n";
+        std::fs::write(root.join(from), changed).unwrap();
+        let plan = Preview::prepare(root, from, to).unwrap();
+        assert!(plan
+            .check_source_hash(revision)
+            .unwrap_err()
+            .to_string()
+            .contains("note changed"));
+
+        std::fs::write(root.join(to), b"Existing note").unwrap();
+        assert!(Preview::prepare(root, from, to).is_err());
+        assert_eq!(std::fs::read(root.join(from)).unwrap(), changed);
+        assert_eq!(std::fs::read(root.join(to)).unwrap(), b"Existing note");
+    }
+
     #[test]
     fn alias_ancestor_attachment_containment_keeps_outside_symlinks_refused() {
         let directory = tempfile::tempdir().unwrap();

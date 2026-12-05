@@ -1,0 +1,105 @@
+# Move an Inbox note through the existing link-safe folder picker.
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+note: |
+  # Workspace entry
+
+  Start here before opening Inbox.
+ready_text: Start here before opening Inbox
+region: [310, 42, 1010, 670]
+rig:
+  persistent_pointer: true
+generate:
+  - path: inbox/Field capture.md
+    kind: text
+    text: |
+      # Field capture
+
+      Original field observation.
+  - path: Filed/Filed records.md
+    kind: text
+    text: 'Filed records.'
+snapshot_vault_files: [inbox/Field capture.md]
+steps:
+  - id: inbox-menu
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: capture-is-pending
+    click: [1126, 74]
+    wait: 1.5
+    region: [550, 85, 265, 140]
+    text: Field capture
+  - id: open-moved-note
+    click_word: capture
+    click_region: [550, 85, 265, 140]
+    wait: 1
+    text: Original field observation
+  - id: move-action
+    region: [550, 90, 560, 32]
+    text: Move to
+  - id: choose-folder
+    click_word: Move
+    click_region: [550, 90, 560, 32]
+    wait: 0.7
+    region: [520, 90, 800, 450]
+    text: Search folders
+  - id: select-archive
+    type: Filed
+    keys: [Return]
+    wait: 1.5
+    region: [850, 650, 510, 110]
+    text: Moved to Filed
+    vault_files:
+      inbox/Field capture.md: 0
+      Filed/Field capture.md: 1
+    vault_file_bytes:
+      Filed/Field capture.md: inbox/Field capture.md
+  - id: undo-vault-move
+    click: [1300, 705]
+    wait: 1.5
+    text: Original field observation
+    vault_files:
+      inbox/Field capture.md: 1
+      Filed/Field capture.md: 0
+    vault_file_bytes:
+      inbox/Field capture.md: inbox/Field capture.md
+  - id: move-again
+    click_word: Move
+    click_region: [550, 90, 545, 32]
+    wait: 0.6
+    type: Filed
+    keys: [Return]
+    wait: 1.5
+    region: [900, 89, 185, 33]
+    text: Remove from Inbox
+    vault_file_bytes:
+      Filed/Field capture.md: inbox/Field capture.md
+  - id: remove-filed-note
+    click_word: Remove
+    click_region: [935, 90, 145, 30]
+    wait: 0.8
+    region: [975, 692, 170, 26]
+    text: Removed from Inbox
+    vault_file_bytes:
+      Filed/Field capture.md: inbox/Field capture.md
+  - id: inbox-menu-after-processing
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: confirmed-move-leaves-inbox
+    click: [1126, 74]
+    wait: 0.8
+    region: [550, 85, 265, 190]
+    text: Filed records
+    text_absent: Field capture
+    vault_files:
+      inbox/Field capture.md: 0
+      Filed/Field capture.md: 1

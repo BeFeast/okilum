@@ -141,6 +141,7 @@ struct PendingMove {
     from: String,
     to: String,
     was_editing: bool,
+    from_inbox: bool,
     current: String,
     // In read mode hold the same path lock as source editing throughout preview.
     guard: Option<FileEditor>,
@@ -186,6 +187,8 @@ impl Reader {
                 "This name is already in use.".to_owned()
             } else if message.contains("Restore and save") {
                 "Restore and save the draft first.".to_owned()
+            } else if message.contains("Open it from Inbox again") {
+                "The note changed. Open it from Inbox again.".to_owned()
             } else if message.contains("stale") || message.contains("changed") {
                 if self.renaming.is_some() {
                     "Files changed. Try renaming again."
@@ -537,7 +540,7 @@ impl Reader {
         let result = if rename.root != self.vault_root {
             Err(anyhow::anyhow!("The open vault changed; start again"))
         } else {
-            self.start_move_preview(&self.vault_root.join(&destination), &from, window, cx)
+            self.start_move_preview(&self.vault_root.join(&destination), &from, None, window, cx)
         };
         match result {
             Ok(()) => {
@@ -569,9 +572,11 @@ impl Reader {
         &mut self,
         destination: &Path,
         from: &str,
+        expected: Option<[u8; 32]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.read_only, "This vault is read-only.");
         anyhow::ensure!(
             !self.batch.running || self.batch.dispatching,
             "A batch is running. Stop it before another file operation."
@@ -657,7 +662,13 @@ impl Reader {
                     &worker_to,
                     index.as_deref(),
                     &mut |_, _| worker_cancel.check(),
-                );
+                )
+                .and_then(|preview| {
+                    if let Some(hash) = expected {
+                        preview.check_source_hash(hash)?;
+                    }
+                    Ok(preview)
+                });
                 if let Ok(preview) = &result {
                     reader_diagnostics::record_move_preview(
                         &worker_root,
@@ -692,6 +703,7 @@ impl Reader {
                             from,
                             to,
                             was_editing,
+                            from_inbox: expected.is_some(),
                             current,
                             guard,
                             destination_guard: Some(destination_guard),
@@ -864,6 +876,7 @@ impl Reader {
     ) {
         let mut pending = pending;
         let result = (|| -> anyhow::Result<_> {
+            anyhow::ensure!(!self.read_only, "This vault is read-only.");
             anyhow::ensure!(
                 self.vault_root == pending.root
                     && self.pane.current_rel == pending.current
@@ -968,6 +981,11 @@ impl Reader {
                         }));
                 }
                 if self.vault_root == pending.root {
+                    if let Some(opened) = self.inbox_opened.as_mut().filter(|opened| {
+                        pending.from_inbox && moved.warning.is_none() && opened.path == pending.from
+                    }) {
+                        opened.moved_to(pending.to.clone());
+                    }
                     self.queue_vault_mutation(changes, cx);
                 }
                 self.tree.note_moved(&pending.from, &pending.to);

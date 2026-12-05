@@ -301,7 +301,7 @@ pub(super) fn reader_item_menu(
                     gpui_component::menu::PopupMenuItem::new("Move to…").on_click(
                         move |_, window, cx| {
                             let _ = move_reader.update(cx, |r, cx| {
-                                r.choose_move_folder(move_path.clone(), window, cx)
+                                r.choose_move_folder(move_path.clone(), None, window, cx)
                             });
                         },
                     ),
@@ -333,7 +333,8 @@ pub(super) fn reader_item_menu(
 
 impl Reader {
     pub(super) fn render_inbox_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let path = self.inbox_opened.as_deref()?;
+        let opened_item = self.inbox_opened.as_ref()?;
+        let path = opened_item.path.as_str();
         let sidebar = self.sidebar_path.clone()?;
         if self.selected_file() != path {
             return None;
@@ -343,7 +344,39 @@ impl Reader {
         let ai_root = root.clone();
         let ai_path = path.to_owned();
         let manager_path = ai_path.clone();
-        let actions = [
+        let mut actions = Vec::new();
+        if !opened_item.moved {
+            let move_root = root.clone();
+            actions.push(
+                Button::new("move-inbox-note")
+                    .ghost()
+                    .small()
+                    .label("Move to…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.vault_root != move_root {
+                            return;
+                        }
+                        let Some(opened) = this
+                            .inbox_opened
+                            .as_ref()
+                            .filter(|o| o.path == this.selected_file())
+                        else {
+                            return;
+                        };
+                        match opened.move_revision(this.read_only) {
+                            Ok(revision) => this.choose_move_folder(
+                                opened.path.clone(),
+                                Some(revision),
+                                window,
+                                cx,
+                            ),
+                            Err(error) => reader_toast::error(error.to_string(), window, cx),
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        actions.extend([
             reader_project_navigation::t3_picker::inbox_manager_button(
                 path,
                 move |reader: &Reader| reader.selected_file() == manager_path,
@@ -359,7 +392,7 @@ impl Reader {
                     }
                 }))
                 .into_any_element(),
-        ];
+        ]);
         let click = cx.listener(move |this, _, window, cx| {
             if this.vault_root == root && this.selected_file() == item.path {
                 this.change_inbox(

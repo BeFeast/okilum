@@ -730,13 +730,14 @@ impl Reader {
                 body = body.child(div().text_lg().child("Inbox"));
                 for (index, item) in self.inbox.iter().enumerate() {
                     let path = item.path.clone();
+                    let opened = reader_sidebar::inbox::Opened::new(item);
                     body = body.child(
                         Button::new(("inbox-note", index))
                             .ghost()
                             .label(self.note_label(&path))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.project_navigation.section = Section::Reader;
-                                this.inbox_opened = Some(path.clone());
+                                this.inbox_opened = Some(opened.clone());
                                 this.open_note(&path, None, window, cx);
                             })),
                     );
