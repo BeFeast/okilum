@@ -106,38 +106,54 @@ impl Portfolio {
                 Some((index, key, goal, rank))
             })
             .collect();
-        matches.sort_by_cached_key(|&(index, _, _, rank)| {
-            (
-                Reverse(rank),
-                Reverse(entries[index].activity.last_activity_at),
-                entries[index].id.clone(),
-            )
+        // Activity never decides a match: an activity update must not move a
+        // portfolio project to another T3 project.
+        matches.sort_by(|a, b| {
+            (Reverse(a.3), &entries[a.0].id).cmp(&(Reverse(b.3), &entries[b.0].id))
         });
         for entry in &mut entries {
             entry.cadence = Some(Cadence::Weekly);
         }
 
+        let mut candidates: BTreeMap<&str, Vec<(usize, &Goal, MatchRank)>> = BTreeMap::new();
+        for (index, key, goal, rank) in matches {
+            candidates
+                .entry(key.as_str())
+                .or_default()
+                .push((index, goal, rank));
+        }
         let mut matched = BTreeSet::new();
-        for (index, key, goal, (tier, _, _)) in matches {
-            let first = matched.insert(key.as_str());
+        for (key, candidates) in candidates {
+            let best = candidates[0].2;
+            let bound: Vec<_> = candidates
+                .into_iter()
+                .take_while(|&(_, _, rank)| match best.0 {
+                    3 => rank.0 == 3,
+                    _ => rank == best,
+                })
+                .collect();
             // Several explicit T3 IDs may represent one portfolio project.
-            // A fallback supplies only the strongest available T3 match.
-            if !first && tier != 3 {
+            // A fallback binds only a single strongest T3 match; equally
+            // ranked fallbacks stay unbound until the goal names a T3 ID.
+            if best.0 != 3 && bound.len() > 1 {
                 continue;
             }
-            let entry = &mut entries[index];
-            entry.cadence = Some(goal.cadence);
-            if let Some(title) = &goal.title {
-                entry.project.name.clone_from(title);
-            }
-            // Priority never overrides vault identity: a linked project whose
-            // local copy is missing or ambiguous keeps that issue visible
-            // instead of borrowing the open vault's folder.
-            let unresolved = entry.vault_folder.is_none() && entry.linked_vault_issue.is_none();
-            if let (true, Some(folder)) = (unresolved, &goal.vault) {
-                entry.project.folder.clone_from(folder);
-                entry.vault_folder = Some(folder.clone());
-                entry.vault_root = Some(vault.into());
+            matched.insert(key);
+            for (index, goal, _) in bound {
+                let entry = &mut entries[index];
+                entry.cadence = Some(goal.cadence);
+                if let Some(title) = &goal.title {
+                    entry.project.name.clone_from(title);
+                }
+                // Priority never overrides vault identity: a linked project whose
+                // local copy is missing or ambiguous keeps that issue visible
+                // instead of borrowing the open vault's folder.
+                let unresolved = entry.vault_folder.is_none() && entry.linked_vault_issue.is_none();
+                if let (true, Some(folder)) = (unresolved, &goal.vault) {
+                    entry.project.folder.clone_from(folder);
+                    entry.vault_folder = Some(folder.clone());
+                    entry.vault_root = Some(vault.into());
+                }
             }
         }
         entries.extend(self.projects.iter().filter_map(|(key, goal)| {
@@ -145,6 +161,10 @@ impl Portfolio {
                 return None;
             }
             let folder = goal.vault.clone()?;
+            // The same scratch/archive classification as a T3 workspace rooted
+            // in this folder; the lexical part sees only the vault-relative path.
+            let relative = folder.strip_prefix(vault).unwrap_or(&folder);
+            let archived = archived_workspace(&relative.to_string_lossy(), Some(&folder));
             let title = goal
                 .title
                 .as_deref()
@@ -174,7 +194,7 @@ impl Portfolio {
                 activity: Default::default(),
                 threads: Vec::new(),
                 cadence: Some(goal.cadence),
-                archived: false,
+                archived,
             })
         }));
         entries
@@ -351,9 +371,7 @@ projects:
         let portfolio = Portfolio::load(root).unwrap();
         let workspace = root.join("state/dev/fruit/tools/subproject");
         let studio = entry("studio", workspace.to_str().unwrap());
-        let mut folder = entry("in-folder", workspace.to_str().unwrap());
-        folder.activity.last_activity_at = Some("2026-12-04T10:00:00Z".parse().unwrap());
-        let duplicate = entry("older-in-folder", workspace.to_str().unwrap());
+        let folder = entry("in-folder", workspace.to_str().unwrap());
         let mut repo = entry("checkout", "/work/feature-branch");
         repo.repository = Some("Repository label".into());
         repo.repository_name = Some("repo".into());
@@ -375,7 +393,6 @@ projects:
             vec![
                 studio,
                 folder,
-                duplicate,
                 repo,
                 local,
                 remote,
@@ -387,7 +404,6 @@ projects:
         let by_id = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
         assert_eq!(by_id("studio").project.name, "Music Studio");
         assert_eq!(by_id("in-folder").cadence, Some(Cadence::Parked));
-        assert_eq!(by_id("older-in-folder").cadence, Some(Cadence::Weekly));
         assert_eq!(by_id("portfolio-folder/homelab").project.name, "HomeLab");
         assert_eq!(by_id("checkout").cadence, Some(Cadence::Parked));
         assert_eq!(by_id("shared").cadence, Some(Cadence::Weekly));
@@ -453,6 +469,70 @@ projects:
     }
 
     #[test]
+    fn leaves_equally_ranked_fallback_matches_unbound_whatever_their_activity() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        for path in [
+            "state/dev/portfolio",
+            "state/dev/orchard",
+            "state/dev/fruit",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join(GOALS),
+            "projects:\n  orchard: {vault: state/dev/orchard, cadence: hot}\n  fruit: {vault: state/dev/fruit, cadence: daily}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let fruit = root.join("state/dev/fruit");
+        let candidates = |newest: &str| {
+            let mut local = entry("local-orchard", "/work/orchard");
+            local.repository_name = Some("orchard".into());
+            let mut linked = entry("linked-orchard", "/remote/src/orchard");
+            linked.peer = Some(crate::ServerIdentity {
+                environment_id: "remote".into(),
+                label: "Remote".into(),
+            });
+            let a = entry("fruit-a", fruit.join("a").to_str().unwrap());
+            let b = entry("fruit-b", fruit.join("b").to_str().unwrap());
+            let mut entries = vec![local, linked, a, b];
+            for entry in &mut entries {
+                let date = if entry.id.ends_with(newest) {
+                    "2026-12-04T10:00:00Z"
+                } else {
+                    "2026-12-01T10:00:00Z"
+                };
+                entry.activity.last_activity_at = Some(date.parse().unwrap());
+            }
+            portfolio.project(root, Some("local"), entries)
+        };
+        // Swap which candidate is newest: neither run may bind a winner.
+        for newest in ["local-orchard", "linked-orchard", "fruit-a", "fruit-b"] {
+            let entries = candidates(newest);
+            let by_id = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
+            for id in ["local-orchard", "linked-orchard", "fruit-a", "fruit-b"] {
+                let entry = by_id(id);
+                assert_eq!(
+                    entry.cadence,
+                    Some(Cadence::Weekly),
+                    "{id}, newest {newest}"
+                );
+                assert_eq!(entry.vault_folder, None, "{id}, newest {newest}");
+                assert_eq!(
+                    entry.project.folder,
+                    PathBuf::new(),
+                    "{id}, newest {newest}"
+                );
+            }
+            let orchard = by_id("portfolio-folder/orchard");
+            assert_eq!(orchard.cadence, Some(Cadence::Hot));
+            assert_eq!(orchard.project.folder, root.join("state/dev/orchard"));
+            assert_eq!(by_id("portfolio-folder/fruit").project.folder, fruit);
+        }
+    }
+
+    #[test]
     fn identifies_archive_and_scratch_without_matching_similar_folder_names() {
         let vault = tempfile::tempdir().unwrap();
         let directory = vault.path().join("nested/project");
@@ -473,5 +553,35 @@ projects:
         assert!(archived_workspace("/build/qa-evidence/screenshot", None));
         assert!(archived_workspace(r"C:\build\fixture-mock\project", None));
         assert!(!archived_workspace("/fixture/qa-evidence-tools", None));
+    }
+
+    #[test]
+    fn a_folder_only_portfolio_row_keeps_the_archive_classification() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        for path in ["state/dev/portfolio", "qa-evidence/repro", "state/dev/lab"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        std::fs::write(
+            root.join(GOALS),
+            "projects:\n  repro: {vault: qa-evidence/repro, cadence: hot}\n  lab: {cadence: hot}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let workspace = root.join("qa-evidence/repro");
+        let mut scratch = entry("repro-workspace", workspace.to_str().unwrap());
+        scratch.archived = archived_workspace(workspace.to_str().unwrap(), Some(&workspace));
+        assert!(scratch.archived);
+        let entries = portfolio.project(root, Some("local"), vec![scratch]);
+        let by_id = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
+        assert!(by_id("repro-workspace").archived_in_picker());
+        for (id, archived) in [
+            ("portfolio-folder/repro", true),
+            ("portfolio-folder/lab", false),
+        ] {
+            let row = by_id(id);
+            assert_eq!(row.cadence, Some(Cadence::Hot), "{id}");
+            assert_eq!(row.archived_in_picker(), archived, "{id}");
+        }
     }
 }

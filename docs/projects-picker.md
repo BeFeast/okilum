@@ -48,7 +48,11 @@ remain in their ordinary sections. Parked projects are searchable in Groups.
 A `projects` entry can name explicit T3 IDs in `t3` and scope them to an
 environment with `env`. The next match is a workspace inside its declared
 `vault` folder, preferring the closest folder, followed by a repository
-or workspace folder whose name matches the entry key. `title` supplies the
+or workspace folder whose name matches the entry key. Explicit IDs can bind
+several T3 projects; a fallback binds only when one T3 project ranks strictly
+best. Equally ranked fallbacks, such as two repositories with the entry's
+name, stay in their ordinary sections whatever their activity, and the entry
+keeps its folder-only row until `t3` names one. `title` supplies the
 display name when set. An entry with a local vault folder can open that folder's
 dashboard even when it has no T3 project. When an entry omits `vault`, a sibling
 area named after the project key can supply the folder. A matched T3 project
@@ -58,7 +62,7 @@ that status and receives only the priority.
 
 Workspaces in read-only or archived vaults and workspaces under a
 `qa-evidence` or `fixture-*` path component appear only in search with an
-`archived` tag. A linked workspace can use lifecycle metadata from its
+`archived` tag. The same applies to an entry's folder-only row. A linked workspace can use lifecycle metadata from its
 resolved local vault copy. T3's own archive and delete flags still apply.
 
 Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
