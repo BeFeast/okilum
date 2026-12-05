@@ -2161,6 +2161,7 @@ mod tests {
             vault_name: None,
             linked_vault_issue: None,
             workspace_root: None,
+            sort_name: None,
             cadence: None,
             archived: false,
             repository: None,

@@ -211,6 +211,9 @@ pub struct T3Entry {
     pub archived: bool,
     pub repository: Option<String>,
     pub project: Project,
+    /// The T3 project name when a portfolio title replaced `project.name`.
+    /// The sections keep main's order by sorting on it; the title only labels.
+    pub sort_name: Option<String>,
     pub activity: catalog::Activity,
     pub threads: Vec<T3Thread>,
 }
@@ -348,7 +351,10 @@ impl PickerModel {
         mut linked: Vec<LinkedGroup>,
         error: Option<String>,
     ) {
-        entries.sort_by_cached_key(|entry| (entry.project.name.to_lowercase(), entry.id.clone()));
+        entries.sort_by_cached_key(|entry| {
+            let name = entry.sort_name.as_deref().unwrap_or(&entry.project.name);
+            (name.to_lowercase(), entry.id.clone())
+        });
         self.t3 = Some(entries);
         self.recent_t3 = recent;
         linked.sort_by_cached_key(|group| {

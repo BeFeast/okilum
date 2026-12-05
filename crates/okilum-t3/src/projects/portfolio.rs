@@ -137,7 +137,8 @@ impl Portfolio {
                 let entry = &mut entries[index];
                 entry.cadence = Some(goal.cadence);
                 if let Some(title) = &goal.title {
-                    entry.project.name.clone_from(title);
+                    let name = std::mem::replace(&mut entry.project.name, title.clone());
+                    entry.sort_name.get_or_insert(name);
                 }
                 // Priority never overrides vault identity: a linked project whose
                 // local copy is missing or ambiguous keeps that issue visible
@@ -179,6 +180,7 @@ impl Portfolio {
                     manager: Manager::NotStarted,
                     appearance: Default::default(),
                 },
+                sort_name: None,
                 activity: Default::default(),
                 threads: Vec::new(),
                 cadence: Some(goal.cadence),
@@ -304,6 +306,7 @@ mod tests {
                 manager: Manager::NotStarted,
                 appearance: Default::default(),
             },
+            sort_name: None,
             activity: Default::default(),
             threads: Vec::new(),
             cadence: None,
@@ -611,6 +614,93 @@ projects:
             [("Code".to_string(), ids(&["a", "b", "c", "d", "e", "f"]))]
         );
         assert_eq!(palette, ["a", "b", "c", "d", "e"]);
+    }
+
+    /// Review 105831/1: a weekly goal's title relabels its project but leaves
+    /// the ordinary and linked order, and the palette's first five, as on main.
+    #[test]
+    fn a_portfolio_title_keeps_the_ordinary_order() {
+        use super::super::picker::{LinkedGroup, PickerModel};
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        std::fs::create_dir_all(root.join("state/dev/portfolio")).unwrap();
+        std::fs::write(
+            root.join(GOALS),
+            "projects: {rename-f: {t3: [f], cadence: weekly, title: \"0 F\"}}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let six = |linked: bool| -> Vec<T3Entry> {
+            ["A", "B", "C", "D", "E", "F"]
+                .into_iter()
+                .map(|name| {
+                    let mut entry = entry(&name.to_lowercase(), &format!("/work/{name}"));
+                    entry.project.name = name.into();
+                    if linked {
+                        remote(entry)
+                    } else {
+                        entry
+                    }
+                })
+                .collect()
+        };
+        let listing = |entries: Vec<T3Entry>, linked: bool| {
+            let mut model = PickerModel::new(root.into(), Default::default(), Vec::new());
+            let peers = if linked {
+                vec![LinkedGroup {
+                    identity: crate::ServerIdentity {
+                        environment_id: "remote".into(),
+                        label: "Remote".into(),
+                    },
+                    error: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            model.refresh_t3(entries, Vec::new(), peers, None);
+            let groups: Vec<_> = model
+                .groups()
+                .into_iter()
+                .map(|group| {
+                    let rows: Vec<_> = group
+                        .rows
+                        .into_iter()
+                        .filter_map(|row| row.key.t3_id.map(|id| (id, row.project.name)))
+                        .collect();
+                    (group.label, rows)
+                })
+                .collect();
+            let mut seen = std::collections::BTreeSet::new();
+            let palette: Vec<_> = groups
+                .iter()
+                .flat_map(|(_, rows)| rows.iter().map(|(id, _)| id.clone()))
+                .filter(|id| seen.insert(id.clone()))
+                .take(5)
+                .collect();
+            (groups, palette)
+        };
+        for (linked, label) in [(false, "Code"), (true, "Remote")] {
+            let projected = portfolio.project(root, Some("local"), six(linked));
+            let (groups, palette) = listing(projected, linked);
+            let row = |id: &str, title: &str| (id.to_string(), title.to_string());
+            assert_eq!(
+                groups,
+                [(
+                    label.to_string(),
+                    vec![
+                        row("a", "A"),
+                        row("b", "B"),
+                        row("c", "C"),
+                        row("d", "D"),
+                        row("e", "E"),
+                        row("f", "0 F"),
+                    ]
+                )],
+                "{label}"
+            );
+            assert_eq!(palette, ["a", "b", "c", "d", "e"], "{label}");
+            assert_eq!(listing(six(linked), linked).1, palette, "{label}");
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

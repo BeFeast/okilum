@@ -492,6 +492,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
+                sort_name: None,
                 cadence: None,
                 archived: false,
                 repository: None,
@@ -544,6 +545,7 @@ pub fn start_vault_dashboard<H: Host>(
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
+        sort_name: None,
         cadence: None,
         archived: false,
         repository: None,
@@ -992,6 +994,7 @@ fn path_work(
         local_manager,
         binding,
         entry: T3Entry {
+            sort_name: None,
             activity: Default::default(),
             threads: Vec::new(),
             repository: row
