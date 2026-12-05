@@ -1,6 +1,6 @@
 //! Local, revision-bound Inbox removals. Inventory remains the source of pending items.
 use super::{birth_time, compute_inbox, identity::Identity, now, InboxItem, INBOX_WINDOW_SECS};
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{ensure, Result};
 use gpui::{prelude::*, App, Global};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::notification::Notification;
@@ -34,14 +34,26 @@ type Removals = BTreeMap<String, Vec<Removal>>;
 /// stays in Inbox and cannot be removed, which bounds the work per scan.
 const HASHED_BYTES: u64 = 16 << 20;
 
+const TOO_LARGE: &str = "This note is too large to remove from Inbox.";
+const CHANGED: &str = "The note changed. Open it from Inbox again.";
+
 /// A note revision: file identity, size, mtime and a SHA-256 of the bytes.
 /// The hash catches an in-place edit that keeps the length and mtime.
-/// Reads the file, so callers run it off the UI thread.
-fn revision(path: &Path) -> Option<Identity> {
-    Identity::metadata(path, true)?
-        .size
-        .filter(|size| *size <= HASHED_BYTES)?;
-    Identity::read(path, true, None).filter(|revision| revision.hash.is_some())
+/// The read itself is capped at [`HASHED_BYTES`]; an oversized revision is
+/// reported as such. Reads the file, so callers run it off the UI thread.
+fn revision(path: &Path) -> Result<Identity, &'static str> {
+    Identity::read_capped(path, true, None, HASHED_BYTES)
+        .filter(|revision| revision.hash.is_some())
+        .ok_or_else(|| {
+            let oversized = Identity::metadata(path, true)
+                .and_then(|meta| meta.size)
+                .is_some_and(|size| size > HASHED_BYTES);
+            if oversized {
+                TOO_LARGE
+            } else {
+                CHANGED
+            }
+        })
 }
 
 pub fn inventory(
@@ -57,7 +69,7 @@ pub fn inventory(
         .and_then(|path| load(&store_path(path)).ok())
         .unwrap_or_default();
     items.retain_mut(|item| {
-        item.identity = revision(&vault.root.join(&item.path));
+        item.identity = revision(&vault.root.join(&item.path)).ok();
         !removals.get(&item.path).is_some_and(|saved| {
             saved
                 .iter()
@@ -69,13 +81,8 @@ pub fn inventory(
 
 pub fn remove(sidebar: &Path, root: &Path, item: &InboxItem) -> Result<Removal> {
     let path = root.join(&item.path);
-    ensure!(
-        !fs::metadata(&path).is_ok_and(|meta| meta.len() > HASHED_BYTES),
-        "This note is too large to remove from Inbox."
-    );
-    let changed = "The note changed. Open it from Inbox again.";
-    let observed = revision(&path).context(changed)?;
-    ensure!(item.identity.as_ref() == Some(&observed), "{changed}");
+    let observed = revision(&path).map_err(anyhow::Error::msg)?;
+    ensure!(item.identity.as_ref() == Some(&observed), "{CHANGED}");
     let removal = Removal {
         id: Uuid::new_v4(),
         at: now(),
@@ -214,6 +221,34 @@ mod tests {
             let after = fs::metadata(&path).unwrap();
             assert_eq!(after.modified().unwrap(), before.modified().unwrap());
         }
+    }
+
+    #[test]
+    fn capped_read_never_hashes_past_the_cap() {
+        let fixture = Fixture::new("0123456789");
+        let note = fixture.note();
+        assert!(Identity::read_capped(&note, true, None, 9).is_none());
+        let at_cap = Identity::read_capped(&note, true, None, 10).expect("10 bytes fit");
+        assert!(at_cap.hash.is_some());
+    }
+
+    #[test]
+    fn note_grown_past_the_cap_stays_pending_with_the_size_error() {
+        let fixture = Fixture::new("# Capture\n");
+        let item = fixture.pending().expect("new note is pending");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.note())
+            .unwrap()
+            .set_len(HASHED_BYTES + 1)
+            .unwrap();
+        let error = remove(&fixture.sidebar, &fixture.root, &item).unwrap_err();
+        assert_eq!(error.to_string(), TOO_LARGE);
+        let pending = fixture.pending().expect("an oversized note stays in Inbox");
+        assert!(
+            pending.identity.is_none(),
+            "an oversized note is not hashed"
+        );
     }
 
     #[test]

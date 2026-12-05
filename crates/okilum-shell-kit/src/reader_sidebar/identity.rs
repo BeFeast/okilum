@@ -50,7 +50,22 @@ impl Identity {
     }
 
     pub fn read(path: &Path, native_ids: bool, previous: Option<&Self>) -> Option<Self> {
+        Self::read_capped(path, native_ids, previous, u64::MAX)
+    }
+
+    /// Like [`Self::read`], but a file larger than `cap` bytes is not hashed.
+    /// The cap applies to the same metadata that bounds the hashing read, so
+    /// a file growing during the read cannot make it hash more than `cap`.
+    pub fn read_capped(
+        path: &Path,
+        native_ids: bool,
+        previous: Option<&Self>,
+        cap: u64,
+    ) -> Option<Self> {
         let mut current = Self::metadata(path, native_ids)?;
+        if current.size.is_some_and(|size| size > cap) {
+            return None;
+        }
         if let Some(old) = previous.filter(|old| {
             current.id.is_some()
                 && current.id == old.id
