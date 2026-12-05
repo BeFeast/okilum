@@ -95,7 +95,7 @@ impl Waveform {
         bytes: u64,
         cancelled: &AtomicBool,
     ) -> anyhow::Result<Self> {
-        let mut source = Decoder::try_from(file)?;
+        let source = Decoder::try_from(file)?;
         let channels = source.channels();
         let rate = source.sample_rate();
         let duration_hint = source.total_duration();
@@ -107,9 +107,9 @@ impl Waveform {
         });
         let mut frames = 0usize;
         let mut channel = 0u16;
-        while let Some(value) = source.next() {
+        for value in source {
             if channel == 0 {
-                if frames % 4096 == 0 && cancelled.load(Ordering::Relaxed) {
+                if frames.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
                     anyhow::bail!("Waveform analysis was cancelled.");
                 }
                 if frames / bucket_frames == BUCKETS {
