@@ -98,7 +98,7 @@ cargo() {
     esac
 }
 '''
-            program += RUN_TESTS + "\nrun_tests okilum-shell --bins fixture::\n"
+            program += RUN_TESTS + "\nrun_tests okilum-shell --lib fixture::\n"
             if second:
                 program += "RUN_STATUS=0\nrun_tests okilum-core --lib fixture::\n"
             program += 'echo "FINAL_FAILED=$macos_rust_failed"\nexit "$macos_rust_failed"\n'

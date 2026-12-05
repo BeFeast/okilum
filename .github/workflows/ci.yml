@@ -56,7 +56,7 @@ jobs:
       - name: Reader tests
         run: |
           source scripts/ci/test-nofile.sh
-          cargo test -p okilum-core -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-shell-editor
+          cargo test -p okilum-core -p okilum-shell -p okilum-shell-kit -p okilum-shell-platform -p okilum-shell-text -p okilum-shell-viewers -p okilum-shell-logs -p okilum-shell-sync -p okilum-shell-project -p okilum-shell-brain -p okilum-shell-editor --features okilum-shell/reader-test-support
       # Only main saves Cargo caches (10 GB repo quota, #2881); branches restore main's.
       - name: Save Cargo cache
         if: ${{ success() && steps.cargo-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}

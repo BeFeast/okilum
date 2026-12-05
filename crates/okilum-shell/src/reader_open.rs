@@ -1115,6 +1115,14 @@ pub(crate) fn open_deep_link(link: &str, cx: &mut App) {
 fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     use okilum_core::deep_link::{parse, resolve, Resolution};
     super::reader_startup::supersede(cx);
+    // `okilum://control-plane` opens a topic in the Пульт (#3578).
+    if let Some(topic) = okilum_core::control_plane::view::parse_topic_link(link) {
+        match topic {
+            Ok(topic) => open_control_plane_topic(topic, cx),
+            Err(message) => show_error(anyhow::anyhow!(message), cx),
+        }
+        return;
+    }
     // `okilum://logs` claims its route, malformed or not (#1441).
     if let Some(remote) = okilum_core::remote_log::link::IncomingLink::parse(link) {
         match remote {
@@ -1205,6 +1213,28 @@ fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
 /// Open a Kibana log link in its source's window in the vault it names.
 /// Same consent rule as notes: a vault on screen or already trusted for
 /// links opens at once; any other asks first.
+/// The topic opens in the most recently registered vault window (topic links
+/// carry no vault): its Пульт selects the topic's project.
+fn open_control_plane_topic(topic: String, cx: &mut App) {
+    let reader = readers(cx).into_iter().rev().find(|reader| {
+        let reader = reader.read(cx);
+        !reader.single_file && cx.windows().contains(&reader.reader_window)
+    });
+    let Some(reader) = reader else {
+        return show_error(
+            anyhow::anyhow!("Open your vault in Okilum first; the topic link opens in its Пульт."),
+            cx,
+        );
+    };
+    let handle = reader.read(cx).reader_window;
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        reader.update(cx, |reader, cx| {
+            reader.open_control_plane_topic(topic, window, cx);
+        });
+    });
+}
+
 fn open_remote_logs(
     link: okilum_core::remote_log::link::IncomingLink,
     known: &[PathBuf],
@@ -1984,6 +2014,8 @@ pub(crate) fn open_reader_window(
                 reader.attach_session(session, selected, window, cx)
             });
         }
+        // The draw below is the window's first frame: let it show the note.
+        reader.update(cx, |reader, cx| reader.stage_first_before_draw(window, cx));
         let weak = reader.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             request_reader_close(&weak, "native platform request", window, cx)

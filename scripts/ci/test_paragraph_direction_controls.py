@@ -45,7 +45,7 @@ if os.environ.get('FIXTURE_MODE')=='hang-compile':
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
     time.sleep(60)
 print(json.dumps({{'reason':'compiler-artifact','executable':str(root/'test-binary'),
-                  'profile':{{'test':True}},'target':{{'name':'okilum'}}}}),flush=True)
+                  'profile':{{'test':True}},'target':{{'name':'okilum_shell'}}}}),flush=True)
 ''')
         cargo.chmod(0o755)
         binary = self.root / "test-binary"

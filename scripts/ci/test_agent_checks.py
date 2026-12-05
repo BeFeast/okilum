@@ -884,6 +884,9 @@ class HelperFlowTests(unittest.TestCase):
                           if arg == "-p"],
                          ["okilum-core", "okilum-pdf", "okilum-shell", "okilum-shell-kit", "okilum-shell-platform", "okilum-shell-text", "okilum-shell-viewers", "okilum-shell-logs", "okilum-shell-sync", "okilum-shell-project", "okilum-shell-brain", "okilum-shell-editor", "okilum-sync", "okilum-t3"])
         self.assertEqual(workspace.COMMAND[-2:], ["--no-fail-fast", "--"])
+        # The census includes the Reader outline integration harness (#3517).
+        self.assertIn("okilum-shell/reader-test-support",
+                      workspace.COMMAND[workspace.COMMAND.index("--features") + 1].split(","))
 
     def test_workspace_census_rejects_missing_failed_and_unfired_controls(self):
         # Real harness shapes, including a child verdict before its parent.
@@ -1270,7 +1273,7 @@ class HelperFlowTests(unittest.TestCase):
                 cargo = fake / 'cargo'
                 cargo.write_text('#!/usr/bin/env bash\n'
                                  'echo "$*" >> "$CALL_LOG"\n'
-                                 'for target in okilum_write_authority okilum_core local_writer_admission okilum okilum_t3; do\n'
+                                 'for target in okilum_write_authority okilum_core local_writer_admission okilum_shell okilum_t3; do\n'
                                  '  if [[ "$MISSING" = 1 && "$target" = okilum_write_authority ]]; then continue; fi\n'
                                  '  echo "Running unittests src/lib.rs (target/debug/deps/$target-abc123)"\n'
                                  '  echo "test result: ok. $PASSED passed; 0 failed;"\n'
@@ -1289,10 +1292,10 @@ class HelperFlowTests(unittest.TestCase):
                     f'test --locked {selection} --lib local_writer_admission -- --nocapture',
                     f'test --locked {selection} --lib file_editor::local_writer_admission_tests -- --nocapture',
                     f'test --locked {selection} --test local_writer_admission -- --nocapture',
-                    f'test --locked {selection} --bin okilum local_writer_admission -- --nocapture',
+                    f'test --locked {selection} --lib local_writer_admission -- --nocapture',
                     f'test --locked {selection} --lib local_writer_admission -- --nocapture',
                     f'test --locked {selection} --lib local_writer_review -- --nocapture',
-                    f'test --locked {selection} --bin okilum local_writer_review -- --nocapture',
+                    f'test --locked {selection} --lib local_writer_review -- --nocapture',
                 ]
                 self.assertEqual(calls.read_text().splitlines(), expected if success else expected[:1])
                 if passed == '0' and status == 0:

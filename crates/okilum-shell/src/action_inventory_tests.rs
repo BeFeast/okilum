@@ -9,7 +9,7 @@
 //! or removal edits `tests/fixtures/actions.txt` in the same PR.
 //!
 //! Regenerate: `OKILUM_WRITE_ACTION_GOLDEN=<path> cargo test -p okilum-shell
-//! --bin okilum action_inventory_tests` writes the current list to <path>.
+//! --lib action_inventory_tests` writes the current list to <path>.
 
 use std::collections::BTreeSet;
 

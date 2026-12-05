@@ -14,7 +14,7 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/contents-tree-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum',
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
         '--features', 'data-view-native-harness']
 if '--release' in sys.argv:
     BASE.append('--release')
@@ -171,7 +171,7 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
     binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum')
+                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
     for prefix in TESTS:
         result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
         assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix

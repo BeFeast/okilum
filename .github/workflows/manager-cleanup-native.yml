@@ -97,9 +97,9 @@ jobs:
             cargo test --locked -p okilum-shell-project --lib "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell-project --lib "$filter" -- --nocapture --test-threads=1
-            cargo test --locked -p okilum-shell --bin okilum "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+            cargo test --locked -p okilum-shell --lib "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
-            cargo test --locked -p okilum-shell --bin okilum "$filter" -- --nocapture --test-threads=1
+            cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}

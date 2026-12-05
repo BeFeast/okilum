@@ -5,7 +5,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum']
+COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
 PREFIX = 'reader_editor::format::key_tests::quote_2625_'
 
 

@@ -1,0 +1,46 @@
+# Opening a network vault with Sync off offers a local copy. Dismissing
+# the offer remembers the choice across app restarts.
+appearance: light
+preferences:
+  vault_open: current
+features: {sync: false}
+network_vault: true
+rig:
+  persistent_pointer: true
+note: |
+  # Network notebook
+
+  This note stays open.
+companion_vault:
+  generate:
+    - path: local.md
+      kind: text
+      text: |
+        # Local notebook
+ready_text: Network notebook
+region: [300, 90, 800, 540]
+wait_for_vault: 30
+steps:
+  - id: sync-offer
+    region: [0, 640, 300, 128]
+    text_order: [local copy, on this computer, Sync, Not now]
+  - id: dismiss
+    click_word: now
+    click_region: [0, 640, 300, 128]
+    region: [0, 640, 300, 128]
+    text_absent: Keep a local copy
+  - id: restart
+    restart: true
+    wait: 2
+    region: [0, 0, 1366, 120]
+    text: Periodic refresh
+  - id: dismissal-remembered
+    region: [0, 640, 300, 128]
+    text_absent: Keep a local copy
+  - id: open-local-vault
+    open_args: [--vault, '{companion}', --note, local.md]
+    wait: 2
+    text: Local notebook
+  - id: no-offer-for-local-vault
+    region: [0, 640, 300, 128]
+    text_absent: Keep a local copy

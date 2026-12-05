@@ -14,8 +14,9 @@ mod manager;
 mod snapshot_tests;
 pub use dashboard::{
     close_t3_dashboard_chat, has_t3_dashboard_manager, note_t3_dashboard_rules_saved,
-    open_t3_project_in_desktop, render_t3_dashboard, render_t3_dashboard_manager,
-    reset_t3_dashboard, sync_t3_dashboard_manager, sync_t3_dashboard_vault, viewing_t3_dashboard,
+    open_t3_dashboard_topic, open_t3_project_in_desktop, render_t3_dashboard,
+    render_t3_dashboard_manager, reset_t3_dashboard, sync_t3_dashboard_manager,
+    sync_t3_dashboard_vault, viewing_t3_dashboard,
 };
 
 #[derive(Default, PartialEq)]
@@ -32,6 +33,8 @@ pub struct Directory {
     pub entries: Vec<T3Entry>,
     pub error: Option<String>,
     pub active_id: Option<String>,
+    // The root keeps its vault dashboard while the T3 directory is offline.
+    vault_dashboard: Option<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
     manager_bindings: manager::Bindings,
@@ -39,6 +42,8 @@ pub struct Directory {
     client: Option<Arc<okilum_t3::stream::NativeClient>>,
     identity: Option<okilum_t3::ServerIdentity>,
     dashboard: dashboard::Dashboard,
+    /// A control-plane topic link that arrived before the project list.
+    pending_topic: Option<String>,
     rules_reread: dashboard::RulesReread,
     linked: BTreeMap<String, linked::Machine>,
     linked_discovery_error: Option<String>,
@@ -459,6 +464,51 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
     sync_projects_picker(host, cx);
 }
 
+const VAULT_DASHBOARD_ID: &str = "vault-dashboard/";
+
+pub fn start_vault_dashboard<H: Host>(
+    host: &mut H,
+    name: String,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    if host.is_single_file() || !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        return;
+    }
+    let root = host.vault_root().to_path_buf();
+    let t3 = &mut host.navigation_mut().t3;
+    let target = t3
+        .entries
+        .iter()
+        .find(|entry| entry.vault_folder.as_deref() == Some(&root))
+        .map(|entry| entry.id.clone())
+        .unwrap_or_else(|| VAULT_DASHBOARD_ID.to_owned());
+    t3.vault_dashboard = Some(T3Entry {
+        id: VAULT_DASHBOARD_ID.to_owned(),
+        peer: None,
+        group: catalog::Group::Brain,
+        vault_folder: Some(root.clone()),
+        vault_root: Some(root.clone()),
+        vault_name: None,
+        linked_vault_issue: None,
+        workspace_root: Some(root.to_string_lossy().into_owned()),
+        repository: None,
+        activity: Default::default(),
+        threads: Vec::new(),
+        project: Project {
+            folder: root,
+            name,
+            kind: okilum_t3::projects::Kind::Knowledge,
+            environment: None,
+            manager_project: None,
+            manager: okilum_t3::projects::Manager::NotStarted,
+            appearance: Default::default(),
+        },
+    });
+    enter_t3_project(host, &target, window, cx);
+    ensure_t3_picker(host, cx);
+}
+
 pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx: &mut Context<H>) {
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
         return;
@@ -535,7 +585,22 @@ fn publish_t3_picker<H: Host>(
         }
         directory.error = error;
     }
+    let root = host.vault_root();
+    let directory = &host.navigation().t3;
+    if let Some(active) = directory.active_id.as_deref() {
+        if active == VAULT_DASHBOARD_ID {
+            let connected = directory
+                .entries
+                .iter()
+                .find(|entry| entry.vault_folder.as_deref() == Some(root))
+                .map(|entry| entry.id.clone());
+            if let Some(id) = connected {
+                host.navigation_mut().t3.active_id = Some(id);
+            }
+        }
+    }
     refresh_t3_picker(host, cx);
+    dashboard::open_pending_topic(host, cx);
 }
 
 fn refresh_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {

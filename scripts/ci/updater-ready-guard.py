@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'crates/okilum-shell/src/updater/windows.rs'
 SWITCH = 'OKILUM_UPDATER_GUARD_CONTROL'
 PREFIX = 'updater::windows::tests::'
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--bin', 'okilum']
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
 HOOK = (b'\n#[allow(dead_code)]\nfn updater_guard_control(name: &str) -> bool {\n'
         b'    std::env::var("' + SWITCH.encode() + b'").as_deref() == Ok(name)\n}\n')
 CONTROLS = [

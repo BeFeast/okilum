@@ -10,6 +10,8 @@ pub(super) struct OpenDrafts {
     live_scratch: Option<LiveScratch>,
     vault: Vec<VaultNote>,
     minute: u64,
+    /// The open «New draft of type» / «Change type» picker (#3474).
+    pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
 
 struct LiveScratch {
@@ -118,7 +120,7 @@ impl Reader {
             }
             at = end;
         };
-        if self.single_file && path == reader_untitled::FILE {
+        if self.current_draft().is_some() {
             let Some(editor) = self.source_input().map(|input| input.entity_id()) else {
                 return;
             };

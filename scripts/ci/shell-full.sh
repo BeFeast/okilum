@@ -22,13 +22,13 @@ scripts/vendor-setup.sh --verify
 artifacts=$(mktemp "${RUNNER_TEMP:?}/shell-artifacts-XXXXXX")
 trap 'rm -f "$artifacts"' EXIT
 phase shell-binary-compile 840 bash -c \
-    'exec cargo test --locked -p okilum-shell --bin okilum --no-run --message-format=json-render-diagnostics > "$1"' \
+    'exec cargo test --locked -p okilum-shell --lib --no-run --message-format=json-render-diagnostics > "$1"' \
     bash "$artifacts"
 executable=$(python3 - "$artifacts" <<'PY'
 import json, sys
 messages = [json.loads(line) for line in open(sys.argv[1])]
 matches = [v['executable'] for v in messages if v.get('reason') == 'compiler-artifact'
-           and v.get('executable') and v['target']['name'] == 'okilum'
+           and v.get('executable') and v['target']['name'] == 'okilum_shell'
            and v.get('profile', {}).get('test')]
 assert len(matches) == 1, matches
 print(matches[0])

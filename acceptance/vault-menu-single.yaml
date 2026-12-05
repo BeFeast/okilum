@@ -1,0 +1,54 @@
+# #3588: one vault menu. The title bar holds Recent files, Projects and
+# Pinned only; the vault name and its menu live in the sidebar header.
+# With the sidebar hidden the vault name is gone everywhere, and the
+# sidebar toggle brings the header (and its menu) back.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+open: orchard.md
+region: [0, 0, 1366, 768]
+ready_text: Crisp apples and golden pears
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "AlphaVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard Notes
+
+      Crisp apples and golden pears ripen beside the quiet meadow.
+steps:
+  - id: title-bar-has-no-vault-button
+    wait: 1
+    hover: [700, 400]
+    region: [0, 0, 1366, 44]
+    text: Recent
+    text_absent: AlphaVault
+  - id: sidebar-header-shows-vault
+    region: [0, 44, 400, 60]
+    text: AlphaVault
+  - id: sidebar-header-menu-opens
+    click_word: AlphaVault
+    click_region: [0, 44, 400, 60]
+    wait: 0.8
+    region: [0, 44, 680, 600]
+    text_order: [Opened, Known vaults]
+  - id: close-menu
+    keys: [Escape]
+    wait: 0.4
+  - id: hide-sidebar
+    click: [26, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [0, 0, 1366, 120]
+    text_absent: AlphaVault
+  - id: toggle-brings-vault-menu-back
+    click: [26, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [0, 44, 400, 60]
+    text: AlphaVault

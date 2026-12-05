@@ -1,6 +1,6 @@
 //! Remove PDF encryption with an authenticated credential.
 
-use crate::output::verification_ink;
+use crate::output::{check_cancel, verification_ink};
 use crate::{
     with_engine, write_output, Engine, OpenError, OutputCheck, OutputError, OutputTarget,
     PdfDocument, PublishedOutput,
@@ -9,6 +9,7 @@ use pdfium_render::prelude::{FPDF_DOCUMENT, FPDF_FILEWRITE};
 use secrecy::{ExposeSecret, SecretString};
 use std::ffi::{c_int, c_ulong, c_void};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 // pdfium-render 0.9.6 keeps the Chromium 8125 bindgen constant private.
 // Mirror FPDF_REMOVE_SECURITY from bindgen/pdfium_8125.rs (3 is deprecated).
@@ -54,9 +55,28 @@ pub fn save_unlocked_copy(
     bytes: &[u8],
     password: Option<&SecretString>,
 ) -> Result<PublishedOutput, UnlockError> {
+    save_unlocked_copy_inner(source_path, bytes, password, None)
+}
+
+/// Publish an unlocked copy, stopping at the next verification checkpoint if cancelled.
+pub fn save_unlocked_copy_with_cancel(
+    source_path: &Path,
+    bytes: &[u8],
+    password: Option<&SecretString>,
+    cancel: &AtomicBool,
+) -> Result<PublishedOutput, UnlockError> {
+    save_unlocked_copy_inner(source_path, bytes, password, Some(cancel))
+}
+
+fn save_unlocked_copy_inner(
+    source_path: &Path,
+    bytes: &[u8],
+    password: Option<&SecretString>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PublishedOutput, UnlockError> {
     let target =
         OutputTarget::tagged_next_to(source_path, "unlocked").map_err(UnlockError::Output)?;
-    save_unlocked_to(source_path, &target, bytes, password)
+    save_unlocked_to(source_path, &target, bytes, password, cancel)
 }
 
 /// Publish at the confirmed new filename with the same readback verification.
@@ -71,6 +91,7 @@ pub fn save_unlocked_copy_at(
         &OutputTarget::ExactNextTo(filename.to_owned()),
         bytes,
         password,
+        None,
     )
 }
 
@@ -79,14 +100,20 @@ fn save_unlocked_to(
     target: &OutputTarget,
     bytes: &[u8],
     password: Option<&SecretString>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PublishedOutput, UnlockError> {
+    check_cancel(cancel).map_err(UnlockError::Output)?;
     let source = open_for_unlock(bytes, password)?;
     let original_ink = (0..source.sizes().len())
-        .map(|index| verification_ink(&source, index))
+        .map(|index| {
+            check_cancel(cancel)?;
+            verification_ink(&source, index)
+        })
         .collect::<Result<Vec<_>, _>>()
         .map_err(UnlockError::Output)?;
+    check_cancel(cancel).map_err(UnlockError::Output)?;
     let proposed = unlocked_bytes(&source)?;
-    let check = OutputCheck::new()
+    let mut check = OutputCheck::new()
         .expected_pages(source.sizes().len())
         .with_post_condition(|verified| {
             if verified.document.encryption().is_some() {
@@ -109,6 +136,7 @@ fn save_unlocked_to(
             }
             Ok(())
         });
+    check.cancel = cancel;
     write_output(source_path, target, None, &proposed, check).map_err(UnlockError::Output)
 }
 

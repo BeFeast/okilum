@@ -558,8 +558,7 @@ impl Reader {
         };
         let single_file = self.single_file;
         let current_vault_root = self.vault_root.clone();
-        let current = (single_file && self.pane.current_rel == reader_untitled::FILE)
-            .then(|| self.vault_root.clone());
+        let current = self.current_draft();
         self.recent_switcher.external_generation =
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
@@ -580,13 +579,11 @@ impl Reader {
                 .collect();
             let mut vault_targets = std::collections::HashMap::new();
             // Keep the current draft accessible even when the bounded listing omits it.
-            if let Some(root) =
-                current.filter(|root| reader_untitled::draft_folder(&session, root).is_some())
-            {
-                let path = root
-                    .join(reader_untitled::FILE)
-                    .to_string_lossy()
-                    .into_owned();
+            if let Some((root, file)) = current.and_then(|root| {
+                let folder = reader_untitled::draft_folder(&session, &root)?;
+                Some((root, reader_untitled::document(&folder)?))
+            }) {
+                let path = file.to_string_lossy().into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
                     entries.insert(
                         0,
@@ -1058,7 +1055,7 @@ impl Reader {
     }
 
     pub(super) fn refresh_recent_draft_label(&mut self, cx: &App) {
-        if !self.single_file || self.pane.current_rel != reader_untitled::FILE {
+        if self.current_draft().is_none() {
             return;
         }
         if let Some(document) = self

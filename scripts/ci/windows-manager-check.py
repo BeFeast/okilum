@@ -12,7 +12,7 @@ REGRESSION = "project::tests::windows_manager_1788_uses_native_constructor"
 def run(package, selected, *args):
     command = ["cargo", "test", "--locked", "-p", package]
     if package == "okilum-shell":
-        command += ["--bin", "okilum"]
+        command += ["--lib"]
     return subprocess.run([*command, selected, "--", *args], cwd=ROOT,
                           text=True, capture_output=True, timeout=1800)
 

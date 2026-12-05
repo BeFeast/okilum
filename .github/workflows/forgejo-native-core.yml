@@ -70,20 +70,20 @@ jobs:
           # #1391: «Copy absolute path» copies C:\..., not the verbatim \\?\C:\... form.
           'reader_files::tests::copy_absolute_path_is_the_plain_path_of_the_file'
         )) {
-          $found = & cargo test --locked -p okilum-shell --bins $shell -- --list --exact 2>$null
+          $found = & cargo test --locked -p okilum-shell --lib $shell -- --list --exact 2>$null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not ($found -match ': test$')) { throw "the shell link test was not found: $shell" }
-          cargo test --locked -p okilum-shell --bins $shell -- --nocapture --test-threads=1 --exact; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p okilum-shell --lib $shell -- --nocapture --test-threads=1 --exact; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
         # #1248: the .stignore offer (CRLF files and paths are where Windows differs); list first.
         foreach ($filter in @(
-          @('okilum-shell', '--bins', 'reader_deleted_note::tests::'),
-          @('okilum-shell', '--bins', 'reader_editor::open_note_sync::tests::'),
-          @('okilum-shell', '--bins', 'reader_files::single_folder_watch::tests::'),
-          @('okilum-shell', '--bins', 'reader_loading::quick_view_tests::quick_folder_'),
+          @('okilum-shell', '--lib', 'reader_deleted_note::tests::'),
+          @('okilum-shell', '--lib', 'reader_editor::open_note_sync::tests::'),
+          @('okilum-shell', '--lib', 'reader_files::single_folder_watch::tests::'),
+          @('okilum-shell', '--lib', 'reader_loading::quick_view_tests::quick_folder_'),
           @('okilum-core', '--lib', 'syncthing_ignore::'),
-          @('okilum-shell', '--bins', 'reader_stignore::'),
-          @('okilum-shell', '--bins', 'reader_settings::tests::settings_files_shows_the_syncthing')
+          @('okilum-shell', '--lib', 'reader_stignore::'),
+          @('okilum-shell', '--lib', 'reader_settings::tests::settings_files_shows_the_syncthing')
         )) {
           $found = & cargo test --locked -p $filter[0] $filter[1] $filter[2] -- --list 2>$null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

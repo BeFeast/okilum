@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--bin", "okilum"]
+BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 PREFIX = "reader_tree_preview::keyboard_tests::"
 RETURN = PREFIX + "issue2988_return_opens_focused_attachments_and_retains_note_folder_rename"
 PREVIEW = PREFIX + "issue2988_system_quick_look_refusal_falls_back_and_arrows_preview_without_navigation"

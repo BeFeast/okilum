@@ -6,7 +6,7 @@ const DESKTOP_ID: &str = "com.befeast.Okilum.NewDraft.desktop";
 const OWNED: &str = "X-Okilum-Managed-Draft-Shortcut=true";
 const ACTION: &str = "_launch";
 
-fn desktop_path() -> anyhow::Result<PathBuf> {
+pub(super) fn desktop_path() -> anyhow::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("User data folder is unavailable")?;
@@ -84,6 +84,14 @@ pub(super) async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
         fs::remove_file(path)?;
     }
     result
+}
+
+/// Removes the owned binding; the file it removed, if there was one.
+pub(super) async fn remove() -> anyhow::Result<Option<PathBuf>> {
+    let path = desktop_path()?;
+    let owned = read_desktop(&path)?.is_some();
+    set(None).await?; // A no-op without the owned file.
+    Ok(owned.then_some(path))
 }
 
 fn write_desktop(path: &Path, existing: Option<&str>, executable: &str) -> anyhow::Result<()> {

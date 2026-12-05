@@ -96,9 +96,9 @@ def main():
         # artifact identities alone do not distinguish these workspaces.
         run('cargo', 'clean', '--offline', '--locked', '-p', 'okilum-core', '-p', 'okilum-shell', cwd=dest, env=env)
         # Compilation success is mandatory: a compile failure is not a positive control.
-        run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--bin', 'okilum', '--no-run', cwd=dest, env=env)
+        run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--lib', '--no-run', cwd=dest, env=env)
         for name in probes:
-            result = subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--bin', 'okilum', name, '--', '--nocapture'], cwd=dest, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            result = subprocess.run(['cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--lib', name, '--', '--nocapture'], cwd=dest, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(result.stdout, flush=True)
             print(f'EDITOR_BASELINE_PROBE name={name} exit={result.returncode}', flush=True)
             if name.startswith('issue2405') and result.returncode == 0:
@@ -120,7 +120,7 @@ def main():
     # Dependencies stay warm, but these workspace packages must rebuild.
     run('cargo', 'clean', '--offline', '--locked', '-p', 'okilum-core', '-p', 'okilum-shell', env=env)
     # Exact final-head probes on the same host/session. No cross-run timing claims.
-    run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--bin', 'okilum', 'issue240', '--', '--nocapture', env=env)
+    run('cargo', 'test', '--offline', '--locked', '-p', 'okilum-shell', '--lib', 'issue240', '--', '--nocapture', env=env)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,63 @@
+# Issue #3578 (epic #3576): the Пульт reads the overseer's item logs.
+# State: a vault with the overseer's real Apertune lines of 2026-12-04
+# (state/dev/apertune/ops/items plus two revisions filed in the shared
+# second-brain-v3 folder); a T3 project tracks state/dev/apertune.
+# Action: open the project's Пульт, then the topic link the overseer writes
+# into every item (okilum://control-plane?v=1&topic=apertune%2Fissue-2).
+# Visible: «Waiting for you» lists the blocking manager topic and the fourth
+# card is Topics (not Notes); the link opens topic #2 in the reading column with
+# its items in order, superseded items with the correction under them (one in
+# another topic) and the «Где посмотреть» links marked not opened by the agent.
+# Before #3578 the card was Notes and the link was refused as an unknown host.
+# OCR is English-only, so the checks read the Latin labels and ids.
+vault: tests/fixtures/verify-control-plane
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 710]
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - id: apertune
+      title: Apertune
+      workspaceRoot: /fixture/apertune
+      trackedFolders: [{path: '{vault}/state/dev/apertune'}]
+      pinnedAt: '2026-01-01T00:00:00Z'
+steps:
+  - id: open-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Apertune
+  - id: dashboard-topics
+    keys: [Return]
+    wait: 3
+    text_order: [WAITING FOR YOU, blocking, Apertune manager, 1 waiting]
+  - id: topics-card
+    wait: 1
+    text_order: [TOPICS, apertune/issue-2, apertune/t-apertune-manager]
+    text_absent: NOTES
+  - id: open-topic-link
+    open_url: okilum://control-plane?v=1&topic=apertune%2Fissue-2
+    wait: 3
+    text_order: [Dashboard, apertune/issue-2, result, resolved, Forgejo, opened, git.oklabs.uk]
+  - id: topic-correction-same
+    scroll: [400, 450, 3000]
+    wait: 1
+    text_order: [Correction, question, superseded, blocking, '04.12']
+  - id: manager-topic-link
+    open_url: okilum://control-plane?v=1&topic=apertune%2Ft-apertune-manager
+    wait: 3
+    text_order: [Dashboard, Apertune manager, apertune/t-apertune-manager, 1 open, 1 blocking, result, resolved, Corrects, question, open, blocking]
+  - id: back-to-dashboard
+    click_word: Dashboard
+    wait: 2
+    text_order: [WAITING FOR YOU, TOPICS]

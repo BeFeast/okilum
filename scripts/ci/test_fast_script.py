@@ -240,9 +240,9 @@ for i in range(int(os.environ.get('COMPILE_TICKS', '0'))):
     time.sleep(0.1)
 if int(os.environ['COMPILE_STATUS']):
     sys.exit(int(os.environ['COMPILE_STATUS']))
-print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'okilum'},
+print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'okilum_shell'},
                   'profile': {'test': False}, 'executable': '/not-the-test-artifact'}))
-print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'okilum'},
+print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'okilum_shell'},
                   'profile': {'test': True}, 'executable': os.environ['TEST_BINARY']}))
 ''')
         cargo.chmod(0o755)
@@ -280,7 +280,7 @@ sys.exit(int(os.environ['TEST_STATUS']))
                                         capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, compile_status or list_status or test_status or int(empty), result.stderr)
                 self.assertIn('TEST_GROUP_START group=shell-binary-compile limit=840s', result.stdout)
-                expected = ['cargo test --locked -p okilum-shell --bin okilum --no-run --message-format=json-render-diagnostics']
+                expected = ['cargo test --locked -p okilum-shell --lib --no-run --message-format=json-render-diagnostics']
                 if not compile_status:
                     self.assertIn('TEST_GROUP_START group=shell-binary-list limit=30s', result.stdout)
                     expected.append('binary --list')

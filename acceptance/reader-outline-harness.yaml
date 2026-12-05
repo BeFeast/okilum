@@ -1,0 +1,28 @@
+# #3517: the outline's GPUI Reader tests moved to their own integration
+# harness. The shipped app keeps the same outline: Read shows the saved
+# headings, Source shows the draft's headings in order without a save.
+appearance: light
+note: |
+  # Harbour
+
+  The tide is low.
+
+  ## Lighthouse steps
+
+  The lamp is lit.
+region: [300, 90, 800, 540]
+ready_text: tide is low
+steps:
+  - id: read-outline
+    region: [1088, 46, 277, 320]
+    text_order: [Harbour, Lighthouse steps]
+  - id: enter-source
+    keys: [e]
+    mods: [ctrl]
+    text: "## Lighthouse steps"
+  - id: draft-heading-in-source
+    keys: [End]
+    mods: [ctrl]
+    type: "\n\n## Signal flags"
+    region: [1088, 46, 277, 320]
+    text_order: [Harbour, Lighthouse steps, Signal flags]

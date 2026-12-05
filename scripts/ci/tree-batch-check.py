@@ -5,7 +5,7 @@ import re
 import subprocess
 
 QA = Path("qa/tree-batch-2681")
-BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--bin", "okilum"]
+BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 REGRESSION = "reader_batch::tests::issue2681_mounted_modified_clicks_select_without_opening_and_show_batch_actions"
 
 

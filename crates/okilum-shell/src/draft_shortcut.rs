@@ -124,12 +124,7 @@ const fn super_label() -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum Kind {
-    Portal,
-    Gnome,
-    Kde,
-}
+use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Deserialize, Serialize)]
@@ -203,11 +198,7 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
     #[cfg(target_os = "macos")]
     let loaded = okilum_draft_shortcut::load(&path);
     #[cfg(target_os = "linux")]
-    let loaded = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Preference>(&bytes).map_err(anyhow::Error::from),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
-        Err(error) => Err(error.into()),
-    };
+    let loaded = read_preference(&path);
     let (preference, error) = match loaded {
         Ok(preference) => (preference, None),
         Err(error) => (Preference::default(), Some(error.to_string())),
@@ -251,6 +242,44 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
     }
     #[cfg(target_os = "macos")]
     macos::start(preference, cx);
+}
+
+#[cfg(target_os = "linux")]
+fn read_preference(path: &Path) -> anyhow::Result<Preference> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn describe_binding(binding: &PersistentBinding) -> String {
+    binding.describe(kde::desktop_path().ok().as_deref())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_binding(binding: &PersistentBinding) -> anyhow::Result<Removal> {
+    binding.remove_with(&mut SystemDesktop)
+}
+
+#[cfg(target_os = "linux")]
+struct SystemDesktop;
+
+#[cfg(target_os = "linux")]
+impl Desktop for SystemDesktop {
+    fn remove_gnome(&mut self) -> anyhow::Result<bool> {
+        gnome::remove(&mut gnome::GSettings)
+    }
+
+    fn remove_kde(&mut self) -> anyhow::Result<Option<PathBuf>> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), kde::remove()).await?
+            })
+    }
 }
 
 fn open(session_directory: Option<PathBuf>, token: Option<String>, cx: &mut App) {

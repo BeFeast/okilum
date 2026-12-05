@@ -115,6 +115,17 @@ scratch» button tooltip in Recent, the Keyboard shortcuts list, and on the star
 screen alongside `Ctrl+N` / `⌘N`. The action is `okilum::NewUntitled` (Global
 context) and can be rebound here.
 
+**New scratch of type (#3474):** Option+Shift+Command+N (`⌥⇧⌘N`) on macOS,
+`Alt+Shift+N` on Linux and `Alt+T` on Windows (Alt+Shift switches the input
+language there, Ctrl+Shift+B/F are Microsoft Pinyin, Ctrl+Shift+N is New
+Window, and Ctrl+Alt is AltGr; `Alt+T` pairs with `Alt+N`) open a small type picker in a vault,
+single-file or draft window: recently chosen types first, typing filters by
+extension, name or language (`js`, `javascript`, `.py`, `yml`), Enter opens a
+new draft of that type. **Change scratch type** (`draft_type::ChangeDraftType`,
+no default key; «Change type…» in a draft's ⋯ menu) opens the same picker for
+the draft on screen and keeps its text. Both can be rebound here. Design:
+`docs/scratch-draft-types.md`.
+
 ## Recent lists and drafts (#3457)
 
 Okilum keeps each recent list distinctly named and groups scratch drafts under a

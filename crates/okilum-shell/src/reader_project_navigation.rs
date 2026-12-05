@@ -233,6 +233,15 @@ impl Host for Reader {
     fn set_link_notice(&mut self, notice: String) {
         self.link_notice = Some(notice.into());
     }
+
+    fn open_okilum_link(&mut self, link: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let link = link.to_owned();
+        cx.defer(move |cx| reader_open::open_deep_link(&link, cx));
+    }
+
+    fn window_handle(&self) -> gpui::AnyWindowHandle {
+        self.reader_window
+    }
 }
 
 impl Reader {
@@ -404,6 +413,16 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         t3_picker::enter_t3_project(self, id, window, cx);
+    }
+
+    /// An `okilum://control-plane` topic link (#3578): the topic in its Пульт.
+    pub(crate) fn open_control_plane_topic(
+        &mut self,
+        topic: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        t3_picker::open_t3_dashboard_topic(self, topic, window, cx);
     }
 
     pub(crate) fn enter_t3_project_thread(

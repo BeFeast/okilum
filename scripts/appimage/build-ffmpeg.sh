@@ -16,7 +16,7 @@ if [[ $(. /etc/os-release; echo "$ID:$VERSION_ID") != ubuntu:22.04 ]]; then
     docker build --tag "$image" - <<'DOCKERFILE'
 FROM ubuntu:22.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl xz-utils && rm -rf /var/lib/apt/lists/*
+    build-essential ca-certificates curl nasm xz-utils && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     mkdir -p "$appdir"
     source_mount=()
@@ -32,6 +32,9 @@ DOCKERFILE
     exit
 fi
 
+# FFmpeg's x86 assembly makes HEVC decode about 3x faster; without it 4K and
+# 1080p60 camera clips decode slower than real time (#3583).
+command -v nasm >/dev/null || { echo 'build-ffmpeg.sh: nasm is required' >&2; exit 1; }
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 if [[ -n ${2:-} ]]; then
@@ -49,13 +52,13 @@ cd "ffmpeg-$version"
 ./configure \
     --disable-gpl --disable-version3 --disable-nonfree \
     --disable-autodetect --disable-network --disable-doc --disable-debug \
-    --disable-shared --enable-static --enable-small --disable-x86asm \
+    --disable-shared --enable-static --enable-small --enable-x86asm \
     --disable-avdevice --disable-ffplay --disable-ffprobe --disable-everything \
     --enable-demuxer=mov,avi,matroska \
-    --enable-decoder=h264,mpeg4,aac,pcm_s16le \
-    --enable-parser=h264,mpeg4video,aac \
+    --enable-decoder=h264,hevc,mpeg4,vp8,vp9,aac,opus,vorbis,pcm_s16le \
+    --enable-parser=h264,hevc,mpeg4video,vp8,vp9,aac,opus,vorbis \
     --enable-protocol=file,pipe \
-    --enable-filter=fps,scale,setsar,pad,aresample \
+    --enable-filter=fps,scale,setsar,pad,aresample,transpose,hflip,vflip,rotate \
     --enable-encoder=rawvideo,pcm_f32le \
     --enable-muxer=rawvideo,pcm_f32le
 make -j "$jobs" ffmpeg
@@ -78,7 +81,7 @@ The original source archive accompanies this executable and is unmodified.
 Source: $url
 Source SHA-256: $digest
 
-To rebuild into a fresh AppDir on Ubuntu 22.04 with build-essential and xz-utils installed:
+To rebuild into a fresh AppDir on Ubuntu 22.04 with build-essential, nasm and xz-utils installed:
   bash build-ffmpeg.sh /path/to/AppDir $archive
 
 The executable is in usr/libexec/okilum/ffmpeg.

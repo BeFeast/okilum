@@ -120,7 +120,7 @@ pub(super) fn run_pages(
                 _ => unreachable!("tagged_next_to returns NextTo"),
             }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, ToolError>>()?;
 
     let total = outputs.len();
     let mut files = Vec::with_capacity(total);
@@ -146,7 +146,13 @@ fn publish(
     cancel: &AtomicBool,
 ) -> Result<super::WrittenPdf, ToolError> {
     check_cancel(cancel)?;
-    let published = output.write(source, name).map_err(ToolError::Output)?;
+    let published = okilum_pdf::write_output(
+        source,
+        &OutputTarget::NextTo(name.to_owned()),
+        None,
+        &output.bytes,
+        output.output_check().with_cancel(cancel),
+    )?;
     Ok(super::WrittenPdf {
         published,
         summary: "Saved PDF".into(),

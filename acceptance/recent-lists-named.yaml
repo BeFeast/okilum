@@ -68,8 +68,16 @@ steps:
     wait: 2
     region: [683, 45, 683, 700]
     text: Lantern scratch note
+  # #3588: the vault menu lives only in the sidebar header; the narrow
+  # window starts with the sidebar hidden, so the panel toggle shows it.
+  - id: show-sidebar
+    click: [26, 22]
+    hover: [400, 400]
+    wait: 0.8
+    region: [0, 44, 280, 48]
+    text: OrchardVa
   - id: vault-menu-links-to-file-history
-    click: [127, 22]
+    click: [60, 67]
     wait: 0.8
   - id: vault-menu-has-one-entry-point
     region: [0, 44, 680, 500]
