@@ -777,6 +777,7 @@ impl PathCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
