@@ -11,7 +11,7 @@ $payload = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist'
 $env:OKILUM_WINDOWS_ICON = Join-Path $payload 'okilum.ico'
 if (!(Test-Path $env:OKILUM_WINDOWS_ICON)) { throw 'Approved icon artifact is missing' }
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-# GPUI runtime shaders must resolve inside the installed payload, not D:\a\...
+# GPUI runtime shaders must resolve inside the installed payload.
 $wrapper = Join-Path $env:RUNNER_TEMP 'okilum-rustc-wrapper.exe'
 Checked { rustc --edition=2021 scripts/ci/windows-rustc.rs -o $wrapper }
 # Regression control: cmd.exe used to split quoted --check-cfg values.
@@ -20,12 +20,37 @@ $probe = Join-Path $env:RUNNER_TEMP 'okilum-wrapper-probe.rs'
 $probeExe = Join-Path $env:RUNNER_TEMP 'okilum-wrapper-probe.exe'
 Checked { & $wrapper (Get-Command rustc).Source $probe --crate-name wrapper_probe --check-cfg 'cfg(feature, values("a b", "c"))' -o $probeExe }
 if (!(Test-Path $probeExe)) { throw 'Wrapper argument-preservation positive control failed' }
+$cliTests = Join-Path $env:RUNNER_TEMP 'okilum-cli-tests.exe'
+Checked { rustc --edition=2021 --test crates/okilum-shell/src/windows_cli.rs -o $cliTests }
+Checked { & $cliTests }
 $env:RUSTC_WRAPPER = $wrapper
 Checked { rustc -Vv }
 Checked { bash scripts/vendor-setup.sh }
 Checked { bash scripts/vendor-setup.sh --verify }
-Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-shell --no-default-features }
+Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-shell --bin okilum --bin okilum-cli --no-default-features }
 Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum.exe $payload
+Checked { python scripts/ci/check-windows-shader-path.py (Join-Path $payload 'okilum.exe') }
+$cliDir = Join-Path $payload 'cli'
+New-Item -ItemType Directory -Force $cliDir | Out-Null
+$cli = Join-Path $cliDir 'okilum.exe'
+Copy-Item target/x86_64-pc-windows-msvc/windows-diagnostic/okilum-cli.exe $cli
+Checked { python scripts/windows/pe.py console $cli }
+$help = & $cli --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $help -notmatch 'USAGE:' -or $help -notmatch '--build-info') {
+    throw "Okilum console launcher lost --help output: $help"
+}
+$info = & $cli --build-info | Out-String
+if ($LASTEXITCODE -ne 0 -or $info -notmatch "(?m)^source: $env:OKILUM_SOURCE_COMMIT\s*$") {
+    throw "Okilum console launcher lost --build-info output: $info"
+}
+$signIn = & $cli t3-sign-in --help | Out-String
+if ($LASTEXITCODE -ne 0 -or $signIn -notmatch 'Usage: okilum t3-sign-in') {
+    throw "Okilum console launcher lost t3-sign-in help: $signIn"
+}
+$servicePath = & $cli service-path 2>&1 | Out-String
+if ($LASTEXITCODE -ne 64 -or $servicePath -notmatch 'Usage: okilum service-path') {
+    throw "Okilum console launcher lost service-path stderr or exit status: $servicePath"
+}
 # The sync supervisor (#1013) ships in the package, exactly as the cross-build packs it;
 # without this the PR lane would pass while never building it. Same profile and flags.
 Checked { cargo build --locked --target x86_64-pc-windows-msvc --profile windows-diagnostic -p okilum-sync-supervisor }
@@ -61,5 +86,8 @@ try {
     }
     if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/pdfium.dll' })) {
         throw 'pdfium.dll is not in the package'
+    }
+    if (!($zip.Entries | Where-Object { $_.FullName -eq 'lib/app/cli/okilum.exe' })) {
+        throw 'The console launcher is not in the package'
     }
 } finally { $zip.Dispose() }

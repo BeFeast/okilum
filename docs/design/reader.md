@@ -799,6 +799,16 @@ Folders-only snapshots are ignored.
 The earlier variant A «Sections» (#369, #434) — Recent, Pinned and Inbox as
 collapsible sidebar sections above Folders — is superseded.
 
+### Remove from Inbox (#3605)
+
+Opening a pending note from Inbox shows **Remove from Inbox** above the note.
+Use it after reviewing the destination links in a moved note. Inbox leaves
+prose and links available for review and waits for this explicit action.
+Removal is saved in per-vault app state on this computer. The Markdown file
+and its location stay intact. **Undo** in the confirmation restores the row
+if the note still qualifies for Inbox. A changed or replaced file is eligible
+again under the usual age, folder and incoming-link rules.
+
 ### Open / Drafts (#3461)
 
 A collapsible section above the sidebar content shows the session's scratch

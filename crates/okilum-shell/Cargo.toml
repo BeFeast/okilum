@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+default-run = "okilum"
 
 # The application crate root (#3517, epic #3241): owns the shell unit tests
 # (`--lib`) and exposes only feature-gated fixture entry points to `tests/`.
@@ -15,6 +16,11 @@ doctest = false
 [[bin]]
 name = "okilum"
 path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "okilum-cli"
+path = "src/windows_cli.rs"
 test = false
 
 # Separate Reader outline integration harness (#3517, epic #3241).

@@ -110,6 +110,43 @@ jobs:
           path: target/windows-release/*
           retention-days: 3
           if-no-files-found: error
+  windows-reader-smoke:
+    needs: windows-release
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      # A fresh runner has no source checkout to satisfy an embedded shader path.
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows
+          path: ${{ runner.temp }}/unsigned-windows
+      - name: Draw the first Reader frame from the unpacked PR package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Get-ChildItem "$env:RUNNER_TEMP/unsigned-windows" -Filter '*-full.nupkg'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($package.FullName, $unpacked)
+          $vault = Join-Path $env:RUNNER_TEMP 'shader-smoke-vault'
+          New-Item -ItemType Directory $vault | Out-Null
+          '# Packaged Reader' | Set-Content "$vault/Welcome.md"
+          $env:OKILUM_STATE_DIR = Join-Path $env:RUNNER_TEMP 'shader-smoke-state'
+          $log = Join-Path $env:OKILUM_STATE_DIR 'reader-diagnostic.log'
+          $app = Start-Process "$unpacked/lib/app/okilum.exe" -ArgumentList ('--vault "{0}" --no-history' -f $vault) -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (!$app.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+              if ((Test-Path $log) -and (Select-String -Path $log -SimpleMatch '"reason":"first_frame"' -Quiet)) {
+                Write-Host 'Packaged Reader drew its first frame without a checkout'
+                exit 0
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (Test-Path $log) { Get-Content $log -Tail 30 }
+            throw 'Packaged Reader failed to draw a frame'
+          } finally {
+            if (!$app.HasExited) { Stop-Process -InputObject $app -Force }
+          }
   windows-beta:
     if: github.event_name == 'workflow_dispatch' && inputs.mode != 'seed'
     runs-on: ubuntu-24.04

@@ -66,13 +66,12 @@ impl Reader {
             .map(|status| reader_status_line::render(status, "file-status", None, cx))
     }
 
-    /// Header, sync-conflict banner, encoding notice, archive notice and missed reminders banner.
     #[inline(never)]
     fn note_surface_header(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Option<AnyElement>; 5] {
+    ) -> [Option<AnyElement>; 6] {
         let header = div()
             .debug_selector(|| "document-header-viewport".into())
             .flex_none()
@@ -94,6 +93,7 @@ impl Reader {
         let missed_reminders = None;
         [
             Some(header),
+            self.render_inbox_action(cx),
             banner,
             notice,
             archive_notice,
@@ -1433,7 +1433,7 @@ fn pinned_surface(pins: AnyElement, surface: AnyElement) -> AnyElement {
 }
 
 #[inline(never)]
-fn note_surface(header: [Option<AnyElement>; 5], main: AnyElement) -> AnyElement {
+fn note_surface(header: [Option<AnyElement>; 6], main: AnyElement) -> AnyElement {
     v_flex()
         .size_full()
         .min_h_0()
