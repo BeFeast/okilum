@@ -214,7 +214,7 @@ enum PlaybackState {
 enum AudioState {
     Available,
     NoAudioTrack,
-    /// Linux only: AVPlayer on macOS routes audio itself.
+    /// The Linux or Windows backend could not start audio playback.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     OutputUnavailable,
 }

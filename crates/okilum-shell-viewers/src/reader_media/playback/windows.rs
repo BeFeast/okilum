@@ -57,7 +57,6 @@ impl Drop for MediaFoundation {
 
 struct VideoReader {
     reader: IMFSourceReader,
-    display_size: (u32, u32),
     rotation: u32,
     codec: Option<String>,
     audio: bool,
@@ -82,6 +81,72 @@ fn dimensions(media: &IMFMediaType) -> anyhow::Result<(u32, u32)> {
         "Video frame exceeds the decoding limit."
     );
     Ok((width, height))
+}
+
+struct PictureRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn display_aperture(media: &IMFMediaType, width: u32, height: u32) -> Option<PictureRect> {
+    [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE]
+        .iter()
+        .find_map(|key| {
+            let mut bytes = [0; size_of::<MFVideoArea>()];
+            let mut length = 0;
+            unsafe { media.GetBlob(key, &mut bytes, Some(&mut length)) }.ok()?;
+            if length as usize != bytes.len() {
+                return None;
+            }
+            // SAFETY: MFVideoArea is a C struct of integers, all bit patterns
+            // are valid, and the blob has the exact size of the struct.
+            let area = unsafe { bytes.as_ptr().cast::<MFVideoArea>().read_unaligned() };
+            // Sample from the first whole pixel inside a fractional offset.
+            let offset = |offset: MFOffset| {
+                u32::try_from(i32::from(offset.value) + i32::from(offset.fract != 0)).ok()
+            };
+            let picture = PictureRect {
+                x: offset(area.OffsetX)?,
+                y: offset(area.OffsetY)?,
+                width: u32::try_from(area.Area.cx).ok()?,
+                height: u32::try_from(area.Area.cy).ok()?,
+            };
+            (picture.width > 0
+                && picture.height > 0
+                && picture.x.checked_add(picture.width)? <= width
+                && picture.y.checked_add(picture.height)? <= height)
+                .then_some(picture)
+        })
+}
+
+fn copy_picture(
+    bytes: &[u8],
+    storage_height: u32,
+    stride: i32,
+    picture: &PictureRect,
+    limit: u32,
+) -> image::RgbaImage {
+    let row_bytes = stride.unsigned_abs() as usize;
+    let scale = (f64::from(limit) / f64::from(picture.width.max(picture.height))).min(1.);
+    let out_w = (f64::from(picture.width) * scale).round().max(1.) as u32;
+    let out_h = (f64::from(picture.height) * scale).round().max(1.) as u32;
+    let mut image = image::RgbaImage::new(out_w, out_h);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let source_y =
+            picture.y + (u64::from(y) * u64::from(picture.height) / u64::from(out_h)) as u32;
+        let row = if stride < 0 {
+            storage_height - 1 - source_y
+        } else {
+            source_y
+        };
+        let source_x =
+            picture.x + (u64::from(x) * u64::from(picture.width) / u64::from(out_w)) as u32;
+        let offset = row as usize * row_bytes + source_x as usize * 4;
+        pixel.0 = [bytes[offset], bytes[offset + 1], bytes[offset + 2], 255];
+    }
+    image
 }
 
 fn ticks_time(ticks: i64) -> Duration {
@@ -112,13 +177,8 @@ impl VideoReader {
             let reader = MFCreateSourceReaderFromByteStream(&stream, &attributes)?;
             let native = reader.GetNativeMediaType(VIDEO, 0)?;
             let audio = reader.GetNativeMediaType(AUDIO, 0).is_ok();
-            let (width, height) = dimensions(&native)?;
+            dimensions(&native)?;
             let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360;
-            let display_size = if rotation == 90 || rotation == 270 {
-                (height, width)
-            } else {
-                (width, height)
-            };
             let codec = native.GetGUID(&MF_MT_SUBTYPE).ok().and_then(|subtype| {
                 if subtype == MFVideoFormat_H264 || subtype == MFVideoFormat_H264_ES {
                     Some("H.264".into())
@@ -140,7 +200,6 @@ impl VideoReader {
             reader.SetCurrentMediaType(VIDEO, None, &format)?;
             Ok(Self {
                 reader,
-                display_size,
                 rotation,
                 codec,
                 audio,
@@ -197,9 +256,28 @@ impl VideoReader {
         anyhow::bail!("Windows could not find a video frame at this time.");
     }
 
-    fn image(&self, sample: &IMFSample, limit: u32) -> anyhow::Result<image::RgbaImage> {
+    fn image(
+        &self,
+        sample: &IMFSample,
+        limit: u32,
+    ) -> anyhow::Result<(image::RgbaImage, (u32, u32))> {
         let media = unsafe { self.reader.GetCurrentMediaType(VIDEO)? };
         let (width, height) = dimensions(&media)?;
+        let picture = display_aperture(&media, width, height).unwrap_or_else(|| {
+            // The RGB32 type can omit the decoder's aperture while retaining
+            // its padded frame size. Use the source size when it fits.
+            let (width, height) = unsafe { self.reader.GetNativeMediaType(VIDEO, 0) }
+                .ok()
+                .and_then(|native| dimensions(&native).ok())
+                .filter(|&(native_w, native_h)| native_w <= width && native_h <= height)
+                .unwrap_or((width, height));
+            PictureRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        });
         let stride = unsafe {
             media
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
@@ -214,10 +292,6 @@ impl VideoReader {
             row_bytes >= width as usize * 4 && required <= MAX_DECODE_PIXELS as usize * 4,
             "Windows returned an unexpected video frame stride."
         );
-        let scale = (f64::from(limit) / f64::from(width.max(height))).min(1.);
-        let out_w = (f64::from(width) * scale).round().max(1.) as u32;
-        let out_h = (f64::from(height) * scale).round().max(1.) as u32;
-
         // SAFETY: the sample is kept alive while locked, and the contiguous
         // buffer length and row stride are checked before reading pixels.
         let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
@@ -230,24 +304,18 @@ impl VideoReader {
                 "Windows returned a truncated video frame."
             );
             let bytes = unsafe { std::slice::from_raw_parts(data, required) };
-            let mut image = image::RgbaImage::new(out_w, out_h);
-            for (x, y, pixel) in image.enumerate_pixels_mut() {
-                let source_y = (u64::from(y) * u64::from(height) / u64::from(out_h)) as usize;
-                let row = if stride < 0 {
-                    height as usize - 1 - source_y
-                } else {
-                    source_y
-                };
-                let source_x = (u64::from(x) * u64::from(width) / u64::from(out_w)) as usize;
-                let offset = row * row_bytes + source_x * 4;
-                pixel.0 = [bytes[offset], bytes[offset + 1], bytes[offset + 2], 255];
-            }
-            Ok(match self.rotation {
+            let image = copy_picture(bytes, height, stride, &picture, limit);
+            let display_size = match self.rotation {
+                90 | 270 => (picture.height, picture.width),
+                _ => (picture.width, picture.height),
+            };
+            let image = match self.rotation {
                 90 => image::imageops::rotate90(&image),
                 180 => image::imageops::rotate180(&image),
                 270 => image::imageops::rotate270(&image),
                 _ => image,
-            })
+            };
+            Ok((image, display_size))
         })();
         unsafe { buffer.Unlock()? };
         image
@@ -270,11 +338,8 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
     let (_, frame) = reader
         .next(at, None)?
         .ok_or_else(|| anyhow::anyhow!("Windows could not decode a picture from this video."))?;
-    Ok(Poster::new(
-        reader.image(&frame, limit)?,
-        Some(reader.display_size),
-        reader.codec.clone(),
-    ))
+    let (image, display_size) = reader.image(&frame, limit)?;
+    Ok(Poster::new(image, Some(display_size), reader.codec))
 }
 
 struct AudioOutput {
@@ -332,7 +397,7 @@ pub(super) fn run_session(
     let mut audio_was_active = false;
     let mut next = reader.next(position, Some(stopped))?;
     if let Some((_, frame)) = next.take() {
-        let first = reader.image(&frame, POSTER_LIMIT)?;
+        let (first, _) = reader.image(&frame, POSTER_LIMIT)?;
         if ui
             .send_blocking(UiEvent::Started {
                 audio_state,
@@ -373,7 +438,7 @@ pub(super) fn run_session(
             if let Some((timestamp, _)) = &next {
                 if *timestamp <= position {
                     let (_, frame) = next.take().unwrap();
-                    let frame = reader.image(&frame, POSTER_LIMIT)?;
+                    let (frame, _) = reader.image(&frame, POSTER_LIMIT)?;
                     if !send_frame_to_ui(ui, frame.width(), frame.height(), frame.into_raw()) {
                         break;
                     }
@@ -383,7 +448,8 @@ pub(super) fn run_session(
             }
         }
         last_tick = now;
-        match commands.recv_timeout(Duration::from_millis(8)) {
+        let poll_interval = Duration::from_millis(if playing { 8 } else { 100 });
+        match commands.recv_timeout(poll_interval) {
             Ok(PlayerCommand::Pause) => {
                 playing = false;
                 if let Some(audio) = &audio {
@@ -415,6 +481,30 @@ pub(super) fn run_session(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn windows_video_crop_keeps_the_padded_stride_and_row_order() {
+        let _mf = MediaFoundation::start().unwrap();
+        let media = unsafe { MFCreateMediaType() }.unwrap();
+        // MFVideoArea with integral offsets (1, 1) and a 2×2 picture.
+        let aperture = [0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 0, 0];
+        unsafe { media.SetBlob(&MF_MT_GEOMETRIC_APERTURE, &aperture) }.unwrap();
+        let picture = display_aperture(&media, 4, 4).unwrap();
+
+        // Four storage rows, with five pixels' worth of bytes per row.
+        // In bottom-up order the green picture row comes before the red one.
+        let mut bytes = [0; 80];
+        for pixel in bytes[24..32].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 255, 0, 0]);
+        }
+        for pixel in bytes[44..52].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 255, 0]);
+        }
+        let image = copy_picture(&bytes, 4, -20, &picture, 960);
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(image.get_pixel(1, 1).0, [0, 255, 0, 255]);
+    }
 
     #[test]
     fn windows_media_foundation_decodes_poster_and_seeks() {
