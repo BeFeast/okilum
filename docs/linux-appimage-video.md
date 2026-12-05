@@ -39,5 +39,5 @@ application launches with a private PATH and the scenario records the bundled
 decoder's path and SHA-256 while each of the three clips plays.
 
 `scripts/verify video-mp4-large` plays a 150 MB 1080p H.264 MP4, an HEVC MP4
-and a 4K HEVC clip with grain that must reach its second half on time, then
+and a 1080p60 HEVC clip with grain that must reach its second half on time, then
 checks the reason shown for an AV1 MP4 the bundle cannot decode.

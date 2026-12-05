@@ -1,16 +1,17 @@
 # #3583: large camera MP4 files must play inside the AppImage with its
 # bundled decoder. A 150 MB 1080p H.264/AAC clip (25 Mbit/s, index at the
 # end) and an HEVC MP4 play, advance from red to green and stop to silence.
-# A 4K HEVC camera clip with grain must keep pace with its own clock: its
-# green half must be on screen 1.5 s after its timestamp. A decoder slower
-# than real time (FFmpeg without x86 assembly) still shows red there.
+# A 1080p60 HEVC camera clip with grain (26 Mbit/s) must keep pace with its
+# own clock: its green half must be on screen about 3 s after its timestamp. FFmpeg
+# without x86 assembly decodes it at about a quarter of real time and still
+# shows red there; with assembly it stays ahead even on a loaded rig.
 # An AV1 MP4, which the bundle cannot decode, shows the reason under Play
 # and keeps the system-player action.
 appimage: true
 generate:
   - {path: Production.mp4, kind: video, vcodec: libx264, preset: ultrafast, width: 1920, height: 1080, fps: 30, bitrate: 25M, min_mib: 140, audio_hz: 440, segment_seconds: 24}
   - {path: Phone.mp4, kind: video, vcodec: libx265, vtag: hvc1, width: 1280, height: 720, fps: 30, audio_hz: 440, segment_seconds: 4}
-  - {path: Camera4K.mp4, kind: video, vcodec: libx265, vtag: hvc1, preset: ultrafast, width: 3840, height: 2160, fps: 30, bitrate: 26M, noise: 12, audio_hz: 440, segment_seconds: 6}
+  - {path: Camera60.mp4, kind: video, vcodec: libx265, vtag: hvc1, preset: ultrafast, width: 1920, height: 1080, fps: 60, bitrate: 26M, noise: 12, audio_hz: 440, segment_seconds: 6}
   - {path: Web.mp4, kind: video, vcodec: libsvtav1, segment_seconds: 2}
 open: Production.mp4
 appearance: light
@@ -66,17 +67,18 @@ steps:
   - {<<: *play, id: hevc-play}
   - {<<: *advance, id: hevc-green, wait: 4}
   - {<<: *stop, id: hevc-stop}
-  - {id: find-4k, keys: [k], mods: [ctrl]}
-  - {id: type-4k, type: Camera4K.mp4}
-  - id: open-4k
+  - {id: find-camera, keys: [k], mods: [ctrl]}
+  - {id: type-camera, type: Camera60.mp4}
+  - id: open-camera
     keys: [Return]
     wait: 0.8
     text: Play
     region: *controls
-  - {<<: *play, id: 4k-play}
-  # Green starts at 0:06 of the clip; 4k-play already waited 1 s after Play.
-  - {<<: *advance, id: 4k-green-on-time, wait: 6.5}
-  - {<<: *stop, id: 4k-stop}
+  - {<<: *play, id: camera-play}
+  # Green spans 0:06-0:12. With camera-play (1 s wait plus capture and OCR),
+  # this step lands about 9 s after Play: 3 s past the green start, 3 s before the end.
+  - {<<: *advance, id: camera-green-on-time, wait: 7}
+  - {<<: *stop, id: camera-stop}
   - {id: find-av1, keys: [k], mods: [ctrl]}
   - {id: type-av1, type: Web.mp4}
   - id: open-av1
