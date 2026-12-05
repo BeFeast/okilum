@@ -3,7 +3,9 @@
 # hyprland.lua and one marked include line, so the key also starts a closed
 # Okilum; the binding runs `okilum --new-draft`, exercised in the last step.
 # The rig has no Hyprland IPC socket, so this checks the files only; the
-# reload and the real key press are checked on a Hyprland desktop.
+# reload and the real key press are checked on a Hyprland desktop. Without
+# IPC nobody reloaded Hyprland, so Okilum records the reload as pending in
+# its own state folder, and the next launch with IPC reloads (review 105648).
 appearance: light
 note: |
   Orchard Ledger
@@ -26,6 +28,8 @@ steps:
   - id: startup-writes-hyprland-binding
     wait: 2
     text: Golden pears are ready for harvest
+    state_files:
+      draft-shortcut-hyprland-reload-pending: 1
     config_text:
       hypr/okilum-new-draft.lua: |
         -- X-Okilum-Managed-Draft-Shortcut sha256={rest_sha256}

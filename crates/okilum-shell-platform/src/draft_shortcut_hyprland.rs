@@ -98,6 +98,31 @@
 //! it still fails, refresh reports it and keeps the rewritten `B`, the only
 //! binding that can start Okilum once Hyprland loads its config again.
 //!
+//! # Reload pending
+//!
+//! Hyprland reloads on its own when the main config changes, but it does not
+//! watch a file loaded with `pcall(dofile, ...)`, and a Lua bind looks the
+//! same in the IPC whatever command it runs. So a rewritten `B` that nobody
+//! reloaded is invisible: the bytes on disk are current, the bind is there,
+//! `j/configerrors` is empty, and the shortcut still starts the old path.
+//!
+//! Okilum therefore records "reload pending" in its own state folder (never
+//! in the user's config) before it changes a file, and clears the record only
+//! after it reloaded Hyprland and checked the result:
+//!
+//! | pending | IPC | enable / key change               | refresh (`M2 B1`)                    |
+//! |---------|-----|-----------------------------------|--------------------------------------|
+//! | any     | no  | change files; set if one changed  | rewrite if needed, set if rewritten; |
+//! |         |     |                                   | set → report "will apply after       |
+//! |         |     |                                   | Hyprland reloads", not success       |
+//! | no      | yes | change files, reload, check; clear| check, reload only if the check fails|
+//! | yes     | yes | change files, reload, check; clear| always reload, then check; clear     |
+//!
+//! A failed reload or check keeps the record, so the next launch with IPC
+//! reloads again. An interruption between rewriting `B` and the reload leaves
+//! the record set as well. An enable that fails and is fully undone restores
+//! the record to what it was. Turning the shortcut off clears it.
+//!
 //! # Applying a change
 //!
 //! Every decision is made on the bytes read first. Each file change is then
@@ -939,6 +964,57 @@ fn reload(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Okilum's record that the binding on disk may not be what Hyprland runs
+/// (module doc, "Reload pending"). A file in Okilum's state folder.
+#[derive(Clone, Copy)]
+struct Pending<'a>(&'a Path);
+
+impl Pending<'_> {
+    /// An unreadable record counts as set: a reload too many costs nothing.
+    fn is_set(self) -> bool {
+        fs::symlink_metadata(self.0).map_or_else(
+            |error| error.kind() != std::io::ErrorKind::NotFound,
+            |_| true,
+        )
+    }
+
+    fn set(self) -> anyhow::Result<()> {
+        let write = || -> std::io::Result<()> {
+            fs::create_dir_all(parent(self.0).map_err(std::io::Error::other)?)?;
+            fs::write(
+                self.0,
+                "Okilum changed its Hyprland New draft binding and has not seen Hyprland reload it.\n",
+            )
+        };
+        write().with_context(|| format!("Could not write {}", self.0.display()))
+    }
+
+    fn clear(self) -> anyhow::Result<()> {
+        match fs::remove_file(self.0) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("Could not remove {}", self.0.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Back to `was` after a change that was undone completely.
+    fn restore(self, was: bool) {
+        if !was {
+            let _ = self.clear();
+        }
+    }
+}
+
+/// Refresh without Hyprland's IPC while a reload is pending.
+fn reload_pending() -> anyhow::Error {
+    anyhow!(
+        "The New draft shortcut will apply after Hyprland reloads its config: Okilum updated \
+         it but could not reach Hyprland to reload it. Run `hyprctl reload`, or start Okilum \
+         from the Hyprland session"
+    )
+}
+
 /// Whether the running compositor still has Okilum's binding.
 fn ours_live(socket: &Path) -> anyhow::Result<bool> {
     Ok(binds(socket)?
@@ -1000,16 +1076,31 @@ fn ensure_running(
     Ok(())
 }
 
-/// Binds `shortcut` to `command` (`None` removes the binding).
+/// Binds `shortcut` to `command` (`None` removes the binding). `pending` is
+/// the reload-pending record in Okilum's state folder.
 pub fn set(
     shortcut: Option<Shortcut>,
     command: impl FnOnce() -> anyhow::Result<String>,
+    pending: &Path,
 ) -> anyhow::Result<()> {
     let directory = config_directory()?;
     let socket = socket();
     match shortcut {
-        Some(key) => enable(&directory, key, &command()?, socket.as_deref()),
-        None => disable(&directory, socket.as_deref()).map(drop),
+        Some(key) => enable(
+            &directory,
+            key,
+            &command()?,
+            socket.as_deref(),
+            Pending(pending),
+        ),
+        None => {
+            disable(&directory, socket.as_deref())?;
+            // No binding left, so nothing waits for a reload. Best effort:
+            // the files are already gone, and a stale record costs one
+            // reload after the next enable.
+            let _ = Pending(pending).clear();
+            Ok(())
+        }
     }
 }
 
@@ -1019,6 +1110,7 @@ fn enable(
     key: Shortcut,
     command: &str,
     socket: Option<&Path>,
+    pending: Pending,
 ) -> anyhow::Result<()> {
     let Some(layout) = layout(directory)? else {
         bail!("No Hyprland config found in {}", directory.display());
@@ -1075,7 +1167,11 @@ fn enable(
     if let Some(socket) = socket {
         ensure_free(socket, key, ours)?;
     }
-    transact(&steps, socket, |socket, _| {
+    let was_pending = pending.is_set();
+    if !steps.is_empty() {
+        pending.set()?;
+    }
+    let result = transact(&steps, socket, |socket, _| {
         reload(socket)?;
         let binds = binds(socket)?;
         let matching = bound(&binds, key);
@@ -1084,8 +1180,19 @@ fn enable(
             "Hyprland did not load the shortcut; check `hyprctl configerrors`"
         );
         Ok(())
-    })
-    .map(drop)
+    });
+    match &result {
+        // Reloaded and checked. Best effort: the files are changed, and a
+        // stale record costs one reload at the next launch.
+        Ok(_) if socket.is_some() => {
+            let _ = pending.clear();
+        }
+        // Without IPC a changed file stays pending for the next refresh.
+        Ok(_) => {}
+        Err(error) if !rollback_incomplete(error) => pending.restore(was_pending),
+        Err(_) => {}
+    }
+    result.map(drop)
 }
 
 /// The steps that remove Okilum's blocks and binding files, for both syntaxes,
@@ -1165,8 +1272,17 @@ fn disable(directory: &Path, socket: Option<&Path>) -> anyhow::Result<Vec<PathBu
 }
 
 /// Keep an enabled binding pointing at `command` (startup, moved app).
-pub fn refresh(command: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<()> {
-    refresh_in(&config_directory()?, command, socket().as_deref())
+/// `pending` is the reload-pending record in Okilum's state folder.
+pub fn refresh(
+    command: impl FnOnce() -> anyhow::Result<String>,
+    pending: &Path,
+) -> anyhow::Result<()> {
+    refresh_in(
+        &config_directory()?,
+        command,
+        socket().as_deref(),
+        Pending(pending),
+    )
 }
 
 /// Refresh, per the table in the module doc: an incomplete installation or a
@@ -1175,6 +1291,7 @@ fn refresh_in(
     directory: &Path,
     command: impl FnOnce() -> anyhow::Result<String>,
     socket: Option<&Path>,
+    pending: Pending,
 ) -> anyhow::Result<()> {
     let Some(layout) = layout(directory)? else {
         return Ok(());
@@ -1209,16 +1326,31 @@ fn refresh_in(
                  Move Okilum to a folder without # or $ in its path"
             );
             if changed {
-                swap(&layout.binding, &bytes, &contents)?;
-            }
-            // Checked at every launch, so a reload that failed earlier is retried.
-            if let Some(socket) = socket {
-                if changed || ensure_running(socket, layout.syntax, key, &command).is_err() {
-                    reload(socket)?;
-                    ensure_running(socket, layout.syntax, key, &command)?;
+                // Recorded first, so an interruption before the reload
+                // still leaves it.
+                let was_pending = pending.is_set();
+                pending.set()?;
+                if let Err(error) = swap(&layout.binding, &bytes, &contents) {
+                    pending.restore(was_pending);
+                    return Err(error);
                 }
             }
-            Ok(())
+            let Some(socket) = socket else {
+                // Hyprland does not watch `B`: the rewrite waits for a reload.
+                return if pending.is_set() {
+                    Err(reload_pending())
+                } else {
+                    Ok(())
+                };
+            };
+            // A pending rewrite is always reloaded: for Lua the IPC cannot
+            // tell the old bind from the new one. Otherwise the check runs at
+            // every launch, so a stale conf bind is caught too.
+            if pending.is_set() || ensure_running(socket, layout.syntax, key, &command).is_err() {
+                reload(socket)?;
+                ensure_running(socket, layout.syntax, key, &command)?;
+            }
+            pending.clear()
         }
     }
 }

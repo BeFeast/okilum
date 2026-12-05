@@ -101,17 +101,26 @@ impl Backend {
         }
     }
 
-    pub(super) async fn bind(self, key: Shortcut) -> anyhow::Result<Option<Arc<Portal>>> {
+    /// `state` is `draft-shortcut.json`; Hyprland keeps a record beside it.
+    pub(super) async fn bind(
+        self,
+        key: Shortcut,
+        state: &Path,
+    ) -> anyhow::Result<Option<Arc<Portal>>> {
         match self {
             Self::Portal(portal) => Portal::bind(portal, key).await.map(Arc::new).map(Some),
             Self::Gnome => gnome::set(Some(key)).map(|()| None),
             Self::Kde => kde::set(Some(key)).await.map(|()| None),
-            Self::Hyprland => hyprland::set(Some(key)).map(|()| None),
+            Self::Hyprland => hyprland::set(Some(key), state).map(|()| None),
         }
     }
 }
 
-pub(super) async fn disable(kind: Option<Kind>, portal: Option<&Portal>) -> anyhow::Result<()> {
+pub(super) async fn disable(
+    kind: Option<Kind>,
+    portal: Option<&Portal>,
+    state: &Path,
+) -> anyhow::Result<()> {
     match kind {
         Some(Kind::Portal) => {
             if let Some(portal) = portal {
@@ -121,7 +130,7 @@ pub(super) async fn disable(kind: Option<Kind>, portal: Option<&Portal>) -> anyh
         }
         Some(Kind::Gnome) => gnome::set(None),
         Some(Kind::Kde) => kde::set(None).await,
-        Some(Kind::Hyprland) => hyprland::set(None),
+        Some(Kind::Hyprland) => hyprland::set(None, state),
         None => Ok(()),
     }
 }

@@ -214,12 +214,14 @@ enum Op {
     Uninstall,
 }
 
-fn run(op: Op, dir: &Path) -> anyhow::Result<()> {
+/// The reload-pending record lives in Okilum's state folder, not beside the
+/// Hyprland config, so the table's snapshots never see it.
+fn run(op: Op, dir: &Path, pending: Pending) -> anyhow::Result<()> {
     match op {
-        Op::Enable => enable(dir, key_n(), CMD, None),
-        Op::ChangeKey => enable(dir, key_m(), CMD, None),
-        Op::Refresh => refresh_in(dir, || Ok(NEW_CMD.to_owned()), None),
-        Op::RefreshHash => refresh_in(dir, || Ok(HASH_CMD.to_owned()), None),
+        Op::Enable => enable(dir, key_n(), CMD, None, pending),
+        Op::ChangeKey => enable(dir, key_m(), CMD, None, pending),
+        Op::Refresh => refresh_in(dir, || Ok(NEW_CMD.to_owned()), None, pending),
+        Op::RefreshHash => refresh_in(dir, || Ok(HASH_CMD.to_owned()), None, pending),
         Op::Disable => disable(dir, None).map(drop),
         Op::Uninstall => {
             let mut listed = owned(dir)?;
@@ -238,24 +240,73 @@ struct Row {
     before: State,
     /// `None`: refused, every byte stays.
     after: Option<State>,
+    /// The reload-pending record (module doc, "Reload pending") before and
+    /// after. The table runs without Hyprland's IPC.
+    flag: [bool; 2],
+    /// The files end as `after`, but the result reports the pending reload
+    /// instead of success.
+    reports_pending: bool,
+}
+
+impl Row {
+    /// Without IPC, enable and refresh record a reload as pending when they
+    /// change a file, and refresh then reports it. Nothing else touches the
+    /// record here; refused operations change nothing.
+    fn new(tag: String, op: Op, before: State, after: Option<State>, flagged: bool) -> Self {
+        let changes = matches!(
+            op,
+            Op::Enable | Op::ChangeKey | Op::Refresh | Op::RefreshHash
+        );
+        let pending = flagged || (changes && after.is_some_and(|after| after != before));
+        let refresh = matches!(op, Op::Refresh | Op::RefreshHash);
+        // Without a main config refresh has nothing to keep current.
+        let installed = |(m, _): (M, B)| m != M::M0;
+        let read = if installed(before.0) {
+            before.0
+        } else {
+            before.1
+        };
+        Self {
+            tag,
+            op,
+            before,
+            after,
+            flag: [flagged, pending],
+            reports_pending: refresh && after.is_some() && pending && installed(read),
+        }
+    }
 }
 
 /// One row per syntax, the other syntax absent.
 fn one(rows: &mut Vec<Row>, tag: &str, ops: &[Op], before: (M, B), after: Option<(M, B)>) {
+    one_flagged(rows, tag, ops, before, after, false);
+}
+
+/// [`one`] with the reload-pending record set (`flagged`) before the run.
+fn one_flagged(
+    rows: &mut Vec<Row>,
+    tag: &str,
+    ops: &[Op],
+    before: (M, B),
+    after: Option<(M, B)>,
+    flagged: bool,
+) {
     let none = (M::M0, B::B0);
     for &op in ops {
-        rows.push(Row {
-            tag: format!("{tag} [lua]"),
+        rows.push(Row::new(
+            format!("{tag} [lua]"),
             op,
-            before: (before, none),
-            after: after.map(|after| (after, none)),
-        });
-        rows.push(Row {
-            tag: format!("{tag} [conf]"),
+            (before, none),
+            after.map(|after| (after, none)),
+            flagged,
+        ));
+        rows.push(Row::new(
+            format!("{tag} [conf]"),
             op,
-            before: (none, before),
-            after: after.map(|after| (none, after)),
-        });
+            (none, before),
+            after.map(|after| (none, after)),
+            flagged,
+        ));
     }
 }
 
@@ -426,19 +477,65 @@ fn table() -> Vec<Row> {
         );
     }
     // Review 105597 finding 2: Hyprlang would run the command cut at `#`.
-    rows.push(Row {
-        tag: "refresh M2 B1: conf cannot run the new command".to_owned(),
-        op: RefreshHash,
-        before: ((M0, B0), (M2, B1)),
-        after: None,
-    });
-    rows.push(Row {
-        tag: "refresh M2 B1: lua runs the new command".to_owned(),
-        op: RefreshHash,
-        before: ((M2, B1), (M0, B0)),
-        after: Some(((M2, B1HashCmd), (M0, B0))),
-    });
+    rows.push(Row::new(
+        "refresh M2 B1: conf cannot run the new command".to_owned(),
+        RefreshHash,
+        ((M0, B0), (M2, B1)),
+        None,
+        false,
+    ));
+    rows.push(Row::new(
+        "refresh M2 B1: lua runs the new command".to_owned(),
+        RefreshHash,
+        ((M2, B1), (M0, B0)),
+        Some(((M2, B1HashCmd), (M0, B0))),
+        false,
+    ));
     let r = &mut rows;
+
+    // Review 105648: a rewrite nobody reloaded (no IPC at that launch) stays
+    // pending. Without IPC refresh reports it, also once the file is current;
+    // the fake-IPC test covers the launch that finally reloads.
+    one_flagged(
+        r,
+        "refresh M2 B1, reload pending, still no IPC: reports pending",
+        &[Refresh],
+        (M2, B1NewCmd),
+        Some((M2, B1NewCmd)),
+        true,
+    );
+    one_flagged(
+        r,
+        "refresh M2 B1: new command, reload already pending",
+        &[Refresh],
+        (M2, B1),
+        Some((M2, B1NewCmd)),
+        true,
+    );
+    one_flagged(
+        r,
+        "refresh M2 B0, reload pending: B missing",
+        &[Refresh],
+        (M2, B0),
+        None,
+        true,
+    );
+    one_flagged(
+        r,
+        "refresh M0 B1, reload pending: nothing",
+        &[Refresh],
+        (M0, B1),
+        Some((M0, B1)),
+        true,
+    );
+    one_flagged(
+        r,
+        "enable M2 B1, reload pending: no change, stays pending",
+        &[Enable],
+        (M2, B1),
+        Some((M2, B1)),
+        true,
+    );
 
     // Disable and uninstall.
     one(r, "remove M2 B1", &removal, (M2, B1), Some((M1, B0)));
@@ -544,12 +641,7 @@ fn table() -> Vec<Row> {
     }
 
     // Both syntaxes.
-    let two = |tag: &str, op, before, after| Row {
-        tag: tag.to_owned(),
-        op,
-        before,
-        after,
-    };
+    let two = |tag: &str, op, before, after| Row::new(tag.to_owned(), op, before, after, false);
     rows.push(two(
         "enable prefers hyprland.lua",
         Enable,
@@ -598,19 +690,34 @@ fn hyprland_state_table() {
     for row in &rows {
         let directory = tempfile::tempdir().unwrap();
         let dir = directory.path();
+        let state = tempfile::tempdir().unwrap();
+        let flag = state.path().join("reload-pending");
         build(dir, row.before);
+        if row.flag[0] {
+            Pending(&flag).set().unwrap();
+        }
         let before = snapshot(dir);
-        let result = run(row.op, dir);
+        let result = run(row.op, dir, Pending(&flag));
         let after = snapshot(dir);
+        let flagged = flag.exists();
         let problem = match (&row.after, result) {
             (None, Ok(())) => Some("expected a refusal, got success".to_owned()),
             (None, Err(_)) if after != before => Some(format!(
                 "refused but changed files: {before:?} -> {after:?}"
             )),
-            (Some(_), Err(error)) => Some(format!("expected success, got: {error:#}")),
-            (Some(state), Ok(())) if after != expected(dir, *state) => Some(format!(
+            (Some(_), Ok(())) if row.reports_pending => {
+                Some("expected the pending reload to be reported, got success".to_owned())
+            }
+            (Some(_), Err(error)) if !row.reports_pending || !is_reload_pending(&error) => {
+                Some(format!("expected success, got: {error:#}"))
+            }
+            (Some(state), _) if after != expected(dir, *state) => Some(format!(
                 "wrong result: {after:?}, expected {:?}",
                 expected(dir, *state)
+            )),
+            _ if flagged != row.flag[1] => Some(format!(
+                "reload pending is {flagged}, expected {}",
+                row.flag[1]
             )),
             _ => None,
         };
@@ -627,12 +734,43 @@ fn hyprland_state_table() {
     );
 }
 
+/// A reload-pending record in its own folder, like Okilum's state folder.
+struct Record {
+    _folder: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Record {
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("draft-shortcut-hyprland-reload-pending");
+        Self {
+            _folder: folder,
+            path,
+        }
+    }
+
+    fn get(&self) -> Pending<'_> {
+        Pending(&self.path)
+    }
+
+    fn is_set(&self) -> bool {
+        self.path.exists()
+    }
+}
+
+fn is_reload_pending(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("will apply after Hyprland reloads its config")
+}
+
 #[test]
 fn hyprland_lua_binding_is_written_as_documented() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     build(dir, ((M::M1, B::B0), (M::M0, B::B0)));
-    enable(dir, key_n(), NEW_CMD, None).unwrap();
+    enable(dir, key_n(), NEW_CMD, None, Record::new().get()).unwrap();
     let binding = fs::read_to_string(dir.join("okilum-new-draft.lua")).unwrap();
     assert!(
         binding.starts_with(&format!("-- {OWNED} sha256=")),
@@ -655,7 +793,7 @@ fn hyprland_conf_binding_uses_source_and_bind() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     build(dir, ((M::M0, B::B0), (M::M1, B::B0)));
-    enable(dir, key_n(), CMD, None).unwrap();
+    enable(dir, key_n(), CMD, None, Record::new().get()).unwrap();
     let binding = fs::read_to_string(dir.join("okilum-new-draft.conf")).unwrap();
     assert!(
         binding.ends_with("bindd = CTRL ALT, N, Okilum: New draft, exec, okilum --new-draft\n"),
@@ -676,7 +814,7 @@ fn hyprland_config_through_symlink_stays_a_symlink() {
     fs::write(&dotfiles, "-- mine").unwrap();
     fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o640)).unwrap();
     std::os::unix::fs::symlink(&dotfiles, directory.path().join("hyprland.lua")).unwrap();
-    enable(directory.path(), key_n(), CMD, None).unwrap();
+    enable(directory.path(), key_n(), CMD, None, Record::new().get()).unwrap();
     assert!(fs::symlink_metadata(directory.path().join("hyprland.lua"))
         .unwrap()
         .file_type()
@@ -756,11 +894,14 @@ fn hyprland_failed_reload_restores_the_original_config() {
             ("reload config-only", "ok"),
         ],
     );
-    let error = enable(dir, key_n(), CMD, Some(&socket)).unwrap_err();
+    let record = Record::new();
+    let error = enable(dir, key_n(), CMD, Some(&socket), record.get()).unwrap_err();
     fake.join().unwrap();
     assert!(error.to_string().contains("did not load the shortcut"));
     assert!(!rollback_incomplete(&error));
     assert_eq!(snapshot(dir), expected(dir, state));
+    // Undone completely: nothing of Okilum's waits for a reload.
+    assert!(!record.is_set());
 }
 
 #[test]
@@ -882,10 +1023,13 @@ fn hyprland_keeps_a_file_replaced_at_the_moment_of_the_change() {
             want.insert(name, Entry::File(replacement.clone().into_bytes()));
             let (path, text) = (target.clone(), replacement.clone());
             race_once(target, move || fs::write(path, text).unwrap());
-            let result = run(op, dir);
+            let record = Record::new();
+            let result = run(op, dir, record.get());
             no_race();
             assert!(result.is_err(), "{syntax:?} {case}: succeeded");
             assert_eq!(snapshot(dir), want, "{syntax:?} {case}");
+            // Nothing changed, so nothing waits for a reload.
+            assert!(!record.is_set(), "{syntax:?} {case}: reload pending");
         }
 
         // A dangling symlink appears where the binding is about to be created.
@@ -897,7 +1041,7 @@ fn hyprland_keeps_a_file_replaced_at_the_moment_of_the_change() {
         race_once(binding, move || {
             std::os::unix::fs::symlink("/nowhere", link).unwrap();
         });
-        let result = run(Op::Enable, dir);
+        let result = run(Op::Enable, dir, Record::new().get());
         no_race();
         assert!(result.is_err(), "{syntax:?} dangling: succeeded");
         assert_eq!(
@@ -1012,9 +1156,12 @@ fn hyprland_enable_rollback_keeps_the_binding_an_include_still_needs() {
             ("reload config-only", "ok", None),
         ],
     );
-    let error = enable(&dir, key_n(), CMD, Some(&socket)).unwrap_err();
+    let record = Record::new();
+    let error = enable(&dir, key_n(), CMD, Some(&socket), record.get()).unwrap_err();
     fake.join().unwrap();
     assert!(rollback_incomplete(&error), "{error:#}");
+    // The binding Okilum wrote stays, and Hyprland has not loaded it.
+    assert!(record.is_set());
     assert!(error.to_string().contains("could not reload"), "{error:#}");
     let mut want = expected(&dir, ((M::M1, B::B1), (M::M0, B::B0)));
     want.insert("hyprland.lua".to_owned(), Entry::File(edited));
@@ -1030,11 +1177,12 @@ const NO_ERRORS: &str = "[\n\t\"\"\n]\n";
 
 /// Review 105597 finding 2: Hyprland answers `ok` to `reload` but keeps the
 /// old launch command. Refresh reports it, keeps the rewritten binding, and
-/// checks again at the next launch, when the file no longer changes.
+/// reloads again at the next launch, when the file no longer changes.
 #[test]
 fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
-    let refresh =
-        |dir: &Path, socket: &Path| refresh_in(dir, || Ok(NEW_CMD.to_owned()), Some(socket));
+    let refresh = |dir: &Path, socket: &Path, record: &Record| {
+        refresh_in(dir, || Ok(NEW_CMD.to_owned()), Some(socket), record.get())
+    };
     let moved = |syntax| match syntax {
         Syntax::Lua => ((M::M2, B::B1NewCmd), (M::M0, B::B0)),
         Syntax::Conf => ((M::M0, B::B0), (M::M2, B::B1NewCmd)),
@@ -1043,13 +1191,14 @@ fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
     // hyprland.conf: the IPC shows the bind's command.
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
+    let record = Record::new();
     build(dir, ((M::M0, B::B0), (M::M2, B::B1)));
     let socket = dir.join("test.sock");
     let fake = compositor(
         &socket,
         vec![("reload config-only", "ok"), ("j/binds", CONF_OLD)],
     );
-    let error = refresh(dir, &socket).unwrap_err();
+    let error = refresh(dir, &socket, &record).unwrap_err();
     fake.join().unwrap();
     assert!(
         error
@@ -1058,8 +1207,25 @@ fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
         "{error:#}"
     );
     assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Conf)));
+    assert!(record.is_set());
     fs::remove_file(&socket).unwrap();
-    // The next launch: the file is current, the compositor is not.
+    // The next launch: the file is current, the reload still pending.
+    let fake = compositor(
+        &socket,
+        vec![("reload config-only", "ok"), ("j/binds", CONF_NEW)],
+    );
+    refresh(dir, &socket, &record).unwrap();
+    fake.join().unwrap();
+    assert!(!record.is_set());
+    fs::remove_file(&socket).unwrap();
+    // Everything current: no reload.
+    let fake = compositor(&socket, vec![("j/binds", CONF_NEW)]);
+    refresh(dir, &socket, &record).unwrap();
+    fake.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    // No record, but the compositor runs an old command (the user reverted
+    // it by hand, or the record was lost): the check at every launch still
+    // catches it.
     let fake = compositor(
         &socket,
         vec![
@@ -1068,19 +1234,16 @@ fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
             ("j/binds", CONF_NEW),
         ],
     );
-    refresh(dir, &socket).unwrap();
-    fake.join().unwrap();
-    fs::remove_file(&socket).unwrap();
-    // Everything current: no reload.
-    let fake = compositor(&socket, vec![("j/binds", CONF_NEW)]);
-    refresh(dir, &socket).unwrap();
+    refresh(dir, &socket, &record).unwrap();
     fake.join().unwrap();
     assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Conf)));
+    assert!(!record.is_set());
 
     // hyprland.lua: a syntax error elsewhere keeps the old binds, and the
     // IPC cannot show a Lua bind's command, so the config errors decide.
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
+    let record = Record::new();
     build(dir, ((M::M2, B::B1), (M::M0, B::B0)));
     let socket = dir.join("test.sock");
     let fake = compositor(
@@ -1091,23 +1254,126 @@ fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
             ("j/configerrors", LUA_ERROR),
         ],
     );
-    let error = refresh(dir, &socket).unwrap_err();
+    let error = refresh(dir, &socket, &record).unwrap_err();
     fake.join().unwrap();
     assert!(error.to_string().contains("unexpected symbol"), "{error:#}");
     assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Lua)));
+    assert!(record.is_set());
     fs::remove_file(&socket).unwrap();
     // The next launch, after the user fixed the error.
     let fake = compositor(
         &socket,
         vec![
-            ("j/binds", LUA_LIVE),
-            ("j/configerrors", LUA_ERROR),
             ("reload config-only", "ok"),
             ("j/binds", LUA_LIVE),
             ("j/configerrors", NO_ERRORS),
         ],
     );
-    refresh(dir, &socket).unwrap();
+    refresh(dir, &socket, &record).unwrap();
     fake.join().unwrap();
     assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Lua)));
+    assert!(!record.is_set());
+}
+
+/// Review 105648: the moved AppImage first starts without Hyprland's IPC
+/// (`env -u HYPRLAND_INSTANCE_SIGNATURE`). Refresh rewrites `B`, which
+/// Hyprland does not watch, so the compositor keeps the old path. That launch
+/// and every later one without IPC report the pending reload; the first
+/// launch with IPC reloads although the file is already current (for Lua the
+/// old bind and `j/configerrors` look exactly like the new ones), checks, and
+/// only then counts the shortcut as current.
+#[test]
+fn hyprland_refresh_without_ipc_reloads_at_the_next_launch_with_ipc() {
+    for syntax in SYNTAXES {
+        let (installed, moved, live) = match syntax {
+            Syntax::Lua => (
+                ((M::M2, B::B1), (M::M0, B::B0)),
+                ((M::M2, B::B1NewCmd), (M::M0, B::B0)),
+                LUA_LIVE,
+            ),
+            Syntax::Conf => (
+                ((M::M0, B::B0), (M::M2, B::B1)),
+                ((M::M0, B::B0), (M::M2, B::B1NewCmd)),
+                CONF_NEW,
+            ),
+        };
+        let checks = |reload: bool| {
+            let mut script = Vec::new();
+            if reload {
+                script.push(("reload config-only", "ok"));
+            }
+            script.push(("j/binds", live));
+            if syntax == Syntax::Lua {
+                script.push(("j/configerrors", NO_ERRORS));
+            }
+            script
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let record = Record::new();
+        build(dir, installed);
+        let refresh = |socket: Option<&Path>| {
+            refresh_in(dir, || Ok(NEW_CMD.to_owned()), socket, record.get())
+        };
+
+        // Launch 1, no IPC: B is rewritten, the reload is pending.
+        let error = refresh(None).unwrap_err();
+        assert!(is_reload_pending(&error), "{syntax:?}: {error:#}");
+        assert_eq!(snapshot(dir), expected(dir, moved), "{syntax:?}");
+        assert!(record.is_set(), "{syntax:?}");
+        // Launch 2, still no IPC: the file is current, still pending.
+        let error = refresh(None).unwrap_err();
+        assert!(is_reload_pending(&error), "{syntax:?}: {error:#}");
+        assert!(record.is_set(), "{syntax:?}");
+
+        // Launch 3, IPC back: reload first, then check.
+        let socket = dir.join("test.sock");
+        let fake = compositor(&socket, checks(true));
+        refresh(Some(&socket)).unwrap();
+        fake.join().unwrap();
+        assert!(!record.is_set(), "{syntax:?}");
+        fs::remove_file(&socket).unwrap();
+        // Launch 4: confirmed, so only the check.
+        let fake = compositor(&socket, checks(false));
+        refresh(Some(&socket)).unwrap();
+        fake.join().unwrap();
+        fs::remove_file(&socket).unwrap();
+        // Launch 5, no IPC: nothing pending, so nothing to report.
+        refresh(None).unwrap();
+        assert_eq!(snapshot(dir), expected(dir, moved), "{syntax:?}");
+    }
+}
+
+/// Review 105648, the interruption: Okilum stops after rewriting `B` and
+/// before the reload, or the reload fails. The record stays, and the next
+/// launch reloads.
+#[test]
+fn hyprland_refresh_keeps_the_reload_pending_when_the_reload_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let record = Record::new();
+    build(dir, ((M::M2, B::B1), (M::M0, B::B0)));
+    let socket = dir.join("test.sock");
+    let refresh = || refresh_in(dir, || Ok(NEW_CMD.to_owned()), Some(&socket), record.get());
+    let fake = compositor(&socket, vec![("reload config-only", "error: busy")]);
+    let error = refresh().unwrap_err();
+    fake.join().unwrap();
+    assert!(error.to_string().contains("could not reload"), "{error:#}");
+    assert!(record.is_set());
+    fs::remove_file(&socket).unwrap();
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "ok"),
+            ("j/binds", LUA_LIVE),
+            ("j/configerrors", NO_ERRORS),
+        ],
+    );
+    refresh().unwrap();
+    fake.join().unwrap();
+    assert!(!record.is_set());
+    assert_eq!(
+        snapshot(dir),
+        expected(dir, ((M::M2, B::B1NewCmd), (M::M0, B::B0)))
+    );
 }

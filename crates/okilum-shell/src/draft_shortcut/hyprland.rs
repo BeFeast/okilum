@@ -22,10 +22,16 @@ fn launch_command() -> anyhow::Result<String> {
     ))
 }
 
-pub(super) fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
-    imp::set(shortcut.map(key), launch_command)
+/// Okilum's "reload pending" record, beside `draft-shortcut.json` (`state`):
+/// a rewritten binding Hyprland has not been seen to reload.
+fn pending(state: &Path) -> PathBuf {
+    state.with_file_name("draft-shortcut-hyprland-reload-pending")
 }
 
-pub(super) fn refresh() -> anyhow::Result<()> {
-    imp::refresh(launch_command)
+pub(super) fn set(shortcut: Option<Shortcut>, state: &Path) -> anyhow::Result<()> {
+    imp::set(shortcut.map(key), launch_command, &pending(state))
+}
+
+pub(super) fn refresh(state: &Path) -> anyhow::Result<()> {
+    imp::refresh(launch_command, &pending(state))
 }

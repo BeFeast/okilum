@@ -385,7 +385,7 @@ async fn apply_linux(
             match previous.backend {
                 Some(Kind::Gnome) => return gnome::refresh().map(|()| None),
                 Some(Kind::Kde) => return kde::refresh().map(|()| None),
-                Some(Kind::Hyprland) => return hyprland::refresh().map(|()| None),
+                Some(Kind::Hyprland) => return hyprland::refresh(path).map(|()| None),
                 _ => {}
             }
         }
@@ -402,8 +402,8 @@ async fn apply_linux(
         persist(path, next)?;
     }
     let result = match backend {
-        Some(backend) => backend.bind(key).await,
-        None => linux::disable(previous.backend, portal)
+        Some(backend) => backend.bind(key, path).await,
+        None => linux::disable(previous.backend, portal, path)
             .await
             .map(|()| None),
     };
