@@ -1,0 +1,31 @@
+# Opening a rotated clip shows its first frame before playback. The visible
+# picture is contained and the side area is filled from the same poster.
+generate:
+  - path: Portrait.mp4
+    kind: video
+    width: 848
+    height: 464
+    rotation: 90
+    segment_seconds: 5
+    audio_hz: 440
+open: Portrait.mp4
+appearance: light
+region: [260, 50, 1106, 700]
+ready_text: Portrait
+wait_for_vault: 20
+steps:
+  - id: portrait-poster-before-play
+    wait: 1
+    pixels:
+      region: [695, 260, 220, 200]
+      expression: 'r>0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 30000
+      max: 44000
+  - id: portrait-backdrop
+    pixels:
+      region: [360, 260, 120, 200]
+      expression: 'r>0.20 && r<0.85 && g<0.15 && b<0.15 ? 1 : 0'
+      min: 8000
+      max: 24000
+  - id: display-metadata
+    text: H.264

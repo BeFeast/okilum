@@ -87,10 +87,32 @@ fn video_card_with_mode(
         .into_any_element()
 }
 
+pub(crate) fn media_size(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    for (unit, factor) in [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)] {
+        if bytes >= f64::from(factor) {
+            return format!("{:.1} {unit}", bytes / f64::from(factor));
+        }
+    }
+    format!("{bytes} B")
+}
+
+pub(crate) fn media_time(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    let seconds = seconds % 60;
+    if hours == 0 {
+        format!("{minutes}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
 struct VideoDetails {
     relative: String,
     bytes: u64,
-    duration: Option<std::time::Duration>,
+    duration: Option<Duration>,
 }
 
 impl VideoDetails {
@@ -131,6 +153,7 @@ impl VideoDetails {
 struct VideoCard {
     root: PathBuf,
     name: String,
+    mode: VideoMode,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     playback: Option<VideoMode>,
     details: Option<anyhow::Result<VideoDetails>>,
@@ -148,9 +171,10 @@ impl VideoCard {
         let playback =
             (_mode != VideoMode::System && playback::supports_path(&path)).then_some(_mode);
         let probe_root = root.clone();
+        let probe_path = path.clone();
         let worker = cx
             .background_executor()
-            .spawn(async move { VideoDetails::read(&probe_root, &path) });
+            .spawn(async move { VideoDetails::read(&probe_root, &probe_path) });
         let load = cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
@@ -161,6 +185,7 @@ impl VideoCard {
         Self {
             root,
             name,
+            mode: _mode,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             playback,
             details: None,
@@ -171,6 +196,9 @@ impl VideoCard {
 
 impl Render for VideoCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.mode == VideoMode::File {
+            return self.render_file(_window, cx);
+        }
         let details = match &self.details {
             None => "Reading video details…".into(),
             Some(Ok(details)) => details.label(),
@@ -198,7 +226,7 @@ impl Render for VideoCard {
             let rel = details.relative.clone();
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(mode) = self.playback {
-                card = card.child(playback::player(&root, &rel, mode, _window, cx));
+                card = card.child(playback::player(&root, &rel, mode, details, _window, cx));
             }
             card = card.child(
                 Button::new("video-open-system")
@@ -209,7 +237,63 @@ impl Render for VideoCard {
                     }),
             );
         }
-        card
+        card.into_any_element()
+    }
+}
+
+impl VideoCard {
+    fn render_file(&self, _window: &mut Window, cx: &mut App) -> AnyElement {
+        let mut label = String::new();
+        let mut stage = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded_md()
+            .bg(cx.theme().muted);
+        match &self.details {
+            Some(Ok(details)) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(mode) = self.playback {
+                    return playback::player(
+                        &self.root,
+                        &details.relative,
+                        mode,
+                        details,
+                        _window,
+                        cx,
+                    )
+                    .into_any_element();
+                }
+                label = media_size(details.bytes);
+                if let Some(duration) = details.duration {
+                    label.push_str(&format!(" · {}", media_time(duration)));
+                }
+                stage = stage
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("In-app playback is unavailable for this video.");
+            }
+            Some(Err(_)) => {
+                stage = stage
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("This video couldn’t be read.");
+            }
+            None => {}
+        }
+        v_flex()
+            .size_full()
+            .child(stage)
+            .child(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .into_any_element()
     }
 }
 
@@ -330,7 +414,11 @@ mod tests {
                 Root::new(card, window, cx)
             });
             visual.run_until_parked();
-            assert!(visual.debug_bounds("video-open-system").is_some(), "{file}");
+            assert_eq!(
+                visual.debug_bounds("video-open-system").is_some(),
+                embed,
+                "{file} embed={embed}"
+            );
             assert_eq!(
                 visual.debug_bounds("video-playback-toggle").is_some(),
                 playable(file),

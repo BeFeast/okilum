@@ -46,6 +46,7 @@ pub(super) fn player(
     root: &Path,
     relative: &str,
     mode: VideoMode,
+    details: &VideoDetails,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<VideoPlayer> {
@@ -57,13 +58,51 @@ pub(super) fn player(
         cx,
         |window, cx| {
             cx.on_release_in(window, |this: &mut VideoPlayer, window, _| {
-                this.stop(window)
+                this.stop(window);
+                for image in [
+                    this.poster.take().map(|poster| poster.image),
+                    this.backdrop.take(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let _ = window.drop_image(image);
+                }
             })
             .detach();
             VideoPlayer {
                 root: root.to_owned(),
                 relative: relative.to_owned(),
                 inline: matches!(mode, VideoMode::Embed { .. }),
+                file_details: (mode == VideoMode::File)
+                    .then_some((details.bytes, details.duration)),
+                poster: None,
+                backdrop: None,
+                _poster_task: (mode == VideoMode::File).then(|| {
+                    let root = root.to_owned();
+                    let relative = relative.to_owned();
+                    let worker = cx.background_executor().spawn(async move {
+                        let poster = backend::poster(&root, &relative)?;
+                        let backdrop = poster.backdrop();
+                        Ok::<_, anyhow::Error>((poster, backdrop))
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let result = worker.await;
+                        let _ = this.update(cx, |this: &mut VideoPlayer, cx| {
+                            match result {
+                                Ok((poster, backdrop)) => {
+                                    this.poster = Some(poster);
+                                    this.backdrop = backdrop;
+                                }
+                                Err(error) if this.state == PlaybackState::Idle => {
+                                    this.error = Some(error.to_string());
+                                }
+                                Err(_) => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                }),
                 session: None,
                 task: None,
                 state: PlaybackState::Idle,
@@ -73,6 +112,59 @@ pub(super) fn player(
             }
         },
     )
+}
+
+const POSTER_LIMIT: u32 = 960;
+
+fn codec_label(name: &str) -> String {
+    match name {
+        "h264" | "avc1" => "H.264".into(),
+        "hevc" | "hvc1" | "hev1" => "HEVC".into(),
+        "mpeg4" | "mp4v" => "MPEG-4".into(),
+        name => name.to_ascii_uppercase(),
+    }
+}
+
+struct Poster {
+    image: Arc<RenderImage>,
+    display_size: Option<(u32, u32)>,
+    codec: Option<String>,
+}
+
+impl Poster {
+    fn new(
+        pixels: image::RgbaImage,
+        display_size: Option<(u32, u32)>,
+        codec: Option<String>,
+    ) -> Self {
+        Self {
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+            display_size,
+            codec,
+        }
+    }
+
+    fn frame_size(&self) -> (u32, u32) {
+        let size = self.image.size(0);
+        (size.width.0 as u32, size.height.0 as u32)
+    }
+
+    fn backdrop(&self) -> Option<Arc<RenderImage>> {
+        let (width, height) = self.frame_size();
+        if width >= height {
+            return None;
+        }
+        let bytes = self.image.as_bytes(0)?;
+        let frame = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, bytes)?;
+        let small = image::imageops::resize(&frame, 48, 48, image::imageops::FilterType::Triangle);
+        let mut blurred = image::imageops::blur(&small, 4.);
+        for pixel in blurred.pixels_mut() {
+            for channel in &mut pixel.0[..3] {
+                *channel = (*channel as f32 * 0.42) as u8;
+            }
+        }
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(blurred)])))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +204,10 @@ pub(super) struct VideoPlayer {
     root: PathBuf,
     relative: String,
     inline: bool,
+    file_details: Option<(u64, Option<Duration>)>,
+    poster: Option<Poster>,
+    backdrop: Option<Arc<RenderImage>>,
+    _poster_task: Option<Task<()>>,
     session: Option<SessionHandle>,
     task: Option<Task<()>>,
     state: PlaybackState,
@@ -177,6 +273,7 @@ impl VideoPlayer {
 
         let root = self.root.clone();
         let relative = self.relative.clone();
+        let frame_size = self.poster.as_ref().map(Poster::frame_size);
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_worker = stopped.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -185,8 +282,14 @@ impl VideoPlayer {
         match thread::Builder::new()
             .name("video-player".into())
             .spawn(move || {
-                let result =
-                    backend::run_session(&root, &relative, cmd_rx, &ui_tx, &stopped_worker);
+                let result = backend::run_session(
+                    &root,
+                    &relative,
+                    frame_size,
+                    cmd_rx,
+                    &ui_tx,
+                    &stopped_worker,
+                );
                 if !stopped_worker.load(Ordering::Acquire) {
                     let _ = ui_tx.send_blocking(UiEvent::Finished(result));
                 }
@@ -288,6 +391,9 @@ impl VideoPlayer {
 
 impl Render for VideoPlayer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((bytes, duration)) = self.file_details {
+            return self.render_file(bytes, duration, cx);
+        }
         let primary_label = match self.state {
             PlaybackState::Idle => "Play",
             PlaybackState::Starting | PlaybackState::Playing => "Pause",
@@ -360,6 +466,94 @@ impl Render for VideoPlayer {
                         .object_fit(ObjectFit::Contain),
                 )
             })
+            .into_any_element()
+    }
+}
+
+impl VideoPlayer {
+    fn render_file(
+        &self,
+        bytes: u64,
+        duration: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut metadata = vec![media_size(bytes)];
+        if let Some(poster) = &self.poster {
+            if let Some((width, height)) = poster.display_size {
+                metadata.push(format!("{width}×{height}"));
+            }
+            if let Some(codec) = &poster.codec {
+                metadata.push(codec.clone());
+            }
+        }
+        if let Some(duration) = duration {
+            metadata.push(media_time(duration));
+        }
+        let label = match self.state {
+            PlaybackState::Idle => "Play",
+            PlaybackState::Starting | PlaybackState::Playing => "Pause",
+            PlaybackState::Paused => "Play",
+        };
+        let frame = self
+            .frame
+            .as_ref()
+            .or_else(|| self.poster.as_ref().map(|poster| &poster.image));
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .when_some(self.backdrop.clone(), |stage, backdrop| {
+                        stage.child(
+                            img(ImageSource::Render(backdrop))
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    })
+                    .when_some(frame, |stage, frame| {
+                        stage.child(
+                            img(ImageSource::Render(frame.clone()))
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Button::new("video-playback-toggle")
+                                    .label(label)
+                                    .debug_selector(|| "video-playback-toggle".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_play_pause(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(metadata.join(" · "))
+                    .when_some(self.error.as_ref(), |footer, error| {
+                        footer.child(div().text_color(cx.theme().danger).child(error.clone()))
+                    }),
+            )
+            .into_any_element()
     }
 }
 

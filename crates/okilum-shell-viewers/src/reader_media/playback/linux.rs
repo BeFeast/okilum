@@ -20,6 +20,7 @@ use std::{
 };
 
 const FPS: u32 = 12;
+#[cfg(test)]
 const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 const FRAME_QUEUE_CAP: usize = 4;
 const AUDIO_CHANNELS: u16 = 2;
@@ -589,13 +590,7 @@ fn decode_audio_ffmpeg(
     let _ = child.wait();
 }
 
-pub(super) fn run_session(
-    root: &Path,
-    relative: &str,
-    cmd_rx: mpsc::Receiver<PlayerCommand>,
-    ui_tx: &Sender<UiEvent>,
-    stopped: &Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+fn open_video(root: &Path, relative: &str) -> anyhow::Result<(File, VideoContainer)> {
     let root = root.canonicalize()?;
     let path = reader_files::checked_path(&root, relative)?;
     let container = VideoContainer::from_path(&path).ok_or_else(|| {
@@ -609,6 +604,168 @@ pub(super) fn run_session(
         opened.starts_with(&root) && video_file.metadata()?.is_file(),
         "The video file is no longer available."
     );
+    Ok((video_file, container))
+}
+
+pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
+    let (file, container) = open_video(root, relative)?;
+    let scale = format!(
+        "scale=w='max(2,trunc(min(min(iw,{POSTER_LIMIT}),{POSTER_LIMIT}*dar)/2)*2)':h='max(2,trunc(ow/dar/2)*2)',setsar=1"
+    );
+    let mut child = ffmpeg_command()
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-max_alloc",
+            "67108864",
+            "-protocol_whitelist",
+            "file",
+        ])
+        .args(container.ffmpeg_input_args())
+        .args([
+            "-threads",
+            "2",
+            "-i",
+            "/proc/self/fd/0",
+            "-map",
+            "0:V:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-frames:v",
+            "1",
+            "-filter_threads",
+            "1",
+            "-vf",
+            &scale,
+            "-c:v",
+            "rawvideo",
+            "-threads",
+            "1",
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| anyhow::anyhow!("FFmpeg is required for in-app video playback."))?;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let pixels = thread::spawn(move || {
+        let mut data = Vec::new();
+        stdout
+            .take(u64::from(POSTER_LIMIT * POSTER_LIMIT * 4) + 1)
+            .read_to_end(&mut data)?;
+        Ok::<_, io::Error>(data)
+    });
+    let diagnostics = thread::spawn(move || {
+        let mut prefix = Vec::new();
+        stderr.by_ref().take(65536).read_to_end(&mut prefix)?;
+        io::copy(&mut stderr, &mut io::sink())?;
+        Ok::<_, io::Error>(prefix)
+    });
+    let deadline = Instant::now() + FFMPEG_EXIT_TIMEOUT;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let pixels = pixels
+        .join()
+        .map_err(|_| anyhow::anyhow!("Poster worker failed."))??;
+    let diagnostics = diagnostics
+        .join()
+        .map_err(|_| anyhow::anyhow!("Poster worker failed."))??;
+    anyhow::ensure!(success, "FFmpeg could not read a poster from this video.");
+    poster_from_output(pixels, &String::from_utf8_lossy(&diagnostics))
+}
+
+fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Poster> {
+    let (input, output) = diagnostics
+        .split_once("Output #0")
+        .unwrap_or((diagnostics, ""));
+    let dimensions = regex::Regex::new(r", (\d+)x(\d+)(?:[ ,]|$)").unwrap();
+    let size = |line: &str| -> Option<(u32, u32)> {
+        let captures = dimensions.captures(line)?;
+        Some((captures[1].parse().ok()?, captures[2].parse().ok()?))
+    };
+    let (width, height) = output
+        .lines()
+        .find(|line| line.contains("Video: rawvideo"))
+        .and_then(size)
+        .ok_or_else(|| anyhow::anyhow!("FFmpeg did not report the poster size."))?;
+    anyhow::ensure!(
+        width <= POSTER_LIMIT && height <= POSTER_LIMIT,
+        "Video poster exceeds the decoding limit."
+    );
+    let mut codec = None;
+    let mut display_size = None;
+    // The mapped stream, which need not be the first stream when cover art exists.
+    if let Some(stream_id) = input
+        .split("Stream mapping:")
+        .nth(1)
+        .and_then(|mapping| mapping.lines().find_map(|line| line.split_once(" -> ")))
+        .map(|(stream, _)| stream.trim())
+    {
+        let tracks = input.split("Stream #");
+        for track in tracks {
+            if let Some(header) = track
+                .strip_prefix(stream_id.trim_start_matches("Stream #"))
+                .filter(|rest| rest.starts_with([':', '[', '(']))
+            {
+                let line = header.lines().next().unwrap_or_default();
+                let name = line
+                    .split_once("Video: ")
+                    .and_then(|(_, video)| video.split_whitespace().next());
+                let rotation = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once("rotation of ")?
+                            .1
+                            .split_whitespace()
+                            .next()?
+                            .parse::<f64>()
+                            .ok()
+                    })
+                    .unwrap_or(0.);
+                display_size = size(line).map(|(w, h)| {
+                    let (sin, cos) = rotation.to_radians().sin_cos();
+                    (
+                        (f64::from(w) * cos.abs() + f64::from(h) * sin.abs()).round() as u32,
+                        (f64::from(w) * sin.abs() + f64::from(h) * cos.abs()).round() as u32,
+                    )
+                });
+                codec = name.map(super::codec_label);
+                break;
+            }
+        }
+    }
+    let frame = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| anyhow::anyhow!("FFmpeg returned an incomplete video poster."))?;
+    Ok(Poster::new(frame, display_size, codec))
+}
+
+pub(super) fn run_session(
+    root: &Path,
+    relative: &str,
+    frame_size: Option<(u32, u32)>,
+    cmd_rx: mpsc::Receiver<PlayerCommand>,
+    ui_tx: &Sender<UiEvent>,
+    stopped: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let (video_file, container) = open_video(root, relative)?;
+    let fd_path = format!("/proc/self/fd/{}", video_file.as_raw_fd());
+    let (frame_width, frame_height) = frame_size.unwrap_or((WIDTH, HEIGHT));
     let audio_file = File::open(&fd_path)?;
 
     let paused = Arc::new(AtomicBool::new(false));
@@ -624,6 +781,7 @@ pub(super) fn run_session(
             decode_video(
                 video_file,
                 container,
+                frame_size,
                 frame_tx,
                 paused_decode,
                 decode_stop_worker,
@@ -679,7 +837,7 @@ pub(super) fn run_session(
             stopped.store(true, Ordering::Release);
             return Ok(());
         }
-        if !send_frame_to_ui(ui_tx, WIDTH, HEIGHT, first_frame.pixels) {
+        if !send_frame_to_ui(ui_tx, frame_width, frame_height, first_frame.pixels) {
             stopped.store(true, Ordering::Release);
             return Ok(());
         }
@@ -765,7 +923,7 @@ pub(super) fn run_session(
                     }
                     SyncAction::DropLate => continue,
                     SyncAction::Present => {
-                        if !send_frame_to_ui(ui_tx, WIDTH, HEIGHT, frame.pixels) {
+                        if !send_frame_to_ui(ui_tx, frame_width, frame_height, frame.pixels) {
                             stopped.store(true, Ordering::Release);
                             return Ok(());
                         }
@@ -899,6 +1057,7 @@ fn wait_command(
 fn decode_video(
     file: File,
     container: VideoContainer,
+    frame_size: Option<(u32, u32)>,
     frame_tx: Sender<DecodedFrame>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -907,6 +1066,13 @@ fn decode_video(
     reader.set_read_timeout(Some(Duration::from_millis(100)))?;
     let decode_threads =
         video_decode_threads(thread::available_parallelism().ok().map(usize::from)).to_string();
+    let filter = frame_size.map_or_else(
+        || format!(
+            "fps={FPS},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+        ),
+        |(width, height)| format!("fps={FPS},scale={width}:{height},setsar=1"),
+    );
+    let (width, height) = frame_size.unwrap_or((WIDTH, HEIGHT));
     // Pass the already checked, seekable file as stdin. A file protocol and
     // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
     let mut child = ffmpeg_command()
@@ -933,9 +1099,7 @@ fn decode_video(
             "-filter_threads",
             "1",
             "-vf",
-            &format!(
-                "fps={FPS},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
-            ),
+            &filter,
             "-c:v",
             "rawvideo",
             "-threads",
@@ -967,7 +1131,13 @@ fn decode_video(
     });
 
     let result = (|| {
-        let has_frame = read_frames(&mut reader, &frame_tx, &paused, &stopped)?;
+        let has_frame = read_frames(
+            &mut reader,
+            &frame_tx,
+            &paused,
+            &stopped,
+            (width * height * 4) as usize,
+        )?;
         if stopped.load(Ordering::Acquire) || frame_tx.is_closed() {
             return Ok(true);
         }
@@ -1002,8 +1172,9 @@ fn read_frames(
     frame_tx: &Sender<DecodedFrame>,
     paused: &Arc<AtomicBool>,
     stopped: &Arc<AtomicBool>,
+    frame_bytes: usize,
 ) -> anyhow::Result<bool> {
-    let mut pixels = vec![0; FRAME_BYTES];
+    let mut pixels = vec![0; frame_bytes];
     let mut offset = 0;
     let mut frame_index = 0u64;
     let mut has_frame = false;
@@ -1036,7 +1207,7 @@ fn read_frames(
             }
             Err(_) => anyhow::bail!("FFmpeg stopped sending video frames."),
         }
-        if offset == FRAME_BYTES {
+        if offset == frame_bytes {
             offset = 0;
             has_frame = true;
             let mut frame = DecodedFrame {
@@ -1062,7 +1233,7 @@ fn read_frames(
                     Err(TrySendError::Closed(_)) => return Ok(has_frame),
                 }
             }
-            pixels = vec![0; FRAME_BYTES];
+            pixels = vec![0; frame_bytes];
         }
     }
     Ok(has_frame)
@@ -1310,7 +1481,7 @@ mod tests {
             let file = File::open(path).unwrap();
             let stopped_worker = stopped.clone();
             let handle = thread::spawn(move || {
-                decode_video(file, container, frame_tx, paused, stopped_worker)
+                decode_video(file, container, None, frame_tx, paused, stopped_worker)
             });
             let first_frame = frame_rx
                 .recv_blocking()
@@ -1349,7 +1520,14 @@ mod tests {
         let paused = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let corrupt = File::open(&corrupt_path).unwrap();
-        let result = decode_video(corrupt, VideoContainer::Matroska, frame_tx, paused, stopped);
+        let result = decode_video(
+            corrupt,
+            VideoContainer::Matroska,
+            None,
+            frame_tx,
+            paused,
+            stopped,
+        );
         drop(frame_rx);
         assert!(
             result.is_err(),
