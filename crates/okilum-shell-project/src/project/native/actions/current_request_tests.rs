@@ -381,6 +381,8 @@ fn a_long_unconfirmed_message_cannot_bury_the_current_request(cx: &mut TestAppCo
                 ),
                 sequence: None,
                 topic_answer: None,
+                dispatch_started: false,
+                discarded: false,
             });
         });
     });

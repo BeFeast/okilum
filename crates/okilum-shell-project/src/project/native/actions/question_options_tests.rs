@@ -354,6 +354,8 @@ fn digits_reject_collapsed_busy_submitting_unready_retained_and_stale_controls(
                     ),
                     sequence: Some(1),
                     topic_answer: None,
+                    dispatch_started: false,
+                    discarded: false,
                 }),
                 "unpinned" => actions.pinned = false,
                 "foreign-lease" => actions.lease = Some(Arc::new(())),

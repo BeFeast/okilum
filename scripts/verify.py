@@ -1290,6 +1290,10 @@ def run_app(args, scenario, output, result):
                             if 't3_linked_discovery_unsupported' in step:
                                 require(t3 is not None, 'linked discovery needs a t3_projects fixture')
                                 t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
+                            if 't3_lost_acks' in step:
+                                require(t3 is not None, 't3_lost_acks needs a t3_projects fixture')
+                                with t3.lock:
+                                    t3.lost_acks = step['t3_lost_acks']
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
@@ -1457,6 +1461,18 @@ def run_app(args, scenario, output, result):
                                     require(all(observed.get(key) == (
                                         t3.with_operation_id(value, index) if isinstance(value, str)
                                         else value) for key, value in want.items()), check)
+                        if 't3_receipts' in step:
+                            # Distinct command IDs T3 committed (a replayed ID adds none).
+                            require(t3 is not None, 't3_receipts needs a t3_projects fixture')
+                            with t3.lock:
+                                check['t3_receipts'] = len(t3.receipts)
+                            require(check['t3_receipts'] == step['t3_receipts'], check)
+                        if 't3_command_ids' in step:
+                            # Distinct command IDs Okilum dispatched, retries included.
+                            require(t3 is not None, 't3_command_ids needs a t3_projects fixture')
+                            check['t3_command_ids'] = len({
+                                command.get('commandId') for command in t3.observed_commands()})
+                            require(check['t3_command_ids'] == step['t3_command_ids'], check)
                         if 't3_sends' in step:
                             # Messages sent with t3_thread_send: thread and a text fragment each.
                             require(t3 is not None, 't3_sends needs a t3_projects fixture')

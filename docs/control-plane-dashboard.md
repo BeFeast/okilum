@@ -279,8 +279,16 @@ Open questions and decisions with a T3 reply route show recommended options
 first. Choosing an option fills the answer field. Send retains that text and
 an immutable native T3 command in the dashboard journal, scoped to the vault
 and T3 origin. The UUID in its command ID is the operation ID. Thread messages
-also include the operation ID in the topic tag. A response to a pending request
-uses the logged question IDs and sends the answer text as their value.
+also include the operation ID in the topic tag. The answer field belongs to
+one item revision: when the overseer revises the item, the field starts empty.
+
+A pending request is answered inline only when it asks exactly one question;
+a request with several questions shows «Answer in T3» and no Send, because one
+field cannot answer them. Send reads the thread from T3 first and builds the
+response from the live question: a chosen option sends its exact `value`, a
+multi-select question receives a one-element array, and custom text is sent
+only where the question allows it. A request that T3 no longer holds, that
+asks other questions, or that refuses the answer is not retained.
 
 The operation ID is derived from vault-shared data only: the item's project,
 topic, ID and revision (SHA-256, formatted as a version-8 UUID). The thread
@@ -293,16 +301,32 @@ then carries the shared operation ID with the other text, and the losing device
 shows `conflict` with that text instead of `answered`.
 
 On the matching paired T3 connection, the dashboard flushes queued replies
-when the live directory connects. Every flush first reloads the vault's item
-logs and dispatches only answers whose retained revision is still the open,
-unsuperseded revision with the same reply target. An item that was answered
-elsewhere (another operation), revised, or is missing from the logs keeps its
-answer unsent; the topic shows it as `superseded` with a «Discard answer»
-button. An answer whose operation the overseer already recorded shows
-`answered` and is not sent again. An acknowledgement marks the reply `sent`
-locally and prevents further dispatch of that command. Only a later
-`answered` revision with the same operation ID confirms that reply in the
-topic. The legacy `ops/oleg-questions.md` reply path remains available.
+when the live directory connects. Answers are delivered one at a time, and the
+vault's item logs are reloaded right before each dispatch. Only answers whose
+retained revision is still the open, unsuperseded revision with the same reply
+target are sent. While any item log is unreadable or has an unreadable line,
+nothing is sent: that line may be the item's newer revision. The topic shows
+why the answer is held, and the next flush or «Retry answer» checks again. A
+queued pending-request response is also checked against T3's live request
+right before dispatch. An item that was answered elsewhere (another
+operation), revised, or is missing from the logs keeps its answer unsent; the
+topic shows it as `superseded` with a «Discard answer» button. An answer whose
+operation the overseer already recorded shows `answered` and is not sent
+again. An acknowledgement marks the reply `sent` locally and prevents further
+dispatch of that command. Only a later `answered` revision with the same
+operation ID confirms that reply in the topic. The legacy
+`ops/oleg-questions.md` reply path remains available.
+
+The journal marks an answer as dispatch-started, durably, before its first RPC.
+From then on T3 may hold a receipt for that command ID even if the
+acknowledgement was lost, so the answer is `unconfirmed`: its payload is
+immutable, «Discard answer» is not offered, and only a retry of the same
+command settles it (T3 returns the original receipt for a known command ID).
+An unconfirmed answer is retried as is, without the live request check, which
+it already passed. If T3 definitely refuses it, the answer can be discarded,
+but it stays in the journal as a `discarded` tombstone: it is never sent, and
+no other text can be retained for that revision, which must then be answered
+in T3. An answer discarded before its dispatch started is removed.
 
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 

@@ -54,6 +54,12 @@ class Fixture:
         self.conversations = expand(spec.get("conversations", {}))
         self.reply = expand(spec.get("reply"))
         self.commands = []
+        # T3 command receipts (OrchestrationEngine): a known command ID returns
+        # its first result. While `lost_acks` is positive, each accepted
+        # command (new or replayed) is committed and the connection dropped
+        # instead of acknowledging it; a step's `t3_lost_acks` resets it.
+        self.receipts = {}
+        self.lost_acks = spec.get("lost_acks", 0)
         # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
         self.pending = expand(spec.get("pending"))
         self.sends = []
@@ -244,6 +250,10 @@ class Fixture:
     def respond(self, handler, message):
         command = message["payload"]
         self.commands.append(command)
+        receipt = self.receipts.get(command.get("commandId"))
+        if receipt is not None:
+            self.acknowledge(handler, message, receipt)
+            return
         exit = {"_tag": "Failure", "cause": []}
         reply_kind = self.reply.get("kind") if self.reply else None
         attempts = self.commands if reply_kind is None else [
@@ -309,6 +319,15 @@ class Fixture:
                         },
                     }],
                 })
+        if exit["_tag"] == "Success":
+            self.receipts[command["commandId"]] = exit
+        self.acknowledge(handler, message, exit)
+
+    def acknowledge(self, handler, message, exit):
+        if exit["_tag"] == "Success" and self.lost_acks:
+            self.lost_acks -= 1
+            handler.connection.shutdown(socket.SHUT_RDWR)
+            return
         handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
 
     def observed_sends(self):

@@ -15,6 +15,15 @@ pub struct Record {
     pub sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_answer: Option<TopicAnswer>,
+    /// Topic answers only: persisted before the first RPC. From then on T3 may
+    /// hold a receipt for this command ID even without an acknowledgement, so
+    /// the payload is immutable and only a retry of it can settle the outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_started: bool,
+    /// A discarded answer whose dispatch had started. Kept as a tombstone so no
+    /// other text is ever retained under the command ID T3 may have recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discarded: bool,
 }
 
 /// Local correlation data. Only the command is serialized onto the T3 wire.
@@ -161,6 +170,12 @@ impl Journal {
                     .is_none_or(|sequence| sequence <= 9_007_199_254_740_991),
                 "retained command acknowledgement is invalid; nothing was resent"
             );
+            ensure!(
+                (!record.dispatch_started || record.topic_answer.is_some())
+                    && (!record.discarded
+                        || (record.dispatch_started && record.sequence.is_none())),
+                "retained command state is invalid; nothing was resent"
+            );
             result.push(record);
         }
         result.sort_by(|a, b| a.command.command_id.cmp(&b.command.command_id));
@@ -205,6 +220,8 @@ impl Journal {
             command: Command::new(thread, intent),
             sequence: None,
             topic_answer: None,
+            dispatch_started: false,
+            discarded: false,
         };
         let path = self.path(&record.command)?;
         self.publish(&path, &record, false)?;
@@ -238,6 +255,13 @@ impl Journal {
                 continue;
             }
             if existing.operation_id() == operation_id {
+                // A discarded answer whose dispatch had started reserves the
+                // command ID: T3 may hold its receipt, and would report that
+                // earlier answer for any new text sent under the same ID.
+                ensure!(
+                    !existing.discarded,
+                    "an answer to this item revision may already have reached T3; answer it in T3"
+                );
                 ensure!(
                     *previous == answer,
                     "a different answer is already retained for this item revision; nothing was sent"
@@ -245,7 +269,7 @@ impl Journal {
                 return Ok(existing);
             }
             ensure!(
-                existing.sequence.is_some(),
+                existing.sequence.is_some() || existing.discarded,
                 "an unsent answer for an earlier revision of this item is retained; discard it first"
             );
         }
@@ -257,6 +281,8 @@ impl Journal {
             },
             sequence: None,
             topic_answer: Some(answer),
+            dispatch_started: false,
+            discarded: false,
         };
         ensure!(
             record.command.intent.validate(),
@@ -268,25 +294,38 @@ impl Journal {
 
     /// Drops an unacknowledged topic answer so it is never dispatched. The
     /// record on disk must still be the one shown; acknowledged ones stay.
-    pub fn discard_topic_answer(&self, record: &Record) -> Result<()> {
+    /// An answer whose dispatch never started is removed. Once dispatch has
+    /// started, T3 may hold a receipt for its command ID, so the record stays
+    /// as a discarded tombstone: it is never sent again, and no other text
+    /// can be retained for that item revision. Returns the tombstone, if kept.
+    pub fn discard_topic_answer(&self, record: &Record) -> Result<Option<Record>> {
         ensure!(self.thread.is_none(), "expected a topic answer journal");
         let _lock = self.lock()?;
         let path = self.path(&record.command)?;
-        let Some(disk) = self
+        let Some(mut disk) = self
             .records_unlocked()?
             .into_iter()
             .find(|disk| disk.command.command_id == record.command.command_id)
         else {
-            return Ok(());
+            return Ok(None);
         };
         ensure!(
-            disk == *record && disk.sequence.is_none(),
+            disk.command == record.command
+                && disk.topic_answer == record.topic_answer
+                && disk.sequence.is_none(),
             "retained answer changed or was acknowledged; it was kept"
         );
+        if disk.dispatch_started {
+            if !disk.discarded {
+                disk.discarded = true;
+                self.publish(&path, &disk, true)?;
+            }
+            return Ok(Some(disk));
+        }
         std::fs::remove_file(&path)?;
         #[cfg(unix)]
         std::fs::File::open(&self.directory)?.sync_all()?;
-        Ok(())
+        Ok(None)
     }
     /// Explicit retry only. The original complete command is read back from disk
     /// before every call. Acknowledged operations never hit the network again.
@@ -310,6 +349,16 @@ impl Journal {
         );
         if disk.sequence.is_some() {
             return Ok(disk);
+        }
+        ensure!(
+            !disk.discarded,
+            "retained answer was discarded; nothing was sent"
+        );
+        if disk.topic_answer.is_some() && !disk.dispatch_started {
+            // Durable before the RPC: if the acknowledgement is lost after T3
+            // commits, a restart still knows this payload may be on record.
+            disk.dispatch_started = true;
+            self.publish(&path, &disk, true)?;
         }
         let sequence = dispatch(&disk.command)?;
         ensure!(
@@ -504,6 +553,125 @@ mod tests {
             })
             .unwrap();
     }
+    const OP1: &str = "6f1c2a3e-1b2c-8d4e-9f00-112233445566";
+    const OP2: &str = "6f1c2a3e-1b2c-8d4e-9f00-112233445577";
+
+    fn topic_answer(revision: u64, text: &str) -> TopicAnswer {
+        TopicAnswer {
+            item_id: "01JEX4Q8T7MZ1W5C0QF4H2N9RA".into(),
+            item_revision: revision,
+            environment_id: "fixture".into(),
+            text: text.into(),
+        }
+    }
+
+    fn topic_message(op: &str, text: &str) -> Intent {
+        Intent::Message {
+            text: text.into(),
+            attachments: Vec::new(),
+            message_id: format!("okilum-{op}"),
+            mode: DispatchMode::QueueAfterActive,
+        }
+    }
+
+    /// #3591 review: T3 commits answer A, the acknowledgement is lost, and
+    /// Okilum restarts. A must stay the only payload under its command ID:
+    /// no discard-and-replace, and a retry settles it with A's receipt.
+    #[test]
+    fn topic_answer_committed_without_acknowledgement_survives_restart_unchanged() {
+        use std::{cell::RefCell, collections::BTreeMap};
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        // T3's command receipts: a known command ID returns its first result.
+        let receipts = RefCell::new(BTreeMap::<String, (Value, u64)>::new());
+        let commit = |command: &Command| {
+            let mut receipts = receipts.borrow_mut();
+            let sequence = receipts.len() as u64 + 40;
+            receipts
+                .entry(command.command_id.clone())
+                .or_insert((command.wire().unwrap(), sequence))
+                .1
+        };
+        let a = journal()
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "A"), |op| {
+                topic_message(op, "A")
+            })
+            .unwrap();
+        assert!(!a.dispatch_started);
+        assert!(journal()
+            .send(&a, |command| {
+                // Durable before the RPC, so a crash here is not "never sent".
+                // (`send` holds the journal lock: read the file directly.)
+                let path = journal().path(command).unwrap();
+                let disk: Record = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(disk.dispatch_started);
+                commit(command);
+                Err(crate::stream::StreamError::Closed)
+            })
+            .is_err());
+
+        // Restart: the retained record says dispatch may have started.
+        let retained = journal().records().unwrap().pop().unwrap();
+        assert!(retained.dispatch_started && retained.sequence.is_none());
+        assert_eq!(retained.command, a.command);
+        assert!(journal()
+            .prepare_topic_answer("manager", OP1, topic_answer(1, "B"), |op| {
+                topic_message(op, "B")
+            })
+            .is_err());
+
+        // Reconcile: a retry of the same payload returns A's receipt.
+        let original = a.command.wire().unwrap();
+        let sent = journal()
+            .send(&retained, |command| {
+                assert_eq!(command.wire().unwrap(), original);
+                Ok(commit(command))
+            })
+            .unwrap();
+        assert_eq!(sent.sequence, Some(40));
+        assert_eq!(receipts.borrow().len(), 1);
+        assert_eq!(receipts.borrow()[&a.command.command_id].0, original);
+    }
+
+    /// Discarding an answer whose dispatch had started keeps a tombstone: it
+    /// is never sent, and no text (not even the same one) is retained again
+    /// for that revision, because T3 may hold the first command's receipt or
+    /// its rejection. An answer that never reached dispatch is simply removed.
+    #[test]
+    fn discarding_a_possibly_delivered_topic_answer_reserves_its_command_id() {
+        let dir = Directory::new();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = || Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let prepare = |op: &str, revision, text: &str| {
+            journal().prepare_topic_answer("manager", op, topic_answer(revision, text), |op| {
+                topic_message(op, text)
+            })
+        };
+        let never_sent = prepare(OP1, 1, "A").unwrap();
+        assert_eq!(journal().discard_topic_answer(&never_sent).unwrap(), None);
+        assert!(journal().records().unwrap().is_empty());
+
+        let a = prepare(OP1, 1, "A").unwrap();
+        for failure in [
+            crate::stream::StreamError::Closed,
+            crate::stream::StreamError::Rejected,
+        ] {
+            assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
+        }
+        let tombstone = journal().discard_topic_answer(&a).unwrap().unwrap();
+        assert!(tombstone.discarded && tombstone.dispatch_started);
+        assert_eq!(journal().records().unwrap(), vec![tombstone.clone()]);
+        assert!(prepare(OP1, 1, "B").is_err());
+        assert!(prepare(OP1, 1, "A").is_err());
+        assert!(journal()
+            .send(&tombstone, |_| panic!("a discarded answer was dispatched"))
+            .is_err());
+        // The next revision is another operation and may be answered.
+        let next = prepare(OP2, 2, "B").unwrap();
+        assert_ne!(next.command.command_id, tombstone.command.command_id);
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
