@@ -95,6 +95,7 @@ pub(super) fn player(
                 inline: matches!(mode, VideoMode::Embed { .. }),
                 file_details: (mode == VideoMode::File)
                     .then_some((details.bytes, details.duration)),
+                controls: (mode == VideoMode::File).then(|| VideoControls::new(window, cx)),
                 poster: None,
                 backdrop: None,
                 _poster_task: (mode == VideoMode::File).then(|| {
@@ -281,9 +282,16 @@ impl VideoControls {
                 let _ = player.update(cx, |view, cx| view.reveal(window, cx));
             })
             .detach();
+        let transport_focus = cx.focus_handle();
+        let player = cx.weak_entity();
+        window
+            .on_focus_out(&transport_focus, cx, move |_, window, cx| {
+                let _ = player.update(cx, |view, cx| view.reveal(window, cx));
+            })
+            .detach();
         Self {
             focus,
-            transport_focus: cx.focus_handle(),
+            transport_focus,
             rail_focus: cx.focus_handle().tab_stop(true),
             volume_focus: cx.focus_handle().tab_stop(true),
             volume_slider,
@@ -363,6 +371,9 @@ impl VideoPlayer {
     }
 
     fn toggle_play_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.controls.is_some() && self.poster.is_none() {
+            return;
+        }
         match self.state {
             PlaybackState::Idle => {
                 let from = self
@@ -671,7 +682,8 @@ impl VideoPlayer {
                             || controls.menu_open
                             || controls.transport_focus.contains_focused(window, cx)
                         {
-                            return Some(Duration::from_millis(250));
+                            controls.hide = None;
+                            return None;
                         }
                         controls.visible = false;
                         controls.hide = None;
@@ -715,6 +727,9 @@ impl VideoPlayer {
     }
 
     fn seek(&mut self, seconds: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poster.is_none() {
+            return;
+        }
         let Some(duration) = self.file_details.and_then(|(_, duration)| duration) else {
             return;
         };
@@ -843,6 +858,7 @@ impl VideoPlayer {
             button.primary().rounded_full().w(px(62.)).h(px(62.))
         })
         .when(!central, |button| button.ghost())
+        .disabled(self.poster.is_none())
         .icon(if playing {
             IconName::Pause
         } else {
@@ -853,7 +869,7 @@ impl VideoPlayer {
         .when(central, |button| {
             button.debug_selector(|| "video-playback-toggle".into())
         })
-        .on_click(cx.listener(|this, _, window, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             if central {
                 this.controls.as_ref().unwrap().focus.focus(window, cx);
             }
