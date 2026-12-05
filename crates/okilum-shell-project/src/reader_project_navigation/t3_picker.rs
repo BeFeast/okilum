@@ -41,6 +41,8 @@ pub struct Directory {
     vault_dashboard: Option<T3Entry>,
     portfolio: Option<Portfolio>,
     portfolio_loaded: bool,
+    portfolio_invalid: bool,
+    manager_drafts: dashboard::ManagerDrafts,
     portfolio_load: Option<Task<()>>,
     portfolio_entries: Option<Vec<T3Entry>>,
     selected_portfolio_folder: Option<T3Entry>,
@@ -75,7 +77,7 @@ pub struct Directory {
 impl Directory {
     pub fn uses_local_manager(&self) -> bool {
         self.active_id.as_ref().is_none_or(|id| {
-            self.portfolio_loaded
+            (self.portfolio_loaded || self.portfolio_load.is_none())
                 && self.local_managers.contains(id)
                 && self
                     .entry(id)
@@ -473,9 +475,13 @@ fn load_portfolio<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let epoch = directory.epoch;
     let root = host.vault_root().to_path_buf();
     host.navigation_mut().t3.portfolio_load = Some(cx.spawn(async move |this, cx| {
-        let portfolio = cx
+        let (portfolio, invalid) = cx
             .background_executor()
-            .spawn(async move { Portfolio::load(&root) })
+            .spawn(async move {
+                let portfolio = Portfolio::load(&root);
+                let invalid = portfolio.is_none() && Portfolio::source_present(&root);
+                (portfolio, invalid)
+            })
             .await;
         let _ = this.update(cx, |host, cx| {
             let directory = &mut host.navigation_mut().t3;
@@ -483,8 +489,11 @@ fn load_portfolio<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 return;
             }
             directory.portfolio_load.take();
-            let changed = !directory.portfolio_loaded || directory.portfolio != portfolio;
+            let changed = !directory.portfolio_loaded
+                || directory.portfolio_invalid != invalid
+                || directory.portfolio != portfolio;
             directory.portfolio_loaded = true;
+            directory.portfolio_invalid = invalid;
             if changed {
                 directory.portfolio = portfolio;
                 refresh_t3_picker(host, cx);

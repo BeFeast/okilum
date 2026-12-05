@@ -13,6 +13,7 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::environment::Environment;
 use crate::gateway::{GatewayError, GatewayResult, GatewayStatus, ManagerGateway};
@@ -158,16 +159,120 @@ impl McpGateway {
 
     fn call_value(&self, tool: &str, arguments: Value) -> GatewayResult<Value> {
         let token = self.current_token()?;
+        self.call_with_token(&token, tool, arguments)
+    }
+
+    fn call_with_token(
+        &self,
+        token: &StoredToken,
+        tool: &str,
+        arguments: Value,
+    ) -> GatewayResult<Value> {
         let params = json!({ "name": tool, "arguments": arguments });
-        let result = self.with_session(&token, |session| {
+        let result = self.with_session(token, |session| {
             session.check_required()?;
             if !session.tools.contains(tool) {
                 return Err(GatewayError::Unsupported { tool: tool.into() }.into());
             }
-            self.request(&token, session.id.as_deref(), "tools/call", params.clone())
+            self.request(token, session.id.as_deref(), "tools/call", params.clone())
         });
-        self.observe(&token, &result);
+        self.observe(token, &result);
         tool_result(result?)
+    }
+
+    fn operation_scope(
+        &self,
+        token: &StoredToken,
+        environment: Option<&str>,
+    ) -> GatewayResult<String> {
+        let mut hash = Sha256::new();
+        hash.update(token.access_token.as_bytes());
+        if let Some(environment) = environment {
+            let result = self.call_with_token(token, "t3_environment_links", json!({}))?;
+            let link = result["links"]
+                .as_array()
+                .and_then(|links| {
+                    links
+                        .iter()
+                        .find(|link| link["environmentId"] == environment)
+                })
+                .ok_or_else(|| {
+                    GatewayError::Protocol("This T3 environment is no longer linked.".into())
+                })?;
+            let expires = link["expiresAt"]
+                .as_str()
+                .filter(|stamp| !stamp.is_empty())
+                .ok_or_else(|| {
+                    GatewayError::Protocol("T3 did not identify the active link.".into())
+                })?;
+            match link["status"].as_str() {
+                Some("reachable") => {}
+                Some("unreachable") => {
+                    return Err(GatewayError::Unreachable(
+                        "Linked environment unreachable".into(),
+                    ))
+                }
+                _ => return Err(GatewayError::Protocol("The T3 link has expired.".into())),
+            }
+            hash.update(b"\0");
+            hash.update(environment.as_bytes());
+            hash.update(b"\0");
+            hash.update(expires.as_bytes());
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn checked_operation_token(
+        &self,
+        scope: &str,
+        environment: Option<&str>,
+    ) -> GatewayResult<StoredToken> {
+        let token = self.current_token()?;
+        if self.operation_scope(&token, environment)? != scope {
+            return Err(GatewayError::Protocol(
+                "T3 sign-in or link changed. Check the earlier operation in T3 before retrying."
+                    .into(),
+            ));
+        }
+        Ok(token)
+    }
+
+    fn check_manager_target(
+        &self,
+        token: &StoredToken,
+        environment: Option<&str>,
+        project: &str,
+        id: &str,
+    ) -> GatewayResult<()> {
+        self.manager_history(token, environment, project, id, 1)
+            .map(|_| ())
+    }
+
+    fn manager_history(
+        &self,
+        token: &StoredToken,
+        environment: Option<&str>,
+        project: &str,
+        id: &str,
+        limit: u32,
+    ) -> GatewayResult<Value> {
+        let mut args =
+            json!({"threadId": id, "limit": limit, "view": "messages", "maxCharsPerItem": 16000});
+        if let Some(environment) = environment {
+            args["environmentId"] = json!(environment);
+        }
+        let result = self.call_with_token(token, "t3_thread_read", args)?;
+        let thread = &result["thread"];
+        if thread["threadId"] != id
+            || thread["projectId"] != project
+            || !thread["archivedAt"].is_null()
+            || !thread["deletedAt"].is_null()
+        {
+            return Err(GatewayError::Protocol(
+                "The manager thread is no longer available in this project.".into(),
+            ));
+        }
+        Ok(result)
     }
 
     /// Runs `exchange` in an initialised session, starting a new session
@@ -657,6 +762,121 @@ impl ManagerGateway for McpGateway {
         self.call("t3_thread_send", message.arguments())
     }
 
+    fn manager_operation_scope(&self, environment: Option<&str>) -> GatewayResult<String> {
+        if !self.access.allowed() {
+            return Err(GatewayError::NotConnected);
+        }
+        self.operation_scope(&self.current_token()?, environment)
+    }
+
+    fn prepare_linked_message(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        thread_id: &str,
+        retained_scope: Option<&str>,
+    ) -> GatewayResult<crate::LinkedMessageRoute<'_>> {
+        let token = self.current_token()?;
+        let scope = self.operation_scope(&token, Some(environment_id))?;
+        if retained_scope.is_some_and(|retained| retained != scope) {
+            return Err(GatewayError::Protocol(
+                "T3 sign-in or link changed. Check delivery or discard the pending send.".into(),
+            ));
+        }
+        let history =
+            self.manager_history(&token, Some(environment_id), project_id, thread_id, 1)?;
+        let after_position = history["items"]
+            .as_array()
+            .ok_or_else(|| {
+                GatewayError::Protocol("T3 did not return the manager timeline.".into())
+            })?
+            .iter()
+            .map(|item| {
+                item["position"]
+                    .as_i64()
+                    .filter(|position| *position >= 0)
+                    .ok_or_else(|| {
+                        GatewayError::Protocol("Invalid manager timeline position.".into())
+                    })
+            })
+            .try_fold(-1, |latest, position| {
+                Ok::<_, GatewayError>(latest.max(position?))
+            })?;
+        let environment = environment_id.to_owned();
+        let thread = thread_id.to_owned();
+        let dispatch = Box::new(move |message: &OutgoingMessage| {
+            if message.thread_id != thread {
+                return Err(GatewayError::Protocol(
+                    "Linked message target changed.".into(),
+                ));
+            }
+            let mut arguments = message.arguments();
+            arguments["environmentId"] = json!(environment);
+            linked_message_receipt(
+                &thread,
+                self.call_with_token(&token, "t3_thread_send", arguments)?,
+            )
+        });
+        Ok(crate::LinkedMessageRoute {
+            scope,
+            after_position,
+            dispatch,
+        })
+    }
+
+    fn linked_message_visible(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        record: &crate::chat::MessageRecord,
+    ) -> GatewayResult<bool> {
+        let history = self.manager_history(
+            &self.current_token()?,
+            Some(environment_id),
+            project_id,
+            &record.message.thread_id,
+            100,
+        )?;
+        Ok(linked_message_candidate(&history, record))
+    }
+
+    fn verify_manager_target(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        thread: &str,
+    ) -> GatewayResult<()> {
+        self.check_manager_target(&self.current_token()?, environment, project, thread)
+    }
+
+    fn create_empty_manager(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        title: &str,
+        request: &str,
+        scope: &str,
+    ) -> GatewayResult<String> {
+        let token = self.checked_operation_token(scope, environment)?;
+        let mut args = json!({"projectId": project, "title": title, "clientRequestId": request});
+        if let Some(environment) = environment {
+            args["environmentId"] = json!(environment);
+        }
+        let result = self.call_with_token(&token, "t3_thread_launch", args)?;
+        let id = result["threadId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty());
+        let Some(id) = id.filter(|_| {
+            result["projectId"] == project && result.get("runId").is_some_and(Value::is_null)
+        }) else {
+            return Err(GatewayError::Protocol(
+                "T3 did not confirm an empty thread in this project.".into(),
+            ));
+        };
+        self.check_manager_target(&token, environment, project, id)?;
+        Ok(id.to_owned())
+    }
+
     fn pending_requests(&self, thread_id: &str) -> GatewayResult<Vec<String>> {
         let pending = self.call_value(
             "t3_pending_request",
@@ -831,6 +1051,48 @@ fn rpc_result(reply: Option<Value>, id: u64, method: &str) -> GatewayResult<Valu
         .ok_or_else(|| GatewayError::Protocol(format!("{method}: reply without a result")))
 }
 
+fn linked_message_receipt(thread: &str, value: Value) -> GatewayResult<SendReceipt> {
+    let invalid = || GatewayError::Protocol("Invalid linked message receipt.".into());
+    let receipt: SendReceipt = serde_json::from_value(value).map_err(|_| invalid())?;
+    if receipt.thread_id != thread
+        || receipt.message_id.trim().is_empty()
+        || receipt.run_id.trim().is_empty()
+        || !matches!(receipt.delivery.as_str(), "started" | "queued")
+    {
+        return Err(invalid());
+    }
+    Ok(receipt)
+}
+
+// An MCP receipt can be lost before Okilum learns the server's message ID.
+// Matching text after our last read is evidence for the user's confirmation,
+// never authority to clear a pending operation automatically.
+fn linked_message_candidate(history: &Value, record: &crate::chat::MessageRecord) -> bool {
+    history["items"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            if item["type"] != "user_message"
+                || item["creationSource"] != "mcp"
+                || item["sourceThreadId"] != record.message.thread_id
+                || item["text"] != record.message.text
+                || item["textTruncated"] != false
+                || !item["messageId"].as_str().is_some_and(|id| !id.is_empty())
+            {
+                return false;
+            }
+            match record.after_position {
+                Some(position) => item["position"]
+                    .as_i64()
+                    .is_some_and(|item| item > position),
+                None => item["updatedAt"]
+                    .as_str()
+                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                    .and_then(|stamp| u64::try_from(stamp.timestamp_millis()).ok())
+                    .is_some_and(|stamp| stamp >= record.created_at_millis),
+            }
+        })
+    })
+}
+
 /// The structured payload of a `tools/call` result, or T3's failure.
 fn tool_result(result: Value) -> GatewayResult<Value> {
     let text = result
@@ -909,4 +1171,4 @@ fn snippet(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

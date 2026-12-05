@@ -8,7 +8,7 @@ use crate::testing::{FakeServer, Request, Response};
 
 const SESSION: &str = "session-1";
 
-fn token(access_token: &str) -> StoredToken {
+pub(crate) fn token(access_token: &str) -> StoredToken {
     StoredToken {
         access_token: access_token.into(),
         expires_at: unix_now() + 30 * 24 * 60 * 60,
@@ -17,7 +17,7 @@ fn token(access_token: &str) -> StoredToken {
     }
 }
 
-fn gateway(server: &FakeServer, token: Option<StoredToken>) -> McpGateway {
+pub(crate) fn gateway(server: &FakeServer, token: Option<StoredToken>) -> McpGateway {
     McpGateway::new(Environment::new("test", &server.origin).unwrap(), token).unwrap()
 }
 
@@ -27,7 +27,7 @@ fn fake_t3(tool: impl Fn(&str, &Value) -> Value + Send + Sync + 'static) -> Fake
     fake_t3_with_tools(current_tools(), tool)
 }
 
-fn current_tools() -> Value {
+pub(crate) fn current_tools() -> Value {
     let mut fixture: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/t3-tools-2026-10-27.json"
     ))
@@ -41,7 +41,7 @@ fn current_tools() -> Value {
     fixture
 }
 
-fn fake_t3_with_tools(
+pub(crate) fn fake_t3_with_tools(
     catalog: Value,
     tool: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
 ) -> FakeServer {
@@ -77,7 +77,7 @@ fn fake_t3_with_tools(
     })
 }
 
-fn structured(value: Value) -> Value {
+pub(crate) fn structured(value: Value) -> Value {
     json!({ "content": [{ "type": "text", "text": value.to_string() }], "structuredContent": value })
 }
 
@@ -1395,4 +1395,162 @@ fn respond_pending_request_requires_confirmation_and_surfaces_server_refusal() {
         Err(GatewayError::Protocol(_))
     ));
     assert_eq!(tool_calls(&server.requests()).len(), 2);
+}
+
+#[test]
+fn linked_journal_retains_id_before_rpc_and_serializes_retry_and_clear() {
+    use crate::chat::MessageJournal;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    let state = tempfile::tempdir().unwrap();
+    let state_path = state.path().to_path_buf();
+    let reachable = Arc::new(AtomicBool::new(false));
+    let expiry = Arc::new(AtomicUsize::new(1));
+    let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (online, link, seen) = (reachable.clone(), expiry.clone(), attempts.clone());
+    let mut tools = current_tools();
+    tools["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "t3_environment_links"}));
+    let server = fake_t3_with_tools(tools, move |tool, args| match tool {
+        "t3_environment_links" => structured(json!({"links":[{
+            "environmentId":"peer", "status":"reachable", "expiresAt":format!("link-{}", link.load(Ordering::SeqCst))
+        }]})),
+        "t3_thread_read" if !online.load(Ordering::SeqCst) => json!({
+            "isError":true, "structuredContent":{"code":"environment_unreachable","message":"offline"}
+        }),
+        "t3_thread_read" => {
+            assert_eq!(args["environmentId"], "peer");
+            structured(json!({"thread":{"threadId":"manager","projectId":"project"},"items":[]}))
+        }
+        "t3_thread_send" => {
+            assert_eq!(args["environmentId"], "peer");
+            assert_eq!(args["threadId"], "manager");
+            let key = args["clientRequestId"].as_str().unwrap();
+            let directory = std::fs::read_dir(state_path.join("t3-linked-messages"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let lock = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(directory.join(".lock"))
+                .unwrap();
+            assert!(
+                lock.try_lock().is_err(),
+                "send must hold the same lock as discard"
+            );
+            let record: crate::chat::MessageRecord = serde_json::from_slice(
+                &std::fs::read(directory.join(format!("{key}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record.message.client_request_id, key);
+            assert_eq!(record.after_position, Some(-1));
+            let mut seen = seen.lock().unwrap();
+            seen.push(key.to_owned());
+            if seen.len() == 1 || args["message"] == "discard this" {
+                return Value::Null;
+            }
+            structured(
+                json!({"threadId":"manager","messageId":"message", "runId":"run",
+                "delivery":"started","status":"running"}),
+            )
+        }
+        _ => panic!("unexpected tool {tool}"),
+    });
+    let gateway = gateway(&server, Some(token("good")));
+    let journal =
+        MessageJournal::linked(state.path(), &server.origin, "peer", "project", "manager");
+    let send = |text, retry| journal.send_linked(&gateway, "peer", "project", text, retry);
+
+    assert!(send("hello", None).is_err());
+    assert!(
+        journal.records().unwrap().is_empty(),
+        "a failed read cannot publish a send"
+    );
+    reachable.store(true, Ordering::SeqCst);
+    assert!(send("hello", None).is_err());
+    let record = journal.records().unwrap().pop().unwrap();
+    assert!(record.receipt.is_none());
+    assert!(
+        send("other", None).is_err(),
+        "a pending record blocks a fresh ID"
+    );
+    assert!(send("hello", Some(&record)).unwrap().receipt.is_some());
+    assert_eq!(
+        attempts.lock().unwrap().as_slice(),
+        [
+            record.message.client_request_id.clone(),
+            record.message.client_request_id.clone()
+        ]
+    );
+
+    assert!(send("discard this", None).is_err());
+    let record = journal
+        .records()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.receipt.is_none())
+        .unwrap();
+    expiry.store(2, Ordering::SeqCst);
+    assert!(send("discard this", Some(&record)).is_err());
+    assert_eq!(attempts.lock().unwrap().len(), 3);
+    journal.clear_linked(&record).unwrap();
+    assert!(
+        send("discard this", Some(&record)).is_err(),
+        "stale retries cannot resurrect a cleared record"
+    );
+    send("new draft", None).unwrap();
+    assert_eq!(attempts.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn linked_receipt_rejects_mismatched_thread_and_incomplete_results() {
+    let correct = json!({"threadId":"manager","messageId":"message","runId":"run",
+        "delivery":"queued","status":"running"});
+    assert_eq!(
+        linked_message_receipt("manager", correct.clone())
+            .unwrap()
+            .message_id,
+        "message"
+    );
+    for (field, wrong) in [
+        ("threadId", json!("other")),
+        ("messageId", json!(" ")),
+        ("runId", Value::Null),
+        ("delivery", json!("steered")),
+    ] {
+        let mut bad = correct.clone();
+        bad[field] = wrong;
+        assert!(linked_message_receipt("manager", bad).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn linked_delivery_candidate_requires_a_new_complete_mcp_user_message() {
+    let record = crate::chat::MessageRecord {
+        created_at_millis: 0,
+        message: OutgoingMessage::queue("manager", "duplicate text"),
+        receipt: None,
+        linked_scope: Some("test".into()),
+        after_position: Some(3),
+    };
+    let matching = json!({"items":[{"type":"user_message","creationSource":"mcp",
+        "text":"duplicate text","textTruncated":false,"position":4,"messageId":"m","sourceThreadId":"manager"}]});
+    assert!(linked_message_candidate(&matching, &record));
+    for (field, wrong) in [
+        ("position", json!(3)),
+        ("type", json!("assistant_message")),
+        ("creationSource", json!("web")),
+        ("textTruncated", json!(true)),
+        ("messageId", Value::Null),
+    ] {
+        let mut history = matching.clone();
+        history["items"][0][field] = wrong;
+        assert!(!linked_message_candidate(&history, &record), "{field}");
+    }
 }

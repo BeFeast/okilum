@@ -64,6 +64,12 @@ class Fixture:
         # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
         self.pending = expand(spec.get("pending"))
         self.sends = []
+        self.message_reply = spec.get("message_reply")
+        self.linked_messages = spec.get("linked_messages", False)
+        self.linked_messages_offline = False
+        self.linked_message_attempts = []
+        self.linked_message_receipts = {}
+        self.manager_creates = []
         self.linked_thread_requests = []
         self.subscriptions = set()
         self.thread_subscriptions = {}
@@ -108,7 +114,8 @@ class Fixture:
                             "t3_environment_read", "t3_thread_read", "t3_thread_send",
                             "t3_environment_links", "t3_project_list", "t3_thread_list",
                         ) if name != "t3_environment_links" or not fixture.linked_discovery_unsupported]
-                            + ([{"name": "t3_pending_request"}] if fixture.pending is not None else [])}
+                            + ([{"name": "t3_pending_request"}] if fixture.pending is not None else [])
+                            + ([{"name": "t3_thread_launch"}] if fixture.linked_messages else [])}
                     elif method == "tools/call":
                         params = body["params"]
                         name = params["name"]
@@ -118,6 +125,19 @@ class Fixture:
                             if not require_list:
                                 raise AssertionError(f"Unexpected pending action: {args}")
                             value = {"requestIds": fixture.pending.get(args["threadId"], [])}
+                        elif name == "t3_thread_send" and fixture.linked_messages and "environmentId" in args:
+                            with fixture.lock:
+                                value = fixture.linked_message(args)
+                                if value is None:
+                                    self.close_connection = True
+                                    return
+                        elif name == "t3_thread_launch" and fixture.linked_messages:
+                            with fixture.lock:
+                                value = fixture.create_manager(args)
+                                if fixture.lost_acks:
+                                    fixture.lost_acks -= 1
+                                    self.close_connection = True
+                                    return
                         elif name == "t3_thread_send" and fixture.pending is not None:
                             with fixture.lock:
                                 fixture.sends.append(args)
@@ -128,6 +148,7 @@ class Fixture:
                             value = {"environmentId": "fixture", "links": [
                                 {"environmentId": peer["id"], "label": peer["label"],
                                  "status": peer.get("status", "unreachable" if peer.get("error") else "reachable"),
+                                 "expiresAt": peer.get("expiresAt", "2099-01-01T00:00:00Z"),
                                  "lastError": peer.get("error")}
                                 for peer in fixture.linked
                             ]}
@@ -148,7 +169,26 @@ class Fixture:
                                                      thread["projectId"] == args.get("projectId")],
                                          "nextCursor": None}
                             elif name == "t3_thread_read":
-                                value = {"thread": peer["thread_details"][args["threadId"]]}
+                                if fixture.linked_messages and fixture.linked_messages_offline:
+                                    self.json_response({"jsonrpc": "2.0", "id": body["id"],
+                                                        "result": {"isError": True, "structuredContent": {
+                                                            "code": "environment_unreachable",
+                                                            "message": "Linked environment unreachable.",
+                                                        }}})
+                                    return
+                                thread = args["threadId"]
+                                value = {"thread": peer["thread_details"][thread]}
+                                if fixture.linked_messages:
+                                    conversation = peer.get("conversations", {}).get(thread, {})
+                                    items = conversation.get("turnItems", [])
+                                    value["items"] = [
+                                        {"position": pos, "type": item["type"],
+                                         "text": item.get("text"), "textTruncated": False,
+                                         "creationSource": item.get("creationSource"),
+                                         "sourceThreadId": thread,
+                                         "messageId": item.get("messageId")}
+                                        for pos, item in enumerate(items)
+                                    ][-args.get("limit", 100):]
                             else:
                                 raise AssertionError(f"Unexpected tool: {name}")
                         result = {"structuredContent": value}
@@ -198,8 +238,10 @@ class Fixture:
                                     peer = next(peer for peer in fixture.linked
                                                 if peer["id"] == payload["environmentId"])
                                     conversations = peer.get("conversations", {})
+                                    address = (peer["id"], thread_id)
                                 else:
                                     conversations = fixture.conversations
+                                    address = thread_id
                                 if thread_id not in conversations:
                                     return
                                 self.send_frame({"_tag": "Chunk", "requestId": message["id"], "values": [
@@ -207,10 +249,9 @@ class Fixture:
                                      "projection": conversations[thread_id]},
                                     {"kind": "synchronized"},
                                 ]})
-                                if message["tag"] == "orchestration.subscribeThread":
-                                    fixture.thread_subscriptions.setdefault(thread_id, []).append(
-                                        (self, message["id"])
-                                    )
+                                fixture.thread_subscriptions.setdefault(address, []).append(
+                                    (self, message["id"])
+                                )
                             elif message["_tag"] == "Request" and message["tag"] == "orchestration.dispatchCommand":
                                 fixture.respond(self, message)
                             elif message["_tag"] == "Ping":
@@ -248,6 +289,66 @@ class Fixture:
         self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.worker.start()
 
+    def create_manager(self, args):
+        assert "message" not in args and "attachments" not in args, args
+        request = args["clientRequestId"]
+        uuid.UUID(request.removeprefix("okilum-"))
+        peer = next(peer for peer in self.linked if peer["id"] == args["environmentId"])
+        assert args["projectId"] in [project["id"] for project in peer["projects"]], args
+        thread_id = f"created-{request}"
+        self.manager_creates.append(args)
+        details = peer.setdefault("thread_details", {})
+        if thread_id not in details:
+            summary = {"threadId": thread_id, "projectId": args["projectId"], "title": args["title"],
+                       "status": "idle", "model": "Codex", "providerInstanceId": "codex",
+                       "runtimeMode": "read-only", "updatedAt": datetime.now(timezone.utc).isoformat()}
+            peer.setdefault("threads", []).append(summary)
+            details[thread_id] = summary
+            peer.setdefault("conversations", {})[thread_id] = {
+                "thread": {**summary, "id": thread_id},
+                "runs": [], "attempts": [], "turnItems": [], "visibleTurnItems": [],
+            }
+        return {"threadId": thread_id, "projectId": args["projectId"], "runId": None, "status": None}
+
+    def linked_message(self, args):
+        environment, thread_id = args["environmentId"], args["threadId"]
+        peer = next(peer for peer in self.linked if peer["id"] == environment)
+        key = (environment, thread_id, args["clientRequestId"])
+        uuid.UUID(key[2].removeprefix("okilum-"))
+        self.linked_message_attempts.append(args)
+        if key not in self.linked_message_receipts:
+            conversation = peer["conversations"][thread_id]
+            receipt = {"threadId": thread_id, "messageId": key[2], "runId": f"run-{key[2]}",
+                       "status": "running", "delivery": "started"}
+            self.message_item(conversation, (environment, thread_id), thread_id,
+                              f"user-{key[2]}", receipt["runId"], "user", args["message"])
+            self.message_item(conversation, (environment, thread_id), thread_id,
+                              f"assistant-{key[2]}", receipt["runId"], "assistant", "Linked manager reply.")
+            self.sends.append(args)
+            self.linked_message_receipts[key] = receipt
+        if self.lost_acks:
+            self.lost_acks -= 1
+            return None
+        return self.linked_message_receipts[key]
+
+    def message_item(self, conversation, address, thread_id, item_id, run_id, role, text):
+        self.snapshot["snapshotSequence"] += 1
+        ordinal = max((it.get("ordinal", 0) for it in conversation["turnItems"]), default=0) + 1
+        item = {"id": item_id, "threadId": thread_id, "runId": run_id, "ordinal": ordinal,
+                "type": f"{role}_message", "status": "completed", "text": text}
+        if isinstance(address, tuple) and role == "user":
+            item.update(creationSource="mcp", messageId=item_id)
+        conversation["turnItems"].append(item)
+        conversation.setdefault("visibleTurnItems", []).append(
+            {"sourceThreadId": thread_id, "sourceItemId": item_id,
+             "visibility": "local", "item": item})
+        for sub, req_id in self.thread_subscriptions.get(address, []):
+            sub.send_frame({"_tag": "Chunk", "requestId": req_id, "values": [{
+                "kind": "event", "sequence": self.snapshot["snapshotSequence"], "event": {
+                    "type": "turn-item.updated", "threadId": thread_id, "payload": item,
+                },
+            }]})
+
     def respond(self, handler, message):
         command = message["payload"]
         self.commands.append(command)
@@ -283,43 +384,16 @@ class Fixture:
               and command.get("text", "").strip()
               and command.get("commandId", "").startswith("okilum-")):
             uuid.UUID(command["commandId"].removeprefix("okilum-"))
-            seq = self.snapshot["snapshotSequence"] + 1
-            self.snapshot["snapshotSequence"] = seq
             thread_id = command["threadId"]
             conv = self.conversations[thread_id]
-            item_id = command.get("messageId") or f"msg-{seq}"
-            ordinal = max((it.get("ordinal", 0) for it in conv.get("turnItems", [])), default=0) + 1
-            item = {
-                "id": item_id,
-                "threadId": thread_id,
-                "runId": f"run-{seq}",
-                "ordinal": ordinal,
-                "type": "user_message",
-                "status": "completed",
-                "text": command["text"],
-            }
-            conv.setdefault("turnItems", []).append(item)
-            conv.setdefault("visibleTurnItems", []).append({
-                "sourceThreadId": thread_id,
-                "sourceItemId": item_id,
-                "visibility": "local",
-                "item": item,
-            })
+            seq = self.snapshot["snapshotSequence"] + 1
+            run_id = f"run-{seq}"
+            self.message_item(conv, thread_id, thread_id, command.get("messageId") or f"msg-{seq}",
+                              run_id, "user", command["text"])
+            if self.message_reply:
+                self.message_item(conv, thread_id, thread_id, f"reply-{seq}", run_id,
+                                  "assistant", self.message_reply)
             exit = {"_tag": "Success", "value": {"sequence": seq}}
-            for sub, req_id in self.thread_subscriptions.get(thread_id, []):
-                sub.send_frame({
-                    "_tag": "Chunk",
-                    "requestId": req_id,
-                    "values": [{
-                        "kind": "event",
-                        "sequence": seq,
-                        "event": {
-                            "type": "turn-item.updated",
-                            "threadId": thread_id,
-                            "payload": item,
-                        },
-                    }],
-                })
         if exit["_tag"] == "Success":
             self.receipts[command["commandId"]] = exit
         self.acknowledge(handler, message, exit)

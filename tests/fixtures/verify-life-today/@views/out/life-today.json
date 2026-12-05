@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "generated_at": "2031-02-12T22:15:00Z",
+  "date": "2031-02-13",
+  "final": false,
+  "note_path": "plan/Daily.md",
+  "items": [
+    {"id":"draft", "time":"09:30", "title":"Draft exhibit labels", "done":true, "source":{"path":"plan/Reference.md"}},
+    {"id":"sketch", "time":"10:45", "title":"Sketch display stands", "done":false},
+    {"id":"paper", "time":null, "title":"Sort paper samples", "done":false},
+    {"id":"layout", "time":null, "title":"Review layout", "done":false},
+    {"id":"color", "time":null, "title":"Check color swatches", "done":false},
+    {"id":"scale", "time":null, "title":"Measure prototype", "done":false},
+    {"id":"photo", "time":null, "title":"Photograph model", "done":false},
+    {"id":"boxes", "time":null, "title":"Fold sample boxes", "done":false},
+    {"id":"cards", "time":null, "title":"Index sample cards", "done":false},
+    {"id":"binder", "time":null, "title":"Label spare binder", "done":false}
+  ]
+}

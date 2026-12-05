@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use crate::{GatewayError, ManagerGateway, ThreadQuery, TimelineItem};
 
 mod journal;
+pub(crate) use journal::{publish as publish_intent, sync_directory};
 pub use journal::{MessageJournal, MessageRecord};
 
 type Result<T> = std::result::Result<T, GatewayError>;

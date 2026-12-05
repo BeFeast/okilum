@@ -10,14 +10,18 @@ use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
 mod ai_news;
+mod binding;
 mod chat;
+mod feed;
 mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+mod life_today;
 mod replies;
 mod topic;
 use chat::Chat;
+pub(super) use chat::ManagerDrafts;
 pub(super) use replies::topic::TopicReplies;
 
 const DONE_PREVIEW: usize = 4;
@@ -92,6 +96,9 @@ pub(super) struct Dashboard {
     inbox_question_notice: Option<&'static str>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
+    manager_choice: bool,
+    manager_binding_busy: bool,
+    manager_binding_error: Option<String>,
     rules_reread_status: Option<RulesRereadStatus>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
@@ -99,6 +106,8 @@ pub(super) struct Dashboard {
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     ai_news: ai_news::State,
+    life_today: life_today::State,
+    life_today_clock: Option<Task<()>>,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -231,6 +240,20 @@ fn send_t3_dashboard_rules_reread<H: Host>(
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     sync_t3_dashboard_vault(host, None, cx);
     replies::prune(host, cx);
+    if let Some(chat) = &host.navigation().t3.dashboard.manager {
+        let error = chat.read(cx).linked_availability(&host.navigation().t3);
+        let retain = error.is_some()
+            && host.navigation().t3.active_entry().is_none_or(|entry| {
+                !matches!(
+                    host.navigation().t3.manager_for(entry),
+                    ManagerMatch::Conflict { .. } | ManagerMatch::InvalidBinding(_)
+                )
+            });
+        chat.update(cx, |chat, cx| chat.set_peer_error(error, cx));
+        if retain {
+            return;
+        }
+    }
     let candidate = {
         let directory = &host.navigation().t3;
         directory
@@ -248,23 +271,25 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
             .dashboard
             .manager
             .as_ref()
-            .is_some_and(|chat| chat.read(cx).thread_id == thread.id)
+            .is_some_and(|chat| {
+                chat.read(cx)
+                    .matches_manager(&thread, &host.navigation().t3)
+            })
         {
             return;
         }
         let weak = cx.entity().downgrade();
-        let state = host.session_directory().map(Path::to_path_buf).filter(|_| {
-            let directory = &host.navigation().t3;
-            directory.active_entry().is_some_and(|entry| {
-                entry.peer.is_none() && matches!(directory.portfolio_manager(entry), Ok(None))
-            })
-        });
+        let state = host.session_directory().map(Path::to_path_buf);
         let chat = {
             let directory = &host.navigation().t3;
             cx.new(|cx| {
                 let mut chat = new_chat(thread, directory, true, weak, cx);
                 if let Some(state) = &state {
-                    chat.enable_composer(state, cx);
+                    let linked_bound = directory.active_entry().is_some_and(|entry| {
+                        matches!(directory.portfolio_manager(entry), Ok(Some((_, Some(_)))))
+                            || matches!(directory.manager_binding(entry), Some(Ok(_)))
+                    });
+                    chat.enable_composer(state, directory, linked_bound, cx);
                 }
                 chat
             })
@@ -350,12 +375,26 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         }
     }
     let scope_changed = dashboard.vault_sources != sources;
-    let news_root = sources
+    let grove_root = sources
         .as_ref()
         .filter(|sources| sources.is_vault_root())
         .map(|_| root.as_path());
-    dashboard.ai_news.sync(news_root, changes, cx);
+    dashboard.ai_news.sync(
+        grove_root,
+        changes.is_some_and(okilum_core::ai_news::changed),
+        okilum_core::ai_news::load,
+        |host| &mut host.navigation_mut().t3.dashboard.ai_news,
+        cx,
+    );
+    dashboard.life_today.sync(
+        grove_root,
+        changes.is_some_and(okilum_core::life_today::changed),
+        okilum_core::life_today::load,
+        |host| &mut host.navigation_mut().t3.dashboard.life_today,
+        cx,
+    );
     if scope_changed {
+        dashboard.life_today_clock = grove_root.map(|_| life_today::watch_date(cx));
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
         dashboard.vault_blocks = Blocks::default();
@@ -546,7 +585,10 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
     let directory = &host.navigation().t3;
     let palette = okilum_shell_kit::brand::palette(cx);
     let entry = directory.active_entry();
-    if directory.loading || entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
+    if directory.loading
+        || !directory.portfolio_loaded
+        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
+    {
         return div()
             .p_4()
             .text_sm()
@@ -570,6 +612,7 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
         .gap_3()
         .child(div().text_sm().font_semibold().child(title))
         .child(div().text_sm().text_color(palette.text_muted).child(detail))
+        .children(entry.and_then(|entry| binding::controls(host, entry, cx)))
         .child(
             h_flex()
                 .gap_2()
@@ -693,7 +736,8 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
                 .when(is_grove, |view| {
-                    view.child(ai_news::render(&directory.dashboard.ai_news, cx))
+                    view.child(life_today::render(&directory.dashboard.life_today, cx))
+                        .child(ai_news::render(&directory.dashboard.ai_news, cx))
                 })
                 .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {

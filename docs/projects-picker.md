@@ -119,7 +119,26 @@ the stage goal as one muted line, beta builds as chips with a «daily ↗» chip
 then four cards in a 2×2 grid: Waiting for you, Running now, Done today, Notes.
 Empty cards show «—». The Manager thread is listed under Running now and
 answered in the Manager panel, which has a «Write to manager…» composer; it
-sends through the same retained journal as dashboard answers.
+sends through the same retained journal as dashboard answers for local threads.
+
+### Manager conversation (#3608)
+
+For a portfolio project, the Manager is the thread in
+`projects.<slug>.manager_thread` of `state/dev/portfolio/goals.yaml`. The picker
+resolves the portfolio goal by its T3 project ID and environment. When the
+manifest and portfolio disagree, the Manager pane shows both pointers and
+requires the conflict to be resolved before opening the conversation.
+
+Choose an existing thread from the project, or create an idle Manager thread
+and save its binding. Creation waits for the first question in the composer.
+In a vault with a portfolio, choosing a Manager for a project without a
+portfolio row adds a row scoped to the project's environment and project ID.
+
+For linked threads the conversation uses the native relay and the composer
+sends through T3 MCP. A lost response retains the original request ID, and
+only an explicit retry resubmits it. An unavailable link keeps the draft.
+When the MCP sign-in or peer link changes, the previous delivery must be
+checked in T3 before deciding how to proceed.
 
 «Open in T3» opens the T3 desktop app with `t3code://threads/<env>/<thread>`
 (the Manager, else the newest top-level thread). The web page is only the

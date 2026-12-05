@@ -69,9 +69,6 @@ steps:
     region: [806, 38, 560, 720]
     text_order: [Cedar Lead, Portfolio manager is ready]
     text_absent: Cedar Manager
-  - id: read-only-manager
-    region: [806, 38, 560, 720]
-    text_absent: Write to manager
     t3_commands: 0
   - id: leave-cedar
     keys: [p]

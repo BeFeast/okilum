@@ -1,0 +1,60 @@
+# Open the root panel, replace the plan atomically, then open the daily note.
+vault: tests/fixtures/verify-life-today
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 710]
+env:
+  OKILUM_VERIFY_LIFE_TODAY_UTC: '2031-02-12T22:30:00Z'
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: today-card
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text_order: ['09:30', Draft exhibit labels, '10:45', Sketch display stands, Fold sample boxes, '2']
+    text_absent: Index sample cards
+  - id: refreshed-plan
+    vault_replace:
+      path: '@views/out/life-today.json'
+      before: Sketch display stands
+      after: Draw display stands
+      atomic: true
+    wait: 1
+    text: Draw display stands
+    text_absent: Sketch display stands
+  - id: daily-note
+    click_word: Draw
+    click_region: [20, 100, 760, 400]
+    wait: 2
+    region: [0, 38, 1366, 710]
+    text: Exhibit workshop plan
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: reopen-panel
+    keys: [a]
+    mods: [ctrl]
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 2
+    text: Draw display stands
+  - id: item-source-note
+    click: [739, 162]
+    wait: 2
+    region: [0, 38, 1366, 710]
+    text: Label reference sheet
+    text_absent: Exhibit workshop plan
