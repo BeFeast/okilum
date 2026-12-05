@@ -62,14 +62,12 @@ steps:
     t3_commands: 0
     t3_sends: []
   - id: compose
-    click_word: Write
-    click_region: [806, 640, 560, 125]
+    click: [860, 741]
     type: Please confirm the build.
     t3_sends: []
   - id: send-while-unreachable
     t3_linked_messages_offline: true
-    click_word: Send
-    click_region: [806, 640, 560, 125]
+    click: [1332, 748]
     wait: 1
     region: [806, 38, 560, 720]
     text_order: [Draft kept, Please confirm the build]
@@ -83,8 +81,7 @@ steps:
     t3_linked_message_attempts: {count: 0, ids: 0}
   - id: lose-receipt-after-commit
     t3_lost_acks: 1
-    click_word: Retry
-    click_region: [806, 640, 560, 125]
+    click: [1301, 748]
     wait: 2
     region: [806, 38, 560, 720]
     text_order: [Please confirm the build, Linked manager reply, Retry same message]
@@ -93,8 +90,7 @@ steps:
       - {environment: workstation, thread: shared-manager, contains: Please confirm the build}
     t3_linked_message_attempts: {count: 1, ids: 1}
   - id: same-request-on-explicit-retry
-    click_word: Retry
-    click_region: [806, 640, 560, 125]
+    click: [1301, 748]
     wait: 2
     region: [806, 38, 560, 720]
     text_order: [Please confirm the build, Linked manager reply, Write to manager]

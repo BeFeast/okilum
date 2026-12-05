@@ -26,7 +26,7 @@ t3_projects:
         - {id: cedar, title: Cedar Studio, workspaceRoot: /example/cedar}
       threads:
         - &suggested {threadId: candidate, projectId: spruce, title: Possible Manager, status: idle,
-                      model: Codex, providerInstanceId: codex, runtimeMode: read-only, pinned: true}
+                      model: Codex, providerInstanceId: codex, runtimeMode: read-only, pinned: true, updatedAt: '{now}'}
       thread_details:
         candidate: *suggested
       conversations:

@@ -51,6 +51,8 @@ struct Goal {
     title: Option<String>,
     #[serde(skip)]
     area: Option<String>,
+    #[serde(skip)]
+    manager_manifest: Option<Result<catalog::ManagerBinding, String>>,
     /// The declared folder is scratch or archived (rule C1): the goal promotes
     /// no T3 project and its folder-only row appears only in search.
     #[serde(skip)]
@@ -83,7 +85,12 @@ impl Portfolio {
     }
 
     pub fn source_present(vault: &Path) -> bool {
-        std::fs::symlink_metadata(vault.join(GOALS)).is_ok()
+        !matches!(std::fs::symlink_metadata(vault.join(GOALS)), Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    pub fn manager_manifest(&self, slug: &str) -> Option<&Result<catalog::ManagerBinding, String>> {
+        self.projects.get(slug)?.manager_manifest.as_ref()
     }
 
     pub fn load(vault: &Path) -> Option<Self> {
@@ -131,6 +138,11 @@ impl Portfolio {
             goal.vault = real
                 .as_deref()
                 .map(|folder| vault.join(folder.strip_prefix(&root).expect("checked above")));
+            goal.manager_manifest = real.as_deref().and_then(|folder| {
+                catalog::ManagerBinding::read(folder)
+                    .map_err(|error| format!("{error:#}"))
+                    .transpose()
+            });
             // C4: a declared folder that is not there is never taken as clean.
             goal.missing = explicit && real.is_none();
             if goal.title.is_none() {

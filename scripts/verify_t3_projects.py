@@ -285,7 +285,7 @@ class Fixture:
         if thread_id not in details:
             summary = {"threadId": thread_id, "projectId": args["projectId"], "title": args["title"],
                        "status": "idle", "model": "Codex", "providerInstanceId": "codex",
-                       "runtimeMode": "read-only"}
+                       "runtimeMode": "read-only", "updatedAt": datetime.now(timezone.utc).isoformat()}
             peer.setdefault("threads", []).append(summary)
             details[thread_id] = summary
             peer.setdefault("conversations", {})[thread_id] = {

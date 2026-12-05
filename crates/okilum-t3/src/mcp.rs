@@ -180,19 +180,38 @@ impl McpGateway {
         tool_result(result?)
     }
 
-    fn operation_scope(&self, token: &StoredToken, environment: Option<&str>) -> GatewayResult<String> {
+    fn operation_scope(
+        &self,
+        token: &StoredToken,
+        environment: Option<&str>,
+    ) -> GatewayResult<String> {
         let mut hash = Sha256::new();
         hash.update(token.access_token.as_bytes());
         if let Some(environment) = environment {
             let result = self.call_with_token(token, "t3_environment_links", json!({}))?;
-            let link = result["links"].as_array().and_then(|links| {
-                links.iter().find(|link| link["environmentId"] == environment)
-            }).ok_or_else(|| GatewayError::Protocol("This T3 environment is no longer linked.".into()))?;
-            let expires = link["expiresAt"].as_str().filter(|stamp| !stamp.is_empty())
-                .ok_or_else(|| GatewayError::Protocol("T3 did not identify the active link.".into()))?;
+            let link = result["links"]
+                .as_array()
+                .and_then(|links| {
+                    links
+                        .iter()
+                        .find(|link| link["environmentId"] == environment)
+                })
+                .ok_or_else(|| {
+                    GatewayError::Protocol("This T3 environment is no longer linked.".into())
+                })?;
+            let expires = link["expiresAt"]
+                .as_str()
+                .filter(|stamp| !stamp.is_empty())
+                .ok_or_else(|| {
+                    GatewayError::Protocol("T3 did not identify the active link.".into())
+                })?;
             match link["status"].as_str() {
                 Some("reachable") => {}
-                Some("unreachable") => return Err(GatewayError::Unreachable("Linked environment unreachable".into())),
+                Some("unreachable") => {
+                    return Err(GatewayError::Unreachable(
+                        "Linked environment unreachable".into(),
+                    ))
+                }
                 _ => return Err(GatewayError::Protocol("The T3 link has expired.".into())),
             }
             hash.update(b"\0");
@@ -203,11 +222,16 @@ impl McpGateway {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    fn checked_operation_token(&self, scope: &str, environment: Option<&str>) -> GatewayResult<StoredToken> {
+    fn checked_operation_token(
+        &self,
+        scope: &str,
+        environment: Option<&str>,
+    ) -> GatewayResult<StoredToken> {
         let token = self.current_token()?;
         if self.operation_scope(&token, environment)? != scope {
             return Err(GatewayError::Protocol(
-                "T3 sign-in or link changed. Check the earlier operation in T3 before retrying.".into(),
+                "T3 sign-in or link changed. Check the earlier operation in T3 before retrying."
+                    .into(),
             ));
         }
         Ok(token)

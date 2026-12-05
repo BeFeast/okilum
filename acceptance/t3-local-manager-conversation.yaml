@@ -53,8 +53,7 @@ steps:
     text_order: [Cedar Lead, Write to manager]
     t3_commands: 0
   - id: type-draft
-    click_word: Write
-    click_region: [806, 640, 560, 125]
+    click: [860, 741]
     type: What should we test?
     t3_commands: 0
   - id: lose-receipt-after-commit
@@ -63,7 +62,7 @@ steps:
     wait: 2
     region: [806, 38, 560, 720]
     text_order: [What should we test, Local manager reply, Retry same message]
-    t3_commands: &first
+    t3_commands:
       - {type: message.dispatch, threadId: chosen, text: What should we test?}
     t3_receipts: 1
   - id: retry-exact-command

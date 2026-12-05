@@ -43,9 +43,12 @@ impl Directory {
     pub(super) fn manager_for<'a>(&'a self, entry: &'a T3Entry) -> ManagerMatch<'a> {
         match self.portfolio_manager(entry) {
             Err(error) => return ManagerMatch::InvalidBinding(error),
-            Ok(Some((_, manager))) => {
+            Ok(Some((slug, manager))) => {
                 let project = linked::raw_project_id(entry);
-                let manifest = match self.manager_binding(entry) {
+                let manifest = self.manager_binding(entry).or_else(|| {
+                    self.portfolio.as_ref()?.manager_manifest(slug)
+                });
+                let manifest = match manifest {
                     Some(Ok(manifest)) => Some(manifest),
                     Some(Err(error)) => return ManagerMatch::InvalidBinding(error),
                     None => None,
