@@ -459,7 +459,11 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             ManagerMatch::InvalidBinding(error) => {
                 ("Invalid manager binding".to_owned(), error.to_owned())
             }
-            ManagerMatch::Conflict { portfolio, manifest, manifest_project } => (
+            ManagerMatch::Conflict {
+                portfolio,
+                manifest,
+                manifest_project,
+            } => (
                 "Conflicting manager bindings".to_owned(),
                 format!(
                     "Portfolio: {}. Manifest: {manifest} (project {manifest_project}).",

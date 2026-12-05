@@ -20,7 +20,9 @@ impl Directory {
         self.portfolio.as_ref().map_or(Ok(None), |portfolio| {
             portfolio.manager_goal(
                 entry,
-                self.identity.as_ref().map(|identity| identity.environment_id.as_str()),
+                self.identity
+                    .as_ref()
+                    .map(|identity| identity.environment_id.as_str()),
             )
         })
     }
@@ -37,7 +39,10 @@ impl Directory {
                 };
                 if let Some(manifest) = manifest.filter(|manifest| {
                     Some(manifest.thread_id.as_str()) != manager
-                        || manifest.project_id.as_deref().is_some_and(|id| id != project)
+                        || manifest
+                            .project_id
+                            .as_deref()
+                            .is_some_and(|id| id != project)
                 }) {
                     return ManagerMatch::Conflict {
                         portfolio: manager,

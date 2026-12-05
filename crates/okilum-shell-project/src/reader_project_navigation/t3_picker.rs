@@ -74,15 +74,13 @@ pub struct Directory {
 
 impl Directory {
     pub fn uses_local_manager(&self) -> bool {
-        self.active_id
-            .as_ref()
-            .is_none_or(|id| {
-                self.portfolio_loaded
-                    && self.local_managers.contains(id)
-                    && self.entry(id).is_some_and(|entry| {
-                        matches!(self.portfolio_manager(entry), Ok(None))
-                    })
-            })
+        self.active_id.as_ref().is_none_or(|id| {
+            self.portfolio_loaded
+                && self.local_managers.contains(id)
+                && self
+                    .entry(id)
+                    .is_some_and(|entry| matches!(self.portfolio_manager(entry), Ok(None)))
+        })
     }
 
     pub fn gateway_for(&self, project: &Project) -> Option<Arc<dyn okilum_t3::ManagerGateway>> {
