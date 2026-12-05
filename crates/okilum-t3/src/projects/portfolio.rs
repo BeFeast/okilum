@@ -44,6 +44,7 @@ struct Goal {
     t3: Vec<String>,
     vault: Option<PathBuf>,
     env: Option<String>,
+    manager_thread: Option<String>,
     cadence: Cadence,
     title: Option<String>,
     #[serde(skip)]
@@ -59,6 +60,20 @@ struct Goal {
 }
 
 impl Portfolio {
+    /// Resolve the same goal identity used by the picker. Ambiguous ownership
+    /// must not fall through to a different Manager.
+    pub fn manager_goal<'a>(
+        &'a self,
+        entry: &T3Entry,
+        local_environment: Option<&str>,
+    ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
+        match self.listed_by(entry, local_environment).as_slice() {
+            [] => Ok(None),
+            [slug] => Ok(Some((slug, self.projects[*slug].manager_thread.as_deref()))),
+            _ => Err("More than one portfolio goal lists this T3 project."),
+        }
+    }
+
     pub fn load(vault: &Path) -> Option<Self> {
         let root = vault.canonicalize().ok()?;
         let source = root.join(GOALS).canonicalize().ok()?;
