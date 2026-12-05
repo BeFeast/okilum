@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 240550,
+      "max_lines": 240700,
       "measured": {
         "lines": 240215,
         "commit": "Pilot a separate Reader outline integration test harness (#3517)",
@@ -11,6 +11,13 @@
         "reason": "Moved the crate root into src/lib.rs and 10 Reader outline GPUI tests outside src into tests/reader_outline.rs. Remeasured after integrating main (#3527, epic #3241)."
       },
       "raised": [
+        {
+          "to": 240700,
+          "from": 240550,
+          "pr": "#3619",
+          "date": "2026-12-05",
+          "reason": "Three direct pushes to main on 05.12 (5b6f8ce4f Now Feed snapshot warnings, 2b5c657e3 count-only Waiting snapshots, 6a86f3305 Logs optional module) added 122 lines to okilum-shell without the pre-merge gate; main measured 240672 and every PR's fast check went red on this budget. Moving that Now Feed / Settings code into okilum-shell-* crates is follow-up work for epic #3241."
+        },
         {
           "to": 241400,
           "from": 241000,
