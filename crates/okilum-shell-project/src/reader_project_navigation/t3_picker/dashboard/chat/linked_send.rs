@@ -11,6 +11,7 @@ pub(super) struct LinkedSend {
     busy: bool,
     error: Option<String>,
     records_loaded: bool,
+    checked_message: Option<String>,
 }
 
 fn pending(journal: &MessageJournal) -> anyhow::Result<Option<MessageRecord>> {
@@ -56,8 +57,23 @@ impl LinkedSend {
             busy: true,
             error: None,
             records_loaded: false,
+            checked_message: None,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LinkedAction {
+    Send,
+    Retry,
+    Check,
+    Confirm,
+    Discard,
+}
+
+enum LinkedOutcome {
+    Resolved,
+    Checked(bool),
 }
 
 impl Chat {
@@ -67,28 +83,57 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.linked_action(
+            if retry {
+                LinkedAction::Retry
+            } else {
+                LinkedAction::Send
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn linked_action(&mut self, action: LinkedAction, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(send), Some(environment), Some(input)) =
             (&mut self.linked_send, &self.linked_environment, &self.input)
         else {
             return;
         };
-        if self.loading
-            || self.error.is_some()
-            || self.peer_error.is_some()
-            || send.busy
-            || !send.records_loaded
-        {
+        if send.busy || !send.records_loaded {
+            return;
+        }
+        if action == LinkedAction::Send && send.pending.is_some() {
+            send.error = Some("Resolve the pending send before sending another message.".into());
+            cx.notify();
+            return;
+        }
+        let dispatch = matches!(action, LinkedAction::Send | LinkedAction::Retry);
+        if dispatch && (self.loading || self.error.is_some() || self.peer_error.is_some()) {
             return;
         }
         let draft = input.read(cx).value().to_string();
         let previous = send.pending.clone();
-        if retry != previous.is_some() || (!retry && draft.trim().is_empty()) {
+        if action == LinkedAction::Send {
+            if draft.trim().is_empty() {
+                return;
+            }
+        } else if previous.is_none() {
+            return;
+        }
+        if action == LinkedAction::Confirm
+            && previous.as_ref().map(|r| &r.message.client_request_id)
+                != send.checked_message.as_ref()
+        {
             return;
         }
         let text = previous.as_ref().map_or_else(
             || draft.trim().to_owned(),
             |record| record.message.text.clone(),
         );
+        let checked_id = previous
+            .as_ref()
+            .map(|r| r.message.client_request_id.clone());
         let journal = send.journal.clone();
         let gateway = send.gateway.clone();
         let environment = environment.clone();
@@ -96,31 +141,27 @@ impl Chat {
         let retained_draft = self.draft.clone();
         send.busy = true;
         send.error = None;
+        send.checked_message = None;
         cx.spawn_in(window, async move |chat, cx| {
             let sent_text = text.clone();
-            let (result, records) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = (|| {
-                        let record = match previous {
-                            Some(record) => record,
-                            None => journal.prepare_linked(
-                                &text,
-                                gateway.manager_operation_scope(Some(&environment))?,
-                            )?,
-                        };
-                        journal.send_linked(&*gateway, &environment, &project, &record)
-                    })();
-                    (result, pending(&journal))
-                })
-                .await;
-            if result.is_ok() {
+            let (result, records) = cx.background_executor().spawn(async move {
+                let result = match action {
+                    LinkedAction::Send | LinkedAction::Retry => journal
+                        .send_linked(&*gateway, &environment, &project, &text, previous.as_ref())
+                        .map(|_| LinkedOutcome::Resolved),
+                    LinkedAction::Check => gateway
+                        .linked_message_visible(&environment, &project, previous.as_ref().unwrap())
+                        .map(LinkedOutcome::Checked).map_err(Into::into),
+                    LinkedAction::Confirm | LinkedAction::Discard => journal
+                        .clear_linked(previous.as_ref().unwrap())
+                        .map(|_| LinkedOutcome::Resolved),
+                };
+                (result, pending(&journal))
+            }).await;
+            if matches!(&result, Ok(LinkedOutcome::Resolved)) {
                 if let Some((drafts, key)) = retained_draft {
                     let mut drafts = drafts.borrow_mut();
-                    if drafts
-                        .get(&key)
-                        .is_some_and(|draft| draft.trim() == sent_text)
-                    {
+                    if drafts.get(&key).is_some_and(|draft| draft.trim() == sent_text) {
                         drafts.remove(&key);
                     }
                 }
@@ -137,20 +178,30 @@ impl Chat {
                         send.error = Some(error.to_string());
                     }
                 }
-                if let Err(error) = result {
-                    send.error = Some(format!(
-                        "{error}. Draft kept. Send manually when reconnected."
-                    ));
-                } else if let Some(input) = &chat.input {
-                    if input.read(cx).value().trim() == sent_text {
-                        input.update(cx, |input, cx| input.set_value("", window, cx));
-                        chat.remember_draft("");
+                match result {
+                    Err(error) if dispatch && send.records_loaded && send.pending.is_none() => {
+                        send.error = Some(format!("{error}. Draft kept. Send manually when reconnected."));
+                    }
+                    Err(error) => send.error = Some(error.to_string()),
+                    Ok(LinkedOutcome::Checked(true)) => {
+                        send.checked_message = checked_id;
+                        send.error = Some("A matching message is visible in this Manager thread. Confirm if it is yours.".into());
+                    }
+                    Ok(LinkedOutcome::Checked(false)) => {
+                        send.error = Some("No matching recent message in this Manager thread. Check T3 before discarding.".into());
+                    }
+                    Ok(LinkedOutcome::Resolved) => {
+                        if let Some(input) = &chat.input {
+                            if input.read(cx).value().trim() == sent_text {
+                                input.update(cx, |input, cx| input.set_value("", window, cx));
+                                chat.remember_draft("");
+                            }
+                        }
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
         cx.notify();
     }
 
@@ -167,6 +218,11 @@ impl Chat {
             && self.error.is_none()
             && self.peer_error.is_none();
         let pending = send.pending.as_ref().map(|r| r.message.text.clone());
+        let checked = send
+            .pending
+            .as_ref()
+            .is_some_and(|r| send.checked_message.as_ref() == Some(&r.message.client_request_id));
+        let recovery_ready = !send.busy && send.records_loaded;
         v_flex()
             .px_3()
             .pb_3()
@@ -193,6 +249,45 @@ impl Chat {
                     div()
                         .text_sm()
                         .child(format!("Awaiting confirmation: {text}")),
+                )
+            })
+            .when(pending.is_some(), |row| {
+                row.child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("linked-delivered-clear")
+                                .small()
+                                .outline()
+                                .disabled(!recovery_ready)
+                                .label(if checked {
+                                    "Confirm delivered"
+                                } else {
+                                    "Delivered — clear"
+                                })
+                                .on_click(cx.listener(move |chat, _, window, cx| {
+                                    chat.linked_action(
+                                        if checked {
+                                            LinkedAction::Confirm
+                                        } else {
+                                            LinkedAction::Check
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("linked-discard-pending")
+                                .small()
+                                .outline()
+                                .disabled(!recovery_ready)
+                                .label("Discard")
+                                .on_click(cx.listener(|chat, _, window, cx| {
+                                    chat.linked_action(LinkedAction::Discard, window, cx);
+                                })),
+                        ),
                 )
             })
             .child(

@@ -92,6 +92,17 @@ steps:
     wait: 2
     region: [806, 38, 560, 720]
     text_order: [No manager thread, Create manager thread]
+  - id: lose-create-reply
+    t3_lost_acks: 1
+    click_word: Create
+    click_region: [806, 38, 560, 720]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: No manager thread
+    t3_sends: []
+    t3_manager_creates:
+      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+    state_files: {t3-manager-creates/*/intent.json: 1}
   - id: create-empty-and-bind
     click_word: Create
     click_region: [806, 38, 560, 720]
@@ -102,3 +113,11 @@ steps:
     t3_sends: []
     t3_manager_creates:
       - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+    state_files: {t3-manager-creates/*/intent.json: 0}
+    vault_text:
+      state/dev/portfolio/goals.yaml: |
+        projects:
+          # Existing goal; preserve this comment.
+          t3-7085c3b925b287bf: {"env":"workstation","t3":["cedar"],"title":"Cedar Studio","manager_thread":"{t3_created_manager}"}
+          spruce: {manager_thread: "candidate", t3: [spruce], env: workstation, cadence: hot}

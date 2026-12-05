@@ -134,6 +134,10 @@ class Fixture:
                         elif name == "t3_thread_launch" and fixture.linked_messages:
                             with fixture.lock:
                                 value = fixture.create_manager(args)
+                                if fixture.lost_acks:
+                                    fixture.lost_acks -= 1
+                                    self.close_connection = True
+                                    return
                         elif name == "t3_thread_send" and fixture.pending is not None:
                             with fixture.lock:
                                 fixture.sends.append(args)
@@ -172,7 +176,19 @@ class Fixture:
                                                             "message": "Linked environment unreachable.",
                                                         }}})
                                     return
-                                value = {"thread": peer["thread_details"][args["threadId"]]}
+                                thread = args["threadId"]
+                                value = {"thread": peer["thread_details"][thread]}
+                                if fixture.linked_messages:
+                                    conversation = peer.get("conversations", {}).get(thread, {})
+                                    items = conversation.get("turnItems", [])
+                                    value["items"] = [
+                                        {"position": pos, "type": item["type"],
+                                         "text": item.get("text"), "textTruncated": False,
+                                         "creationSource": item.get("creationSource"),
+                                         "sourceThreadId": thread,
+                                         "messageId": item.get("messageId")}
+                                        for pos, item in enumerate(items)
+                                    ][-args.get("limit", 100):]
                             else:
                                 raise AssertionError(f"Unexpected tool: {name}")
                         result = {"structuredContent": value}
@@ -320,6 +336,8 @@ class Fixture:
         ordinal = max((it.get("ordinal", 0) for it in conversation["turnItems"]), default=0) + 1
         item = {"id": item_id, "threadId": thread_id, "runId": run_id, "ordinal": ordinal,
                 "type": f"{role}_message", "status": "completed", "text": text}
+        if isinstance(address, tuple) and role == "user":
+            item.update(creationSource="mcp", messageId=item_id)
         conversation["turnItems"].append(item)
         conversation.setdefault("visibleTurnItems", []).append(
             {"sourceThreadId": thread_id, "sourceItemId": item_id,

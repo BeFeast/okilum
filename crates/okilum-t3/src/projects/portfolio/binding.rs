@@ -24,11 +24,8 @@ impl ManagerBindingEdit {
             "Portfolio path has changed or contains a symlink"
         );
         let source = std::fs::read_to_string(&path)?;
-        let portfolio = Portfolio::load(&root).context("Cannot read the portfolio")?;
-        ensure!(
-            std::fs::read_to_string(&path)? == source,
-            "Portfolio changed; try again"
-        );
+        let portfolio =
+            Portfolio::from_source(&root, &root, &source).context("Cannot read the portfolio")?;
         let (slug, new_row) = match portfolio
             .manager_goal(entry, Some(environment))
             .map_err(anyhow::Error::msg)?
@@ -159,20 +156,18 @@ impl ManagerBindingEdit {
                     format!("okilum-{}", uuid::Uuid::new_v4()),
                     title.to_owned(),
                 );
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&path)?;
-                file.write_all(&serde_json::to_vec(&intent)?)?;
-                file.sync_all()?;
-                #[cfg(unix)]
-                std::fs::File::open(&directory)?.sync_all()?;
+                let bytes = serde_json::to_vec(&intent)?;
+                crate::chat::publish_intent(&path, |file| file.write_all(&bytes))?;
                 intent
             }
             Err(error) => return Err(error.into()),
         };
         let thread = gateway.create_empty_manager(peer, project, &fixed_title, &request, &scope)?;
-        self.save(state, &thread)
+        let portfolio = self.save(state, &thread)?;
+        std::fs::remove_file(path)
+            .context("Manager bound, but its creation journal could not be cleared")?;
+        crate::chat::sync_directory(&directory)?;
+        Ok(portfolio)
     }
 }
 
@@ -220,4 +215,121 @@ fn insert_pair(source: &mut String, mapping: Node<'_>, entry: &str) -> Result<()
     };
     source.insert_str(first.start_byte(), &format!("{entry}{newline}{indent}"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::entry;
+    use super::*;
+    use crate::mcp::tests::{current_tools, fake_t3_with_tools, gateway, structured, token};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const SOURCE: &str = "projects:\n  # Keep Cedar’s note\n  cedar: {env: peer, t3: [cedar], manager_thread: null} # Keep inline\n  other:\n    t3: [other]\n    title: 'Other #2'\n";
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let path = root.join(GOALS);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, SOURCE).unwrap();
+        (temp, root, path)
+    }
+
+    #[test]
+    fn binding_updates_only_the_selected_yaml_scalar_and_checks_the_source_revision() {
+        let (temp, root, path) = fixture();
+        let entry = entry("cedar", "/workspace/cedar");
+        let edit = ManagerBindingEdit::open(&root, &entry, "peer", "cedar").unwrap();
+        let expected = SOURCE.replace("manager_thread: null", "manager_thread: \"cedar-manager\"");
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected);
+        let state = temp.path().join("state");
+        let saved = edit.save(&state, "cedar-manager").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(
+            saved.manager_goal(&entry, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+        std::fs::write(&path, SOURCE).unwrap();
+        let edit = ManagerBindingEdit::open(&root, &entry, "peer", "cedar").unwrap();
+        let changed = format!("# Updated elsewhere\n{SOURCE}");
+        std::fs::write(&path, &changed).unwrap();
+        assert!(edit.save(&state, "cedar-manager").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn lost_creation_reply_reuses_intent_and_success_allows_a_fresh_creation() {
+        let (temp, root, path) = fixture();
+        let entry = entry("cedar", "/workspace/cedar");
+        let state = temp.path().join("state");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = requests.clone();
+        let mut tools = current_tools();
+        tools["tools"].as_array_mut().unwrap().extend([
+            json!({"name": "t3_thread_launch"}),
+            json!({"name": "t3_environment_links"}),
+        ]);
+        let server = fake_t3_with_tools(tools, move |tool, args| match tool {
+            "t3_environment_links" => structured(json!({"links":[{
+                "environmentId":"peer", "status":"reachable", "expiresAt":"2099-01-01T00:00:00Z"
+            }]})),
+            "t3_thread_launch" => {
+                assert_eq!(args["environmentId"], "peer");
+                assert_eq!(args["projectId"], "cedar");
+                assert!(args.get("message").is_none());
+                let key = args["clientRequestId"].as_str().unwrap().to_owned();
+                let mut requests = observed.lock().unwrap();
+                requests.push(key.clone());
+                if requests.len() == 1 {
+                    return serde_json::Value::Null;
+                }
+                structured(
+                    json!({"threadId":format!("created-{key}"), "projectId":"cedar", "runId":null}),
+                )
+            }
+            "t3_thread_read" => structured(json!({
+                "thread": {"threadId":args["threadId"],"projectId":"cedar"}
+            })),
+            _ => panic!("unexpected tool {tool}"),
+        });
+        let gateway = gateway(&server, Some(token("good")));
+        let create = || {
+            ManagerBindingEdit::open(&root, &entry, "peer", "cedar")
+                .unwrap()
+                .create(
+                    &state,
+                    &gateway,
+                    &server.origin,
+                    "peer",
+                    Some("peer"),
+                    "cedar",
+                    "Cedar Manager",
+                )
+        };
+        assert!(create().is_err(), "the first launch had no receipt");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+        let directory = std::fs::read_dir(state.join("t3-manager-creates"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(directory.join("intent.json").is_file());
+        create().unwrap();
+        assert!(!directory.join("intent.json").exists());
+        let first = requests.lock().unwrap()[0].clone();
+        assert_eq!(requests.lock().unwrap()[1], first);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("created-{first}")));
+        std::fs::write(&path, SOURCE).unwrap();
+        create().unwrap();
+        let second = requests.lock().unwrap()[2].clone();
+        assert_ne!(first, second);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("created-{second}")));
+        assert!(!directory.join("intent.json").exists());
+    }
 }

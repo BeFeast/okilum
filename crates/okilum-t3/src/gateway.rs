@@ -82,6 +82,17 @@ impl std::error::Error for GatewayError {}
 
 pub type GatewayResult<T> = Result<T, GatewayError>;
 
+/// A checked route with its original credential. Preparing it performs
+/// only reads. The caller must retain the request ID before dispatching.
+pub(crate) type LinkedMessageDispatch<'a> =
+    Box<dyn FnOnce(&OutgoingMessage) -> GatewayResult<SendReceipt> + 'a>;
+
+pub struct LinkedMessageRoute<'a> {
+    pub(crate) scope: String,
+    pub(crate) after_position: i64,
+    pub(crate) dispatch: LinkedMessageDispatch<'a>,
+}
+
 /// The operations the Project tab needs from the server that runs an area's
 /// manager. Calls block; run them off the UI thread.
 pub trait ManagerGateway: Send + Sync {
@@ -141,16 +152,28 @@ pub trait ManagerGateway: Send + Sync {
         Err(GatewayError::NotConnected)
     }
 
-    fn send_linked_message(
+    fn prepare_linked_message(
         &self,
         environment_id: &str,
         project_id: &str,
-        scope: &str,
-        message: &OutgoingMessage,
-    ) -> GatewayResult<SendReceipt> {
-        let _ = (environment_id, project_id, scope, message);
+        thread_id: &str,
+        retained_scope: Option<&str>,
+    ) -> GatewayResult<LinkedMessageRoute<'_>> {
+        let _ = (environment_id, project_id, thread_id, retained_scope);
         Err(GatewayError::Unsupported {
             tool: "t3_thread_send".into(),
+        })
+    }
+
+    fn linked_message_visible(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        record: &crate::chat::MessageRecord,
+    ) -> GatewayResult<bool> {
+        let _ = (environment_id, project_id, record);
+        Err(GatewayError::Unsupported {
+            tool: "t3_thread_read".into(),
         })
     }
 

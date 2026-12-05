@@ -14,6 +14,8 @@ pub struct MessageRecord {
     pub receipt: Option<SendReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_position: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,24 +98,14 @@ impl MessageJournal {
     /// Retain the same preallocated identity whose local typed annotation has
     /// already been committed. Never mint another ID or replace a collision.
     pub fn prepare_message(&self, message: OutgoingMessage) -> Result<MessageRecord> {
-        self.prepare_scoped(message, None)
-    }
-
-    pub fn prepare_linked(&self, text: &str, scope: String) -> Result<MessageRecord> {
-        let _lock = self.linked_lock()?;
-        ensure!(
-            self.records()?
-                .iter()
-                .all(|record| record.receipt.is_some()),
-            "Retry the unconfirmed message before sending another."
-        );
-        self.prepare_scoped(OutgoingMessage::queue(&self.thread_id, text), Some(scope))
+        self.prepare_scoped(message, None, None)
     }
 
     fn prepare_scoped(
         &self,
         message: OutgoingMessage,
         linked_scope: Option<String>,
+        after_position: Option<i64>,
     ) -> Result<MessageRecord> {
         ensure!(!message.text.trim().is_empty(), "the message is empty");
         ensure!(
@@ -128,6 +120,7 @@ impl MessageJournal {
             message,
             receipt: None,
             linked_scope,
+            after_position,
         };
         self.validate(&record)?;
         // Refuse to mask damaged retained operations with a new message.
@@ -150,7 +143,8 @@ impl MessageJournal {
             record.linked_scope.is_none(),
             "linked message requires its explicit route"
         );
-        self.send_with(record, |_, message| gateway.send_message(message))
+        let disk = self.retained(record)?;
+        self.send_with(disk, |message| gateway.send_message(message))
     }
 
     pub fn send_linked(
@@ -158,36 +152,88 @@ impl MessageJournal {
         gateway: &dyn ManagerGateway,
         environment_id: &str,
         project_id: &str,
-        record: &MessageRecord,
+        text: &str,
+        retry: Option<&MessageRecord>,
     ) -> Result<MessageRecord> {
         let _lock = self.linked_lock()?;
-        self.send_with(record, |scope, message| {
-            let scope = scope.ok_or_else(|| {
-                crate::GatewayError::Protocol("Missing linked operation scope.".into())
-            })?;
-            gateway.send_linked_message(environment_id, project_id, scope, message)
-        })
+        let retry = retry.map(|record| self.retained(record)).transpose()?;
+        if let Some(record) = retry.as_ref().filter(|record| record.receipt.is_some()) {
+            return Ok(record.clone());
+        }
+        let retained_scope = match &retry {
+            Some(record) => Some(
+                record
+                    .linked_scope
+                    .as_deref()
+                    .context("Missing linked operation scope")?,
+            ),
+            None => {
+                ensure!(
+                    self.records()?
+                        .iter()
+                        .all(|record| record.receipt.is_some()),
+                    "Resolve the pending send before sending another message."
+                );
+                None
+            }
+        };
+        // Every read that can stop dispatch runs before publishing a new
+        // pending record. A failed preflight leaves only the user's draft.
+        let route = gateway.prepare_linked_message(
+            environment_id,
+            project_id,
+            &self.thread_id,
+            retained_scope,
+        )?;
+        let record = match retry {
+            Some(record) => record,
+            None => self.prepare_scoped(
+                OutgoingMessage::queue(&self.thread_id, text),
+                Some(route.scope),
+                Some(route.after_position),
+            )?,
+        };
+        self.send_with(record, route.dispatch)
+    }
+
+    /// Resolve a pending operation locally. A stale window may neither
+    /// discard a different intent nor resend the one just removed.
+    pub fn clear_linked(&self, record: &MessageRecord) -> Result<()> {
+        let _lock = self.linked_lock()?;
+        let disk = self.retained(record)?;
+        ensure!(
+            disk.linked_scope.is_some(),
+            "Missing linked operation scope"
+        );
+        if disk.receipt.is_none() {
+            std::fs::remove_file(self.path(&disk)?)?;
+            sync_directory(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    fn retained(&self, record: &MessageRecord) -> Result<MessageRecord> {
+        let disk: MessageRecord = serde_json::from_slice(&std::fs::read(self.path(record)?)?)?;
+        self.validate(&disk)?;
+        ensure!(
+            disk.message == record.message
+                && disk.linked_scope == record.linked_scope
+                && disk.created_at_millis == record.created_at_millis
+                && disk.after_position == record.after_position,
+            "the retained message identity changed; nothing was sent"
+        );
+        Ok(disk)
     }
 
     fn send_with(
         &self,
-        record: &MessageRecord,
-        dispatch: impl FnOnce(
-            Option<&str>,
-            &OutgoingMessage,
-        ) -> crate::gateway::GatewayResult<SendReceipt>,
+        disk: MessageRecord,
+        dispatch: impl FnOnce(&OutgoingMessage) -> crate::gateway::GatewayResult<SendReceipt>,
     ) -> Result<MessageRecord> {
-        self.validate(record)?;
-        let disk: MessageRecord = serde_json::from_slice(&std::fs::read(self.path(record)?)?)?;
-        self.validate(&disk)?;
-        ensure!(
-            disk.message == record.message && disk.linked_scope == record.linked_scope,
-            "the retained message identity changed; nothing was sent"
-        );
         if disk.receipt.is_some() {
             return Ok(disk);
         }
-        let receipt = dispatch(disk.linked_scope.as_deref(), &disk.message)?;
+        let receipt = dispatch(&disk.message)?;
         ensure!(
             receipt.thread_id == self.thread_id,
             "T3 acknowledged another manager's message"
@@ -197,6 +243,7 @@ impl MessageJournal {
             message: disk.message,
             receipt: Some(receipt),
             linked_scope: disk.linked_scope,
+            after_position: disk.after_position,
         };
         let temporary = self
             .directory
@@ -239,7 +286,7 @@ impl MessageJournal {
 
 /// No final record exists until the complete, synced intent is published.
 /// Interrupted temporary writes cannot poison a subsequent journal read.
-fn publish(
+pub(crate) fn publish(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
@@ -260,7 +307,7 @@ fn publish(
     result
 }
 
-fn sync_directory(directory: &Path) -> Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::File::open(directory)?.sync_all()?;
     #[cfg(not(unix))]

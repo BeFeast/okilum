@@ -99,8 +99,11 @@ impl Portfolio {
         if !source.starts_with(&root) {
             return None;
         }
-        let mut portfolio: Self =
-            serde_yaml::from_str(&std::fs::read_to_string(source).ok()?).ok()?;
+        Self::from_source(vault, &root, &std::fs::read_to_string(source).ok()?)
+    }
+
+    fn from_source(vault: &Path, root: &Path, source: &str) -> Option<Self> {
+        let mut portfolio: Self = serde_yaml::from_str(source).ok()?;
         let dev_areas = Path::new(GOALS)
             .ancestors()
             .nth(2)
@@ -120,7 +123,7 @@ impl Portfolio {
             });
             let real = normal.and_then(|relative| {
                 let folder = root.join(relative).canonicalize().ok()?;
-                (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
+                (folder.starts_with(root) && folder.is_dir()).then_some(folder)
             });
             // C1 classifies the declared path, not what is on disk now: a
             // deleted or unsynced scratch folder is still scratch. Only
@@ -134,10 +137,10 @@ impl Portfolio {
                         .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
             }) || real
                 .as_deref()
-                .is_some_and(|folder| archived_in_vault(folder, &root));
+                .is_some_and(|folder| archived_in_vault(folder, root));
             goal.vault = real
                 .as_deref()
-                .map(|folder| vault.join(folder.strip_prefix(&root).expect("checked above")));
+                .map(|folder| vault.join(folder.strip_prefix(root).expect("checked above")));
             goal.manager_manifest = real.as_deref().and_then(|folder| {
                 catalog::ManagerBinding::read(folder)
                     .map_err(|error| format!("{error:#}"))
@@ -325,7 +328,7 @@ fn archived_in_vault(folder: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
 
-    fn entry(id: &str, root: &str) -> T3Entry {
+    pub(super) fn entry(id: &str, root: &str) -> T3Entry {
         T3Entry {
             id: id.into(),
             peer: None,

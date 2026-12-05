@@ -771,15 +771,25 @@ impl ManagerGateway for PairedGateway {
         self.mcp.manager_operation_scope(environment)
     }
 
-    fn send_linked_message(
+    fn prepare_linked_message(
         &self,
         environment_id: &str,
         project_id: &str,
-        scope: &str,
-        message: &OutgoingMessage,
-    ) -> GatewayResult<SendReceipt> {
+        thread_id: &str,
+        retained_scope: Option<&str>,
+    ) -> GatewayResult<crate::LinkedMessageRoute<'_>> {
         self.mcp
-            .send_linked_message(environment_id, project_id, scope, message)
+            .prepare_linked_message(environment_id, project_id, thread_id, retained_scope)
+    }
+
+    fn linked_message_visible(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        record: &crate::chat::MessageRecord,
+    ) -> GatewayResult<bool> {
+        self.mcp
+            .linked_message_visible(environment_id, project_id, record)
     }
 
     fn verify_manager_target(

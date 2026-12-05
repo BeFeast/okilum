@@ -71,6 +71,8 @@ steps:
     wait: 1
     region: [806, 38, 560, 720]
     text_order: [Draft kept, Please confirm the build]
+    text_absent: Awaiting confirmation
+    state_files: {t3-linked-messages/*/*.json: 0}
     t3_linked_message_attempts: {count: 0, ids: 0}
     t3_sends: []
   - id: reconnect-without-dispatch
@@ -81,7 +83,7 @@ steps:
     t3_linked_message_attempts: {count: 0, ids: 0}
   - id: lose-receipt-after-commit
     t3_lost_acks: 1
-    click: [1301, 748]
+    click: [1332, 748]
     wait: 2
     region: [806, 38, 560, 720]
     text_order: [Please confirm the build, Linked manager reply, Retry same message]
@@ -97,3 +99,33 @@ steps:
     text_absent: Retry same message
     t3_sends: *delivery
     t3_linked_message_attempts: {count: 2, ids: 1}
+  - id: send-before-renewal
+    click: [860, 741]
+    type: Second question.
+    keys_after_type: [Return]
+    t3_lost_acks: 1
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Second question, Awaiting confirmation]
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: renewal-refuses-old-retry
+    t3_link_expiry: {workstation: '2099-02-01T00:00:00Z'}
+    click: [1301, 748]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: link changed
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: check-target-thread
+    click_word: Delivered
+    click_region: [808, 600, 558, 148]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [matching message, Confirm delivered]
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: clear-delivered
+    click_word: Confirm
+    click_region: [1080, 640, 285, 105]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_absent: Awaiting confirmation
+    t3_linked_message_attempts: {count: 3, ids: 2}
