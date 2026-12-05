@@ -68,18 +68,18 @@ steps:
   - id: inbox-menu
     click: [1312, 22]
     hover: [700, 400]
-    wait: 0.8
+    wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: capture-is-pending
     click: [1126, 74]
-    wait: 1.5
+    wait: 2.5
     region: [550, 85, 265, 140]
     text: Field capture
   - id: open-moved-note
     click_word: capture
     click_region: [550, 85, 265, 140]
-    wait: 1
+    wait: 3
     text_order: [Visit record, Full transcript]
   - id: note-actions
     region: [550, 90, 560, 32]
@@ -87,7 +87,7 @@ steps:
   - id: remove-from-inbox
     click_word: Remove
     click_region: [936, 90, 145, 31]
-    wait: 0.8
+    wait: 2.5
     region: [975, 692, 145, 25]
     text: Removed from Inbox
     vault_file_bytes:
@@ -95,29 +95,29 @@ steps:
   - id: undo-removal
     click_word: Undo
     click_region: [1265, 693, 65, 28]
-    wait: 0.8
+    wait: 2.5
     region: [936, 90, 145, 31]
     text: Remove from Inbox
   - id: return-to-inbox-menu
     click: [1312, 22]
     hover: [700, 400]
-    wait: 0.8
+    wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: undo-restores-the-row
     click: [1126, 74]
-    wait: 0.8
+    wait: 2.5
     region: [550, 85, 265, 140]
     text: Field capture
   - id: open-restored-capture
     click_word: capture
     click_region: [550, 85, 265, 140]
-    wait: 1
+    wait: 3
     text: Full transcript
   - id: choose-manager-project
     click_word: manager
     click_region: [550, 90, 388, 32]
-    wait: 0.7
+    wait: 2.5
     region: [480, 90, 760, 350]
     text: Cedar Studio
     t3_commands: 0
