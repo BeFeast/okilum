@@ -82,8 +82,11 @@ steps:
     wait: 3
     text_order: [Visit record, Full transcript]
   - id: note-actions
-    region: [550, 90, 560, 32]
-    text_order: [Ask manager, Ask AI, Remove from Inbox]
+    region: [798, 90, 89, 32]
+    text: Ask manager
+  - id: ask-ai-is-visible
+    region: [891, 90, 46, 32]
+    text: Ask A
   - id: remove-from-inbox
     click_word: Remove
     click_region: [936, 90, 145, 31]
@@ -114,9 +117,14 @@ steps:
     click_region: [550, 85, 265, 140]
     wait: 3
     text: Full transcript
+  - id: ask-ai-without-the-module
+    click: [916, 104]
+    wait: 2
+    region: [650, 630, 710, 130]
+    text: Second brain
+    t3_commands: 0
   - id: choose-manager-project
-    click_word: manager
-    click_region: [550, 90, 388, 32]
+    click: [842, 104]
     wait: 2.5
     region: [480, 90, 760, 350]
     text: Cedar Studio
@@ -125,7 +133,7 @@ steps:
     click_word: Cedar
     click_region: [480, 115, 760, 300]
     wait: 2
-    region: [840, 35, 526, 730]
+    region: [813, 44, 550, 714]
     text_order: [Cedar Lead, Note context]
     text_absent: Cedar Manager
     t3_commands: 0
