@@ -1,4 +1,5 @@
-# Play and pause using Space, then use Right to seek the paused video.
+# Play using Space, check inactivity and pointer reveal, then pause and
+# use Right to seek.
 generate:
   - path: Transport.mp4
     kind: video
@@ -18,6 +19,14 @@ steps:
   - id: keyboard-play
     keys: [space]
     wait: 0.75
+  - id: overlay-auto-hide
+    wait: 2.25
+    region: [340, 693, 90, 33]
+    text_absent: "0:10"
+  - id: overlay-reveal-on-pointer
+    hover: [390, 300]
+    region: [340, 693, 90, 33]
+    text: "0:10"
   - id: keyboard-pause
     keys: [space]
   - id: keyboard-seek-five-seconds
