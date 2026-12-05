@@ -87,7 +87,10 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         r.preview_file("clip.mp4", window, cx)
     });
     visual.run_until_parked();
-    assert!(visual.debug_bounds("media-open-system").is_some());
+    assert!(
+        reader_viewer_chrome::tests::measured_bounds(visual, "media-open-system").is_some(),
+        "the file viewer header must render its system-open action"
+    );
     reader.update_in(visual, |r, window, cx| {
         r.preview_file("canvas/read-only.canvas", window, cx)
     });
