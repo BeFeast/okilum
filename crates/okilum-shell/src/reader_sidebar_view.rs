@@ -1,20 +1,11 @@
 use super::*;
+#[cfg(any(unix, windows))]
+use reader_sidebar::tree_chrome::creation_destination;
+pub(super) use reader_sidebar::tree_chrome::{tree_row_base, TREE_ROW_HEIGHT};
 
 /// One row of the browsing sidebar (#369).
 #[derive(Clone)]
 pub(super) enum SideItem {
-    /// Recent / Pinned rows. The sidebar stopped emitting them when those
-    /// lists moved to the title bar (#1508); the row renderer is kept until
-    /// the tree-row work of #1594 lands, then removed with it.
-    #[allow(dead_code)]
-    Entry {
-        section: reader_sidebar::Section,
-        path: String,
-        label: String,
-        meta: Option<String>,
-        location: Option<String>,
-        folder: bool,
-    },
     Empty(&'static str),
     Tree(reader_tree::Row),
     /// The name gets its own full-width row; options cannot shrink its input.
@@ -58,27 +49,6 @@ fn append_creation_rows(
     ));
 }
 
-/// The inline create row's «in: …» (#1512): the tree's root is «/» (the
-/// vault root, or the project's folder inside a project), any other folder
-/// its name; the tooltip says it in full.
-#[cfg(any(unix, windows))]
-fn creation_destination(scope: &str, folder: &str) -> (SharedString, SharedString) {
-    if folder == scope || folder.is_empty() {
-        let tooltip = if scope.is_empty() || folder.is_empty() {
-            "Vault root"
-        } else {
-            "Project root"
-        };
-        return ("in: /".into(), tooltip.into());
-    }
-    let name = folder.rsplit('/').next().unwrap_or(folder);
-    let mut label: String = name.chars().take(12).collect();
-    if name.chars().count() > 12 {
-        label.push('…');
-    }
-    (format!("in: {label}").into(), folder.to_owned().into())
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum TreeKey {
     Down,
@@ -96,19 +66,6 @@ pub(super) const VAULT_DOT_SLOT: f32 = 16.;
 /// The project's avatar in the sidebar header (#1627).
 const SIDEBAR_AVATAR: f32 = 18.;
 
-/// Every sidebar tree row, inline create and rename rows included.
-pub(super) const TREE_ROW_HEIGHT: f32 = 28.;
-
-pub(super) fn tree_row_base(id: SharedString) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .w_full()
-        .h(px(TREE_ROW_HEIGHT))
-        .gap(px(6.))
-        .pr_2()
-        .rounded(px(6.))
-        .whitespace_nowrap()
-}
 pub(super) const HIDDEN_FILES_MENU: &str = "Show hidden files";
 /// One sidebar header action (#1512): a 28 px button and its 2 px gap.
 pub(super) const SIDEBAR_ACTION_SLOT: f32 = 30.;
@@ -375,6 +332,82 @@ pub(super) fn reader_item_menu(
 }
 
 impl Reader {
+    pub(super) fn render_inbox_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.inbox_opened.as_deref()?;
+        let sidebar = self.sidebar_path.clone()?;
+        if self.selected_file() != path {
+            return None;
+        }
+        let item = self.inbox.iter().find(|item| item.path == path)?.clone();
+        let root = self.vault_root.clone();
+        let click = cx.listener(move |this, _, window, cx| {
+            if this.vault_root == root && this.selected_file() == item.path {
+                this.change_inbox(
+                    sidebar.clone(),
+                    root.clone(),
+                    item.clone(),
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        });
+        Some(reader_sidebar::inbox::remove_button(click).into_any_element())
+    }
+
+    fn change_inbox(
+        &mut self,
+        sidebar: PathBuf,
+        root: PathBuf,
+        item: reader_sidebar::InboxItem,
+        undo: Option<reader_sidebar::inbox::Removal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use reader_sidebar::inbox;
+        cx.spawn_in(window, async move |this, cx| {
+            let task_path = sidebar.clone();
+            let task_root = root.clone();
+            let task_item = item.clone();
+            let task = cx.background_executor().spawn(async move {
+                match undo {
+                    Some(removal) => {
+                        inbox::undo(&task_path, &task_item.path, &removal).map(|()| None)
+                    }
+                    None => inbox::remove(&task_path, &task_root, &task_item).map(Some),
+                }
+            });
+            let result = task.await;
+            let weak = this.clone();
+            let _ = this.update_in_own_window(cx, |this, window, cx| match result {
+                Ok(removal) => {
+                    cx.set_global(inbox::Changed(sidebar.clone()));
+                    if let Some(removal) = removal.filter(|_| this.vault_root == root) {
+                        reader_toast::push(
+                            inbox::removed_notice(move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.change_inbox(
+                                        sidebar.clone(),
+                                        root.clone(),
+                                        item.clone(),
+                                        Some(removal.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                            Some(Duration::from_secs(8)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                Err(error) => reader_toast::error(error.to_string(), window, cx),
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_navigation.active.is_some() {
             self.show_vault_files(window, cx);
@@ -462,6 +495,7 @@ impl Reader {
         self.workbench_scroll = ScrollHandle::new();
         self.inbox.clear();
         self.inbox_source = None;
+        self.inbox_opened = None;
         self.recent_expanded = false;
         self.tree_revealed.clear();
     }
@@ -513,8 +547,10 @@ impl Reader {
             return;
         }
         self.inbox_source = Some(self.vault.clone());
+        self.inbox_scan = self.inbox_scan.wrapping_add(1);
+        let scan = self.inbox_scan;
         let vault = self.vault.clone();
-        let root = self.vault_root.clone();
+        let sidebar = self.sidebar_path.clone();
         let mut first_seen = self.sidebar.first_seen.clone();
         let baseline = self.sidebar.baseline_taken;
         cx.spawn(async move |this, cx| {
@@ -522,22 +558,22 @@ impl Reader {
             let (items, first_seen) = cx
                 .background_executor()
                 .spawn(async move {
-                    let items = reader_sidebar::compute_inbox(
+                    let items = reader_sidebar::inbox::inventory(
                         &compute_vault,
                         &mut first_seen,
                         baseline,
-                        reader_sidebar::now(),
-                        |rel| reader_sidebar::birth_time(&root, rel),
+                        sidebar.as_deref(),
                     );
                     (items, first_seen)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A newer inventory superseded this computation.
-                if !this
-                    .inbox_source
-                    .as_ref()
-                    .is_some_and(|source| Arc::ptr_eq(source, &vault))
+                if this.inbox_scan != scan
+                    || !this
+                        .inbox_source
+                        .as_ref()
+                        .is_some_and(|source| Arc::ptr_eq(source, &vault))
                 {
                     return;
                 }
@@ -1465,7 +1501,6 @@ impl Reader {
         use gpui_component::menu::DropdownMenu as _;
         use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
         use okilum_core::vault::EntryKind;
-        use reader_sidebar::Section;
         let p = brand::palette(cx);
         let tokens = brand::reader_palette(cx);
         let entity = cx.entity().downgrade();
@@ -1473,7 +1508,6 @@ impl Reader {
         let items = self.sidebar_items_named(&vault_name::shown(&self.vault_root, cx));
         let pinned: Rc<std::collections::BTreeSet<String>> =
             Rc::new(self.sidebar.pinned.iter().cloned().collect());
-        let current = self.selected_file().to_owned();
         // A folder's index note opened through the folder lights the folder.
         let tree_current = self.tree_current();
         // The selection stays visible when the tree loses focus: New note /
@@ -1686,90 +1720,6 @@ impl Reader {
                     .text_color(tokens.text_faint)
                     .child(text)
                     .into_any_element(),
-                SideItem::Entry {
-                    section,
-                    path,
-                    label,
-                    meta,
-                    location,
-                    folder,
-                } => {
-                    let group = SharedString::from(format!("side-{}-{path}", section.label()));
-                    let is_current = path == current;
-                    let on = pinned.contains(&path);
-                    let open_path = path.clone();
-                    let open_entity = entity.clone();
-                    let open_act = act.clone();
-                    row_base(group.clone())
-                        .when(location.is_some(), |row| row.h(px(44.)))
-                        .tooltip({
-                            let path = path.clone();
-                            move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(path.clone())
-                                    .build(window, cx)
-                            }
-                        })
-                        .debug_selector({
-                            let group = group.clone();
-                            move || group.to_string()
-                        })
-                        .group(group.clone())
-                        .pl(px(10.))
-                        .cursor_pointer()
-                        .when(is_current, |d| {
-                            d.bg(p.selected).font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!is_current, |d| d.hover(move |d| d.bg(tokens.hover)))
-                        .child(
-                            Icon::new(if folder {
-                                IconName::Folder
-                            } else {
-                                IconName::FileText
-                            })
-                            .small()
-                            .text_color(p.text_muted),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(div().text_ellipsis().child(label))
-                                .when_some(location, |column, location| {
-                                    column.child(
-                                        div()
-                                            .debug_selector({
-                                                let group = group.clone();
-                                                move || format!("{group}-location")
-                                            })
-                                            .text_size(px(12.))
-                                            .line_height(px(16.))
-                                            .text_color(p.text_muted)
-                                            .text_ellipsis()
-                                            .child(location),
-                                    )
-                                }),
-                        )
-                        .when_some(meta, |d, meta| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(tokens.text_faint)
-                                    .child(meta),
-                            )
-                        })
-                        .when(section != Section::Inbox, |d| {
-                            d.child(pin(path.clone(), group.clone(), on))
-                        })
-                        .on_click(move |_, window, cx| {
-                            let path = open_path.clone();
-                            open_act(&open_entity, window, cx, &|this, window, cx| {
-                                this.activate_side_entry(&path, folder, window, cx)
-                            })
-                        })
-                        .into_any_element()
-                }
                 SideItem::Tree(row) => {
                     use okilum_core::vault_descriptor::NestedBoundary;
                     let directory = row.kind == EntryKind::Directory;
