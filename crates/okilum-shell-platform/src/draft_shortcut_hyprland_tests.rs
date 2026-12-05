@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 const CMD: &str = "okilum --new-draft";
 const NEW_CMD: &str = "'/opt/o k/okilum' --new-draft";
+/// A portable AppImage renamed to a name Hyprlang would cut at `#`.
+const HASH_CMD: &str = "'/home/u/Okilum #2.AppImage' --new-draft";
 
 fn shortcut(text: &str) -> Shortcut {
     Shortcut::parse(text).unwrap()
@@ -20,17 +22,23 @@ fn key_m() -> Shortcut {
 }
 
 /// Main config states (module doc, `M`). `M1` is the user's config, `M2`
-/// adds Okilum's block; the other four are the `MX` cases.
+/// adds Okilum's block and `M2Indented` the same block reindented; the
+/// others are the `MX` cases.
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum M {
     M0,
     M1,
     M2,
+    M2Indented,
     MExtra,
     MOther,
     MDamaged,
     MTwice,
+    /// Okilum's include line without its markers.
+    MStray,
+    /// The markers reworded by more than whitespace, the include between them.
+    MReworded,
 }
 
 /// Binding file states (module doc, `B`). `B1*` are files Okilum generated;
@@ -43,6 +51,7 @@ enum B {
     B1,
     B1KeyM,
     B1NewCmd,
+    B1HashCmd,
     BUser,
     BLatin1,
     BDangling,
@@ -52,7 +61,14 @@ enum B {
     BOldHeader,
 }
 
-const MX: [M; 4] = [M::MExtra, M::MOther, M::MDamaged, M::MTwice];
+const MX: [M; 6] = [
+    M::MExtra,
+    M::MOther,
+    M::MDamaged,
+    M::MTwice,
+    M::MStray,
+    M::MReworded,
+];
 const FOREIGN: [B; 4] = [B::BUser, B::BLatin1, B::BDangling, B::BLink];
 const TAMPERED: [B; 3] = [B::BEdited, B::BAppended, B::BOldHeader];
 
@@ -90,10 +106,14 @@ fn main_bytes(m: M, syntax: Syntax, dir: &Path) -> Option<Vec<u8>> {
         M::M0 => return None,
         M::M1 => String::new(),
         M::M2 => block,
+        // Review 105597 finding 1: a formatter indents the block.
+        M::M2Indented => format!("  {c} {BEGIN}  \n\t{include}\t\n    {c} {END} \r\n"),
         M::MExtra => format!("{c} {BEGIN}\n{include}\n{}{c} {END}\n", user_bind(syntax)),
         M::MOther => format!("{c} {BEGIN}\n{other}\n{c} {END}\n"),
         M::MDamaged => format!("{c} {BEGIN}\n{include}\n"),
         M::MTwice => format!("{block}{block}"),
+        M::MStray => format!("  {include}\n"),
+        M::MReworded => format!("{c}{BEGIN}\n{include}\n{c}{END}\n"),
     };
     let mut bytes = user_config(syntax);
     bytes.extend(tail.as_bytes());
@@ -109,6 +129,7 @@ fn binding_entries(b: B, syntax: Syntax, dir: &Path) -> Vec<(String, Entry)> {
         B::B1 => file(ours),
         B::B1KeyM => file(binding_file(syntax, key_m(), CMD)),
         B::B1NewCmd => file(binding_file(syntax, key_n(), NEW_CMD)),
+        B::B1HashCmd => file(binding_file(syntax, key_n(), HASH_CMD)),
         B::BUser => file(user_bind(syntax).to_owned()),
         B::BLatin1 => {
             let mut bytes = format!("{} caf", syntax.comment()).into_bytes();
@@ -187,6 +208,8 @@ enum Op {
     Enable,
     ChangeKey,
     Refresh,
+    /// Refresh after the AppImage was renamed to a name with `#`.
+    RefreshHash,
     Disable,
     Uninstall,
 }
@@ -196,6 +219,7 @@ fn run(op: Op, dir: &Path) -> anyhow::Result<()> {
         Op::Enable => enable(dir, key_n(), CMD, None),
         Op::ChangeKey => enable(dir, key_m(), CMD, None),
         Op::Refresh => refresh_in(dir, || Ok(NEW_CMD.to_owned()), None),
+        Op::RefreshHash => refresh_in(dir, || Ok(HASH_CMD.to_owned()), None),
         Op::Disable => disable(dir, None).map(drop),
         Op::Uninstall => {
             let mut listed = owned(dir)?;
@@ -391,6 +415,30 @@ fn table() -> Vec<Row> {
     for m in MX {
         one(r, &format!("refresh MX {m:?}"), &[Refresh], (m, B1), None);
     }
+    // Review 105597 finding 3: M0 wins over BT for refresh.
+    for b in TAMPERED {
+        one(
+            r,
+            &format!("refresh M0 BT {b:?}: nothing"),
+            &[Refresh],
+            (M0, b),
+            Some((M0, b)),
+        );
+    }
+    // Review 105597 finding 2: Hyprlang would run the command cut at `#`.
+    rows.push(Row {
+        tag: "refresh M2 B1: conf cannot run the new command".to_owned(),
+        op: RefreshHash,
+        before: ((M0, B0), (M2, B1)),
+        after: None,
+    });
+    rows.push(Row {
+        tag: "refresh M2 B1: lua runs the new command".to_owned(),
+        op: RefreshHash,
+        before: ((M2, B1), (M0, B0)),
+        after: Some(((M2, B1HashCmd), (M0, B0))),
+    });
+    let r = &mut rows;
 
     // Disable and uninstall.
     one(r, "remove M2 B1", &removal, (M2, B1), Some((M1, B0)));
@@ -416,6 +464,53 @@ fn table() -> Vec<Row> {
         &removal,
         (M0, B0),
         Some((M0, B0)),
+    );
+
+    // Review 105597 finding 1: an indented block is still Okilum's, and its
+    // whole lines go, indentation included.
+    one(
+        r,
+        "remove M2Indented B1",
+        &removal,
+        (M2Indented, B1),
+        Some((M1, B0)),
+    );
+    one(
+        r,
+        "remove M2Indented B0",
+        &removal,
+        (M2Indented, B0),
+        Some((M1, B0)),
+    );
+    for b in FOREIGN {
+        one(
+            r,
+            &format!("remove M2Indented BF {b:?}: block includes it"),
+            &removal,
+            (M2Indented, b),
+            None,
+        );
+    }
+    one(
+        r,
+        "enable M2Indented B1: no change",
+        &[Enable],
+        (M2Indented, B1),
+        Some((M2Indented, B1)),
+    );
+    one(
+        r,
+        "enable M2Indented B0: repair B",
+        &[Enable],
+        (M2Indented, B0),
+        Some((M2Indented, B1)),
+    );
+    one(
+        r,
+        "refresh M2Indented B1: new command",
+        &[Refresh],
+        (M2Indented, B1),
+        Some((M2Indented, B1NewCmd)),
     );
     for b in FOREIGN {
         // BLatin1: review 105451 finding 4 (non-UTF-8 foreign file).
@@ -924,4 +1019,95 @@ fn hyprland_enable_rollback_keeps_the_binding_an_include_still_needs() {
     let mut want = expected(&dir, ((M::M1, B::B1), (M::M0, B::B0)));
     want.insert("hyprland.lua".to_owned(), Entry::File(edited));
     assert_eq!(snapshot(&dir), want);
+}
+
+const CONF_OLD: &str = r#"[{"modmask":12,"key":"N","submap":"","description":"Okilum: New draft","dispatcher":"exec","arg":"okilum --new-draft"}]"#;
+const CONF_NEW: &str = r#"[{"modmask":12,"key":"N","submap":"","description":"Okilum: New draft","dispatcher":"exec","arg":"'/opt/o k/okilum' --new-draft"}]"#;
+const LUA_LIVE: &str = r#"[{"modmask":12,"key":"N","submap":"","description":"Okilum: New draft","dispatcher":"__lua","arg":"7"}]"#;
+const LUA_ERROR: &str = r#"["hyprland.lua:3: unexpected symbol near ')'"]"#;
+/// What Hyprland answers when the config has no errors.
+const NO_ERRORS: &str = "[\n\t\"\"\n]\n";
+
+/// Review 105597 finding 2: Hyprland answers `ok` to `reload` but keeps the
+/// old launch command. Refresh reports it, keeps the rewritten binding, and
+/// checks again at the next launch, when the file no longer changes.
+#[test]
+fn hyprland_refresh_checks_the_compositor_runs_the_current_command() {
+    let refresh =
+        |dir: &Path, socket: &Path| refresh_in(dir, || Ok(NEW_CMD.to_owned()), Some(socket));
+    let moved = |syntax| match syntax {
+        Syntax::Lua => ((M::M2, B::B1NewCmd), (M::M0, B::B0)),
+        Syntax::Conf => ((M::M0, B::B0), (M::M2, B::B1NewCmd)),
+    };
+
+    // hyprland.conf: the IPC shows the bind's command.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    build(dir, ((M::M0, B::B0), (M::M2, B::B1)));
+    let socket = dir.join("test.sock");
+    let fake = compositor(
+        &socket,
+        vec![("reload config-only", "ok"), ("j/binds", CONF_OLD)],
+    );
+    let error = refresh(dir, &socket).unwrap_err();
+    fake.join().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("still runs `okilum --new-draft`"),
+        "{error:#}"
+    );
+    assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Conf)));
+    fs::remove_file(&socket).unwrap();
+    // The next launch: the file is current, the compositor is not.
+    let fake = compositor(
+        &socket,
+        vec![
+            ("j/binds", CONF_OLD),
+            ("reload config-only", "ok"),
+            ("j/binds", CONF_NEW),
+        ],
+    );
+    refresh(dir, &socket).unwrap();
+    fake.join().unwrap();
+    fs::remove_file(&socket).unwrap();
+    // Everything current: no reload.
+    let fake = compositor(&socket, vec![("j/binds", CONF_NEW)]);
+    refresh(dir, &socket).unwrap();
+    fake.join().unwrap();
+    assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Conf)));
+
+    // hyprland.lua: a syntax error elsewhere keeps the old binds, and the
+    // IPC cannot show a Lua bind's command, so the config errors decide.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    build(dir, ((M::M2, B::B1), (M::M0, B::B0)));
+    let socket = dir.join("test.sock");
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "ok"),
+            ("j/binds", LUA_LIVE),
+            ("j/configerrors", LUA_ERROR),
+        ],
+    );
+    let error = refresh(dir, &socket).unwrap_err();
+    fake.join().unwrap();
+    assert!(error.to_string().contains("unexpected symbol"), "{error:#}");
+    assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Lua)));
+    fs::remove_file(&socket).unwrap();
+    // The next launch, after the user fixed the error.
+    let fake = compositor(
+        &socket,
+        vec![
+            ("j/binds", LUA_LIVE),
+            ("j/configerrors", LUA_ERROR),
+            ("reload config-only", "ok"),
+            ("j/binds", LUA_LIVE),
+            ("j/configerrors", NO_ERRORS),
+        ],
+    );
+    refresh(dir, &socket).unwrap();
+    fake.join().unwrap();
+    assert_eq!(snapshot(dir), expected(dir, moved(Syntax::Lua)));
 }

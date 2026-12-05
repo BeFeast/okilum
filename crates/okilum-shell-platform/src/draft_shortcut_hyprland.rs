@@ -18,11 +18,19 @@
 //!
 //! Main config `M` (followed through symlinks):
 //! - `M0` absent, or not a regular file.
-//! - `M1` no Okilum markers (any bytes, also non-UTF-8).
+//! - `M1` no Okilum markers and no reference to the binding file (any bytes,
+//!   also non-UTF-8).
 //! - `M2` exactly one block whose only line is the include Okilum writes for
-//!   this syntax's binding file.
+//!   this syntax's binding file. Each of the three lines is compared without
+//!   its leading and trailing whitespace, because Hyprland ignores it and a
+//!   formatter may indent the block. Removing the block removes those three
+//!   whole lines, indentation included.
 //! - `MX` anything else with a marker: a user line inside the block, another
-//!   include, a lone marker, two blocks.
+//!   include, a lone marker, two blocks. Also any line outside the block,
+//!   other than a whole-line comment, that names `okilum-new-draft`: the
+//!   include left behind after its markers were deleted or reworded. Removing
+//!   `B` would then leave Hyprland sourcing a missing file, and adding a block
+//!   would load the binding twice.
 //!
 //! Binding file `B` (the reserved name itself, never followed):
 //! - `B0` nothing at that name.
@@ -41,20 +49,37 @@
 //! Disable and uninstall check both syntaxes, whether or not the main config
 //! still exists: a user may have renamed `hyprland.conf` to a backup.
 //!
-//! | M  | B  | enable / key change               | refresh                    | disable / uninstall           |
-//! |----|----|-----------------------------------|----------------------------|-------------------------------|
-//! | M0 | *  | refuse: no Hyprland config        | nothing to do              | see the B column alone        |
-//! | M0 | B0 | –                                 | –                          | nothing to do                 |
-//! | M0 | B1 | –                                 | –                          | remove B                      |
-//! | M0 | BF | –                                 | –                          | leave B alone                 |
-//! | M1 | B0 | create B, add the block           | refuse: not installed      | nothing to do                 |
-//! | M1 | B1 | replace B if it differs, add block| refuse: block missing      | remove B                      |
-//! | M1 | BF | refuse: B is the user's           | refuse                     | leave B alone                 |
-//! | M2 | B0 | create B (repair)                 | refuse: B missing          | remove the block              |
-//! | M2 | B1 | replace B if it differs           | replace B if command moved | remove the block, then B      |
-//! | M2 | BF | refuse: B is the user's           | refuse                     | refuse: block includes it     |
-//! | *  | BT | refuse                            | refuse                     | refuse                        |
-//! | MX | *  | refuse                            | refuse                     | refuse                        |
+//! | M  | B  | enable / key change               | refresh                         | disable / uninstall           |
+//! |----|----|-----------------------------------|---------------------------------|-------------------------------|
+//! | M0 | *  | refuse: no Hyprland config        | nothing to do (also for `BT`)   | see the B column alone        |
+//! | M0 | B0 | –                                 | –                               | nothing to do                 |
+//! | M0 | B1 | –                                 | –                               | remove B                      |
+//! | M0 | BF | –                                 | –                               | leave B alone                 |
+//! | M1 | B0 | create B, add the block           | refuse: not installed           | nothing to do                 |
+//! | M1 | B1 | replace B if it differs, add block| refuse: block missing           | remove B                      |
+//! | M1 | BF | refuse: B is the user's           | refuse                          | leave B alone                 |
+//! | M2 | B0 | create B (repair)                 | refuse: B missing               | remove the block              |
+//! | M2 | B1 | replace B if it differs           | see "Refresh" below             | remove the block, then B      |
+//! | M2 | BF | refuse: B is the user's           | refuse                          | refuse: block includes it     |
+//! | *  | BT | refuse                            | refuse                          | refuse                        |
+//! | MX | *  | refuse                            | refuse                          | refuse                        |
+//!
+//! The `M0` row wins over `* BT` for enable and refresh: without a main
+//! config Hyprland reads no binding file, so refresh has nothing to keep
+//! current and leaves `B` alone. For disable and uninstall `M0` defers to
+//! the `B` column, so `M0 BT` refuses there.
+//!
+//! `M2` with an indented block (only whitespace added around the three lines)
+//! follows the `M2` rows; any other change to them is `MX`.
+//!
+//! Refresh on `M2 B1` compares the command in `B` with the current launch
+//! command:
+//! - same: `B` stays;
+//! - different: `B` is rewritten with the current command;
+//! - different, and `hyprland.conf` cannot run the current command (it
+//!   contains `#` or `$`; Hyprlang cuts a line at `#`, even inside quotes):
+//!   refuse, `B` stays, and the error says the shortcut still starts the old
+//!   location.
 //!
 //! With Hyprland's IPC socket available, enable refuses a key another bind
 //! uses, and after the change it reloads and requires exactly one bind on the
@@ -62,6 +87,16 @@
 //! the compositor still has Okilum's bind, and requires that bind to be gone:
 //! Hyprland answers `ok` to `reload` even when a config error makes it keep
 //! the old binds. A failed check undoes the change like a failed write.
+//!
+//! Refresh checks the running compositor every time, not only after it
+//! rewrote `B`, so a reload that failed at an earlier launch is retried: it
+//! requires exactly one bind on the key with Okilum's description, and for
+//! `hyprland.conf` that bind's command must be the current one. The IPC
+//! cannot show the command of a Lua bind, and Hyprland keeps every old bind
+//! when `hyprland.lua` fails to load, so for Lua `hyprctl configerrors` must
+//! be empty. If the check fails, refresh reloads once and checks again; if
+//! it still fails, refresh reports it and keeps the rewritten `B`, the only
+//! binding that can start Okilum once Hyprland loads its config again.
 //!
 //! # Applying a change
 //!
@@ -77,6 +112,10 @@
 //!   refuses;
 //! - remove: the entry is renamed aside, then deleted only if it is what was
 //!   checked; otherwise it goes back without overwriting a newer file.
+//!
+//! This covers a writer that replaces the path. A writer that edits the file
+//! in place and still holds it open can write after the check; that edit goes
+//! with the replaced or removed file.
 //!
 //! Something Okilum cannot put back stays beside the config under a
 //! `.okilum-new-draft-*` name that the error message reports.
@@ -392,6 +431,9 @@ fn include_block(syntax: Syntax, binding: &Path) -> anyhow::Result<String> {
     Ok(format!("{comment} {BEGIN}\n{line}\n{comment} {END}\n"))
 }
 
+/// What every Okilum binding file name starts with, for both syntaxes.
+const BINDING_STEM: &str = "okilum-new-draft";
+
 /// What a main config holds of Okilum's.
 enum Include {
     /// `M1`.
@@ -405,22 +447,26 @@ fn inspect_include(config: &[u8], syntax: Syntax, binding: &Path) -> anyhow::Res
     let begin = format!("{} {BEGIN}", syntax.comment());
     let end = format!("{} {END}", syntax.comment());
     let lines: Vec<&[u8]> = config.split_inclusive(|byte| *byte == b'\n').collect();
-    let trimmed = |line: &[u8]| -> Vec<u8> {
-        let mut line = line.to_vec();
-        while line
-            .last()
-            .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
-        {
-            line.pop();
-        }
-        line
-    };
-    let is = |line: &[u8], marker: &str| trimmed(line) == marker.as_bytes();
+    // Hyprland ignores the whitespace around a line, and so does Okilum.
+    let is = |line: &[u8], text: &str| line.trim_ascii() == text.as_bytes();
     let Some(start) = lines.iter().position(|line| is(line, &begin)) else {
         ensure!(
             !lines.iter().any(|line| is(line, &end)),
             "The Okilum block in the Hyprland config is damaged; remove it by hand"
         );
+        if let Some(line) = lines.iter().map(|line| line.trim_ascii()).find(|line| {
+            !line.starts_with(syntax.comment().as_bytes())
+                && line
+                    .windows(BINDING_STEM.len())
+                    .any(|window| window == BINDING_STEM.as_bytes())
+        }) {
+            bail!(
+                "The Hyprland config refers to Okilum's shortcut file outside Okilum's block \
+                 (`{}`), so Okilum cannot tell whether Hyprland still loads it; remove that \
+                 line by hand and try again",
+                String::from_utf8_lossy(line)
+            );
+        }
         return Ok(Include::Absent);
     };
     let Some(length) = lines[start..].iter().position(|line| is(line, &end)) else {
@@ -428,7 +474,7 @@ fn inspect_include(config: &[u8], syntax: Syntax, binding: &Path) -> anyhow::Res
     };
     let include = include_line(syntax, binding).ok();
     ensure!(
-        length == 2 && include.is_some_and(|line| trimmed(lines[start + 1]) == line.as_bytes()),
+        length == 2 && include.is_some_and(|line| is(lines[start + 1], &line)),
         "The Okilum block in the Hyprland config holds lines Okilum did not write; \
          move them out of the block or remove the block by hand"
     );
@@ -439,6 +485,16 @@ fn inspect_include(config: &[u8], syntax: Syntax, binding: &Path) -> anyhow::Res
         "The Hyprland config has more than one Okilum block; remove them by hand"
     );
     Ok(Include::Present { rest })
+}
+
+/// [`inspect_include`] for the main config at `main`; the message names it.
+fn inspect_main(
+    main: &Path,
+    config: &[u8],
+    syntax: Syntax,
+    binding: &Path,
+) -> anyhow::Result<Include> {
+    inspect_include(config, syntax, binding).map_err(|error| anyhow!("{}: {error}", main.display()))
 }
 
 fn with_block(config: &[u8], block: &str) -> Vec<u8> {
@@ -832,6 +888,10 @@ struct Bind {
     submap: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    dispatcher: String,
+    #[serde(default)]
+    arg: String,
 }
 
 fn bound(binds: &[Bind], key: Shortcut) -> Vec<&Bind> {
@@ -886,6 +946,60 @@ fn ours_live(socket: &Path) -> anyhow::Result<bool> {
         .any(|bind| bind.description == DESCRIPTION))
 }
 
+/// Whether `syntax` runs `command` as written: Hyprlang cuts a line at `#`,
+/// even inside quotes, and expands `$` variables.
+fn bindable(syntax: Syntax, command: &str) -> bool {
+    syntax == Syntax::Lua || !command.contains(['#', '$'])
+}
+
+/// The errors Hyprland reports for its config (`hyprctl configerrors`).
+fn config_errors(socket: &Path) -> anyhow::Result<Vec<String>> {
+    let errors: Vec<String> = serde_json::from_str(&request(socket, "j/configerrors")?)
+        .context("Could not read Hyprland's config errors")?;
+    Ok(errors
+        .into_iter()
+        .filter(|error| !error.trim().is_empty())
+        .collect())
+}
+
+/// Checks that the running compositor starts `command` on `key`. The IPC
+/// cannot show a Lua bind's command, and Hyprland keeps the old binds when
+/// `hyprland.lua` fails to load, so for Lua the config must have no errors.
+fn ensure_running(
+    socket: &Path,
+    syntax: Syntax,
+    key: Shortcut,
+    command: &str,
+) -> anyhow::Result<()> {
+    let binds = binds(socket)?;
+    let matching = bound(&binds, key);
+    let [bind] = matching.as_slice() else {
+        bail!("Hyprland has not loaded the New draft shortcut; check `hyprctl configerrors`");
+    };
+    ensure!(
+        bind.description == DESCRIPTION,
+        "Hyprland has not loaded the New draft shortcut; check `hyprctl configerrors`"
+    );
+    match syntax {
+        Syntax::Conf => ensure!(
+            bind.dispatcher == "exec" && bind.arg.trim() == command.trim(),
+            "Hyprland still runs `{}` for the New draft shortcut; fix the errors \
+             `hyprctl configerrors` lists, then restart Okilum",
+            bind.arg.trim()
+        ),
+        Syntax::Lua => {
+            let errors = config_errors(socket)?;
+            ensure!(
+                errors.is_empty(),
+                "Hyprland reports config errors, so the New draft shortcut may still start \
+                 Okilum's previous location: {}. Fix them, then restart Okilum",
+                errors.join("; ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Binds `shortcut` to `command` (`None` removes the binding).
 pub fn set(
     shortcut: Option<Shortcut>,
@@ -910,15 +1024,14 @@ fn enable(
         bail!("No Hyprland config found in {}", directory.display());
     };
     ensure!(
-        layout.syntax == Syntax::Lua || !command.contains(['#', '$']),
+        bindable(layout.syntax, command),
         "Hyprland cannot bind a command containing # or $ in hyprland.conf"
     );
     let block = include_block(layout.syntax, &layout.binding)?;
     let binding = inspect_binding(&layout.binding, layout.syntax)?;
     let config = fs::read(&layout.main)
         .with_context(|| format!("Could not read {}", layout.main.display()))?;
-    let include = inspect_include(&config, layout.syntax, &layout.binding)
-        .with_context(|| layout.main.display().to_string())?;
+    let include = inspect_main(&layout.main, &config, layout.syntax, &layout.binding)?;
     let contents = binding_file(layout.syntax, key, command).into_bytes();
     let mut steps = Vec::new();
     let binding_step = |change| Step {
@@ -986,8 +1099,7 @@ fn removal_plan(directory: &Path) -> anyhow::Result<Vec<Step>> {
         if let Some(main) = main_config(directory, syntax)? {
             let config =
                 fs::read(&main).with_context(|| format!("Could not read {}", main.display()))?;
-            if let Include::Present { rest } = inspect_include(&config, syntax, &binding_path)
-                .with_context(|| main.display().to_string())?
+            if let Include::Present { rest } = inspect_main(&main, &config, syntax, &binding_path)?
             {
                 include = Some((main, config, rest));
             }
@@ -1057,8 +1169,8 @@ pub fn refresh(command: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Resu
     refresh_in(&config_directory()?, command, socket().as_deref())
 }
 
-/// Refresh, per the table in the module doc: an incomplete installation is
-/// reported, not silently accepted.
+/// Refresh, per the table in the module doc: an incomplete installation or a
+/// compositor still running an old command is reported, not silently accepted.
 fn refresh_in(
     directory: &Path,
     command: impl FnOnce() -> anyhow::Result<String>,
@@ -1069,8 +1181,7 @@ fn refresh_in(
     };
     let config = fs::read(&layout.main)
         .with_context(|| format!("Could not read {}", layout.main.display()))?;
-    let include = inspect_include(&config, layout.syntax, &layout.binding)
-        .with_context(|| layout.main.display().to_string())?;
+    let include = inspect_main(&layout.main, &config, layout.syntax, &layout.binding)?;
     let main = layout.main.display();
     let binding = layout.binding.display();
     match (include, inspect_binding(&layout.binding, layout.syntax)?) {
@@ -1088,11 +1199,23 @@ fn refresh_in(
             bail!("The New draft shortcut is not in {main}; turn the shortcut off and on again")
         }
         (Include::Present { .. }, Binding::Owned { bytes, key }) => {
-            let contents = binding_file(layout.syntax, key, &command()?).into_bytes();
-            if contents != bytes {
+            let command = command()?;
+            let contents = binding_file(layout.syntax, key, &command).into_bytes();
+            let changed = contents != bytes;
+            ensure!(
+                !changed || bindable(layout.syntax, &command),
+                "Okilum now starts with `{command}`, which {main} cannot run because it \
+                 contains # or $; the New draft shortcut still starts the previous location. \
+                 Move Okilum to a folder without # or $ in its path"
+            );
+            if changed {
                 swap(&layout.binding, &bytes, &contents)?;
-                if let Some(socket) = socket {
+            }
+            // Checked at every launch, so a reload that failed earlier is retried.
+            if let Some(socket) = socket {
+                if changed || ensure_running(socket, layout.syntax, key, &command).is_err() {
                     reload(socket)?;
+                    ensure_running(socket, layout.syntax, key, &command)?;
                 }
             }
             Ok(())
