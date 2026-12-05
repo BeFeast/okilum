@@ -123,9 +123,34 @@ steps:
     text_order: [matching message, Confirm delivered]
     t3_linked_message_attempts: {count: 3, ids: 2}
   - id: clear-delivered
-    click_word: Confirm
-    click_region: [1080, 640, 285, 105]
+    click: [1225, 705]
     wait: 2
     region: [806, 38, 560, 720]
     text_absent: Awaiting confirmation
     t3_linked_message_attempts: {count: 3, ids: 2}
+    state_files: {t3-linked-messages/*/*.json: 1}
+  - id: pending-send-to-discard
+    t3_lost_acks: 1
+    click: [860, 741]
+    type: Previous draft.
+    keys_after_type: [Return]
+    wait: 2
+    text: Awaiting confirmation
+    t3_linked_message_attempts: {count: 4, ids: 3}
+  - id: edited-draft-cannot-send-through-pending
+    keys: [a]
+    mods: [ctrl]
+    type: Edited draft kept.
+    keys_after_type: [Return]
+    wait: 1
+    region: [806, 38, 560, 720]
+    text: Resolve the pending send
+    t3_linked_message_attempts: {count: 4, ids: 3}
+  - id: discard-preserves-edited-draft
+    click: [1325, 705]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: Edited draft kept
+    text_absent: Awaiting confirmation
+    t3_linked_message_attempts: {count: 4, ids: 3}
+    state_files: {t3-linked-messages/*/*.json: 1}
