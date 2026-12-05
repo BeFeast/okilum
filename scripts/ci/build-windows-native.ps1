@@ -20,6 +20,9 @@ $probe = Join-Path $env:RUNNER_TEMP 'okilum-wrapper-probe.rs'
 $probeExe = Join-Path $env:RUNNER_TEMP 'okilum-wrapper-probe.exe'
 Checked { & $wrapper (Get-Command rustc).Source $probe --crate-name wrapper_probe --check-cfg 'cfg(feature, values("a b", "c"))' -o $probeExe }
 if (!(Test-Path $probeExe)) { throw 'Wrapper argument-preservation positive control failed' }
+$cliTests = Join-Path $env:RUNNER_TEMP 'okilum-cli-tests.exe'
+Checked { rustc --edition=2021 --test crates/okilum-shell/src/windows_cli.rs -o $cliTests }
+Checked { & $cliTests }
 $env:RUSTC_WRAPPER = $wrapper
 Checked { rustc -Vv }
 Checked { bash scripts/vendor-setup.sh }
