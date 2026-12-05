@@ -6846,6 +6846,7 @@ dependencies = [
  "url",
  "uuid",
  "webp",
+ "windows 0.62.2",
  "zeroize",
  "zip 9.5.1",
 ]

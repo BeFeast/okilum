@@ -26,6 +26,9 @@ mod backend;
 #[cfg(target_os = "macos")]
 #[path = "playback/macos.rs"]
 mod backend;
+#[cfg(windows)]
+#[path = "playback/windows.rs"]
+mod backend;
 
 actions!(reader_media, [ExitVideoFullscreen]);
 
@@ -211,7 +214,7 @@ enum PlaybackState {
 enum AudioState {
     Available,
     NoAudioTrack,
-    /// Linux only: AVPlayer on macOS routes audio itself.
+    /// The Linux or Windows backend could not start audio playback.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     OutputUnavailable,
 }
@@ -1298,7 +1301,7 @@ enum UiEvent {
         playing: bool,
     },
     StateChanged(PlaybackState),
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AudioStateChanged(AudioState),
     Position(Duration),
     Frame(Arc<RenderImage>),
