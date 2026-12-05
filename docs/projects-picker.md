@@ -45,24 +45,60 @@ Pinned. Priority groups can include local and linked T3 projects. They use
 the same newest-first activity order as **By activity**. Weekly projects
 remain in their ordinary sections. Parked projects are searchable in Groups.
 
-A `projects` entry can name explicit T3 IDs in `t3` and scope them to an
-environment with `env`. The next match is a workspace inside its declared
-`vault` folder, preferring the closest folder, followed by a repository
-or workspace folder whose name matches the entry key. Explicit IDs can bind
-several T3 projects; a fallback binds only when one T3 project ranks strictly
-best. Equally ranked fallbacks, such as two repositories with the entry's
-name, stay in their ordinary sections whatever their activity, and the entry
-keeps its folder-only row until `t3` names one. `title` supplies the
-display name when set. An entry with a local vault folder can open that folder's
-dashboard even when it has no T3 project. When an entry omits `vault`, a sibling
-area named after the project key can supply the folder. A matched T3 project
-without a vault folder takes the entry's folder only when its vault is
-unresolved: a linked project with no local copy or several local copies keeps
-that status and receives only the priority.
+An entry (a goal) can name explicit T3 IDs in `t3`, scope them to an
+environment with `env`, declare a `vault` folder and set `title`. When an
+entry omits `vault`, a sibling area named after the project key can supply the
+folder. An entry with a local vault folder can open that folder's dashboard
+even when it has no T3 project.
+
+### Assignment rule
+
+`portfolio::assign` implements this table in one function; the unit test
+`assignment_rule_table` has one case per row and runs each case with the
+input order and the activity dates reversed.
+
+**Classification comes first.**
+
+| Row | Condition | Effect |
+|---|---|---|
+| C1 | The goal's folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or an archived or read-only vault | The goal promotes no T3 project, whatever the match. It neither binds nor blocks. Its folder-only row appears only in search, tagged `archived` |
+| C2 | The T3 project is archived (T3's flag, or a scratch or archived workspace) | It neither binds nor blocks |
+| C3 | The goal sets `env` | Only T3 projects in that environment are candidates |
+
+**Match tiers** for one goal and one T3 project, strongest first:
+
+| Tier | Match | Within the tier |
+|---|---|---|
+| T3 | The project ID (or its executor project) is listed in `t3` | — |
+| T2 | The workspace root, or a linked project's resolved vault folder, is inside the goal's folder | The deeper folder wins |
+| T1 | The repository name, repository or workspace folder name equals the key | — |
+| tie-break | In any tier, a project that also matches the key by name ranks above one that does not | |
+
+A vault folder the project only tracks does not count as a T2 match.
+
+**Assignment** (activity and list order take no part):
+
+| Row | Situation | Result |
+|---|---|---|
+| A1 | A project's strongest match is one goal | It is a clear candidate for that goal |
+| A1 | A project ranks equally for two or more goals | It binds none of them and blocks each of them as an unclear candidate |
+| A2 | The goal's strongest candidate is T3 | Every clear T3 candidate binds; one goal can name several projects. A project listed equally by two goals binds neither |
+| A3 | The goal's strongest candidate is T2 or T1 | It binds only when exactly one candidate has that rank and the candidate is clear |
+| A3 | Two candidates share the goal's strongest rank, or the strongest is unclear | Nobody binds; the goal keeps its folder-only row until `t3` names a project |
+| A3 | A clear candidate outranks an unclear one | The clear candidate binds |
+| A4 | A project is unclear between two goals and one of them is bound to another project | The project is not reassigned to the remaining goal; there is no second pass |
+
+**Effects.**
+
+| Row | Case | Result |
+|---|---|---|
+| B1 | A bound project | Takes the goal's cadence and `title`. It takes the goal's folder only when its own vault is unresolved: a linked project with no local copy or several local copies keeps that status and receives only the priority |
+| B2 | A goal with a folder and no bound project | One folder-only row with the goal's cadence, archived under C1 |
+| B3 | Every unbound project | Stays `weekly` in its ordinary section |
 
 Workspaces in read-only or archived vaults and workspaces under a
 `qa-evidence` or `fixture-*` path component appear only in search with an
-`archived` tag. The same applies to an entry's folder-only row. A linked workspace can use lifecycle metadata from its
+`archived` tag. A linked workspace can use lifecycle metadata from its
 resolved local vault copy. T3's own archive and delete flags still apply.
 
 Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
