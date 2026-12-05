@@ -897,7 +897,10 @@ impl VideoPlayer {
                 (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
             });
         let bounds = controls.rail_bounds.clone();
-        let accent = brand::palette(cx).accent;
+        let palette = brand::palette(cx);
+        let accent = palette.accent;
+        let thumb_color = cx.theme().foreground;
+        let rail_color = palette.text_muted.opacity(0.45);
         let thumb = controls
             .thumbnail
             .as_ref()
@@ -959,7 +962,7 @@ impl VideoPlayer {
                     .w_full()
                     .h(px(4.))
                     .rounded_full()
-                    .bg(gpui::rgba(0xffffff50)),
+                    .bg(rail_color),
             )
             .child(
                 div()
@@ -978,7 +981,7 @@ impl VideoPlayer {
                     .ml(px(-6.))
                     .size(px(12.))
                     .rounded_full()
-                    .bg(gpui::white()),
+                    .bg(thumb_color),
             );
         if let (Some(hover), Some(duration), Some(bounds)) =
             (controls.hovering, duration, controls.rail_bounds.get())
@@ -1051,8 +1054,8 @@ impl VideoPlayer {
             .right_0()
             .p_3()
             .gap_1()
-            .bg(gpui::rgba(0x16161deb))
-            .text_color(gpui::white())
+            .bg(cx.theme().background.opacity(0.94))
+            .text_color(cx.theme().foreground)
             .child(rail)
             .child(
                 h_flex()

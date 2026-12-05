@@ -87,7 +87,7 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         r.preview_file("clip.mp4", window, cx)
     });
     visual.run_until_parked();
-    assert!(visual.debug_bounds("video-open-system").is_some());
+    assert!(visual.debug_bounds("media-open-system").is_some());
     reader.update_in(visual, |r, window, cx| {
         r.preview_file("canvas/read-only.canvas", window, cx)
     });
