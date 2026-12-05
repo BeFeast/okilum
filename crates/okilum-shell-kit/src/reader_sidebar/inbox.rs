@@ -34,6 +34,42 @@ pub struct Removal {
 /// only its own entry, so an earlier revision's removal keeps applying.
 type Removals = BTreeMap<String, Vec<Removal>>;
 
+#[derive(Clone)]
+pub struct Opened {
+    pub path: String,
+    revision: Option<[u8; 32]>,
+    pub moved: bool,
+}
+
+impl Opened {
+    pub fn new(item: &InboxItem) -> Self {
+        Self {
+            path: item.path.clone(),
+            revision: item.identity.as_ref().and_then(|revision| revision.hash),
+            moved: false,
+        }
+    }
+
+    pub fn moved_to(&mut self, path: String) {
+        self.path = path;
+        self.moved = true;
+    }
+
+    pub fn undo_move(&mut self, from: &str, to: &str) {
+        if self.moved && self.path == to {
+            self.path = from.to_owned();
+            self.moved = false;
+        }
+    }
+
+    pub fn move_revision(&self, read_only: bool) -> Result<[u8; 32]> {
+        ensure!(!read_only, "This vault is read-only.");
+        self.revision.ok_or_else(|| {
+            anyhow::anyhow!("This note has no verified revision. Open it from Inbox again.")
+        })
+    }
+}
+
 /// Largest note whose bytes are hashed as removal evidence. A larger note
 /// stays in Inbox and cannot be removed, which bounds the work per scan.
 const HASHED_BYTES: u64 = 16 << 20;
@@ -225,6 +261,18 @@ mod tests {
             let after = fs::metadata(&path).unwrap();
             assert_eq!(after.modified().unwrap(), before.modified().unwrap());
         }
+    }
+
+    #[test]
+    fn inbox_move_requires_writable_vault() {
+        let fixture = Fixture::new("# Capture\n");
+        let opened = Opened::new(&fixture.pending().unwrap());
+        assert!(opened.move_revision(false).is_ok());
+        assert_eq!(
+            opened.move_revision(true).unwrap_err().to_string(),
+            "This vault is read-only."
+        );
+        assert_eq!(fs::read_to_string(fixture.note()).unwrap(), "# Capture\n");
     }
 
     #[test]

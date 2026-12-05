@@ -1567,7 +1567,12 @@ impl Reader {
                         {
                             this.open_batch_dialog(reader_batch::Kind::Move, window, cx);
                         } else {
-                            this.choose_move_folder(this.selected_file().to_owned(), window, cx);
+                            this.choose_move_folder(
+                                this.selected_file().to_owned(),
+                                None,
+                                window,
+                                cx,
+                            );
                         }
                     },
                 ));

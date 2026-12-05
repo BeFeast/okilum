@@ -3961,6 +3961,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.read_only, "This vault is read-only.");
         let operation = okilum_core::link_rewrite::Operation::load(path)?;
         anyhow::ensure!(
             same_move_root(&operation.root, &self.vault_root),
@@ -4051,6 +4052,9 @@ impl Reader {
             }
         }
         if result.is_ok() && same_move_root(&self.vault_root, &operation.root) {
+            if let Some(opened) = self.inbox_opened.as_mut() {
+                opened.undo_move(&operation.from, &operation.to);
+            }
             self.tree.note_moved(&operation.to, &operation.from);
             self.remap_move_sidebar(&operation.to, &operation.from, cx);
             // Pinned/recent paths also belong to readers displaying unrelated notes.

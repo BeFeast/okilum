@@ -226,7 +226,7 @@ impl Reader {
                     *reader.batch.completion.borrow_mut() = Some(send);
                     reader.batch.dispatching = true;
                     let result = match &step {
-                        Step::Move { from, to } => reader.start_move_preview(&root.join(to), from, window, cx),
+                        Step::Move { from, to } => reader.start_move_preview(&root.join(to), from, None, window, cx),
                         Step::Trash(from) => { reader.delete_path(from.clone(), window, cx); Ok(()) }
                     };
                     reader.batch.dispatching = false;

@@ -812,7 +812,7 @@ struct Reader {
     now_feed: reader_now_feed::Cache,
     inbox_source: Option<Arc<Vault>>,
     inbox_scan: u64,
-    inbox_opened: Option<String>,
+    inbox_opened: Option<reader_sidebar::inbox::Opened>,
     recent_expanded: bool,
     sidebar_save_sequence: Arc<std::sync::atomic::AtomicU64>,
     /// Root whose first Inbox result arrived; the tree re-reveals once then.
