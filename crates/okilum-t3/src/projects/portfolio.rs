@@ -51,10 +51,17 @@ struct Goal {
     title: Option<String>,
     #[serde(skip)]
     area: Option<String>,
-    /// The folder is scratch or archived (rule C1): the goal promotes no T3
-    /// project and its folder-only row appears only in search.
+    /// The declared folder is scratch or archived (rule C1): the goal promotes
+    /// no T3 project and its folder-only row appears only in search.
     #[serde(skip)]
     scratch: bool,
+    /// `vault:` names a folder that does not resolve inside the vault (rule
+    /// C4): deleted, not synced yet, or escaping. The goal promotes nothing.
+    #[serde(skip)]
+    missing: bool,
+    /// The canonical folder, for workspace containment (T2).
+    #[serde(skip)]
+    real: Option<PathBuf>,
 }
 
 impl Portfolio {
@@ -71,27 +78,39 @@ impl Portfolio {
             .nth(2)
             .expect("portfolio has a parent area");
         for (key, goal) in &mut portfolio.projects {
-            let relative = goal.vault.take().or_else(|| {
+            let declared = goal.vault.take();
+            let explicit = declared.is_some();
+            let relative = declared.or_else(|| {
                 let key = Path::new(key);
                 (key.file_name() == Some(key.as_os_str())).then(|| dev_areas.join(key))
             });
-            goal.vault = relative.and_then(|relative| {
-                if !relative
+            let relative = relative.as_deref();
+            let normal = relative.filter(|relative| {
+                relative
                     .components()
                     .all(|part| matches!(part, Component::Normal(_)))
-                {
-                    return None;
-                }
+            });
+            // C1 classifies the declared path, not what is on disk now: a
+            // deleted or unsynced scratch folder is still scratch. The lexical
+            // part sees only the vault-relative path, so a vault that itself
+            // sits under a scratch path does not archive every goal; lifecycle
+            // comes from the folder or its nearest existing ancestor.
+            goal.scratch = relative.is_some_and(|relative| {
+                archived_workspace(
+                    &relative.to_string_lossy(),
+                    normal.map(|relative| vault.join(relative)).as_deref(),
+                )
+            });
+            goal.real = normal.and_then(|relative| {
                 let folder = root.join(relative).canonicalize().ok()?;
-                let relative = folder.strip_prefix(&root).ok()?;
-                folder.is_dir().then(|| vault.join(relative))
+                (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
             });
-            // The lexical part sees only the vault-relative path, so a vault that
-            // itself sits under a scratch path does not archive every goal.
-            goal.scratch = goal.vault.as_deref().is_some_and(|folder| {
-                let relative = folder.strip_prefix(vault).unwrap_or(folder);
-                archived_workspace(&relative.to_string_lossy(), Some(folder))
-            });
+            goal.vault = goal
+                .real
+                .as_deref()
+                .map(|folder| vault.join(folder.strip_prefix(&root).expect("checked above")));
+            // C4: a declared folder that is not there is never taken as clean.
+            goal.missing = explicit && goal.real.is_none();
             if goal.title.is_none() {
                 goal.area = goal
                     .vault
@@ -176,9 +195,9 @@ impl Portfolio {
         entries
     }
 
-    /// Every goal `entry` matches, with its rank. An archived entry and a
-    /// scratch goal take part in no match (rule C1, C2); `env` scopes a goal to
-    /// one environment (C3).
+    /// Every goal `entry` matches, with its rank. An archived entry, a scratch
+    /// goal and a goal whose declared folder is missing take part in no match
+    /// (rules C1, C2, C4); `env` scopes a goal to one environment (C3).
     fn ranks(&self, entry: &T3Entry, local_environment: Option<&str>) -> Vec<(&str, MatchRank)> {
         if entry.archived {
             return Vec::new();
@@ -214,6 +233,7 @@ impl Portfolio {
             .iter()
             .filter(|(_, goal)| {
                 !goal.scratch
+                    && !goal.missing
                     && goal
                         .env
                         .as_deref()
@@ -221,13 +241,16 @@ impl Portfolio {
             })
             .filter_map(|(key, goal)| {
                 let name_match = named(key);
-                // A tracked folder alone cannot establish a workspace-root match.
-                let workspace_match = goal.vault.as_ref().filter(|folder| {
-                    Path::new(&root).starts_with(folder)
-                        || entry
-                            .workspace_vault_folder
-                            .as_ref()
-                            .is_some_and(|path| path.starts_with(folder))
+                // T2 compares real paths: the catalog's canonical workspace
+                // folder against the canonical goal folder. A workspace opened
+                // through a symlink counts where its target lives, and one the
+                // catalog could not resolve is no T2 match. A tracked folder
+                // alone cannot establish a workspace-root match.
+                let workspace_match = goal.real.as_ref().filter(|folder| {
+                    entry
+                        .workspace_vault_folder
+                        .as_ref()
+                        .is_some_and(|path| path.starts_with(folder))
                 });
                 let rank = if goal.t3.iter().any(|candidate| candidate == id) {
                     (EXPLICIT, 0, name_match)
@@ -392,9 +415,9 @@ projects:
         )
         .unwrap();
         let portfolio = Portfolio::load(root).unwrap();
-        let workspace = root.join("state/dev/fruit/tools/subproject");
-        let studio = entry("studio", workspace.to_str().unwrap());
-        let folder = entry("in-folder", workspace.to_str().unwrap());
+        let workspace = inside(root, "state/dev/fruit/tools/subproject");
+        let studio = entry("studio", &workspace);
+        let folder = local(root, "in-folder", &workspace);
         let mut repo = entry("checkout", "/work/feature-branch");
         repo.repository = Some("Repository label".into());
         repo.repository_name = Some("repo".into());
@@ -407,7 +430,7 @@ projects:
         });
         let mut linked_folder = entry("resolved-copy", "/remote/vaults/grove/state/dev/fruit");
         linked_folder.peer.clone_from(&remote.peer);
-        linked_folder.workspace_vault_folder = Some(root.join("state/dev/fruit"));
+        linked_folder.workspace_vault_folder = root.join("state/dev/fruit").canonicalize().ok();
         let mut tracked = entry("tracked-only", "/work/unrelated");
         tracked.vault_folder = Some(root.join("state/dev/fruit"));
         let entries = portfolio.project(
@@ -542,8 +565,40 @@ projects:
         entry
     }
 
+    /// Creates `folder` in the vault and returns its path.
     fn inside(vault: &Path, folder: &str) -> String {
-        vault.join(folder).to_string_lossy().into_owned()
+        let path = vault.join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A local T3 project at `root`, with the workspace vault folder the
+    /// catalog resolves for it (its real path), as `path_work` builds it.
+    fn local(vault: &Path, id: &str, root: &str) -> T3Entry {
+        let mut entry = entry(id, root);
+        let project = crate::Project {
+            workspace_root: root.into(),
+            ..Default::default()
+        };
+        entry.workspace_vault_folder = catalog::resolve_vault(vault, &[], &project)
+            .filter(|resolved| resolved.from_workspace_root)
+            .map(|resolved| resolved.folder);
+        entry
+    }
+
+    /// `folder` in the vault is a symlink to a plain directory beside the
+    /// vault. Without symlinks the path is absent, which must not bind either.
+    fn linked_out(vault: &Path, folder: &str) -> String {
+        let link = vault.join(folder);
+        let target = vault
+            .with_file_name("outside")
+            .join(link.file_name().unwrap());
+        std::fs::create_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        if link.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+        link.to_string_lossy().into_owned()
     }
 
     /// One row per line of the rule table in `docs/projects-picker.md`.
@@ -563,8 +618,8 @@ projects:
             ],
             entries: |v| {
                 vec![
-                    entry("studio", &inside(v, "state/dev/fruit/x")),
-                    entry("other", &inside(v, "state/dev/fruit/y")),
+                    local(v, "studio", &inside(v, "state/dev/fruit/x")),
+                    local(v, "other", &inside(v, "state/dev/fruit/y")),
                 ]
             },
             bound: &[("studio", Some("music")), ("other", Some("fruit"))],
@@ -576,7 +631,7 @@ projects:
                 ("fruit", "vault: state/dev/fruit"),
                 ("tools", "vault: state/dev/fruit/tools"),
             ],
-            entries: |v| vec![entry("deep", &inside(v, "state/dev/fruit/tools/sub"))],
+            entries: |v| vec![local(v, "deep", &inside(v, "state/dev/fruit/tools/sub"))],
             bound: &[("deep", Some("tools"))],
             rows: &[("fruit", Row::Shown), ("tools", Row::Absent)],
         },
@@ -588,7 +643,7 @@ projects:
             ],
             entries: |v| {
                 vec![named(
-                    entry("x", &inside(v, "state/dev/fruit/x")),
+                    local(v, "x", &inside(v, "state/dev/fruit/x")),
                     "orchard",
                 )]
             },
@@ -607,8 +662,8 @@ projects:
             goals: &[("orchard", "vault: state/dev/orchard")],
             entries: |v| {
                 vec![
-                    named(entry("a", &inside(v, "state/dev/orchard/a")), "orchard"),
-                    entry("b", &inside(v, "state/dev/orchard/b")),
+                    named(local(v, "a", &inside(v, "state/dev/orchard/a")), "orchard"),
+                    local(v, "b", &inside(v, "state/dev/orchard/b")),
                 ]
             },
             bound: &[("a", Some("orchard")), ("b", None)],
@@ -631,8 +686,8 @@ projects:
             goals: &[("fruit", "vault: state/dev/fruit")],
             entries: |v| {
                 vec![
-                    entry("a", &inside(v, "state/dev/fruit/a")),
-                    entry("b", &inside(v, "state/dev/fruit/b")),
+                    local(v, "a", &inside(v, "state/dev/fruit/a")),
+                    local(v, "b", &inside(v, "state/dev/fruit/b")),
                 ]
             },
             bound: &[("a", None), ("b", None)],
@@ -672,7 +727,7 @@ projects:
             entries: |v| {
                 vec![
                     named(entry("a", "/work/orchard"), "orchard-mirror"),
-                    entry("b", &inside(v, "state/dev/orchard/b")),
+                    local(v, "b", &inside(v, "state/dev/orchard/b")),
                 ]
             },
             bound: &[("a", None), ("b", Some("orchard"))],
@@ -687,7 +742,7 @@ projects:
             entries: |v| {
                 vec![
                     named(entry("a", "/work/orchard"), "orchard-mirror"),
-                    entry("b", &inside(v, "state/dev/orchard/b")),
+                    local(v, "b", &inside(v, "state/dev/orchard/b")),
                 ]
             },
             bound: &[("a", None), ("b", Some("orchard"))],
@@ -711,7 +766,7 @@ projects:
             rule: "C1 a scratch goal promotes no explicit ID or contained workspace (105408/2)",
             goals: &[("repro", "vault: qa-evidence/repro, t3: [named-id]")],
             entries: |v| {
-                let mut contained = entry("contained", &inside(v, "qa-evidence/repro"));
+                let mut contained = local(v, "contained", &inside(v, "qa-evidence/repro"));
                 contained.archived = true;
                 vec![entry("named-id", "/work/x"), contained]
             },
@@ -727,6 +782,51 @@ projects:
             entries: |_| vec![named(entry("checkout", "/work/repro"), "lab")],
             bound: &[("checkout", Some("lab"))],
             rows: &[("repro", Row::Archived), ("lab", Row::Absent)],
+        },
+        Case {
+            rule: "C1 a deleted scratch folder still promotes no explicit ID (105564/1)",
+            goals: &[("repro", "vault: qa-evidence/repro-gone, t3: [studio]")],
+            entries: |_| vec![entry("studio", "/work/studio")],
+            bound: &[("studio", None)],
+            rows: &[("repro", Row::Absent)],
+        },
+        Case {
+            rule: "C4 a missing declared folder promotes nothing and blocks nothing",
+            goals: &[
+                ("orchard", "vault: state/dev/orchard-gone, t3: [studio]"),
+                ("lab", "vault: state/dev/lab"),
+            ],
+            entries: |_| {
+                vec![
+                    entry("studio", "/work/studio"),
+                    named(entry("checkout", "/work/orchard"), "lab"),
+                ]
+            },
+            bound: &[("studio", None), ("checkout", Some("lab"))],
+            rows: &[("orchard", Row::Absent), ("lab", Row::Absent)],
+        },
+        Case {
+            rule: "T2 a symlinked workspace counts where its target lives (105564/2)",
+            goals: &[("orchard", "vault: state/dev/orchard")],
+            entries: |v| {
+                vec![local(
+                    v,
+                    "checkout",
+                    &linked_out(v, "state/dev/orchard/checkout"),
+                )]
+            },
+            bound: &[("checkout", None)],
+            rows: &[("orchard", Row::Shown)],
+        },
+        Case {
+            rule: "T2 a workspace path that does not resolve is no containment match",
+            goals: &[("orchard", "vault: state/dev/orchard")],
+            entries: |v| {
+                let gone = v.join("state/dev/orchard/gone");
+                vec![local(v, "gone", &gone.to_string_lossy())]
+            },
+            bound: &[("gone", None)],
+            rows: &[("orchard", Row::Shown)],
         },
         Case {
             rule: "C2 an archived project neither binds nor blocks",
@@ -773,8 +873,9 @@ projects:
 
     #[test]
     fn assignment_rule_table() {
-        let vault = tempfile::tempdir().unwrap();
-        let root = vault.path();
+        let scratch = tempfile::tempdir().unwrap();
+        let vault = scratch.path().join("vault");
+        let root = vault.as_path();
         for path in [
             "state/dev/portfolio",
             "state/dev/orchard",
@@ -785,90 +886,97 @@ projects:
         ] {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
-        for case in CASES {
-            let goals: String = case
-                .goals
-                .iter()
-                .map(|(key, spec)| {
-                    let spec = if spec.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{spec}, ")
-                    };
-                    format!("  {key}: {{{spec}cadence: hot, title: '@{key}'}}\n")
-                })
-                .collect();
-            std::fs::write(root.join(GOALS), format!("projects:\n{goals}")).unwrap();
-            let portfolio = Portfolio::load(root).unwrap();
-            // Activity and input order never decide: run every permutation.
-            for (reverse, newest_first) in
-                [(false, false), (false, true), (true, false), (true, true)]
-            {
-                let mut input = (case.entries)(root);
-                if reverse {
-                    input.reverse();
-                }
-                let count = input.len();
-                for (position, entry) in input.iter_mut().enumerate() {
-                    let day = if newest_first {
-                        count - position
-                    } else {
-                        position + 1
-                    };
-                    entry.activity.last_activity_at =
-                        Some(format!("2026-12-{day:02}T10:00:00Z").parse().unwrap());
-                }
-                let before = input.clone();
-                let output = portfolio.project(root, Some("local"), input);
-                let context = format!(
-                    "{} (reverse {reverse}, newest first {newest_first})",
-                    case.rule
-                );
-                let by_id = |id: &str| output.iter().find(|entry| entry.id == id);
-                for &(id, goal) in case.bound {
-                    let entry = by_id(id).unwrap();
-                    let original = before.iter().find(|entry| entry.id == id).unwrap();
-                    assert_eq!(entry.archived, original.archived, "{id}: {context}");
-                    match goal {
-                        Some(key) => {
-                            assert_eq!(entry.project.name, format!("@{key}"), "{id}: {context}");
-                            assert_eq!(entry.cadence, Some(Cadence::Hot), "{id}: {context}");
-                            let folder = portfolio.projects[key].vault.clone();
-                            let takes = original.vault_folder.is_none()
-                                && original.linked_vault_issue.is_none()
-                                && folder.is_some();
-                            let expected = if takes {
-                                folder
-                            } else {
-                                original.vault_folder.clone()
-                            };
-                            assert_eq!(entry.vault_folder, expected, "{id}: {context}");
-                        }
-                        None => {
-                            assert_eq!(entry.project.name, id, "{id}: {context}");
-                            assert_eq!(entry.cadence, Some(Cadence::Weekly), "{id}: {context}");
-                            assert_eq!(
-                                entry.vault_folder, original.vault_folder,
-                                "{id}: {context}"
-                            );
-                            assert_eq!(
-                                entry.project.folder, original.project.folder,
-                                "{id}: {context}"
-                            );
-                        }
+        // Every case runs, so a regression names all the rows it breaks.
+        let failed: Vec<_> = CASES
+            .iter()
+            .filter(|case| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_case(root, case)))
+                    .is_err()
+            })
+            .map(|case| case.rule)
+            .collect();
+        assert!(failed.is_empty(), "failing rule rows: {failed:#?}");
+    }
+
+    fn check_case(root: &Path, case: &Case) {
+        let goals: String = case
+            .goals
+            .iter()
+            .map(|(key, spec)| {
+                let spec = if spec.is_empty() {
+                    String::new()
+                } else {
+                    format!("{spec}, ")
+                };
+                format!("  {key}: {{{spec}cadence: hot, title: '@{key}'}}\n")
+            })
+            .collect();
+        std::fs::write(root.join(GOALS), format!("projects:\n{goals}")).unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        // Activity and input order never decide: run every permutation.
+        for (reverse, newest_first) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut input = (case.entries)(root);
+            if reverse {
+                input.reverse();
+            }
+            let count = input.len();
+            for (position, entry) in input.iter_mut().enumerate() {
+                let day = if newest_first {
+                    count - position
+                } else {
+                    position + 1
+                };
+                entry.activity.last_activity_at =
+                    Some(format!("2026-12-{day:02}T10:00:00Z").parse().unwrap());
+            }
+            let before = input.clone();
+            let output = portfolio.project(root, Some("local"), input);
+            let context = format!(
+                "{} (reverse {reverse}, newest first {newest_first})",
+                case.rule
+            );
+            let by_id = |id: &str| output.iter().find(|entry| entry.id == id);
+            for &(id, goal) in case.bound {
+                let entry = by_id(id).unwrap();
+                let original = before.iter().find(|entry| entry.id == id).unwrap();
+                assert_eq!(entry.archived, original.archived, "{id}: {context}");
+                match goal {
+                    Some(key) => {
+                        assert_eq!(entry.project.name, format!("@{key}"), "{id}: {context}");
+                        assert_eq!(entry.cadence, Some(Cadence::Hot), "{id}: {context}");
+                        let folder = portfolio.projects[key].vault.clone();
+                        let takes = original.vault_folder.is_none()
+                            && original.linked_vault_issue.is_none()
+                            && folder.is_some();
+                        let expected = if takes {
+                            folder
+                        } else {
+                            original.vault_folder.clone()
+                        };
+                        assert_eq!(entry.vault_folder, expected, "{id}: {context}");
+                    }
+                    None => {
+                        assert_eq!(entry.project.name, id, "{id}: {context}");
+                        assert_eq!(entry.cadence, Some(Cadence::Weekly), "{id}: {context}");
+                        assert_eq!(entry.vault_folder, original.vault_folder, "{id}: {context}");
+                        assert_eq!(
+                            entry.project.folder, original.project.folder,
+                            "{id}: {context}"
+                        );
                     }
                 }
-                for &(key, row) in case.rows {
-                    let actual = match by_id(&format!("{FOLDER_PREFIX}{key}")) {
-                        None => Row::Absent,
-                        Some(entry) if entry.archived_in_picker() => Row::Archived,
-                        Some(entry) => {
-                            assert_eq!(entry.cadence, Some(Cadence::Hot), "{key}: {context}");
-                            Row::Shown
-                        }
-                    };
-                    assert_eq!(actual, row, "row {key}: {context}");
-                }
+            }
+            for &(key, row) in case.rows {
+                let actual = match by_id(&format!("{FOLDER_PREFIX}{key}")) {
+                    None => Row::Absent,
+                    Some(entry) if entry.archived_in_picker() => Row::Archived,
+                    Some(entry) => {
+                        assert_eq!(entry.cadence, Some(Cadence::Hot), "{key}: {context}");
+                        Row::Shown
+                    }
+                };
+                assert_eq!(actual, row, "row {key}: {context}");
             }
         }
     }
