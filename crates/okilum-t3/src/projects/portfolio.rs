@@ -130,11 +130,14 @@ impl Portfolio {
             if let Some(title) = &goal.title {
                 entry.project.name.clone_from(title);
             }
-            if let (true, Some(folder)) = (entry.vault_folder.is_none(), &goal.vault) {
+            // Priority never overrides vault identity: a linked project whose
+            // local copy is missing or ambiguous keeps that issue visible
+            // instead of borrowing the open vault's folder.
+            let unresolved = entry.vault_folder.is_none() && entry.linked_vault_issue.is_none();
+            if let (true, Some(folder)) = (unresolved, &goal.vault) {
                 entry.project.folder.clone_from(folder);
                 entry.vault_folder = Some(folder.clone());
                 entry.vault_root = Some(vault.into());
-                entry.linked_vault_issue = None;
             }
         }
         entries.extend(self.projects.iter().filter_map(|(key, goal)| {
@@ -403,6 +406,50 @@ projects:
         assert!(!entries
             .iter()
             .any(|entry| entry.id == "portfolio-folder/escape"));
+    }
+
+    #[test]
+    fn keeps_linked_vault_issues_when_a_goal_has_a_local_folder() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        std::fs::create_dir_all(root.join("state/dev/portfolio")).unwrap();
+        std::fs::create_dir_all(root.join("state/dev/orchard")).unwrap();
+        std::fs::write(
+            root.join(GOALS),
+            "projects:\n  orchard: {t3: [orchard-id, missing], cadence: hot}\n  grove: {vault: state/dev/orchard, cadence: daily}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let peer = Some(crate::ServerIdentity {
+            environment_id: "remote".into(),
+            label: "Remote".into(),
+        });
+        let issues = [
+            ("orchard-id", catalog::LinkedVaultIssue::AmbiguousCopy),
+            ("by-name", catalog::LinkedVaultIssue::AmbiguousCopy),
+            ("missing", catalog::LinkedVaultIssue::MissingCopy),
+        ];
+        let entries = issues
+            .iter()
+            .map(|&(id, issue)| {
+                let mut linked = entry(id, "/remote/vaults/grove/state/dev/orchard");
+                linked.peer.clone_from(&peer);
+                linked.linked_vault_issue = Some(issue);
+                if id == "by-name" {
+                    linked.workspace_root = Some("/remote/vaults/grove".into());
+                }
+                linked
+            })
+            .collect();
+        let entries = portfolio.project(root, Some("local"), entries);
+        for (id, issue) in issues {
+            let linked = entries.iter().find(|entry| entry.id == id).unwrap();
+            assert_ne!(linked.cadence, Some(Cadence::Weekly), "{id} keeps priority");
+            assert_eq!(linked.linked_vault_issue, Some(issue), "{id}");
+            assert_eq!(linked.vault_folder, None, "{id}");
+            assert_eq!(linked.vault_root, None, "{id}");
+            assert_eq!(linked.project.folder, PathBuf::new(), "{id}");
+        }
     }
 
     #[test]

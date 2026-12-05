@@ -51,7 +51,10 @@ environment with `env`. The next match is a workspace inside its declared
 or workspace folder whose name matches the entry key. `title` supplies the
 display name when set. An entry with a local vault folder can open that folder's
 dashboard even when it has no T3 project. When an entry omits `vault`, a sibling
-area named after the project key can supply the folder.
+area named after the project key can supply the folder. A matched T3 project
+without a vault folder takes the entry's folder only when its vault is
+unresolved: a linked project with no local copy or several local copies keeps
+that status and receives only the priority.
 
 Workspaces in read-only or archived vaults and workspaces under a
 `qa-evidence` or `fixture-*` path component appear only in search with an
