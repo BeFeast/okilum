@@ -5,6 +5,8 @@ generate:
     kind: wav
 open: Stereo.wav
 appearance: dark
+rig:
+  persistent_pointer: true
 region: [260, 45, 1106, 690]
 ready_text: Stereo
 wait_for_vault: 20
@@ -23,3 +25,7 @@ steps:
       expression: 'b>0.5 && r<0.25 && g<0.55 ? 1 : 0'
       min: 2000
       max: 6300
+  - id: waveform-drag
+    drag: [820, 245, 500, 245]
+    region: [370, 334, 120, 40]
+    text: "0:12"
