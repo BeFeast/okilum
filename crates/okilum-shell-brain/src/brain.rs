@@ -15,6 +15,7 @@ mod editor_recovery;
 mod editor_ui;
 mod goal_criteria_ui;
 mod inbox_plan_ui;
+mod inbox_question;
 mod inbox_ui;
 mod incoming_references_ui;
 mod maestro_ui;
@@ -578,6 +579,7 @@ pub struct BrainView {
     result: Value,
     source_list: Vec<Value>,
     selected_sources: BTreeSet<String>,
+    inbox_question: Option<String>,
     source_snapshot: Option<Value>,
     source_conflict: Option<Value>,
     source_current: Entity<TextareaState>,
@@ -755,6 +757,7 @@ impl BrainView {
             result: Value::Null,
             source_list: vec![],
             selected_sources: BTreeSet::new(),
+            inbox_question: None,
             source_snapshot: None,
             source_conflict: None,
             source_current,
@@ -4423,6 +4426,7 @@ impl Render for BrainView {
                         ),
                 )
             })
+            .children(self.inbox_question_row(cx))
             .child(self.discussion_delivery_panel(cx))
             .when(pending, |view| view.child(self.navigation_prompt(cx)))
             .when_some(error, |view, error| {

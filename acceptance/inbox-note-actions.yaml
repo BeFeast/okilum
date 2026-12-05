@@ -1,0 +1,131 @@
+# Check the actions on a note opened from Inbox, then remove it and undo.
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+note: |
+  # Workspace entry
+
+  Start here before opening Inbox.
+ready_text: Start here before opening Inbox
+region: [310, 42, 1010, 670]
+rig:
+  persistent_pointer: true
+generate:
+  - path: inbox/Field capture.md
+    kind: text
+    text: |
+      ---
+      type: note
+      related_to:
+        - "[[projects/field/Visit record]]"
+      ---
+      # Field capture
+
+      Перенесено в [Visit record](../projects/field/Visit%20record.md). [Full transcript](../sources/field/Transcript.md).
+  - path: inbox/Pending sketch.md
+    kind: text
+    text: |
+      Sketch still awaiting review.
+
+      > Перенесено в [Visit record](../projects/field/Visit%20record.md).
+  - path: projects/field/Visit record.md
+    kind: text
+    text: 'Filed destination for the field capture.'
+  - path: sources/field/Transcript.md
+    kind: text
+    text: 'Original capture transcript.'
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        cedar:
+          t3: [cedar]
+          env: fixture
+          cadence: hot
+          manager_thread: chosen
+  - path: state/dev/cedar/@index.md
+    kind: text
+    text: '# Cedar Studio'
+t3_projects:
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: '{vault}/state/dev/cedar'}
+  threads:
+    - {id: chosen, projectId: cedar, title: Cedar Lead, status: idle, updatedAt: '{now}'}
+    - {id: decoy, projectId: cedar, title: Cedar Manager, status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+snapshot_vault_files: [inbox/Field capture.md]
+steps:
+  - id: load-projects
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    region: [0, 35, 1366, 730]
+    text: Cedar Studio
+  - id: close-projects
+    keys: [Escape]
+    wait: 0.5
+  - id: inbox-menu
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: capture-is-pending
+    click: [1126, 74]
+    wait: 1.5
+    region: [550, 85, 265, 140]
+    text: Field capture
+  - id: open-moved-note
+    click_word: capture
+    click_region: [550, 85, 265, 140]
+    wait: 1
+    text_order: [Visit record, Full transcript]
+  - id: note-actions
+    region: [550, 90, 560, 32]
+    text_order: [Ask manager, Ask AI, Remove from Inbox]
+  - id: remove-from-inbox
+    click_word: Remove
+    click_region: [936, 90, 145, 31]
+    wait: 0.8
+    region: [975, 692, 145, 25]
+    text: Removed from Inbox
+    vault_file_bytes:
+      inbox/Field capture.md: inbox/Field capture.md
+  - id: undo-removal
+    click_word: Undo
+    click_region: [1265, 693, 65, 28]
+    wait: 0.8
+    region: [936, 90, 145, 31]
+    text: Remove from Inbox
+  - id: return-to-inbox-menu
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: undo-restores-the-row
+    click: [1126, 74]
+    wait: 0.8
+    region: [550, 85, 265, 140]
+    text: Field capture
+  - id: open-restored-capture
+    click_word: capture
+    click_region: [550, 85, 265, 140]
+    wait: 1
+    text: Full transcript
+  - id: choose-manager-project
+    click_word: manager
+    click_region: [550, 90, 388, 32]
+    wait: 0.7
+    region: [480, 90, 760, 350]
+    text: Cedar Studio
+    t3_commands: 0
+  - id: draft-for-bound-manager
+    click_word: Cedar
+    click_region: [480, 115, 760, 300]
+    wait: 2
+    region: [840, 35, 526, 730]
+    text_order: [Cedar Lead, Note context]
+    text_absent: Cedar Manager
+    t3_commands: 0
