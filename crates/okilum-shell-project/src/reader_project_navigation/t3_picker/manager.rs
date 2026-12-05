@@ -45,9 +45,9 @@ impl Directory {
             Err(error) => return ManagerMatch::InvalidBinding(error),
             Ok(Some((slug, manager))) => {
                 let project = linked::raw_project_id(entry);
-                let manifest = self.manager_binding(entry).or_else(|| {
-                    self.portfolio.as_ref()?.manager_manifest(slug)
-                });
+                let manifest = self
+                    .manager_binding(entry)
+                    .or_else(|| self.portfolio.as_ref()?.manager_manifest(slug));
                 let manifest = match manifest {
                     Some(Ok(manifest)) => Some(manifest),
                     Some(Err(error)) => return ManagerMatch::InvalidBinding(error),

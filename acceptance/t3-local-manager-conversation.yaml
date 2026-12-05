@@ -54,7 +54,7 @@ steps:
     t3_commands: 0
   - id: type-draft
     click: [860, 741]
-    type: What should we test?
+    type: 'What should we test?'
     t3_commands: 0
   - id: lose-receipt-after-commit
     t3_lost_acks: 1
@@ -63,7 +63,7 @@ steps:
     region: [806, 38, 560, 720]
     text_order: [What should we test, Local manager reply, Retry same message]
     t3_commands:
-      - {type: message.dispatch, threadId: chosen, text: What should we test?}
+      - {type: message.dispatch, threadId: chosen, text: 'What should we test?'}
     t3_receipts: 1
   - id: retry-exact-command
     click_word: Retry
@@ -73,7 +73,7 @@ steps:
     text_order: [What should we test, Local manager reply, Write to manager]
     text_absent: Retry same message
     t3_commands:
-      - {type: message.dispatch, threadId: chosen, text: What should we test?}
-      - {type: message.dispatch, threadId: chosen, text: What should we test?}
+      - {type: message.dispatch, threadId: chosen, text: 'What should we test?'}
+      - {type: message.dispatch, threadId: chosen, text: 'What should we test?'}
     t3_receipts: 1
     t3_command_ids: 1
