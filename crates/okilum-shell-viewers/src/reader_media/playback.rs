@@ -27,6 +27,18 @@ mod backend;
 #[path = "playback/macos.rs"]
 mod backend;
 
+actions!(reader_media, [ExitVideoFullscreen]);
+
+const FULLSCREEN_CONTEXT: &str = "VideoFullscreen";
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        ExitVideoFullscreen,
+        Some(FULLSCREEN_CONTEXT),
+    )]);
+}
+
 /// Logical size of the inline picture; frames are letterboxed into it.
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 270;
@@ -763,7 +775,13 @@ impl VideoPlayer {
             return;
         };
         let mods = event.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform || mods.function || controls.menu_open {
+        if mods.control
+            || mods.alt
+            || mods.platform
+            || mods.function
+            || mods.shift
+            || controls.menu_open
+        {
             return;
         }
         let position = controls.position.as_secs_f64();
@@ -777,7 +795,6 @@ impl VideoPlayer {
             "left" if !control_focused || rail_focused => self.seek(position - 5., window, cx),
             "right" if !control_focused || rail_focused => self.seek(position + 5., window, cx),
             "f" => self.cycle_fullscreen(window, cx),
-            "escape" if controls.fullscreen => self.cycle_fullscreen(window, cx),
             "m" => self.toggle_mute(cx),
             _ => return,
         }
@@ -1178,6 +1195,13 @@ impl VideoPlayer {
         let stage = div()
             .id("video-stage")
             .track_focus(&controls.focus)
+            .when(controls.fullscreen, |stage| {
+                stage.key_context(FULLSCREEN_CONTEXT).on_action(cx.listener(
+                    |this, _: &ExitVideoFullscreen, window, cx| {
+                        this.cycle_fullscreen(window, cx);
+                    },
+                ))
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,

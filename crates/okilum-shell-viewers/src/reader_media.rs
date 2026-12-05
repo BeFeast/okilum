@@ -6,6 +6,11 @@ mod playback;
 mod timing;
 pub use timing::duration_seconds;
 
+pub fn bind_keys(_cx: &mut App) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    playback::bind_keys(_cx);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoContainer {
     Mp4,
