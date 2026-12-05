@@ -25,6 +25,7 @@ pub mod code_language;
 pub mod control_plane;
 #[cfg(any(unix, windows))]
 pub mod daily_notes;
+mod dashboard_feed;
 #[cfg(all(unix, feature = "brain"))]
 pub mod decision_reuse;
 pub mod deep_link;
@@ -46,6 +47,7 @@ pub mod ideas_ranked;
 pub mod ir;
 pub mod json_schema;
 pub mod kubernetes;
+pub mod life_today;
 pub mod link_candidates;
 pub mod link_registration;
 #[cfg(any(unix, windows))]

@@ -411,6 +411,7 @@ impl VaultWatcher {
                 }
                 if relative == Path::new(crate::control_plane::ROLLUP_PATH)
                     || relative == Path::new(crate::ai_news::PATH)
+                    || relative == Path::new(crate::life_today::PATH)
                 {
                     self.pending
                         .directories

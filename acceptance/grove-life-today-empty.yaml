@@ -1,0 +1,56 @@
+# An empty current plan has a visible status, with no task rows.
+vault: tests/fixtures/verify-life-today
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 710]
+env:
+  OKILUM_VERIFY_LIFE_TODAY_UTC: '2031-02-12T22:30:00Z'
+generate:
+  - path: '@views/out/life-today.json'
+    kind: text
+    text: |
+      {"version":1,"generated_at":"2031-02-12T22:15:00Z","date":"2031-02-13","final":false,"items":[]}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: empty-plan
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text: '2031-02-13'
+    text_absent: Draft exhibit labels
+  - id: unsupported-version
+    vault_replace:
+      path: '@views/out/life-today.json'
+      before: '"version":1'
+      after: '"version":2'
+      atomic: true
+    wait: 1
+    text: '2 life-today.json'
+    text_absent: '2031-02-13'
+  - id: unreadable-plan
+    vault_replace:
+      path: '@views/out/life-today.json'
+      before: '"version":2'
+      after: broken
+      atomic: true
+    wait: 1
+    text: life-today.json
+    text_absent: '2 life-today.json'
+  - id: missing-plan
+    vault_remove: '@views/out/life-today.json'
+    wait: 1
+    text: life-today.json
+    text_absent: '2031-02-13'
