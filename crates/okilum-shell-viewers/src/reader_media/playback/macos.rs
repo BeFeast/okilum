@@ -26,6 +26,7 @@ const END_TOLERANCE_SECONDS: f64 = 0.05;
 /// `kCVPixelFormatType_32BGRA`, GPUI's `RenderImage` byte order.
 const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const LOCK_READ_ONLY: u64 = 1;
+const ITEM_STATUS_READY_TO_PLAY: isize = 1;
 const ITEM_STATUS_FAILED: isize = 2;
 
 const CMTIME_VALID: u32 = 1 << 0;
@@ -411,10 +412,13 @@ impl Player {
         })
     }
 
+    fn item_status(&self) -> isize {
+        unsafe { msg_send![&*self.item, status] }
+    }
+
     fn failure(&self) -> Option<String> {
         autoreleasepool(|_| unsafe {
-            let status: isize = msg_send![&*self.item, status];
-            (status == ITEM_STATUS_FAILED).then(|| {
+            (self.item_status() == ITEM_STATUS_FAILED).then(|| {
                 let error: Option<Retained<NSError>> = msg_send![&*self.item, error];
                 error.map_or_else(
                     || "macOS could not play this video.".to_owned(),
@@ -546,10 +550,10 @@ pub(super) fn run_session(
     let mut last_progress = Instant::now();
     let mut last_position = None;
     player.set_volume(options.volume);
-    if !options.from.is_zero() {
-        player.seek(options.from);
-    }
-    if !is_paused {
+    // A paused item needs a seek to prime its video output, including at 0:00.
+    // Wait for item readiness so AVFoundation can honor the requested time.
+    let mut initial_seek = (is_paused || !options.from.is_zero()).then_some(options.from);
+    if initial_seek.is_none() {
         player.play(options.rate);
     }
 
@@ -567,7 +571,9 @@ pub(super) fn run_session(
             }
             Ok(PlayerCommand::Resume) if is_paused => {
                 is_paused = false;
-                player.play(options.rate);
+                if initial_seek.is_none() {
+                    player.play(options.rate);
+                }
                 last_progress = Instant::now();
                 if started {
                     let _ = ui_tx.send_blocking(UiEvent::StateChanged(PlaybackState::Playing));
@@ -584,7 +590,20 @@ pub(super) fn run_session(
         if let Some(message) = player.failure() {
             anyhow::bail!(message);
         }
-        if let Some(pixels) = player.next_frame(options.frame_size) {
+        if let Some(from) =
+            initial_seek.filter(|_| player.item_status() == ITEM_STATUS_READY_TO_PLAY)
+        {
+            player.seek(from);
+            initial_seek = None;
+            if !is_paused {
+                player.play(options.rate);
+            }
+        }
+        let pixels = initial_seek
+            .is_none()
+            .then(|| player.next_frame(options.frame_size))
+            .flatten();
+        if let Some(pixels) = pixels {
             if !started {
                 started = true;
                 if ui_tx
