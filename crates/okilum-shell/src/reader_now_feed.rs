@@ -539,7 +539,9 @@ impl Reader {
                     .when(expandable, |row| row.cursor_pointer())
                     .text_size(px(11.))
                     .text_color(tokens.text_muted)
-                    .child(if open {
+                    .child(if !expandable {
+                        format!("{count} more waiting (details unavailable)")
+                    } else if open {
                         "Show less".to_owned()
                     } else {
                         format!("+{count} more")

@@ -1,0 +1,75 @@
+# A count-only snapshot explains the missing details. A replacement snapshot
+# publishes the rows and restores the existing disclosure.
+note: |
+  # Waiting fixture
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+generate:
+  - path: notes/waiting.md
+    kind: text
+    text: |
+      # Waiting notes
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "{now}",
+        "groups": [
+          {"id":"waiting","items":[],"hidden_count":2}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Waiting fixture
+steps:
+  - id: count-only
+    wait: 2.5
+    region: &sidebar [0, 45, 279, 700]
+    text: 2 more waiting (details unavailable)
+    text_absent: "+2 more"
+  - id: close-waiting
+    click_word: Waiting
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text: Waiting
+    text_absent: details unavailable
+  - id: publish-waiting-details
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"hidden_count":2'
+      after: |-
+        "hidden_count":2,"hidden_items":[
+          {"id":"vendor","group":"waiting","kind":"note","area":"lab","title":"Vendor reply","source_path":"notes/waiting.md","overdue":false},
+          {"id":"review","group":"waiting","kind":"note","area":"lab","title":"Review window","source_path":"notes/waiting.md","overdue":false}
+        ]
+    wait: 2.5
+    region: *sidebar
+    text: Waiting
+    text_absent: Vendor reply
+  - id: open-waiting
+    click_word: Waiting
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text: "+2 more"
+    text_absent: Vendor reply
+  - id: open-hidden-rows
+    click_word: more
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text_order: [Vendor reply, Review window, Show less]
+  - id: close-hidden-rows
+    click_word: less
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text: "+2 more"
+    text_absent: Vendor reply
