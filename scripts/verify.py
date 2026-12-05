@@ -1342,6 +1342,9 @@ def run_app(args, scenario, output, result):
                                 require(t3 is not None, 't3_lost_acks needs a t3_projects fixture')
                                 with t3.lock:
                                     t3.lost_acks = step['t3_lost_acks']
+                            if 't3_linked_messages_offline' in step:
+                                require(t3 is not None, 'linked offline needs a t3_projects fixture')
+                                t3.linked_messages_offline = step['t3_linked_messages_offline']
                             if step.get('t3_disconnect'):
                                 require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
                                 t3.disconnect()
@@ -1528,7 +1531,24 @@ def run_app(args, scenario, output, result):
                             rule = t3.expand(step['t3_sends'])
                             require(len(check['t3_sends']) == len(rule) and all(
                                 sent.get('threadId') == want['thread'] and want['contains'] in sent.get('message', '')
+                                and ('environment' not in want or sent.get('environmentId') == want['environment'])
                                 for sent, want in zip(check['t3_sends'], rule)), check)
+                        if 't3_linked_message_attempts' in step:
+                            require(t3 is not None, 'linked attempts needs a t3_projects fixture')
+                            with t3.lock:
+                                attempts = t3.linked_message_attempts.copy()
+                            check['t3_linked_message_attempts'] = attempts
+                            expected = step['t3_linked_message_attempts']
+                            require(len(attempts) == expected['count'], check)
+                            require(len({a['clientRequestId'] for a in attempts}) == expected['ids'], check)
+                        if 't3_manager_creates' in step:
+                            require(t3 is not None, 'manager creates needs a t3_projects fixture')
+                            with t3.lock:
+                                check['t3_manager_creates'] = t3.manager_creates.copy()
+                            expected = step['t3_manager_creates']
+                            require(len(check['t3_manager_creates']) == len(expected), check)
+                            require(all(all(actual.get(k) == v for k, v in wanted.items())
+                                        for actual, wanted in zip(check['t3_manager_creates'], expected)), check)
                         if 't3_tracked' in step:
                             # What T3 itself now tracks, and that Okilum changed nothing else.
                             require(t3 is not None, 't3_tracked needs a t3_projects fixture')

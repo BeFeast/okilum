@@ -17,12 +17,27 @@ impl Directory {
         &'a self,
         entry: &T3Entry,
     ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
-        self.portfolio.as_ref().map_or(Ok(None), |portfolio| {
-            portfolio.manager_goal(
-                entry,
-                self.identity.as_ref().map(|identity| identity.environment_id.as_str()),
-            )
-        })
+        if self.portfolio_invalid {
+            return Err("The portfolio could not be read. Check goals.yaml.");
+        }
+        let Some(portfolio) = &self.portfolio else {
+            return Ok(None);
+        };
+        let local = self
+            .identity
+            .as_ref()
+            .map(|identity| identity.environment_id.as_str());
+        let goal = portfolio.manager_goal(entry, local)?;
+        if let Some((slug, _)) = goal {
+            if self.all_entries().any(|other| {
+                entry.id != other.id
+                    && linked::raw_project_id(entry) == linked::raw_project_id(other)
+                    && matches!(portfolio.manager_goal(other, local), Ok(Some((other_slug, _))) if other_slug == slug)
+            }) {
+                return Err("The same T3 project ID exists on multiple machines. Set the portfolio env.");
+            }
+        }
+        Ok(goal)
     }
 
     pub(super) fn manager_for<'a>(&'a self, entry: &'a T3Entry) -> ManagerMatch<'a> {
@@ -37,7 +52,10 @@ impl Directory {
                 };
                 if let Some(manifest) = manifest.filter(|manifest| {
                     Some(manifest.thread_id.as_str()) != manager
-                        || manifest.project_id.as_deref().is_some_and(|id| id != project)
+                        || manifest
+                            .project_id
+                            .as_deref()
+                            .is_some_and(|id| id != project)
                 }) {
                     return ManagerMatch::Conflict {
                         portfolio: manager,
@@ -74,6 +92,11 @@ impl Directory {
                 Some(thread) if thread.project_id == project_id => ManagerMatch::Found(thread),
                 _ => ManagerMatch::Unavailable(&binding.thread_id),
             };
+        }
+        // An available portfolio is authoritative for unbound T3 projects,
+        // including linked projects that have yet to get their first row.
+        if self.portfolio.is_some() {
+            return ManagerMatch::None;
         }
         let threads: Vec<_> = self.threads_for(entry).collect();
         match match_unique_thread(&threads, Thread::is_pinned) {

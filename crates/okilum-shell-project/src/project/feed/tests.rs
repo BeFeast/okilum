@@ -294,6 +294,7 @@ fn projected_receipts_hide_retained_duplicates_without_changing_retry_identity(
         created_at_millis: 1,
         message: okilum_t3::OutgoingMessage::queue("mcp:fixture-manager", "queued"),
         receipt: None,
+        linked_scope: None,
     };
     let retry = queued.clone();
     queued.receipt = Some(okilum_t3::SendReceipt {

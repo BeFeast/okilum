@@ -1,0 +1,103 @@
+# Two environments share a thread ID. Only the explicitly chosen linked
+# recipient gets the message, once even when its receipt is dropped.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+sidebar_state: {left_mode: tree, now_enabled: false}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        spruce:
+          t3: [spruce]
+          env: workstation
+          cadence: hot
+          manager_thread: shared-manager
+t3_projects:
+  linked_messages: true
+  projects:
+    - {id: maple, title: Maple Desk, workspaceRoot: /example/maple}
+  threads:
+    - {id: shared-manager, projectId: maple, title: Local Decoy, status: idle, pinned: true}
+  linked:
+    - id: workstation
+      label: Workstation
+      projects:
+        - {id: spruce, title: Spruce Workshop, workspaceRoot: /example/spruce}
+      threads:
+        - &manager {threadId: shared-manager, projectId: spruce, title: Spruce Lead, status: idle,
+                    model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+      thread_details:
+        shared-manager: *manager
+      conversations:
+        shared-manager:
+          thread: {id: shared-manager, projectId: spruce, title: Spruce Lead}
+          runs: [{id: history, status: completed}]
+          attempts: []
+          turnItems:
+            - &previous {id: previous, threadId: shared-manager, runId: history, ordinal: 1, status: completed,
+                         type: assistant_message, text: 'Earlier linked reply.'}
+          visibleTurnItems:
+            - {sourceThreadId: shared-manager, sourceItemId: previous, visibility: local, item: *previous}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 4
+    text: Spruce Workshop
+  - id: find-spruce
+    type: Spruce Workshop
+    wait: 1
+  - id: linked-history-and-composer
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Spruce Lead, Earlier linked reply, Write to manager, Send]
+    text_absent: Local Decoy
+    t3_commands: 0
+    t3_sends: []
+  - id: compose
+    click_word: Write
+    click_region: [806, 640, 560, 125]
+    type: Please confirm the build.
+    t3_sends: []
+  - id: send-while-unreachable
+    t3_linked_messages_offline: true
+    click_word: Send
+    click_region: [806, 640, 560, 125]
+    wait: 1
+    region: [806, 38, 560, 720]
+    text_order: [Draft kept, Please confirm the build]
+    t3_linked_message_attempts: {count: 0, ids: 0}
+    t3_sends: []
+  - id: reconnect-without-dispatch
+    t3_linked_messages_offline: false
+    wait: 2
+    text: Please confirm the build
+    t3_sends: []
+    t3_linked_message_attempts: {count: 0, ids: 0}
+  - id: lose-receipt-after-commit
+    t3_lost_acks: 1
+    click_word: Retry
+    click_region: [806, 640, 560, 125]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Please confirm the build, Linked manager reply, Retry same message]
+    t3_commands: 0
+    t3_sends: &delivery
+      - {environment: workstation, thread: shared-manager, contains: Please confirm the build}
+    t3_linked_message_attempts: {count: 1, ids: 1}
+  - id: same-request-on-explicit-retry
+    click_word: Retry
+    click_region: [806, 640, 560, 125]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Please confirm the build, Linked manager reply, Write to manager]
+    text_absent: Retry same message
+    t3_sends: *delivery
+    t3_linked_message_attempts: {count: 2, ids: 1}

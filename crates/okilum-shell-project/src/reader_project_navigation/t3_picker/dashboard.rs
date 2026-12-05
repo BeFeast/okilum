@@ -9,12 +9,14 @@ use okilum_core::projects::dashboard::{Blocks, Sources};
 use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
+mod binding;
 mod chat;
 mod folder;
 mod grove;
 mod replies;
 mod topic;
 use chat::Chat;
+pub(super) use chat::ManagerDrafts;
 pub(super) use replies::topic::TopicReplies;
 
 const DONE_PREVIEW: usize = 4;
@@ -87,6 +89,9 @@ pub(super) struct Dashboard {
     question_notice: Option<String>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
+    manager_choice: bool,
+    manager_binding_busy: bool,
+    manager_binding_error: Option<String>,
     rules_reread_status: Option<RulesRereadStatus>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
@@ -225,6 +230,20 @@ fn send_t3_dashboard_rules_reread<H: Host>(
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
     sync_t3_dashboard_vault(host, None, cx);
     replies::prune(host, cx);
+    if let Some(chat) = &host.navigation().t3.dashboard.manager {
+        let error = chat.read(cx).linked_availability(&host.navigation().t3);
+        let retain = error.is_some()
+            && host.navigation().t3.active_entry().is_none_or(|entry| {
+                !matches!(
+                    host.navigation().t3.manager_for(entry),
+                    ManagerMatch::Conflict { .. } | ManagerMatch::InvalidBinding(_)
+                )
+            });
+        chat.update(cx, |chat, cx| chat.set_peer_error(error, cx));
+        if retain {
+            return;
+        }
+    }
     let candidate = {
         let directory = &host.navigation().t3;
         directory
@@ -242,23 +261,25 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
             .dashboard
             .manager
             .as_ref()
-            .is_some_and(|chat| chat.read(cx).thread_id == thread.id)
+            .is_some_and(|chat| {
+                chat.read(cx)
+                    .matches_manager(&thread, &host.navigation().t3)
+            })
         {
             return;
         }
         let weak = cx.entity().downgrade();
-        let state = host.session_directory().map(Path::to_path_buf).filter(|_| {
-            host.navigation()
-                .t3
-                .active_entry()
-                .is_some_and(|e| e.peer.is_none())
-        });
+        let state = host.session_directory().map(Path::to_path_buf);
         let chat = {
             let directory = &host.navigation().t3;
             cx.new(|cx| {
                 let mut chat = new_chat(thread, directory, true, weak, cx);
                 if let Some(state) = &state {
-                    chat.enable_composer(state, cx);
+                    let linked_bound = directory.active_entry().is_some_and(|entry| {
+                        matches!(directory.portfolio_manager(entry), Ok(Some((_, Some(_)))))
+                            || matches!(directory.manager_binding(entry), Some(Ok(_)))
+                    });
+                    chat.enable_composer(state, directory, linked_bound, cx);
                 }
                 chat
             })
@@ -459,7 +480,11 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             ManagerMatch::InvalidBinding(error) => {
                 ("Invalid manager binding".to_owned(), error.to_owned())
             }
-            ManagerMatch::Conflict { portfolio, manifest, manifest_project } => (
+            ManagerMatch::Conflict {
+                portfolio,
+                manifest,
+                manifest_project,
+            } => (
                 "Conflicting manager bindings".to_owned(),
                 format!(
                     "Portfolio: {}. Manifest: {manifest} (project {manifest_project}).",
@@ -531,7 +556,10 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
     let directory = &host.navigation().t3;
     let palette = okilum_shell_kit::brand::palette(cx);
     let entry = directory.active_entry();
-    if directory.loading || entry.is_some_and(|entry| directory.linked_project_loading(entry)) {
+    if directory.loading
+        || !directory.portfolio_loaded
+        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
+    {
         return div()
             .p_4()
             .text_sm()
@@ -555,6 +583,7 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
         .gap_3()
         .child(div().text_sm().font_semibold().child(title))
         .child(div().text_sm().text_color(palette.text_muted).child(detail))
+        .children(entry.and_then(|entry| binding::controls(host, entry, cx)))
         .child(
             h_flex()
                 .gap_2()

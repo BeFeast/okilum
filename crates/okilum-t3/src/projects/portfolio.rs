@@ -12,6 +12,8 @@ use std::{
 
 const GOALS: &str = "state/dev/portfolio/goals.yaml";
 const FOLDER_PREFIX: &str = "portfolio-folder/";
+mod binding;
+pub use binding::ManagerBindingEdit;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -44,7 +46,7 @@ struct Goal {
     t3: Vec<String>,
     vault: Option<PathBuf>,
     env: Option<String>,
-    manager_thread: Option<String>,
+    manager_thread: Option<serde_yaml::Value>,
     cadence: Cadence,
     title: Option<String>,
     #[serde(skip)]
@@ -69,9 +71,19 @@ impl Portfolio {
     ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
         match self.listed_by(entry, local_environment).as_slice() {
             [] => Ok(None),
-            [slug] => Ok(Some((slug, self.projects[*slug].manager_thread.as_deref()))),
+            [slug] => match self.projects[*slug].manager_thread.as_ref() {
+                None | Some(serde_yaml::Value::Null) => Ok(Some((slug, None))),
+                Some(value) => value
+                    .as_str()
+                    .map(|id| Some((*slug, Some(id))))
+                    .ok_or("Portfolio manager_thread must be a thread ID."),
+            },
             _ => Err("More than one portfolio goal lists this T3 project."),
         }
+    }
+
+    pub fn source_present(vault: &Path) -> bool {
+        std::fs::symlink_metadata(vault.join(GOALS)).is_ok()
     }
 
     pub fn load(vault: &Path) -> Option<Self> {

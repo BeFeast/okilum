@@ -95,11 +95,11 @@ impl Directory {
 
     pub(super) fn thread_error(&self, entry: &T3Entry) -> Option<&str> {
         let peer = entry.peer.as_ref()?;
-        self.linked
-            .get(&peer.environment_id)?
-            .group
-            .error
-            .as_deref()
+        self.linked_error(&peer.environment_id)
+    }
+
+    pub(super) fn linked_error(&self, environment: &str) -> Option<&str> {
+        self.linked.get(environment)?.group.error.as_deref()
     }
 
     pub(super) fn linked_project_loading(&self, entry: &T3Entry) -> bool {

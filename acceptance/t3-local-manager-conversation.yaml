@@ -1,0 +1,80 @@
+# The local native composer uses the retained command ID on explicit retry.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+sidebar_state: {left_mode: tree, now_enabled: false}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        cedar:
+          t3: [cedar]
+          env: fixture
+          cadence: hot
+          manager_thread: chosen
+t3_projects:
+  message_reply: Local manager reply.
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: /example/cedar}
+  threads:
+    - {id: decoy, projectId: cedar, title: Cedar Manager, status: idle, pinned: true}
+    - {id: chosen, projectId: cedar, title: Cedar Lead, status: idle}
+  conversations:
+    chosen:
+      thread: {id: chosen, projectId: cedar, title: Cedar Lead}
+      runs: []
+      attempts: []
+      runtimeRequests: []
+      providerThreads: []
+      providerSessions: []
+      turnItems: []
+      visibleTurnItems: []
+    decoy:
+      thread: {id: decoy, projectId: cedar, title: Cedar Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text: Cedar Studio
+  - id: project
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Cedar Lead, Write to manager]
+    t3_commands: 0
+  - id: type-draft
+    click_word: Write
+    click_region: [806, 640, 560, 125]
+    type: What should we test?
+    t3_commands: 0
+  - id: lose-receipt-after-commit
+    t3_lost_acks: 1
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [What should we test, Local manager reply, Retry same message]
+    t3_commands: &first
+      - {type: message.dispatch, threadId: chosen, text: What should we test?}
+    t3_receipts: 1
+  - id: retry-exact-command
+    click_word: Retry
+    click_region: [806, 640, 560, 125]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [What should we test, Local manager reply, Write to manager]
+    text_absent: Retry same message
+    t3_commands:
+      - {type: message.dispatch, threadId: chosen, text: What should we test?}
+      - {type: message.dispatch, threadId: chosen, text: What should we test?}
+    t3_receipts: 1
+    t3_command_ids: 1

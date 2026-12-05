@@ -12,6 +12,8 @@ pub struct MessageRecord {
     pub created_at_millis: u64,
     pub message: OutgoingMessage,
     pub receipt: Option<SendReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_scope: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -21,6 +23,35 @@ pub struct MessageJournal {
 }
 
 impl MessageJournal {
+    pub fn linked(
+        state: &Path,
+        origin: &str,
+        environment_id: &str,
+        project_id: &str,
+        thread_id: &str,
+    ) -> Self {
+        let identity =
+            serde_json::to_vec(&(origin, environment_id, project_id, thread_id)).unwrap();
+        Self {
+            directory: state
+                .join("t3-linked-messages")
+                .join(format!("{:x}", Sha256::digest(identity))),
+            thread_id: thread_id.into(),
+        }
+    }
+
+    fn linked_lock(&self) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.directory)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(self.directory.join(".lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// `state` must be the application's durable state directory, outside
     /// the rebuildable index. The server origin and manager bind each intent.
     pub fn new(state: &Path, environment: &Environment, thread_id: &str) -> Self {
@@ -65,6 +96,25 @@ impl MessageJournal {
     /// Retain the same preallocated identity whose local typed annotation has
     /// already been committed. Never mint another ID or replace a collision.
     pub fn prepare_message(&self, message: OutgoingMessage) -> Result<MessageRecord> {
+        self.prepare_scoped(message, None)
+    }
+
+    pub fn prepare_linked(&self, text: &str, scope: String) -> Result<MessageRecord> {
+        let _lock = self.linked_lock()?;
+        ensure!(
+            self.records()?
+                .iter()
+                .all(|record| record.receipt.is_some()),
+            "Retry the unconfirmed message before sending another."
+        );
+        self.prepare_scoped(OutgoingMessage::queue(&self.thread_id, text), Some(scope))
+    }
+
+    fn prepare_scoped(
+        &self,
+        message: OutgoingMessage,
+        linked_scope: Option<String>,
+    ) -> Result<MessageRecord> {
         ensure!(!message.text.trim().is_empty(), "the message is empty");
         ensure!(
             !message.thread_id.trim().is_empty(),
@@ -77,6 +127,7 @@ impl MessageJournal {
                 .try_into()?,
             message,
             receipt: None,
+            linked_scope,
         };
         self.validate(&record)?;
         // Refuse to mask damaged retained operations with a new message.
@@ -95,17 +146,48 @@ impl MessageJournal {
         gateway: &dyn ManagerGateway,
         record: &MessageRecord,
     ) -> Result<MessageRecord> {
+        ensure!(
+            record.linked_scope.is_none(),
+            "linked message requires its explicit route"
+        );
+        self.send_with(record, |_, message| gateway.send_message(message))
+    }
+
+    pub fn send_linked(
+        &self,
+        gateway: &dyn ManagerGateway,
+        environment_id: &str,
+        project_id: &str,
+        record: &MessageRecord,
+    ) -> Result<MessageRecord> {
+        let _lock = self.linked_lock()?;
+        self.send_with(record, |scope, message| {
+            let scope = scope.ok_or_else(|| {
+                crate::GatewayError::Protocol("Missing linked operation scope.".into())
+            })?;
+            gateway.send_linked_message(environment_id, project_id, scope, message)
+        })
+    }
+
+    fn send_with(
+        &self,
+        record: &MessageRecord,
+        dispatch: impl FnOnce(
+            Option<&str>,
+            &OutgoingMessage,
+        ) -> crate::gateway::GatewayResult<SendReceipt>,
+    ) -> Result<MessageRecord> {
         self.validate(record)?;
         let disk: MessageRecord = serde_json::from_slice(&std::fs::read(self.path(record)?)?)?;
         self.validate(&disk)?;
         ensure!(
-            disk.message == record.message,
+            disk.message == record.message && disk.linked_scope == record.linked_scope,
             "the retained message identity changed; nothing was sent"
         );
         if disk.receipt.is_some() {
             return Ok(disk);
         }
-        let receipt = gateway.send_message(&disk.message)?;
+        let receipt = dispatch(disk.linked_scope.as_deref(), &disk.message)?;
         ensure!(
             receipt.thread_id == self.thread_id,
             "T3 acknowledged another manager's message"
@@ -114,6 +196,7 @@ impl MessageJournal {
             created_at_millis: disk.created_at_millis,
             message: disk.message,
             receipt: Some(receipt),
+            linked_scope: disk.linked_scope,
         };
         let temporary = self
             .directory

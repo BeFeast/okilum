@@ -135,6 +135,51 @@ pub trait ManagerGateway: Send + Sync {
         })
     }
 
+    /// T3 scopes forwarded request IDs to the MCP credential. A pending
+    /// operation may only be retried with the credential that prepared it.
+    fn manager_operation_scope(&self, _environment: Option<&str>) -> GatewayResult<String> {
+        Err(GatewayError::NotConnected)
+    }
+
+    fn send_linked_message(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        scope: &str,
+        message: &OutgoingMessage,
+    ) -> GatewayResult<SendReceipt> {
+        let _ = (environment_id, project_id, scope, message);
+        Err(GatewayError::Unsupported {
+            tool: "t3_thread_send".into(),
+        })
+    }
+
+    fn verify_manager_target(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        thread: &str,
+    ) -> GatewayResult<()> {
+        let _ = (environment, project, thread);
+        Err(GatewayError::Unsupported {
+            tool: "t3_thread_read".into(),
+        })
+    }
+
+    fn create_empty_manager(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        title: &str,
+        request: &str,
+        scope: &str,
+    ) -> GatewayResult<String> {
+        let _ = (environment, project, title, request, scope);
+        Err(GatewayError::Unsupported {
+            tool: "t3_thread_launch".into(),
+        })
+    }
+
     /// The native shell stream uses a separate, explicitly paired credential.
     fn project_stream_client(
         &self,
