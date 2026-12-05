@@ -26,6 +26,9 @@ mod backend;
 #[cfg(target_os = "macos")]
 #[path = "playback/macos.rs"]
 mod backend;
+#[cfg(windows)]
+#[path = "playback/windows.rs"]
+mod backend;
 
 /// Logical size of the inline picture; frames are letterboxed into it.
 const WIDTH: u32 = 480;
@@ -1252,7 +1255,7 @@ enum UiEvent {
         playing: bool,
     },
     StateChanged(PlaybackState),
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AudioStateChanged(AudioState),
     Position(Duration),
     Frame(Arc<RenderImage>),

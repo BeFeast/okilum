@@ -1,7 +1,7 @@
 //! Read-only local media surfaces. Opening a document never launches another app.
 use crate::prelude::*;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod playback;
 mod timing;
 pub use timing::duration_seconds;
@@ -154,7 +154,7 @@ struct VideoCard {
     root: PathBuf,
     name: String,
     mode: VideoMode,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     playback: Option<VideoMode>,
     details: Option<anyhow::Result<VideoDetails>>,
     _load: Task<()>,
@@ -167,9 +167,11 @@ impl VideoCard {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let playback =
-            (_mode != VideoMode::System && playback::supports_path(&path)).then_some(_mode);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let playback = (_mode != VideoMode::System
+            && (!cfg!(windows) || _mode == VideoMode::File)
+            && playback::supports_path(&path))
+        .then_some(_mode);
         let probe_root = root.clone();
         let probe_path = path.clone();
         let worker = cx
@@ -186,7 +188,7 @@ impl VideoCard {
             root,
             name,
             mode: _mode,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             playback,
             details: None,
             _load: load,
@@ -224,7 +226,7 @@ impl Render for VideoCard {
         if let Some(Ok(details)) = &self.details {
             let root = self.root.clone();
             let rel = details.relative.clone();
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if let Some(mode) = self.playback {
                 card = card.child(playback::player(&root, &rel, mode, details, _window, cx));
             }
@@ -252,7 +254,7 @@ impl VideoCard {
             .bg(cx.theme().muted);
         match &self.details {
             Some(Ok(details)) => {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if let Some(mode) = self.playback {
                     return playback::player(
                         &self.root,
