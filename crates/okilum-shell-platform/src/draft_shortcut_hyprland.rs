@@ -333,6 +333,22 @@ impl Shortcut {
         (shortcut.control || shortcut.alt || shortcut.super_key).then_some(shortcut)
     }
 
+    /// The app's Settings text (`Ctrl+Alt+N`).
+    pub fn label(self) -> String {
+        let key = char::from(self.key).to_string();
+        [
+            (self.control, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+            (self.super_key, "Super"),
+        ]
+        .into_iter()
+        .filter_map(|(active, name)| active.then_some(name))
+        .chain(std::iter::once(key.as_str()))
+        .collect::<Vec<_>>()
+        .join("+")
+    }
+
     fn hyprland_modifiers(self) -> Vec<&'static str> {
         [
             (self.control, "CTRL"),
@@ -1089,13 +1105,20 @@ fn ensure_running(
     Ok(())
 }
 
-/// Binds `shortcut` to `command` (`None` removes the binding). `pending` is
-/// the reload-pending record in Okilum's state folder.
+/// Okilum's "reload pending" record, beside `draft-shortcut.json` (`state`):
+/// a rewritten binding Hyprland has not been seen to reload.
+fn pending_record(state: &Path) -> PathBuf {
+    state.with_file_name("draft-shortcut-hyprland-reload-pending")
+}
+
+/// Binds `shortcut` to `command` (`None` removes the binding). `state` is
+/// `draft-shortcut.json`; the reload-pending record lives beside it.
 pub fn set(
     shortcut: Option<Shortcut>,
     command: impl FnOnce() -> anyhow::Result<String>,
-    pending: &Path,
+    state: &Path,
 ) -> anyhow::Result<()> {
+    let pending = &pending_record(state);
     let directory = config_directory()?;
     let socket = socket();
     match shortcut {
@@ -1292,16 +1315,16 @@ fn disable(
 }
 
 /// Keep an enabled binding pointing at `command` (startup, moved app).
-/// `pending` is the reload-pending record in Okilum's state folder.
+/// `state` is `draft-shortcut.json`; the reload-pending record lives beside it.
 pub fn refresh(
     command: impl FnOnce() -> anyhow::Result<String>,
-    pending: &Path,
+    state: &Path,
 ) -> anyhow::Result<()> {
     refresh_in(
         &config_directory()?,
         command,
         socket().as_deref(),
-        Pending(pending),
+        Pending(&pending_record(state)),
     )
 }
 

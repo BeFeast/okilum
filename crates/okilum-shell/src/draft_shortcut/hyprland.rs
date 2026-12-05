@@ -3,11 +3,9 @@
 use super::*;
 use okilum_shell_platform::draft_shortcut_hyprland as imp;
 
-pub(crate) use imp::{
-    detected, owned_for_uninstall, reload_is_pending, remove_for_uninstall, rollback_incomplete,
-};
+pub(crate) use imp::{detected, installed, owned_for_uninstall, remove_for_uninstall};
 
-fn key(shortcut: Shortcut) -> imp::Shortcut {
+pub(super) fn key(shortcut: Shortcut) -> imp::Shortcut {
     imp::Shortcut {
         control: shortcut.control,
         alt: shortcut.alt,
@@ -17,17 +15,6 @@ fn key(shortcut: Shortcut) -> imp::Shortcut {
     }
 }
 
-/// The key of the binding Okilum installed, when there is one.
-pub(super) fn installed() -> Option<Shortcut> {
-    imp::installed().map(|key| Shortcut {
-        control: key.control,
-        alt: key.alt,
-        shift: key.shift,
-        super_key: key.super_key,
-        key: key.key,
-    })
-}
-
 fn launch_command() -> anyhow::Result<String> {
     Ok(format!(
         "{} --new-draft",
@@ -35,16 +22,10 @@ fn launch_command() -> anyhow::Result<String> {
     ))
 }
 
-/// Okilum's "reload pending" record, beside `draft-shortcut.json` (`state`):
-/// a rewritten binding Hyprland has not been seen to reload.
-fn pending(state: &Path) -> PathBuf {
-    state.with_file_name("draft-shortcut-hyprland-reload-pending")
-}
-
 pub(super) fn set(shortcut: Option<Shortcut>, state: &Path) -> anyhow::Result<()> {
-    imp::set(shortcut.map(key), launch_command, &pending(state))
+    imp::set(shortcut.map(key), launch_command, state)
 }
 
 pub(super) fn refresh(state: &Path) -> anyhow::Result<()> {
-    imp::refresh(launch_command, &pending(state))
+    imp::refresh(launch_command, state)
 }

@@ -75,6 +75,17 @@ pub fn hyprland_item(path: &Path) -> String {
     format!("{} (New draft shortcut in Hyprland)", path.display())
 }
 
+/// The uninstall confirmation lines for `hyprland`: one per file holding
+/// Okilum's Hyprland binding, or one saying why they could not be checked.
+pub fn hyprland_items(hyprland: &Result<Vec<PathBuf>, String>) -> Vec<String> {
+    match hyprland {
+        Ok(files) => files.iter().map(|file| hyprland_item(file)).collect(),
+        Err(reason) => vec![format!(
+            "Any Okilum New draft shortcut in Hyprland (its config could not be checked: {reason})"
+        )],
+    }
+}
+
 /// Whether uninstall has anything to do. `hyprland` lists the files holding
 /// Okilum's Hyprland binding (or why they could not be checked); they live
 /// outside the app data, so an earlier partial uninstall can leave them.

@@ -1503,18 +1503,8 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     if let Some(shortcut) = &shortcut {
         diagnostic_println!("  {}", crate::draft_shortcut::describe_binding(shortcut));
     }
-    match &hyprland {
-        Ok(files) => {
-            for file in files {
-                diagnostic_println!(
-                    "  {}",
-                    okilum_shell_platform::draft_shortcut_uninstall::hyprland_item(file)
-                );
-            }
-        }
-        Err(reason) => diagnostic_println!(
-            "  Any Okilum New draft shortcut in Hyprland (its config could not be checked: {reason})"
-        ),
+    for item in okilum_shell_platform::draft_shortcut_uninstall::hyprland_items(&hyprland) {
+        diagnostic_println!("  {item}");
     }
     diagnostic_println!(
         "Your notes stay where they are. Unsaved drafts are saved to Documents first."

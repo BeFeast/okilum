@@ -1644,3 +1644,18 @@ fn hyprland_installed_names_the_key_of_the_installed_binding() {
         }
     }
 }
+
+/// `draft-shortcut.json` adopts an installed key through `label`, so it must
+/// read back as the same key and match the app's Settings text.
+#[test]
+fn draft_shortcut_label_round_trips_as_settings_text() {
+    assert_eq!(shortcut("option + control + n").label(), "Ctrl+Alt+N");
+    assert_eq!(
+        shortcut("SUPER+SHIFT+CTRL+ALT+7").label(),
+        "Ctrl+Alt+Shift+Super+7"
+    );
+    for text in ["Ctrl+Alt+N", "Super+M", "Alt+Shift+0"] {
+        assert_eq!(shortcut(text).label(), text);
+        assert_eq!(shortcut(&shortcut(text).label()), shortcut(text));
+    }
+}
