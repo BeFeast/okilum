@@ -115,7 +115,7 @@
 //! | pending | IPC | enable / key change                | refresh (`M2 B1`)                    | disable           |
 //! |---------|-----|------------------------------------|--------------------------------------|-------------------|
 //! | any     | no  | change files; set if one changed;  | rewrite if needed, set if rewritten; | remove files;     |
-//! |         |     | set → [`ReloadPending`]            | set → [`ReloadPending`]              | record stays      |
+//! |         |     | set → [`ReloadPending`]            | set → [`ReloadPending`]              | set → [`ReloadPending`] |
 //! | no      | yes | change files, reload, check; clear | check, reload only if the check fails| reload if needed, |
 //! |         |     |                                    |                                      | check; clear      |
 //! | yes     | yes | change files, reload, check; clear | always reload, then check; clear     | reload, check;    |
@@ -123,11 +123,10 @@
 //!
 //! [`ReloadPending`] means the files are changed and stay changed: the caller
 //! stores the new setting and shows the message, it does not undo anything.
-//! Everything else keeps the record: a failed reload or check, an interruption
-//! between the change and the reload, an enable or refresh that failed and was
-//! undone (Hyprland may have picked up the files in between), saving the same
-//! combination again, a disable without IPC. A record too many costs one
-//! reload at the next launch with IPC.
+//! Everything else keeps the record, including a failed reload or check and
+//! an interruption between the change and the reload. Without IPC, disable
+//! records a reload even when the files are already gone: the compositor can
+//! still be running the old binding.
 //!
 //! # Applying a change
 //!
@@ -1262,8 +1261,13 @@ fn disable(
     socket: Option<&Path>,
     pending: Option<Pending>,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    let flagged = pending.is_some_and(Pending::is_set);
-    transact(&removal_plan(directory)?, socket, |socket, changed| {
+    let steps = removal_plan(directory)?;
+    let mut flagged = pending.is_some_and(Pending::is_set);
+    if let Some(pending) = pending.filter(|_| !flagged && (socket.is_none() || !steps.is_empty())) {
+        pending.set()?;
+        flagged = true;
+    }
+    let changed = transact(&steps, socket, |socket, changed| {
         if changed || flagged || ours_live(socket)? {
             reload(socket)?;
             let checked = ours_live(socket).and_then(|live| {
@@ -1280,7 +1284,11 @@ fn disable(
             checked?;
         }
         Ok(())
-    })
+    })?;
+    if socket.is_none() && pending.is_some() {
+        return Err(ReloadPending.into());
+    }
+    Ok(changed)
 }
 
 /// Keep an enabled binding pointing at `command` (startup, moved app).

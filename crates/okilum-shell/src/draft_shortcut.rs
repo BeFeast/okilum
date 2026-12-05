@@ -458,7 +458,8 @@ fn reconcile(
 ///   reports or removes what is left.
 /// - Disable stores its intent (`enabled: false`, backend kept) first, so an
 ///   interrupted removal is finished at the next launch, and clears the
-///   backend once the binding is gone.
+///   backend once the binding is gone. A pending Hyprland reload keeps the
+///   backend so the next launch can check that the removal took effect.
 #[cfg(target_os = "linux")]
 async fn store(
     next: &mut Preference,
@@ -495,7 +496,7 @@ async fn store(
             )
         })?;
     }
-    if !next.enabled && next.backend.take().is_some() {
+    if !next.enabled && notice.is_none() && next.backend.take().is_some() {
         // The disabled intent is already durable. A later launch can repeat
         // the removal if clearing the recorded backend failed.
         persist(path, next).unwrap_or_else(|error| {
@@ -715,6 +716,40 @@ mod store_tests {
         let (result, after) = run(&previous, next, |_| Ok(None));
         assert!(result.is_ok());
         assert_eq!(after, (true, "Ctrl+Alt+M".to_owned(), Some(Kind::Hyprland)));
+    }
+
+    #[test]
+    fn draft_shortcut_disable_keeps_hyprland_backend_until_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("draft-shortcut.json");
+        let previous = preference(true, "Ctrl+Alt+N", Some(Kind::Hyprland));
+        let mut next = preference(false, "Ctrl+Alt+N", Some(Kind::Hyprland));
+        let intent = (false, "Ctrl+Alt+N".to_owned(), Some(Kind::Hyprland));
+        persist(&path, &previous).unwrap();
+        let result = futures::executor::block_on(store(&mut next, &previous, &path, true, async {
+            assert_eq!(stored(&path), intent);
+            Err(ReloadPending.into())
+        }));
+        assert!(result.unwrap().notice.is_some());
+        assert_eq!(next.backend, Some(Kind::Hyprland));
+        assert_eq!(stored(&path), intent);
+
+        let previous = read_preference(&path).unwrap();
+        let mut next = previous.clone();
+        let result =
+            futures::executor::block_on(store(&mut next, &previous, &path, false, async {
+                Err(anyhow::anyhow!("Hyprland kept the binding"))
+            }));
+        assert!(result.is_err());
+        assert_eq!(stored(&path), intent);
+
+        let result =
+            futures::executor::block_on(store(&mut next, &previous, &path, false, async {
+                Ok(None)
+            }));
+        assert!(result.unwrap().notice.is_none());
+        assert_eq!(next.backend, None);
+        assert_eq!(stored(&path), (false, "Ctrl+Alt+N".to_owned(), None));
     }
 
     #[test]

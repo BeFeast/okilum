@@ -249,16 +249,17 @@ struct Row {
 }
 
 impl Row {
-    /// Without IPC, enable and refresh record a reload as pending when they
-    /// change a file, and then report it ([`ReloadPending`]) instead of
-    /// success. Without IPC nothing removes the record: not a refusal, not a
-    /// disable, not an enable that changed nothing (review 105767).
+    /// Without IPC, enable and refresh record a pending reload when they
+    /// change a file. A successful disable also records it, since the old
+    /// binding may still be live even when the files are already gone.
     fn new(tag: String, op: Op, before: State, after: Option<State>, flagged: bool) -> Self {
         let changes = matches!(
             op,
             Op::Enable | Op::ChangeKey | Op::Refresh | Op::RefreshHash
         );
-        let pending = flagged || (changes && after.is_some_and(|after| after != before));
+        let disables = matches!(op, Op::Disable) && after.is_some();
+        let pending =
+            flagged || disables || (changes && after.is_some_and(|after| after != before));
         // Without a main config refresh has nothing to keep current.
         let installed = |(m, _): (M, B)| m != M::M0;
         let read = if installed(before.0) {
@@ -272,7 +273,7 @@ impl Row {
             before,
             after,
             flag: [flagged, pending],
-            reports_pending: changes && after.is_some() && pending && installed(read),
+            reports_pending: disables || (changes && after.is_some() && pending && installed(read)),
         }
     }
 }
@@ -1096,13 +1097,9 @@ fn hyprland_keeps_a_file_replaced_at_the_moment_of_the_change() {
             no_race();
             assert!(result.is_err(), "{syntax:?} {case}: succeeded");
             assert_eq!(snapshot(dir), want, "{syntax:?} {case}");
-            // Enable records the reload before it changes a file, and
-            // only a checked reload clears it; disable never sets it.
-            assert_eq!(
-                record.is_set(),
-                !matches!(op, Op::Disable),
-                "{syntax:?} {case}: reload pending"
-            );
+            // Hyprland could have picked up a change before rollback.
+            // Keep the record until a checked reload.
+            assert!(record.is_set(), "{syntax:?} {case}: reload pending");
         }
 
         // A dangling symlink appears where the binding is about to be created.
@@ -1514,6 +1511,65 @@ fn hyprland_same_key_save_keeps_an_unchecked_reload_pending() {
         assert!(!record.is_set(), "{syntax:?}");
         assert_eq!(snapshot(dir), expected(dir, moved), "{syntax:?}");
     }
+}
+
+#[test]
+fn hyprland_disable_without_ipc_retries_a_verified_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let record = Record::new();
+    let socket = dir.join("test.sock");
+    let main = dir.join(Syntax::Lua.main_name());
+    fs::write(&main, "-- user config\n").unwrap();
+
+    let fake = compositor(
+        &socket,
+        vec![
+            ("j/binds", "[]"),
+            ("reload config-only", "ok"),
+            ("j/binds", LIVE),
+            ("j/configerrors", "[]"),
+        ],
+    );
+    enable(dir, key_n(), CMD, Some(&socket), record.get()).unwrap();
+    fake.join().unwrap();
+    assert!(!record.is_set());
+    fs::remove_file(&socket).unwrap();
+
+    let mut config = fs::read_to_string(&main).unwrap();
+    config.push_str("local broken =\n");
+    fs::write(&main, config).unwrap();
+    let result = disable(dir, None, Some(record.get()));
+    assert_eq!(
+        fs::read_to_string(&main).unwrap(),
+        "-- user config\nlocal broken =\n"
+    );
+    assert!(!dir.join(Syntax::Lua.binding_name()).exists());
+    assert!(
+        record.is_set(),
+        "unchecked removal must record a pending reload"
+    );
+    assert!(is_reload_pending(&result.unwrap_err()));
+
+    let fake = compositor(
+        &socket,
+        vec![("reload config-only", "ok"), ("j/binds", LIVE)],
+    );
+    assert!(disable(dir, Some(&socket), Some(record.get())).is_err());
+    fake.join().unwrap();
+    assert!(record.is_set());
+    fs::remove_file(&socket).unwrap();
+
+    fs::write(&main, "-- user config\n").unwrap();
+    let fake = compositor(
+        &socket,
+        vec![("reload config-only", "ok"), ("j/binds", "[]")],
+    );
+    assert!(disable(dir, Some(&socket), Some(record.get()))
+        .unwrap()
+        .is_empty());
+    fake.join().unwrap();
+    assert!(!record.is_set());
 }
 
 /// Disable with IPC: a pending record forces a reload even when no file
