@@ -15,6 +15,10 @@ pub struct FileId {
     birth: SystemTime,
 }
 
+/// A capped read refused a file larger than its cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Oversized;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub id: Option<FileId>,
@@ -51,20 +55,24 @@ impl Identity {
 
     pub fn read(path: &Path, native_ids: bool, previous: Option<&Self>) -> Option<Self> {
         Self::read_capped(path, native_ids, previous, u64::MAX)
+            .ok()
+            .flatten()
     }
 
-    /// Like [`Self::read`], but a file larger than `cap` bytes is not hashed.
-    /// The cap applies to the same metadata that bounds the hashing read, so
-    /// a file growing during the read cannot make it hash more than `cap`.
+    /// Like [`Self::read`], but never hashes more than `cap` bytes. A file
+    /// observed larger than `cap` returns [`Oversized`]; the cap applies to the
+    /// same metadata that bounds the hashing read and to the stream itself.
     pub fn read_capped(
         path: &Path,
         native_ids: bool,
         previous: Option<&Self>,
         cap: u64,
-    ) -> Option<Self> {
-        let mut current = Self::metadata(path, native_ids)?;
+    ) -> Result<Option<Self>, Oversized> {
+        let Some(mut current) = Self::metadata(path, native_ids) else {
+            return Ok(None);
+        };
         if current.size.is_some_and(|size| size > cap) {
-            return None;
+            return Err(Oversized);
         }
         if let Some(old) = previous.filter(|old| {
             current.id.is_some()
@@ -72,20 +80,25 @@ impl Identity {
                 && current.size == old.size
                 && current.modified == old.modified
         }) {
-            return Some(old.clone());
+            return Ok(Some(old.clone()));
         }
         if let Some(size) = current.size {
             // Hash only this observed revision. Changing files are retried
             // on the next publication.
-            let file = fs::File::open(path).ok()?;
+            let Ok(file) = fs::File::open(path) else {
+                return Ok(None);
+            };
             let mut digest = Sha256::new();
-            if io::copy(&mut file.take(size.saturating_add(1)), &mut digest).ok()? != size
+            // One byte past the observed size detects growth, but never past the cap;
+            // growth at the cap is caught by the metadata comparison below.
+            let limit = size.saturating_add(1).min(cap);
+            if io::copy(&mut file.take(limit), &mut digest).ok() != Some(size)
                 || Self::metadata(path, native_ids).as_ref() != Some(&current)
             {
-                return None;
+                return Ok(None);
             }
             current.hash = Some(digest.finalize().into());
         }
-        Some(current)
+        Ok(Some(current))
     }
 }

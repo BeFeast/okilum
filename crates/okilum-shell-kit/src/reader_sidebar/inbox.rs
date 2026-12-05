@@ -1,5 +1,9 @@
 //! Local, revision-bound Inbox removals. Inventory remains the source of pending items.
-use super::{birth_time, compute_inbox, identity::Identity, now, InboxItem, INBOX_WINDOW_SECS};
+use super::{
+    birth_time, compute_inbox,
+    identity::{Identity, Oversized},
+    now, InboxItem, INBOX_WINDOW_SECS,
+};
 use anyhow::{ensure, Result};
 use gpui::{prelude::*, App, Global};
 use gpui_component::button::{Button, ButtonVariants};
@@ -42,18 +46,11 @@ const CHANGED: &str = "The note changed. Open it from Inbox again.";
 /// The read itself is capped at [`HASHED_BYTES`]; an oversized revision is
 /// reported as such. Reads the file, so callers run it off the UI thread.
 fn revision(path: &Path) -> Result<Identity, &'static str> {
-    Identity::read_capped(path, true, None, HASHED_BYTES)
-        .filter(|revision| revision.hash.is_some())
-        .ok_or_else(|| {
-            let oversized = Identity::metadata(path, true)
-                .and_then(|meta| meta.size)
-                .is_some_and(|size| size > HASHED_BYTES);
-            if oversized {
-                TOO_LARGE
-            } else {
-                CHANGED
-            }
-        })
+    match Identity::read_capped(path, true, None, HASHED_BYTES) {
+        Err(Oversized) => Err(TOO_LARGE),
+        Ok(Some(revision)) if revision.hash.is_some() => Ok(revision),
+        Ok(_) => Err(CHANGED),
+    }
 }
 
 pub fn inventory(
@@ -227,9 +224,12 @@ mod tests {
     fn capped_read_never_hashes_past_the_cap() {
         let fixture = Fixture::new("0123456789");
         let note = fixture.note();
-        assert!(Identity::read_capped(&note, true, None, 9).is_none());
-        let at_cap = Identity::read_capped(&note, true, None, 10).expect("10 bytes fit");
+        assert_eq!(Identity::read_capped(&note, true, None, 9), Err(Oversized));
+        let at_cap = Identity::read_capped(&note, true, None, 10)
+            .unwrap()
+            .expect("10 bytes fit");
         assert!(at_cap.hash.is_some());
+        assert_eq!(Identity::read(&note, true, None), Some(at_cap));
     }
 
     #[test]
