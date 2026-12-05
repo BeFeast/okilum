@@ -942,14 +942,17 @@ fn path_work(
     server_on_this_machine: bool,
     row: &okilum_t3::Project,
 ) -> PathWork {
-    let (resolved, linked_vault_issue) = if peer.is_none() {
-        (catalog::resolve_vault(vault, known_vaults, row), None)
-    } else {
-        match catalog::resolve_linked_vault(vault, known_vaults, row) {
-            Ok(resolved) => (resolved, None),
-            Err(issue) => (None, Some(issue)),
-        }
-    };
+    // The one locality gate: only a workspace on the main connection to a
+    // server on this machine is looked up on the local filesystem; any other
+    // only as a resolved local vault copy.
+    let local = peer.is_none() && server_on_this_machine;
+    let portfolio::WorkspacePaths {
+        vault: resolved,
+        linked_vault_issue,
+        workspace_vault_folder,
+        workspace_real_root,
+        archived,
+    } = portfolio::WorkspacePaths::resolve(vault, known_vaults, row, local);
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());
@@ -983,7 +986,7 @@ fn path_work(
         .unwrap_or_default();
     let logo = if row.project_icon.is_some() {
         None
-    } else if peer.is_some() {
+    } else if !local {
         resolved
             .as_ref()
             .filter(|vault| vault.from_workspace_root)
@@ -997,17 +1000,6 @@ fn path_work(
     };
     let row = row.clone();
     let workspace_root = row.workspace_root.clone();
-    let workspace_vault_folder = resolved
-        .filter(|resolved| resolved.from_workspace_root)
-        .map(|resolved| resolved.folder);
-    // Portfolio name matching: a workspace on a server on this machine is
-    // named by its real path; any other by the path its server reports.
-    let workspace_real_root =
-        portfolio::workspace_real_root(&workspace_root, peer.is_some(), server_on_this_machine);
-    let local_workspace = workspace_vault_folder
-        .as_deref()
-        .or_else(|| peer.is_none().then(|| Path::new(&workspace_root)));
-    let archived = portfolio::archived_workspace(&workspace_root, local_workspace);
     PathWork {
         project_id: row.id.clone(),
         peer_updated_at: peer

@@ -330,27 +330,71 @@ pub fn is_folder_entry(id: &str) -> bool {
     id.starts_with(FOLDER_PREFIX)
 }
 
-/// The path whose folder name T1 matches (T1, T1-S, T1-R). A workspace whose
-/// T3 server runs on this machine is named by where it really lives: a
-/// symlink's own name does not count, and a root that does not resolve has no
-/// name. Any other workspace (a linked project, or the main connection to a
-/// server on another machine) is named by the path its server reports; this
-/// machine cannot resolve it.
-pub fn workspace_real_root(
-    workspace_root: &str,
-    linked: bool,
-    server_on_this_machine: bool,
-) -> Option<PathBuf> {
-    if !linked && server_on_this_machine {
-        Path::new(workspace_root).canonicalize().ok()
-    } else {
-        Some(PathBuf::from(workspace_root))
+/// Every input the picker derives from a T3 workspace path, behind one gate
+/// (`docs/projects-picker.md`, "Local filesystem precondition"). The reported
+/// path is looked up on this machine only when the workspace is local: the
+/// main connection's server runs on this machine. Any other workspace (the main
+/// connection to a server on another machine, or a linked project) is looked up
+/// only as a resolved local copy of a known vault; otherwise its vault folder
+/// (T2), lifecycle (C2) and real root come from nothing but the reported path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspacePaths {
+    pub vault: Option<catalog::ProjectVault>,
+    pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
+    /// The workspace's own vault folder, for containment (T2).
+    pub workspace_vault_folder: Option<PathBuf>,
+    /// The path whose folder name T1 matches (T1, T1-S, T1-R).
+    pub workspace_real_root: Option<PathBuf>,
+    /// A scratch or archived workspace (C2).
+    pub archived: bool,
+}
+
+impl WorkspacePaths {
+    pub fn resolve(
+        vault: &Path,
+        known_vaults: &[PathBuf],
+        project: &crate::Project,
+        local: bool,
+    ) -> Self {
+        let root = project.workspace_root.as_str();
+        let (resolved, linked_vault_issue, real_root) = if local {
+            (
+                catalog::resolve_vault(vault, known_vaults, project),
+                None,
+                // A symlink's own name does not count, and a root that does
+                // not resolve has no name.
+                Path::new(root).canonicalize().ok(),
+            )
+        } else {
+            let (resolved, issue) =
+                match catalog::resolve_linked_vault(vault, known_vaults, project) {
+                    Ok(resolved) => (resolved, None),
+                    Err(issue) => (None, Some(issue)),
+                };
+            // This machine cannot resolve the server's path.
+            (resolved, issue, Some(PathBuf::from(root)))
+        };
+        let workspace_vault_folder = resolved
+            .as_ref()
+            .filter(|resolved| resolved.from_workspace_root)
+            .map(|resolved| resolved.folder.clone());
+        let lifecycle = workspace_vault_folder
+            .as_deref()
+            .or_else(|| local.then(|| Path::new(root)));
+        Self {
+            archived: archived_workspace(root, lifecycle),
+            vault: resolved,
+            linked_vault_issue,
+            workspace_vault_folder,
+            workspace_real_root: real_root,
+        }
     }
 }
 
-/// Classify scratch roots lexically, including remote paths. Lifecycle is
-/// available for a local workspace or a resolved local copy of a linked vault.
-pub fn archived_workspace(root: &str, local_workspace: Option<&Path>) -> bool {
+/// Classify scratch roots lexically, including remote paths. Lifecycle comes
+/// from `local_workspace` only, which [`WorkspacePaths`] passes for a local
+/// workspace or a resolved local vault copy.
+fn archived_workspace(root: &str, local_workspace: Option<&Path>) -> bool {
     root.split(['/', '\\'])
         .any(|part| part == "qa-evidence" || part.starts_with("fixture-"))
         || local_workspace.is_some_and(|path| {
@@ -597,28 +641,40 @@ projects:
         path.to_string_lossy().into_owned()
     }
 
-    /// A local T3 project at `root`, with the workspace vault folder the
-    /// catalog resolves for it and its real path, as `path_work` builds it.
-    fn local(vault: &Path, id: &str, root: &str) -> T3Entry {
-        let mut entry = entry(id, root);
+    /// A T3 project at `root` with every path input built by
+    /// [`WorkspacePaths::resolve`], the gate `path_work` uses, and copied into
+    /// the entry the way `path_work` copies it.
+    fn resolved(vault: &Path, id: &str, root: &str, local: bool) -> T3Entry {
         let project = crate::Project {
+            id: id.into(),
             workspace_root: root.into(),
             ..Default::default()
         };
-        entry.workspace_vault_folder = catalog::resolve_vault(vault, &[], &project)
-            .filter(|resolved| resolved.from_workspace_root)
-            .map(|resolved| resolved.folder);
-        entry.workspace_real_root = workspace_real_root(root, false, true);
+        let paths = WorkspacePaths::resolve(vault, &[], &project, local);
+        let mut entry = entry(id, root);
+        entry.vault_folder = paths.vault.as_ref().map(|v| v.folder.clone());
+        entry.vault_root = paths.vault.as_ref().map(|v| v.root.clone());
+        entry.vault_name = paths.vault.as_ref().map(|v| v.name.clone());
+        entry.project.folder = entry.vault_folder.clone().unwrap_or_default();
+        entry.linked_vault_issue = paths.linked_vault_issue;
+        entry.workspace_vault_folder = paths.workspace_vault_folder;
+        entry.workspace_real_root = paths.workspace_real_root;
+        entry.archived = paths.archived;
         entry
     }
 
+    /// A project on the main T3 connection to a server on this machine.
+    fn local(vault: &Path, id: &str, root: &str) -> T3Entry {
+        let server = crate::Environment::new("t3", "http://127.0.0.1:3773").unwrap();
+        resolved(vault, id, root, server.on_this_machine())
+    }
+
     /// A project on the main T3 connection when that server is another
-    /// machine: its root exists only there and is kept as the server reports it.
-    fn served(id: &str, root: &str) -> T3Entry {
+    /// machine: its root exists only there and is kept as the server reports
+    /// it, even when this machine has something at the same path.
+    fn served(vault: &Path, id: &str, root: &str) -> T3Entry {
         let server = crate::Environment::new("t3", "https://t3.example.com").unwrap();
-        let mut entry = entry(id, root);
-        entry.workspace_real_root = workspace_real_root(root, false, server.on_this_machine());
-        entry
+        resolved(vault, id, root, server.on_this_machine())
     }
 
     /// `folder` in the vault is a symlink to a plain directory `target` beside
@@ -874,12 +930,54 @@ projects:
                 // The path exists only on the server, not on this machine.
                 let reported = v.with_file_name("server-only").join("orchard");
                 vec![
-                    served("planning", &reported.to_string_lossy()),
-                    served("else", "/work/else"),
+                    served(v, "planning", &reported.to_string_lossy()),
+                    served(v, "else", "/work/else"),
                 ]
             },
             bound: &[("planning", Some("orchard")), ("else", None)],
             rows: &[("orchard", Row::Absent)],
+        },
+        Case {
+            rule: "P-C2 a remote server's workspace takes no lifecycle from this machine (105649/1)",
+            goals: &[("orchard", "vault: state/dev/orchard")],
+            entries: |v| {
+                // Absent here, under a local folder that holds an unrelated
+                // read-only vault descriptor.
+                let workspaces = v.with_file_name("srv-archive").join("workspaces");
+                let descriptor = vault_descriptor::path(&workspaces);
+                std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+                std::fs::write(descriptor, r#"{"read_only": true}"#).unwrap();
+                let reported = workspaces.join("orchard");
+                vec![
+                    served(v, "planning", &reported.to_string_lossy()),
+                    served(v, "else", "/work/else"),
+                ]
+            },
+            bound: &[("planning", Some("orchard")), ("else", None)],
+            rows: &[("orchard", Row::Absent)],
+        },
+        Case {
+            rule: "P-T2 a remote server's workspace is not resolved through a local symlink (105649/2)",
+            goals: &[
+                ("orchard", "vault: state/dev/orchard"),
+                ("studio", "vault: state/dev/studio"),
+            ],
+            entries: |v| {
+                // The same path here is a symlink into another goal's folder.
+                let workspaces = v.with_file_name("srv-link").join("workspaces");
+                let reported = workspaces.join("orchard");
+                std::fs::create_dir_all(&workspaces).unwrap();
+                #[cfg(unix)]
+                if reported.symlink_metadata().is_err() {
+                    std::os::unix::fs::symlink(v.join("state/dev/studio"), &reported).unwrap();
+                }
+                vec![
+                    served(v, "planning", &reported.to_string_lossy()),
+                    served(v, "else", "/work/else"),
+                ]
+            },
+            bound: &[("planning", Some("orchard")), ("else", None)],
+            rows: &[("orchard", Row::Absent), ("studio", Row::Shown)],
         },
         Case {
             rule: "T2 a workspace path that does not resolve is no containment match",
@@ -945,6 +1043,7 @@ projects:
             "state/dev/orchard-mirror",
             "state/dev/fruit/tools",
             "state/dev/lab",
+            "state/dev/studio",
             "qa-evidence/repro",
         ] {
             std::fs::create_dir_all(root.join(path)).unwrap();

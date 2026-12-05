@@ -57,13 +57,26 @@ even when it has no T3 project.
 `assignment_rule_table` has one case per row and runs each case with the
 input order and the activity dates reversed.
 
+**Precondition: local filesystem.** Every input the rules read from a
+workspace path is built in one place, `portfolio::WorkspacePaths::resolve`,
+which the picker's catalog work (`path_work`) calls. A workspace's path is
+looked up on this machine's filesystem only when the workspace is local: it is
+on the main T3 connection and that server runs on this machine (loopback
+address). Any other workspace, on the main connection to a server on another
+machine or on a linked machine, is looked up only as a resolved local copy of a
+known vault, matched by vault directory name and path inside it. Without that
+copy it has no workspace vault folder (no T2), no lifecycle metadata (C2 sees
+only the `qa-evidence`/`fixture-*` path components) and no real path: T1 uses
+the path its server reports. Something at the same path on this machine (a
+directory, a symlink, an ancestor's vault descriptor) is never consulted.
+
 **Classification comes first.**
 
 | Row | Condition | Effect |
 |---|---|---|
 | C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or an archived or read-only vault. Classified from the declared path, so it holds after the folder is deleted or before it syncs | The goal promotes no T3 project, whatever the match. It neither binds nor blocks. Its folder-only row appears only in search, tagged `archived` |
 | C4 | Goal folder missing: `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping the vault) | Same as C1: the goal promotes nothing, neither binds nor blocks, and has no folder-only row. A missing folder is never treated as clean. A goal without `vault:` whose default `state/dev/<key>` folder is absent simply has no folder |
-| C2 | The T3 project is archived (T3's flag, or a scratch or archived workspace) | It neither binds nor blocks |
+| C2 | The T3 project is archived (T3's flag, or a scratch or archived workspace; lifecycle metadata only under the precondition) | It neither binds nor blocks |
 | C3 | The goal sets `env` | Only T3 projects in that environment are candidates |
 
 **Match tiers** for one goal and one T3 project, strongest first:
@@ -83,6 +96,8 @@ A vault folder the project only tracks does not count as a T2 match.
 | T2-R | The workspace root does not resolve (missing, dangling link) | No T2 match |
 | T1-S | Workspace opened through a symlink whose link name matches a goal but whose real path does not | On a server on this machine: no T1 match by the link name; it can match only by its real folder name or repository |
 | T1-R | Main connection to a T3 server on another machine; the workspace path exists only on that server and its folder name is the only match | T1 match by the reported folder name; the project binds to the goal and the goal has no folder-only row |
+| P-C2 | Main connection to a T3 server on another machine; the reported path is absent here, and a local ancestor of that path holds an unrelated read-only vault descriptor | Not archived: the descriptor is not read. T1 match by the reported folder name; the project binds and the goal has no folder-only row |
+| P-T2 | Main connection to a T3 server on another machine; the reported path exists here as a symlink into another goal's folder | No T2 match: the symlink is not followed. The project binds by T1 to the goal named like its folder; the other goal keeps its folder-only row |
 
 **Assignment** (activity and list order take no part):
 
@@ -106,8 +121,8 @@ A vault folder the project only tracks does not count as a T2 match.
 
 Workspaces in read-only or archived vaults and workspaces under a
 `qa-evidence` or `fixture-*` path component appear only in search with an
-`archived` tag. A linked workspace can use lifecycle metadata from its
-resolved local vault copy. T3's own archive and delete flags still apply.
+`archived` tag. A workspace that is not local takes lifecycle metadata only
+from its resolved local vault copy (see the precondition). T3's own archive and delete flags still apply.
 
 Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
 with a synthetic vault and T3 directory.

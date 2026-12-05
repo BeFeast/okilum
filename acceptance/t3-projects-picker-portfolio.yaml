@@ -32,6 +32,7 @@ generate:
           title: Remote Atlas
           cadence: daily
         parked:
+          t3: [parked]
           cadence: parked
   - {path: state/dev/orchard/index.md, kind: text, text: '# Orchard'}
   - path: state/homelab/@index.md
