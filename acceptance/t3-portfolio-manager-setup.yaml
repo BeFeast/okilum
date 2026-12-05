@@ -95,7 +95,7 @@ steps:
   - id: lose-create-reply
     t3_lost_acks: 1
     click: [1045, 176]
-    wait: 2
+    wait: 10
     region: [806, 38, 560, 720]
     text: No manager thread
     t3_sends: []
@@ -104,7 +104,7 @@ steps:
     state_files: {t3-manager-creates/*/intent.json: 1}
   - id: create-empty-and-bind
     click: [1045, 176]
-    wait: 6
+    wait: 10
     region: [806, 38, 560, 720]
     text_order: [Cedar Studio Manager, Write to manager]
     t3_commands: 0

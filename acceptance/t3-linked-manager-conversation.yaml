@@ -129,19 +129,27 @@ steps:
     text_absent: Awaiting confirmation
     t3_linked_message_attempts: {count: 3, ids: 2}
     state_files: {t3-linked-messages/*/*.json: 1}
-  - id: pending-send-to-discard
-    t3_lost_acks: 1
+  - id: draft-to-discard
     click: [860, 741]
     type: Previous draft.
-    keys_after_type: [Return]
-    wait: 2
+    wait: 1
+  - id: pending-send-to-discard
+    t3_lost_acks: 1
+    click: [1332, 748]
+    wait: 6
+    region: [806, 38, 560, 720]
     text: Awaiting confirmation
     t3_linked_message_attempts: {count: 4, ids: 3}
-  - id: edited-draft-cannot-send-through-pending
+  - id: focus-pending-draft
+    click: [860, 741]
+    wait: 1
+  - id: edit-pending-draft
     keys: [a]
     mods: [ctrl]
     type: Edited draft kept.
-    keys_after_type: [Return]
+    wait: 1
+  - id: edited-draft-cannot-send-through-pending
+    keys: [Return]
     wait: 1
     region: [806, 38, 560, 720]
     text: Resolve the pending send
