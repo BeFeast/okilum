@@ -340,6 +340,26 @@ impl Reader {
         }
         let item = self.inbox.iter().find(|item| item.path == path)?.clone();
         let root = self.vault_root.clone();
+        let ai_root = root.clone();
+        let ai_path = path.to_owned();
+        let manager_path = ai_path.clone();
+        let actions = [
+            reader_project_navigation::t3_picker::inbox_manager_button(
+                path,
+                move |reader: &Reader| reader.selected_file() == manager_path,
+                cx,
+            ),
+            Button::new("ask-inbox-ai")
+                .ghost()
+                .small()
+                .label("Ask AI")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.vault_root == ai_root && this.selected_file() == ai_path {
+                        this.ask_inbox_ai(window, cx);
+                    }
+                }))
+                .into_any_element(),
+        ];
         let click = cx.listener(move |this, _, window, cx| {
             if this.vault_root == root && this.selected_file() == item.path {
                 this.change_inbox(
@@ -352,7 +372,21 @@ impl Reader {
                 );
             }
         });
-        Some(reader_sidebar::inbox::remove_button(click).into_any_element())
+        Some(reader_sidebar::inbox::actions(actions, click).into_any_element())
+    }
+
+    fn ask_inbox_ai(&self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(unix, feature = "brain"))]
+        if reader_features::enabled(reader_features::Feature::SecondBrain, cx) {
+            let request = (self.vault_root.clone(), self.selected_file().to_owned());
+            cx.defer(move |cx| reader_features::open_brain_window(Some(request), cx));
+            return;
+        }
+        reader_toast::error(
+            "Ask AI requires the Second brain module in Settings → Features.",
+            window,
+            cx,
+        );
     }
 
     fn change_inbox(

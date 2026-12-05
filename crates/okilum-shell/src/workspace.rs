@@ -178,6 +178,7 @@ impl ConnectionAttempt {
 pub struct Workspace {
     reader: Option<Entity<Reader>>,
     brain: Option<Entity<brain::BrainView>>,
+    inbox_question: Option<(PathBuf, String)>,
     profile: Option<Profile>,
     connectors: Option<Entity<super::connectors::ConnectorsView>>,
     showing_connectors: bool,
@@ -220,6 +221,42 @@ impl Workspace {
         };
         Self::with_loaded_profile(opts, loaded, window, cx)
     }
+    pub(crate) fn for_inbox(
+        root: PathBuf,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut workspace = Self::new(
+            Opts {
+                defer_saved_connection: true,
+                ..Opts::default()
+            },
+            window,
+            cx,
+        );
+        workspace.inbox_question = Some((root, path));
+        match &workspace.profile {
+            Some(profile) if workspace.inbox_root_matches(profile) => {
+                workspace.connect(false, window, cx)
+            }
+            _ => {
+                workspace.error = Some(
+                    "Connect a managed Brain for this vault to draft the Inbox question.".into(),
+                )
+            }
+        }
+        workspace
+    }
+
+    fn inbox_root_matches(&self, profile: &Profile) -> bool {
+        self.inbox_question.as_ref().is_some_and(|(root, _)| {
+            profile.identity["root"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path) == root)
+        })
+    }
+
     fn with_loaded_profile(
         opts: Opts,
         loaded: Result<Option<Profile>, String>,
@@ -263,6 +300,7 @@ impl Workspace {
         let this = Self {
             reader,
             brain: None,
+            inbox_question: None,
             profile,
             connectors: None,
             showing_connectors: false,
@@ -612,6 +650,10 @@ impl Workspace {
         if !crate::reader_features::enabled(crate::reader_features::Feature::SecondBrain, cx) {
             return;
         }
+        let inbox = self
+            .inbox_root_matches(profile)
+            .then(|| self.inbox_question.take())
+            .flatten();
         let view = cx.new(|cx| {
             let mut view = brain::BrainView::new_guarded(
                 profile.endpoint,
@@ -620,6 +662,9 @@ impl Workspace {
                 cx,
             );
             view.set_discussion_workspace_label(profile.label.clone());
+            if let Some((_, path)) = inbox {
+                view.offer_inbox_question(path);
+            }
             view
         });
         self.discussion_subscription = Some(cx.subscribe_in(
@@ -1356,6 +1401,7 @@ mod tests {
         let view = Workspace {
             reader: None,
             brain: None,
+            inbox_question: None,
             profile: None,
             connectors: None,
             showing_connectors: false,

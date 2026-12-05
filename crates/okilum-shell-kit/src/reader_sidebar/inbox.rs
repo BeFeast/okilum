@@ -138,16 +138,23 @@ fn edit<T>(sidebar: &Path, update: impl FnOnce(&mut Removals) -> T) -> Result<T>
     Ok(result)
 }
 
-pub fn remove_button(
+pub fn actions(
+    extra: impl IntoIterator<Item = gpui::AnyElement>,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    gpui_component::h_flex().px_4().justify_end().child(
-        Button::new("remove-from-inbox")
-            .ghost()
-            .small()
-            .label("Remove from Inbox")
-            .on_click(on_click),
-    )
+    gpui_component::h_flex()
+        .px_4()
+        .gap_1()
+        .flex_wrap()
+        .justify_end()
+        .children(extra)
+        .child(
+            Button::new("remove-from-inbox")
+                .ghost()
+                .small()
+                .label("Remove from Inbox")
+                .on_click(on_click),
+        )
 }
 
 pub fn removed_notice(

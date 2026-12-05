@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 mod ai_news;
 mod chat;
 mod folder;
+mod inbox;
+pub use inbox::inbox_manager_button;
 mod grove;
 mod replies;
 mod topic;
@@ -86,6 +88,8 @@ pub(super) struct Dashboard {
     chat: Option<Entity<Chat>>,
     reply: Option<Entity<Chat>>,
     question_notice: Option<String>,
+    inbox_question: Option<String>,
+    inbox_question_notice: Option<&'static str>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
     rules_reread_status: Option<RulesRereadStatus>,
@@ -642,6 +646,7 @@ pub fn render_t3_dashboard<H: Host>(
         .size_full()
         .min_w_0()
         .min_h_0()
+        .children(inbox::draft_row(host, cx))
         .child(div().flex_1().min_h_0().child(content))
         .into_any_element()
 }

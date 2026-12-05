@@ -15,7 +15,7 @@ impl NewConversationUi {
 }
 
 impl BrainView {
-    fn new_conversation_enabled(&self) -> bool {
+    pub(super) fn new_conversation_enabled(&self) -> bool {
         !self.busy
             && !self.discussion_guarded()
             && !self.discussion_in_flight()
@@ -44,7 +44,7 @@ impl BrainView {
                 || array(&self.snapshot["conversations"]).is_empty())
     }
 
-    fn begin_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.new_conversation_enabled() {
             return;
         }
