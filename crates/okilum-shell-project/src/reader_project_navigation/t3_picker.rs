@@ -493,6 +493,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
                 workspace_vault_folder: None,
+                workspace_real_root: None,
                 cadence: None,
                 archived: false,
                 repository: None,
@@ -547,6 +548,7 @@ pub fn start_vault_dashboard<H: Host>(
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
         workspace_vault_folder: None,
+        workspace_real_root: None,
         cadence: None,
         archived: false,
         repository: None,
@@ -989,6 +991,12 @@ fn path_work(
     let workspace_vault_folder = resolved
         .filter(|resolved| resolved.from_workspace_root)
         .map(|resolved| resolved.folder);
+    // Portfolio name matching uses the folder where the workspace really
+    // lives; a linked project's remote path is known only through its copy.
+    let workspace_real_root = match peer {
+        Some(_) => workspace_vault_folder.clone(),
+        None => Path::new(&workspace_root).canonicalize().ok(),
+    };
     let local_workspace = workspace_vault_folder
         .as_deref()
         .or_else(|| peer.is_none().then(|| Path::new(&workspace_root)));
@@ -1023,6 +1031,7 @@ fn path_work(
             linked_vault_issue,
             workspace_root: Some(workspace_root.clone()),
             workspace_vault_folder,
+            workspace_real_root,
             cadence: None,
             archived,
             project: Project {

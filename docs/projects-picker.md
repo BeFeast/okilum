@@ -72,7 +72,7 @@ input order and the activity dates reversed.
 |---|---|---|
 | T3 | The project ID (or its executor project) is listed in `t3` | — |
 | T2 | The workspace's real path, as the catalog resolves it (the canonical workspace root, or a linked project's resolved local vault folder), is inside the goal's real folder | The deeper folder wins |
-| T1 | The repository name, repository or workspace folder name equals the key | — |
+| T1 | The repository name, repository or the folder name of the workspace's real path (resolved as for T2) equals the key. A workspace root that does not resolve has no folder name to match | — |
 | tie-break | In any tier, a project that also matches the key by name ranks above one that does not | |
 
 A vault folder the project only tracks does not count as a T2 match.
@@ -81,6 +81,7 @@ A vault folder the project only tracks does not count as a T2 match.
 |---|---|---|
 | T2-S | Symlinked workspace: the workspace root is a path inside the goal folder that links to a checkout outside the vault | No T2 match; the checkout is matched where its target lives. It receives no vault folder, and the goal keeps its folder-only row |
 | T2-R | The workspace root does not resolve (missing, dangling link) | No T2 match |
+| T1-S | Workspace opened through a symlink whose link name matches a goal but whose real path does not | No T1 match by the link name; it can match only by its real folder name or repository |
 
 **Assignment** (activity and list order take no part):
 

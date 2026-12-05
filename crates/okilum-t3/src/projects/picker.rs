@@ -206,6 +206,11 @@ pub struct T3Entry {
     pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
     pub workspace_root: Option<String>,
     pub workspace_vault_folder: Option<PathBuf>,
+    /// The workspace root's real path, resolved off the UI thread like
+    /// `workspace_vault_folder` (for a linked project, its resolved local
+    /// copy). Portfolio name matching uses its folder name; `None` when it
+    /// does not resolve.
+    pub workspace_real_root: Option<PathBuf>,
     pub cadence: Option<Cadence>,
     pub archived: bool,
     pub repository: Option<String>,

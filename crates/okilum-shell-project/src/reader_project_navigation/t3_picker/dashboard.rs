@@ -2162,6 +2162,7 @@ mod tests {
             linked_vault_issue: None,
             workspace_root: None,
             workspace_vault_folder: None,
+            workspace_real_root: None,
             cadence: None,
             archived: false,
             repository: None,

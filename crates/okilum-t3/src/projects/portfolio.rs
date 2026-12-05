@@ -175,6 +175,7 @@ impl Portfolio {
                 linked_vault_issue: None,
                 workspace_root: None,
                 workspace_vault_folder: None,
+                workspace_real_root: None,
                 repository: None,
                 repository_name: None,
                 project: Project {
@@ -213,11 +214,14 @@ impl Portfolio {
             .executor_project
             .as_deref()
             .unwrap_or(&entry.id);
+        // T1 names the folder where the workspace really lives (T2-S): a
+        // symlink's own name says nothing, and a root that does not resolve
+        // has no folder name to match.
         let root = entry
-            .workspace_root
+            .workspace_real_root
             .as_deref()
-            .unwrap_or_default()
-            .replace('\\', "/");
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         let named = |key: &str| {
             [
                 entry.repository_name.as_deref(),
@@ -362,6 +366,8 @@ mod tests {
             linked_vault_issue: None,
             workspace_root: Some(root.into()),
             workspace_vault_folder: None,
+            // Taken as already resolved; `local` resolves a real path.
+            workspace_real_root: Some(root.into()),
             repository: None,
             repository_name: None,
             project: Project {
@@ -573,7 +579,7 @@ projects:
     }
 
     /// A local T3 project at `root`, with the workspace vault folder the
-    /// catalog resolves for it (its real path), as `path_work` builds it.
+    /// catalog resolves for it and its real path, as `path_work` builds it.
     fn local(vault: &Path, id: &str, root: &str) -> T3Entry {
         let mut entry = entry(id, root);
         let project = crate::Project {
@@ -583,16 +589,15 @@ projects:
         entry.workspace_vault_folder = catalog::resolve_vault(vault, &[], &project)
             .filter(|resolved| resolved.from_workspace_root)
             .map(|resolved| resolved.folder);
+        entry.workspace_real_root = Path::new(root).canonicalize().ok();
         entry
     }
 
-    /// `folder` in the vault is a symlink to a plain directory beside the
-    /// vault. Without symlinks the path is absent, which must not bind either.
-    fn linked_out(vault: &Path, folder: &str) -> String {
+    /// `folder` in the vault is a symlink to a plain directory `target` beside
+    /// the vault. Without symlinks the path is absent, which must not bind either.
+    fn linked_out(vault: &Path, folder: &str, target: &str) -> String {
         let link = vault.join(folder);
-        let target = vault
-            .with_file_name("outside")
-            .join(link.file_name().unwrap());
+        let target = vault.with_file_name("outside").join(target);
         std::fs::create_dir_all(&target).unwrap();
         #[cfg(unix)]
         if link.symlink_metadata().is_err() {
@@ -812,10 +817,26 @@ projects:
                 vec![local(
                     v,
                     "checkout",
-                    &linked_out(v, "state/dev/orchard/checkout"),
+                    &linked_out(v, "state/dev/orchard/checkout", "checkout"),
                 )]
             },
             bound: &[("checkout", None)],
+            rows: &[("orchard", Row::Shown)],
+        },
+        Case {
+            rule: "T1-S a symlink named after the goal is no name match (105596/1)",
+            goals: &[("orchard", "vault: state/dev/orchard")],
+            entries: |v| {
+                vec![named(
+                    local(
+                        v,
+                        "unrelated",
+                        &linked_out(v, "state/dev/orchard/orchard", "unrelated"),
+                    ),
+                    "unrelated",
+                )]
+            },
+            bound: &[("unrelated", None)],
             rows: &[("orchard", Row::Shown)],
         },
         Case {
