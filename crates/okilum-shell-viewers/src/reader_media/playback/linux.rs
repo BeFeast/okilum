@@ -80,6 +80,7 @@ struct PlaybackClock {
     started_at: Option<Instant>,
     last_audio_pos: Duration,
     using_audio: bool,
+    rate: f32,
 }
 
 impl PlaybackClock {
@@ -90,6 +91,7 @@ impl PlaybackClock {
             started_at: None,
             last_audio_pos: Duration::ZERO,
             using_audio: false,
+            rate: 1.,
         }
     }
 
@@ -112,7 +114,7 @@ impl PlaybackClock {
             let elapsed = self.started_at.map_or(Duration::ZERO, |started| {
                 now.saturating_duration_since(started)
             });
-            self.accumulated + elapsed
+            self.accumulated + elapsed.mul_f32(self.rate)
         } else {
             self.accumulated
         }
@@ -274,16 +276,20 @@ impl AudioPipeline {
         container: VideoContainer,
         paused: Arc<AtomicBool>,
         session_stopped: &Arc<AtomicBool>,
+        from: Duration,
     ) -> Self {
         match container {
             VideoContainer::Mp4 => {
-                let Ok(decoder) = Decoder::try_from(file) else {
+                let Ok(mut decoder) = Decoder::try_from(file) else {
                     return Self::NoAudioTrack;
                 };
+                if !from.is_zero() && decoder.try_seek(from).is_err() {
+                    return Self::OutputUnavailable;
+                }
                 Self::open_with_source(decoder, None)
             }
             VideoContainer::QuickTime | VideoContainer::Avi | VideoContainer::Matroska => {
-                Self::open_ffmpeg(file, container, paused, session_stopped)
+                Self::open_ffmpeg(file, container, paused, session_stopped, from)
             }
         }
     }
@@ -293,6 +299,7 @@ impl AudioPipeline {
         container: VideoContainer,
         paused: Arc<AtomicBool>,
         session_stopped: &Arc<AtomicBool>,
+        from: Duration,
     ) -> Self {
         let output_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let error_slot = output_error.clone();
@@ -318,7 +325,15 @@ impl AudioPipeline {
         let Ok(handle) = thread::Builder::new()
             .name("video-audio-decode".into())
             .spawn(move || {
-                decode_audio_ffmpeg(file, container, sample_rate, pcm_tx, paused, worker_stop)
+                decode_audio_ffmpeg(
+                    file,
+                    container,
+                    from,
+                    sample_rate,
+                    pcm_tx,
+                    paused,
+                    worker_stop,
+                )
             })
         else {
             return Self::NoAudioTrack;
@@ -426,9 +441,21 @@ impl AudioPipeline {
         }
     }
 
+    fn set_volume(&self, volume: f32) {
+        if let Self::Ready { sink, .. } = self {
+            sink.set_volume(volume);
+        }
+    }
+
+    fn set_rate(&self, rate: f32) {
+        if let Self::Ready { sink, .. } = self {
+            sink.set_speed(rate);
+        }
+    }
+
     fn position(&self) -> Option<Duration> {
         match self {
-            Self::Ready { sink, .. } if !sink.empty() => Some(sink.get_pos()),
+            Self::Ready { sink, .. } if !sink.empty() => Some(sink.get_pos().mul_f32(sink.speed())),
             _ => None,
         }
     }
@@ -484,6 +511,7 @@ fn send_audio_chunk(
 fn decode_audio_ffmpeg(
     file: File,
     container: VideoContainer,
+    from: Duration,
     sample_rate: u32,
     pcm_tx: mpsc::SyncSender<Vec<f32>>,
     paused: Arc<AtomicBool>,
@@ -498,6 +526,7 @@ fn decode_audio_ffmpeg(
     {
         return;
     }
+    let seek = from.as_secs_f64().to_string();
     let sample_rate_arg = sample_rate.to_string();
     let Ok(mut child) = ffmpeg_command()
         .args([
@@ -510,6 +539,12 @@ fn decode_audio_ffmpeg(
             "file",
         ])
         .args(container.ffmpeg_input_args())
+        .args(
+            (!from.is_zero())
+                .then_some(["-ss", seek.as_str()])
+                .into_iter()
+                .flatten(),
+        )
         .args([
             "-threads",
             "1",
@@ -608,10 +643,19 @@ fn open_video(root: &Path, relative: &str) -> anyhow::Result<(File, VideoContain
 }
 
 pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
+    still_frame(root, relative, Duration::ZERO, POSTER_LIMIT)
+}
+
+pub(super) fn thumbnail(root: &Path, relative: &str, at: Duration) -> anyhow::Result<Poster> {
+    still_frame(root, relative, at, 240)
+}
+
+fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow::Result<Poster> {
     let (file, container) = open_video(root, relative)?;
     let scale = format!(
-        "scale=w='max(2,trunc(min(min(iw,{POSTER_LIMIT}),{POSTER_LIMIT}*dar)/2)*2)':h='max(2,trunc(ow/dar/2)*2)',setsar=1"
+        "scale=w='max(2,trunc(min(min(iw,{limit}),{limit}*dar)/2)*2)':h='max(2,trunc(ow/dar/2)*2)',setsar=1"
     );
+    let seek = at.as_secs_f64().to_string();
     let mut child = ffmpeg_command()
         .args([
             "-hide_banner",
@@ -622,6 +666,12 @@ pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
             "file",
         ])
         .args(container.ffmpeg_input_args())
+        .args(
+            (!at.is_zero())
+                .then_some(["-ss", seek.as_str()])
+                .into_iter()
+                .flatten(),
+        )
         .args([
             "-threads",
             "2",
@@ -658,7 +708,7 @@ pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
     let pixels = thread::spawn(move || {
         let mut data = Vec::new();
         stdout
-            .take(u64::from(POSTER_LIMIT * POSTER_LIMIT * 4) + 1)
+            .take(u64::from(limit * limit * 4) + 1)
             .read_to_end(&mut data)?;
         Ok::<_, io::Error>(data)
     });
@@ -758,14 +808,14 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
 pub(super) fn run_session(
     root: &Path,
     relative: &str,
-    frame_size: Option<(u32, u32)>,
+    options: SessionOptions,
     cmd_rx: mpsc::Receiver<PlayerCommand>,
     ui_tx: &Sender<UiEvent>,
     stopped: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let (video_file, container) = open_video(root, relative)?;
     let fd_path = format!("/proc/self/fd/{}", video_file.as_raw_fd());
-    let (frame_width, frame_height) = frame_size.unwrap_or((WIDTH, HEIGHT));
+    let (frame_width, frame_height) = options.frame_size.unwrap_or((WIDTH, HEIGHT));
     let audio_file = File::open(&fd_path)?;
 
     let paused = Arc::new(AtomicBool::new(false));
@@ -781,7 +831,8 @@ pub(super) fn run_session(
             decode_video(
                 video_file,
                 container,
-                frame_size,
+                options.frame_size,
+                options.from,
                 frame_tx,
                 paused_decode,
                 decode_stop_worker,
@@ -789,9 +840,12 @@ pub(super) fn run_session(
         })
         .map_err(|_| anyhow::anyhow!("Could not start the video decoder."))?;
 
-    let mut audio = AudioPipeline::open(audio_file, container, paused_audio, stopped);
+    let mut audio = AudioPipeline::open(audio_file, container, paused_audio, stopped, options.from);
+    audio.set_rate(options.rate);
+    audio.set_volume(options.volume);
     let mut clock = PlaybackClock::new_paused();
-    let mut is_paused = false;
+    clock.rate = options.rate;
+    let mut is_paused = !options.playing;
 
     let session_result = (|| -> anyhow::Result<()> {
         // Wait for the first decoded frame before starting audio output so A/V
@@ -803,12 +857,12 @@ pub(super) fn run_session(
             match cmd_rx.try_recv() {
                 Ok(PlayerCommand::Pause) => {
                     is_paused = true;
-                    paused.store(true, Ordering::Release);
                 }
                 Ok(PlayerCommand::Resume) => {
                     is_paused = false;
                     paused.store(false, Ordering::Release);
                 }
+                Ok(PlayerCommand::Volume(volume)) => audio.set_volume(volume),
                 Ok(PlayerCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
                     stopped.store(true, Ordering::Release);
                     return Ok(());
@@ -822,6 +876,7 @@ pub(super) fn run_session(
             }
         };
 
+        paused.store(is_paused, Ordering::Release);
         let audio_state = audio.state();
         if !is_paused {
             audio.play();
@@ -844,6 +899,7 @@ pub(super) fn run_session(
 
         let mut pending: Option<DecodedFrame> = None;
         let mut reported_audio_error = false;
+        let mut last_position = Instant::now();
 
         loop {
             if stopped.load(Ordering::Acquire) {
@@ -904,7 +960,14 @@ pub(super) fn run_session(
             }
             if let Some(frame) = pending.take() {
                 let pts = frame_pts(frame.index);
-                let now_pos = clock.position(audio.position(), Instant::now());
+                let now = Instant::now();
+                let now_pos = clock.position(audio.position(), now);
+                if options.frame_size.is_some()
+                    && now.duration_since(last_position) >= Duration::from_millis(100)
+                {
+                    last_position = now;
+                    let _ = ui_tx.try_send(UiEvent::Position(options.from + now_pos));
+                }
                 match sync_decision(pts, now_pos, !frame_rx.is_empty()) {
                     SyncAction::Wait(delay) => {
                         pending = Some(frame);
@@ -1000,6 +1063,10 @@ fn apply_command(
             }
             true
         }
+        PlayerCommand::Volume(volume) => {
+            audio.set_volume(volume);
+            true
+        }
         PlayerCommand::Stop => {
             stopped.store(true, Ordering::Release);
             false
@@ -1058,6 +1125,7 @@ fn decode_video(
     file: File,
     container: VideoContainer,
     frame_size: Option<(u32, u32)>,
+    from: Duration,
     frame_tx: Sender<DecodedFrame>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
@@ -1075,6 +1143,7 @@ fn decode_video(
     let (width, height) = frame_size.unwrap_or((WIDTH, HEIGHT));
     // Pass the already checked, seekable file as stdin. A file protocol and
     // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
+    let seek = from.as_secs_f64().to_string();
     let mut child = ffmpeg_command()
         .args([
             "-nostdin",
@@ -1086,6 +1155,12 @@ fn decode_video(
             "file",
         ])
         .args(container.ffmpeg_input_args())
+        .args(
+            (!from.is_zero())
+                .then_some(["-ss", seek.as_str()])
+                .into_iter()
+                .flatten(),
+        )
         .args([
             "-threads",
             &decode_threads,
@@ -1505,7 +1580,15 @@ Output #0, rawvideo, to 'pipe:1':
             let file = File::open(path).unwrap();
             let stopped_worker = stopped.clone();
             let handle = thread::spawn(move || {
-                decode_video(file, container, None, frame_tx, paused, stopped_worker)
+                decode_video(
+                    file,
+                    container,
+                    None,
+                    Duration::ZERO,
+                    frame_tx,
+                    paused,
+                    stopped_worker,
+                )
             });
             let first_frame = frame_rx
                 .recv_blocking()
@@ -1524,6 +1607,7 @@ Output #0, rawvideo, to 'pipe:1':
                 decode_audio_ffmpeg(
                     audio_file,
                     container,
+                    Duration::ZERO,
                     AUDIO_SAMPLE_RATE,
                     pcm_tx,
                     audio_paused,
@@ -1548,6 +1632,7 @@ Output #0, rawvideo, to 'pipe:1':
             corrupt,
             VideoContainer::Matroska,
             None,
+            Duration::ZERO,
             frame_tx,
             paused,
             stopped,
