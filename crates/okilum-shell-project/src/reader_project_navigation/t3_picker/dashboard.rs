@@ -9,6 +9,7 @@ use okilum_core::projects::dashboard::{Blocks, Sources};
 use okilum_t3::stream::shell::Thread;
 use std::collections::BTreeSet;
 
+mod ai_news;
 mod chat;
 mod folder;
 mod grove;
@@ -93,6 +94,7 @@ pub(super) struct Dashboard {
     vault_load: Option<Task<()>>,
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
+    ai_news: ai_news::State,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -344,6 +346,11 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         }
     }
     let scope_changed = dashboard.vault_sources != sources;
+    let news_root = sources
+        .as_ref()
+        .filter(|sources| sources.is_vault_root())
+        .map(|_| root.as_path());
+    dashboard.ai_news.sync(news_root, changes, cx);
     if scope_changed {
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
@@ -680,6 +687,9 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .py_5()
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
+                .when(is_grove, |view| {
+                    view.child(ai_news::render(&directory.dashboard.ai_news, cx))
+                })
                 .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {
                     view.child(

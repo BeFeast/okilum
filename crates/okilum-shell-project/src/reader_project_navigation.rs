@@ -369,6 +369,12 @@ pub trait Host: Sized + 'static {
         cx: &mut Context<Self>,
     );
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
+    fn open_dashboard_note_at_top(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    );
     fn open_outside_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>);
     fn set_backlinks_panel_open(&mut self, open: bool);
     fn show_dashboard_manager(&mut self, window: &mut Window, cx: &mut Context<Self>);

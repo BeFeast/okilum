@@ -185,6 +185,23 @@ impl Host for Reader {
         self.open_note(path, None, window, cx);
     }
 
+    fn open_dashboard_note_at_top(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_vault_project(window, cx);
+        self.open_note_landing(
+            path,
+            None,
+            None,
+            Some(prepared_links::Landing::Top),
+            window,
+            cx,
+        );
+    }
+
     fn open_outside_file(&mut self, path: &Path, _window: &mut Window, cx: &mut Context<Self>) {
         let path = path.to_path_buf();
         let weak = cx.entity().downgrade();
