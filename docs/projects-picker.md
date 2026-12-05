@@ -43,7 +43,8 @@ When the open vault has `state/dev/portfolio/goals.yaml`, Groups shows
 **Сейчас** for `hot` projects and **Активные** for `daily` projects after
 Pinned. Priority groups can include local and linked T3 projects. They use
 the same newest-first activity order as **By activity**. Weekly projects
-remain in their ordinary sections. Parked projects are searchable in Groups.
+remain in their ordinary sections, which keep the order they have without a
+portfolio. Parked projects are searchable in Groups.
 
 An entry (a goal) names the T3 projects it promotes in `t3` (project IDs),
 can scope them to an environment with `env`, declare a `vault` folder and set
@@ -64,7 +65,7 @@ Automatic matching: see #3593.
 | A1 | A goal's `t3` lists the project ID (or its executor project) | The project binds: it takes the goal's cadence and `title`. One goal can list several projects |
 | A2 | Two or more goals list the same ID | The project binds to none of them and stays `weekly`; each goal keeps its folder-only row |
 | A3 | No goal lists the project, even if its folder or repository is named like a goal or lies in a goal's folder | The project stays `weekly` in its ordinary section |
-| C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or archived or read-only lifecycle on the folder or an ancestor up to the vault root | The goal binds nothing and does not count for A2. Its folder-only row appears only in search, tagged `archived` |
+| C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or archived or read-only lifecycle on the folder or an ancestor up to the vault root, along the declared path or the folder it resolves to (through a symlink) inside the vault | The goal binds nothing and does not count for A2. Its folder-only row appears only in search, tagged `archived` |
 | C4 | `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping) | Same as C1, without a folder-only row |
 | C2 | The T3 project is archived (T3's flag, a scratch path, or archived or read-only lifecycle in the vault the catalog resolved from its workspace root) | It binds to no goal |
 | C3 | The goal sets `env` | Only projects in that environment bind |

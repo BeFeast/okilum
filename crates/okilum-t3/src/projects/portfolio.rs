@@ -84,20 +84,23 @@ impl Portfolio {
                     .components()
                     .all(|part| matches!(part, Component::Normal(_)))
             });
-            // C1 classifies the declared path, not what is on disk now: a
-            // deleted or unsynced scratch folder is still scratch. Only
-            // vault-side data counts: the vault-relative path, and lifecycle
-            // of the folder (or its nearest existing ancestor) up to the vault
-            // root.
-            goal.scratch = relative.is_some_and(|relative| {
-                scratch_path(&relative.to_string_lossy())
-                    || normal
-                        .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
-            });
             let real = normal.and_then(|relative| {
                 let folder = root.join(relative).canonicalize().ok()?;
                 (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
             });
+            // C1 classifies the declared path, not what is on disk now: a
+            // deleted or unsynced scratch folder is still scratch. Only
+            // vault-side data counts: the vault-relative path, and lifecycle
+            // of the folder (or its nearest existing ancestor) up to the vault
+            // root, along the declared path and, when it resolves through a
+            // symlink, along the real folder inside the vault as well.
+            goal.scratch = relative.is_some_and(|relative| {
+                scratch_path(&relative.to_string_lossy())
+                    || normal
+                        .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
+            }) || real
+                .as_deref()
+                .is_some_and(|folder| archived_in_vault(folder, &root));
             goal.vault = real
                 .as_deref()
                 .map(|folder| vault.join(folder.strip_prefix(&root).expect("checked above")));
@@ -488,6 +491,128 @@ projects:
         assert!(by_id("portfolio-folder/old").archived_in_picker());
     }
 
+    /// Marks `archive/` archived and links `link` to `archive/orchard`.
+    fn archive_with_symlink(root: &Path, link: &str) {
+        let descriptor = vault_descriptor::path(&root.join("archive"));
+        std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        std::fs::write(&descriptor, r#"{"lifecycle":{"state":"archive"}}"#).unwrap();
+        std::fs::create_dir_all(root.join("archive/orchard")).unwrap();
+        let link = root.join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("archive/orchard"), link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(root.join("archive/orchard"), link).unwrap();
+    }
+
+    /// Review 105747/1: lifecycle is read along the folder a symlink resolves
+    /// to, not only along the declared path.
+    #[test]
+    fn a_goal_symlinked_into_an_archived_folder_promotes_nothing() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        std::fs::create_dir_all(root.join("state/dev/portfolio")).unwrap();
+        archive_with_symlink(root, "state/dev/orchard");
+        std::fs::write(
+            root.join(GOALS),
+            "projects:\n  orchard: {vault: state/dev/orchard, t3: [orch], cadence: hot}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let entries = portfolio.project(root, Some("local"), vec![entry("orch", "/work/orch")]);
+        let by_id = |id: &str| entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(by_id("orch").cadence, Some(Cadence::Weekly));
+        assert_eq!(by_id("orch").project.name, "orch");
+        let folder = by_id("portfolio-folder/orchard");
+        assert!(folder.archived_in_picker());
+        let mut model =
+            super::super::picker::PickerModel::new(root.into(), Default::default(), Vec::new());
+        model.refresh_t3(entries.clone(), Vec::new(), Vec::new(), None);
+        let ids = |model: &super::super::picker::PickerModel| {
+            model
+                .groups()
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .filter_map(|row| row.key.t3_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&model), ["orch"], "archived folder row only in search");
+        model.set_query("orchard");
+        assert_eq!(ids(&model), ["portfolio-folder/orchard"]);
+    }
+
+    /// Review 105747/2: a portfolio whose goal binds nothing leaves the
+    /// ordinary sections and the palette's first five rows as on main.
+    #[test]
+    fn a_portfolio_that_binds_nothing_keeps_the_ordinary_order() {
+        use super::super::picker::{Order, PickerModel, T3Thread};
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        std::fs::create_dir_all(root.join("state/dev/portfolio")).unwrap();
+        std::fs::write(
+            root.join(GOALS),
+            "projects: {offline: {t3: [offline-id], cadence: hot}}\n",
+        )
+        .unwrap();
+        let portfolio = Portfolio::load(root).unwrap();
+        let entries: Vec<_> = ["A", "B", "C", "D", "E", "F"]
+            .into_iter()
+            .map(|name| {
+                let mut entry = entry(&name.to_lowercase(), &format!("/work/{name}"));
+                entry.project.name = name.into();
+                if name == "F" {
+                    let at = "2026-12-04T09:00:00Z".parse().unwrap();
+                    entry.activity.last_activity_at = Some(at);
+                    entry.threads.push(T3Thread {
+                        id: "thread-f".into(),
+                        title: "Dated work".into(),
+                        status: "running".into(),
+                        settled: false,
+                        last_activity_at: Some(at),
+                    });
+                }
+                entry
+            })
+            .collect();
+        let projected = portfolio.project(root, Some("local"), entries.clone());
+        let listing = |entries: Vec<T3Entry>, order: Order| {
+            let mut model = PickerModel::new(root.into(), Default::default(), Vec::new());
+            model.refresh_t3(entries, Vec::new(), Vec::new(), None);
+            model.set_order(order);
+            let groups: Vec<_> = model
+                .groups()
+                .into_iter()
+                .map(|group| {
+                    let ids: Vec<_> = group.rows.into_iter().filter_map(|r| r.key.t3_id).collect();
+                    (group.label, ids)
+                })
+                .collect();
+            // The command palette's empty query: the first five distinct rows.
+            let mut seen = std::collections::BTreeSet::new();
+            let palette: Vec<_> = groups
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().cloned())
+                .filter(|id| seen.insert(id.clone()))
+                .take(5)
+                .collect();
+            (groups, palette)
+        };
+        for order in [Order::Groups, Order::Activity] {
+            assert_eq!(
+                listing(projected.clone(), order),
+                listing(entries.clone(), order),
+                "{order:?}"
+            );
+        }
+        let (groups, palette) = listing(projected, Order::Groups);
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            groups,
+            [("Code".to_string(), ids(&["a", "b", "c", "d", "e", "f"]))]
+        );
+        assert_eq!(palette, ["a", "b", "c", "d", "e"]);
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Row {
         Absent,
@@ -572,6 +697,13 @@ projects:
             rows: &[("repro", Row::Absent)],
         },
         Case {
+            rule: "C1 a folder symlinked into an archived folder promotes nothing (105747/1)",
+            goals: &[("orchard", "vault: state/dev/linked-orchard, t3: [orch]")],
+            entries: |_| vec![entry("orch", "/work/orch")],
+            bound: &[("orch", None)],
+            rows: &[("orchard", Row::Archived)],
+        },
+        Case {
             rule: "C4 a missing declared folder promotes nothing and blocks nothing",
             goals: &[
                 ("orchard", "vault: state/dev/orchard-gone, t3: [studio]"),
@@ -636,9 +768,11 @@ projects:
             "state/dev/fruit/tools",
             "state/dev/lab",
             "qa-evidence/repro",
+            "archive/orchard",
         ] {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
+        archive_with_symlink(root, "state/dev/linked-orchard");
         // Every case runs, so a regression names all the rows it breaks.
         let failed: Vec<_> = CASES
             .iter()

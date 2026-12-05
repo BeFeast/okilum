@@ -501,7 +501,9 @@ impl PickerModel {
                     }),
                     &words,
                     &GroupKey::Domain(label.into()),
-                    portfolio && group != catalog::Group::Pinned,
+                    // Ordinary sections keep main's order with or without a
+                    // portfolio; only priority groups sort by activity.
+                    false,
                 ),
             );
             if group == catalog::Group::Pinned {
@@ -536,7 +538,7 @@ impl PickerModel {
                 peer_entries.filter(|entry| in_rest(entry)),
                 &words,
                 &key,
-                portfolio,
+                false,
             );
             if !rows.is_empty() || self.link_failure_matches(linked, &words) || show_empty {
                 groups.push(Group {
