@@ -26,6 +26,7 @@ const END_TOLERANCE_SECONDS: f64 = 0.05;
 /// `kCVPixelFormatType_32BGRA`, GPUI's `RenderImage` byte order.
 const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const LOCK_READ_ONLY: u64 = 1;
+const ITEM_STATUS_READY_TO_PLAY: isize = 1;
 const ITEM_STATUS_FAILED: isize = 2;
 
 const CMTIME_VALID: u32 = 1 << 0;
@@ -106,11 +107,22 @@ unsafe impl Encode for CGAffineTransform {
     const ENCODING: Encoding = Encoding::Struct("CGAffineTransform", &[f64::ENCODING; 6]);
 }
 
+/// Opaque `CGImageRef`.
+#[repr(C)]
+struct CGImage {
+    _private: [u8; 0],
+}
+
+// SAFETY: `CGImageRef` is encoded as `^{CGImage=}`; objc2 checks this in debug builds.
+unsafe impl RefEncode for CGImage {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGImageGetWidth(image: *mut c_void) -> usize;
-    fn CGImageGetHeight(image: *mut c_void) -> usize;
-    fn CGImageRelease(image: *mut c_void);
+    fn CGImageGetWidth(image: *mut CGImage) -> usize;
+    fn CGImageGetHeight(image: *mut CGImage) -> usize;
+    fn CGImageRelease(image: *mut CGImage);
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
     fn CGColorSpaceRelease(space: *mut c_void);
     fn CGBitmapContextCreate(
@@ -122,7 +134,7 @@ extern "C" {
         space: *mut c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
-    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *mut c_void);
+    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *mut CGImage);
     fn CGContextRelease(context: *mut c_void);
 }
 
@@ -197,7 +209,7 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
         let zero = CMTime::from_duration(Duration::ZERO);
         let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
         let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
-        let image: *mut c_void = msg_send![&*generator, copyCGImageAtTime: CMTime::from_duration(at),
+        let image: *mut CGImage = msg_send![&*generator, copyCGImageAtTime: CMTime::from_duration(at),
             actualTime: std::ptr::null_mut::<CMTime>(), error: std::ptr::null_mut::<*mut NSError>()];
         anyhow::ensure!(
             !image.is_null(),
@@ -213,7 +225,7 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
     })
 }
 
-unsafe fn draw_poster(image: *mut c_void) -> anyhow::Result<image::RgbaImage> {
+unsafe fn draw_poster(image: *mut CGImage) -> anyhow::Result<image::RgbaImage> {
     let width = CGImageGetWidth(image);
     let height = CGImageGetHeight(image);
     anyhow::ensure!(
@@ -400,10 +412,13 @@ impl Player {
         })
     }
 
+    fn item_status(&self) -> isize {
+        unsafe { msg_send![&*self.item, status] }
+    }
+
     fn failure(&self) -> Option<String> {
         autoreleasepool(|_| unsafe {
-            let status: isize = msg_send![&*self.item, status];
-            (status == ITEM_STATUS_FAILED).then(|| {
+            (self.item_status() == ITEM_STATUS_FAILED).then(|| {
                 let error: Option<Retained<NSError>> = msg_send![&*self.item, error];
                 error.map_or_else(
                     || "macOS could not play this video.".to_owned(),
@@ -535,10 +550,10 @@ pub(super) fn run_session(
     let mut last_progress = Instant::now();
     let mut last_position = None;
     player.set_volume(options.volume);
-    if !options.from.is_zero() {
-        player.seek(options.from);
-    }
-    if !is_paused {
+    // A paused item needs a seek to prime its video output, including at 0:00.
+    // Wait for item readiness so AVFoundation can honor the requested time.
+    let mut initial_seek = (is_paused || !options.from.is_zero()).then_some(options.from);
+    if initial_seek.is_none() {
         player.play(options.rate);
     }
 
@@ -556,7 +571,9 @@ pub(super) fn run_session(
             }
             Ok(PlayerCommand::Resume) if is_paused => {
                 is_paused = false;
-                player.play(options.rate);
+                if initial_seek.is_none() {
+                    player.play(options.rate);
+                }
                 last_progress = Instant::now();
                 if started {
                     let _ = ui_tx.send_blocking(UiEvent::StateChanged(PlaybackState::Playing));
@@ -573,7 +590,20 @@ pub(super) fn run_session(
         if let Some(message) = player.failure() {
             anyhow::bail!(message);
         }
-        if let Some(pixels) = player.next_frame(options.frame_size) {
+        if let Some(from) =
+            initial_seek.filter(|_| player.item_status() == ITEM_STATUS_READY_TO_PLAY)
+        {
+            player.seek(from);
+            initial_seek = None;
+            if !is_paused {
+                player.play(options.rate);
+            }
+        }
+        let pixels = initial_seek
+            .is_none()
+            .then(|| player.next_frame(options.frame_size))
+            .flatten();
+        if let Some(pixels) = pixels {
             if !started {
                 started = true;
                 if ui_tx
@@ -617,6 +647,67 @@ pub(super) fn run_session(
             anyhow::bail!("Video playback stalled.");
         }
     }
+}
+
+// The main thread runs CoreFoundation while the ordinary playback worker
+// opens the asset and polls the AVPlayer video output.
+#[cfg(feature = "test-support")]
+pub fn check_macos_paused_video_start() -> anyhow::Result<()> {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source: u8) -> i32;
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../okilum-core/tests/fixtures/viewers/video-playback");
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ui_tx, ui_rx) = async_channel::bounded(8);
+    let worker = thread::spawn(move || {
+        run_session(
+            &root,
+            "Prism.mp4",
+            SessionOptions {
+                frame_size: Some((64, 36)),
+                from: Duration::ZERO,
+                playing: false,
+                rate: 1.,
+                volume: 0.,
+            },
+            cmd_rx,
+            &ui_tx,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    });
+    let deadline = Instant::now() + FIRST_FRAME_TIMEOUT + Duration::from_secs(3);
+    let mut paused = false;
+    let mut red_frame = false;
+    while Instant::now() < deadline && !(paused && red_frame) {
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 1) };
+        match ui_rx.try_recv() {
+            Ok(UiEvent::Started { playing, .. }) => paused = !playing,
+            Ok(UiEvent::Frame(frame)) => {
+                red_frame = frame.as_bytes(0).is_some_and(|bytes| {
+                    bytes
+                        .chunks_exact(4)
+                        .any(|bgra| bgra[2] > 200 && bgra[1] < 40 && bgra[0] < 40)
+                });
+            }
+            Err(async_channel::TryRecvError::Closed) => break,
+            _ => {}
+        }
+    }
+    let _ = cmd_tx.send(PlayerCommand::Stop);
+    drop(ui_rx);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("video worker panicked"))??;
+    anyhow::ensure!(
+        paused && red_frame,
+        "paused={paused}, first red frame={red_frame}"
+    );
+    println!("AVFoundation delivered the first red frame at 0:00 while paused");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -668,6 +759,16 @@ mod tests {
         let bogus = dir.path().join("bogus.mp4");
         std::fs::write(&bogus, b"not a movie").unwrap();
         assert!(Player::open(&bogus).is_err());
+    }
+
+    /// A real MP4 reaches `copyCGImageAtTime:`, whose return type objc2
+    /// verifies in debug builds; a mismatched `CGImageRef` encoding panics here.
+    #[test]
+    fn avfoundation_reads_a_poster_from_a_real_mp4() {
+        let root = fixture("Prism.mp4").parent().unwrap().to_path_buf();
+        let poster = poster(&root, "Prism.mp4").unwrap();
+        let (width, height) = poster.display_size.expect("Prism.mp4 has a size");
+        assert!(width > 0 && height > 0, "{width}x{height}");
     }
 
     #[test]

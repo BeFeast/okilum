@@ -37,3 +37,13 @@ steps:
       expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
       min: 18000
       max: 26400
+  - id: enter-video-fullscreen
+    keys: [f]
+    wait: 0.7
+    region: [280, 45, 800, 60]
+    text_absent: Transport
+  - id: escape-exits-video-fullscreen
+    keys: [Escape]
+    wait: 0.7
+    region: [280, 45, 800, 60]
+    text: Transport
