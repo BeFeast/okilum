@@ -87,7 +87,7 @@ fn a_linked_workspace_can_draw_a_logo_from_its_local_vault_copy() {
         ..Default::default()
     };
 
-    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    let work = path_work(&vault, &[], None, Some(&peer), false, &project);
     assert_eq!(
         work.entry.project.appearance.logo,
         Some(logo.canonicalize().unwrap())
@@ -96,7 +96,7 @@ fn a_linked_workspace_can_draw_a_logo_from_its_local_vault_copy() {
     let shared = scratch.path().join("shared.svg");
     std::fs::write(&shared, "<svg/>").unwrap();
     project.favicon_path = Some(shared.display().to_string());
-    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    let work = path_work(&vault, &[], None, Some(&peer), false, &project);
     assert!(work.entry.project.appearance.logo.is_none());
 }
 
@@ -118,6 +118,7 @@ async fn thread_updates_reuse_the_per_project_path_work(cx: &mut gpui::TestAppCo
                 open.clone(),
                 $catalog,
                 None,
+                true,
             )
             .await
         };
@@ -130,6 +131,7 @@ async fn thread_updates_reuse_the_per_project_path_work(cx: &mut gpui::TestAppCo
                 open.clone(),
                 $catalog,
                 None,
+                true,
                 $paths,
             )
             .await

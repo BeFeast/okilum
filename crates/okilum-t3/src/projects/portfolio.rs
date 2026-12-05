@@ -330,6 +330,24 @@ pub fn is_folder_entry(id: &str) -> bool {
     id.starts_with(FOLDER_PREFIX)
 }
 
+/// The path whose folder name T1 matches (T1, T1-S, T1-R). A workspace whose
+/// T3 server runs on this machine is named by where it really lives: a
+/// symlink's own name does not count, and a root that does not resolve has no
+/// name. Any other workspace (a linked project, or the main connection to a
+/// server on another machine) is named by the path its server reports; this
+/// machine cannot resolve it.
+pub fn workspace_real_root(
+    workspace_root: &str,
+    linked: bool,
+    server_on_this_machine: bool,
+) -> Option<PathBuf> {
+    if !linked && server_on_this_machine {
+        Path::new(workspace_root).canonicalize().ok()
+    } else {
+        Some(PathBuf::from(workspace_root))
+    }
+}
+
 /// Classify scratch roots lexically, including remote paths. Lifecycle is
 /// available for a local workspace or a resolved local copy of a linked vault.
 pub fn archived_workspace(root: &str, local_workspace: Option<&Path>) -> bool {
@@ -590,7 +608,16 @@ projects:
         entry.workspace_vault_folder = catalog::resolve_vault(vault, &[], &project)
             .filter(|resolved| resolved.from_workspace_root)
             .map(|resolved| resolved.folder);
-        entry.workspace_real_root = Path::new(root).canonicalize().ok();
+        entry.workspace_real_root = workspace_real_root(root, false, true);
+        entry
+    }
+
+    /// A project on the main T3 connection when that server is another
+    /// machine: its root exists only there and is kept as the server reports it.
+    fn served(id: &str, root: &str) -> T3Entry {
+        let server = crate::Environment::new("t3", "https://t3.example.com").unwrap();
+        let mut entry = entry(id, root);
+        entry.workspace_real_root = workspace_real_root(root, false, server.on_this_machine());
         entry
     }
 
@@ -839,6 +866,20 @@ projects:
             },
             bound: &[("unrelated", None)],
             rows: &[("orchard", Row::Shown)],
+        },
+        Case {
+            rule: "T1-R a remote server's workspace matches by its reported folder (105626/1)",
+            goals: &[("orchard", "vault: state/dev/orchard")],
+            entries: |v| {
+                // The path exists only on the server, not on this machine.
+                let reported = v.with_file_name("server-only").join("orchard");
+                vec![
+                    served("planning", &reported.to_string_lossy()),
+                    served("else", "/work/else"),
+                ]
+            },
+            bound: &[("planning", Some("orchard")), ("else", None)],
+            rows: &[("orchard", Row::Absent)],
         },
         Case {
             rule: "T2 a workspace path that does not resolve is no containment match",

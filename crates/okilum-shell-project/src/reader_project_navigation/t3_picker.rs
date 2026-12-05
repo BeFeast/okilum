@@ -221,6 +221,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             #[cfg(not(any(test, feature = "test-support")))]
             let fixture = None;
             let alias = environment.alias.clone();
+            let on_this_machine = environment.on_this_machine();
             let gateway = this
                 .update(cx, |_, cx| {
                     picker_gateway(environment, fixture, access.clone(), cx)
@@ -266,6 +267,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     open_vaults.clone(),
                     &catalog,
                     None,
+                    on_this_machine,
                     &mut paths,
                 )
                 .await;
@@ -301,6 +303,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     open_vaults.clone(),
                     &catalog,
                     None,
+                    on_this_machine,
                     &mut paths,
                 )
                 .await;
@@ -386,6 +389,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     open_vaults.clone(),
                                     &catalog,
                                     None,
+                                    on_this_machine,
                                     &mut paths,
                                 )
                                 .await;
@@ -781,6 +785,7 @@ async fn make_snapshot(
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
+    server_on_this_machine: bool,
 ) -> Snapshot {
     make_snapshot_cached(
         executor,
@@ -790,6 +795,7 @@ async fn make_snapshot(
         open_vaults,
         catalog,
         peer,
+        server_on_this_machine,
         &mut PathCache::default(),
     )
     .await
@@ -804,6 +810,7 @@ async fn make_snapshot_cached(
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
+    server_on_this_machine: bool,
     paths: &mut PathCache,
 ) -> Snapshot {
     let threads = catalog.threads.clone();
@@ -883,6 +890,7 @@ async fn make_snapshot_cached(
                             &cache.known_vaults,
                             alias.as_deref(),
                             peer.as_ref(),
+                            server_on_this_machine,
                             &row,
                         ),
                     };
@@ -931,6 +939,7 @@ fn path_work(
     known_vaults: &[PathBuf],
     alias: Option<&str>,
     peer: Option<&okilum_t3::ServerIdentity>,
+    server_on_this_machine: bool,
     row: &okilum_t3::Project,
 ) -> PathWork {
     let (resolved, linked_vault_issue) = if peer.is_none() {
@@ -991,13 +1000,10 @@ fn path_work(
     let workspace_vault_folder = resolved
         .filter(|resolved| resolved.from_workspace_root)
         .map(|resolved| resolved.folder);
-    // Portfolio name matching uses the folder where a local workspace really
-    // lives. A linked project's root is on another machine: it is used as
-    // that machine reports it.
-    let workspace_real_root = match peer {
-        Some(_) => Some(PathBuf::from(&workspace_root)),
-        None => Path::new(&workspace_root).canonicalize().ok(),
-    };
+    // Portfolio name matching: a workspace on a server on this machine is
+    // named by its real path; any other by the path its server reports.
+    let workspace_real_root =
+        portfolio::workspace_real_root(&workspace_root, peer.is_some(), server_on_this_machine);
     let local_workspace = workspace_vault_folder
         .as_deref()
         .or_else(|| peer.is_none().then(|| Path::new(&workspace_root)));
