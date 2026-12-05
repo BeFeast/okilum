@@ -1,0 +1,33 @@
+# Seek with the mouse, click Play, and send Space with no intervening input.
+# Require real output before Space and a still playhead after Space.
+generate:
+  - path: Stereo.wav
+    kind: wav
+open: Stereo.wav
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [370, 48, 150, 332]
+ready_text: Stereo
+wait_for_vault: 20
+steps:
+  - id: seek-before-playing
+    wait: 1
+    click: [688, 240]
+    text: "0:24"
+  - id: click-play
+    click: [339, 354]
+    wait: 0.5
+    audio:
+      min_rms: 0.02
+  - id: press-space
+    keys: [space]
+    wait: 0.5
+  - id: stays-paused
+    wait: 2.1
+    changed_from: press-space
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+    audio:
+      max_rms: 0.002
