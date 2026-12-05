@@ -1,0 +1,68 @@
+# #3639: only surplus separators receive source hints. Read and on-disk
+# source stay the same after opening and closing the editor.
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+note: |
+  # Spacing sample
+
+  Alpha paragraph.
+
+
+  | Item | Count |
+  | --- | --- |
+  | Apple | 2 |
+
+
+
+  Bravo paragraph.
+
+  ```text
+  inside one
+
+
+  inside two
+  ```
+
+  Charlie paragraph.
+snapshot_vault_files: [scenario.md]
+region: [300, 90, 780, 650]
+ready_text: Spacing sample
+steps:
+  - id: read-before
+    text_order: [Spacing sample, Alpha paragraph, Apple, Bravo paragraph, Charlie paragraph]
+  - id: edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: Charlie paragraph
+  - id: extra-before-table
+    pixels: {region: [345, 185, 16, 14], expression: &dot 'r>0.44&&r<0.85?1:0', min: 8, max: 16}
+  - id: first-extra-after-table
+    pixels: {region: [345, 285, 16, 14], expression: *dot, min: 8, max: 16}
+  - id: second-extra-after-table
+    pixels: {region: [345, 305, 16, 14], expression: *dot, min: 8, max: 16}
+  - id: required-before-table
+    pixels: {region: [345, 120, 16, 64], expression: *dot, min: 0, max: 0}
+  - id: required-after-table
+    pixels: {region: [345, 200, 16, 84], expression: *dot, min: 0, max: 0}
+  - id: required-around-code-and-literal-blanks
+    pixels: {region: [345, 320, 16, 200], expression: *dot, min: 0, max: 0}
+  - id: marker-tooltip
+    hover: [353, 192]
+    wait: 1
+    text: no effect in Read mode
+    vault_file_bytes: {scenario.md: scenario.md}
+  - id: leave-marker
+    hover: [650, 560]
+    wait: 0.6
+  - id: read-after
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    changed_from: read-before
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+    vault_file_bytes: {scenario.md: scenario.md}
