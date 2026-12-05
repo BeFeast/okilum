@@ -55,6 +55,15 @@ unsafe impl RefEncode for CMTime {
 }
 
 impl CMTime {
+    fn from_duration(duration: Duration) -> Self {
+        Self {
+            value: (duration.as_secs_f64() * 600.).round() as i64,
+            timescale: 600,
+            flags: CMTIME_VALID,
+            epoch: 0,
+        }
+    }
+
     fn seconds(self) -> Option<f64> {
         (self.flags & CMTIME_VALID != 0
             && self.flags & CMTIME_NOT_NUMERIC == 0
@@ -147,6 +156,14 @@ fn asset(path: &Path) -> anyhow::Result<Retained<AnyObject>> {
 }
 
 pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
+    still_frame(root, relative, Duration::ZERO, POSTER_LIMIT)
+}
+
+pub(super) fn thumbnail(root: &Path, relative: &str, at: Duration) -> anyhow::Result<Poster> {
+    still_frame(root, relative, at, 240)
+}
+
+fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow::Result<Poster> {
     let path = checked_video(root, relative)?;
     autoreleasepool(|_| unsafe {
         let asset = asset(&path)?;
@@ -174,16 +191,13 @@ pub(super) fn poster(root: &Path, relative: &str) -> anyhow::Result<Poster> {
         let generator: Allocated<AnyObject> = msg_send![class!(AVAssetImageGenerator), alloc];
         let generator: Retained<AnyObject> = msg_send![generator, initWithAsset: &*asset];
         let _: () = msg_send![&*generator, setAppliesPreferredTrackTransform: true];
-        let maximum = f64::from(POSTER_LIMIT);
+        let maximum = f64::from(limit);
         let _: () =
             msg_send![&*generator, setMaximumSize: CGSize { width: maximum, height: maximum }];
-        let zero = CMTime {
-            value: 0,
-            timescale: 600,
-            flags: CMTIME_VALID,
-            epoch: 0,
-        };
-        let image: *mut c_void = msg_send![&*generator, copyCGImageAtTime: zero,
+        let zero = CMTime::from_duration(Duration::ZERO);
+        let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
+        let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
+        let image: *mut c_void = msg_send![&*generator, copyCGImageAtTime: CMTime::from_duration(at),
             actualTime: std::ptr::null_mut::<CMTime>(), error: std::ptr::null_mut::<*mut NSError>()];
         anyhow::ensure!(
             !image.is_null(),
@@ -353,9 +367,23 @@ impl Player {
         })
     }
 
-    fn play(&self) {
+    fn play(&self, rate: f32) {
         autoreleasepool(|_| unsafe {
-            let _: () = msg_send![&*self.player, play];
+            let _: () = msg_send![&*self.player, setRate: rate];
+        });
+    }
+
+    fn set_volume(&self, volume: f32) {
+        autoreleasepool(|_| unsafe {
+            let _: () = msg_send![&*self.player, setVolume: volume];
+        });
+    }
+
+    fn seek(&self, time: Duration) {
+        autoreleasepool(|_| unsafe {
+            let zero = CMTime::from_duration(Duration::ZERO);
+            let _: () = msg_send![&*self.player, seekToTime: CMTime::from_duration(time),
+                toleranceBefore: zero, toleranceAfter: zero];
         });
     }
 
@@ -487,13 +515,13 @@ fn letterbox_bgra(
 pub(super) fn run_session(
     root: &Path,
     relative: &str,
-    frame_size: Option<(u32, u32)>,
+    options: SessionOptions,
     cmd_rx: mpsc::Receiver<PlayerCommand>,
     ui_tx: &Sender<UiEvent>,
     stopped: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let path = checked_video(root, relative)?;
-    let (width, height) = frame_size.unwrap_or((FRAME_WIDTH, FRAME_HEIGHT));
+    let (width, height) = options.frame_size.unwrap_or((FRAME_WIDTH, FRAME_HEIGHT));
     let player = Player::open(&path)?;
     let audio_state = if player.has_audio {
         AudioState::Available
@@ -501,12 +529,18 @@ pub(super) fn run_session(
         AudioState::NoAudioTrack
     };
     let interval = Duration::from_millis(1000 / FPS);
-    let mut is_paused = false;
+    let mut is_paused = !options.playing;
     let mut started = false;
     let opened_at = Instant::now();
     let mut last_progress = Instant::now();
     let mut last_position = None;
-    player.play();
+    player.set_volume(options.volume);
+    if !options.from.is_zero() {
+        player.seek(options.from);
+    }
+    if !is_paused {
+        player.play(options.rate);
+    }
 
     loop {
         if stopped.load(Ordering::Acquire) {
@@ -522,13 +556,14 @@ pub(super) fn run_session(
             }
             Ok(PlayerCommand::Resume) if is_paused => {
                 is_paused = false;
-                player.play();
+                player.play(options.rate);
                 last_progress = Instant::now();
                 if started {
                     let _ = ui_tx.send_blocking(UiEvent::StateChanged(PlaybackState::Playing));
                 }
             }
             Ok(PlayerCommand::Pause | PlayerCommand::Resume) => {}
+            Ok(PlayerCommand::Volume(volume)) => player.set_volume(volume),
             Ok(PlayerCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 stopped.store(true, Ordering::Release);
                 return Ok(());
@@ -538,7 +573,7 @@ pub(super) fn run_session(
         if let Some(message) = player.failure() {
             anyhow::bail!(message);
         }
-        if let Some(pixels) = player.next_frame(frame_size) {
+        if let Some(pixels) = player.next_frame(options.frame_size) {
             if !started {
                 started = true;
                 if ui_tx
@@ -563,6 +598,13 @@ pub(super) fn run_session(
             continue;
         }
         let position = player.position();
+        if let Some(position) =
+            position.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        {
+            if options.frame_size.is_some() {
+                let _ = ui_tx.try_send(UiEvent::Position(position));
+            }
+        }
         if let (Some(position), Some(duration)) = (position, player.duration) {
             if position >= duration - END_TOLERANCE_SECONDS {
                 return Ok(());

@@ -1,0 +1,30 @@
+# Play and pause using Space, then use Right to seek the paused video.
+generate:
+  - path: Transport.mp4
+    kind: video
+    width: 640
+    height: 360
+    segment_seconds: 5
+open: Transport.mp4
+appearance: dark
+rig:
+  persistent_pointer: true
+region: [280, 45, 800, 700]
+ready_text: Transport
+wait_for_vault: 20
+steps:
+  - id: focus-stage
+    click: [370, 200]
+  - id: keyboard-play
+    keys: [space]
+    wait: 0.75
+  - id: keyboard-pause
+    keys: [space]
+  - id: keyboard-seek-five-seconds
+    keys: [Right]
+    wait: 0.7
+    pixels:
+      region: [510, 300, 220, 120]
+      expression: 'g>0.85 && r<0.15 && b<0.15 ? 1 : 0'
+      min: 18000
+      max: 26400
