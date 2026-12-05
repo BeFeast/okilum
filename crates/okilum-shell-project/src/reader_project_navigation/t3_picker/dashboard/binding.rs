@@ -144,15 +144,7 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
                         gateway.verify_manager_target(peer.as_deref(), &project, &id)?;
                         edit.save(&state, &id)
                     }
-                    None => edit.create(
-                        &state,
-                        &*gateway,
-                        &origin,
-                        &environment,
-                        peer.as_deref(),
-                        &project,
-                        &format!("{} Manager", entry.project.name),
-                    ),
+                    None => edit.create(&state, &*gateway, &origin),
                 }
             })
             .await;

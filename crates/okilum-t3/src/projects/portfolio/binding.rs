@@ -13,6 +13,10 @@ pub struct ManagerBindingEdit {
     source: String,
     slug: String,
     new_row: Option<Value>,
+    environment: String,
+    project: String,
+    linked: bool,
+    title: String,
 }
 
 impl ManagerBindingEdit {
@@ -53,6 +57,10 @@ impl ManagerBindingEdit {
             source,
             slug,
             new_row,
+            environment: environment.into(),
+            project: project.into(),
+            linked: entry.peer.is_some(),
+            title: format!("{} Manager", entry.project.name),
         })
     }
 
@@ -124,14 +132,15 @@ impl ManagerBindingEdit {
         state: &Path,
         gateway: &dyn ManagerGateway,
         origin: &str,
-        environment: &str,
-        peer: Option<&str>,
-        project: &str,
-        title: &str,
     ) -> Result<Portfolio> {
         use std::{fs::OpenOptions, io::Write};
         self.updated("manager-binding-preview")?;
-        let hash = Sha256::digest(serde_json::to_vec(&(origin, environment, project))?);
+        let peer = self.linked.then_some(self.environment.as_str());
+        let hash = Sha256::digest(serde_json::to_vec(&(
+            origin,
+            &self.environment,
+            &self.project,
+        ))?);
         let directory = state.join("t3-manager-creates").join(format!("{hash:x}"));
         std::fs::create_dir_all(&directory)?;
         let lock = OpenOptions::new()
@@ -154,7 +163,7 @@ impl ManagerBindingEdit {
                 let intent = (
                     gateway.manager_operation_scope(peer)?,
                     format!("okilum-{}", uuid::Uuid::new_v4()),
-                    title.to_owned(),
+                    self.title.clone(),
                 );
                 let bytes = serde_json::to_vec(&intent)?;
                 crate::chat::publish_intent(&path, |file| file.write_all(&bytes))?;
@@ -162,7 +171,8 @@ impl ManagerBindingEdit {
             }
             Err(error) => return Err(error.into()),
         };
-        let thread = gateway.create_empty_manager(peer, project, &fixed_title, &request, &scope)?;
+        let thread =
+            gateway.create_empty_manager(peer, &self.project, &fixed_title, &request, &scope)?;
         let portfolio = self.save(state, &thread)?;
         std::fs::remove_file(path)
             .context("Manager bound, but its creation journal could not be cleared")?;
@@ -261,7 +271,11 @@ mod tests {
     #[test]
     fn lost_creation_reply_reuses_intent_and_success_allows_a_fresh_creation() {
         let (temp, root, path) = fixture();
-        let entry = entry("cedar", "/workspace/cedar");
+        let mut entry = entry("cedar", "/workspace/cedar");
+        entry.peer = Some(crate::ServerIdentity {
+            environment_id: "peer".into(),
+            label: "Peer".into(),
+        });
         let state = temp.path().join("state");
         let requests = Arc::new(Mutex::new(Vec::<String>::new()));
         let observed = requests.clone();
@@ -297,15 +311,7 @@ mod tests {
         let create = || {
             ManagerBindingEdit::open(&root, &entry, "peer", "cedar")
                 .unwrap()
-                .create(
-                    &state,
-                    &gateway,
-                    &server.origin,
-                    "peer",
-                    Some("peer"),
-                    "cedar",
-                    "Cedar Manager",
-                )
+                .create(&state, &gateway, &server.origin)
         };
         assert!(create().is_err(), "the first launch had no receipt");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
