@@ -49,7 +49,7 @@ impl BrainView {
                     )
                 })
                 .child(
-                    super::brand::control("draft-inbox-ai-question", cx)
+                    crate::brand::control("draft-inbox-ai-question", cx)
                         .label(label)
                         .disabled(!self.can_draft_inbox_question(path, cx))
                         .on_click(
@@ -59,7 +59,7 @@ impl BrainView {
                         ),
                 )
                 .child(
-                    super::brand::control("dismiss-inbox-ai-question", cx)
+                    crate::brand::control("dismiss-inbox-ai-question", cx)
                         .ghost()
                         .label("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
