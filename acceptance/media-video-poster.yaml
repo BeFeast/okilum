@@ -28,4 +28,5 @@ steps:
       min: 8000
       max: 24000
   - id: display-metadata
+    region: [295, 734, 450, 34]
     text: H.264
