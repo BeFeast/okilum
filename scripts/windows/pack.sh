@@ -21,7 +21,7 @@ okilum)
     [ -f "$helper" ] || { echo "pack.sh: the sync supervisor is missing from the payload" >&2; exit 1; }
     python3 "$(dirname "$0")/pe.py" gui "$helper"
     # Re-signing an existing release can replay a payload from before the CLI shipped.
-    if [ -f "$payload/cli/okilum.exe" ] || [ -z "${RESIGN_SOURCE:-}" ]; then
+    if [ -f "$payload/cli/okilum.exe" ] || [ "${OKILUM_WINDOWS_REPLAY_PAYLOAD:-}" != true ]; then
         "$python" "$(dirname "$0")/pe.py" console "$payload/cli/okilum.exe"
         required_entries+=(cli/okilum.exe)
     fi

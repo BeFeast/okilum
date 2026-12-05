@@ -92,7 +92,7 @@ PY
 
 
 class Pack(unittest.TestCase):
-    def run_pack(self, payload_files, drop=""):
+    def run_pack(self, payload_files, drop="", replay=False):
         with tempfile.TemporaryDirectory() as root:
             root = pathlib.Path(root)
             tools = root / "tools"
@@ -113,7 +113,8 @@ class Pack(unittest.TestCase):
                 ["bash", str(REPO / "scripts/windows/pack.sh"), str(tools), str(payload), str(output)],
                 cwd=REPO,
                 env={"PATH": os.environ["PATH"], "OKILUM_RELEASE_VERSION": "0.1.7",
-                     "FAKE_LOG": str(log), "FAKE_DROP": drop},
+                     "FAKE_LOG": str(log), "FAKE_DROP": drop,
+                     "OKILUM_WINDOWS_REPLAY_PAYLOAD": str(replay).lower()},
                 capture_output=True, text=True,
             )
             packages = sorted(p.name for p in output.glob("*.nupkg"))
@@ -158,6 +159,15 @@ class Pack(unittest.TestCase):
         done, calls, _ = self.run_pack(self.payload(), drop=LAUNCHER)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn(LAUNCHER, done.stderr)
+        self.assertEqual(calls, 1)
+
+    def test_only_a_replayed_payload_can_precede_the_launcher(self):
+        files = self.payload(**{LAUNCHER: None})
+        done, calls, _ = self.run_pack(files)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(calls, 0)
+        done, calls, _ = self.run_pack(files, replay=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(calls, 1)
 
 
