@@ -1,0 +1,61 @@
+# Open and close the generator warning details without losing the urgent item.
+note: |
+  # Warning fixture
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+generate:
+  - path: notes/patch.md
+    kind: text
+    text: |
+      # Release instructions
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "{now}",
+        "warnings": [
+          {"path":"notes/status.md","message":"Missing status"},
+          {"path":"notes/owner.md","message":"Unknown owner"}
+        ],
+        "groups": [
+          {"id":"urgent","items":[
+            {"id":"patch","group":"urgent","kind":"task","area":"lab","title":"Ship patch","source_path":"notes/patch.md","overdue":false}
+          ]}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Warning fixture
+steps:
+  - id: warnings-collapsed
+    wait: 2.5
+    region: &sidebar [0, 45, 279, 700]
+    text_order: [Feed warnings (2), Ship patch]
+    text_absent: Missing status
+  - id: warning-details
+    click_word: warnings
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text_order: [notes/status.md, Missing status, notes/owner.md, Unknown owner, Ship patch]
+  - id: collapse-warning-details
+    click_word: warnings
+    click_region: *sidebar
+    hover: [650, 100]
+    region: *sidebar
+    text_order: [Feed warnings (2), Ship patch]
+    text_absent: Missing status
+  - id: second-warning-collapsed
+    region: *sidebar
+    text_absent: Unknown owner
+  - id: open-urgent-item
+    click_word: Ship
+    click_region: *sidebar
+    wait: 0.5
+    text: Release instructions

@@ -23,6 +23,7 @@ pub(super) struct Cache {
     role_names: BTreeMap<String, String>,
     freshness: Option<now_feed::SnapshotFreshness>,
     freshness_timer: Option<gpui::Task<()>>,
+    warnings_open: bool,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
     navigation: Navigation,
@@ -50,6 +51,7 @@ impl Cache {
             self.role_names.clear();
             self.freshness = None;
             self.freshness_timer = None;
+            self.warnings_open = false;
             self.targets = Default::default();
             self.actions = Default::default();
             self.navigation = Default::default();
@@ -89,6 +91,9 @@ impl Cache {
             )),
             _ => None,
         };
+        if !matches!(&loaded.outcome, LoadOutcome::Ready(feed) if !feed.warnings.is_empty()) {
+            self.warnings_open = false;
+        }
         self.phase = match loaded.outcome {
             LoadOutcome::Absent => Phase::Absent,
             LoadOutcome::Invalid(error) => Phase::Invalid(error),
@@ -296,12 +301,7 @@ impl Reader {
             ));
         }
         if let Some(banner) = &presented.warnings {
-            banners.push(widgets::warning(
-                "now-feed-warnings",
-                banner.summary.clone(),
-                banner.tooltip.clone(),
-                cx,
-            ));
+            banners.push(self.feed_snapshot_warnings(banner, cx));
         }
         if let Some(banner) = &presented.banner {
             banners.push(widgets::warning(
@@ -401,6 +401,56 @@ impl Reader {
             error,
             cx,
         ))
+    }
+
+    fn feed_snapshot_warnings(
+        &self,
+        banner: &now_feed::T3Banner,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = brand::palette(cx);
+        let open = self.now_feed.warnings_open;
+        v_flex()
+            .id("now-feed-warnings")
+            .debug_selector(|| "now-feed-warnings".into())
+            .w_full()
+            .min_w_0()
+            .child(
+                Button::new("now-feed-warnings-toggle")
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .text_color(tokens.warning)
+                    .accessibility_label(banner.summary.clone())
+                    .toggled(open)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                            .child(banner.summary.clone()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.now_feed.warnings_open = !this.now_feed.warnings_open;
+                        cx.notify();
+                    })),
+            )
+            .when(open, |panel| {
+                panel.child(div().px_3().pb_1().min_w_0().text_size(px(11.)).child(
+                    gpui_base::SelectableText::new(
+                        "now-feed-warning-details",
+                        banner.tooltip.clone(),
+                    ),
+                ))
+            })
+            .into_any_element()
     }
 
     fn feed_empty_state(
