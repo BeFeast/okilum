@@ -12,6 +12,13 @@
       },
       "raised": [
         {
+          "to": 240700,
+          "from": 240550,
+          "pr": "#3619",
+          "date": "2026-12-05",
+          "reason": "Three direct pushes to main on 05.12 (5b6f8ce4f Now Feed snapshot warnings, 2b5c657e3 count-only Waiting snapshots, 6a86f3305 Logs optional module) added 122 lines to okilum-shell without the pre-merge gate; main measured 240672 and every PR's fast check went red on this budget. Moving that Now Feed / Settings code into okilum-shell-* crates is follow-up work for epic #3241."
+        },
+        {
           "to": 241400,
           "from": 241000,
           "pr": "#3337",
@@ -45,13 +52,6 @@
           "pr": "#3476",
           "date": "2026-12-04",
           "reason": "data-write draft retype (#3474) tied to reader_untitled internals; draft storage core split tracked by epic #3241. The type table, recent types and type picker moved to okilum-shell-kit (-433 lines); the PR adds +1,587 lines to okilum-shell (retype, storage.rs, reader_untitled.rs and their tests need Reader), unchanged across the merge of main 542cdda2d (238,945 lines): the merge measures 240,532, with 48 lines headroom."
-        },
-        {
-          "to": 240700,
-          "from": 240550,
-          "pr": "#3614",
-          "date": "2026-12-05",
-          "reason": "Main at 6a86f3305 already measures 240672 lines. The dedicated media viewer lives in okilum-shell-viewers; the reader entry point and header action require 28 lines of shell glue. The cap matches the measured total with no extra headroom."
         }
       ]
     }
