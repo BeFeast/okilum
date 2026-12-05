@@ -11,6 +11,8 @@ use std::io::Write as _;
 #[cfg(target_os = "linux")]
 mod gnome;
 #[cfg(target_os = "linux")]
+mod hyprland;
+#[cfg(target_os = "linux")]
 mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -18,6 +20,10 @@ mod linux;
 mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+pub(crate) use hyprland::{
+    owned_for_uninstall as hyprland_binding_files, remove_for_uninstall as remove_hyprland_binding,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use wayland::activate_wayland;
 
@@ -292,6 +298,32 @@ fn persist(path: &Path, value: &Preference) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+use okilum_shell_platform::draft_shortcut_store::{reconcile, store, Applied, Record};
+
+#[cfg(target_os = "linux")]
+impl Record for Preference {
+    type Key = okilum_shell_platform::draft_shortcut_hyprland::Shortcut;
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+    fn key(&self) -> Option<Self::Key> {
+        Shortcut::parse(&self.combination).ok().map(hyprland::key)
+    }
+    fn set_key(&mut self, key: Self::Key) {
+        self.combination = key.label();
+    }
+    fn backend(&self) -> Option<Kind> {
+        self.backend
+    }
+    fn set_backend(&mut self, backend: Option<Kind>) {
+        self.backend = backend;
+    }
+    fn persist(&self, path: &Path) -> anyhow::Result<()> {
+        persist(path, self)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn apply(next: Preference, user_change: bool, cx: &mut App) {
     let state = cx.global_mut::<State>();
@@ -340,7 +372,7 @@ fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
             let state = cx.global_mut::<State>();
             state.busy = false;
             match result {
-                Ok(portal) => {
+                Ok(Applied { portal, notice }) => {
                     let executor = cx.background_executor().clone();
                     let listener = portal.clone().map(|portal| {
                         executor.spawn(async move {
@@ -351,6 +383,7 @@ fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
                     });
                     let state = cx.global_mut::<State>();
                     state.preference = next;
+                    state.error = notice;
                     state.portal_description = portal
                         .as_ref()
                         .map_or_else(String::new, |portal| portal.description.clone());
@@ -371,14 +404,25 @@ async fn apply_linux(
     path: &Path,
     portal: Option<&linux::Portal>,
     user_change: bool,
-) -> anyhow::Result<Option<std::sync::Arc<linux::Portal>>> {
+) -> anyhow::Result<Applied<std::sync::Arc<linux::Portal>>> {
     let key = Shortcut::parse(&next.combination)?;
     let backend = if next.enabled {
         if !user_change {
             // The desktop retains the binding. Update only its launch target.
+            let done = |()| Applied {
+                portal: None,
+                notice: None,
+            };
             match previous.backend {
-                Some(Kind::Gnome) => return gnome::refresh().map(|()| None),
-                Some(Kind::Kde) => return kde::refresh().map(|()| None),
+                Some(Kind::Gnome) => return gnome::refresh().map(done),
+                Some(Kind::Kde) => return kde::refresh().map(done),
+                Some(Kind::Hyprland) => {
+                    reconcile(next, hyprland::installed(), path)?;
+                    return Ok(Applied {
+                        portal: None,
+                        notice: hyprland::refresh(path).err().map(|error| error.to_string()),
+                    });
+                }
                 _ => {}
             }
         }
@@ -391,26 +435,14 @@ async fn apply_linux(
     next.backend = backend
         .as_ref()
         .map_or(previous.backend, |backend| Some(backend.kind()));
-    if user_change {
-        persist(path, next)?;
-    }
-    let result = match backend {
-        Some(backend) => backend.bind(key).await,
-        None => linux::disable(previous.backend, portal)
-            .await
-            .map(|()| None),
+    let recorded = previous.backend;
+    let change = async move {
+        match backend {
+            Some(backend) => backend.bind(key, path).await,
+            None => linux::disable(recorded, portal, path).await.map(|()| None),
+        }
     };
-    if result.is_err() && user_change {
-        persist(path, previous)?;
-    }
-    if result.is_ok() && !next.enabled && next.backend.take().is_some() {
-        // The disabled intent is already durable. A later launch can repeat
-        // the removal if clearing the recorded backend failed.
-        persist(path, next).unwrap_or_else(|error| {
-            diagnostic_error!("Could not clear the shortcut backend: {error:#}");
-        });
-    }
-    result
+    store(next, previous, path, user_change, change).await
 }
 
 pub(crate) struct Panel {
@@ -473,7 +505,9 @@ impl Render for Panel {
             Some(Kind::Portal) => {
                 "The desktop portal handles this shortcut while Okilum is running."
             }
-            Some(Kind::Gnome | Kind::Kde) => "This desktop shortcut can also start Okilum.",
+            Some(Kind::Gnome | Kind::Kde | Kind::Hyprland) => {
+                "This desktop shortcut can also start Okilum."
+            }
             None => "Opens a Markdown draft. Startup support depends on your desktop.",
         };
         #[cfg(target_os = "linux")]

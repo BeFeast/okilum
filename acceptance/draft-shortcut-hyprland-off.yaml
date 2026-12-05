@@ -1,0 +1,43 @@
+# Hyprland (#3473): the New draft shortcut was turned off, but Okilum quit
+# before removing its binding (the disable intent keeps the backend). The
+# previously verified binding has no reload-pending record. The next launch
+# has no Hyprland IPC: it removes Okilum's files, preserves the user's broken
+# Lua, and records that the compositor could still have the old binding.
+appearance: light
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [0, 0, 1366, 768]
+wait_for_vault: 15
+env:
+  XDG_CURRENT_DESKTOP: Hyprland
+state_files:
+  - path: draft-shortcut.json
+    text: '{"enabled":false,"combination":"Ctrl+Alt+N","backend":"Hyprland"}'
+config_files:
+  - path: hypr/okilum-new-draft.lua
+    source: |
+      -- X-Okilum-Managed-Draft-Shortcut sha256={rest_sha256}
+      -- Okilum writes and removes this file. Change the shortcut in Okilum Settings.
+      hl.bind("CTRL + ALT + N", hl.dsp.exec_cmd("/old location/okilum --new-draft"), { description = "Okilum: New draft" })
+  - path: hypr/hyprland.lua
+    source: |
+      -- user config
+      -- >>> Okilum: New draft shortcut (managed by Okilum; turn it off in Okilum Settings) >>>
+      pcall(dofile, "{config}/hypr/okilum-new-draft.lua")
+      -- <<< Okilum: New draft shortcut <<<
+      local broken =
+steps:
+  - id: startup-removes-hyprland-binding
+    wait: 2
+    text: Golden pears are ready for harvest
+    config_files:
+      'hypr/okilum-new-draft.lua': 0
+    state_files:
+      draft-shortcut-hyprland-reload-pending: 1
+    config_text:
+      hypr/hyprland.lua: |
+        -- user config
+        local broken =

@@ -38,6 +38,7 @@ pub(super) enum Backend {
     Portal(GlobalShortcuts),
     Gnome,
     Kde,
+    Hyprland,
 }
 
 impl Backend {
@@ -45,7 +46,13 @@ impl Backend {
         match saved {
             Some(Kind::Gnome) => return Ok(Self::Gnome),
             Some(Kind::Kde) => return Ok(Self::Kde),
+            Some(Kind::Hyprland) => return Ok(Self::Hyprland),
             _ => (),
+        }
+        // Hyprland's portal reports success but fires only while Okilum runs,
+        // and only after the user binds it by hand in the Hyprland config.
+        if hyprland::detected() {
+            return Ok(Self::Hyprland);
         }
         match GlobalShortcuts::new().await {
             Ok(portal) => match portal
@@ -90,19 +97,30 @@ impl Backend {
             Self::Portal(_) => Kind::Portal,
             Self::Gnome => Kind::Gnome,
             Self::Kde => Kind::Kde,
+            Self::Hyprland => Kind::Hyprland,
         }
     }
 
-    pub(super) async fn bind(self, key: Shortcut) -> anyhow::Result<Option<Arc<Portal>>> {
+    /// `state` is `draft-shortcut.json`; Hyprland keeps a record beside it.
+    pub(super) async fn bind(
+        self,
+        key: Shortcut,
+        state: &Path,
+    ) -> anyhow::Result<Option<Arc<Portal>>> {
         match self {
             Self::Portal(portal) => Portal::bind(portal, key).await.map(Arc::new).map(Some),
             Self::Gnome => gnome::set(Some(key)).map(|()| None),
             Self::Kde => kde::set(Some(key)).await.map(|()| None),
+            Self::Hyprland => hyprland::set(Some(key), state).map(|()| None),
         }
     }
 }
 
-pub(super) async fn disable(kind: Option<Kind>, portal: Option<&Portal>) -> anyhow::Result<()> {
+pub(super) async fn disable(
+    kind: Option<Kind>,
+    portal: Option<&Portal>,
+    state: &Path,
+) -> anyhow::Result<()> {
     match kind {
         Some(Kind::Portal) => {
             if let Some(portal) = portal {
@@ -112,6 +130,7 @@ pub(super) async fn disable(kind: Option<Kind>, portal: Option<&Portal>) -> anyh
         }
         Some(Kind::Gnome) => gnome::set(None),
         Some(Kind::Kde) => kde::set(None).await,
+        Some(Kind::Hyprland) => hyprland::set(None, state),
         None => Ok(()),
     }
 }

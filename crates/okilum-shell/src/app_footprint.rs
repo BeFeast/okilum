@@ -1486,7 +1486,8 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    if targets.is_empty() {
+    let hyprland = crate::draft_shortcut::hyprland_binding_files().map_err(|e| format!("{e:#}"));
+    if !okilum_shell_platform::draft_shortcut_uninstall::has_work(&targets, &hyprland) {
         diagnostic_println!("No Okilum data was found for this user. Nothing to remove.");
         return 0;
     }
@@ -1501,6 +1502,9 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     }
     if let Some(shortcut) = &shortcut {
         diagnostic_println!("  {}", crate::draft_shortcut::describe_binding(shortcut));
+    }
+    for item in okilum_shell_platform::draft_shortcut_uninstall::hyprland_items(&hyprland) {
+        diagnostic_println!("  {item}");
     }
     diagnostic_println!(
         "Your notes stay where they are. Unsaved drafts are saved to Documents first."
@@ -1553,6 +1557,7 @@ pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
         match okilum_shell_platform::draft_shortcut_uninstall::purge_after_shortcut(
             shortcut.as_ref(),
             crate::draft_shortcut::remove_binding,
+            crate::draft_shortcut::remove_hyprland_binding,
             || purge(&roots(), state.as_deref(), &temp, &documents),
         ) {
             Ok(done) => done,
@@ -4325,6 +4330,12 @@ mod tests {
         // writes it. Linux also looks up the installed AppImage launcher.
         ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
         ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
+        // Hyprland's config folder: uninstall removes Okilum's binding file
+        // and include block there (docs/uninstall.md, New draft shortcut).
+        (
+            "crates/okilum-shell-platform/src/draft_shortcut_hyprland.rs",
+            2,
+        ),
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/lib.rs", 1),
