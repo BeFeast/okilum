@@ -19,14 +19,30 @@ use uuid::Uuid;
 pub struct Changed(pub PathBuf);
 impl Global for Changed {}
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
     id: Uuid,
     at: u64,
     identity: Identity,
 }
 
-type Removals = BTreeMap<String, Removal>;
+/// Every saved removal per note path, one per removed revision. Undo drops
+/// only its own entry, so an earlier revision's removal keeps applying.
+type Removals = BTreeMap<String, Vec<Removal>>;
+
+/// Largest note whose bytes are hashed as removal evidence. A larger note
+/// stays in Inbox and cannot be removed, which bounds the work per scan.
+const HASHED_BYTES: u64 = 16 << 20;
+
+/// A note revision: file identity, size, mtime and a SHA-256 of the bytes.
+/// The hash catches an in-place edit that keeps the length and mtime.
+/// Reads the file, so callers run it off the UI thread.
+fn revision(path: &Path) -> Option<Identity> {
+    Identity::metadata(path, true)?
+        .size
+        .filter(|size| *size <= HASHED_BYTES)?;
+    Identity::read(path, true, None).filter(|revision| revision.hash.is_some())
+}
 
 pub fn inventory(
     vault: &okilum_core::Vault,
@@ -41,17 +57,24 @@ pub fn inventory(
         .and_then(|path| load(&store_path(path)).ok())
         .unwrap_or_default();
     items.retain_mut(|item| {
-        item.identity = Identity::metadata(&vault.root.join(&item.path), true);
-        removals
-            .get(&item.path)
-            .is_none_or(|removal| item.identity.as_ref() != Some(&removal.identity))
+        item.identity = revision(&vault.root.join(&item.path));
+        !removals.get(&item.path).is_some_and(|saved| {
+            saved
+                .iter()
+                .any(|removal| item.identity.as_ref() == Some(&removal.identity))
+        })
     });
     items
 }
 
 pub fn remove(sidebar: &Path, root: &Path, item: &InboxItem) -> Result<Removal> {
+    let path = root.join(&item.path);
+    ensure!(
+        !fs::metadata(&path).is_ok_and(|meta| meta.len() > HASHED_BYTES),
+        "This note is too large to remove from Inbox."
+    );
     let changed = "The note changed. Open it from Inbox again.";
-    let observed = Identity::metadata(&root.join(&item.path), true).context(changed)?;
+    let observed = revision(&path).context(changed)?;
     ensure!(item.identity.as_ref() == Some(&observed), "{changed}");
     let removal = Removal {
         id: Uuid::new_v4(),
@@ -59,24 +82,23 @@ pub fn remove(sidebar: &Path, root: &Path, item: &InboxItem) -> Result<Removal> 
         identity: observed,
     };
     edit(sidebar, |removals| {
-        if let Some(existing) = removals
-            .get(&item.path)
-            .filter(|old| old.identity == removal.identity)
-        {
+        let saved = removals.entry(item.path.clone()).or_default();
+        if let Some(existing) = saved.iter().find(|old| old.identity == removal.identity) {
             return existing.clone();
         }
-        removals.insert(item.path.clone(), removal.clone());
+        saved.push(removal.clone());
         removal
     })
 }
 
+/// Drops only this removal; a newer one for the same revision has another id.
 pub fn undo(sidebar: &Path, note: &str, removal: &Removal) -> Result<()> {
     edit(sidebar, |removals| {
-        if removals
-            .get(note)
-            .is_some_and(|saved| saved.id == removal.id)
-        {
-            removals.remove(note);
+        if let Some(saved) = removals.get_mut(note) {
+            saved.retain(|saved| saved.id != removal.id);
+            if saved.is_empty() {
+                removals.remove(note);
+            }
         }
     })
 }
@@ -99,7 +121,10 @@ fn edit<T>(sidebar: &Path, update: impl FnOnce(&mut Removals) -> T) -> Result<T>
     let path = store_path(sidebar);
     let mut removals = load(&path)?;
     let now = now();
-    removals.retain(|_, removal| now.saturating_sub(removal.at) <= INBOX_WINDOW_SECS);
+    removals.retain(|_, saved| {
+        saved.retain(|removal| now.saturating_sub(removal.at) <= INBOX_WINDOW_SECS);
+        !saved.is_empty()
+    });
     let result = update(&mut removals);
     let parent = path.parent().expect("sidebar state has a parent");
     fs::create_dir_all(parent)?;
@@ -137,4 +162,132 @@ pub fn removed_notice(
                     on_undo(event, window, cx);
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        sidebar: PathBuf,
+        vault: okilum_core::Vault,
+    }
+
+    impl Fixture {
+        fn new(body: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("vault");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("Capture.md"), body).unwrap();
+            let vault = okilum_core::Vault::scan(&root).unwrap();
+            let sidebar = dir.path().join("state").join("sidebar.json");
+            Self {
+                _dir: dir,
+                root,
+                sidebar,
+                vault,
+            }
+        }
+
+        fn note(&self) -> PathBuf {
+            self.root.join("Capture.md")
+        }
+
+        fn pending(&self) -> Option<InboxItem> {
+            inventory(&self.vault, &mut BTreeMap::new(), true, Some(&self.sidebar))
+                .into_iter()
+                .find(|item| item.path == "Capture.md")
+        }
+
+        /// Overwrites the bytes in place, keeping the inode, length and mtime.
+        fn rewrite_in_place(&self, body: &str) {
+            let path = self.note();
+            let before = fs::metadata(&path).unwrap();
+            assert_eq!(before.len(), body.len() as u64);
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+            drop(file);
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        }
+    }
+
+    #[test]
+    fn equal_length_edit_that_keeps_mtime_returns_the_note() {
+        let fixture = Fixture::new("# Capture A\n");
+        let metadata_a = Identity::metadata(&fixture.note(), true);
+        let item = fixture.pending().expect("new note is pending");
+        remove(&fixture.sidebar, &fixture.root, &item).unwrap();
+        assert!(fixture.pending().is_none(), "removed revision stays hidden");
+
+        fixture.rewrite_in_place("# Capture B\n");
+        // Control: metadata alone cannot tell the two revisions apart.
+        assert_eq!(Identity::metadata(&fixture.note(), true), metadata_a);
+        assert!(
+            fixture.pending().is_some(),
+            "an edited note returns to Inbox"
+        );
+    }
+
+    #[test]
+    fn stale_action_cannot_remove_an_equal_length_edit() {
+        let fixture = Fixture::new("# Capture A\n");
+        let stale = fixture.pending().expect("new note is pending");
+        let metadata_a = Identity::metadata(&fixture.note(), true);
+        fixture.rewrite_in_place("# Capture B\n");
+        assert_eq!(Identity::metadata(&fixture.note(), true), metadata_a);
+
+        let error = remove(&fixture.sidebar, &fixture.root, &stale).unwrap_err();
+        assert!(error.to_string().contains("The note changed"), "{error}");
+        assert!(load(&store_path(&fixture.sidebar)).unwrap().is_empty());
+        assert!(fixture.pending().is_some());
+    }
+
+    #[test]
+    fn undo_of_a_later_revision_keeps_the_earlier_removal() {
+        let fixture = Fixture::new("# Capture A\n");
+        let mtime_a = fs::metadata(fixture.note()).unwrap().modified().unwrap();
+        let first = remove(&fixture.sidebar, &fixture.root, &fixture.pending().unwrap()).unwrap();
+
+        // An ordinary edit: B differs from A in length, not only in bytes.
+        fs::write(fixture.note(), "# Capture B, longer\n").unwrap();
+        let revision_b = fixture.pending().expect("revision B is pending");
+        let second = remove(&fixture.sidebar, &fixture.root, &revision_b).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(fixture.pending().is_none());
+
+        undo(&fixture.sidebar, "Capture.md", &second).unwrap();
+        assert_eq!(fixture.pending(), Some(revision_b), "B is back after Undo");
+        let saved = load(&store_path(&fixture.sidebar)).unwrap();
+        assert_eq!(saved.get("Capture.md"), Some(&vec![first.clone()]));
+
+        // Revision A returns with its old bytes and mtime: still removed.
+        fs::write(fixture.note(), "# Capture A\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(fixture.note())
+            .unwrap()
+            .set_modified(mtime_a)
+            .unwrap();
+        assert!(fixture.pending().is_none(), "A's removal still applies");
+    }
+
+    #[test]
+    fn stale_undo_does_not_drop_a_newer_removal() {
+        let fixture = Fixture::new("# Capture A\n");
+        let first = remove(&fixture.sidebar, &fixture.root, &fixture.pending().unwrap()).unwrap();
+        undo(&fixture.sidebar, "Capture.md", &first).unwrap();
+        let again = fixture.pending().expect("Undo restores the row");
+        let newer = remove(&fixture.sidebar, &fixture.root, &again).unwrap();
+        assert_ne!(first.id, newer.id);
+
+        undo(&fixture.sidebar, "Capture.md", &first).unwrap();
+        assert!(fixture.pending().is_none(), "the newer removal stays");
+        let saved = load(&store_path(&fixture.sidebar)).unwrap();
+        assert_eq!(saved.get("Capture.md"), Some(&vec![newer]));
+    }
 }
