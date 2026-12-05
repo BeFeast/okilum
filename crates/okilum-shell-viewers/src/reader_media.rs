@@ -11,6 +11,9 @@ pub fn bind_keys(_cx: &mut App) {
     playback::bind_keys(_cx);
 }
 
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+pub use playback::check_macos_paused_video_start;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoContainer {
     Mp4,
