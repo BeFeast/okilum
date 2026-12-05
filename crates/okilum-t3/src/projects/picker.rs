@@ -207,9 +207,9 @@ pub struct T3Entry {
     pub workspace_root: Option<String>,
     pub workspace_vault_folder: Option<PathBuf>,
     /// The workspace root's real path, resolved off the UI thread like
-    /// `workspace_vault_folder` (for a linked project, its resolved local
-    /// copy). Portfolio name matching uses its folder name; `None` when it
-    /// does not resolve.
+    /// `workspace_vault_folder`; `None` when a local root does not resolve.
+    /// A linked project's root is kept as its machine reports it. Portfolio
+    /// name matching uses its folder name.
     pub workspace_real_root: Option<PathBuf>,
     pub cadence: Option<Cadence>,
     pub archived: bool,

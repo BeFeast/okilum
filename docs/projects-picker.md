@@ -72,7 +72,7 @@ input order and the activity dates reversed.
 |---|---|---|
 | T3 | The project ID (or its executor project) is listed in `t3` | — |
 | T2 | The workspace's real path, as the catalog resolves it (the canonical workspace root, or a linked project's resolved local vault folder), is inside the goal's real folder | The deeper folder wins |
-| T1 | The repository name, repository or the folder name of the workspace's real path (resolved as for T2) equals the key. A workspace root that does not resolve has no folder name to match | — |
+| T1 | The repository name, repository or the folder name of the workspace's real path (resolved as for T2) equals the key. A local workspace root that does not resolve has no folder name to match; a linked project's root is taken as its machine reports it | — |
 | tie-break | In any tier, a project that also matches the key by name ranks above one that does not | |
 
 A vault folder the project only tracks does not count as a T2 match.

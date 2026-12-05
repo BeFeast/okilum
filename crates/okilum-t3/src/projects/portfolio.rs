@@ -505,6 +505,7 @@ projects:
                 linked.linked_vault_issue = Some(issue);
                 if id == "by-name" {
                     linked.workspace_root = Some("/remote/vaults/grove".into());
+                    linked.workspace_real_root = Some("/remote/vaults/grove".into());
                 }
                 linked
             })

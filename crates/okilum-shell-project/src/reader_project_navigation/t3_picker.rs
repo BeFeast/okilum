@@ -991,10 +991,11 @@ fn path_work(
     let workspace_vault_folder = resolved
         .filter(|resolved| resolved.from_workspace_root)
         .map(|resolved| resolved.folder);
-    // Portfolio name matching uses the folder where the workspace really
-    // lives; a linked project's remote path is known only through its copy.
+    // Portfolio name matching uses the folder where a local workspace really
+    // lives. A linked project's root is on another machine: it is used as
+    // that machine reports it.
     let workspace_real_root = match peer {
-        Some(_) => workspace_vault_folder.clone(),
+        Some(_) => Some(PathBuf::from(&workspace_root)),
         None => Path::new(&workspace_root).canonicalize().ok(),
     };
     let local_workspace = workspace_vault_folder
