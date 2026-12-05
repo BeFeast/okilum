@@ -1,0 +1,52 @@
+# An empty rollup still has an issue today. Removing or corrupting it clears the card.
+vault: tests/fixtures/verify-ai-news
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 710]
+generate:
+  - path: '@views/out/ai-news.json'
+    kind: text
+    text: |
+      {"version":1,"generated_at":"2026-12-05T13:00:00Z","issue":{"date":"2026-12-05","path":"news/Daily.md","title":"Daily briefing","final":true,"counts":{"items":0}},"highlights":[],"weekly":null,"previous":[]}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: empty-day
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text: '2026-12-05'
+    text_absent: Quartz models arrive
+  - id: unsupported-version
+    vault_replace:
+      path: '@views/out/ai-news.json'
+      before: '"version":1'
+      after: '"version":2'
+    wait: 1
+    text: '2 ai-news.json'
+    text_absent: '2026-12-05'
+  - id: unreadable
+    vault_replace:
+      path: '@views/out/ai-news.json'
+      before: '"version":2'
+      after: broken
+    wait: 1
+    text: key must be a string
+    text_absent: '2 ai-news.json'
+  - id: missing-file
+    vault_remove: '@views/out/ai-news.json'
+    wait: 1
+    text: ai-news.json
+    text_absent: key must be a string

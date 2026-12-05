@@ -1,0 +1,42 @@
+# Open the vault-root dashboard, verify the news card, then open its issue note.
+vault: tests/fixtures/verify-ai-news
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 790, 710]
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+  - id: news-card
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 3
+    text: Quartz models arrive
+    text_order: ['2026-12-05', '12', Quartz models arrive, Birch benchmarks improve, '2026-W49', '2026-12-04']
+    text_absent: Hidden Cypress
+  - id: refreshed-card
+    vault_replace:
+      path: '@views/out/ai-news.json'
+      before: Quartz models arrive
+      after: Juniper models arrive
+      atomic: true
+    wait: 1
+    text: Juniper models arrive
+    text_absent: Quartz models arrive
+  - id: issue-note
+    click_word: Juniper
+    click_region: [20, 100, 760, 400]
+    wait: 2
+    region: [0, 38, 1366, 710]
+    text_order: [Project highlights, Full coverage]

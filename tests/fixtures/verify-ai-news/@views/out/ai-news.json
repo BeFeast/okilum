@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-05T13:00:00Z",
+  "issue": {
+    "date": "2026-12-05",
+    "path": "news/Daily.md",
+    "title": "Daily briefing",
+    "final": false,
+    "counts": {"items": 12, "youtube": 5, "telegram_feed": 4, "manual": 2, "research": 1}
+  },
+  "highlights": [
+    {"id":"one","title":"Quartz models arrive","why_projects":"Shorter render queue","projects":[],"why_agents":"New model choices","sources":[]},
+    {"id":"two","title":"Cedar compute expands","why_projects":"More capacity","projects":[],"why_agents":"","sources":[]},
+    {"id":"three","title":"Willow tools ship","why_projects":"Better exports","projects":[],"why_agents":"","sources":[]},
+    {"id":"four","title":"Maple context grows","why_projects":"Longer reports","projects":[],"why_agents":"","sources":[]},
+    {"id":"five","title":"Birch benchmarks improve","why_projects":"Quicker previews","projects":[],"why_agents":"","sources":[]},
+    {"id":"six","title":"Hidden Cypress headline","why_projects":"","projects":[],"why_agents":"","sources":[]}
+  ],
+  "weekly":{"period":"2026-W49","path":"news/Weekly.md"},
+  "previous":[{"date":"2026-12-04","path":"news/Previous.md"}]
+}

@@ -409,10 +409,12 @@ impl VaultWatcher {
                     relevant = true;
                     continue;
                 }
-                if relative == Path::new(crate::control_plane::ROLLUP_PATH) {
+                if relative == Path::new(crate::control_plane::ROLLUP_PATH)
+                    || relative == Path::new(crate::ai_news::PATH)
+                {
                     self.pending
                         .directories
-                        .insert(crate::control_plane::ROLLUP_PATH.into());
+                        .insert(crate::vault::note_path(relative));
                     relevant = true;
                     continue;
                 }
