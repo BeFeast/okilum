@@ -21,11 +21,11 @@ steps:
     wait: 0.75
   - id: overlay-auto-hide
     wait: 2.25
-    region: [340, 693, 90, 33]
+    region: [350, 685, 86, 22]
     text_absent: "0:10"
   - id: overlay-reveal-on-pointer
     hover: [390, 300]
-    region: [340, 693, 90, 33]
+    region: [350, 685, 86, 22]
     text: "0:10"
   - id: keyboard-pause
     keys: [space]

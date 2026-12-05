@@ -11,13 +11,20 @@ region: [260, 45, 1106, 690]
 ready_text: Stereo
 wait_for_vault: 20
 steps:
+  - id: clear-channel-gutter
+    wait: 1
+    pixels:
+      region: [323, 150, 14, 40]
+      expression: 'r>0.45 && g>0.45 && b>0.45 ? 1 : 0'
+      min: 3
+      max: 110
   - id: stereo-source-details
     wait: 1
     text: 44.1 kHz
   - id: stereo-source-depth
     text: 16-bit
   - id: waveform-seek
-    click: [820, 250]
+    click: [830, 250]
     region: [370, 334, 120, 40]
     text: "0:33"
     pixels:
@@ -26,6 +33,6 @@ steps:
       min: 2000
       max: 6300
   - id: waveform-drag
-    drag: [820, 245, 500, 245]
+    drag: [830, 245, 518, 245]
     region: [370, 334, 120, 40]
     text: "0:12"

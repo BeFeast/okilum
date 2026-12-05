@@ -8,9 +8,12 @@
 use super::*;
 use async_channel::{Sender, TrySendError};
 use gpui_component::{
+    button::ButtonCustomVariant,
     menu::{DropdownMenu as _, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState},
+    Icon,
 };
+use okilum_shell_kit::lucide;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -33,6 +36,16 @@ mod backend;
 actions!(reader_media, [ExitVideoFullscreen]);
 
 const FULLSCREEN_CONTEXT: &str = "VideoFullscreen";
+
+fn overlay_button(id: &'static str, cx: &App) -> Button {
+    let white = gpui::white();
+    Button::new(id).custom(
+        ButtonCustomVariant::new(cx)
+            .foreground(white)
+            .hover(white.opacity(0.14))
+            .active(white.opacity(0.22)),
+    )
+}
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
@@ -869,32 +882,41 @@ impl VideoPlayer {
     fn video_toggle(&self, central: bool, cx: &mut Context<Self>) -> Button {
         let playing = matches!(self.state, PlaybackState::Starting | PlaybackState::Playing);
         let label = if playing { "Pause" } else { "Play" };
-        Button::new(if central {
-            "video-playback-toggle"
+        let button = if central {
+            Button::new("video-playback-toggle")
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(gpui::white())
+                        .hover(gpui::rgba(0x14191df0).into())
+                        .active(gpui::rgb(0x14191d).into()),
+                )
+                .when(self.poster.is_some(), |button| {
+                    button.bg(gpui::rgba(0x14191dc2))
+                })
+                .with_size(px(44.))
+                .rounded_full()
+                .size(px(68.))
+                .border_1()
+                .border_color(gpui::white().opacity(0.4))
+                .debug_selector(|| "video-playback-toggle".into())
         } else {
-            "video-transport-toggle"
-        })
-        .when(central, |button| {
-            button.primary().rounded_full().w(px(62.)).h(px(62.))
-        })
-        .when(!central, |button| button.ghost())
-        .disabled(self.poster.is_none())
-        .icon(if playing {
-            IconName::Pause
-        } else {
-            IconName::Play
-        })
-        .accessibility_label(label)
-        .tooltip(label)
-        .when(central, |button| {
-            button.debug_selector(|| "video-playback-toggle".into())
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if central {
-                this.controls.as_ref().unwrap().focus.focus(window, cx);
-            }
-            this.toggle_play_pause(window, cx);
-        }))
+            overlay_button("video-transport-toggle", cx)
+        };
+        button
+            .disabled(self.poster.is_none())
+            .icon(if playing {
+                IconName::Pause
+            } else {
+                IconName::Play
+            })
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if central {
+                    this.controls.as_ref().unwrap().focus.focus(window, cx);
+                }
+                this.toggle_play_pause(window, cx);
+            }))
     }
 
     fn render_transport(
@@ -917,10 +939,8 @@ impl VideoPlayer {
                 (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
             });
         let bounds = controls.rail_bounds.clone();
-        let palette = brand::palette(cx);
-        let accent = palette.accent;
-        let thumb_color = cx.theme().foreground;
-        let rail_color = palette.text_muted.opacity(0.45);
+        let white = gpui::white();
+        let rail_color = white.opacity(0.32);
         let thumb = controls
             .thumbnail
             .as_ref()
@@ -929,7 +949,7 @@ impl VideoPlayer {
             .id("video-scrubber")
             .track_focus(&controls.rail_focus.clone().tab_stop(enabled))
             .when(controls.rail_focus.is_focused(window), |rail| {
-                rail.border_1().border_color(accent)
+                rail.border_1().border_color(white)
             })
             .relative()
             .h(px(18.))
@@ -991,7 +1011,7 @@ impl VideoPlayer {
                     .w(relative(fraction))
                     .h(px(4.))
                     .rounded_full()
-                    .bg(accent),
+                    .bg(white),
             )
             .child(
                 div()
@@ -1001,7 +1021,7 @@ impl VideoPlayer {
                     .ml(px(-6.))
                     .size(px(12.))
                     .rounded_full()
-                    .bg(thumb_color),
+                    .bg(white),
             );
         if let (Some(hover), Some(duration), Some(bounds)) =
             (controls.hovering, duration, controls.rail_bounds.get())
@@ -1038,9 +1058,10 @@ impl VideoPlayer {
         }
         let menu_owner = cx.weak_entity();
         let change_owner = menu_owner.clone();
-        let speed = Button::new("video-speed")
-            .ghost()
+        let speed = overlay_button("video-speed", cx)
             .label(format!("{}×", controls.rate))
+            .dropdown_caret(true)
+            .accessibility_label(format!("Playback speed, {}×", controls.rate))
             .tooltip("Playback speed")
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
                 for rate in [0.5, 0.75, 1., 1.25, 1.5, 2.] {
@@ -1061,6 +1082,11 @@ impl VideoPlayer {
                 });
             });
         let mute_label = if controls.muted { "Unmute" } else { "Mute" };
+        let speaker = Icon::empty().path(lucide::asset_path(if controls.muted {
+            "volume-x"
+        } else {
+            "volume-2"
+        }));
         let audio_disabled = matches!(
             self.audio_state,
             Some(AudioState::NoAudioTrack | AudioState::OutputUnavailable)
@@ -1069,13 +1095,16 @@ impl VideoPlayer {
             .id("video-transport")
             .track_focus(&controls.transport_focus)
             .absolute()
-            .bottom_0()
-            .left_0()
-            .right_0()
+            .bottom(px(14.))
+            .left(px(14.))
+            .right(px(14.))
             .p_3()
             .gap_1()
-            .bg(cx.theme().background.opacity(0.94))
-            .text_color(cx.theme().foreground)
+            .rounded(px(9.))
+            .border_1()
+            .border_color(white.opacity(0.15))
+            .bg(gpui::rgba(0x13191be8))
+            .text_color(white)
             .child(rail)
             .child(
                 h_flex()
@@ -1089,9 +1118,10 @@ impl VideoPlayer {
                     )))
                     .child(div().flex_1())
                     .child(
-                        Button::new("video-mute")
-                            .ghost()
-                            .label(mute_label)
+                        overlay_button("video-mute", cx)
+                            .icon(speaker)
+                            .accessibility_label(mute_label)
+                            .tooltip(mute_label)
                             .disabled(audio_disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
@@ -1100,19 +1130,20 @@ impl VideoPlayer {
                             .id("video-volume-slider")
                             .track_focus(&controls.volume_focus.clone().tab_stop(!audio_disabled))
                             .when(controls.volume_focus.is_focused(window), |volume| {
-                                volume.border_1().border_color(accent)
+                                volume.border_1().border_color(white)
                             })
                             .w(px(76.))
                             .child(
                                 Slider::new(&controls.volume_slider)
                                     .horizontal()
+                                    .bg(white)
+                                    .text_color(white)
                                     .disabled(audio_disabled),
                             ),
                     )
                     .child(speed)
                     .child(
-                        Button::new("video-loop")
-                            .ghost()
+                        overlay_button("video-loop", cx)
                             .icon(IconName::RotateCw)
                             .accessibility_label("Loop")
                             .tooltip(if controls.looping {
@@ -1121,6 +1152,7 @@ impl VideoPlayer {
                                 "Turn loop on"
                             })
                             .selected(controls.looping)
+                            .when(controls.looping, |button| button.bg(white.opacity(0.2)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let controls = this.controls.as_mut().unwrap();
                                 controls.looping = !controls.looping;
@@ -1128,8 +1160,7 @@ impl VideoPlayer {
                             })),
                     )
                     .child(
-                        Button::new("video-fullscreen")
-                            .ghost()
+                        overlay_button("video-fullscreen", cx)
                             .icon(if controls.fullscreen {
                                 IconName::Minimize
                             } else {
