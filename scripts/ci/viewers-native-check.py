@@ -23,6 +23,7 @@ GROUPS = {
     "video": ("okilum-shell-viewers", "--lib", "reader_media::playback::backend::tests", [
         "letterbox_keeps_aspect_and_fills_bars_with_opaque_black",
         "avfoundation_opens_mp4_and_reports_audio_tracks",
+        "avfoundation_reads_a_poster_from_a_real_mp4",
         "avfoundation_backend_accepts_mp4_mov_and_m4v_only",
     ]),
     "reader": ("okilum-shell", None, "reader_viewer_tests", [

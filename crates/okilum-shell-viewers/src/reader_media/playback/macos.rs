@@ -628,6 +628,16 @@ mod tests {
         assert!(Player::open(&bogus).is_err());
     }
 
+    /// A real MP4 reaches `copyCGImageAtTime:`, whose return type objc2
+    /// verifies in debug builds; a mismatched `CGImageRef` encoding panics here.
+    #[test]
+    fn avfoundation_reads_a_poster_from_a_real_mp4() {
+        let root = fixture("Prism.mp4").parent().unwrap().to_path_buf();
+        let poster = poster(&root, "Prism.mp4").unwrap();
+        let (width, height) = poster.display_size.expect("Prism.mp4 has a size");
+        assert!(width > 0 && height > 0, "{width}x{height}");
+    }
+
     #[test]
     fn avfoundation_backend_accepts_mp4_mov_and_m4v_only() {
         for file in ["a.mp4", "b.MOV", "c.m4v"] {
