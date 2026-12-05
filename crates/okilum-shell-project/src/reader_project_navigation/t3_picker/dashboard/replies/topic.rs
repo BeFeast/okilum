@@ -395,7 +395,7 @@ impl TopicReplies {
                         "Delivery unconfirmed: T3 may already have this answer, and the item changed after it was sent. Okilum keeps it and does not send it again on its own.",
                     );
                     controls = controls.child(if resendable(&record, item, false) {
-                        "Resend answer sends the same command: T3 keeps one copy, and if it never received it, the answer is delivered for the revision shown. Otherwise answer in T3."
+                        "Sending it again uses the same command: T3 keeps one copy, and if it never received it, the answer is delivered for the revision shown. Otherwise answer in T3."
                     } else {
                         "Answer in T3."
                     });
