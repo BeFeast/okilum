@@ -1,5 +1,6 @@
 # Issue #3434:
-# 1. Toolbar order: Recent (all vaults) comes before the Vault button.
+# 1. Toolbar: Recent (all vaults) first; the vault menu is only in the
+#    sidebar header (#3588), not in the title bar.
 # 2. The open vault's menu opens the same gallery scoped to that vault.
 # 3. Recent shows files across vaults with scaled-down readable previews (OCR
 #    finds multiple words of a fixture note's body) and a persisted toggle to
@@ -48,11 +49,13 @@ sidebar_state:
 steps:
   - id: toolbar-order
     wait: 1
-    region: [0, 0, 520, 46]
-    text_order: [Recent, files, AlphaVault]
+    hover: [700, 400]
+    region: [0, 0, 1366, 44]
+    text_order: [Recent, files, Pinned]
+    text_absent: AlphaVault
   - id: open-vault-menu
     click_word: AlphaVault
-    click_region: [0, 0, 480, 42]
+    click_region: [0, 44, 400, 60]
     wait: 0.5
   - id: vault-menu-opens-scoped-gallery
     click_word: Opened

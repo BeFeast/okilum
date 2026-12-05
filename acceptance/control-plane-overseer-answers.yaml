@@ -1,0 +1,51 @@
+# Answers the overseer records as it writes them today (via t3 or
+# overseer-policy, operation_id null, no via at all) take a question off
+# «Ждёт тебя»; an unanswered question in another topic stays.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Workspace entry
+rig:
+  persistent_pointer: true
+region: [0, 38, 1040, 710]
+generate:
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/ceramics/@index.md, kind: text, text: "# Ceramics\n\nPrepare the kiln."}
+  - path: state/dev/ceramics/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"2026-12-04T08:00:00Z","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"decision","status":"open","blocking":true,"title":"Confirm delivery"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":1,"at":"2026-12-04T08:10:00Z","project":"ceramics","topic":{"id":"ceramics/glaze","title":"Glaze supplier"},"kind":"question","status":"open","blocking":false,"title":"Pick a supplier"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RC","rev":1,"at":"2026-12-04T08:20:00Z","project":"ceramics","topic":{"id":"ceramics/shelf","title":"Shelf repair"},"kind":"question","status":"open","blocking":false,"title":"Repair the shelf"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RD","rev":1,"at":"2026-12-04T08:30:00Z","project":"ceramics","topic":{"id":"ceramics/rent","title":"Studio rent"},"kind":"question","status":"open","blocking":false,"title":"Renew the lease"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":2,"at":"2026-12-04T09:00:00Z","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"decision","status":"answered","blocking":true,"title":"Confirm delivery","answer":{"text":"Monday","at":"2026-12-04T09:00:00Z","via":"t3","operation_id":null}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":2,"at":"2026-12-04T09:10:00Z","project":"ceramics","topic":{"id":"ceramics/glaze","title":"Glaze supplier"},"kind":"question","status":"resolved","blocking":false,"title":"Pick a supplier","answer":{"text":"Decided by policy","at":"2026-12-04T09:10:00Z","via":"overseer-policy","operation_id":null}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RC","rev":2,"at":"2026-12-04T09:20:00Z","project":"ceramics","topic":{"id":"ceramics/shelf","title":"Shelf repair"},"kind":"question","status":"resolved","blocking":false,"title":"Repair the shelf","answer":{"by":"oleg","choice":"a","at":"2026-12-04T09:20:00Z"}}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-04T12:00:00Z","open":1,"blocking":0,"projects":{"ceramics":{"open":1,"blocking":0,"last_at":"2026-12-04T09:20:00Z","topics":{"ceramics/rent":{"title":"Studio rent","open":1,"blocking":0,"last_at":"2026-12-04T08:30:00Z"}}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+    - {id: ceramics, title: Ceramic Studio, workspaceRoot: '{vault}/state/dev/ceramics'}
+  threads: []
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Grove Desk
+  - id: grove
+    type: Grove Desk
+    keys_after_type: [Return]
+    wait: 4
+    text: Studio rent
+    text_absent: Kiln delivery
+  - id: policy-answer
+    text_absent: Glaze supplier
+  - id: answer-without-via
+    text_absent: Shelf repair

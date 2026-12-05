@@ -190,27 +190,52 @@ pub(super) fn question_row<H: Host>(
 
 fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx: &mut Context<H>) {
     let directory = &host.navigation().t3;
-    let Some(entry) = directory.active_entry() else {
-        return;
-    };
-    if !directory
-        .dashboard
-        .vault_blocks
-        .questions
-        .as_ref()
-        .is_some_and(|questions| questions.items.iter().any(|item| item == question))
+    if directory.active_entry().is_none()
+        || !directory
+            .dashboard
+            .vault_blocks
+            .questions
+            .as_ref()
+            .is_some_and(|questions| questions.items.iter().any(|item| item == question))
     {
         return;
     }
+    let notice = draft_in_manager(
+        host,
+        crate::project::dashboard_answer_draft(question),
+        &crate::project::ANSWER_DRAFT_NOTICES,
+        window,
+        cx,
+    );
+    host.navigation_mut().t3.dashboard.question_notice = Some(notice.into());
+    cx.notify();
+}
+
+/// Puts `draft` into the active project's Manager composer (the dashboard
+/// Manager pane, or the local native Manager) and shows that pane. Nothing is
+/// sent; an existing draft is never replaced. Returns the notice to show.
+pub(super) fn draft_in_manager<H: Host>(
+    host: &mut H,
+    draft: String,
+    notices: &'static crate::project::DashboardDraftNotices,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) -> &'static str {
+    let directory = &host.navigation().t3;
+    let Some(entry) = directory.active_entry() else {
+        return notices.unavailable;
+    };
     let project = entry.id.clone();
     let origin = directory.origin.clone();
     let local = entry.peer.is_none() && directory.uses_local_manager();
     let manager = directory.dashboard.manager.clone();
     let view = host.project_view().cloned();
-    let mut notice = "Open the project's Manager conversation to draft an answer.";
+    let mut notice = notices.unavailable;
     if let Some(chat) = manager {
         host.show_dashboard_manager(window, cx);
-        notice = chat.update(cx, |chat, cx| chat.draft_answer(question, window, cx));
+        notice = chat.update(cx, |chat, cx| {
+            chat.draft_message(draft, notices, window, cx)
+        });
     } else if let Some(view) = view.filter(|_| local) {
         host.show_dashboard_manager(window, cx);
         if view
@@ -221,12 +246,11 @@ fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx
             == origin
         {
             notice = view.update(cx, |view, cx| {
-                view.draft_dashboard_answer(&project, question, window, cx)
+                view.draft_dashboard_message(&project, draft, notices, window, cx)
             });
         }
     }
-    host.navigation_mut().t3.dashboard.question_notice = Some(notice.into());
-    cx.notify();
+    notice
 }
 
 #[cfg(test)]

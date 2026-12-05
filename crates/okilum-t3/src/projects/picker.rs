@@ -1,6 +1,9 @@
 //! Shared presentation model for the title-bar picker and command palette.
 //! Discovery, manifest parsing and live manager checks stay in `projects`.
-use super::catalog;
+use super::{
+    catalog,
+    portfolio::{self, Cadence},
+};
 use super::{Discovery, Kind, Manager, Project, Status};
 use okilum_core::vault_conventions::Folders;
 use std::sync::Arc;
@@ -120,6 +123,7 @@ pub struct ManagerObservation {
 pub enum GroupKey {
     Recent,
     Domain(String),
+    Priority(Cadence),
     Linked(String),
     /// `Order::Activity`: `true` for dated projects, `false` for undated.
     Activity(bool),
@@ -201,13 +205,24 @@ pub struct T3Entry {
     pub vault_name: Option<String>,
     pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
     pub workspace_root: Option<String>,
+    /// The portfolio cadence; `None` when the open vault has no portfolio.
+    pub cadence: Option<Cadence>,
+    /// A scratch workspace or one in an archived or read-only vault.
+    pub archived: bool,
     pub repository: Option<String>,
     pub project: Project,
+    /// The T3 project name when a portfolio title replaced `project.name`.
+    /// The sections keep main's order by sorting on it; the title only labels.
+    pub sort_name: Option<String>,
     pub activity: catalog::Activity,
     pub threads: Vec<T3Thread>,
 }
 
 impl T3Entry {
+    pub fn archived_in_picker(&self) -> bool {
+        self.archived && self.cadence.is_some()
+    }
+
     pub fn group_label(&self) -> &str {
         self.peer
             .as_ref()
@@ -336,7 +351,10 @@ impl PickerModel {
         mut linked: Vec<LinkedGroup>,
         error: Option<String>,
     ) {
-        entries.sort_by_cached_key(|entry| (entry.project.name.to_lowercase(), entry.id.clone()));
+        entries.sort_by_cached_key(|entry| {
+            let name = entry.sort_name.as_deref().unwrap_or(&entry.project.name);
+            (name.to_lowercase(), entry.id.clone())
+        });
         self.t3 = Some(entries);
         self.recent_t3 = recent;
         linked.sort_by_cached_key(|group| {
@@ -392,6 +410,9 @@ impl PickerModel {
             parts.push(repository.to_owned());
         }
         parts.push(entry.group_label().to_owned());
+        if entry.archived_in_picker() {
+            parts.push("archived".into());
+        }
         okilum_core::vault::fold_search(&parts.join(" "))
     }
 
@@ -400,7 +421,11 @@ impl PickerModel {
             return Vec::new();
         }
         if words.is_empty() {
-            return vec![None];
+            return if entry.archived_in_picker() {
+                Vec::new()
+            } else {
+                vec![None]
+            };
         }
         let project_haystack = self.t3_project_haystack(entry);
         if words.iter().all(|word| project_haystack.contains(word)) {
@@ -450,21 +475,16 @@ impl PickerModel {
         if self.order == Order::Activity {
             return self.activity_groups(entries, &words);
         }
-        for group in catalog::Group::ALL {
-            let label = group.label();
-            let key = GroupKey::Domain(label.into());
-            let collapsed = words.is_empty() && self.collapsed.contains(label);
-            let rows: Vec<Row> = entries
-                .iter()
-                .filter(|entry| entry.peer.is_none() && entry.group == group)
-                .flat_map(|entry| {
-                    self.t3_matches(entry, &words)
-                        .into_iter()
-                        .map(|matched_thread| self.t3_row(entry, key.clone(), matched_thread))
-                })
-                .collect();
+        let portfolio = entries.iter().any(|entry| entry.cadence.is_some());
+        let in_rest = |entry: &T3Entry| {
+            entry.group == catalog::Group::Pinned
+                || (entry.cadence.and_then(Cadence::priority).is_none()
+                    && (entry.cadence != Some(Cadence::Parked) || !words.is_empty()))
+        };
+        let mut add_domain = |key: GroupKey, label: &str, rows: Vec<Row>| {
             let count = rows.len();
             if count > 0 {
+                let collapsed = words.is_empty() && self.collapsed.contains(label);
                 groups.push(Group {
                     key,
                     label: label.into(),
@@ -475,21 +495,58 @@ impl PickerModel {
                     unavailable: None,
                 });
             }
+        };
+        for group in catalog::Group::ALL {
+            let label = group.label();
+            add_domain(
+                GroupKey::Domain(label.into()),
+                label,
+                self.t3_section_rows(
+                    entries.iter().filter(|entry| {
+                        entry.peer.is_none() && entry.group == group && in_rest(entry)
+                    }),
+                    &words,
+                    &GroupKey::Domain(label.into()),
+                    // Ordinary sections keep main's order with or without a
+                    // portfolio; only priority groups sort by activity.
+                    false,
+                ),
+            );
+            if group == catalog::Group::Pinned {
+                for cadence in [Cadence::Hot, Cadence::Daily] {
+                    let label = cadence.priority().expect("priority cadence");
+                    let key = GroupKey::Priority(cadence);
+                    add_domain(
+                        key.clone(),
+                        label,
+                        self.t3_section_rows(
+                            entries.iter().filter(|entry| {
+                                entry.group != catalog::Group::Pinned
+                                    && entry.cadence == Some(cadence)
+                            }),
+                            &words,
+                            &key,
+                            true,
+                        ),
+                    );
+                }
+            }
         }
         for linked in &self.linked {
             let identity = &linked.identity;
             let key = GroupKey::Linked(identity.environment_id.clone());
-            let rows: Vec<_> = entries
+            let peer_entries = entries
                 .iter()
-                .filter(|entry| entry.peer.as_ref() == Some(identity))
-                .flat_map(|entry| {
-                    self.t3_matches(entry, &words)
-                        .into_iter()
-                        .map(|matched_thread| self.t3_row(entry, key.clone(), matched_thread))
-                })
-                .collect();
+                .filter(|entry| entry.peer.as_ref() == Some(identity));
             let unfiltered = words.is_empty() && self.filter == KindFilter::All;
-            if !rows.is_empty() || self.link_failure_matches(linked, &words) || unfiltered {
+            let show_empty = unfiltered && (!portfolio || peer_entries.clone().next().is_none());
+            let rows = self.t3_section_rows(
+                peer_entries.filter(|entry| in_rest(entry)),
+                &words,
+                &key,
+                false,
+            );
+            if !rows.is_empty() || self.link_failure_matches(linked, &words) || show_empty {
                 groups.push(Group {
                     key,
                     label: identity.label.clone(),
@@ -504,36 +561,51 @@ impl PickerModel {
         groups
     }
 
+    fn t3_section_rows<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a T3Entry>,
+        words: &[String],
+        key: &GroupKey,
+        by_activity: bool,
+    ) -> Vec<Row> {
+        let mut matching = self.matching_t3(entries, words);
+        if by_activity {
+            matching.sort_by_cached_key(activity_sort_key);
+        }
+        matching
+            .into_iter()
+            .map(|(entry, thread)| self.t3_row(entry, key.clone(), thread))
+            .collect()
+    }
+
+    fn matching_t3<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a T3Entry>,
+        words: &[String],
+    ) -> Vec<(&'a T3Entry, Option<T3Thread>)> {
+        entries
+            .flat_map(|entry| {
+                self.t3_matches(entry, words)
+                    .into_iter()
+                    .map(move |thread| (entry, thread))
+            })
+            .collect()
+    }
+
     fn link_failure_matches(&self, linked: &LinkedGroup, words: &[String]) -> bool {
         let label = okilum_core::vault::fold_search(&linked.identity.label);
         linked.error.is_some() && words.iter().all(|word| label.contains(word))
     }
 
     fn activity_groups(&self, entries: &[T3Entry], words: &[String]) -> Vec<Group> {
-        let mut matching: Vec<(&T3Entry, Option<T3Thread>)> = entries
-            .iter()
-            .flat_map(|entry| {
-                self.t3_matches(entry, words)
-                    .into_iter()
-                    .map(move |matched_thread| (entry, matched_thread))
-            })
-            .collect();
-        let activity_at = |entry: &T3Entry, matched_thread: &Option<T3Thread>| {
-            matched_thread
-                .as_ref()
-                .and_then(|thread| thread.last_activity_at)
-                .or(entry.activity.last_activity_at)
-        };
-        matching.sort_by_cached_key(|(entry, matched_thread)| {
-            (
-                Reverse(activity_at(entry, matched_thread)),
-                entry.project.name.to_lowercase(),
-                matched_thread
-                    .as_ref()
-                    .map(|thread| thread.title.to_lowercase())
-                    .unwrap_or_default(),
-            )
-        });
+        let mut matching = self.matching_t3(
+            entries.iter().filter(|entry| {
+                !portfolio::is_folder_entry(&entry.id)
+                    && (entry.cadence != Some(Cadence::Parked) || !words.is_empty())
+            }),
+            words,
+        );
+        matching.sort_by_cached_key(activity_sort_key);
         [(true, "Recent activity"), (false, "No activity date")]
             .into_iter()
             .filter_map(|(dated, label)| {
@@ -854,6 +926,33 @@ fn domain(vault: &Path, folders: &Folders, folder: &Path) -> Option<String> {
         None => Some("Vault".into()),
         _ => None,
     }
+}
+
+fn activity_at(
+    entry: &T3Entry,
+    matched_thread: &Option<T3Thread>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    matched_thread
+        .as_ref()
+        .and_then(|thread| thread.last_activity_at)
+        .or(entry.activity.last_activity_at)
+}
+
+fn activity_sort_key(
+    (entry, matched_thread): &(&T3Entry, Option<T3Thread>),
+) -> (
+    Reverse<Option<chrono::DateTime<chrono::Utc>>>,
+    String,
+    String,
+) {
+    (
+        Reverse(activity_at(entry, matched_thread)),
+        entry.project.name.to_lowercase(),
+        matched_thread
+            .as_ref()
+            .map(|thread| thread.title.to_lowercase())
+            .unwrap_or_default(),
+    )
 }
 
 fn query_words(query: &str) -> Vec<String> {

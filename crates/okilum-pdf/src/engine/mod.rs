@@ -122,7 +122,7 @@ pub fn library_location() -> LibraryLocation {
 pub(crate) struct RegisteredDocument {
     pub(crate) handle: FPDF_DOCUMENT,
     // PDFium may read this buffer at any time until FPDF_CloseDocument.
-    pub(crate) _bytes: Vec<u8>,
+    bytes: Vec<u8>,
     pub(crate) allow_copy: bool,
 }
 
@@ -281,7 +281,7 @@ impl Engine {
             id,
             RegisteredDocument {
                 handle,
-                _bytes: bytes,
+                bytes,
                 allow_copy: encryption.is_none_or(|info| info.permissions.copy),
             },
         );
@@ -297,6 +297,12 @@ impl Engine {
         self.documents.get(&id).map(|document| document.handle)
     }
 
+    pub(crate) fn matches_document_bytes(&self, id: u64, bytes: &[u8]) -> bool {
+        self.documents
+            .get(&id)
+            .is_some_and(|doc| doc.bytes == bytes)
+    }
+
     /// Register a new, empty PDFium document (`FPDF_CreateNewDocument`).
     pub(crate) fn create_document(&mut self) -> Option<u64> {
         let handle = unsafe { self.pdfium.bindings().FPDF_CreateNewDocument() };
@@ -309,7 +315,7 @@ impl Engine {
             id,
             RegisteredDocument {
                 handle,
-                _bytes: Vec::new(),
+                bytes: Vec::new(),
                 allow_copy: true,
             },
         );

@@ -17,7 +17,11 @@ AppImage baseline. The script pins the SHA-256 of the unmodified
 [upstream archive](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz),
 disables GPL, version 3 and nonfree components, and disables detection of
 external codec libraries. FFmpeg's own libraries are statically linked into
-its standalone CLI.
+its standalone CLI. The build keeps FFmpeg's x86 assembly (`nasm` is a build
+prerequisite): without it, 4K30 and 1080p60 HEVC camera clips decode at about
+half real time on an i7-1185G7, so the picture falls behind the sound
+(#3583). The viewer decodes with two to four threads, depending on the cores
+available.
 
 The AppImage includes `usr/share/licenses/ffmpeg/` with the exact source
 archive, LGPL 2.1 terms, upstream license notes, build script and build
@@ -33,3 +37,7 @@ run `scripts/verify video-appimage --binary /path/to/Okilum-x86_64.AppImage`
 on the Linux Wayland rig. Fixture generation uses the rig's FFmpeg. The
 application launches with a private PATH and the scenario records the bundled
 decoder's path and SHA-256 while each of the three clips plays.
+
+`scripts/verify video-mp4-large` plays a 150 MB 1080p H.264 MP4, an HEVC MP4
+and a 1080p60 HEVC clip with grain that must reach its second half on time, then
+checks the reason shown for an AV1 MP4 the bundle cannot decode.

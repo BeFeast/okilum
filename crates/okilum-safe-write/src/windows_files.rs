@@ -946,7 +946,19 @@ impl PreparedReplacement<'_> {
         self.commit_before(|| {})
     }
     pub fn commit_before(self, before: impl FnOnce()) -> Result<Replacement> {
-        self.commit_using(before, replace_files)
+        self.commit_before_with_cancel(before, None)
+    }
+
+    /// Honor cancellation before each ReplaceFileW attempt, including after
+    /// waiting for a sharing or lock violation to clear.
+    pub fn commit_before_with_cancel(
+        self,
+        before: impl FnOnce(),
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Replacement> {
+        self.commit_using(before, |path, prepared, backup| {
+            replace_files_with_cancel(path, prepared, backup, cancel)
+        })
     }
 
     fn commit_using(
@@ -991,6 +1003,10 @@ impl PreparedReplacement<'_> {
         let staging_created = creation_time(&metadata(&staging)?);
         drop(staging);
         if let Err(error) = publish(&path, &prepared, &backup) {
+            if error.is::<crate::ReplacementCancelled>() {
+                delete_checked_file(&prepared, prepared_identity)?;
+                return Err(error);
+            }
             return Err(recover_partial_replace(
                 error,
                 &backup,
@@ -1617,11 +1633,26 @@ pub fn replace(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
     replace_files(note, proposed, backup)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replace_files(note: &Path, proposed: &Path, backup: &Path) -> Result<()> {
+    replace_files_with_cancel(note, proposed, backup, None)
+}
+
+fn replace_files_with_cancel(
+    note: &Path,
+    proposed: &Path,
+    backup: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     let note = wide(note)?;
     let proposed = wide(proposed)?;
     let backup = wide(backup)?;
-    retry(|| replace_files_raw(&note, &proposed, &backup))?;
+    retry(|| {
+        if let Err(cancelled) = crate::check_replacement_cancel(cancel) {
+            return Ok(Err(cancelled));
+        }
+        replace_files_raw(&note, &proposed, &backup).map(Ok)
+    })??;
     Ok(())
 }
 

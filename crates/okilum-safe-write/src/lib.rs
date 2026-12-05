@@ -10,6 +10,30 @@ pub mod unix_publish;
 #[cfg(windows)]
 pub mod windows_files;
 
+/// The caller cancelled before the prepared replacement was published.
+#[derive(Debug)]
+pub struct ReplacementCancelled;
+
+impl std::fmt::Display for ReplacementCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("replacement cancelled before publication")
+    }
+}
+
+impl std::error::Error for ReplacementCancelled {}
+
+#[cfg(any(unix, windows))]
+fn check_replacement_cancel(
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), ReplacementCancelled> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(ReplacementCancelled);
+    }
+    Ok(())
+}
+
 /// The staged output changed after it was written and verified. Nothing
 /// unverified is left at the public name; the changed file is retained.
 #[derive(Debug)]

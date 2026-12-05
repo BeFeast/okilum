@@ -292,18 +292,18 @@ impl ReplacePlan<'_> {
         let cancel = control.cancel_flag();
         let pages = &self.output.pages;
         let expected = &self.expected;
-        let check = OutputCheck::new()
-            .expected_pages(pages.len())
-            .with_post_condition(move |verified| {
-                check_pages_against(verified.document, Some(verified.page_ink), pages)?;
-                verify_attrs_and_renders(verified.bytes, expected, cancel)?;
-                if is_set(cancel) {
-                    return Err("cancelled".into());
-                }
-                Ok(())
-            });
+        let check = OutputCheck::new().expected_pages(pages.len());
+        let check = match cancel {
+            Some(flag) => check.with_cancel(flag),
+            None => check,
+        };
+        let check = check.with_post_condition(move |verified| {
+            check_pages_against(verified.document, Some(verified.page_ink), pages)?;
+            verify_attrs_and_renders(verified.bytes, expected, cancel)
+        });
         match publish(self.source, &self.output.bytes, check) {
             Ok(published) => Ok(published),
+            Err(OutputError::Cancelled) => Err(ReplaceError::PageOp(PageOpError::Cancelled)),
             Err(OutputError::VerificationFailed(_)) if is_set(cancel) => {
                 Err(ReplaceError::PageOp(PageOpError::Cancelled))
             }

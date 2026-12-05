@@ -1,0 +1,72 @@
+# An empty Feed qualifies its message until the snapshot is fresh and complete.
+note: |
+  # Feed status fixture
+sidebar_state:
+  left_mode: now
+  now_enabled: true
+generate:
+  - path: state/lab/@index.md
+    kind: text
+    text: |
+      # Lab
+
+      ## Intentions
+
+      - Existing intention
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "{now}",
+        "groups": []
+      }
+appearance: light
+preferences:
+  note_open_mode: read
+region: [300, 90, 800, 540]
+ready_text: Feed status fixture
+steps:
+  - id: fresh-empty
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text_order: [Nothing needs you now, Intention]
+  - id: stale-empty
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"generated_at": "'
+      after: '"generated_at": "2020-01-01T00:00:00Z", "previous_generated_at": "'
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: Feed snapshot is
+    text_order: [Feed snapshot is, Feed may be incomplete, Intention]
+    text_absent: Nothing needs you now
+  - id: fresh-with-warnings
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"generated_at": "2020-01-01T00:00:00Z", "previous_generated_at": "'
+      after: '"warnings": [{"path": "notes/case.md", "message": "Missing status"}], "generated_at": "'
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: Feed warnings
+    text_order: [Feed warnings, Feed may be incomplete, Intention]
+    text_absent: Nothing needs you now
+  - id: fresh-after-recovery
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"warnings": [{"path": "notes/case.md", "message": "Missing status"}], '
+      after: ''
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: Nothing needs you now
+    text_order: [Nothing needs you now, Intention]
+    text_absent: Feed may be incomplete
+  - id: invalid-snapshot-time
+    vault_replace:
+      path: "@views/out/now.json"
+      before: '"generated_at": "'
+      after: '"generated_at": "", "previous_generated_at": "'
+    wait: 2.5
+    region: [0, 45, 279, 700]
+    text: generated_at is not RFC 3339
+    text_absent: Nothing needs you now

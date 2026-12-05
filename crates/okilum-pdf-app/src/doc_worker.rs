@@ -1,7 +1,7 @@
 //! Per-document background open and page-rendering worker (#3378).
 
 use gpui::RenderImage;
-use okilum_pdf::{EncryptionInfo, OpenError, PageSize, PdfDocument, SecretString};
+use okilum_pdf::{OpenError, PdfDocument, SecretString};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
@@ -19,12 +19,11 @@ pub enum RenderKind {
     Thumbnail,
 }
 
-#[derive(Debug)]
 pub enum DocEvent {
     Opened {
         doc_id: DocId,
-        sizes: Vec<PageSize>,
-        encryption: Option<EncryptionInfo>,
+        document: Arc<PdfDocument>,
+        can_replace: bool,
     },
     OpenFailed {
         doc_id: DocId,
@@ -140,19 +139,20 @@ fn worker_loop(
         }
     };
 
-    let document = match PdfDocument::open(bytes, password.as_ref()) {
+    let document = Arc::new(match PdfDocument::open(bytes, password.as_ref()) {
         Ok(doc) => doc,
         Err(error) => {
             let _ = events.send_blocking(DocEvent::OpenFailed { doc_id, error });
             return;
         }
-    };
+    });
+    let can_replace = document.encryption().is_none() && matches!(document.has_form(), Ok(false));
 
     if events
         .send_blocking(DocEvent::Opened {
             doc_id,
-            sizes: document.sizes().to_vec(),
-            encryption: document.encryption(),
+            document: Arc::clone(&document),
+            can_replace,
         })
         .is_err()
     {
@@ -206,23 +206,32 @@ fn worker_loop(
     }
 }
 
-pub(crate) fn read_pdf(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn check_pdf_size(path: &std::path::Path) -> std::io::Result<u64> {
     use std::io::{Error, ErrorKind};
 
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "Expected a PDF file"));
     }
-    let too_large = || Error::new(ErrorKind::InvalidData, "File exceeds 512 MiB limit");
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(too_large());
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "File exceeds 512 MiB limit",
+        ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    Ok(metadata.len())
+}
+
+pub(crate) fn read_pdf(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(check_pdf_size(path)? as usize);
     std::fs::File::open(path)?
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(too_large());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "File exceeds 512 MiB limit",
+        ));
     }
     Ok(bytes)
 }

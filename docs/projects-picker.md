@@ -37,6 +37,49 @@ It exercises the real project and WebSocket transports with synthetic records.
 Run `scripts/verify t3-projects-picker-activity` to check the order with dated
 and undated projects.
 
+## Vault portfolio
+
+When the open vault has `state/dev/portfolio/goals.yaml`, Groups shows
+**Сейчас** for `hot` projects and **Активные** for `daily` projects after
+Pinned. Priority groups can include local and linked T3 projects. They use
+the same newest-first activity order as **By activity**. Weekly projects
+remain in their ordinary sections, which keep the order they have without a
+portfolio: a goal's `title` relabels the row but the T3 name keeps sorting it.
+Parked projects are searchable in Groups.
+
+An entry (a goal) names the T3 projects it promotes in `t3` (project IDs),
+can scope them to an environment with `env`, declare a `vault` folder and set
+`title`. When an entry omits `vault`, a sibling area named after the project key
+can supply the folder. An entry with a local vault folder can open that
+folder's dashboard even when it has no T3 project.
+
+### Assignment rule
+
+Only explicit `t3` IDs bind a T3 project to a goal. `portfolio::assign`
+implements the table; the unit test `assignment_rule_table` has one case per
+row and runs each case with the input order and the activity dates reversed.
+
+Automatic matching: see #3593.
+
+| Row | Situation | Result |
+|---|---|---|
+| A1 | A goal's `t3` lists the project ID (or its executor project) | The project binds: it takes the goal's cadence and `title`. One goal can list several projects |
+| A2 | Two or more goals list the same ID | The project binds to none of them and stays `weekly`; each goal keeps its folder-only row |
+| A3 | No goal lists the project, even if its folder or repository is named like a goal or lies in a goal's folder | The project stays `weekly` in its ordinary section |
+| C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or archived or read-only lifecycle on the folder or an ancestor up to the vault root, along the declared path or the folder it resolves to (through a symlink) inside the vault | The goal binds nothing and does not count for A2. Its folder-only row appears only in search, tagged `archived` |
+| C4 | `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping) | Same as C1, without a folder-only row |
+| C2 | The T3 project is archived (T3's flag, a scratch path, or archived or read-only lifecycle in the vault the catalog resolved from its workspace root) | It binds to no goal |
+| C3 | The goal sets `env` | Only projects in that environment bind |
+| B1 | A bound project already has a vault folder, or a linked-vault issue | It keeps its own folder or the issue; otherwise it takes the goal's folder |
+| B2 | A goal with a folder and no bound project | One folder-only row with the goal's cadence |
+
+Workspaces under a `qa-evidence` or `fixture-*` path component, and those whose
+resolved vault folder is archived or read-only, appear only in search with an
+`archived` tag. T3's own archive and delete flags still apply.
+
+Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
+with a synthetic vault and T3 directory.
+
 ## Dashboard vault blocks (#3396)
 
 The stage goal comes from the goal heading or goal line in the tracked

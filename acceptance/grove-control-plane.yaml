@@ -43,6 +43,10 @@ steps:
     text_absent: Archived proposal
   - id: root-index
     text_order: [Maintain the shared archive, Kiln delivery]
+  # «Ждёт тебя» header counts «1 срочно · 1 к ответу»; English-only OCR reads
+  # the Cyrillic as Latin look-alikes (ТЕБЯ → TEBA, ответу → oTBETY).
+  - id: waiting-counts
+    text_order: [TEBA, TBETY, PABOTA]
   - id: refresh-rollup
     vault_replace:
       path: '@views/out/control-plane.json'

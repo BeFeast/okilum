@@ -115,7 +115,12 @@ Answers always leave through T3.
 2. **Ask in a topic.** «Спросить в теме» fills the right-hand Manager composer
    (the Assistant on Grove, the project manager elsewhere) with the same tag
    and the topic's last five open items. The overseer files the reply into that
-   topic by the tag, without classifying it again.
+   topic by the tag, without classifying it again. The draft is
+   `[topic:<topic.id> item:— op:<uuid>]`, then `Open items in <topic>:` with
+   up to five open, not superseded items (`- <kind>[, blocking]: <title>
+   (item:<id>)`, oldest first) and `My question:`. Okilum only fills the
+   draft: it sends nothing, never replaces a draft already in the composer,
+   and the composer's own send journal handles Send and retries.
 3. **Assistant thread** stays as the fallback and carries the blocking batches.
 
 ## Scale to 200 projects (Grove Пульт)
@@ -157,7 +162,8 @@ setting.
 ### S5-min delivery
 
 The first three Grove cards group the item fold and live T3 threads by project,
-then by topic or thread. The Projects card reads only the existing v1 rollup
+then by topic or thread. The «Ждёт тебя» header counts urgent topics and rows
+to answer («N срочно · M к ответу»). The Projects card reads only the existing v1 rollup
 for its counts and order. v1 provides `blocking` and `open`; it does not publish
 separate question and new-result counts or an oldest-blocking timestamp. The
 card shows the available counts and orders blocking projects by the earliest
@@ -192,7 +198,8 @@ supersedes: null
 source: {env: "<t3 env>", thread_id: "<thread>", item_id: null}
 reply: {kind: t3_thread, env: "<t3 env>", thread_id: "<manager thread>"}
 # or {kind: t3_pending_request, env, thread_id, request_id, question_ids}
-answer: null    # {text, at, via: okilum|assistant|telegram, operation_id}
+answer: null    # {text, at, via: okilum|assistant|telegram|t3|overseer-policy, operation_id}
+                # operation_id is null unless the answer was sent from Okilum
 ```
 
 Rollup, as the overseer writes it (`control-plane-rollup/v1`): `{schema,
@@ -211,10 +218,14 @@ and a differing tie is reported). Items group by their `project` field, not by
 folder, since the overseer files unmapped projects into a shared folder. Topics
 are ordered by last activity and items by `at`, oldest first; `supersedes`
 is kept and mirrored as `superseded_by`. Each bad line (not UTF-8, not JSON,
-another schema, a non-ULID id, an unknown kind, status, reply or answer channel,
+another schema, a non-ULID id, an unknown kind, status or reply channel,
 a non-RFC 3339 `at`) is reported with its file and line, and the rest of the
-file still loads. A dangling `supersedes` is reported too. The fold is rebuilt
-on every load; there is no index on disk to delete. Check it with:
+file still loads. An answer is read leniently, because a dropped answered
+revision would bring its open revision back to «Ждёт тебя»: `via` may be any
+string or missing (unknown channels are kept as written), `operation_id` may
+be `null` or missing (the overseer writes `null` for answers that did not
+come from Okilum), and other answer fields are ignored. A dangling
+`supersedes` is reported too. The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
 
 ```sh
 okilum-cored control-plane --vault <vault> [--project <slug>] --format json

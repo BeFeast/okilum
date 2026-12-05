@@ -98,6 +98,8 @@ pub(super) struct Dashboard {
     folder: folder::Folder,
     /// The control-plane topic open in the reading column (#3578).
     pub(super) topic: Option<String>,
+    /// The last «Спросить в теме» notice and the topic it belongs to (#3580).
+    topic_notice: Option<(String, String)>,
 }
 
 impl Dashboard {
@@ -396,7 +398,12 @@ pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Op
     if let Some(chat) = &directory.dashboard.manager {
         return Some(chat.clone().into_any_element());
     }
-    if directory.active_id.is_some() && !directory.uses_local_manager() {
+    if directory
+        .active_id
+        .as_deref()
+        .is_some_and(|id| !portfolio::is_folder_entry(id))
+        && !directory.uses_local_manager()
+    {
         return Some(render_t3_dashboard_manager_fallback(host, cx));
     }
     None
@@ -1639,9 +1646,11 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
                         .map_or("No vault", |issue| issue.label());
                     bar.child(pill(label, Tone::Neutral, cx))
                 })
-                .child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
-                    cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
-                )),
+                .when(!portfolio::is_folder_entry(&entry.id), |bar| {
+                    bar.child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
+                        cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
+                    ))
+                }),
         )
 }
 
@@ -1655,6 +1664,9 @@ pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
             let Some(entry) = directory.active_entry() else {
                 return;
             };
+            if portfolio::is_folder_entry(&entry.id) {
+                return;
+            }
             let threads: Vec<_> = directory.threads_for(entry).collect();
             let thread = directory
                 .manager_for(entry)
@@ -2151,6 +2163,9 @@ mod tests {
             vault_name: None,
             linked_vault_issue: None,
             workspace_root: None,
+            sort_name: None,
+            cadence: None,
+            archived: false,
             repository: None,
             activity: Default::default(),
             threads: Vec::new(),

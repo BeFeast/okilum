@@ -232,6 +232,9 @@ fn t3_updates_do_not_scroll_back_to_the_selected_project(cx: &mut TestAppContext
                     vault_name: None,
                     linked_vault_issue: None,
                     workspace_root: Some(format!("/checkouts/project-{i:02}")),
+                    sort_name: None,
+                    cadence: None,
+                    archived: false,
                     repository: None,
                     activity: Activity {
                         running: usize::from(i == 0) * running,

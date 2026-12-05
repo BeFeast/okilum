@@ -144,7 +144,7 @@ impl<'a> OutputCheck<'a> {
         self
     }
 
-    /// Stop verification or discard a new copy if cancelled before publication.
+    /// Stop verification or discard the output if cancelled before publication.
     pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
         self.cancel = Some(cancel);
         self
@@ -887,13 +887,22 @@ fn write_output_inner(
                 }
             };
             let outcome = plan
-                .commit_before(|| {
-                    #[cfg(test)]
-                    if let Some(before_publish) = hooks.before_publish.take() {
-                        before_publish();
+                .commit_before_with_cancel(
+                    || {
+                        #[cfg(test)]
+                        if let Some(before_publish) = hooks.before_publish.take() {
+                            before_publish();
+                        }
+                    },
+                    cancel,
+                )
+                .map_err(|error| {
+                    if error.is::<okilum_safe_write::ReplacementCancelled>() {
+                        OutputError::Cancelled
+                    } else {
+                        classify_fs_error(error)
                     }
-                })
-                .map_err(classify_fs_error)?;
+                })?;
             match outcome {
                 safe_fs::Replacement::Conflict => Err(OutputError::RevisionConflict),
                 safe_fs::Replacement::ConflictWithBackup { preimage } => {

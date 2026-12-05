@@ -1,6 +1,10 @@
 //! Owns one live directory for the app's selected T3 connection.
 use super::*;
-use okilum_t3::projects::{catalog, picker::T3Entry};
+use okilum_t3::projects::{
+    catalog,
+    picker::T3Entry,
+    portfolio::{self, Portfolio},
+};
 use okilum_t3::stream::{CancelSubscription, StreamError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +39,10 @@ pub struct Directory {
     pub active_id: Option<String>,
     // The root keeps its vault dashboard while the T3 directory is offline.
     vault_dashboard: Option<T3Entry>,
+    portfolio: Option<Portfolio>,
+    portfolio_load: Option<Task<()>>,
+    portfolio_entries: Option<Vec<T3Entry>>,
+    selected_portfolio_folder: Option<T3Entry>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
     manager_bindings: manager::Bindings,
@@ -89,6 +97,7 @@ impl Directory {
         self.gateway = None;
         self.client = None;
         self.identity = None;
+        self.portfolio_load.take();
         self.dashboard = Default::default();
         self.clear_activity();
         self.loading = false;
@@ -128,10 +137,11 @@ pub(super) fn retry_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
 }
 
 pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
-    if host.is_single_file()
-        || !reader_features::enabled(reader_features::Feature::Agents, cx)
-        || (host.navigation().t3.worker.is_some() && !host.navigation().t3.finished)
-    {
+    if host.is_single_file() || !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        return;
+    }
+    load_portfolio(host, cx);
+    if host.navigation().t3.worker.is_some() && !host.navigation().t3.finished {
         return;
     }
     if host.navigation().t3.connection_changes.is_none() {
@@ -345,7 +355,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     if directory.epoch == epoch {
                                         directory.dashboard.update_local_identity(&identity, cx);
                                         directory.identity = Some(identity);
-                                        cx.notify();
+                                        refresh_t3_picker(host, cx);
                                     }
                                 })?;
                             }
@@ -425,6 +435,46 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     host.navigation_mut().t3.worker = Some(worker);
 }
 
+fn load_portfolio<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let directory = &host.navigation().t3;
+    if directory.portfolio_load.is_some() {
+        return;
+    }
+    let epoch = directory.epoch;
+    let root = host.vault_root().to_path_buf();
+    host.navigation_mut().t3.portfolio_load = Some(cx.spawn(async move |this, cx| {
+        let portfolio = cx
+            .background_executor()
+            .spawn(async move { Portfolio::load(&root) })
+            .await;
+        let _ = this.update(cx, |host, cx| {
+            let directory = &mut host.navigation_mut().t3;
+            if directory.epoch != epoch {
+                return;
+            }
+            directory.portfolio_load.take();
+            if directory.portfolio != portfolio {
+                directory.portfolio = portfolio;
+                refresh_t3_picker(host, cx);
+            }
+        });
+    }));
+}
+
+impl Directory {
+    pub(super) fn update_portfolio_entries(&mut self, vault: &Path) {
+        self.portfolio_entries = self.portfolio.as_ref().map(|portfolio| {
+            portfolio.project(
+                vault,
+                self.identity
+                    .as_ref()
+                    .map(|identity| identity.environment_id.as_str()),
+                self.all_entries().cloned().collect(),
+            )
+        });
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx: &mut Context<H>) {
     use okilum_t3::projects::Kind;
@@ -442,6 +492,9 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
+                sort_name: None,
+                cadence: None,
+                archived: false,
                 repository: None,
                 activity: Default::default(),
                 threads: Vec::new(),
@@ -492,6 +545,9 @@ pub fn start_vault_dashboard<H: Host>(
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
+        sort_name: None,
+        cadence: None,
+        archived: false,
         repository: None,
         activity: Default::default(),
         threads: Vec::new(),
@@ -536,6 +592,7 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
             return;
         };
         let project = entry.project.clone();
+        nav.t3.selected_portfolio_folder = portfolio::is_folder_entry(id).then(|| entry.clone());
         nav.generation = nav.generation.wrapping_add(1);
         nav.t3.active_id = Some(id.to_owned());
         nav.t3.dashboard = Default::default();
@@ -604,6 +661,7 @@ fn publish_t3_picker<H: Host>(
 }
 
 fn refresh_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    sync_projects_picker(host, cx);
     {
         let nav = host.navigation_mut();
         let active_entry = nav.t3.active_entry();
@@ -619,7 +677,6 @@ fn refresh_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 .clone_from(&entry.project.appearance.logo);
         }
     }
-    sync_projects_picker(host, cx);
     host.refresh_palette_sections(cx);
     sync_t3_dashboard_manager(host, cx);
     cx.notify();
@@ -880,6 +937,7 @@ fn path_work(
             Err(issue) => (None, Some(issue)),
         }
     };
+    let archived = portfolio::archived_workspace(&row.workspace_root, resolved.as_ref());
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());
@@ -936,6 +994,7 @@ fn path_work(
         local_manager,
         binding,
         entry: T3Entry {
+            sort_name: None,
             activity: Default::default(),
             threads: Vec::new(),
             repository: row
@@ -952,6 +1011,8 @@ fn path_work(
             vault_name,
             linked_vault_issue,
             workspace_root: Some(workspace_root.clone()),
+            cadence: None,
+            archived,
             project: Project {
                 folder: folder.unwrap_or_default(),
                 name: row.title,
