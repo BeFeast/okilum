@@ -599,9 +599,10 @@ impl PickerModel {
 
     fn activity_groups(&self, entries: &[T3Entry], words: &[String]) -> Vec<Group> {
         let mut matching = self.matching_t3(
-            entries
-                .iter()
-                .filter(|entry| !portfolio::is_folder_entry(&entry.id)),
+            entries.iter().filter(|entry| {
+                !portfolio::is_folder_entry(&entry.id)
+                    && (entry.cadence != Some(Cadence::Parked) || !words.is_empty())
+            }),
             words,
         );
         matching.sort_by_cached_key(activity_sort_key);

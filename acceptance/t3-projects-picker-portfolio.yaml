@@ -95,10 +95,17 @@ steps:
   - id: activity-keeps-date-order
     click_word: activity
     wait: 1
-    text_order: [Studio Alpha, Remote Atlas, Orchard Beta, Parked Workspace]
+    text_order: [Studio Alpha, Remote Atlas, Orchard Beta]
     text_absent: Retired Workspace
   - id: activity-hides-scratch
     text_absent: Scratch Workspace
+  - id: activity-hides-parked
+    text_absent: Parked Workspace
+  - id: activity-search-finds-parked
+    type: Parked
+    text: Parked Workspace
+  - id: clear-parked-query
+    keys: [Escape]
   - id: return-to-groups
     click_word: Groups
     wait: 1

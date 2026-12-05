@@ -544,6 +544,29 @@ projects:
         assert_eq!(ids(&model), ["portfolio-folder/orchard"]);
     }
 
+    #[test]
+    fn parked_projects_in_activity_are_search_only() {
+        use super::super::picker::{Order, PickerModel};
+
+        let mut parked = entry("parked", "/work/parked");
+        parked.cadence = Some(Cadence::Parked);
+        let active = entry("active", "/work/active");
+        let mut model = PickerModel::new(PathBuf::new(), Default::default(), Vec::new());
+        model.refresh_t3(vec![parked, active], Vec::new(), Vec::new(), None);
+        model.set_order(Order::Activity);
+        let ids = |model: &PickerModel| {
+            model
+                .groups()
+                .into_iter()
+                .flat_map(|group| group.rows)
+                .filter_map(|row| row.key.t3_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&model), ["active"]);
+        model.set_query("parked");
+        assert_eq!(ids(&model), ["parked"]);
+    }
+
     /// Review 105747/2: a portfolio whose goal binds nothing leaves the
     /// ordinary sections and the palette's first five rows as on main.
     #[test]
