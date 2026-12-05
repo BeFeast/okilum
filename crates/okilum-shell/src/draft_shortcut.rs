@@ -407,7 +407,14 @@ async fn apply_linux(
             .await
             .map(|()| None),
     };
-    if result.is_err() && user_change {
+    // A Hyprland change that could not be undone completely keeps the new
+    // record: a disable intent is retried at the next launch, and an enabled
+    // shortcut makes refresh report what is missing.
+    let incomplete = result
+        .as_ref()
+        .err()
+        .is_some_and(hyprland::rollback_incomplete);
+    if result.is_err() && user_change && !incomplete {
         persist(path, previous)?;
     }
     if result.is_ok() && !next.enabled && next.backend.take().is_some() {

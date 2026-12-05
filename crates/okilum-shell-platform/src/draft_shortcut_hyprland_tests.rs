@@ -1,0 +1,927 @@
+//! Tests for the state table in `draft_shortcut_hyprland`'s module doc.
+
+use super::*;
+use ::core::prelude::v1::test;
+use std::collections::BTreeMap;
+
+const CMD: &str = "okilum --new-draft";
+const NEW_CMD: &str = "'/opt/o k/okilum' --new-draft";
+
+fn shortcut(text: &str) -> Shortcut {
+    Shortcut::parse(text).unwrap()
+}
+
+fn key_n() -> Shortcut {
+    shortcut("Ctrl+Alt+N")
+}
+
+fn key_m() -> Shortcut {
+    shortcut("Super+Shift+M")
+}
+
+/// Main config states (module doc, `M`). `M1` is the user's config, `M2`
+/// adds Okilum's block; the other four are the `MX` cases.
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum M {
+    M0,
+    M1,
+    M2,
+    MExtra,
+    MOther,
+    MDamaged,
+    MTwice,
+}
+
+/// Binding file states (module doc, `B`). `B1*` are files Okilum generated;
+/// `BUser`, `BLatin1`, `BDangling` and `BLink` are `BF`; `BEdited`,
+/// `BAppended` and `BOldHeader` are `BT`.
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B {
+    B0,
+    B1,
+    B1KeyM,
+    B1NewCmd,
+    BUser,
+    BLatin1,
+    BDangling,
+    BLink,
+    BEdited,
+    BAppended,
+    BOldHeader,
+}
+
+const MX: [M; 4] = [M::MExtra, M::MOther, M::MDamaged, M::MTwice];
+const FOREIGN: [B; 4] = [B::BUser, B::BLatin1, B::BDangling, B::BLink];
+const TAMPERED: [B; 3] = [B::BEdited, B::BAppended, B::BOldHeader];
+
+#[derive(Debug, PartialEq)]
+enum Entry {
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+/// A user's main config, with a Latin-1 byte: not UTF-8.
+fn user_config(syntax: Syntax) -> Vec<u8> {
+    match syntax {
+        Syntax::Lua => b"-- my config, caf\xe9 (Latin-1)\nrequire(\"hypr.bindings\")\n".to_vec(),
+        Syntax::Conf => b"# my config, caf\xe9 (Latin-1)\nbind = SUPER, Q, exec, kitty\n".to_vec(),
+    }
+}
+
+fn user_bind(syntax: Syntax) -> &'static str {
+    match syntax {
+        Syntax::Lua => "hl.bind(\"SUPER + E\", hl.dsp.exec_cmd(\"nautilus\"))\n",
+        Syntax::Conf => "bind = SUPER, E, exec, nautilus\n",
+    }
+}
+
+fn main_bytes(m: M, syntax: Syntax, dir: &Path) -> Option<Vec<u8>> {
+    let binding = dir.join(syntax.binding_name());
+    let c = syntax.comment();
+    let include = include_line(syntax, &binding).unwrap();
+    let block = include_block(syntax, &binding).unwrap();
+    let other = match syntax {
+        Syntax::Lua => "pcall(dofile, \"/elsewhere/mine.lua\")",
+        Syntax::Conf => "source = /elsewhere/mine.conf",
+    };
+    let tail = match m {
+        M::M0 => return None,
+        M::M1 => String::new(),
+        M::M2 => block,
+        M::MExtra => format!("{c} {BEGIN}\n{include}\n{}{c} {END}\n", user_bind(syntax)),
+        M::MOther => format!("{c} {BEGIN}\n{other}\n{c} {END}\n"),
+        M::MDamaged => format!("{c} {BEGIN}\n{include}\n"),
+        M::MTwice => format!("{block}{block}"),
+    };
+    let mut bytes = user_config(syntax);
+    bytes.extend(tail.as_bytes());
+    Some(bytes)
+}
+
+fn binding_entries(b: B, syntax: Syntax, dir: &Path) -> Vec<(String, Entry)> {
+    let name = syntax.binding_name().to_owned();
+    let ours = binding_file(syntax, key_n(), CMD);
+    let file = |text: String| vec![(name.clone(), Entry::File(text.into_bytes()))];
+    match b {
+        B::B0 => Vec::new(),
+        B::B1 => file(ours),
+        B::B1KeyM => file(binding_file(syntax, key_m(), CMD)),
+        B::B1NewCmd => file(binding_file(syntax, key_n(), NEW_CMD)),
+        B::BUser => file(user_bind(syntax).to_owned()),
+        B::BLatin1 => {
+            let mut bytes = format!("{} caf", syntax.comment()).into_bytes();
+            bytes.extend(b"\xe9\n");
+            bytes.extend(user_bind(syntax).as_bytes());
+            vec![(name, Entry::File(bytes))]
+        }
+        B::BDangling => vec![(name, Entry::Link(dir.join("missing-target")))],
+        B::BLink => {
+            let target = format!("dotfiles-{name}");
+            vec![
+                (name, Entry::Link(dir.join(&target))),
+                (target, Entry::File(ours.into_bytes())),
+            ]
+        }
+        // A user changes only the command and keeps the header (review
+        // 105451, finding 1).
+        B::BEdited => {
+            assert!(ours.contains(CMD));
+            file(ours.replace(CMD, "kitty"))
+        }
+        B::BAppended => file(format!("{ours}{}", user_bind(syntax))),
+        // What earlier heads of #3567 wrote: a header without a digest.
+        B::BOldHeader => file(format!(
+            "{} {OWNED}\n{}",
+            syntax.comment(),
+            binding_body(syntax, key_n(), CMD)
+        )),
+    }
+}
+
+type State = ((M, B), (M, B));
+
+fn expected(dir: &Path, (lua, conf): State) -> BTreeMap<String, Entry> {
+    let mut entries = BTreeMap::new();
+    for (syntax, (m, b)) in [(Syntax::Lua, lua), (Syntax::Conf, conf)] {
+        if let Some(bytes) = main_bytes(m, syntax, dir) {
+            entries.insert(syntax.main_name().to_owned(), Entry::File(bytes));
+        }
+        entries.extend(binding_entries(b, syntax, dir));
+    }
+    entries
+}
+
+fn build(dir: &Path, state: State) {
+    for (name, entry) in expected(dir, state) {
+        match entry {
+            Entry::File(bytes) => fs::write(dir.join(name), bytes).unwrap(),
+            Entry::Link(target) => std::os::unix::fs::symlink(target, dir.join(name)).unwrap(),
+        }
+    }
+}
+
+/// Every entry in `dir` except a test socket, so a stray staged file also
+/// shows up.
+fn snapshot(dir: &Path) -> BTreeMap<String, Entry> {
+    use std::os::unix::fs::FileTypeExt as _;
+    fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| !entry.file_type().unwrap().is_socket())
+        .map(|entry| {
+            let path = entry.path();
+            let value = if fs::symlink_metadata(&path).unwrap().is_symlink() {
+                Entry::Link(fs::read_link(&path).unwrap())
+            } else {
+                Entry::File(fs::read(&path).unwrap())
+            };
+            (entry.file_name().into_string().unwrap(), value)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Enable,
+    ChangeKey,
+    Refresh,
+    Disable,
+    Uninstall,
+}
+
+fn run(op: Op, dir: &Path) -> anyhow::Result<()> {
+    match op {
+        Op::Enable => enable(dir, key_n(), CMD, None),
+        Op::ChangeKey => enable(dir, key_m(), CMD, None),
+        Op::Refresh => refresh_in(dir, || Ok(NEW_CMD.to_owned()), None),
+        Op::Disable => disable(dir, None).map(drop),
+        Op::Uninstall => {
+            let mut listed = owned(dir)?;
+            let mut changed = disable(dir, None)?;
+            listed.sort();
+            changed.sort();
+            ensure!(listed == changed, "owned {listed:?} != removed {changed:?}");
+            Ok(())
+        }
+    }
+}
+
+struct Row {
+    tag: String,
+    op: Op,
+    before: State,
+    /// `None`: refused, every byte stays.
+    after: Option<State>,
+}
+
+/// One row per syntax, the other syntax absent.
+fn one(rows: &mut Vec<Row>, tag: &str, ops: &[Op], before: (M, B), after: Option<(M, B)>) {
+    let none = (M::M0, B::B0);
+    for &op in ops {
+        rows.push(Row {
+            tag: format!("{tag} [lua]"),
+            op,
+            before: (before, none),
+            after: after.map(|after| (after, none)),
+        });
+        rows.push(Row {
+            tag: format!("{tag} [conf]"),
+            op,
+            before: (none, before),
+            after: after.map(|after| (none, after)),
+        });
+    }
+}
+
+fn table() -> Vec<Row> {
+    use {Op::*, B::*, M::*};
+    let mut rows = Vec::new();
+    let r = &mut rows;
+    let removal = [Disable, Uninstall];
+
+    // Enable.
+    one(
+        r,
+        "enable M1 B0: create B, add block",
+        &[Enable],
+        (M1, B0),
+        Some((M2, B1)),
+    );
+    one(
+        r,
+        "enable M1 B1: add block",
+        &[Enable],
+        (M1, B1),
+        Some((M2, B1)),
+    );
+    one(
+        r,
+        "enable M2 B0: repair B",
+        &[Enable],
+        (M2, B0),
+        Some((M2, B1)),
+    );
+    one(
+        r,
+        "enable M2 B1: no change",
+        &[Enable],
+        (M2, B1),
+        Some((M2, B1)),
+    );
+    one(r, "enable M0 B0: no config", &[Enable], (M0, B0), None);
+    one(r, "enable M0 B1: no config", &[Enable], (M0, B1), None);
+    for m in [M1, M2] {
+        for b in FOREIGN {
+            // BDangling: review 105451 finding 2 (a dangling symlink read as absent).
+            one(
+                r,
+                &format!("enable {m:?} BF {b:?}"),
+                &[Enable],
+                (m, b),
+                None,
+            );
+        }
+        for b in TAMPERED {
+            // BEdited: review 105451 finding 1.
+            one(
+                r,
+                &format!("enable {m:?} BT {b:?}"),
+                &[Enable],
+                (m, b),
+                None,
+            );
+        }
+    }
+    for m in MX {
+        for b in [B0, B1] {
+            one(
+                r,
+                &format!("enable MX {m:?} {b:?}"),
+                &[Enable],
+                (m, b),
+                None,
+            );
+        }
+    }
+
+    // Key change.
+    one(
+        r,
+        "key change M2 B1: replace B",
+        &[ChangeKey],
+        (M2, B1),
+        Some((M2, B1KeyM)),
+    );
+    one(
+        r,
+        "key change M1 B0",
+        &[ChangeKey],
+        (M1, B0),
+        Some((M2, B1KeyM)),
+    );
+    for b in TAMPERED {
+        // BEdited: review 105451 finding 1 (a key change overwrote it).
+        one(
+            r,
+            &format!("key change M2 BT {b:?}"),
+            &[ChangeKey],
+            (M2, b),
+            None,
+        );
+    }
+    one(
+        r,
+        "key change M2 BDangling",
+        &[ChangeKey],
+        (M2, BDangling),
+        None,
+    );
+
+    // Refresh.
+    one(
+        r,
+        "refresh M2 B1: new command",
+        &[Refresh],
+        (M2, B1),
+        Some((M2, B1NewCmd)),
+    );
+    one(
+        r,
+        "refresh M2 B1: current",
+        &[Refresh],
+        (M2, B1NewCmd),
+        Some((M2, B1NewCmd)),
+    );
+    one(
+        r,
+        "refresh M0 B0: nothing",
+        &[Refresh],
+        (M0, B0),
+        Some((M0, B0)),
+    );
+    one(
+        r,
+        "refresh M0 B1: nothing",
+        &[Refresh],
+        (M0, B1),
+        Some((M0, B1)),
+    );
+    // Review 105451 finding 3: refresh returned success on a missing binding.
+    one(r, "refresh M2 B0: B missing", &[Refresh], (M2, B0), None);
+    one(
+        r,
+        "refresh M1 B1: block missing",
+        &[Refresh],
+        (M1, B1),
+        None,
+    );
+    one(
+        r,
+        "refresh M1 B0: not installed",
+        &[Refresh],
+        (M1, B0),
+        None,
+    );
+    for b in FOREIGN.into_iter().chain(TAMPERED) {
+        // BEdited: review 105451 finding 1 (refresh overwrote it).
+        one(r, &format!("refresh M2 {b:?}"), &[Refresh], (M2, b), None);
+    }
+    for m in MX {
+        one(r, &format!("refresh MX {m:?}"), &[Refresh], (m, B1), None);
+    }
+
+    // Disable and uninstall.
+    one(r, "remove M2 B1", &removal, (M2, B1), Some((M1, B0)));
+    one(r, "remove M1 B1", &removal, (M1, B1), Some((M1, B0)));
+    one(r, "remove M2 B0", &removal, (M2, B0), Some((M1, B0)));
+    one(
+        r,
+        "remove M0 B1 (config renamed)",
+        &removal,
+        (M0, B1),
+        Some((M0, B0)),
+    );
+    one(
+        r,
+        "remove M1 B0: nothing",
+        &removal,
+        (M1, B0),
+        Some((M1, B0)),
+    );
+    one(
+        r,
+        "remove M0 B0: nothing",
+        &removal,
+        (M0, B0),
+        Some((M0, B0)),
+    );
+    for b in FOREIGN {
+        // BLatin1: review 105451 finding 4 (non-UTF-8 foreign file).
+        for m in [M0, M1] {
+            one(
+                r,
+                &format!("remove {m:?} BF {b:?}: left alone"),
+                &removal,
+                (m, b),
+                Some((m, b)),
+            );
+        }
+        one(
+            r,
+            &format!("remove M2 BF {b:?}: block includes it"),
+            &removal,
+            (M2, b),
+            None,
+        );
+    }
+    for b in TAMPERED {
+        // BEdited: review 105451 finding 1 (deleted on disable and uninstall).
+        for m in [M0, M1, M2] {
+            one(r, &format!("remove {m:?} BT {b:?}"), &removal, (m, b), None);
+        }
+    }
+    for m in MX {
+        for b in [B0, B1] {
+            one(r, &format!("remove MX {m:?} {b:?}"), &removal, (m, b), None);
+        }
+    }
+
+    // Both syntaxes.
+    let two = |tag: &str, op, before, after| Row {
+        tag: tag.to_owned(),
+        op,
+        before,
+        after,
+    };
+    rows.push(two(
+        "enable prefers hyprland.lua",
+        Enable,
+        ((M1, B0), (M1, B0)),
+        Some(((M2, B1), (M1, B0))),
+    ));
+    rows.push(two(
+        "refresh reads hyprland.lua, not the conf left behind",
+        Refresh,
+        ((M1, B0), (M2, B1)),
+        None,
+    ));
+    for op in removal {
+        rows.push(two(
+            "remove also cleans the conf migrated from",
+            op,
+            ((M1, B0), (M2, B1)),
+            Some(((M1, B0), (M1, B0))),
+        ));
+        rows.push(two(
+            "remove a conf binding whose config was renamed",
+            op,
+            ((M1, B0), (M0, B1)),
+            Some(((M1, B0), (M0, B0))),
+        ));
+        rows.push(two(
+            "remove both",
+            op,
+            ((M2, B1), (M2, B1)),
+            Some(((M1, B0), (M1, B0))),
+        ));
+        rows.push(two(
+            "one refused syntax stops both",
+            op,
+            ((M2, B1), (M2, BEdited)),
+            None,
+        ));
+    }
+    rows
+}
+
+#[test]
+fn hyprland_state_table() {
+    let mut failures = Vec::new();
+    let rows = table();
+    for row in &rows {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        build(dir, row.before);
+        let before = snapshot(dir);
+        let result = run(row.op, dir);
+        let after = snapshot(dir);
+        let problem = match (&row.after, result) {
+            (None, Ok(())) => Some("expected a refusal, got success".to_owned()),
+            (None, Err(_)) if after != before => Some(format!(
+                "refused but changed files: {before:?} -> {after:?}"
+            )),
+            (Some(_), Err(error)) => Some(format!("expected success, got: {error:#}")),
+            (Some(state), Ok(())) if after != expected(dir, *state) => Some(format!(
+                "wrong result: {after:?}, expected {:?}",
+                expected(dir, *state)
+            )),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            failures.push(format!("{:?} {}: {problem}", row.op, row.tag));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} rows failed:\n{}",
+        failures.len(),
+        rows.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn hyprland_lua_binding_is_written_as_documented() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    build(dir, ((M::M1, B::B0), (M::M0, B::B0)));
+    enable(dir, key_n(), NEW_CMD, None).unwrap();
+    let binding = fs::read_to_string(dir.join("okilum-new-draft.lua")).unwrap();
+    assert!(
+        binding.starts_with(&format!("-- {OWNED} sha256=")),
+        "{binding}"
+    );
+    assert!(binding.contains(
+        r#"hl.bind("CTRL + ALT + N", hl.dsp.exec_cmd("'/opt/o k/okilum' --new-draft"), { description = "Okilum: New draft" })"#
+    ), "{binding}");
+    assert_eq!(generated(binding.as_bytes(), Syntax::Lua), Some(key_n()));
+    let config = fs::read(dir.join("hyprland.lua")).unwrap();
+    let include = format!(
+        "pcall(dofile, {})",
+        lua_string(dir.join("okilum-new-draft.lua").to_str().unwrap())
+    );
+    assert!(String::from_utf8_lossy(&config).contains(&include));
+}
+
+#[test]
+fn hyprland_conf_binding_uses_source_and_bind() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    build(dir, ((M::M0, B::B0), (M::M1, B::B0)));
+    enable(dir, key_n(), CMD, None).unwrap();
+    let binding = fs::read_to_string(dir.join("okilum-new-draft.conf")).unwrap();
+    assert!(
+        binding.ends_with("bindd = CTRL ALT, N, Okilum: New draft, exec, okilum --new-draft\n"),
+        "{binding}"
+    );
+    let config = fs::read(dir.join("hyprland.conf")).unwrap();
+    let source = format!(
+        "\nsource = {}\n",
+        dir.join("okilum-new-draft.conf").display()
+    );
+    assert!(String::from_utf8_lossy(&config).contains(&source));
+}
+
+#[test]
+fn hyprland_config_through_symlink_stays_a_symlink() {
+    let directory = tempfile::tempdir().unwrap();
+    let dotfiles = directory.path().join("dotfiles.lua");
+    fs::write(&dotfiles, "-- mine").unwrap();
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, directory.path().join("hyprland.lua")).unwrap();
+    enable(directory.path(), key_n(), CMD, None).unwrap();
+    assert!(fs::symlink_metadata(directory.path().join("hyprland.lua"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::metadata(&dotfiles).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    disable(directory.path(), None).unwrap();
+    // A file without a final newline gets one; nothing else changes.
+    assert_eq!(fs::read_to_string(&dotfiles).unwrap(), "-- mine\n");
+}
+
+#[test]
+fn hyprland_conflicts_match_modmask_and_key() {
+    let binds: Vec<Bind> = serde_json::from_str(
+        r#"[{"modmask":12,"key":"n","submap":"","description":"Notes"},
+            {"modmask":12,"key":"N","submap":"resize","description":""},
+            {"modmask":76,"key":"N","submap":"","description":""}]"#,
+    )
+    .unwrap();
+    let taken = bound(&binds, key_n());
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].description, "Notes");
+    assert!(bound(&binds, shortcut("Ctrl+Alt+M")).is_empty());
+}
+
+type Action = Box<dyn FnOnce() + Send>;
+type Script = Vec<(&'static str, &'static str, Option<Action>)>;
+
+/// A fake Hyprland socket answering `script` in order, one request per
+/// connection. An action runs after the request arrives, before the reply.
+fn compositor_with(socket: &Path, script: Script) -> std::thread::JoinHandle<()> {
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for (request, reply, action) in script {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut message = vec![0; request.len()];
+            connection.read_exact(&mut message).unwrap();
+            assert_eq!(String::from_utf8_lossy(&message), request);
+            if let Some(action) = action {
+                action();
+            }
+            connection.write_all(reply.as_bytes()).unwrap();
+        }
+    })
+}
+
+fn compositor(
+    socket: &Path,
+    script: Vec<(&'static str, &'static str)>,
+) -> std::thread::JoinHandle<()> {
+    compositor_with(
+        socket,
+        script
+            .into_iter()
+            .map(|(request, reply)| (request, reply, None))
+            .collect(),
+    )
+}
+
+const LIVE: &str = r#"[{"modmask":12,"key":"N","submap":"","description":"Okilum: New draft"}]"#;
+
+#[test]
+fn hyprland_failed_reload_restores_the_original_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let state = ((M::M1, B::B0), (M::M0, B::B0));
+    build(dir, state);
+    let socket = dir.join("test.sock");
+    let fake = compositor(
+        &socket,
+        vec![
+            ("j/binds", "[]"),
+            ("reload config-only", "ok"),
+            ("j/binds", "[]"),
+            ("reload config-only", "ok"),
+        ],
+    );
+    let error = enable(dir, key_n(), CMD, Some(&socket)).unwrap_err();
+    fake.join().unwrap();
+    assert!(error.to_string().contains("did not load the shortcut"));
+    assert!(!rollback_incomplete(&error));
+    assert_eq!(snapshot(dir), expected(dir, state));
+}
+
+#[test]
+fn hyprland_disable_waits_until_the_compositor_drops_the_bind() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let installed = ((M::M2, B::B1), (M::M0, B::B0));
+    build(dir, installed);
+    let socket = dir.join("test.sock");
+
+    // Hyprland 0.55 answers `ok` but keeps the old binds after a Lua syntax
+    // error elsewhere in the config.
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "ok"),
+            ("j/binds", LIVE),
+            ("reload config-only", "ok"),
+        ],
+    );
+    let error = disable(dir, Some(&socket)).unwrap_err();
+    fake.join().unwrap();
+    assert!(
+        error.to_string().contains("kept the Okilum shortcut"),
+        "{error:#}"
+    );
+    assert!(!rollback_incomplete(&error));
+    // The files are back, so the retry below changes them and reloads.
+    assert_eq!(snapshot(dir), expected(dir, installed));
+    fs::remove_file(&socket).unwrap();
+
+    // The IPC fails after the files are removed: they are put back too.
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "error: busy"),
+            ("reload config-only", "ok"),
+        ],
+    );
+    assert!(disable(dir, Some(&socket)).is_err());
+    fake.join().unwrap();
+    assert_eq!(snapshot(dir), expected(dir, installed));
+    fs::remove_file(&socket).unwrap();
+
+    // A clean disable, then a retry with nothing left on disk while the
+    // compositor still has the bind (files removed by hand).
+    let fake = compositor(
+        &socket,
+        vec![
+            ("reload config-only", "ok"),
+            ("j/binds", "[]"),
+            ("j/binds", LIVE),
+            ("reload config-only", "ok"),
+            ("j/binds", "[]"),
+        ],
+    );
+    let mut changed = disable(dir, Some(&socket)).unwrap();
+    changed.sort();
+    let mut want = vec![
+        fs::canonicalize(dir.join("hyprland.lua")).unwrap(),
+        dir.join("okilum-new-draft.lua"),
+    ];
+    want.sort();
+    assert_eq!(changed, want);
+    assert_eq!(
+        snapshot(dir),
+        expected(dir, ((M::M1, B::B0), (M::M0, B::B0)))
+    );
+    assert!(disable(dir, Some(&socket)).unwrap().is_empty());
+    fake.join().unwrap();
+}
+
+/// Runs `action` once, right before Okilum changes `target`.
+fn race_once(target: PathBuf, action: impl FnOnce() + 'static) {
+    let mut action = Some(action);
+    RACE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |path: &Path| {
+            if path == target {
+                if let Some(action) = action.take() {
+                    action();
+                }
+            }
+        }));
+    });
+}
+
+fn no_race() {
+    RACE.with(|hook| *hook.borrow_mut() = None);
+}
+
+/// Review 105451 finding 2: a dotfile manager replaces a path between
+/// Okilum's check and its change. The replacement stays, nothing else
+/// changes, and no staged file is left behind.
+#[test]
+fn hyprland_keeps_a_file_replaced_at_the_moment_of_the_change() {
+    for syntax in SYNTAXES {
+        let place = |state: (M, B)| match syntax {
+            Syntax::Lua => (state, (M::M0, B::B0)),
+            Syntax::Conf => ((M::M0, B::B0), state),
+        };
+        let replacement = format!("{} replaced by a dotfile manager\n", syntax.comment());
+        let cases: [(&str, (M, B), bool, Op); 4] = [
+            ("remove the binding", (M::M2, B::B1), false, Op::Disable),
+            ("replace the binding", (M::M2, B::B1), false, Op::ChangeKey),
+            ("create the binding", (M::M1, B::B0), false, Op::Enable),
+            ("replace the main config", (M::M1, B::B0), true, Op::Enable),
+        ];
+        for (case, state, main, op) in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            build(dir, place(state));
+            let target = if main {
+                fs::canonicalize(dir.join(syntax.main_name())).unwrap()
+            } else {
+                dir.join(syntax.binding_name())
+            };
+            let mut want = expected(dir, place(state));
+            let name = target.file_name().unwrap().to_str().unwrap().to_owned();
+            want.insert(name, Entry::File(replacement.clone().into_bytes()));
+            let (path, text) = (target.clone(), replacement.clone());
+            race_once(target, move || fs::write(path, text).unwrap());
+            let result = run(op, dir);
+            no_race();
+            assert!(result.is_err(), "{syntax:?} {case}: succeeded");
+            assert_eq!(snapshot(dir), want, "{syntax:?} {case}");
+        }
+
+        // A dangling symlink appears where the binding is about to be created.
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        build(dir, place((M::M1, B::B0)));
+        let binding = dir.join(syntax.binding_name());
+        let link = binding.clone();
+        race_once(binding, move || {
+            std::os::unix::fs::symlink("/nowhere", link).unwrap();
+        });
+        let result = run(Op::Enable, dir);
+        no_race();
+        assert!(result.is_err(), "{syntax:?} dangling: succeeded");
+        assert_eq!(
+            snapshot(dir),
+            expected(dir, place((M::M1, B::BDangling)))
+                .into_iter()
+                .map(|(name, entry)| match entry {
+                    Entry::Link(_) => (name, Entry::Link(PathBuf::from("/nowhere"))),
+                    entry => (name, entry),
+                })
+                .collect(),
+            "{syntax:?} dangling"
+        );
+    }
+}
+
+/// Review 105451 finding 3: a conflict while undoing a failed disable. The
+/// binding goes back before its include, the include is not reattached to a
+/// file that is not Okilum's, and the error says the undo is incomplete.
+#[test]
+fn hyprland_disable_rollback_restores_the_binding_before_its_include() {
+    // The compositor check fails and a dotfile manager has edited the main
+    // config: the binding is still restored.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().to_owned();
+    build(&dir, ((M::M2, B::B1), (M::M0, B::B0)));
+    let socket = dir.join("test.sock");
+    let main = dir.join("hyprland.lua");
+    let mut edited = user_config(Syntax::Lua);
+    edited.extend(b"-- edited by a dotfile manager\n");
+    let write = (main.clone(), edited.clone());
+    let fake = compositor_with(
+        &socket,
+        vec![
+            ("reload config-only", "ok", None),
+            (
+                "j/binds",
+                "not json",
+                Some(Box::new(move || fs::write(write.0, write.1).unwrap())),
+            ),
+            ("reload config-only", "ok", None),
+        ],
+    );
+    let error = disable(&dir, Some(&socket)).unwrap_err();
+    fake.join().unwrap();
+    assert!(rollback_incomplete(&error), "{error:#}");
+    let message = error.to_string();
+    assert!(
+        message.contains("Could not read Hyprland's key bindings"),
+        "{message}"
+    );
+    let mut want = expected(&dir, ((M::M1, B::B1), (M::M0, B::B0)));
+    want.insert("hyprland.lua".to_owned(), Entry::File(edited));
+    assert_eq!(snapshot(&dir), want);
+    fs::remove_file(&socket).unwrap();
+
+    // A foreign file appears where the removed binding was: it stays, and
+    // the include is not put back to point at it.
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().to_owned();
+    build(&dir, ((M::M2, B::B1), (M::M0, B::B0)));
+    let socket = dir.join("test.sock");
+    let binding = dir.join("okilum-new-draft.lua");
+    let fake = compositor_with(
+        &socket,
+        vec![
+            ("reload config-only", "ok", None),
+            (
+                "j/binds",
+                LIVE,
+                Some(Box::new(move || {
+                    fs::write(binding, user_bind(Syntax::Lua)).unwrap()
+                })),
+            ),
+            ("reload config-only", "ok", None),
+        ],
+    );
+    let error = disable(&dir, Some(&socket)).unwrap_err();
+    fake.join().unwrap();
+    assert!(rollback_incomplete(&error), "{error:#}");
+    assert!(
+        error.to_string().contains("kept the Okilum shortcut"),
+        "{error:#}"
+    );
+    assert_eq!(
+        snapshot(&dir),
+        expected(&dir, ((M::M1, B::BUser), (M::M0, B::B0)))
+    );
+}
+
+/// The enable side of finding 3: when the include cannot be taken out again,
+/// the binding it points at stays.
+#[test]
+fn hyprland_enable_rollback_keeps_the_binding_an_include_still_needs() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path().to_owned();
+    build(&dir, ((M::M1, B::B0), (M::M0, B::B0)));
+    let socket = dir.join("test.sock");
+    let main = dir.join("hyprland.lua");
+    let mut edited = main_bytes(M::M2, Syntax::Lua, &dir).unwrap();
+    edited.extend(b"-- edited by a dotfile manager\n");
+    let write = (main.clone(), edited.clone());
+    let fake = compositor_with(
+        &socket,
+        vec![
+            ("j/binds", "[]", None),
+            (
+                "reload config-only",
+                "error: busy",
+                Some(Box::new(move || fs::write(write.0, write.1).unwrap())),
+            ),
+            ("reload config-only", "ok", None),
+        ],
+    );
+    let error = enable(&dir, key_n(), CMD, Some(&socket)).unwrap_err();
+    fake.join().unwrap();
+    assert!(rollback_incomplete(&error), "{error:#}");
+    assert!(error.to_string().contains("could not reload"), "{error:#}");
+    let mut want = expected(&dir, ((M::M1, B::B1), (M::M0, B::B0)));
+    want.insert("hyprland.lua".to_owned(), Entry::File(edited));
+    assert_eq!(snapshot(&dir), want);
+}

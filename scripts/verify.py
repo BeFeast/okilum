@@ -620,6 +620,15 @@ def create_vault_text(vault, spec):
         stream.write(expand_now(spec['source']))
 
 
+def expand_rest_sha256(text):
+    """`{rest_sha256}` on the first line: the SHA-256 of the lines after it,
+    as in Okilum's managed Hyprland binding file."""
+    first, newline, rest = text.partition('\n')
+    if '{rest_sha256}' not in first:
+        return text
+    return first.replace('{rest_sha256}', hashlib.sha256(rest.encode('utf-8')).hexdigest()) + newline + rest
+
+
 def check_file_text(root, expected):
     checked = []
     for pattern, source in expected.items():
@@ -1121,7 +1130,8 @@ def run_app(args, scenario, output, result):
         config_home = Path(rig.env['XDG_CONFIG_HOME'])
         config_home.mkdir(parents=True, exist_ok=True)
         for spec in scenario.get('config_files', ()):
-            create_vault_text(config_home, {**spec, 'source': spec['source'].replace('{config}', str(config_home))})
+            source = expand_rest_sha256(spec['source'].replace('{config}', str(config_home)))
+            create_vault_text(config_home, {**spec, 'source': source})
         for key, value in scenario.get('env', {}).items():
             require(isinstance(value, str) and key.isidentifier(), f'Invalid env entry: {key}')
             rig.env[key] = value
@@ -1542,8 +1552,9 @@ def run_app(args, scenario, output, result):
                                         for path, source in step['data_text'].items()}
                             check['data_text'] = check_file_text(data, expected)
                         if 'config_text' in step:
-                            expected = {path: source.replace('{binary}', str(binary))
-                                        .replace('{config}', str(config_home))
+                            expected = {path: expand_rest_sha256(
+                                            source.replace('{binary}', str(binary))
+                                            .replace('{config}', str(config_home)))
                                         for path, source in step['config_text'].items()}
                             check['config_text'] = check_file_text(config_home, expected)
                         if 'trash_text' in step:

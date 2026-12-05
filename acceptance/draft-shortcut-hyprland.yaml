@@ -28,7 +28,7 @@ steps:
     text: Golden pears are ready for harvest
     config_text:
       hypr/okilum-new-draft.lua: |
-        -- X-Okilum-Managed-Draft-Shortcut
+        -- X-Okilum-Managed-Draft-Shortcut sha256={rest_sha256}
         -- Okilum writes and removes this file. Change the shortcut in Okilum Settings.
         hl.bind("CTRL + ALT + N", hl.dsp.exec_cmd("{binary} --new-draft"), { description = "Okilum: New draft" })
       hypr/hyprland.lua: |

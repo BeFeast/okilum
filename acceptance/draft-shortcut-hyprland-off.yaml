@@ -18,7 +18,7 @@ state_files:
 config_files:
   - path: hypr/okilum-new-draft.lua
     source: |
-      -- X-Okilum-Managed-Draft-Shortcut
+      -- X-Okilum-Managed-Draft-Shortcut sha256={rest_sha256}
       -- Okilum writes and removes this file. Change the shortcut in Okilum Settings.
       hl.bind("CTRL + ALT + N", hl.dsp.exec_cmd("/old location/okilum --new-draft"), { description = "Okilum: New draft" })
   - path: hypr/hyprland.lua
