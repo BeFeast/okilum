@@ -75,12 +75,14 @@ pub(super) fn cards<H: Host>(
         )
     };
     let mut groups: BTreeMap<_, Group> = BTreeMap::new();
+    let mut urgent = 0;
     if let Some(fold) = fold {
         for row in view::waiting_topics(fold) {
             let group = groups
                 .entry(group_key(&row.latest.item.project))
                 .or_default();
             if row.blocking > 0 {
+                urgent += 1;
                 let first_blocking = row
                     .topic
                     .items
@@ -213,6 +215,7 @@ pub(super) fn cards<H: Host>(
     let mut waiting = Vec::new();
     let mut running = Vec::new();
     let mut done = Vec::new();
+    let to_answer: usize = groups.iter().map(|(_, group)| group.waiting.len()).sum();
     for ((name, _), group) in groups {
         if !group.waiting.is_empty() {
             waiting.push(project_group::<H>(&name, group.waiting, cx));
@@ -236,9 +239,31 @@ pub(super) fn cards<H: Host>(
         None => card("Проекты", "", cx).child("Загрузка сводки…"),
     };
     vec![
-        activity_card::<H>("Ждёт тебя", waiting, "Нет открытых вопросов.", cx),
-        activity_card::<H>("Работают сейчас", running, "Нет активных задач.", cx),
-        activity_card::<H>("Сделано сегодня", done, "Пока нет результатов.", cx),
+        activity_card::<H>(
+            "Ждёт тебя",
+            if to_answer == 0 {
+                String::new()
+            } else {
+                format!("{urgent} срочно · {to_answer} к ответу")
+            },
+            waiting,
+            "Нет открытых вопросов.",
+            cx,
+        ),
+        activity_card::<H>(
+            "Работают сейчас",
+            String::new(),
+            running,
+            "Нет активных задач.",
+            cx,
+        ),
+        activity_card::<H>(
+            "Сделано сегодня",
+            String::new(),
+            done,
+            "Пока нет результатов.",
+            cx,
+        ),
         projects,
     ]
 }
@@ -260,12 +285,13 @@ fn project_group<H: Host>(name: &str, rows: Vec<AnyElement>, cx: &Context<H>) ->
 
 fn activity_card<H: Host>(
     title: &'static str,
+    counts: String,
     groups: Vec<gpui::Div>,
     empty_label: &'static str,
     cx: &mut Context<H>,
 ) -> gpui::Div {
     let empty = groups.is_empty();
-    card(title, "", cx)
+    card(title, counts, cx)
         .when(!empty, |card| {
             card.child(
                 v_flex()

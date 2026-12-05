@@ -162,7 +162,8 @@ setting.
 ### S5-min delivery
 
 The first three Grove cards group the item fold and live T3 threads by project,
-then by topic or thread. The Projects card reads only the existing v1 rollup
+then by topic or thread. The «Ждёт тебя» header counts urgent topics and rows
+to answer («N срочно · M к ответу»). The Projects card reads only the existing v1 rollup
 for its counts and order. v1 provides `blocking` and `open`; it does not publish
 separate question and new-result counts or an oldest-blocking timestamp. The
 card shows the available counts and orders blocking projects by the earliest

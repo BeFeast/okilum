@@ -312,7 +312,12 @@ impl Reader {
             ));
         }
         let entries = if presented.is_empty() {
-            banners.push(self.feed_empty_state(stamp, cx));
+            let message = if banners.is_empty() {
+                "Nothing needs you now"
+            } else {
+                "Feed may be incomplete"
+            };
+            banners.push(self.feed_empty_state(message, stamp, cx));
             vec![Entry::Intention]
         } else {
             navigation::entries(&presented.groups, &self.sidebar)
@@ -398,7 +403,12 @@ impl Reader {
         ))
     }
 
-    fn feed_empty_state(&self, stamp: &str, cx: &Context<Self>) -> AnyElement {
+    fn feed_empty_state(
+        &self,
+        message: &'static str,
+        stamp: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let tokens = brand::palette(cx);
         v_flex()
             .id("now-feed-empty")
@@ -410,7 +420,7 @@ impl Reader {
             .pb_3()
             .items_center()
             .gap_1()
-            .child(div().text_center().child("Nothing needs you now"))
+            .child(div().text_center().child(message))
             .child(
                 div()
                     .text_center()
