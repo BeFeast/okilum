@@ -865,12 +865,19 @@ impl Reader {
             return v_flex()
                 .size_full()
                 .child(self.render_file_header_viewport(window, cx))
-                .child(div().p_6().child(reader_media::video_file_card(
-                    &self.vault_root,
-                    &preview.path,
-                    window,
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .px_6()
+                        .pt_4()
+                        .child(reader_media::video_file_card(
+                            &self.vault_root,
+                            &preview.path,
+                            window,
+                            cx,
+                        )),
+                )
                 .into_any_element();
         }
         if okilum_core::excalidraw::is_drawing(&preview.rel) {

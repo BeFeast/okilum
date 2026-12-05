@@ -1,5 +1,5 @@
 //! Exercise actual Reader dispatch, inline media, Canvas input and note navigation.
-use super::*;
+use super::{reader_viewer_chrome::tests::measured_bounds, *};
 use ::core::prelude::v1::test;
 
 #[gpui::test]
@@ -87,7 +87,7 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         r.preview_file("clip.mp4", window, cx)
     });
     visual.run_until_parked();
-    assert!(visual.debug_bounds("video-open-system").is_some());
+    assert!(measured_bounds(visual, "media-open-system").is_some());
     reader.update_in(visual, |r, window, cx| {
         r.preview_file("canvas/read-only.canvas", window, cx)
     });
@@ -118,18 +118,16 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         assert!(matches!(v.scene, Some(Ok(_))));
         v.view.scale
     });
-    let header =
-        reader_viewer_chrome::tests::measured_bounds(visual, "document-header-viewport").unwrap();
-    let lock = reader_viewer_chrome::tests::measured_bounds(visual, "canvas-read-only").unwrap();
+    let header = measured_bounds(visual, "document-header-viewport").unwrap();
+    let lock = measured_bounds(visual, "canvas-read-only").unwrap();
     assert!(lock.size.height >= px(28.));
     assert!(lock.top() >= header.top() && lock.bottom() <= header.bottom());
-    assert!(reader_viewer_chrome::tests::measured_bounds(visual, "file-status-line").is_some());
-    let plus = reader_viewer_chrome::tests::measured_bounds(visual, "canvas-plus")
-        .expect("zoom button must render");
+    assert!(measured_bounds(visual, "file-status-line").is_some());
+    let plus = measured_bounds(visual, "canvas-plus").expect("zoom button must render");
     visual.simulate_click(plus.center(), Modifiers::default());
     visual.run_until_parked();
     view.read_with(visual, |v, _| assert!(v.view.scale > scale));
-    let fit = reader_viewer_chrome::tests::measured_bounds(visual, "canvas-fit").unwrap();
+    let fit = measured_bounds(visual, "canvas-fit").unwrap();
     visual.simulate_click(fit.center(), Modifiers::default());
     visual.run_until_parked();
     let area = visual.debug_bounds("canvas-scene").unwrap();

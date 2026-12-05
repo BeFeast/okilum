@@ -522,6 +522,27 @@ impl Reader {
         if let Some(drawing) = &preview.drawing {
             return reader_drawing::chrome(drawing.read(cx), cx);
         }
+        if preview.audio.is_some() || reader_media::is_video(&preview.path) {
+            let root = self.vault_root.clone();
+            let relative = preview.rel.clone();
+            return ViewerChrome {
+                actions: vec![ViewerAction::new(
+                    "media-open-system",
+                    Icon::new(IconName::ExternalLink),
+                    "Open with default app",
+                    Rc::new(move |window, cx| {
+                        reader_files::run(
+                            reader_files::FileAction::Open,
+                            &root,
+                            &relative,
+                            window,
+                            cx,
+                        );
+                    }),
+                )],
+                ..Default::default()
+            };
+        }
         if preview.image {
             let mut action = ViewerAction::new(
                 "copy-viewer-image",
