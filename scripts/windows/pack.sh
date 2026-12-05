@@ -20,6 +20,11 @@ okilum)
     helper="$payload/okilum-sync-supervisor.exe"
     [ -f "$helper" ] || { echo "pack.sh: the sync supervisor is missing from the payload" >&2; exit 1; }
     python3 "$(dirname "$0")/pe.py" gui "$helper"
+    # Re-signing an existing release can replay a payload from before the CLI shipped.
+    if [ -f "$payload/cli/okilum.exe" ] || [ "${OKILUM_WINDOWS_REPLAY_PAYLOAD:-}" != true ]; then
+        "$python" "$(dirname "$0")/pe.py" console "$payload/cli/okilum.exe"
+        required_entries+=(cli/okilum.exe)
+    fi
     cp docs/windows-delivery.md "$payload/README.md"
     channel=$(python3 -c 'import json; print(json.load(open("scripts/windows/channel.json"))["default_channel"])')
     ;;

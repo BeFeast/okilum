@@ -34,6 +34,9 @@ PY
 
 signed_release() {
     local programs=("$payload/okilum.exe" "$payload/okilum-sync-supervisor.exe")
+    if [ -f "$payload/cli/okilum.exe" ]; then
+        programs+=("$payload/cli/okilum.exe")
+    fi
     if [ -f "$payload/pdfium.dll" ]; then
         programs+=("$payload/pdfium.dll")
     fi

@@ -486,6 +486,14 @@ def write_fixtures(vault, specs):
         if kind == 'video':
             generate_video(spec, target)
             continue
+        if kind == 'wav':
+            # Opposite envelopes keep the stereo lanes visually distinguishable.
+            command('ffmpeg', '-y', '-nostdin', '-loglevel', 'error',
+                    '-f', 'lavfi', '-i',
+                    'aevalsrc=(0.08+0.65*lt(t\\,24))*sin(2*PI*220*t)|'
+                    '(0.08+0.65*gte(t\\,24))*sin(2*PI*440*t):s=44100:d=49.1',
+                    '-c:a', 'pcm_s16le', str(target))
+            continue
         require(kind in ('markdown', 'json'), f'Unknown fixture kind: {kind}')
         target.write_bytes(generate_markdown(spec) if kind == 'markdown' else generate_json(spec))
 

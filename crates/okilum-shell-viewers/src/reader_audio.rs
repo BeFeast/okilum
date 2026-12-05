@@ -3,8 +3,11 @@
 use crate::prelude::*;
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use rodio::{Decoder, Sink, Source};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+mod waveform;
 use std::sync::{mpsc, Mutex, OnceLock};
+use waveform::Waveform;
 
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "flac", "ogg"];
 const SEEK_STEP_SECS: f32 = 5.0;
@@ -44,6 +47,7 @@ enum Command {
     SeekRelative(f32),
     Volume(f32),
     Mute(bool),
+    Loop(bool),
 }
 
 struct ActiveSlot {
@@ -106,6 +110,7 @@ struct Playback {
     duration: Option<Duration>,
     volume: f32,
     muted: bool,
+    looping: bool,
 }
 impl Playback {
     fn new(root: PathBuf, rel: String, mixer: rodio::mixer::Mixer) -> anyhow::Result<Self> {
@@ -119,6 +124,7 @@ impl Playback {
             duration: None,
             volume: 0.8,
             muted: false,
+            looping: false,
         };
         playback.load(Duration::ZERO, true)?;
         Ok(playback)
@@ -140,8 +146,8 @@ impl Playback {
     fn load(&mut self, position: Duration, paused: bool) -> anyhow::Result<()> {
         let path = reader_files::checked_path(&self.root, &self.rel)?;
         let mut decoder = Decoder::try_from(std::fs::File::open(path)?)?;
-        self.duration = decoder.total_duration();
-        let position = self.duration.map_or(position, |d| position.min(d));
+        let duration = decoder.total_duration().or(self.duration);
+        let position = duration.map_or(position, |d| position.min(d));
         if !position.is_zero() {
             decoder
                 .try_seek(position)
@@ -155,6 +161,7 @@ impl Playback {
         }
         self.sink.append(decoder);
         self.base = position;
+        self.duration = duration;
         Ok(())
     }
 
@@ -205,6 +212,7 @@ impl Playback {
                 self.muted = muted;
                 self.apply_volume();
             }
+            Command::Loop(looping) => self.looping = looping,
         }
         Ok(())
     }
@@ -219,6 +227,13 @@ impl Playback {
             error: None,
         }
     }
+
+    fn publish(&mut self, state: &mut Snapshot) {
+        // The waveform can finish decoding while the output device is opening
+        // or while a command is in progress.
+        self.duration = self.duration.or(state.duration);
+        *state = self.snapshot();
+    }
 }
 
 fn worker(
@@ -226,6 +241,7 @@ fn worker(
     rel: String,
     receive: mpsc::Receiver<Command>,
     state: Arc<Mutex<Snapshot>>,
+    start: Duration,
 ) {
     let result = (|| -> anyhow::Result<()> {
         // No device is touched until the user presses Play.
@@ -239,18 +255,34 @@ fn worker(
             .open_stream()?;
         stream.log_on_drop(false);
         let mut playback = Playback::new(root, rel, stream.mixer().clone())?;
-        *state.lock().unwrap() = playback.snapshot();
+        playback.duration = playback.duration.or(state.lock().unwrap().duration);
+        if !start.is_zero() {
+            playback.load(start, true)?;
+        }
+        playback.publish(&mut state.lock().unwrap());
         loop {
             match receive.recv_timeout(Duration::from_millis(100)) {
-                Ok(command) => playback.apply(command)?,
+                Ok(command) => {
+                    playback.duration = playback.duration.or(state.lock().unwrap().duration);
+                    playback.apply(command)?;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if playback.looping
+                && !playback.sink.is_paused()
+                && playback.sink.empty()
+                && playback
+                    .duration
+                    .is_some_and(|duration| !duration.is_zero())
+            {
+                playback.load(Duration::ZERO, false)?;
             }
             let mut state = state.lock().unwrap();
             if state.error.is_some() {
                 break;
             }
-            *state = playback.snapshot();
+            playback.publish(&mut state);
         }
         Ok(())
     })();
@@ -275,6 +307,23 @@ pub struct AudioView {
     dragging: bool,
     _probe: Option<Task<()>>,
     _refresh: Option<Task<()>>,
+    file: Option<FileAudio>,
+}
+
+struct FileAudio {
+    waveform: Option<Arc<Waveform>>,
+    cancel: Arc<AtomicBool>,
+    bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    scrub: Option<f32>,
+    timeline_focus: FocusHandle,
+    looping: bool,
+    _task: Task<()>,
+}
+
+impl Drop for FileAudio {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for AudioView {
@@ -286,6 +335,45 @@ impl Drop for AudioView {
 impl AudioView {
     pub fn new(root: PathBuf, rel: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_coordinator(root, rel, shared_coordinator(), window, cx)
+    }
+
+    pub fn new_file(
+        root: PathBuf,
+        rel: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(root.clone(), rel.clone(), window, cx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = cx
+            .background_executor()
+            .spawn(async move { Waveform::load(&root, &rel, &worker_cancel) });
+        let task = cx.spawn(async move |this, cx| {
+            if let Ok(waveform) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    let mut state = this.state.lock().unwrap();
+                    if state.duration.is_none() && !waveform.duration().is_zero() {
+                        state.duration = Some(waveform.duration());
+                    }
+                    drop(state);
+                    if let Some(file) = &mut this.file {
+                        file.waveform = Some(waveform);
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        view.file = Some(FileAudio {
+            waveform: None,
+            cancel,
+            bounds: Default::default(),
+            scrub: None,
+            timeline_focus: cx.focus_handle().tab_stop(true),
+            looping: false,
+            _task: task,
+        });
+        view
     }
 
     fn new_with_coordinator(
@@ -365,6 +453,7 @@ impl AudioView {
             dragging: false,
             _probe,
             _refresh: None,
+            file: None,
         }
     }
 
@@ -410,8 +499,24 @@ impl AudioView {
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let starts_playback = matches!(command, Command::Play);
-        // Sliders and seek keys are inert before first Play; changing volume/mute does not start playback.
         if self.send.is_none() && !starts_playback {
+            if self.file.is_some() {
+                let mut state = self.state.lock().unwrap();
+                if let Some(duration) = state.duration {
+                    match command {
+                        Command::Seek(fraction) => {
+                            state.position = duration.mul_f32(fraction.clamp(0., 1.))
+                        }
+                        Command::SeekRelative(delta) => {
+                            let seconds = (state.position.as_secs_f64() + f64::from(delta))
+                                .clamp(0., duration.as_secs_f64());
+                            state.position = Duration::from_secs_f64(seconds);
+                        }
+                        _ => {}
+                    }
+                }
+                cx.notify();
+            }
             return;
         }
         if self.state.lock().unwrap().error.is_some() {
@@ -428,13 +533,17 @@ impl AudioView {
             }
             let (send, receive) = mpsc::channel();
             let (root, rel, state) = (self.root.clone(), self.rel.clone(), self.state.clone());
+            let start = state.lock().unwrap().position;
             match std::thread::Builder::new()
                 .name("okilum-audio".into())
-                .spawn(move || worker(root, rel, receive, state))
+                .spawn(move || worker(root, rel, receive, state, start))
             {
                 Ok(_) => {
                     let _ = send.send(Command::Volume(self.volume.read(cx).value().start() / 100.));
                     let _ = send.send(Command::Mute(self.muted));
+                    if let Some(file) = &self.file {
+                        let _ = send.send(Command::Loop(file.looping));
+                    }
                     self.send = Some(send);
                 }
                 Err(error) => self.state.lock().unwrap().error = Some(error.to_string()),
@@ -479,14 +588,289 @@ impl AudioView {
     }
 }
 
+impl AudioView {
+    fn scrub(
+        &mut self,
+        position: Point<Pixels>,
+        finish: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = &mut self.file else { return };
+        let Some(bounds) = file
+            .bounds
+            .get()
+            .filter(|bounds| bounds.size.width > px(0.))
+        else {
+            return;
+        };
+        let fraction = ((position.x - bounds.left()) / bounds.size.width).clamp(0., 1.);
+        if finish {
+            file.scrub = None;
+            self.command(Command::Seek(fraction), window, cx);
+        } else {
+            file.scrub = Some(fraction);
+        }
+        cx.notify();
+    }
+
+    fn render_file(
+        &self,
+        file: &FileAudio,
+        state: Snapshot,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = brand::palette(cx);
+        let duration = state.duration.filter(|duration| !duration.is_zero());
+        let fraction = file.scrub.unwrap_or_else(|| {
+            duration.map_or(0., |duration| {
+                (state.position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
+            })
+        });
+        let shown_position = file
+            .scrub
+            .zip(duration)
+            .map_or(state.position, |(fraction, duration)| {
+                duration.mul_f32(fraction)
+            });
+        let waveform = file.waveform.clone();
+        let bounds = file.bounds.clone();
+        let stereo = file.waveform.as_ref().is_some_and(|wave| wave.stereo());
+        let focus = file.timeline_focus.is_focused(window);
+        let timeline = div()
+            .id("audio-waveform")
+            .track_focus(&file.timeline_focus)
+            .relative()
+            .h(px(164.))
+            .rounded_md()
+            .border_1()
+            .border_color(if focus {
+                palette.accent
+            } else {
+                palette.border_subtle
+            })
+            .bg(cx.theme().muted)
+            .overflow_hidden()
+            .when(duration.is_some(), |view| {
+                view.cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            if let Some(file) = &this.file {
+                                file.timeline_focus.focus(window, cx);
+                            }
+                            this.scrub(event.position, false, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        if this.file.as_ref().is_some_and(|file| file.scrub.is_some())
+                            && event.pressed_button == Some(MouseButton::Left)
+                        {
+                            this.scrub(event.position, false, window, cx);
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                            if this.file.as_ref().is_some_and(|file| file.scrub.is_some()) {
+                                this.scrub(event.position, true, window, cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                            if this.file.as_ref().is_some_and(|file| file.scrub.is_some()) {
+                                this.scrub(event.position, true, window, cx);
+                            }
+                        }),
+                    )
+            })
+            .child(
+                canvas(
+                    move |measured, _, _| {
+                        bounds.set(Some(measured));
+                        measured
+                    },
+                    move |_, bounds, window, cx| {
+                        if stereo {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.left(), bounds.top() + bounds.size.height / 2.),
+                                    size(bounds.size.width, px(1.)),
+                                ),
+                                palette.border_subtle,
+                            ));
+                        }
+                        if let Some(waveform) = &waveform {
+                            waveform.paint(bounds, fraction, window, cx);
+                        }
+                        if duration.is_some() {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        bounds.left()
+                                            + (bounds.size.width - px(2.)).max(px(0.)) * fraction,
+                                        bounds.top(),
+                                    ),
+                                    size(px(2.), bounds.size.height),
+                                ),
+                                palette.accent,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .when(stereo, |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_2()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("L"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(relative(0.5))
+                        .mt_2()
+                        .left_2()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("R"),
+                )
+            });
+
+        let play_label = if state.playing { "Pause" } else { "Play" };
+        let mute_label = if self.muted { "Unmute" } else { "Mute" };
+        v_flex()
+            .id("audio-player")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .w_full()
+            .gap_2()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .child(timeline)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .children((0..=4).map(|index| {
+                                div().child(duration.map_or_else(
+                                    || "—".into(),
+                                    |duration| {
+                                        reader_media::media_time(
+                                            duration.mul_f32(index as f32 / 4.),
+                                        )
+                                    },
+                                ))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Button::new("audio-toggle")
+                                    .primary()
+                                    .rounded_full()
+                                    .w(px(46.))
+                                    .h(px(46.))
+                                    .icon(if state.playing {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .accessibility_label(play_label)
+                                    .tooltip(play_label)
+                                    .debug_selector(|| "audio-toggle".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_play(window, cx)
+                                    })),
+                            )
+                            .child(format!(
+                                "{} / {}",
+                                reader_media::media_time(shown_position),
+                                duration
+                                    .map(reader_media::media_time)
+                                    .unwrap_or_else(|| "—".into()),
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("audio-mute")
+                                    .ghost()
+                                    .label(mute_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_mute(window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(94.))
+                                    .child(Slider::new(&self.volume).horizontal()),
+                            )
+                            .child(
+                                Button::new("audio-loop")
+                                    .ghost()
+                                    .icon(IconName::RotateCw)
+                                    .accessibility_label("Loop")
+                                    .tooltip(if file.looping {
+                                        "Turn loop off"
+                                    } else {
+                                        "Turn loop on"
+                                    })
+                                    .selected(file.looping)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(file) = &mut this.file {
+                                            file.looping = !file.looping;
+                                            let looping = file.looping;
+                                            this.command(Command::Loop(looping), window, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(file.waveform.as_ref(), |view, wave| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.text_muted)
+                        .child(wave.metadata()),
+                )
+            })
+            .when_some(state.error, |view, error| {
+                view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+            })
+            .into_any_element()
+    }
+}
+
 fn time(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 impl Render for AudioView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.lock().unwrap().clone();
+        if let Some(file) = &self.file {
+            return self.render_file(file, state, window, cx);
+        }
         let open_root = self.root.clone();
         let open_rel = self.rel.clone();
         v_flex()
@@ -579,6 +963,7 @@ impl Render for AudioView {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -771,6 +1156,24 @@ mod tests {
             playback.apply(Command::Pause).unwrap();
             assert!(!playback.snapshot().playing, "{file}: Pause stops playback");
         }
+    }
+
+    #[test]
+    fn playback_keeps_the_waveform_duration_when_the_header_has_none() {
+        let (mixer, _output) = rodio::mixer::mixer(1, 44100);
+        let mut playback = Playback::new(root(), "tone.wav".into(), mixer).unwrap();
+        // Emulate a decoder that provided no header duration. The view already
+        // measured three seconds while decoding its waveform.
+        playback.duration = None;
+        let duration = Duration::from_secs(3);
+        let mut state = Snapshot {
+            duration: Some(duration),
+            ..Default::default()
+        };
+        playback.publish(&mut state);
+        assert_eq!(state.duration, Some(duration));
+        playback.apply(Command::Seek(0.5)).unwrap();
+        assert_eq!(playback.snapshot().position, Duration::from_millis(1500));
     }
 
     #[test]

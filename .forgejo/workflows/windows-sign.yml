@@ -62,6 +62,7 @@ jobs:
       - name: Sign, package and verify (scripts/windows/package-release.sh)
         env:
           OKILUM_WINDOWS_UNSIGNED_POLICY: fail
+          OKILUM_WINDOWS_REPLAY_PAYLOAD: 'true'
         run: bash scripts/windows/package-release.sh "$RUNNER_TEMP/velopack" target/windows-dist target/windows-release
       - name: Keep the rehearsal output (not published)
         if: always()

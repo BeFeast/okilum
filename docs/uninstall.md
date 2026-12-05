@@ -100,6 +100,10 @@ Velopack starts. The hook removes each Explorer, Markdown Open With and
 `okilum:` registration whose command points to this copy's executable.
 Velopack removes its shortcuts.
 
+The installer adds the console launcher to your user PATH. Open a new
+PowerShell or Windows Terminal session to run `okilum .` from a vault directory.
+After uninstall, open a new session for the PATH change to take effect.
+
 Before the app-data purge, the hook resolves the kept Sync paths and purge
 roots canonically, including junctions, symlinks, 8.3 names and case. A root
 that is itself a junction or symlink is left when Sync's identity is reached
@@ -125,6 +129,7 @@ retrying the in-app uninstall.
 | Install root | `%LOCALAPPDATA%\BeFeast.Okilum\` (`Update.exe`, `Okilum.exe`, `current\`, `packages\` update cache) | Velopack |
 | Uninstall entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\BeFeast.Okilum` | Velopack |
 | Shortcuts | Start menu and desktop `Okilum.lnk` | Velopack |
+| Console command | `current\cli\okilum.exe` in the install root, its directory in `HKCU\Environment\Path` (`REG_EXPAND_SZ`), and the ownership record in `HKCU\Software\BeFeast.Okilum.CliPath` | Velopack removes the file. The hook removes its recorded PATH entry and ownership record, then broadcasts the environment change. A pre-existing PATH entry is kept. |
 | Markdown Open With | `HKCU\Software\Classes\BeFeast.Okilum.Markdown`, value `BeFeast.Okilum.Markdown` in `HKCU\Software\Classes\.md\OpenWithProgids` | hook, when the ProgID command targets this copy |
 | Explorer context menus | Okilum verbs under `HKCU\Software\Classes` | hook, when each verb command targets this copy |
 | `okilum:` links | `HKCU\Software\Classes\okilum` (installed build only; the portable ZIP registers nothing) | hook, when the protocol command targets this copy |

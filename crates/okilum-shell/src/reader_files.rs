@@ -596,7 +596,7 @@ impl Reader {
                 }
                 if reader_audio::eligible(&preview.path) {
                     preview.audio = Some(cx.new(|cx| {
-                        reader_audio::AudioView::new(
+                        reader_audio::AudioView::new_file(
                             self.vault_root.clone(),
                             rel.into(),
                             window,

@@ -1,0 +1,96 @@
+# A portfolio binding wins over a pinned suggestion in the same project.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        cedar:
+          t3: [cedar]
+          env: fixture
+          cadence: hot
+          manager_thread: chosen
+        pine:
+          t3: [pine]
+          env: fixture
+          cadence: daily
+  - path: state/dev/cedar/@index.md
+    kind: text
+    text: '# Cedar Studio'
+  - path: state/dev/pine/@index.md
+    kind: text
+    text: '# Pine Desk'
+t3_projects:
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: '{vault}/state/dev/cedar'}
+    - {id: pine, title: Pine Desk, workspaceRoot: '{vault}/state/dev/pine'}
+  threads:
+    - {id: chosen, projectId: cedar, title: Cedar Lead, status: idle, updatedAt: '{now}'}
+    - {id: decoy, projectId: cedar, title: Cedar Manager, status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+    - {id: pine-decoy, projectId: pine, title: Pine Manager, status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+  conversations:
+    chosen:
+      thread: {id: chosen, projectId: cedar, title: Cedar Lead}
+      runs: [{id: history, status: completed}]
+      attempts: []
+      turnItems:
+        - &reply {id: previous, runId: history, status: completed, threadId: chosen, ordinal: 1, type: assistant_message, text: 'Portfolio manager is ready.'}
+      visibleTurnItems:
+        - {sourceThreadId: chosen, sourceItemId: previous, visibility: local, item: *reply}
+    decoy:
+      thread: {id: decoy, projectId: cedar, title: Cedar Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+    pine-decoy:
+      thread: {id: pine-decoy, projectId: pine, title: Pine Manager}
+      runs: []
+      attempts: []
+      turnItems: []
+      visibleTurnItems: []
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text: Cedar Studio
+  - id: find-cedar
+    type: Cedar Studio
+    wait: 1
+  - id: open-bound-manager
+    keys: [Return]
+    wait: 3
+    region: [806, 38, 560, 720]
+    text_order: [Cedar Lead, Portfolio manager is ready]
+    text_absent: Cedar Manager
+  - id: read-only-manager
+    region: [806, 38, 560, 720]
+    text_absent: Write to manager
+    t3_commands: 0
+  - id: leave-cedar
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-pine
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: find-pine
+    keys: [a]
+    mods: [ctrl]
+    type: Pine Desk
+    wait: 1
+  - id: requires-explicit-selection
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: No manager thread
+    text_absent: Pine Manager
+    t3_commands: 0
