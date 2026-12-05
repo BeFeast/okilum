@@ -248,10 +248,10 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         }
         let weak = cx.entity().downgrade();
         let state = host.session_directory().map(Path::to_path_buf).filter(|_| {
-            host.navigation()
-                .t3
-                .active_entry()
-                .is_some_and(|e| e.peer.is_none())
+            let directory = &host.navigation().t3;
+            directory.active_entry().is_some_and(|entry| {
+                entry.peer.is_none() && matches!(directory.portfolio_manager(entry), Ok(None))
+            })
         });
         let chat = {
             let directory = &host.navigation().t3;
