@@ -605,6 +605,48 @@ fn tier_one_commands_use_exact_effect_rpc_shapes_without_interrupting_a_subscrip
     fixture.finish();
 }
 #[test]
+fn dispatch_rejection_requires_a_receipt_for_the_attempted_command() {
+    let rejected = json!({
+        "_tag": "Failure",
+        "cause": [{
+            "_tag": "Fail",
+            "error": {
+                "_tag": "OrchestrationDispatchCommandError",
+                "message": "Command previously rejected (okilum-original): request closed",
+                "cause": {
+                    "name": "OrchestrationCommandPreviouslyRejectedError",
+                    "message": "Command previously rejected (okilum-original): request closed",
+                },
+            },
+        }],
+    });
+    assert!(is_rejected_command_receipt(&rejected, "okilum-original"));
+    assert!(!is_rejected_command_receipt(&rejected, "okilum-other"));
+    let mut generic = rejected;
+    // Even the same text in a general error does not establish a receipt.
+    generic["cause"][0]["error"]["cause"]["name"] = json!("Error");
+    assert!(!is_rejected_command_receipt(&generic, "okilum-original"));
+
+    let mut rejected_v2 = generic;
+    rejected_v2["cause"][0]["error"] = json!({
+        "_tag": "OrchestrationV2DispatchCommandError",
+        "commandId": "okilum-original",
+        "commandType": "message.dispatch",
+        "message": "Failed to dispatch orchestration V2 command",
+        "cause": {
+            "name": "OrchestratorCommandPreviouslyRejectedError",
+            "message": "Command okilum-original was previously rejected: request closed",
+        },
+    });
+    assert!(is_rejected_command_receipt(&rejected_v2, "okilum-original"));
+    rejected_v2["cause"][0]["error"]["commandId"] = json!("okilum-other");
+    assert!(!is_rejected_command_receipt(
+        &rejected_v2,
+        "okilum-original"
+    ));
+}
+
+#[test]
 fn native_read_only_credentials_never_obtain_a_ticket_for_commands() {
     let fixture = Fixture::start(|listener| {
         thread::sleep(Duration::from_millis(100));

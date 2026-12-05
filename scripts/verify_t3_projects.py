@@ -60,6 +60,7 @@ class Fixture:
         # instead of acknowledging it; a step's `t3_lost_acks` resets it.
         self.receipts = {}
         self.lost_acks = spec.get("lost_acks", 0)
+        self.post_commit_failures = spec.get("post_commit_failures", 0)
         # Opt-in MCP manager tools (#3492): pending ids per thread and recorded sends.
         self.pending = expand(spec.get("pending"))
         self.sends = []
@@ -328,6 +329,15 @@ class Fixture:
             self.lost_acks -= 1
             handler.connection.shutdown(socket.SHUT_RDWR)
             return
+        if exit["_tag"] == "Success" and self.post_commit_failures:
+            self.post_commit_failures -= 1
+            exit = {
+                "_tag": "Failure",
+                "cause": [{"_tag": "Fail", "error": {
+                    "_tag": "OrchestrationDispatchCommandError",
+                    "message": "Post-commit step failed",
+                }}],
+            }
         handler.send_frame({"_tag": "Exit", "requestId": message["id"], "exit": exit})
 
     def observed_sends(self):

@@ -20,10 +20,14 @@ pub struct Record {
     /// the payload is immutable and only a retry of it can settle the outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dispatch_started: bool,
-    /// Topic answers only: T3 explicitly refused this command (a non-success
-    /// exit). T3's receipt for the command ID is then a rejection, so a
-    /// retry cannot deliver it, and only now may a started answer be discarded.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Topic answers only: T3 confirmed a rejected receipt for this command.
+    /// Older records used `rejected` for any failed exit. Ignore that field
+    /// so an unsettled answer can be retried with its original command ID.
+    #[serde(
+        default,
+        rename = "rejected_receipt",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub rejected: bool,
     /// A discarded answer whose dispatch had started. Kept as a tombstone so no
     /// other text is ever retained under the command ID T3 may have recorded.
@@ -406,11 +410,10 @@ impl Journal {
         let sequence = match dispatch(&disk.command) {
             Ok(sequence) => sequence,
             Err(error) => {
-                // Only T3's own non-success exit is a refusal. A lost
-                // acknowledgement, a transport or pairing error keeps the
-                // answer unconfirmed.
+                // T3 can return a failed exit after committing the command.
+                // Only a rejected receipt proves the answer was not delivered.
                 if disk.topic_answer.is_some()
-                    && error == crate::stream::StreamError::Rejected
+                    && error == crate::stream::StreamError::CommandReceiptRejected
                     && !disk.rejected
                 {
                     disk.rejected = true;
@@ -714,7 +717,7 @@ mod tests {
         let a = prepare(OP1, 1, "A").unwrap();
         for failure in [
             crate::stream::StreamError::Closed,
-            crate::stream::StreamError::Rejected,
+            crate::stream::StreamError::CommandReceiptRejected,
         ] {
             assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
         }
@@ -748,7 +751,12 @@ mod tests {
         };
         let a = prepare(OP1, 1, "A").unwrap();
         let path = journal().path(&a.command).unwrap();
-        for failure in [StreamError::Closed, StreamError::PairingRequired] {
+        for failure in [
+            StreamError::Closed,
+            StreamError::PairingRequired,
+            StreamError::Rejected,
+            StreamError::CommandUnconfirmed,
+        ] {
             assert!(journal().send(&a, |_| Err(failure.clone())).is_err());
             let bytes = std::fs::read(&path).unwrap();
             let disk = journal().records().unwrap().pop().unwrap();
@@ -758,7 +766,9 @@ mod tests {
             // A new revision of the same item derives another command ID.
             assert!(prepare(OP2, 2, "B").is_err());
         }
-        assert!(journal().send(&a, |_| Err(StreamError::Rejected)).is_err());
+        assert!(journal()
+            .send(&a, |_| Err(StreamError::CommandReceiptRejected))
+            .is_err());
         let refused = journal().records().unwrap().pop().unwrap();
         assert!(refused.rejected && refused.sequence.is_none());
         let tombstone = journal().discard_topic_answer(&refused).unwrap().unwrap();
@@ -766,10 +776,10 @@ mod tests {
         assert!(prepare(OP2, 2, "B").is_ok());
     }
 
-    /// An acknowledgement after an earlier refusal (T3 had in fact accepted
-    /// the command) settles the answer: it is sent, no longer refused.
+    /// An older journal could call a committed answer rejected after any
+    /// failed exit. Reopen it as unconfirmed and settle it with its receipt.
     #[test]
-    fn a_later_acknowledgement_clears_a_refusal() {
+    fn legacy_rejected_answer_can_settle_with_its_original_receipt() {
         let dir = Directory::new();
         let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
         let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
@@ -778,10 +788,19 @@ mod tests {
                 topic_message(op, "A")
             })
             .unwrap();
-        assert!(journal
-            .send(&a, |_| Err(crate::stream::StreamError::Rejected))
-            .is_err());
-        let sent = journal.send(&a, |_| Ok(5)).unwrap();
+        let mut legacy = serde_json::to_value(&a).unwrap();
+        legacy["dispatch_started"] = Value::Bool(true);
+        legacy["rejected"] = Value::Bool(true);
+        std::fs::write(journal.path(&a.command).unwrap(), legacy.to_string()).unwrap();
+        let retained = journal.records().unwrap().pop().unwrap();
+        assert!(retained.dispatch_started && !retained.rejected);
+        assert!(journal.discard_topic_answer(&retained).is_err());
+        let sent = journal
+            .send(&retained, |command| {
+                assert_eq!(*command, a.command);
+                Ok(5)
+            })
+            .unwrap();
         assert_eq!(sent.sequence, Some(5));
         assert!(!sent.rejected);
         assert_eq!(journal.records().unwrap(), vec![sent]);

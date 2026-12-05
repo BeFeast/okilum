@@ -1623,7 +1623,9 @@ mod tests {
         assert!(journal().discard_topic_answer(&retained).is_err());
         // Only T3's explicit refusal makes it discardable.
         assert!(journal()
-            .send(&retained, |_| Err(okilum_t3::stream::StreamError::Rejected))
+            .send(&retained, |_| {
+                Err(okilum_t3::stream::StreamError::CommandReceiptRejected)
+            })
             .is_err());
         let refused = journal().records().unwrap().pop().unwrap();
         assert_eq!(reconcile(&refused, &open, false), Delivery::Refused);

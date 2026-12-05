@@ -297,7 +297,7 @@ impl Actions {
                     actions.error = Some(
                         if matches!(
                             error.downcast_ref::<StreamError>(),
-                            Some(StreamError::Rejected)
+                            Some(StreamError::CommandUnconfirmed)
                         ) {
                             "T3 did not confirm. Retry the same action or open the thread in T3."
                                 .into()

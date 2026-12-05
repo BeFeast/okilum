@@ -58,6 +58,8 @@ pub enum StreamError {
     IncompatibleProtocol,
     Closed,
     Rejected,
+    CommandUnconfirmed,
+    CommandReceiptRejected,
 }
 
 impl std::fmt::Display for StreamError {
@@ -78,6 +80,8 @@ impl std::fmt::Display for StreamError {
             Self::IncompatibleProtocol => write!(f, "This T3 server does not support orchestration protocol v2"),
             Self::Closed => write!(f, "The T3 stream closed; reconnect with the retained projection"),
             Self::Rejected => write!(f, "T3 refused the thread subscription; open the thread in T3"),
+            Self::CommandUnconfirmed => write!(f, "T3 did not confirm command delivery"),
+            Self::CommandReceiptRejected => write!(f, "T3 recorded a rejection for this command"),
         }
     }
 }
@@ -349,6 +353,7 @@ impl NativeClient {
             closed: false,
             access: self.access.clone(),
         };
+        let command_id = payload["commandId"].as_str().unwrap_or_default();
         rpc.send(json!({"_tag":"Request","id":"1","tag":"orchestration.dispatchCommand","payload":payload,"headers":[]}))?;
         let deadline = Instant::now() + self.timeout;
         loop {
@@ -369,10 +374,15 @@ impl NativeClient {
                 Some("Ping") => rpc.send(json!({"_tag":"Pong"}))?,
                 Some("Pong") => {}
                 Some("Exit") if value["requestId"] == "1" => {
-                    if value["exit"]["_tag"] != "Success" {
-                        return Err(StreamError::Rejected);
+                    let exit = &value["exit"];
+                    if exit["_tag"] != "Success" {
+                        return Err(if is_rejected_command_receipt(exit, command_id) {
+                            StreamError::CommandReceiptRejected
+                        } else {
+                            StreamError::CommandUnconfirmed
+                        });
                     }
-                    return value["exit"]["value"]["sequence"]
+                    return exit["value"]["sequence"]
                         .as_u64()
                         .filter(|v| *v <= 9_007_199_254_740_991)
                         .ok_or(StreamError::Protocol("invalid command acknowledgement"));
@@ -578,6 +588,37 @@ impl NativeClient {
         subscription
             .send(json!({"_tag":"Request","id":"1","tag":tag,"payload":payload,"headers":[]}))?;
         Ok(subscription)
+    }
+}
+
+/// T3 wraps the engine's receipt lookup error in the dispatch RPC error.
+/// Effect encodes its cause as an Error's name and message. Match the receipt
+/// error for the command we sent, since the outer failure can follow a commit.
+fn is_rejected_command_receipt(exit: &Value, command_id: &str) -> bool {
+    let Some([reason]) = exit["cause"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let error = &reason["error"];
+    let cause = &error["cause"];
+    if exit["_tag"] != "Failure" || reason["_tag"] != "Fail" || command_id.is_empty() {
+        return false;
+    }
+    let Some(message) = cause["message"].as_str() else {
+        return false;
+    };
+    match (error["_tag"].as_str(), cause["name"].as_str()) {
+        (
+            Some("OrchestrationDispatchCommandError"),
+            Some("OrchestrationCommandPreviouslyRejectedError"),
+        ) => message.starts_with(&format!("Command previously rejected ({command_id}): ")),
+        (
+            Some("OrchestrationV2DispatchCommandError"),
+            Some("OrchestratorCommandPreviouslyRejectedError"),
+        ) => {
+            error["commandId"] == command_id
+                && message.starts_with(&format!("Command {command_id} was previously rejected: "))
+        }
+        _ => false,
     }
 }
 
