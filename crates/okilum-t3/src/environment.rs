@@ -118,18 +118,6 @@ impl Environment {
             .to_ascii_lowercase()
     }
 
-    /// Whether the server runs on this machine: its host is loopback
-    /// (`localhost`, 127.0.0.0/8, `::1`). The project terminal uses the same
-    /// rule to choose between a local shell and ssh.
-    pub fn on_this_machine(&self) -> bool {
-        match self.origin.host() {
-            Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        }
-    }
-
     /// The MCP endpoint, which is also the OAuth `resource` indicator.
     pub fn mcp_url(&self) -> Url {
         self.endpoint("/mcp")

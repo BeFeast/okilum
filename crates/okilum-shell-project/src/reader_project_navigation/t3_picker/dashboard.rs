@@ -2161,12 +2161,9 @@ mod tests {
             vault_name: None,
             linked_vault_issue: None,
             workspace_root: None,
-            workspace_vault_folder: None,
-            workspace_real_root: None,
             cadence: None,
             archived: false,
             repository: None,
-            repository_name: None,
             activity: Default::default(),
             threads: Vec::new(),
             project: Project {

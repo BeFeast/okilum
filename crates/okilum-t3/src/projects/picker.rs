@@ -205,16 +205,11 @@ pub struct T3Entry {
     pub vault_name: Option<String>,
     pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
     pub workspace_root: Option<String>,
-    pub workspace_vault_folder: Option<PathBuf>,
-    /// The workspace root's real path, resolved off the UI thread like
-    /// `workspace_vault_folder`; `None` when a local root does not resolve.
-    /// A linked project's root is kept as its machine reports it. Portfolio
-    /// name matching uses its folder name.
-    pub workspace_real_root: Option<PathBuf>,
+    /// The portfolio cadence; `None` when the open vault has no portfolio.
     pub cadence: Option<Cadence>,
+    /// A scratch workspace or one in an archived or read-only vault.
     pub archived: bool,
     pub repository: Option<String>,
-    pub repository_name: Option<String>,
     pub project: Project,
     pub activity: catalog::Activity,
     pub threads: Vec<T3Thread>,

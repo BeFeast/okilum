@@ -1,5 +1,6 @@
 # Open Projects with a portfolio in the current vault. Pinned projects lead,
 # then hot projects newest first, then daily projects including a vault-only area.
+# Every goal binds its T3 projects by explicit `t3:` IDs only.
 appearance: light
 note: '# Portfolio workspace'
 features:
@@ -20,6 +21,7 @@ generate:
           title: Studio Alpha
           cadence: hot
         orchard:
+          t3: [orch]
           vault: state/dev/orchard
           title: Orchard Beta
           cadence: hot

@@ -221,7 +221,6 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             #[cfg(not(any(test, feature = "test-support")))]
             let fixture = None;
             let alias = environment.alias.clone();
-            let on_this_machine = environment.on_this_machine();
             let gateway = this
                 .update(cx, |_, cx| {
                     picker_gateway(environment, fixture, access.clone(), cx)
@@ -267,7 +266,6 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     open_vaults.clone(),
                     &catalog,
                     None,
-                    on_this_machine,
                     &mut paths,
                 )
                 .await;
@@ -303,7 +301,6 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     open_vaults.clone(),
                     &catalog,
                     None,
-                    on_this_machine,
                     &mut paths,
                 )
                 .await;
@@ -389,7 +386,6 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     open_vaults.clone(),
                                     &catalog,
                                     None,
-                                    on_this_machine,
                                     &mut paths,
                                 )
                                 .await;
@@ -496,12 +492,9 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
-                workspace_vault_folder: None,
-                workspace_real_root: None,
                 cadence: None,
                 archived: false,
                 repository: None,
-                repository_name: None,
                 activity: Default::default(),
                 threads: Vec::new(),
                 project: Project {
@@ -551,12 +544,9 @@ pub fn start_vault_dashboard<H: Host>(
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
-        workspace_vault_folder: None,
-        workspace_real_root: None,
         cadence: None,
         archived: false,
         repository: None,
-        repository_name: None,
         activity: Default::default(),
         threads: Vec::new(),
         project: Project {
@@ -777,7 +767,6 @@ impl PathCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
@@ -786,7 +775,6 @@ async fn make_snapshot(
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
-    server_on_this_machine: bool,
 ) -> Snapshot {
     make_snapshot_cached(
         executor,
@@ -796,7 +784,6 @@ async fn make_snapshot(
         open_vaults,
         catalog,
         peer,
-        server_on_this_machine,
         &mut PathCache::default(),
     )
     .await
@@ -811,7 +798,6 @@ async fn make_snapshot_cached(
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
     peer: Option<okilum_t3::ServerIdentity>,
-    server_on_this_machine: bool,
     paths: &mut PathCache,
 ) -> Snapshot {
     let threads = catalog.threads.clone();
@@ -891,7 +877,6 @@ async fn make_snapshot_cached(
                             &cache.known_vaults,
                             alias.as_deref(),
                             peer.as_ref(),
-                            server_on_this_machine,
                             &row,
                         ),
                     };
@@ -940,20 +925,17 @@ fn path_work(
     known_vaults: &[PathBuf],
     alias: Option<&str>,
     peer: Option<&okilum_t3::ServerIdentity>,
-    server_on_this_machine: bool,
     row: &okilum_t3::Project,
 ) -> PathWork {
-    // The one locality gate: only a workspace on the main connection to a
-    // server on this machine is looked up on the local filesystem; any other
-    // only as a resolved local vault copy.
-    let local = peer.is_none() && server_on_this_machine;
-    let portfolio::WorkspacePaths {
-        vault: resolved,
-        linked_vault_issue,
-        workspace_vault_folder,
-        workspace_real_root,
-        archived,
-    } = portfolio::WorkspacePaths::resolve(vault, known_vaults, row, local);
+    let (resolved, linked_vault_issue) = if peer.is_none() {
+        (catalog::resolve_vault(vault, known_vaults, row), None)
+    } else {
+        match catalog::resolve_linked_vault(vault, known_vaults, row) {
+            Ok(resolved) => (resolved, None),
+            Err(issue) => (None, Some(issue)),
+        }
+    };
+    let archived = portfolio::archived_workspace(&row.workspace_root, resolved.as_ref());
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());
@@ -987,7 +969,7 @@ fn path_work(
         .unwrap_or_default();
     let logo = if row.project_icon.is_some() {
         None
-    } else if !local {
+    } else if peer.is_some() {
         resolved
             .as_ref()
             .filter(|vault| vault.from_workspace_root)
@@ -1012,10 +994,6 @@ fn path_work(
         entry: T3Entry {
             activity: Default::default(),
             threads: Vec::new(),
-            repository_name: row
-                .repository_identity
-                .as_ref()
-                .and_then(|identity| identity.name.clone()),
             repository: row
                 .repository_identity
                 .and_then(|identity| identity.display_name),
@@ -1030,8 +1008,6 @@ fn path_work(
             vault_name,
             linked_vault_issue,
             workspace_root: Some(workspace_root.clone()),
-            workspace_vault_folder,
-            workspace_real_root,
             cadence: None,
             archived,
             project: Project {

@@ -45,84 +45,35 @@ Pinned. Priority groups can include local and linked T3 projects. They use
 the same newest-first activity order as **By activity**. Weekly projects
 remain in their ordinary sections. Parked projects are searchable in Groups.
 
-An entry (a goal) can name explicit T3 IDs in `t3`, scope them to an
-environment with `env`, declare a `vault` folder and set `title`. When an
-entry omits `vault`, a sibling area named after the project key can supply the
-folder. An entry with a local vault folder can open that folder's dashboard
-even when it has no T3 project.
+An entry (a goal) names the T3 projects it promotes in `t3` (project IDs),
+can scope them to an environment with `env`, declare a `vault` folder and set
+`title`. When an entry omits `vault`, a sibling area named after the project key
+can supply the folder. An entry with a local vault folder can open that
+folder's dashboard even when it has no T3 project.
 
 ### Assignment rule
 
-`portfolio::assign` implements this table in one function; the unit test
-`assignment_rule_table` has one case per row and runs each case with the
-input order and the activity dates reversed.
+Only explicit `t3` IDs bind a T3 project to a goal. `portfolio::assign`
+implements the table; the unit test `assignment_rule_table` has one case per
+row and runs each case with the input order and the activity dates reversed.
 
-**Precondition: local filesystem.** Every input the rules read from a
-workspace path is built in one place, `portfolio::WorkspacePaths::resolve`,
-which the picker's catalog work (`path_work`) calls. A workspace's path is
-looked up on this machine's filesystem only when the workspace is local: it is
-on the main T3 connection and that server runs on this machine (loopback
-address). Any other workspace, on the main connection to a server on another
-machine or on a linked machine, is looked up only as a resolved local copy of a
-known vault, matched by vault directory name and path inside it. Without that
-copy it has no workspace vault folder (no T2), no lifecycle metadata (C2 sees
-only the `qa-evidence`/`fixture-*` path components) and no real path: T1 uses
-the path its server reports. Something at the same path on this machine (a
-directory, a symlink, an ancestor's vault descriptor) is never consulted.
-
-**Classification comes first.**
-
-| Row | Condition | Effect |
-|---|---|---|
-| C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or an archived or read-only vault. Classified from the declared path, so it holds after the folder is deleted or before it syncs | The goal promotes no T3 project, whatever the match. It neither binds nor blocks. Its folder-only row appears only in search, tagged `archived` |
-| C4 | Goal folder missing: `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping the vault) | Same as C1: the goal promotes nothing, neither binds nor blocks, and has no folder-only row. A missing folder is never treated as clean. A goal without `vault:` whose default `state/dev/<key>` folder is absent simply has no folder |
-| C2 | The T3 project is archived (T3's flag, or a scratch or archived workspace; lifecycle metadata only under the precondition) | It neither binds nor blocks |
-| C3 | The goal sets `env` | Only T3 projects in that environment are candidates |
-
-**Match tiers** for one goal and one T3 project, strongest first:
-
-| Tier | Match | Within the tier |
-|---|---|---|
-| T3 | The project ID (or its executor project) is listed in `t3` | — |
-| T2 | The workspace's real path, as the catalog resolves it (the canonical workspace root, or a linked project's resolved local vault folder), is inside the goal's real folder | The deeper folder wins |
-| T1 | The repository name, repository or the folder name of the workspace path equals the key. Which path: a workspace whose T3 server runs on this machine (loopback address) uses its real path, resolved as for T2, and a root that does not resolve has no folder name to match; any other workspace (the main connection to a server on another machine, or a linked project) uses the path its server reports | — |
-| tie-break | In any tier, a project that also matches the key by name ranks above one that does not | |
-
-A vault folder the project only tracks does not count as a T2 match.
-
-| Row | Case | Result |
-|---|---|---|
-| T2-S | Symlinked workspace: the workspace root is a path inside the goal folder that links to a checkout outside the vault | No T2 match; the checkout is matched where its target lives. It receives no vault folder, and the goal keeps its folder-only row |
-| T2-R | The workspace root does not resolve (missing, dangling link) | No T2 match |
-| T1-S | Workspace opened through a symlink whose link name matches a goal but whose real path does not | On a server on this machine: no T1 match by the link name; it can match only by its real folder name or repository |
-| T1-R | Main connection to a T3 server on another machine; the workspace path exists only on that server and its folder name is the only match | T1 match by the reported folder name; the project binds to the goal and the goal has no folder-only row |
-| P-C2 | Main connection to a T3 server on another machine; the reported path is absent here, and a local ancestor of that path holds an unrelated read-only vault descriptor | Not archived: the descriptor is not read. T1 match by the reported folder name; the project binds and the goal has no folder-only row |
-| P-T2 | Main connection to a T3 server on another machine; the reported path exists here as a symlink into another goal's folder | No T2 match: the symlink is not followed. The project binds by T1 to the goal named like its folder; the other goal keeps its folder-only row |
-
-**Assignment** (activity and list order take no part):
+Automatic matching: see #3593.
 
 | Row | Situation | Result |
 |---|---|---|
-| A1 | A project's strongest match is one goal | It is a clear candidate for that goal |
-| A1 | A project ranks equally for two or more goals | It binds none of them and blocks each of them as an unclear candidate |
-| A2 | The goal's strongest candidate is T3 | Every clear T3 candidate binds; one goal can name several projects. A project listed equally by two goals binds neither |
-| A3 | The goal's strongest candidate is T2 or T1 | It binds only when exactly one candidate has that rank and the candidate is clear |
-| A3 | Two candidates share the goal's strongest rank, or the strongest is unclear | Nobody binds; the goal keeps its folder-only row until `t3` names a project |
-| A3 | A clear candidate outranks an unclear one | The clear candidate binds |
-| A4 | A project is unclear between two goals and one of them is bound to another project | The project is not reassigned to the remaining goal; there is no second pass |
+| A1 | A goal's `t3` lists the project ID (or its executor project) | The project binds: it takes the goal's cadence and `title`. One goal can list several projects |
+| A2 | Two or more goals list the same ID | The project binds to none of them and stays `weekly`; each goal keeps its folder-only row |
+| A3 | No goal lists the project, even if its folder or repository is named like a goal or lies in a goal's folder | The project stays `weekly` in its ordinary section |
+| C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or archived or read-only lifecycle on the folder or an ancestor up to the vault root | The goal binds nothing and does not count for A2. Its folder-only row appears only in search, tagged `archived` |
+| C4 | `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping) | Same as C1, without a folder-only row |
+| C2 | The T3 project is archived (T3's flag, a scratch path, or archived or read-only lifecycle in the vault the catalog resolved from its workspace root) | It binds to no goal |
+| C3 | The goal sets `env` | Only projects in that environment bind |
+| B1 | A bound project already has a vault folder, or a linked-vault issue | It keeps its own folder or the issue; otherwise it takes the goal's folder |
+| B2 | A goal with a folder and no bound project | One folder-only row with the goal's cadence |
 
-**Effects.**
-
-| Row | Case | Result |
-|---|---|---|
-| B1 | A bound project | Takes the goal's cadence and `title`. It takes the goal's folder only when it has no vault folder of its own and no linked-vault issue. A project with its own folder keeps it; a linked project with no local copy or several local copies keeps that issue visible and gets no folder |
-| B2 | A goal with a folder and no bound project | One folder-only row with the goal's cadence, archived under C1 |
-| B3 | Every unbound project | Stays `weekly` in its ordinary section |
-
-Workspaces in read-only or archived vaults and workspaces under a
-`qa-evidence` or `fixture-*` path component appear only in search with an
-`archived` tag. A workspace that is not local takes lifecycle metadata only
-from its resolved local vault copy (see the precondition). T3's own archive and delete flags still apply.
+Workspaces under a `qa-evidence` or `fixture-*` path component, and those whose
+resolved vault folder is archived or read-only, appear only in search with an
+`archived` tag. T3's own archive and delete flags still apply.
 
 Run `scripts/verify t3-projects-picker-portfolio` to exercise this projection
 with a synthetic vault and T3 directory.

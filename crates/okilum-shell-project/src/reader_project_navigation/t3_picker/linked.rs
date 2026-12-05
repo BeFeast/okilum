@@ -468,7 +468,6 @@ async fn refresh_machine<H: Host>(
             vaults.open.clone(),
             catalog,
             Some(identity.clone()),
-            false,
         )
         .await
     };
