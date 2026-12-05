@@ -146,8 +146,8 @@ impl Playback {
     fn load(&mut self, position: Duration, paused: bool) -> anyhow::Result<()> {
         let path = reader_files::checked_path(&self.root, &self.rel)?;
         let mut decoder = Decoder::try_from(std::fs::File::open(path)?)?;
-        self.duration = decoder.total_duration();
-        let position = self.duration.map_or(position, |d| position.min(d));
+        let duration = decoder.total_duration().or(self.duration);
+        let position = duration.map_or(position, |d| position.min(d));
         if !position.is_zero() {
             decoder
                 .try_seek(position)
@@ -161,6 +161,7 @@ impl Playback {
         }
         self.sink.append(decoder);
         self.base = position;
+        self.duration = duration;
         Ok(())
     }
 
@@ -226,6 +227,13 @@ impl Playback {
             error: None,
         }
     }
+
+    fn publish(&mut self, state: &mut Snapshot) {
+        // The waveform can finish decoding while the output device is opening
+        // or while a command is in progress.
+        self.duration = self.duration.or(state.duration);
+        *state = self.snapshot();
+    }
 }
 
 fn worker(
@@ -247,13 +255,17 @@ fn worker(
             .open_stream()?;
         stream.log_on_drop(false);
         let mut playback = Playback::new(root, rel, stream.mixer().clone())?;
+        playback.duration = playback.duration.or(state.lock().unwrap().duration);
         if !start.is_zero() {
             playback.load(start, true)?;
         }
-        *state.lock().unwrap() = playback.snapshot();
+        playback.publish(&mut state.lock().unwrap());
         loop {
             match receive.recv_timeout(Duration::from_millis(100)) {
-                Ok(command) => playback.apply(command)?,
+                Ok(command) => {
+                    playback.duration = playback.duration.or(state.lock().unwrap().duration);
+                    playback.apply(command)?;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -270,7 +282,7 @@ fn worker(
             if state.error.is_some() {
                 break;
             }
-            *state = playback.snapshot();
+            playback.publish(&mut state);
         }
         Ok(())
     })();
@@ -1144,6 +1156,24 @@ mod tests {
             playback.apply(Command::Pause).unwrap();
             assert!(!playback.snapshot().playing, "{file}: Pause stops playback");
         }
+    }
+
+    #[test]
+    fn playback_keeps_the_waveform_duration_when_the_header_has_none() {
+        let (mixer, _output) = rodio::mixer::mixer(1, 44100);
+        let mut playback = Playback::new(root(), "tone.wav".into(), mixer).unwrap();
+        // Emulate a decoder that provided no header duration. The view already
+        // measured three seconds while decoding its waveform.
+        playback.duration = None;
+        let duration = Duration::from_secs(3);
+        let mut state = Snapshot {
+            duration: Some(duration),
+            ..Default::default()
+        };
+        playback.publish(&mut state);
+        assert_eq!(state.duration, Some(duration));
+        playback.apply(Command::Seek(0.5)).unwrap();
+        assert_eq!(playback.snapshot().position, Duration::from_millis(1500));
     }
 
     #[test]
