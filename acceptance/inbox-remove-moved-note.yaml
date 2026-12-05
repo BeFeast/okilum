@@ -47,6 +47,7 @@ steps:
   - id: capture-is-pending
     click: [1126, 74]
     wait: 1.5
+    region: [550, 85, 265, 140]
     text: Field capture
   - id: open-moved-note
     click_word: capture
@@ -79,6 +80,7 @@ steps:
   - id: undo-restores-the-row
     click: [1126, 74]
     wait: 0.8
+    region: [550, 85, 265, 140]
     text: Field capture
   - id: reopen-restored-note
     click_word: capture
@@ -101,12 +103,13 @@ steps:
   - id: removal-leaves-other-items-pending
     click: [1126, 74]
     wait: 0.8
+    region: [550, 85, 265, 140]
     text: Pending sketch
     text_absent: Field capture
   - id: restart
     restart: true
     wait: 1.5
-    text: Start here before opening Inbox
+    text: Full transcript
   - id: inbox-menu-after-restart
     click: [1312, 22]
     hover: [700, 400]
@@ -116,6 +119,7 @@ steps:
   - id: removal-persists
     click: [1126, 74]
     wait: 1
+    region: [550, 85, 265, 140]
     text: Pending sketch
     text_absent: Field capture
     vault_file_bytes:
