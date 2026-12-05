@@ -44,7 +44,8 @@ When the open vault has `state/dev/portfolio/goals.yaml`, Groups shows
 Pinned. Priority groups can include local and linked T3 projects. They use
 the same newest-first activity order as **By activity**. Weekly projects
 remain in their ordinary sections, which keep the order they have without a
-portfolio. Parked projects are searchable in Groups.
+portfolio: a goal's `title` relabels the row but the T3 name keeps sorting it.
+Parked projects are searchable in Groups.
 
 An entry (a goal) names the T3 projects it promotes in `t3` (project IDs),
 can scope them to an environment with `env`, declare a `vault` folder and set
