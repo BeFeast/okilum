@@ -108,10 +108,15 @@ pub(super) fn reader_more_menu(
                     ))
                 },
             )
-            .item(app_section(
-                "Logs",
-                reader_project_navigation::Section::Logs,
-            ))
+            .when(
+                reader_features::enabled(reader_features::Feature::Logs, cx),
+                |menu| {
+                    menu.item(app_section(
+                        "Logs",
+                        reader_project_navigation::Section::Logs,
+                    ))
+                },
+            )
             .when(
                 cfg!(all(unix, feature = "brain"))
                     && reader_features::enabled(reader_features::Feature::SecondBrain, cx),

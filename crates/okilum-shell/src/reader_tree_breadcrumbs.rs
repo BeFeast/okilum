@@ -538,6 +538,50 @@ mod tests {
 
     /// #3182 review: from another app section (here Logs, as from the More
     /// menu) a newly created daily note comes on screen on the first press.
+    /// #3598: Logs is an optional module, independent of Agents. Turning it
+    /// off while the Logs section is on screen returns the window to the
+    /// Reader, and the section stays closed while Logs is off.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn issue3598_turning_logs_off_leaves_the_logs_section(cx: &mut TestAppContext) {
+        let (reader, visual, _temp) = fixture(cx);
+        // Logs does not depend on Agents: its section opens with Agents off.
+        visual.update(|_, cx| {
+            reader_features::set_enabled(reader_features::Feature::Agents, false, cx)
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |view, window, cx| {
+            view.show_app_section(reader_project_navigation::Section::Logs, window, cx)
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |view, _| {
+            assert!(
+                view.project_navigation.section == reader_project_navigation::Section::Logs,
+                "control: the Logs section is on screen while Logs is on"
+            )
+        });
+        visual.update(|_, cx| {
+            reader_features::set_enabled(reader_features::Feature::Logs, false, cx)
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |view, _| {
+            assert!(
+                view.project_navigation.section == reader_project_navigation::Section::Reader,
+                "turning Logs off returns to the Reader"
+            )
+        });
+        reader.update_in(visual, |view, window, cx| {
+            view.show_app_section(reader_project_navigation::Section::Logs, window, cx)
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |view, _| {
+            assert!(
+                view.project_navigation.section == reader_project_navigation::Section::Reader,
+                "with Logs off its section does not open"
+            )
+        });
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn issue3182_todays_note_from_logs_section_shows_the_new_note(cx: &mut TestAppContext) {

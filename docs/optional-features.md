@@ -1,8 +1,13 @@
 # Optional features (#2091, #2092)
 
 Okilum starts as a Markdown editor/viewer. Settings → Features contains Agents
-(Projects/Board/Manager/T3), Second brain and Sync. A new profile starts with all
-three off, including profiles with old connection records but no feature choices.
+(Projects/Board/Manager/T3), Second brain, Sync and Logs. A new profile starts with all
+four off, including profiles with old connection records but no feature choices.
+Logs (#3598) covers the remote log sources of the ⋯ → Logs section (Kibana, HTTPS
+log files); with it off the ⋯ menu has no Logs entry, and turning it off while that
+section is shown returns to the Reader. The section opens with Agents off.
+Opening local log files stays core.
+Saved sources, regexes and credentials are kept (`acceptance/logs-feature-switch.yaml`).
 Settings → Sync is always visible on Linux/macOS. Selecting it or the main menu’s
 Share with another computer… entry enables only Sync on first use (#2419), with
 the same failed-save boundary as the welcome action. Opening another Settings

@@ -319,7 +319,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.read_only {
+        let logs_off = section == Section::Logs
+            && !reader_features::enabled(reader_features::Feature::Logs, cx);
+        if !self.read_only && !logs_off {
             show_app_section(self, section, window, cx);
         }
     }

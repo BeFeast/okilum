@@ -386,7 +386,9 @@ pub fn show_app_section<H: Host>(
     window: &mut Window,
     cx: &mut Context<H>,
 ) {
-    if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+    // Logs is its own module (#3598): the caller checks that switch, so its
+    // section opens with Agents off. Every other section belongs to Agents.
+    if section != Section::Logs && !reader_features::enabled(reader_features::Feature::Agents, cx) {
         return;
     }
     host.cancel_workspace_restore();

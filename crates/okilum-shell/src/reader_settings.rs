@@ -2832,6 +2832,7 @@ mod tests {
                 Feature::Agents => "settings-feature-agents",
                 Feature::SecondBrain => "settings-feature-second_brain",
                 Feature::Sync => "settings-feature-sync",
+                Feature::Logs => "settings-feature-logs",
             };
             let toggle = visual.debug_bounds(selector).unwrap();
             visual.simulate_click(toggle.center(), Modifiers::default());

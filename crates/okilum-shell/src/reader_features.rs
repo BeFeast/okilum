@@ -14,14 +14,17 @@ pub(crate) enum Feature {
     Agents,
     SecondBrain,
     Sync,
+    /// Remote log sources (#3598). Local log files open without it.
+    Logs,
 }
 impl Feature {
-    pub(crate) const ALL: [Self; 3] = [Self::Agents, Self::SecondBrain, Self::Sync];
+    pub(crate) const ALL: [Self; 4] = [Self::Agents, Self::SecondBrain, Self::Sync, Self::Logs];
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Agents => "agents",
             Self::SecondBrain => "second_brain",
             Self::Sync => "sync",
+            Self::Logs => "logs",
         }
     }
     pub(crate) fn label(self) -> &'static str {
@@ -29,6 +32,7 @@ impl Feature {
             Self::Agents => "Agents",
             Self::SecondBrain => "Second brain",
             Self::Sync => "Sync",
+            Self::Logs => "Logs",
         }
     }
     pub(crate) fn available(self) -> bool {
@@ -36,6 +40,7 @@ impl Feature {
             Self::Agents => true,
             Self::SecondBrain => cfg!(all(unix, feature = "brain")),
             Self::Sync => cfg!(any(target_os = "linux", target_os = "macos", windows)),
+            Self::Logs => true,
         }
     }
     pub(crate) fn description(self) -> &'static str {
@@ -50,6 +55,9 @@ impl Feature {
             Self::Sync => {
                 "Keep folders in sync. Choose and connect a folder when you first use it."
             }
+            Self::Logs => {
+                "Remote log sources: Kibana and HTTPS log files. Local log files always open."
+            }
         }
     }
     fn index(self) -> usize {
@@ -57,6 +65,7 @@ impl Feature {
             Self::Agents => 0,
             Self::SecondBrain => 1,
             Self::Sync => 2,
+            Self::Logs => 3,
         }
     }
 }
@@ -66,6 +75,7 @@ struct Saved {
     agents: bool,
     second_brain: bool,
     sync: bool,
+    logs: bool,
 }
 impl Saved {
     fn get(self, feature: Feature) -> bool {
@@ -73,6 +83,7 @@ impl Saved {
             Feature::Agents => self.agents,
             Feature::SecondBrain => self.second_brain,
             Feature::Sync => self.sync,
+            Feature::Logs => self.logs,
         }
     }
     fn set(&mut self, feature: Feature, value: bool) {
@@ -80,6 +91,7 @@ impl Saved {
             Feature::Agents => self.agents = value,
             Feature::SecondBrain => self.second_brain = value,
             Feature::Sync => self.sync = value,
+            Feature::Logs => self.logs = value,
         }
     }
 }
@@ -87,7 +99,7 @@ impl Saved {
 #[derive(Clone)]
 pub(crate) struct Features {
     saved: Saved,
-    permits: [NetworkAccess; 3],
+    permits: [NetworkAccess; 4],
     path: Option<PathBuf>,
     error: Option<String>,
 }
@@ -296,6 +308,11 @@ impl Reader {
             if self.project_navigation.section == reader_project_navigation::Section::Projects {
                 self.project_navigation.section = reader_project_navigation::Section::Reader;
             }
+        }
+        if !enabled(Feature::Logs, cx)
+            && self.project_navigation.section == reader_project_navigation::Section::Logs
+        {
+            self.project_navigation.section = reader_project_navigation::Section::Reader;
         }
         self.refresh_palette_sections(cx);
         cx.notify();
@@ -517,6 +534,7 @@ pub(crate) fn enable_test_modules(cx: &mut App) {
                 agents: true,
                 second_brain: true,
                 sync: true,
+                logs: true,
             },
             None,
         ));
