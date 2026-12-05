@@ -1,16 +1,15 @@
 //! Native launcher: preserve Cargo's arguments without cmd.exe re-parsing.
 use std::{
     env,
-    ffi::OsString,
+    ffi::OsStr,
     process::{Command, ExitCode},
 };
 
-fn portable_shaders(args: &[OsString]) -> bool {
-    args.windows(2)
-        .any(|pair| pair[0] == "--crate-name" && pair[1] == "gpui_windows")
-        && args
-            .windows(2)
-            .any(|pair| pair[0] == "--target" && pair[1] == "x86_64-pc-windows-msvc")
+fn portable_shaders() -> bool {
+    // This wrapper is used only for native Windows packaging. Cargo identifies
+    // each target in the environment even when it passes rustc an argument file.
+    env::var_os("CARGO_PKG_NAME").as_deref() == Some(OsStr::new("gpui-pre-windows"))
+        && env::var_os("CARGO_CRATE_NAME").as_deref() == Some(OsStr::new("gpui_windows"))
 }
 
 fn main() -> ExitCode {
@@ -19,10 +18,9 @@ fn main() -> ExitCode {
         eprintln!("windows-rustc: missing compiler");
         return ExitCode::FAILURE;
     };
-    let args: Vec<_> = arguments.collect();
     let mut command = Command::new(compiler);
-    command.args(&args);
-    if portable_shaders(&args) {
+    command.args(arguments);
+    if portable_shaders() {
         command.env("CARGO_MANIFEST_DIR", "gpui-shaders");
     }
     match command.status() {
