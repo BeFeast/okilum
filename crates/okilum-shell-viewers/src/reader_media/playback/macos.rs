@@ -106,11 +106,22 @@ unsafe impl Encode for CGAffineTransform {
     const ENCODING: Encoding = Encoding::Struct("CGAffineTransform", &[f64::ENCODING; 6]);
 }
 
+/// Opaque `CGImageRef`.
+#[repr(C)]
+struct CGImage {
+    _private: [u8; 0],
+}
+
+// SAFETY: `CGImageRef` is encoded as `^{CGImage=}`; objc2 checks this in debug builds.
+unsafe impl RefEncode for CGImage {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGImageGetWidth(image: *mut c_void) -> usize;
-    fn CGImageGetHeight(image: *mut c_void) -> usize;
-    fn CGImageRelease(image: *mut c_void);
+    fn CGImageGetWidth(image: *mut CGImage) -> usize;
+    fn CGImageGetHeight(image: *mut CGImage) -> usize;
+    fn CGImageRelease(image: *mut CGImage);
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
     fn CGColorSpaceRelease(space: *mut c_void);
     fn CGBitmapContextCreate(
@@ -122,7 +133,7 @@ extern "C" {
         space: *mut c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
-    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *mut c_void);
+    fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *mut CGImage);
     fn CGContextRelease(context: *mut c_void);
 }
 
@@ -197,7 +208,7 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
         let zero = CMTime::from_duration(Duration::ZERO);
         let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
         let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
-        let image: *mut c_void = msg_send![&*generator, copyCGImageAtTime: CMTime::from_duration(at),
+        let image: *mut CGImage = msg_send![&*generator, copyCGImageAtTime: CMTime::from_duration(at),
             actualTime: std::ptr::null_mut::<CMTime>(), error: std::ptr::null_mut::<*mut NSError>()];
         anyhow::ensure!(
             !image.is_null(),
@@ -213,7 +224,7 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
     })
 }
 
-unsafe fn draw_poster(image: *mut c_void) -> anyhow::Result<image::RgbaImage> {
+unsafe fn draw_poster(image: *mut CGImage) -> anyhow::Result<image::RgbaImage> {
     let width = CGImageGetWidth(image);
     let height = CGImageGetHeight(image);
     anyhow::ensure!(
@@ -668,6 +679,16 @@ mod tests {
         let bogus = dir.path().join("bogus.mp4");
         std::fs::write(&bogus, b"not a movie").unwrap();
         assert!(Player::open(&bogus).is_err());
+    }
+
+    /// A real MP4 reaches `copyCGImageAtTime:`, whose return type objc2
+    /// verifies in debug builds; a mismatched `CGImageRef` encoding panics here.
+    #[test]
+    fn avfoundation_reads_a_poster_from_a_real_mp4() {
+        let root = fixture("Prism.mp4").parent().unwrap().to_path_buf();
+        let poster = poster(&root, "Prism.mp4").unwrap();
+        let (width, height) = poster.display_size.expect("Prism.mp4 has a size");
+        assert!(width > 0 && height > 0, "{width}x{height}");
     }
 
     #[test]

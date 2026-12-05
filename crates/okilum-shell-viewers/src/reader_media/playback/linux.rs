@@ -1320,6 +1320,30 @@ mod tests {
     use ::core::prelude::v1::test;
 
     #[test]
+    fn poster_uses_the_mapped_video_stream_and_its_rotation() {
+        let diagnostics = "\
+  Stream #0:0: Video: mjpeg, yuvj420p, 600x600 (attached pic)
+  Stream #0:1[0x2](und): Video: h264 (High), yuv420p, 1920x1080, 30 fps
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+Stream mapping:
+  Stream #0:1 -> #0:0 (h264 (native) -> rawvideo (native))
+Output #0, rawvideo, to 'pipe:1':
+  Stream #0:0: Video: rawvideo, rgba, 2x4, 30 fps";
+        let poster = poster_from_output(vec![0; 2 * 4 * 4], diagnostics).unwrap();
+        assert_eq!(poster.frame_size(), (2, 4));
+        assert_eq!(poster.display_size, Some((1080, 1920)));
+        assert_eq!(poster.codec.as_deref(), Some("H.264"));
+    }
+
+    #[test]
+    fn poster_requires_raw_output_dimensions() {
+        let diagnostics = "  Stream #0:0: Video: h264, yuv420p, 1920x1080";
+        let error = poster_from_output(Vec::new(), diagnostics).err().unwrap();
+        assert_eq!(error.to_string(), "FFmpeg did not report the poster size.");
+    }
+
+    #[test]
     fn playback_clock_tracks_audio_pauses_resumes_and_hands_off() {
         let mut clock = PlaybackClock::new_paused();
         let t0 = Instant::now();
