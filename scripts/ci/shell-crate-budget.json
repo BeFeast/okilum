@@ -35,7 +35,7 @@
         {
           "to": 241100,
           "from": 240900,
-          "pr": "#TBD",
+          "pr": "#3642",
           "date": "2026-12-05",
           "reason": "Headroom fell to 8 lines (main 5a09abb77 measures 240,892) after #3633/#3634 (Inbox note actions and the revision-checked Inbox move, data-write, cross-family reviewed): the move reuses Reader's journaled move in reader_move.rs/reader_move_picker.rs/reader_sidebar_view.rs (+~180 lines in okilum-shell), which has no okilum-shell-<area> crate yet. Two small tester bugs queued next (#3638 file tree scrollbar, #3639 empty line lost in Read mode) touch Reader code and would otherwise fail this gate. Moving the Reader move/Inbox action code into a split crate is follow-up work for epic #3241."
         },
