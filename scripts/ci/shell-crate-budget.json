@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 240850,
+      "max_lines": 240900,
       "measured": {
         "lines": 240215,
         "commit": "Pilot a separate Reader outline integration test harness (#3517)",
@@ -24,6 +24,13 @@
           "pr": "#3622",
           "date": "2026-12-05",
           "reason": "Red main after #3612 (Windows console command, risk:install): its branch was checked against the pre-#3619 budget and added +158 lines to okilum-shell (windows_cli.rs console launcher +151, lib.rs early-command routing, app_footprint.rs PATH cleanup on uninstall), putting main at 240,830 over 240,700. The console launcher has no okilum-shell-<area> crate yet; moving windows_cli.rs into okilum-shell-platform is follow-up work for epic #3241."
+        },
+        {
+          "to": 240900,
+          "from": 240850,
+          "pr": "#3614",
+          "date": "2026-12-05",
+          "reason": "Red main after #3614 (video poster and metadata): its branch was checked against the pre-#3622 budget and added +26 lines to okilum-shell (reader_viewer_chrome.rs external-open header action +21, reader_files.rs video file card wiring), and #3616 added +1 (reader_actions.rs), putting main at 240,859 over 240,850. The Reader viewer chrome has no okilum-shell-<area> crate yet; moving it next to the media viewer crate is follow-up work for epic #3241."
         },
         {
           "to": 241400,
