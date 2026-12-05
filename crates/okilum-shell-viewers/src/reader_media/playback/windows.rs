@@ -422,6 +422,15 @@ mod tests {
             .join("../okilum-core/tests/fixtures/viewers/video-playback");
         let first = poster(&fixtures, "Prism.mp4").unwrap();
         assert_eq!(first.codec.as_deref(), Some("H.264"));
+        assert_eq!(first.frame_size(), (96, 54));
+        let bytes = first.image.as_bytes(0).unwrap();
+        let bottom_row = &bytes[53 * 96 * 4..54 * 96 * 4];
+        assert!(
+            bottom_row
+                .chunks_exact(4)
+                .all(|pixel| pixel[2] > 210 && pixel[1] < 30),
+            "the bottom row should contain the red picture"
+        );
         let center_pixel = |frame: &Poster| {
             let (width, height) = frame.frame_size();
             let offset = ((height / 2 * width + width / 2) * 4) as usize;
