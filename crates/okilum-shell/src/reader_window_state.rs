@@ -293,6 +293,8 @@ impl Reader {
             waiting: Default::default(),
             now_feed: Default::default(),
             inbox_source: None,
+            inbox_scan: 0,
+            inbox_opened: None,
             recent_expanded: false,
             sidebar_save_sequence: Arc::default(),
             inbox_ready_root: None,
@@ -317,6 +319,14 @@ impl Reader {
             split: None,
             _subs: vec![find_sub],
         };
+        cx.observe_global::<reader_sidebar::inbox::Changed>(|this, cx| {
+            if this.sidebar_path.as_ref() == Some(&cx.global::<reader_sidebar::inbox::Changed>().0)
+            {
+                this.inbox_source = None;
+                this.sync_sidebar(cx);
+            }
+        })
+        .detach();
         let weak = cx.weak_entity();
         this._subs
             .push(

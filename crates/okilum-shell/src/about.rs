@@ -21,8 +21,14 @@ pub(crate) fn show_about(window: &mut Window, cx: &mut App) {
     reader_settings::show_about_in(window, cx);
 }
 
+#[cfg(windows)]
+fn about_channel() -> String {
+    okilum_shell_platform::windows_about::channel_label(updater::channel())
+}
+
 /// The update channel, named as one; never a bare «Beta» that could read as
 /// the product stage (#995).
+#[cfg(not(windows))]
 fn about_channel() -> String {
     let channel = updater::channel();
     #[cfg(target_os = "linux")]
