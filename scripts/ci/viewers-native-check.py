@@ -18,13 +18,14 @@ GROUPS = {
         "showcase_images_use_the_shipping_decoder_and_apply_exif",
     ] + (["video_files_and_embeds_offer_inline_play"]
          if sys.platform != "win32" else [])),
-    # In-app video (#3568): the macOS AVFoundation backend decodes the
-    # synthetic fixtures headlessly. Run on macOS only.
+    # Both native backends decode the synthetic fixtures headlessly.
     "video": ("okilum-shell-viewers", "--lib", "reader_media::playback::backend::tests", [
         "letterbox_keeps_aspect_and_fills_bars_with_opaque_black",
         "avfoundation_opens_mp4_and_reports_audio_tracks",
         "avfoundation_reads_a_poster_from_a_real_mp4",
         "avfoundation_backend_accepts_mp4_mov_and_m4v_only",
+    ] if sys.platform == "darwin" else [
+        "windows_media_foundation_decodes_poster_and_seeks",
     ]),
     "reader": ("okilum-shell", None, "reader_viewer_tests", [
         "local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_writes",
