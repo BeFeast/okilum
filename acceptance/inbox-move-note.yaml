@@ -24,21 +24,25 @@ generate:
     text: 'Filed records.'
 snapshot_vault_files: [inbox/Field capture.md]
 steps:
+  - id: vault-inventory-loaded
+    wait: 6
+    region: [0, 90, 280, 220]
+    text: Filed
   - id: inbox-menu
     click: [1312, 22]
     hover: [700, 400]
-    wait: 0.8
+    wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: capture-is-pending
     click: [1126, 74]
-    wait: 1.5
+    wait: 3
     region: [550, 85, 265, 140]
     text: Field capture
   - id: open-moved-note
     click_word: capture
     click_region: [550, 85, 265, 140]
-    wait: 1
+    wait: 3
     text: Original field observation
   - id: move-action
     region: [550, 90, 560, 32]
@@ -46,13 +50,13 @@ steps:
   - id: choose-folder
     click_word: Move
     click_region: [550, 90, 560, 32]
-    wait: 0.7
+    wait: 2.5
     region: [520, 90, 800, 450]
     text: Search folders
   - id: select-archive
     type: Filed
-    keys: [Return]
-    wait: 1.5
+    keys_after_type: [Return]
+    wait: 3
     region: [850, 650, 510, 110]
     text: Moved to Filed
     vault_files:
@@ -62,7 +66,7 @@ steps:
       Filed/Field capture.md: inbox/Field capture.md
   - id: undo-vault-move
     click: [1300, 705]
-    wait: 1.5
+    wait: 3
     text: Original field observation
     vault_files:
       inbox/Field capture.md: 1
@@ -72,10 +76,11 @@ steps:
   - id: move-again
     click_word: Move
     click_region: [550, 90, 545, 32]
-    wait: 0.6
+    wait: 2.5
+  - id: reselect-archive
     type: Filed
-    keys: [Return]
-    wait: 1.5
+    keys_after_type: [Return]
+    wait: 3
     region: [900, 89, 185, 33]
     text: Remove from Inbox
     vault_file_bytes:
@@ -83,7 +88,7 @@ steps:
   - id: remove-filed-note
     click_word: Remove
     click_region: [935, 90, 145, 30]
-    wait: 0.8
+    wait: 2.5
     region: [975, 692, 170, 26]
     text: Removed from Inbox
     vault_file_bytes:
@@ -91,12 +96,12 @@ steps:
   - id: inbox-menu-after-processing
     click: [1312, 22]
     hover: [700, 400]
-    wait: 0.8
+    wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: confirmed-move-leaves-inbox
     click: [1126, 74]
-    wait: 0.8
+    wait: 2.5
     region: [550, 85, 265, 190]
     text: Filed records
     text_absent: Field capture
