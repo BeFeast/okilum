@@ -46,6 +46,8 @@ pub mod reader_trash_fs;
 pub mod reader_trash_fs;
 #[cfg(windows)]
 pub mod url_protocol;
+#[cfg(any(windows, test))]
+pub mod windows_about;
 #[cfg(windows)]
 pub mod windows_cli_path;
 #[cfg(any(windows, test, feature = "test-support"))]
