@@ -1,0 +1,121 @@
+# A pinned thread is only a suggestion. Choose one explicitly or create an
+# empty thread on the linked machine, then leave the composer for the user.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+sidebar_state: {left_mode: tree, now_enabled: false}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        # Existing goal; preserve this comment.
+        spruce: {t3: [spruce], env: workstation, cadence: hot}
+t3_projects:
+  linked_messages: true
+  projects: []
+  linked:
+    - id: workstation
+      label: Workstation
+      projects:
+        - {id: spruce, title: Spruce Workshop, workspaceRoot: /example/spruce}
+        - {id: cedar, title: Cedar Studio, workspaceRoot: /example/cedar}
+      threads:
+        - &suggested {threadId: candidate, projectId: spruce, title: Possible Manager, status: idle,
+                      model: Codex, providerInstanceId: codex, runtimeMode: read-only, pinned: true, updatedAt: '{now}'}
+      thread_details:
+        candidate: *suggested
+      conversations:
+        candidate:
+          thread: {id: candidate, projectId: spruce, title: Possible Manager}
+          runs: []
+          attempts: []
+          turnItems: []
+          visibleTurnItems: []
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 4
+    text: Spruce Workshop
+  - id: find-spruce
+    type: Spruce Workshop
+    wait: 1
+  - id: no-auto-binding
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [No manager thread, Choose existing thread]
+    text_absent: Possible Manager
+    t3_sends: []
+    t3_manager_creates: []
+  - id: choose-list
+    click_word: Choose
+    click_region: [806, 38, 560, 720]
+    wait: 1
+    text: Possible Manager
+    t3_sends: []
+    t3_manager_creates: []
+  - id: bind-choice
+    click_word: Possible
+    click_region: [806, 38, 560, 720]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Possible Manager, Write to manager]
+    t3_sends: []
+    t3_manager_creates: []
+    vault_text:
+      state/dev/portfolio/goals.yaml: |
+        projects:
+          # Existing goal; preserve this comment.
+          spruce: {manager_thread: "candidate", t3: [spruce], env: workstation, cadence: hot}
+  - id: leave
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: reopen-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: find-cedar
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Studio
+    wait: 1
+  - id: missing-portfolio-row
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [No manager thread, Create manager thread]
+  - id: lose-create-reply
+    t3_lost_acks: 1
+    click: [1045, 176]
+    wait: 10
+    region: [806, 38, 560, 720]
+    text: No manager thread
+    t3_sends: []
+    t3_manager_creates:
+      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+    state_files: {t3-manager-creates/*/intent.json: 1}
+  - id: create-empty-and-bind
+    click: [1045, 176]
+    wait: 10
+    region: [806, 38, 560, 720]
+    text_order: [Cedar Studio Manager, Write to manager]
+    t3_commands: 0
+    t3_sends: []
+    t3_manager_creates:
+      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
+    state_files: {t3-manager-creates/*/intent.json: 0}
+    vault_text:
+      state/dev/portfolio/goals.yaml: |
+        projects:
+          # Existing goal; preserve this comment.
+          t3-7085c3b925b287bf: {"env":"workstation","t3":["cedar"],"title":"Cedar Studio","manager_thread":"{t3_created_manager}"}
+          spruce: {manager_thread: "candidate", t3: [spruce], env: workstation, cadence: hot}

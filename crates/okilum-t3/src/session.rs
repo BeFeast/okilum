@@ -767,6 +767,52 @@ impl ManagerGateway for PairedGateway {
         self.mcp.linked_threads(environment_id)
     }
 
+    fn manager_operation_scope(&self, environment: Option<&str>) -> GatewayResult<String> {
+        self.mcp.manager_operation_scope(environment)
+    }
+
+    fn prepare_linked_message(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        thread_id: &str,
+        retained_scope: Option<&str>,
+    ) -> GatewayResult<crate::LinkedMessageRoute<'_>> {
+        self.mcp
+            .prepare_linked_message(environment_id, project_id, thread_id, retained_scope)
+    }
+
+    fn linked_message_visible(
+        &self,
+        environment_id: &str,
+        project_id: &str,
+        record: &crate::chat::MessageRecord,
+    ) -> GatewayResult<bool> {
+        self.mcp
+            .linked_message_visible(environment_id, project_id, record)
+    }
+
+    fn verify_manager_target(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        thread: &str,
+    ) -> GatewayResult<()> {
+        self.mcp.verify_manager_target(environment, project, thread)
+    }
+
+    fn create_empty_manager(
+        &self,
+        environment: Option<&str>,
+        project: &str,
+        title: &str,
+        request: &str,
+        scope: &str,
+    ) -> GatewayResult<String> {
+        self.mcp
+            .create_empty_manager(environment, project, title, request, scope)
+    }
+
     fn project_stream_client(
         &self,
     ) -> crate::stream::StreamResult<Option<crate::stream::NativeClient>> {

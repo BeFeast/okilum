@@ -44,7 +44,7 @@ mod types;
 mod testing;
 
 pub use environment::Environment;
-pub use gateway::{GatewayError, GatewayStatus, ManagerGateway};
+pub use gateway::{GatewayError, GatewayStatus, LinkedMessageRoute, ManagerGateway};
 pub use mcp::McpGateway;
 pub use session::{
     NoSessionSource, PairedGateway, SessionCookie, SessionGateway, SessionSource, CONNECT_TIMEOUT,

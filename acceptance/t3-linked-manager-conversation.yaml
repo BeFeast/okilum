@@ -1,0 +1,164 @@
+# Two environments share a thread ID. Only the explicitly chosen linked
+# recipient gets the message, once even when its receipt is dropped.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+sidebar_state: {left_mode: tree, now_enabled: false}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        spruce:
+          t3: [spruce]
+          env: workstation
+          cadence: hot
+          manager_thread: shared-manager
+t3_projects:
+  linked_messages: true
+  projects:
+    - {id: maple, title: Maple Desk, workspaceRoot: /example/maple}
+  threads:
+    - {id: shared-manager, projectId: maple, title: Local Decoy, status: idle, pinned: true}
+  linked:
+    - id: workstation
+      label: Workstation
+      projects:
+        - {id: spruce, title: Spruce Workshop, workspaceRoot: /example/spruce}
+      threads:
+        - &manager {threadId: shared-manager, projectId: spruce, title: Spruce Lead, status: idle,
+                    model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+      thread_details:
+        shared-manager: *manager
+      conversations:
+        shared-manager:
+          thread: {id: shared-manager, projectId: spruce, title: Spruce Lead}
+          runs: [{id: history, status: completed}]
+          attempts: []
+          turnItems:
+            - &previous {id: previous, threadId: shared-manager, runId: history, ordinal: 1, status: completed,
+                         type: assistant_message, text: 'Earlier linked reply.'}
+          visibleTurnItems:
+            - {sourceThreadId: shared-manager, sourceItemId: previous, visibility: local, item: *previous}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 4
+    text: Spruce Workshop
+  - id: find-spruce
+    type: Spruce Workshop
+    wait: 1
+  - id: linked-history-and-composer
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Spruce Lead, Earlier linked reply, Write to manager, Send]
+    text_absent: Local Decoy
+    t3_commands: 0
+    t3_sends: []
+  - id: compose
+    click: [860, 741]
+    type: Please confirm the build.
+    t3_sends: []
+  - id: send-while-unreachable
+    t3_linked_messages_offline: true
+    click: [1332, 748]
+    wait: 1
+    region: [806, 38, 560, 720]
+    text_order: [Draft kept, Please confirm the build]
+    text_absent: Awaiting confirmation
+    state_files: {t3-linked-messages/*/*.json: 0}
+    t3_linked_message_attempts: {count: 0, ids: 0}
+    t3_sends: []
+  - id: reconnect-without-dispatch
+    t3_linked_messages_offline: false
+    wait: 2
+    text: Please confirm the build
+    t3_sends: []
+    t3_linked_message_attempts: {count: 0, ids: 0}
+  - id: lose-receipt-after-commit
+    t3_lost_acks: 1
+    click: [1332, 748]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Please confirm the build, Linked manager reply, Retry same message]
+    t3_commands: 0
+    t3_sends: &delivery
+      - {environment: workstation, thread: shared-manager, contains: Please confirm the build}
+    t3_linked_message_attempts: {count: 1, ids: 1}
+  - id: same-request-on-explicit-retry
+    click: [1301, 748]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Please confirm the build, Linked manager reply, Write to manager]
+    text_absent: Retry same message
+    t3_sends: *delivery
+    t3_linked_message_attempts: {count: 2, ids: 1}
+  - id: send-before-renewal
+    click: [860, 741]
+    type: Second question.
+    keys_after_type: [Return]
+    t3_lost_acks: 1
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Second question, Awaiting confirmation]
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: renewal-refuses-old-retry
+    t3_link_expiry: {workstation: '2099-02-01T00:00:00Z'}
+    click: [1301, 748]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: link changed
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: check-target-thread
+    click_word: Delivered
+    click_region: [808, 600, 558, 148]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [matching message, Confirm delivered]
+    t3_linked_message_attempts: {count: 3, ids: 2}
+  - id: clear-delivered
+    click: [1225, 705]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_absent: Awaiting confirmation
+    t3_linked_message_attempts: {count: 3, ids: 2}
+    state_files: {t3-linked-messages/*/*.json: 1}
+  - id: draft-to-discard
+    click: [860, 741]
+    type: Previous draft.
+    wait: 1
+  - id: pending-send-to-discard
+    t3_lost_acks: 1
+    click: [1332, 748]
+    wait: 6
+    region: [806, 38, 560, 720]
+    text: Awaiting confirmation
+    t3_linked_message_attempts: {count: 4, ids: 3}
+  - id: focus-pending-draft
+    click: [860, 741]
+    wait: 1
+  - id: edit-pending-draft
+    keys: [a]
+    mods: [ctrl]
+    type: Edited draft kept.
+    wait: 1
+  - id: edited-draft-cannot-send-through-pending
+    keys: [Return]
+    wait: 1
+    region: [806, 38, 560, 720]
+    text: Resolve the pending send
+    t3_linked_message_attempts: {count: 4, ids: 3}
+  - id: discard-preserves-edited-draft
+    click: [1325, 705]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text: Edited draft kept
+    text_absent: Awaiting confirmation
+    t3_linked_message_attempts: {count: 4, ids: 3}
+    state_files: {t3-linked-messages/*/*.json: 1}

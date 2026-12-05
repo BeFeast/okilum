@@ -8,24 +8,36 @@ use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use okilum_t3::{projection::Projection, stream::NativeClient};
 use std::sync::Mutex;
 
+mod linked_send;
+use linked_send::LinkedSend;
+
+type DraftKey = (String, String, String, String);
+pub(in crate::reader_project_navigation::t3_picker) type ManagerDrafts =
+    Rc<std::cell::RefCell<BTreeMap<DraftKey, String>>>;
+
 pub(super) type OnBackFn = Rc<dyn Fn(&mut App)>;
 pub(super) type OnLinkErrorFn = Rc<dyn Fn(String, &mut App)>;
 
 pub(super) struct Chat {
     pub(super) thread_id: String,
+    project_id: String,
     title: String,
     manager: bool,
     feed: Entity<Feed>,
     on_back: OnBackFn,
     on_link_error: OnLinkErrorFn,
     identity: Option<okilum_t3::ServerIdentity>,
+    entry_id: Option<String>,
     linked_environment: Option<String>,
+    peer_error: Option<String>,
     origin: Option<String>,
     client: Option<Arc<NativeClient>>,
     projection: Arc<Mutex<Projection>>,
     reply: Option<(Entity<Actions>, Subscription)>,
     /// The Manager panel's composer and the actions it sends through.
     composer: Option<(Entity<Actions>, Subscription)>,
+    linked_send: Option<LinkedSend>,
+    draft: Option<(ManagerDrafts, DraftKey)>,
     input: Option<Entity<TextareaState>>,
     input_subscription: Option<Subscription>,
     /// The text of the composer send in flight; the field keeps it until T3
@@ -60,11 +72,27 @@ impl Chat {
             .active_entry()
             .and_then(|entry| entry.peer.clone());
         let local = peer.is_none();
+        let identity = peer.clone().or_else(|| directory.identity.clone());
+        let draft = manager.then(|| {
+            let key = (
+                directory.origin.clone().unwrap_or_default(),
+                identity
+                    .as_ref()
+                    .map(|identity| identity.environment_id.clone())
+                    .unwrap_or_default(),
+                thread.project_id.clone(),
+                thread.id.clone(),
+            );
+            (directory.manager_drafts.clone(), key)
+        });
         let mut chat = Self {
             linked_environment: peer.as_ref().map(|peer| peer.environment_id.clone()),
-            identity: peer.or_else(|| directory.identity.clone()),
+            entry_id: directory.active_id.clone(),
+            peer_error: None,
+            identity,
             projection: Arc::new(Mutex::new(Projection::new(&thread.id, &thread.project_id))),
             thread_id: thread.id,
+            project_id: thread.project_id,
             title: thread.title,
             manager,
             feed: cx.new(|cx| {
@@ -82,6 +110,8 @@ impl Chat {
             client: directory.client.clone(),
             reply: None,
             composer: None,
+            linked_send: None,
+            draft,
             input: None,
             input_subscription: None,
             sending: None,
@@ -94,6 +124,43 @@ impl Chat {
         };
         chat.connect(cx);
         chat
+    }
+
+    pub(super) fn matches_manager(&self, thread: &Thread, directory: &Directory) -> bool {
+        self.thread_id == thread.id
+            && self.project_id == thread.project_id
+            && self.origin == directory.origin
+            && self.identity.as_ref().map(|id| &id.environment_id)
+                == directory
+                    .active_entry()
+                    .and_then(|entry| entry.peer.as_ref())
+                    .or(directory.identity.as_ref())
+                    .map(|id| &id.environment_id)
+            && match (&self.client, &directory.client) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    pub(super) fn linked_availability(&self, directory: &Directory) -> Option<String> {
+        if self.entry_id != directory.active_id || self.origin != directory.origin {
+            return None;
+        }
+        directory
+            .linked_error(self.linked_environment.as_deref()?)
+            .map(str::to_owned)
+    }
+
+    pub(super) fn set_peer_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if self.peer_error != error {
+            let reconnected = self.peer_error.is_some() && error.is_none();
+            self.peer_error = error;
+            if reconnected && self.error.is_some() {
+                self.connect(cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(super) fn enable_reply(&mut self, state: &Path, cx: &mut Context<Self>) {
@@ -114,7 +181,29 @@ impl Chat {
     }
 
     /// «Write to manager…» under the Manager's conversation (01.12 mockup).
-    pub(super) fn enable_composer(&mut self, state: &Path, cx: &mut Context<Self>) {
+    pub(super) fn enable_composer(
+        &mut self,
+        state: &Path,
+        directory: &Directory,
+        linked_bound: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(environment) = &self.linked_environment {
+            if let (true, Some(origin), Some((_, gateway))) =
+                (linked_bound, &self.origin, &directory.gateway)
+            {
+                self.linked_send = Some(LinkedSend::new(
+                    state,
+                    origin,
+                    environment,
+                    &self.project_id,
+                    &self.thread_id,
+                    gateway.clone(),
+                    cx,
+                ));
+            }
+            return;
+        }
         let Some(client) = self.client.clone().filter(|client| client.can_operate()) else {
             return;
         };
@@ -161,7 +250,7 @@ impl Chat {
     }
 
     pub(super) fn has_composer(&self) -> bool {
-        self.composer.is_some()
+        self.composer.is_some() || self.linked_send.is_some()
     }
 
     pub(super) fn is_loading(&self) -> bool {
@@ -207,6 +296,10 @@ impl Chat {
     }
 
     fn send_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.linked_send.is_some() {
+            self.dispatch_linked(false, window, cx);
+            return;
+        }
         let (Some((actions, _)), Some(input)) = (&self.composer, &self.input) else {
             return;
         };
@@ -216,8 +309,10 @@ impl Chat {
             return;
         }
         let text = input.read(cx).value().to_string();
+        let ready = !self.loading && self.error.is_none();
         let sent = actions.update(cx, |actions, cx| {
-            actions.dashboard_message(text.clone(), window, cx)
+            actions.sync_dashboard(ready, window, cx)
+                && actions.dashboard_message(text.clone(), window, cx)
         });
         if sent {
             self.sending = Some(text);
@@ -229,16 +324,45 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
-        self.input
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .auto_grow(1, 6)
-                        .submit_on_enter(self.composer.is_some())
-                        .placeholder("Write to manager…")
-                })
-            })
-            .clone()
+        if let Some(input) = &self.input {
+            return input.clone();
+        }
+        let draft = self
+            .draft
+            .as_ref()
+            .and_then(|(map, key)| map.borrow().get(key).cloned());
+        let input = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(self.has_composer())
+                .placeholder("Write to manager…");
+            if let Some(draft) = draft {
+                input.set_value(draft, window, cx);
+            }
+            input
+        });
+        self.input_subscription = Some(cx.subscribe_in(
+            &input,
+            window,
+            |chat, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => chat.send_composer(window, cx),
+                InputEvent::Change => chat.remember_draft(input.read(cx).value().as_str()),
+                _ => {}
+            },
+        ));
+        self.input = Some(input.clone());
+        input
+    }
+
+    fn remember_draft(&self, text: &str) {
+        if let Some((drafts, key)) = &self.draft {
+            let mut drafts = drafts.borrow_mut();
+            if text.is_empty() {
+                drafts.remove(key);
+            } else {
+                drafts.insert(key.clone(), text.into());
+            }
+        }
     }
 
     /// Puts `draft` into the empty composer for Oleg to review; never sends.
@@ -258,7 +382,7 @@ impl Chat {
             input.focus(window, cx);
         });
         cx.notify();
-        if self.composer.is_none() {
+        if !self.has_composer() {
             notices.copy
         } else {
             notices.review
@@ -281,6 +405,9 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.linked_send.is_some() {
+            return Some(self.render_linked_composer(window, cx));
+        }
         if self.composer.is_none() {
             let input = self.input.clone()?;
             return Some(
@@ -307,16 +434,6 @@ impl Chat {
         let (actions, _) = self.composer.as_ref()?;
         let actions = actions.clone();
         let input = self.composer_input(window, cx);
-        if self.input_subscription.is_none() {
-            self.input_subscription =
-                Some(
-                    cx.subscribe_in(&input, window, |chat, _, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                            chat.send_composer(window, cx);
-                        }
-                    }),
-                );
-        }
         let ready = !self.loading && self.error.is_none();
         self.reconcile_draft(&actions, &input, window, cx);
         let (can_send, requests) = actions.update(cx, |actions, cx| {

@@ -12,6 +12,8 @@ use std::{
 
 const GOALS: &str = "state/dev/portfolio/goals.yaml";
 const FOLDER_PREFIX: &str = "portfolio-folder/";
+mod binding;
+pub use binding::ManagerBindingEdit;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -44,11 +46,13 @@ struct Goal {
     t3: Vec<String>,
     vault: Option<PathBuf>,
     env: Option<String>,
-    manager_thread: Option<String>,
+    manager_thread: Option<serde_yaml::Value>,
     cadence: Cadence,
     title: Option<String>,
     #[serde(skip)]
     area: Option<String>,
+    #[serde(skip)]
+    manager_manifest: Option<Result<catalog::ManagerBinding, String>>,
     /// The declared folder is scratch or archived (rule C1): the goal promotes
     /// no T3 project and its folder-only row appears only in search.
     #[serde(skip)]
@@ -69,9 +73,24 @@ impl Portfolio {
     ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
         match self.listed_by(entry, local_environment).as_slice() {
             [] => Ok(None),
-            [slug] => Ok(Some((slug, self.projects[*slug].manager_thread.as_deref()))),
+            [slug] => match self.projects[*slug].manager_thread.as_ref() {
+                None | Some(serde_yaml::Value::Null) => Ok(Some((slug, None))),
+                Some(value) => value
+                    .as_str()
+                    .map(|id| Some((*slug, Some(id))))
+                    .ok_or("Portfolio manager_thread must be a thread ID."),
+            },
             _ => Err("More than one portfolio goal lists this T3 project."),
         }
+    }
+
+    pub fn source_present(vault: &Path) -> bool {
+        !matches!(std::fs::symlink_metadata(vault.join(GOALS)), Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    pub fn manager_manifest(&self, slug: &str) -> Option<&Result<catalog::ManagerBinding, String>> {
+        self.projects.get(slug)?.manager_manifest.as_ref()
     }
 
     pub fn load(vault: &Path) -> Option<Self> {
@@ -80,8 +99,11 @@ impl Portfolio {
         if !source.starts_with(&root) {
             return None;
         }
-        let mut portfolio: Self =
-            serde_yaml::from_str(&std::fs::read_to_string(source).ok()?).ok()?;
+        Self::from_source(vault, &root, &std::fs::read_to_string(source).ok()?)
+    }
+
+    fn from_source(vault: &Path, root: &Path, source: &str) -> Option<Self> {
+        let mut portfolio: Self = serde_yaml::from_str(source).ok()?;
         let dev_areas = Path::new(GOALS)
             .ancestors()
             .nth(2)
@@ -101,7 +123,7 @@ impl Portfolio {
             });
             let real = normal.and_then(|relative| {
                 let folder = root.join(relative).canonicalize().ok()?;
-                (folder.starts_with(&root) && folder.is_dir()).then_some(folder)
+                (folder.starts_with(root) && folder.is_dir()).then_some(folder)
             });
             // C1 classifies the declared path, not what is on disk now: a
             // deleted or unsynced scratch folder is still scratch. Only
@@ -115,10 +137,15 @@ impl Portfolio {
                         .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
             }) || real
                 .as_deref()
-                .is_some_and(|folder| archived_in_vault(folder, &root));
+                .is_some_and(|folder| archived_in_vault(folder, root));
             goal.vault = real
                 .as_deref()
-                .map(|folder| vault.join(folder.strip_prefix(&root).expect("checked above")));
+                .map(|folder| vault.join(folder.strip_prefix(root).expect("checked above")));
+            goal.manager_manifest = real.as_deref().and_then(|folder| {
+                catalog::ManagerBinding::read(folder)
+                    .map_err(|error| format!("{error:#}"))
+                    .transpose()
+            });
             // C4: a declared folder that is not there is never taken as clean.
             goal.missing = explicit && real.is_none();
             if goal.title.is_none() {
@@ -301,7 +328,7 @@ fn archived_in_vault(folder: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
 
-    fn entry(id: &str, root: &str) -> T3Entry {
+    pub(super) fn entry(id: &str, root: &str) -> T3Entry {
         T3Entry {
             id: id.into(),
             peer: None,

@@ -116,10 +116,10 @@ steps:
     region: [805, 38, 561, 720]
     text_order: [Confirm rehearsal time, My answer]
     t3_commands: 0
-  - id: linked-draft-copy-action
+  - id: linked-draft-send-action
     gate: linked-dashboard-reply
     region: [805, 38, 561, 720]
-    text: Copy draft
+    text: Send
   - id: leave-karaoke
     keys: [p]
     mods: [ctrl, alt]
