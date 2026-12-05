@@ -92,9 +92,11 @@ ditto vendor/sparkle/Sparkle.framework "$APP/Contents/Frameworks/Sparkle.framewo
 python3 scripts/updater/sparkle.py verify "$APP/Contents/Frameworks"
 cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/okilum" "$APP/Contents/MacOS/okilum"
 supervisor_stage "$APP" "$CARGO_TARGET_DIR" aarch64-apple-darwin
-# Older pinned product sources predate this optional background agent.
+# Older pinned product sources predate this optional background agent. The
+# staging/signing functions come from the reviewed delivery tools; the
+# executable and its plist stay those of the product checkout.
 if [[ -f crates/okilum-draft-shortcut/Cargo.toml ]]; then
-    source scripts/ci/draft-shortcut-bundle.sh
+    source "${OKILUM_DELIVERY_TOOLS:-$PWD}/scripts/ci/draft-shortcut-bundle.sh"
     cargo build --release --locked --target aarch64-apple-darwin -p okilum-draft-shortcut
     draft_shortcut_stage "$APP" "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/okilum-draft-shortcut"
 fi

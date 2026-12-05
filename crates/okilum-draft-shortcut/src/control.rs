@@ -17,6 +17,23 @@ pub(crate) fn socket(path: &Path) -> PathBuf {
     path.with_file_name("draft-agent").join("control")
 }
 
+/// The agent's private directory beside the preference, created on demand.
+/// It holds the control socket and the locks.
+pub(crate) fn private_directory(path: &Path) -> Result<PathBuf> {
+    let directory = path.with_file_name("draft-agent");
+    match fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(&directory)?;
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "Shortcut agent socket directory must be private"
+    );
+    Ok(directory)
+}
+
 /// Holds the service's endpoint until process exit. The file lock serializes
 /// agents and makes it safe to replace a socket left behind by a crash.
 ///
@@ -30,17 +47,7 @@ pub fn listen(
     keep_waiting: impl Fn() -> bool,
 ) -> Result<Option<(fs::File, UnixListener)>> {
     let socket = socket(path);
-    let directory = socket.parent().expect("control socket has a parent");
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let metadata = fs::symlink_metadata(directory)?;
-    anyhow::ensure!(
-        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-        "Shortcut agent socket directory must be private"
-    );
+    let directory = private_directory(path)?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)

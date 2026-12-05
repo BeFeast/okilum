@@ -55,6 +55,26 @@ pub enum Agent {
     Stale,
 }
 
+/// Bounds and resumes the recovery of a missing or stale agent.
+struct Recovery {
+    /// Set once a recovery ran, until this bundle's agent answers again.
+    restarted: AtomicBool,
+    /// Set after a recovery unregistered the old job and before its
+    /// registration succeeded. A failed registration leaves the service
+    /// Unregistered, which a probe otherwise reports as-is; this keeps the
+    /// recovery owed so a later probe finishes it.
+    pending: AtomicBool,
+}
+
+impl Recovery {
+    const fn new() -> Self {
+        Self {
+            restarted: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
 /// The service status and, when this bundle's agent answers, whether it holds
 /// the shortcut.
 ///
@@ -63,27 +83,42 @@ pub enum Agent {
 /// missing or stale agent is replaced by registering the service again from
 /// this bundle. `restarted` bounds that to once until this bundle's agent
 /// answers again, so an agent that cannot start is not restarted in a loop.
+/// A registration that fails after the unregister stays `pending`; later
+/// probes retry only the registration, which starts no agent until it works.
 ///
 /// `wanted` reads the saved preference. Turn off and uninstall save it before
 /// they unregister, so it is checked again right before registering: a
 /// recovery never brings back a service the user turned off.
 fn adopt(
     service: &impl Service,
-    restarted: &AtomicBool,
+    recovery: &Recovery,
     wanted: impl Fn() -> bool,
     query: impl FnOnce() -> Result<Agent>,
     retire: impl FnOnce() -> Result<()>,
 ) -> Result<(ServiceStatus, Option<bool>)> {
     let status = service.status()?;
+    if recovery.pending.load(Ordering::SeqCst) {
+        if status != ServiceStatus::Unregistered || !wanted() {
+            // Registered by another path, or turned off: nothing is owed.
+            recovery.pending.store(false, Ordering::SeqCst);
+        } else {
+            let status = reconcile(service, Some(true))?;
+            recovery.pending.store(false, Ordering::SeqCst);
+            // This registration completes the recovery: its agent is still
+            // starting, so the next probe must not restart it again.
+            recovery.restarted.store(true, Ordering::SeqCst);
+            return Ok((status, None));
+        }
+    }
     if status != ServiceStatus::Enabled {
         return Ok((status, None));
     }
     let agent = query()?;
     if let Agent::Current { active } = agent {
-        restarted.store(false, Ordering::SeqCst);
+        recovery.restarted.store(false, Ordering::SeqCst);
         return Ok((status, Some(active)));
     }
-    if !wanted() || restarted.swap(true, Ordering::SeqCst) {
+    if !wanted() || recovery.restarted.swap(true, Ordering::SeqCst) {
         return Ok((status, None));
     }
     if matches!(agent, Agent::Stale) {
@@ -96,12 +131,15 @@ fn adopt(
         if !wanted() {
             return service.status();
         }
-        reconcile(service, Some(true))
+        recovery.pending.store(true, Ordering::SeqCst);
+        let status = reconcile(service, Some(true))?;
+        recovery.pending.store(false, Ordering::SeqCst);
+        Ok(status)
     })();
     if restart.is_err() {
         // A failed ServiceManagement call restarted nothing; the next probe
         // may try again.
-        restarted.store(false, Ordering::SeqCst);
+        recovery.restarted.store(false, Ordering::SeqCst);
     }
     Ok((restart?, None))
 }
@@ -188,15 +226,15 @@ mod native {
         retire: impl FnOnce() -> Result<()>,
     ) -> Result<(ServiceStatus, Option<bool>)> {
         // One restart per app process until its agent answers.
-        static RESTARTED: AtomicBool = AtomicBool::new(false);
+        static RECOVERY: Recovery = Recovery::new();
         with_service((ServiceStatus::Unavailable, None), |service| {
-            adopt(service, &RESTARTED, wanted, query, retire)
+            adopt(service, &RECOVERY, wanted, query, retire)
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{ServiceStatus::*, *};
     use std::cell::Cell;
 
@@ -206,6 +244,7 @@ mod tests {
         registrations: Cell<u8>,
         removals: Cell<u8>,
         failing_removals: Cell<u8>,
+        failing_registrations: Cell<u8>,
     }
 
     impl Service for Fake {
@@ -214,6 +253,12 @@ mod tests {
         }
 
         fn register(&self) -> Result<()> {
+            if self.failing_registrations.get() > 0 {
+                // A transient ServiceManagement error that registered nothing.
+                self.failing_registrations
+                    .set(self.failing_registrations.get() - 1);
+                anyhow::bail!("ServiceManagement is busy");
+            }
             self.registrations.set(self.registrations.get() + 1);
             self.status.set(self.register_as);
             ensure!(self.register_as != ApprovalRequired, "Approval required");
@@ -238,6 +283,7 @@ mod tests {
             registrations: Cell::new(0),
             removals: Cell::new(0),
             failing_removals: Cell::new(0),
+            failing_registrations: Cell::new(0),
         }
     }
 
@@ -247,7 +293,7 @@ mod tests {
         let retired = Cell::new(false);
         let probe = adopt(
             &service,
-            &AtomicBool::new(false),
+            &Recovery::new(),
             || true,
             || Ok(Agent::Stale),
             || {
@@ -265,7 +311,7 @@ mod tests {
     #[test]
     fn enabled_service_without_agent_is_registered_again_once() {
         let service = enabled();
-        let restarted = AtomicBool::new(false);
+        let restarted = Recovery::new();
         let missing = || {
             adopt(
                 &service,
@@ -306,7 +352,7 @@ mod tests {
         let wanted = || service.removals.get() == 0;
         let probe = adopt(
             &service,
-            &AtomicBool::new(false),
+            &Recovery::new(),
             wanted,
             || Ok(Agent::Missing),
             || unreachable!(),
@@ -324,7 +370,7 @@ mod tests {
             let service = enabled();
             let probe = adopt(
                 &service,
-                &AtomicBool::new(false),
+                &Recovery::new(),
                 || false,
                 || Ok(agent),
                 || panic!("retired while disabled"),
@@ -340,7 +386,7 @@ mod tests {
     fn failed_unregister_does_not_spend_the_recovery() {
         let service = enabled();
         service.failing_removals.set(1);
-        let restarted = AtomicBool::new(false);
+        let restarted = Recovery::new();
         let missing = || {
             adopt(
                 &service,
@@ -359,10 +405,99 @@ mod tests {
         assert_eq!(service.registrations.get(), 1, "still bounded");
     }
 
+    /// What the next app launch does with the saved intent: Settings
+    /// reconciles the service with it.
+    pub(crate) fn launch_with(wanted: bool) -> (ServiceStatus, u8) {
+        let service = enabled();
+        service.status.set(Unregistered);
+        let status = reconcile(&service, Some(wanted)).unwrap();
+        (status, service.registrations.get())
+    }
+
+    #[test]
+    fn transient_register_failure_after_unregister_is_finished_by_a_later_poll() {
+        let service = enabled();
+        let recovery = Recovery::new();
+        let wanted = Cell::new(true);
+        let poll = |agent: fn() -> Agent| {
+            adopt(
+                &service,
+                &recovery,
+                || wanted.get(),
+                || Ok(agent()),
+                || Ok(()),
+            )
+        };
+        // The moved app's old agent exited; recovery unregisters its job,
+        // then one register call fails and registers nothing.
+        service.failing_registrations.set(1);
+        assert!(poll(|| Agent::Missing).is_err());
+        assert_eq!(service.removals.get(), 1);
+        assert_eq!(service.status.get(), Unregistered);
+        // The next poll finishes the registration, without another
+        // unregister and without asking an agent that cannot be running.
+        assert_eq!(poll(|| panic!("queried")).unwrap(), (Enabled, None));
+        assert_eq!(service.registrations.get(), 1);
+        assert_eq!(service.removals.get(), 1);
+        // Once registered, nothing more is owed.
+        assert_eq!(
+            poll(|| Agent::Current { active: true }).unwrap(),
+            (Enabled, Some(true))
+        );
+        assert_eq!(service.registrations.get(), 1);
+    }
+
+    #[test]
+    fn pending_registration_respects_turn_off() {
+        let service = enabled();
+        let recovery = Recovery::new();
+        let wanted = Cell::new(true);
+        service.failing_registrations.set(1);
+        let poll = || {
+            adopt(
+                &service,
+                &recovery,
+                || wanted.get(),
+                || Ok(Agent::Missing),
+                || Ok(()),
+            )
+        };
+        assert!(poll().is_err());
+        // Turn off saved the disabled intent before the next poll.
+        wanted.set(false);
+        assert_eq!(poll().unwrap(), (Unregistered, None));
+        assert_eq!(service.registrations.get(), 0);
+        // Turning it back on later goes through Settings, not a stale debt.
+        wanted.set(true);
+        assert_eq!(poll().unwrap(), (Unregistered, None));
+        assert_eq!(service.registrations.get(), 0);
+    }
+
+    #[test]
+    fn pending_registration_retries_while_the_error_lasts() {
+        let service = enabled();
+        let recovery = Recovery::new();
+        service.failing_registrations.set(2);
+        let poll = || {
+            adopt(
+                &service,
+                &recovery,
+                || true,
+                || Ok(Agent::Missing),
+                || Ok(()),
+            )
+        };
+        assert!(poll().is_err());
+        assert!(poll().is_err());
+        assert_eq!(poll().unwrap(), (Enabled, None));
+        assert_eq!(service.removals.get(), 1, "one unregister for one recovery");
+        assert_eq!(service.registrations.get(), 1);
+    }
+
     #[test]
     fn current_agent_is_trusted_without_reregistering() {
         let service = enabled();
-        let restarted = AtomicBool::new(false);
+        let restarted = Recovery::new();
         for active in [true, false] {
             let probe = adopt(
                 &service,
@@ -396,6 +531,7 @@ mod tests {
             registrations: Cell::new(0),
             removals: Cell::new(0),
             failing_removals: Cell::new(0),
+            failing_registrations: Cell::new(0),
         };
         assert_eq!(reconcile(&service, Some(true)).unwrap(), Unavailable);
         assert_eq!(reconcile(&service, Some(false)).unwrap(), Unavailable);
@@ -412,6 +548,7 @@ mod tests {
                 registrations: Cell::new(0),
                 removals: Cell::new(0),
                 failing_removals: Cell::new(0),
+                failing_registrations: Cell::new(0),
             };
             assert_eq!(reconcile(&service, Some(false)).unwrap(), Unregistered);
             assert_eq!(reconcile(&service, Some(true)).unwrap(), registered);

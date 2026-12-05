@@ -55,7 +55,7 @@ fn main() -> anyhow::Result<()> {
 mod agent {
     use anyhow::{Context, Result};
     use objc2::MainThreadMarker;
-    use okilum_draft_shortcut::{load, persist, AgentState, HotKey, Preference};
+    use okilum_draft_shortcut::{compare_and_persist, load, AgentState, HotKey, Preference};
     use std::{
         cell::OnceCell,
         path::{Path, PathBuf},
@@ -152,25 +152,19 @@ mod agent {
     pub fn configure(path: &Path, expected: Preference, next: Preference) -> Result<()> {
         AGENT.with(|agent| {
             let agent = agent.get().context("Shortcut agent is not initialized")?;
-            let saved = load(path)?;
-            anyhow::ensure!(
-                saved == expected,
-                "Shortcut preference changed while applying"
-            );
-            anyhow::ensure!(
-                !next.enabled || next.native_key.is_some(),
-                "Shortcut event code is missing"
-            );
-            let previous = agent.hotkey.key();
-            let next_key = next.enabled.then_some(next.native_key).flatten();
-            agent.hotkey.set(next_key)?;
-            if saved != next {
-                if let Err(error) = persist(path, &next) {
-                    agent.hotkey.set(previous)?;
-                    return Err(error);
-                }
-            }
-            Ok(())
+            // The check, the key change and the write hold the preference
+            // lock, so a Turn off saved meanwhile is never overwritten.
+            compare_and_persist(path, &expected, &next, || {
+                anyhow::ensure!(
+                    !next.enabled || next.native_key.is_some(),
+                    "Shortcut event code is missing"
+                );
+                let previous = agent.hotkey.key();
+                agent
+                    .hotkey
+                    .set(next.enabled.then_some(next.native_key).flatten())?;
+                Ok(move || agent.hotkey.set(previous))
+            })
         })
     }
 

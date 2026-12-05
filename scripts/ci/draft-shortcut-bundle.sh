@@ -1,5 +1,8 @@
 #!/bin/bash
-# Source from a macOS build with the matching product checkout.
+# Sourced by scripts/build-macos-ci.sh from the delivery tools
+# (OKILUM_DELIVERY_TOOLS), so a hosted rebuild of an older product source signs
+# with the reviewed workflow's copy. Run it from the product checkout: the plist
+# path below is relative to it, and the executable is that tree's build.
 draft_shortcut_stage() {
     local app="$1" executable="$2"
     local name="okilum-draft-shortcut"

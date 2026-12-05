@@ -11,7 +11,6 @@ pub use carbon::{native_key, HotKey, Key};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -41,24 +40,23 @@ impl Default for Preference {
 }
 
 pub fn load(path: &Path) -> Result<Preference> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
-        Err(error) => Err(error.into()),
-    }
+    crate::preference::read(path)
 }
 
+/// Saves the preference, excluding the agent's compare-and-write.
 pub fn persist(path: &Path, value: &Preference) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("Shortcut settings folder is unavailable")?;
-    fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+    crate::preference::write(path, value)
+}
+
+/// Saves `next` only while the file still holds `expected`; `apply` runs in
+/// between and returns the undo for a failed write. The agent's Apply.
+pub fn compare_and_persist<U: FnOnce() -> Result<()>>(
+    path: &Path,
+    expected: &Preference,
+    next: &Preference,
+    apply: impl FnOnce() -> Result<U>,
+) -> Result<()> {
+    crate::preference::compare_and_write(path, expected, next, apply)
 }
 
 #[derive(Serialize, Deserialize)]
