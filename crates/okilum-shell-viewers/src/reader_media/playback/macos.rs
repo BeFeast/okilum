@@ -670,7 +670,9 @@ pub fn check_macos_paused_video_start() -> anyhow::Result<()> {
             Ok(UiEvent::Frame(frame)) => {
                 red_frame = frame.as_bytes(0).is_some_and(|bytes| {
                     bytes
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .any(|bgra| bgra[2] > 200 && bgra[1] < 40 && bgra[0] < 40)
                 });
             }
