@@ -4330,6 +4330,9 @@ mod tests {
         // writes it. Linux also looks up the installed AppImage launcher.
         ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
         ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
+        // Hyprland's config folder: uninstall removes Okilum's binding file
+        // and include block there (docs/uninstall.md, New draft shortcut).
+        ("crates/okilum-shell-platform/src/draft_shortcut_hyprland.rs", 2),
         // Explicit macOS Sync QA validates HOME inside its caller-owned profile;
         // it adds no account root. See the isolated QA inventory in uninstall.md.
         ("crates/okilum-shell/src/lib.rs", 1),

@@ -191,6 +191,11 @@ sudo pacman -Rns okilum     # the package
   confirmation and prints a `Removed …` line for it. KDE removes the
   owned marker-bearing `${XDG_DATA_HOME:-~/.local/share}/kglobalaccel/com.befeast.Okilum.NewDraft.desktop`;
   GNOME removes Okilum's custom GSettings entry ("Okilum: New draft").
+  - Hyprland: whatever the preference records, uninstall checks
+    `${XDG_CONFIG_HOME:-~/.config}/hypr/` and removes Okilum's binding file
+    (`okilum-new-draft.lua` or `.conf`, only with the bytes Okilum wrote) and
+    its marked include block in `hyprland.lua`/`hyprland.conf`, lists them in
+    the confirmation, and leaves anything it did not write.
   - A portal binding has nothing for uninstall to remove. GNOME 48+ and KDE
     portal backends keep their own per-app-id record of the shortcut, and the
     GlobalShortcuts portal has no unbind call. That record never starts
