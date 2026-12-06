@@ -16,6 +16,12 @@ use std::{
 };
 use time::Date;
 
+pub(super) const NOW: &str = "Now";
+pub(super) const KNOWLEDGE: &str = "Knowledge";
+pub(super) const JOURNAL: &str = "Journal";
+pub(super) const SOURCES: &str = "Sources";
+pub const INBOX: &str = "Inbox";
+
 pub enum Node {
     Branch {
         key: String,
@@ -234,7 +240,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
             area.home,
             area.now.into_iter().map(|entry| ("", entry)).collect(),
         );
-        children.extend(layer(&key, "Now", now, count, false));
+        children.extend(layer(&key, NOW, now, count, false));
 
         let mut contexts: Vec<_> = area
             .contexts
@@ -269,8 +275,8 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
                 more,
             ));
         }
-        self.add_notes(&mut children, &key, "Knowledge", area.knowledge);
-        self.add_notes(&mut children, &key, "Sources", area.sources);
+        self.add_notes(&mut children, &key, KNOWLEDGE, area.knowledge);
+        self.add_notes(&mut children, &key, SOURCES, area.sources);
         branch(key, label, None, area.home, false, children)
     }
 
@@ -278,7 +284,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
         let mut children = Vec::new();
         let count = context.now.len();
         let now = self.state_files(&key, context.home, context.now);
-        children.extend(layer(&key, "Now", now, count, true));
+        children.extend(layer(&key, NOW, now, count, true));
 
         context
             .journal
@@ -296,7 +302,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
                 .into_iter()
                 .flat_map(|(kind, notes)| {
                     let count = notes.len();
-                    layer(&format!("{key}/Journal"), kind, notes, count, false)
+                    layer(&format!("{key}/{JOURNAL}"), kind, notes, count, false)
                 })
                 .collect()
         } else {
@@ -306,7 +312,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
                 .map(|entry| self.file(entry.path, true))
                 .collect()
         };
-        children.extend(layer(&key, "Journal", journal, count, false));
+        children.extend(layer(&key, JOURNAL, journal, count, false));
 
         if let Some(home) = context.home {
             let mut knowledge = self.key_knowledge(home);
@@ -320,7 +326,7 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
             let mut seen = BTreeSet::new();
             knowledge.retain(|path| seen.insert(path.clone()));
             let notes = knowledge.iter().map(|path| self.file(path, true)).collect();
-            children.extend(layer(&key, "Knowledge", notes, knowledge.len(), false));
+            children.extend(layer(&key, KNOWLEDGE, notes, knowledge.len(), false));
         }
         branch(key, name, None, context.home, false, children)
     }

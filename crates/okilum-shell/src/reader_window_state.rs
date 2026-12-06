@@ -272,6 +272,8 @@ impl Reader {
             tree_focus: cx.focus_handle(),
             now_feed_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
+            areas_scroll: UniformListScrollHandle::new(),
+            areas_unfiled_reveal: None,
             sidebar: reader_sidebar::State::default(),
             open_drafts: Default::default(),
             sidebar_path: None,
