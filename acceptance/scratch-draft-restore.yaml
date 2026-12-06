@@ -9,6 +9,8 @@ sidebar_state:
 note: '# Orchard landing'
 ready_text: Orchard landing
 region: [0, 0, 1366, 768]
+rig:
+  persistent_pointer: true
 generate:
   - path: Harvest.md
     kind: text
@@ -48,20 +50,27 @@ steps:
          "recent_roots":["{state}/untitled/80000000-1000-4000-8000-100000000001","{vault}"]}
     text: Golden pears are ready
     text_absent: [draft.json, Fading lantern rehearsal, Untitled, '80000000', Open folder as vault]
+    state_files:
+      untitled/80000000-1000-4000-8000-100000000001/Untitled.md: 0
     state_text:
       untitled/80000000-1000-4000-8000-100000000002/Untitled.md: "Harbor notebook survives\n"
   - id: only-surviving-draft-in-sidebar
     region: [0, 40, 278, 310]
-    text_order: [Orchard, Tree, Open / Drafts, Harbor notebook survives]
+    text_order: [Orchard, Tree, Drafts, Harbor notebook survives]
     text_absent: [Fading lantern rehearsal, draft.json, Untitled]
   - id: open-surviving-draft
     click: [88, 126]
-    wait: 2.5
+    wait: 3
+    region: [280, 103, 1086, 600]
     text: Harbor notebook survives
-    text_absent: [draft.json, '80000000', Open folder as vault]
+    window_title: Okilum — Untitled 2
   - id: draft-header-uses-human-name
-    region: [0, 47, 130, 44]
+    click: [709, 22]
+    wait: .8
+    region: [683, 47, 276, 44]
     text: Drafts
+  - id: draft-chrome-hides-storage
+    text_absent: [draft.json, '80000000', Open folder as vault]
   - id: no-real-vault-returns-to-start
     restart: session
     state_write:
@@ -72,5 +81,5 @@ steps:
         {"schema":1,"last_documents":{
           "{state}/untitled/80000000-1000-4000-8000-100000000001":"Untitled.md"},
          "recent_roots":["{state}/untitled/80000000-1000-4000-8000-100000000001"]}
-    text: Open folder
+    text: Filter recent vaults
     text_absent: [draft.json, '80000000', Fading lantern rehearsal]
