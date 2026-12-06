@@ -251,6 +251,7 @@ idunn reached 92% full on 2026-11-20, about 400 GB of it agent leftovers (per-co
 ### Conventions
 
 - Code, comments, commits and PR text in English.
+- Never write «at Oleg's request», «per Oleg's order» or similar in a commit, PR or issue unless the same text quotes his verbatim words or links to them (issue, decision note or message). Describe the problem being solved, not an attributed instruction.
 - Rust edition/toolchain pinned; commit `Cargo.lock`.
 - The pin tracks the latest stable Rust. On each stable release, the bugs-main
   lane opens the toolchain bump PR the same day. The pin provides reproducibility:
