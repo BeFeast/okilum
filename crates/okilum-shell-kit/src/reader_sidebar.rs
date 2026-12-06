@@ -95,6 +95,9 @@ pub struct State {
     /// The contextual Agents offer was answered for this vault folder.
     #[serde(default)]
     pub agents_offer_answered: bool,
+    /// The contextual Logs offer was answered for this vault folder.
+    #[serde(default)]
+    pub logs_offer_answered: bool,
     /// The contextual Sync offer was answered for this vault folder.
     #[serde(default)]
     pub sync_offer_answered: bool,
@@ -279,6 +282,7 @@ impl State {
         let mut next = self.clone();
         let previous = Self::load(path);
         next.agents_offer_answered |= previous.agents_offer_answered;
+        next.logs_offer_answered |= previous.logs_offer_answered;
         next.sync_offer_answered |= previous.sync_offer_answered;
         std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
         std::fs::rename(&temporary, path).inspect_err(|_| {
@@ -474,14 +478,17 @@ mod tests {
         let stale = State::default();
         let mut declined = stale.clone();
         declined.agents_offer_answered = true;
+        declined.logs_offer_answered = true;
         declined.sync_offer_answered = true;
         declined.save(&path).unwrap();
         stale.save(&path).unwrap();
         let saved = State::load(&path);
         assert!(saved.agents_offer_answered);
+        assert!(saved.logs_offer_answered);
         assert!(saved.sync_offer_answered);
         let other = State::load(&State::path(directory.path(), Path::new("/notes")));
         assert!(!other.agents_offer_answered);
+        assert!(!other.logs_offer_answered);
         assert!(!other.sync_offer_answered);
     }
 

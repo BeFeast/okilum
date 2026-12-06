@@ -786,6 +786,7 @@ struct Reader {
     open_drafts: reader_open_drafts::OpenDrafts,
     sidebar_path: Option<PathBuf>,
     agents_offer: reader_agents_offer::Offer,
+    logs_offer: reader_agents_offer::LogsOffer,
     agent_document: Option<AgentDocument>,
     agent_language: Option<reader_agent_language::Controller>,
     _agent_language_events: Option<Task<()>>,

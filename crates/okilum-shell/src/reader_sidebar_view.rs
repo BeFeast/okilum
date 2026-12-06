@@ -601,6 +601,7 @@ impl Reader {
         }
         self.load_sidebar_state();
         self.refresh_agents_offer(cx);
+        self.refresh_logs_offer(cx);
         self.refresh_tree_rules(cx);
         if self.tree.show_hidden() != self.sidebar.show_hidden {
             self.tree.set_show_hidden(self.sidebar.show_hidden);
@@ -1424,7 +1425,7 @@ impl Reader {
             .child(
                 v_flex()
                     .size_full()
-                    .pb(if self.agents_offer_slot(cx) {
+                    .pb(if self.contextual_offer_slot(cx) {
                         px(32.)
                     } else {
                         px(0.)
@@ -1435,15 +1436,8 @@ impl Reader {
                         sidebar.child(offer)
                     }),
             )
-            .when(self.show_agents_offer(cx), |view| {
-                view.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .child(self.render_agents_offer(cx)),
-                )
+            .when_some(self.render_contextual_offer(cx), |view, offer| {
+                view.child(div().absolute().bottom_0().left_0().right_0().child(offer))
             })
             .into_any_element()
     }

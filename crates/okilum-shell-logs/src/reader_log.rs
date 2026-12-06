@@ -28,6 +28,15 @@ use okilum_core::log::{
     LogSnapshot, LogTail, Query, Record, Role, TimeWindow, ValueKind, WindowInfo,
 };
 use std::ops::Range;
+#[path = "saved_https_sources.rs"]
+mod saved_https_sources;
+
+/// Read the vault's persisted source lists without opening a log session.
+pub fn has_saved_remote_sources(state: &Path, vault: &Path) -> bool {
+    okilum_core::remote_log::load_sources(state, vault).is_ok_and(|sources| !sources.is_empty())
+        || saved_https_sources::load(state, vault).is_ok_and(|sources| !sources.is_empty())
+}
+
 #[path = "reader_log_http.rs"]
 pub mod http;
 #[path = "reader_log_remote.rs"]

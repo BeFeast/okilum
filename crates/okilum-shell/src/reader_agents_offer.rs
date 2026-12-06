@@ -1,5 +1,6 @@
-//! Contextual, folder-scoped Agents opt-in. Relevance never contacts T3.
+//! Contextual, folder-scoped offers in the sidebar footer.
 use super::*;
+use reader_features::Feature;
 
 #[derive(Default)]
 pub(super) struct Offer {
@@ -9,6 +10,13 @@ pub(super) struct Offer {
     checking: bool,
     generation: u64,
     rules: Option<RulesUi>,
+}
+
+#[derive(Default)]
+pub(super) struct LogsOffer {
+    root: Option<PathBuf>,
+    relevant: bool,
+    _check: Option<Task<()>>,
 }
 
 struct RulesUi {
@@ -88,13 +96,13 @@ impl Reader {
         .detach();
     }
 
-    pub(super) fn agents_offer_slot(&self, cx: &App) -> bool {
+    fn agents_offer_slot(&self, cx: &App) -> bool {
         self.has_rules_offer(cx)
             || (!self.single_file
                 && !reader_features::enabled(reader_features::Feature::Agents, cx))
     }
 
-    pub(super) fn show_agents_offer(&self, cx: &App) -> bool {
+    fn show_agents_offer(&self, cx: &App) -> bool {
         self.has_rules_offer(cx)
             || (self.agents_offer_slot(cx)
                 && !self.sidebar.agents_offer_answered
@@ -102,57 +110,130 @@ impl Reader {
                 && self.agents_offer.relevant)
     }
 
-    pub(super) fn render_agents_offer(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.has_rules_offer(cx) {
-            return self.render_rules_offer(cx);
+    pub(super) fn refresh_logs_offer(&mut self, cx: &mut Context<Self>) {
+        let enabled = reader_features::enabled(Feature::Logs, cx);
+        if enabled || self.logs_offer.root.as_ref() != Some(&self.vault_root) {
+            self.logs_offer = LogsOffer::default();
         }
-        h_flex()
-            .id("agents-offer")
-            .debug_selector(|| "agents-offer".into())
-            .w_full()
-            .h(px(32.))
-            .px_2()
-            .gap_1()
-            .items_center()
-            .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .id("agents-offer-label")
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .truncate()
-                    .child("Enable Projects?")
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            "Show Projects in the title bar. Connect to T3 when you first use it.",
-                        )
-                        .build(window, cx)
-                    }),
-            )
-            .child(
-                Button::new("agents-offer-enable")
-                    .debug_selector(|| "agents-offer-enable".into())
-                    .ghost()
-                    .small()
-                    .label("Enable")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.enable_agents_offer(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("agents-offer-dismiss")
-                    .debug_selector(|| "agents-offer-dismiss".into())
-                    .ghost()
-                    .small()
-                    .label("Not now")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.agents_offer_answered = true;
-                        this.save_sidebar(cx);
+        if enabled
+            || self.single_file
+            || self.sidebar.logs_offer_answered
+            || self.logs_offer.root.as_ref() == Some(&self.vault_root)
+        {
+            return;
+        }
+        let Ok(state) = reader_ui_state::state_directory(cx) else {
+            return;
+        };
+        let root = self.vault_root.clone();
+        let folder = root.clone();
+        let check = cx.background_executor().spawn(async move {
+            okilum_shell_logs::reader_log::has_saved_remote_sources(&state, &folder)
+        });
+        self.logs_offer = LogsOffer {
+            root: Some(root.clone()),
+            relevant: false,
+            _check: Some(cx.spawn(async move |this, cx| {
+                let relevant = check.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.vault_root == root && this.logs_offer.root.as_ref() == Some(&root) {
+                        this.logs_offer.relevant = relevant;
                         cx.notify();
-                    })),
-            )
-            .into_any_element()
+                    }
+                });
+            })),
+        };
+    }
+
+    pub(super) fn contextual_offer_slot(&self, cx: &App) -> bool {
+        self.agents_offer_slot(cx)
+            || (!self.single_file
+                && (!reader_features::enabled(Feature::Logs, cx)
+                    || self.sidebar.logs_offer_answered))
+    }
+
+    fn show_logs_offer(&self, cx: &App) -> bool {
+        !self.single_file
+            && !reader_features::enabled(Feature::Logs, cx)
+            && !self.sidebar.logs_offer_answered
+            && self.logs_offer.root.as_ref() == Some(&self.vault_root)
+            && self.logs_offer.relevant
+    }
+
+    pub(super) fn render_contextual_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.has_rules_offer(cx) {
+            return Some(self.render_rules_offer(cx));
+        }
+        let (feature, id, label_id, enable_id, dismiss_id, question, action, hint) =
+            if self.show_agents_offer(cx) {
+                (
+                    Feature::Agents,
+                    "agents-offer",
+                    "agents-offer-label",
+                    "agents-offer-enable",
+                    "agents-offer-dismiss",
+                    "Enable Projects?",
+                    "Enable",
+                    "Show Projects in the title bar. Connect to T3 when you first use it.",
+                )
+            } else if self.show_logs_offer(cx) {
+                (
+                    Feature::Logs,
+                    "logs-offer",
+                    "logs-offer-label",
+                    "logs-offer-enable",
+                    "logs-offer-dismiss",
+                    "Turn on Logs?",
+                    "Turn on",
+                    "Show Logs in the menu to access this vault's saved log sources.",
+                )
+            } else {
+                return None;
+            };
+        Some(
+            h_flex()
+                .id(id)
+                .debug_selector(move || id.into())
+                .w_full()
+                .h(px(32.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .bg(cx.theme().sidebar)
+                .child(
+                    div()
+                        .id(label_id)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .truncate()
+                        .child(question)
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
+                        }),
+                )
+                .child(
+                    Button::new(enable_id)
+                        .debug_selector(move || enable_id.into())
+                        .ghost()
+                        .small()
+                        .label(action)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.enable_contextual_offer(feature, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(dismiss_id)
+                        .debug_selector(move || dismiss_id.into())
+                        .ghost()
+                        .small()
+                        .label("Not now")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.answer_contextual_offer(feature, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Whether a save of this absolute path belongs to the open project's
@@ -398,20 +479,35 @@ impl Reader {
         cx.notify();
     }
 
-    fn enable_agents_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_agents_offer(cx) {
-            return;
-        }
-        reader_features::set_enabled(reader_features::Feature::Agents, true, cx);
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+    fn enable_contextual_offer(
+        &mut self,
+        feature: Feature,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let module = match feature {
+            Feature::Agents if self.show_agents_offer(cx) => "Agents",
+            Feature::Logs if self.show_logs_offer(cx) => "Logs",
+            _ => return,
+        };
+        reader_features::set_enabled(feature, true, cx);
+        if !reader_features::enabled(feature, cx) {
             reader_toast::error(
-                "Could not enable Agents. Check Settings → Features.",
+                format!("Could not enable {module}. Check Settings → Features."),
                 window,
                 cx,
             );
             return;
         }
-        self.sidebar.agents_offer_answered = true;
+        self.answer_contextual_offer(feature, cx);
+    }
+
+    fn answer_contextual_offer(&mut self, feature: Feature, cx: &mut Context<Self>) {
+        match feature {
+            Feature::Agents => self.sidebar.agents_offer_answered = true,
+            Feature::Logs => self.sidebar.logs_offer_answered = true,
+            _ => return,
+        }
         self.save_sidebar(cx);
         cx.notify();
     }
