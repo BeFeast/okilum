@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(paths(children(row(sleep, "Knowledge"))), ["knowledge/evening-light.md", "knowledge/quiet-room.md"]);
         let more = children(row(health, "More (1)"));
         assert_eq!(children(row(more, "fitness")).len(), 1, "only Now has files");
-        assert_eq!(paths(children(row(health, "Sources"))), ["sources/web/2026/11/24/Reference.md"]);
+        assert_eq!(paths(children(row(health, "Sources"))), ["sources/web/2026/11/24/Curtains.md"]);
     }
 
     #[test]
