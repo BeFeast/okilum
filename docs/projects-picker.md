@@ -125,9 +125,13 @@ sends through the same retained journal as dashboard answers for local threads.
 
 For a portfolio project, the Manager is the thread in
 `projects.<slug>.manager_thread` of `state/dev/portfolio/goals.yaml`. The picker
-resolves the portfolio goal by its T3 project ID and environment. When the
-manifest and portfolio disagree, the Manager pane shows both pointers and
-requires the conflict to be resolved before opening the conversation.
+resolves the portfolio goal by its T3 project ID and environment. A folder-only
+goal without a `t3` list can bind its Manager by thread ID. Okilum looks for the
+thread in the connected and linked T3 environments and uses its project's T3
+activity while keeping the goal's vault folder open. If the same thread ID is
+listed on more than one machine, set `env` on the goal to disambiguate it.
+When the manifest and portfolio disagree, the Manager pane shows both pointers
+and requires the conflict to be resolved before opening the conversation.
 
 Choose an existing thread from the project, or create an idle Manager thread
 and save its binding. Creation waits for the first question in the composer.

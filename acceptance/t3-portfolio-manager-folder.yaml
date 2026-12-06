@@ -1,0 +1,183 @@
+# A folder-only goal uses its explicit Manager thread in a T3 project.
+note: '# Workspace entry'
+appearance: light
+features: {agents: true}
+preferences: {note_open_mode: read}
+ready_text: Workspace entry
+region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
+generate:
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        orchard:
+          title: Orchard Plans
+          vault: state
+          cadence: hot
+          manager_thread: chosen
+        meadow:
+          title: Meadow Notes
+          vault: state/meadow
+          manager_thread: missing
+        pond:
+          title: Pond Notes
+          vault: state/pond
+        cedar:
+          title: Cedar Plans
+          vault: state/cedar
+          manager_thread: linked-lead
+  - path: state/meadow/@index.md
+    kind: text
+    text: '# Meadow Notes'
+  - path: state/pond/@index.md
+    kind: text
+    text: '# Pond Notes'
+  - path: state/cedar/@index.md
+    kind: text
+    text: '# Cedar Plans'
+t3_projects:
+  linked_messages: true
+  projects:
+    - {id: orchard-workspace, title: Orchard Workspace, workspaceRoot: '{vault}'}
+  threads:
+    - {id: chosen, projectId: orchard-workspace, title: Orchard Lead, status: idle, updatedAt: '{now}'}
+    - {id: decoy, projectId: orchard-workspace, title: Orchard Manager, status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
+    - {id: doing, projectId: orchard-workspace, title: Planning next harvest, status: running, updatedAt: '{now}'}
+  conversations:
+    chosen:
+      thread: {id: chosen, projectId: orchard-workspace, title: Orchard Lead}
+      runs: [{id: history, status: completed}]
+      attempts: []
+      turnItems:
+        - &reply {id: previous, runId: history, status: completed, threadId: chosen, ordinal: 1, type: assistant_message, text: 'Portfolio manager is ready.'}
+      visibleTurnItems:
+        - {sourceThreadId: chosen, sourceItemId: previous, visibility: local, item: *reply}
+  linked:
+    - id: workstation
+      label: Workstation
+      projects:
+        - {id: cedar-workspace, title: Cedar Workspace, workspaceRoot: /example/cedar}
+      threads:
+        - &linked {threadId: linked-lead, projectId: cedar-workspace, title: Cedar Lead, status: idle,
+                   model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
+      thread_details:
+        linked-lead: *linked
+      conversations:
+        linked-lead:
+          thread: {id: linked-lead, projectId: cedar-workspace, title: Cedar Lead}
+          runs: [{id: history, status: completed}]
+          attempts: []
+          turnItems:
+            - &linked_reply {id: previous, runId: history, status: completed, threadId: linked-lead, ordinal: 1, type: assistant_message, text: 'Earlier linked reply.'}
+          visibleTurnItems:
+            - {sourceThreadId: linked-lead, sourceItemId: previous, visibility: local, item: *linked_reply}
+steps:
+  - id: picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+    text: Orchard Plans
+  - id: search-bound-goal
+    type: Orchard Plans
+  - id: open-bound-goal
+    keys: [Return]
+    wait: 3
+    region: [806, 38, 560, 720]
+    text_order: [Orchard Lead, Portfolio manager is ready]
+    t3_commands: 0
+  - id: bound-project-activity
+    region: [0, 38, 806, 720]
+    text: Planning next harvest
+  - id: leave-bound-goal
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-missing-thread
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-missing-thread
+    keys: [a]
+    mods: [ctrl]
+    type: Meadow Notes
+    wait: 1
+  - id: open-goal-with-missing-thread
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Manager thread missing, Check manager_thread]
+  - id: leave-missing-thread
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-unbound
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-unbound-goal
+    keys: [a]
+    mods: [ctrl]
+    type: Pond Notes
+    wait: 1
+  - id: open-unbound-goal
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [No manager thread, Set manager_thread]
+  - id: leave-unbound-goal
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    text: Workspace entry
+  - id: open-picker-for-linked-goal
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: search-linked-goal
+    keys: [a]
+    mods: [ctrl]
+    type: Cedar Plans
+    wait: 1
+  - id: open-linked-goal
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [Cedar Lead, Earlier linked reply, Write to manager, Send]
+    t3_sends: []
+  - id: compose-for-linked-goal
+    click: [860, 740]
+    type: Confirm harvest timing.
+    region: [806, 700, 560, 68]
+    text: Confirm harvest timing
+    t3_sends: []
+  - id: send-to-linked-goal
+    keys: [Return]
+    wait: 6
+    region: [806, 38, 560, 720]
+    text_order: [Confirm harvest timing, Linked manager reply]
+    t3_commands: 0
+    t3_sends:
+      - {environment: workstation, thread: linked-lead, contains: Confirm harvest timing}
+    t3_linked_message_attempts: {count: 1, ids: 1}
+  - id: leave-linked-goal
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+  - id: open-picker-while-t3-is-down
+    t3_disconnect: true
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 3
+  - id: search-goal-while-t3-is-down
+    keys: [a]
+    mods: [ctrl]
+    type: Meadow Notes
+    wait: 1
+  - id: explain-unreachable-t3
+    keys: [Return]
+    wait: 2
+    region: [806, 38, 560, 720]
+    text_order: [T3 connection failed, HTTP 503, reachable, Retry, Settings]

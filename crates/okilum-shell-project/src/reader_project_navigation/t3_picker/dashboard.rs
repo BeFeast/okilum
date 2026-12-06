@@ -96,6 +96,7 @@ pub(super) struct Dashboard {
     inbox_question_notice: Option<&'static str>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
+    manager_failure: Option<&'static str>,
     manager_choice: bool,
     manager_binding_busy: bool,
     manager_binding_error: Option<String>,
@@ -238,11 +239,18 @@ fn send_t3_dashboard_rules_reread<H: Host>(
 }
 
 pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    host.navigation_mut().t3.update_folder_manager();
     sync_t3_dashboard_vault(host, None, cx);
     replies::prune(host, cx);
     if let Some(chat) = &host.navigation().t3.dashboard.manager {
         let error = chat.read(cx).linked_availability(&host.navigation().t3);
         let retain = error.is_some()
+            && !host
+                .navigation()
+                .t3
+                .active_id
+                .as_deref()
+                .is_some_and(portfolio::is_folder_entry)
             && host.navigation().t3.active_entry().is_none_or(|entry| {
                 !matches!(
                     host.navigation().t3.manager_for(entry),
@@ -258,7 +266,12 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let directory = &host.navigation().t3;
         directory
             .active_entry()
-            .filter(|_| directory.portfolio_loaded && !directory.uses_local_manager())
+            .filter(|_| {
+                directory.portfolio_loaded
+                    && directory.client.is_some()
+                    && !directory.uses_local_manager()
+                    && !directory.folder_manager_loading()
+            })
             .and_then(|entry| match directory.manager_for(entry) {
                 ManagerMatch::Found(thread) => Some(thread.clone()),
                 _ => None,
@@ -301,11 +314,28 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let dashboard = &mut host.navigation_mut().t3.dashboard;
         dashboard.manager = Some(chat);
         dashboard.manager_observation = Some(observation);
+        dashboard.manager_failure = None;
         host.set_backlinks_panel_open(true);
     } else {
+        let directory = &host.navigation().t3;
+        let entry = directory.active_entry();
+        let failure = if directory.uses_local_manager() || manager_loading(directory, entry) {
+            None
+        } else {
+            Some(manager_fallback_info(directory, entry).title)
+        };
         let dashboard = &mut host.navigation_mut().t3.dashboard;
         dashboard.manager = None;
         dashboard.manager_observation = None;
+        if let Some(reason) = failure.filter(|reason| dashboard.manager_failure != Some(*reason)) {
+            dashboard.manager_failure = Some(reason);
+            if let Some(trace) = crate::reader_diagnostics::trace(cx) {
+                trace.event(
+                    "t3_project_manager_unavailable",
+                    serde_json::json!({ "reason": reason }),
+                );
+            }
+        }
     }
 }
 
@@ -449,19 +479,14 @@ pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Op
     if let Some(chat) = &directory.dashboard.manager {
         return Some(chat.clone().into_any_element());
     }
-    if directory
-        .active_id
-        .as_deref()
-        .is_some_and(|id| !portfolio::is_folder_entry(id))
-        && !directory.uses_local_manager()
-    {
+    if !directory.uses_local_manager() {
         return Some(render_t3_dashboard_manager_fallback(host, cx));
     }
     None
 }
 
 struct ManagerFallback {
-    title: String,
+    title: &'static str,
     detail: String,
     show_retry: bool,
     show_settings: bool,
@@ -473,74 +498,97 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
     let mut show_settings = false;
     let mut show_open_in_t3 = false;
 
-    let (title, detail) = if let Some(error) = &directory.error {
+    let folder = entry.filter(|entry| portfolio::is_folder_entry(&entry.id));
+    let connection_error = directory
+        .error
+        .as_deref()
+        .or_else(|| entry.and_then(|entry| directory.thread_error(entry)))
+        .or_else(|| folder.and_then(|entry| directory.folder_manager_link_error(entry)));
+    let (title, detail) = if let Some(error) = connection_error {
         show_retry = true;
         show_settings = true;
-        let auth_related = error.contains("Sign in")
-            || error.contains("T3 connection")
+        show_open_in_t3 = entry.is_some_and(|entry| entry.peer.is_some());
+        let auth_related = error == "not connected to T3"
+            || error.contains("Sign in")
             || error.contains("Pair")
             || error.contains("expired")
-            || error.contains("Expired");
-        let title = if auth_related {
-            "Connect to T3"
+            || error.contains("credential")
+            || error.contains("signed in")
+            || error.contains("revoked")
+            || error.contains("HTTP 401")
+            || error.contains("HTTP 403");
+        let (title, action) = if error == "Choose a T3 connection in Settings" {
+            (
+                "T3 connection not configured",
+                "Open T3 Settings and select a connection.",
+            )
+        } else if auth_related {
+            (
+                "T3 authentication required",
+                "Check your sign-in and pairing in T3 Settings.",
+            )
         } else {
-            "T3 manager unavailable"
+            (
+                "T3 connection failed",
+                "Check that the T3 server and its linked environments are reachable, then retry.",
+            )
         };
-        (title.to_owned(), error.clone())
-    } else if let Some(error) = entry.and_then(|entry| directory.thread_error(entry)) {
-        show_retry = true;
-        show_open_in_t3 = true;
-        ("T3 manager unavailable".to_owned(), error.to_owned())
+        (title, format!("{error} {action}"))
     } else if directory.client.is_none() {
         show_retry = true;
         show_settings = true;
         show_open_in_t3 = entry.is_some();
         (
-            "Connect to T3".to_owned(),
+            "Connect to T3",
             "Pair Okilum with T3 to load the manager thread.".to_owned(),
         )
     } else if let Some(entry) = entry {
-        show_open_in_t3 = true;
+        show_open_in_t3 = folder.is_none() || entry.project.appearance.executor_project.is_some();
         match directory.manager_for(entry) {
-            ManagerMatch::Unavailable(id) => (
-                "Bound manager unavailable".to_owned(),
-                format!("T3 did not list the bound thread {id}."),
-            ),
-            ManagerMatch::InvalidBinding(error) => {
-                ("Invalid manager binding".to_owned(), error.to_owned())
+            ManagerMatch::Unavailable(id) => {
+                show_retry = true;
+                (
+                    "Manager thread missing",
+                    format!("T3 did not list the bound thread {id}. Check manager_thread and the T3 environment, then retry."),
+                )
             }
+            ManagerMatch::InvalidBinding(error) => ("Invalid manager binding", error.to_owned()),
             ManagerMatch::Conflict {
                 portfolio,
                 manifest,
                 manifest_project,
             } => (
-                "Conflicting manager bindings".to_owned(),
+                "Conflicting manager bindings",
                 format!(
                     "Portfolio: {}. Manifest: {manifest} (project {manifest_project}).",
                     portfolio.unwrap_or("no thread"),
                 ),
             ),
             ManagerMatch::Ambiguous => (
-                "Multiple manager threads".to_owned(),
+                "Multiple manager threads",
                 format!(
                     "More than one open manager thread matches {}.",
                     entry.project.name
                 ),
             ),
             ManagerMatch::None | ManagerMatch::Found(_) => (
-                "No manager thread".to_owned(),
-                format!(
-                    "No open T3 manager thread found for {}.",
-                    entry.project.name
-                ),
+                "No manager thread",
+                if folder.is_some() {
+                    "Set manager_thread under this goal in goals.yaml, then retry.".to_owned()
+                } else {
+                    format!(
+                        "Choose or create a manager thread for {}.",
+                        entry.project.name
+                    )
+                },
             ),
         }
     } else {
         show_retry = true;
         show_settings = true;
         (
-            "Manager unavailable".to_owned(),
-            "This project is not currently available in T3.".to_owned(),
+            "T3 project missing",
+            "Check the project in T3, then retry or reopen it from Projects.".to_owned(),
         )
     };
 
@@ -553,10 +601,18 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
     }
 }
 
+fn manager_loading(directory: &Directory, entry: Option<&T3Entry>) -> bool {
+    directory.loading
+        || !directory.portfolio_loaded
+        || directory.folder_manager_loading()
+        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
+}
+
 fn rules_reread_fallback(directory: &Directory, entry: &T3Entry, cx: &App) -> Option<String> {
     if directory.error.is_some()
         || directory.thread_error(entry).is_some()
         || directory.client.is_none()
+        || directory.folder_manager_link_error(entry).is_some()
     {
         return Some(manager_fallback_info(directory, Some(entry)).detail);
     }
@@ -585,10 +641,7 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
     let directory = &host.navigation().t3;
     let palette = okilum_shell_kit::brand::palette(cx);
     let entry = directory.active_entry();
-    if directory.loading
-        || !directory.portfolio_loaded
-        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
-    {
+    if manager_loading(directory, entry) {
         return div()
             .p_4()
             .text_sm()
@@ -787,6 +840,11 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let manager = directory.manager_for(entry).thread_id();
+    let activity_loading = manager_loading(directory, Some(entry));
+    let activity_unavailable = directory.error.is_some()
+        || directory.thread_error(entry).is_some()
+        || (portfolio::is_folder_entry(&entry.id)
+            && entry.project.appearance.executor_project.is_none());
     let now = chrono::Local::now();
     // The Manager's own question is answered in the Manager panel; the block
     // lists it under Running now, as in the mockup.
@@ -946,11 +1004,20 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
         .when(
             running.is_empty() && open.is_empty() && done.is_empty(),
             |card| {
-                card.child(empty(
-                    "No threads are running.",
-                    "Threads this project runs in T3 appear here with their PRs and checks.",
-                    cx,
-                ))
+                let (title, detail) = if activity_loading {
+                    ("Loading T3 activity…", "")
+                } else if activity_unavailable {
+                    (
+                        "T3 activity unavailable.",
+                        "See the Manager panel for details.",
+                    )
+                } else {
+                    (
+                        "No threads are running.",
+                        "Threads this project runs in T3 appear here with their PRs and checks.",
+                    )
+                };
+                card.child(empty(title, detail, cx))
             },
         );
 
@@ -1721,11 +1788,17 @@ fn t3_project_header<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) ->
                         .map_or("No vault", |issue| issue.label());
                     bar.child(pill(label, Tone::Neutral, cx))
                 })
-                .when(!portfolio::is_folder_entry(&entry.id), |bar| {
-                    bar.child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
-                        cx.listener(|this: &mut H, _, _, cx| open_t3_project_in_desktop(this, cx)),
-                    ))
-                }),
+                .when(
+                    !portfolio::is_folder_entry(&entry.id)
+                        || entry.project.appearance.executor_project.is_some(),
+                    |bar| {
+                        bar.child(link_pill("t3-project-open", "Open in T3 ↗", cx).on_click(
+                            cx.listener(|this: &mut H, _, _, cx| {
+                                open_t3_project_in_desktop(this, cx)
+                            }),
+                        ))
+                    },
+                ),
         )
 }
 
@@ -1739,7 +1812,9 @@ pub fn open_t3_project_in_desktop<H: Host>(host: &mut H, cx: &mut Context<H>) {
             let Some(entry) = directory.active_entry() else {
                 return;
             };
-            if portfolio::is_folder_entry(&entry.id) {
+            if portfolio::is_folder_entry(&entry.id)
+                && entry.project.appearance.executor_project.is_none()
+            {
                 return;
             }
             let threads: Vec<_> = directory.threads_for(entry).collect();
@@ -2422,10 +2497,16 @@ mod tests {
         let demo = entry("Demo");
         let mut directory = super::Directory::default();
         directory.error = Some("T3 returned HTTP 503".into());
-        assert_eq!(
-            super::manager_fallback_info(&directory, Some(&demo)).detail,
-            "T3 returned HTTP 503"
-        );
+        let fallback = super::manager_fallback_info(&directory, Some(&demo));
+        assert_eq!(fallback.title, "T3 connection failed");
+        assert!(fallback.detail.starts_with("T3 returned HTTP 503"));
+
+        for error in ["T3 returned HTTP 401", "not connected to T3"] {
+            directory.error = Some(error.into());
+            let fallback = super::manager_fallback_info(&directory, Some(&demo));
+            assert_eq!(fallback.title, "T3 authentication required");
+            assert!(fallback.detail.contains("sign-in and pairing"));
+        }
 
         directory.error = None;
         assert_eq!(

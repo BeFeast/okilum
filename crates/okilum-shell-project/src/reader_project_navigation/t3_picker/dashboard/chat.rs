@@ -515,6 +515,18 @@ impl Chat {
             }
             .await;
             let _ = this.update(cx, |chat, cx| {
+                if let (true, Err(error), Some(trace)) =
+                    (chat.manager, &result, crate::reader_diagnostics::trace(cx))
+                {
+                    let reason = error.downcast_ref::<StreamError>().map_or_else(
+                        || "Conversation subscription failed".into(),
+                        ToString::to_string,
+                    );
+                    trace.event(
+                        "t3_project_manager_stream_failed",
+                        serde_json::json!({ "reason": reason }),
+                    );
+                }
                 chat.cancel = None;
                 chat.loading = false;
                 chat.error = result.err().map(|error| error.to_string());

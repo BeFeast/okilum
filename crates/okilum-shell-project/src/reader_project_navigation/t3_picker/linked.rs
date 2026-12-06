@@ -142,7 +142,11 @@ impl Directory {
     }
 
     pub(super) fn active_entry(&self) -> Option<&T3Entry> {
-        self.entry(self.active_id.as_deref()?)
+        let id = self.active_id.as_deref()?;
+        self.folder_manager_entry
+            .as_ref()
+            .filter(|entry| entry.id == id)
+            .or_else(|| self.entry(id))
     }
 
     fn peer_snapshot(&self, entry: &T3Entry) -> Option<&Snapshot> {
@@ -225,6 +229,7 @@ pub(super) fn start_linked_picker<H: Host>(
     };
     let (retry, mut retries) = mpsc::channel(1);
     host.navigation_mut().t3.linked_retry = Some(retry);
+    host.navigation_mut().t3.linked_loading = true;
     let worker = cx.spawn(async move |this, cx| {
         let executor = cx.background_executor().clone();
         let mut initial = true;
@@ -236,6 +241,12 @@ pub(super) fn start_linked_picker<H: Host>(
                     || host.project_picker_open()
                     || (viewing_t3_dashboard(host)
                         && (host.navigation().t3.active_is_linked()
+                            || host
+                                .navigation()
+                                .t3
+                                .active_id
+                                .as_deref()
+                                .is_some_and(portfolio::is_folder_entry)
                             || host.navigation().t3.active_entry().is_some_and(|entry| {
                                 entry.vault_folder.as_deref() == Some(host.vault_root())
                             })))
@@ -244,6 +255,7 @@ pub(super) fn start_linked_picker<H: Host>(
             };
             let mut delay = REFRESH_INTERVAL;
             if initial || forced || visible || backoff > REFRESH_INTERVAL {
+                let first_scan = initial;
                 initial = false;
                 let source = gateway.clone();
                 let links = if access.allowed() {
@@ -305,6 +317,19 @@ pub(super) fn start_linked_picker<H: Host>(
                         }
                         (delay, backoff) = discovery_retry(backoff);
                     }
+                }
+                if first_scan
+                    && this
+                        .update(cx, |host, cx| {
+                            let directory = &mut host.navigation_mut().t3;
+                            if directory.epoch == epoch && directory.linked_loading {
+                                directory.linked_loading = false;
+                                refresh_t3_picker(host, cx);
+                            }
+                        })
+                        .is_err()
+                {
+                    return;
                 }
             }
             let timer = executor.timer(delay);
