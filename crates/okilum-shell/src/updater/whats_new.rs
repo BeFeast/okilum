@@ -1,6 +1,6 @@
 //! Post-update information, separate from installing or promoting an update.
 use crate::*;
-use gpui_component::{WindowExt, notification::Notification};
+use gpui_component::{notification::Notification, WindowExt};
 mod model;
 use model::{Build, Range};
 

@@ -1,5 +1,5 @@
 //! App-owned high-water mark and the publisher's per-source release-note chain.
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,

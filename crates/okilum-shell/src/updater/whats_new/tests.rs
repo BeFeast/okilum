@@ -1,8 +1,8 @@
 use super::*;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
 };
 const TRACK: Track = Track {
     platform: "macos",
