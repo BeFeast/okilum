@@ -21,7 +21,7 @@ test-support = []
 [dependencies]
 anyhow = "1"
 async-lock = "3"
-brain-search = { path = "../../vendor/brain-search" }
+brain-search = { path = "../../third_party/brain-search" }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-base = { path = "../../vendor/gpui-component/crates/base" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
