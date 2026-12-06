@@ -23,6 +23,18 @@ generate:
       ## Ждёт
 
       Await curtains
+
+      ## Сегодня
+
+      Adjust bedtime
+
+      ## Ключевые знания
+
+      Measure evening light
+
+      ## Изменилось за 7 дней
+
+      Recorded a baseline
       <!-- okilum:home:end -->
   - path: state/health/sleep/Bedside checklist.md
     kind: text
