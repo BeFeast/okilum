@@ -642,7 +642,8 @@ pub struct ReconcileStats {
 
 #[derive(Default, Debug, Serialize)]
 pub struct GraphRefreshDiagnostics {
-    changed_paths: usize,
+    /// Paths whose source bytes or inventory identity changed.
+    pub changed_paths: usize,
     affected_sources: usize,
     limit: usize,
     rebuild_reason: Option<&'static str>,
