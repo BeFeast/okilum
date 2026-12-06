@@ -2663,8 +2663,7 @@ pub(crate) fn render_update_status(
     let progress = updater::status::progress(&status);
     let p = brand::palette(cx);
     let available = matches!(status, updater::status::CheckStatus::Available(_));
-    let retry =
-        cfg!(target_os = "linux") && matches!(status, updater::status::CheckStatus::Failed(_));
+    let retry = updater::status::can_retry(&status);
     Some(
         h_flex()
             .w_full()

@@ -21,6 +21,8 @@ static REPAIRING: AtomicBool = AtomicBool::new(false);
 const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 static BETA: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static RETRY_AFTER_TIMEOUT: AtomicBool = AtomicBool::new(false);
+static RETRY_DOWNLOAD: AtomicBool = AtomicBool::new(false);
 static READY: OnceLock<Mutex<super::ready::Ready>> = OnceLock::new();
 static RESTART: super::restart_intent::RestartIntent = super::restart_intent::RestartIntent::new();
 fn state() -> &'static Mutex<super::ready::Ready> {
@@ -471,21 +473,35 @@ pub(super) fn set_beta(value: bool) {
     }
 }
 
+pub(super) fn abandon_preparing() {
+    // Velopack's preparation has no separate cancellation entry point. Cancel
+    // its transfer token; the attempt id suppresses any late result and the
+    // worker releases BUSY before a Retry can start another transaction.
+    super::policy::DOWNLOAD.cancel();
+}
+
 pub(super) fn check(download: bool) -> bool {
     if !available() {
         return false;
     }
     use super::status::{self, CheckStatus};
     if BUSY.swap(true, Ordering::AcqRel) {
+        if status::preparing_timed_out() {
+            // Do not overlap Velopack transactions. The old attempt is already
+            // cancelled; run this fresh Retry as soon as its worker exits.
+            RETRY_DOWNLOAD.store(download, Ordering::Release);
+            RETRY_AFTER_TIMEOUT.store(true, Ordering::Release);
+            return false;
+        }
         return false;
     }
     let download = download || RESTART.requested();
-    status::set(CheckStatus::Checking);
+    let attempt = status::begin_attempt();
     // HTTP and package IO never block the GPUI/UI thread or vault preparation.
     // A manual check reports inline, never in a message box (#995).
     std::thread::spawn(move || {
         let previous = ready_package();
-        let result = check_and_download(download);
+        let result = check_and_download(download, attempt);
         // Download/preparation failures stay visible even for background checks.
         super::policy::DOWNLOAD.finish(|cancelled| {
             if cancelled {
@@ -495,13 +511,26 @@ pub(super) fn check(download: bool) -> bool {
                     }
                 }
                 state().lock().unwrap().observe(None);
-                status::set(CheckStatus::Note(
-                    "Update cancelled. Nothing was installed.".into(),
-                ));
+                if !status::is_current(attempt) {
+                    return;
+                }
+                status::set_for_attempt(
+                    attempt,
+                    CheckStatus::Note("Update cancelled. Nothing was installed.".into()),
+                );
                 super::restart_feedback::offer("Update cancelled. Nothing was installed.");
                 return;
             }
-            status::set(match result {
+            if !status::is_current(attempt) {
+                if let Ok(manager) = manager() {
+                    if let Some(asset) = manager.get_update_pending_restart() {
+                        discard(&manager, &asset);
+                    }
+                }
+                state().lock().unwrap().observe(None);
+                return;
+            }
+            let next = match result {
                 Ok(status) => {
                     if status == CheckStatus::Ready {
                         if previous.is_some() && ready_package() != previous {
@@ -536,9 +565,13 @@ pub(super) fn check(download: bool) -> bool {
                     }
                     CheckStatus::Failed(reason)
                 }
-            });
+            };
+            status::set_for_attempt(attempt, next);
         });
         BUSY.store(false, Ordering::Release);
+        if RETRY_AFTER_TIMEOUT.swap(false, Ordering::AcqRel) {
+            check(RETRY_DOWNLOAD.load(Ordering::Acquire));
+        }
     });
     true
 }
@@ -585,8 +618,11 @@ fn reverify(manager: &UpdateManager, asset: &velopack::VelopackAsset) -> anyhow:
     Ok(())
 }
 
-fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStatus> {
-    use super::status::CheckStatus;
+fn check_and_download(
+    download: bool,
+    attempt: super::status::Attempt,
+) -> anyhow::Result<super::status::CheckStatus> {
+    use super::status::{self, CheckStatus};
     let manager = manager()?;
     // Selection must precede Ready admission: the previous version can remain
     // listed after a newer beta is published (#2706).
@@ -622,7 +658,6 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
             // its restart admission before starting a replacement transfer.
             state().lock().unwrap().observe(None);
             forget_verified();
-            use super::status;
             if !download {
                 if let Some(asset) = pending.as_ref() {
                     discard(&manager, asset);
@@ -640,16 +675,17 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
             }
             let token = super::policy::DOWNLOAD.begin();
             let manager = manager_with_token(beta(), token.clone())?;
-            status::set(CheckStatus::Downloading(Some(0)));
+            status::set_for_attempt(attempt, CheckStatus::Downloading(Some(0)));
             let (send, receive) = std::sync::mpsc::channel::<i16>();
             // Join before Ready/Failed so a late progress event cannot replace it.
             std::thread::scope(|scope| {
                 let progress = scope.spawn(move || {
                     for percent in receive {
                         if !token.load(Ordering::Acquire) {
-                            status::set(CheckStatus::Downloading(
-                                Some(percent.clamp(0, 100) as u8),
-                            ));
+                            status::set_for_attempt(
+                                attempt,
+                                CheckStatus::Downloading(Some(percent.clamp(0, 100) as u8)),
+                            );
                         }
                     }
                 });
@@ -657,7 +693,7 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
                 let _ = progress.join();
                 result
             })?;
-            status::set(CheckStatus::Preparing);
+            status::set_for_attempt(attempt, CheckStatus::Preparing);
             let pending = manager.get_update_pending_restart();
             anyhow::ensure!(
                 pending.as_ref().is_some_and(|asset| {
@@ -671,6 +707,10 @@ fn check_and_download(download: bool) -> anyhow::Result<super::status::CheckStat
                 &manager,
                 pending.as_ref().expect("pending identity checked above"),
             )?;
+            anyhow::ensure!(
+                status::is_current(attempt),
+                "The update attempt expired. Nothing was installed."
+            );
             if let Some(sha256) = pending
                 .as_ref()
                 .and_then(|asset| package_sha256(&manager, asset))
