@@ -270,9 +270,6 @@ impl AssetSource for Assets {
         if path.starts_with(crate::lucide::ASSET_PREFIX) {
             return Ok(crate::lucide::load(path).map(Cow::Owned));
         }
-        if path.starts_with(crate::file_glyph::ASSET_PREFIX) {
-            return Ok(crate::file_glyph::load(path).map(Cow::Owned));
-        }
         gpui_kit_assets::Assets.load(path)
     }
 

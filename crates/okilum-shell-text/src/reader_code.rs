@@ -111,7 +111,6 @@ impl RenderOnce for CodeActions {
 fn language_glyph(language: SharedString, offset: usize, cx: &App) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
     let color = badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color);
-    let icon = okilum_shell_kit::file_glyph::for_language(&language);
     h_flex()
         .id("reader-code-language")
         .role(accesskit::Role::Image)
@@ -121,7 +120,12 @@ fn language_glyph(language: SharedString, offset: usize, cx: &App) -> impl IntoE
         .when_some(badge.and_then(|badge| badge.background), |glyph, bg| {
             glyph.rounded(px(4.)).bg(bg)
         })
-        .child(icon.xsmall().text_color(color))
+        .child(
+            Icon::default()
+                .path("icons/code-xml.svg")
+                .xsmall()
+                .text_color(color),
+        )
         .tooltip(move |window, cx| Tooltip::new(language.clone()).build(window, cx))
         .debug_selector(move || format!("reader-code-language-{offset}"))
 }
