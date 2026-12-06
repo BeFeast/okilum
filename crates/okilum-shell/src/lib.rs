@@ -31,6 +31,8 @@ mod draft_shortcut;
 mod folder_service;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
 mod linux_sprint;
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod macos_visual_gate;
 mod open_in;
 mod prepared_links;
 mod project;
@@ -986,6 +988,22 @@ fn install_windows_registrations() {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--m4-visual-gate-capability"))
+    {
+        println!("okilum-m4-visual-gate-v1");
+        return;
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let Err(error) = macos_visual_gate::initialize() {
+        diagnostic_error!("Visual fixture isolation: {error:#}");
+        std::process::exit(2);
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let visual_gate = macos_visual_gate::active();
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    let visual_gate = false;
     // OpenSSH runs this binary as SSH_ASKPASS for a remote Markdown link
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
@@ -1104,6 +1122,17 @@ pub fn run() {
         index_dir: std::env::var_os("OKILUM_INDEX_DIR").map(PathBuf::from),
         ..Opts::default()
     };
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let defaults = if let Some((vault, note)) = macos_visual_gate::fixture() {
+        Opts {
+            vault: Some(vault),
+            note: Some(note),
+            index_dir: None,
+            ..defaults
+        }
+    } else {
+        defaults
+    };
     #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
     let arguments = appimage_acceptance::arguments();
     #[cfg(not(all(target_os = "linux", feature = "appimage-acceptance-harness")))]
@@ -1169,7 +1198,8 @@ pub fn run() {
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
-    let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
+    let (instance_lock, instance_requests) = if !visual_gate
+        && opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
         #[cfg(windows)]
@@ -1282,10 +1312,12 @@ pub fn run() {
     let (open_tx, open_rx) = async_channel::unbounded();
     #[cfg(target_os = "macos")]
     let service_open_tx = open_tx.clone();
-    app.on_open_urls(move |urls| {
-        let _ = open_tx.try_send(urls);
-    });
-    app.on_reopen(reader_startup::reopen);
+    if !visual_gate {
+        app.on_open_urls(move |urls| {
+            let _ = open_tx.try_send(urls);
+        });
+        app.on_reopen(reader_startup::reopen);
+    }
     app.run(move |cx| {
         struct CallbackEnd(reader_diagnostics::Trace);
         impl Drop for CallbackEnd {
@@ -1299,10 +1331,22 @@ pub fn run() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if visual_gate {
+            if let Err(error) = macos_visual_gate::accessory() {
+                diagnostic_error!("Visual fixture window policy: {error:#}");
+                cx.quit();
+                return;
+            }
+        }
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
-        folder_service::install(service_open_tx);
-        reader_reminder_notify::install(cx);
+        if !visual_gate {
+            folder_service::install(service_open_tx);
+        }
+        if !visual_gate {
+            reader_reminder_notify::install(cx);
+        }
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);
         reader_features::install_defaults(cx);
@@ -1596,7 +1640,9 @@ pub fn run() {
             platform::shaped_line_cache::ShapedLineCache::clear_installed()
         })
         .detach();
-        cx.activate(true);
+        if !visual_gate {
+            cx.activate(true);
+        }
         drop(appearance_phase);
 
         // Defer menus, Sync serving, editor icon warming, CLI install and temp
@@ -1684,7 +1730,11 @@ pub fn run() {
             return;
         }
         #[cfg(target_os = "macos")]
-        let opts = reader_update_restart::with_pending(opts);
+        let opts = if visual_gate {
+            opts
+        } else {
+            reader_update_restart::with_pending(opts)
+        };
         reader_untitled::archive::install(&opts, cx);
         if !opts.restart_windows.is_empty() {
             reader_update_restart::restore(opts, cx).detach();

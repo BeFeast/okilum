@@ -326,6 +326,8 @@ if args.count < 2 {
 switch args[1] {
 case "--check-permissions":
     checkPermissions()
+case "--frontmost-pid":
+    emitJSON(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
 case "--find-window":
     let target = args.count > 2 ? args[2] : "Okilum"
     findWindow(target: target)

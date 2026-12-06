@@ -1938,6 +1938,10 @@ pub(crate) fn open_reader_window(
         Some(duplicate_options) if !restoring => duplicate_options,
         _ => restored_options,
     };
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if super::macos_visual_gate::active() {
+        super::macos_visual_gate::prepare(&mut options);
+    }
     // The window in front: the one with the keyboard now (the user may
     // have switched while a late window waited), else the restored front.
     let behind = behind
@@ -2028,6 +2032,11 @@ pub(crate) fn open_reader_window(
     drop(first_draw);
     let handle: AnyWindowHandle = opened?.into();
     super::reader_startup::supersede(cx);
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if super::macos_visual_gate::active() {
+        super::macos_visual_gate::attach(handle, cx)?;
+        return Ok(handle);
+    }
     match behind {
         Some(front) => super::window_state::reveal_behind(handle, front, cx),
         None => {

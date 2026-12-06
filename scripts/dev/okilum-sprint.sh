@@ -13,6 +13,9 @@ stage=preflight
 stage_started=$SECONDS
 lock_owned=0
 restore_on_failure=0
+visual_gate_root=${OKILUM_SPRINT_VISUAL_GATE_DIR:-}
+visual_gate_python=${OKILUM_SPRINT_VISUAL_PYTHON:-python3}
+visual_gate_receipt=
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
 context="$bootstrap/sprint-context.json"
@@ -689,7 +692,9 @@ sprint_exit() {
         # Visible even when the caller pipes into tee, which reports tee's status.
         printf '\nSprint FAILED at stage %s (exit %s)\n' "$stage" "$result" >&2
         write_context || true
-        python3 "$reporter" --context "$context" --stage "$stage" || true
+        if [[ $stage != visual-gate ]]; then
+            python3 "$reporter" --context "$context" --stage "$stage" || true
+        fi
         # Collect the rejected bundle FIRST; only then restore the working app.
         restore_sprint_app || true
         if [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
@@ -780,6 +785,10 @@ fi
 git checkout --detach "refs/remotes/origin/$branch"
 sha=$(git rev-parse HEAD)
 short_sha=$(git rev-parse --short HEAD)
+if [[ -n ${OKILUM_SPRINT_EXPECTED_SOURCE:-} && $sha != "$OKILUM_SPRINT_EXPECTED_SOURCE" ]]; then
+    echo 'Sprint source changed since dispatch; retry on the new head.' >&2
+    exit "$SPRINT_DEFERRED"
+fi
 export CC=/usr/bin/clang CXX=/usr/bin/clang++
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
@@ -894,11 +903,37 @@ codesign --verify --deep --strict "$bundle_stage"
 # under the same cap too, without deleting a binary still needed for assembly.
 python3 "$reporter" --trim-target "$root"
 unregister "$bundle_stage"
+if [[ -n $visual_gate_root ]]; then
+    set_stage visual-gate
+    visual_gate_receipt="$bootstrap/visual-pass.json"
+    # Preserve the structured result in the Sprint log even if Python fails
+    # before it can create a report (startup error, crash or unavailable share).
+    gate_status=0
+    "$visual_gate_python" scripts/m4-visual-gate/gate.py check \
+        --app "$bundle_stage" --installed "$app" --report-root "$visual_gate_root" \
+        --build "$build" --source "$sha" --receipt "$visual_gate_receipt" \
+        > "$bootstrap/visual-gate.log" 2>&1 || gate_status=$?
+    cat "$bootstrap/visual-gate.log"
+    if ((gate_status)) || [[ ! -s $visual_gate_receipt ]]; then
+        if ! grep -q '^M4 visual gate: {' "$bootstrap/visual-gate.log"; then
+            printf 'M4 visual gate: {"schema":1,"candidate":{"build":"%s","source":"%s"},"status":"ERROR","dry_run":false,"reason":"Gate exited without a PASS receipt (exit %s)"}\n' \
+                "$build" "$sha" "$gate_status"
+        fi
+        exit 1
+    fi
+fi
 # Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
 if [[ -d $app ]]; then
-    closed=0; close_for_replacement || closed=$?
-    if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
-    ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
+    if [[ -n $visual_gate_receipt ]]; then
+        if [[ -n $(installed_app_pids) ]]; then
+            echo 'Sprint deferred: a verified candidate is ready; the installed Okilum is still running.'
+            exit "$SPRINT_DEFERRED"
+        fi
+    else
+        closed=0; close_for_replacement || closed=$?
+        if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
+        ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
+    fi
 fi
 # A still running copy from /Applications would receive the new launch through
 # the single-instance lock, so the new build would never run. It is never
@@ -939,9 +974,22 @@ if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
     fi
 fi
 keep_one_registration
+if [[ -n $visual_gate_receipt ]]; then
+    set_stage visual-gate
+    "$visual_gate_python" scripts/m4-visual-gate/gate.py accept --installed "$app" \
+        --report-root "$visual_gate_root" --receipt "$visual_gate_receipt" || {
+        printf 'M4 visual gate: {"schema":1,"candidate":{"build":"%s","source":"%s"},"status":"ERROR","dry_run":false,"reason":"Could not record accepted baseline; restoring previous bundle"}\n' "$build" "$sha"
+        exit 1
+    }
+    restore_on_failure=0
+fi
 restart_old_sync_helper "$old_sync_helper"
 set_stage launch
-open "$app"
+if [[ -n $visual_gate_receipt || ${OKILUM_SPRINT_NO_LAUNCH:-0} == 1 ]]; then
+    printf 'Sprint: installed without launching %s\n' "$app"
+else
+    open "$app"
+fi
 restore_on_failure=0
 # A few seconds after it starts the app moves Sync from the old location.
 # Report what launchd runs; a missing helper is a warning, not a failure.
