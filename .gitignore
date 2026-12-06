@@ -22,9 +22,9 @@ target
 #.idea/
 
 
-# Vendored upstream clone: recreated by scripts/vendor-setup.sh, never committed.
-vendor
-vendor/
+# Generated vendor trees are ignored. The pinned brain-search source is tracked.
+/vendor/*
+!/vendor/brain-search/
 
 # Derived search index.
 .okilum-index/

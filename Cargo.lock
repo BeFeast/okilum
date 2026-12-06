@@ -917,7 +917,6 @@ dependencies = [
 [[package]]
 name = "brain-search"
 version = "0.1.0"
-source = "git+https://git.oklabs.uk/BeFeast/brain-gardener.git?rev=4fc81b62302bf958d450b67469fbb692dc8f74f0#4fc81b62302bf958d450b67469fbb692dc8f74f0"
 dependencies = [
  "rust-stemmers",
  "serde",
