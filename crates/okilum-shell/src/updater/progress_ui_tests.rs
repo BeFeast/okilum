@@ -200,3 +200,26 @@ fn available_version_offers_download_and_no_restart(cx: &mut TestAppContext) {
     assert!(visual.debug_bounds("fixture-update-progress").is_none());
     assert!(!restarted.get());
 }
+
+#[gpui::test]
+fn preparing_timeout_offers_retry_and_removes_progress(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::test_init(cx);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let controls = cx.new(|_| UpdateControls {
+            status: CheckStatus::Failed(super::status::PREPARING_TIMEOUT_MESSAGE.into()),
+            restarted: Rc::new(Cell::new(false)),
+        });
+        Root::new(controls, window, cx)
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("fixture-retry-update").is_some(),
+        "the timed-out check exposes its fresh Retry action"
+    );
+    assert!(visual.debug_bounds("fixture-update-progress").is_none());
+    assert!(visual.debug_bounds("fixture-restart-update").is_none());
+}

@@ -150,6 +150,16 @@ fn install_schedule(cx: &mut App) {
         loop {
             // Ticks only consult the policy; the network runs once per due interval.
             cx.background_executor().timer(Duration::from_secs(1)).await;
+            #[cfg(target_os = "macos")]
+            let install_authorized = macos::install_authorized();
+            #[cfg(not(target_os = "macos"))]
+            let install_authorized = false;
+            if !install_authorized && status::expire_preparing() {
+                #[cfg(target_os = "macos")]
+                macos::abandon_preparing();
+                #[cfg(windows)]
+                windows::abandon_preparing();
+            }
             run_check(Trigger::Interval);
             cx.update(|cx| {
                 #[cfg(target_os = "linux")]

@@ -12,6 +12,8 @@ extern "C" {
     fn okilum_updater_set_mode(mode: c_int);
     fn okilum_updater_can_cancel() -> bool;
     fn okilum_updater_cancel();
+    fn okilum_updater_abandon_preparing();
+    fn okilum_updater_install_authorized() -> bool;
     fn okilum_updater_restart() -> bool;
     fn okilum_updater_finish_restart() -> bool;
     fn okilum_updater_ready() -> bool;
@@ -277,6 +279,14 @@ pub(super) fn can_cancel() -> bool {
 }
 pub(super) fn cancel() {
     unsafe { okilum_updater_cancel() }
+}
+
+pub(super) fn abandon_preparing() {
+    unsafe { okilum_updater_abandon_preparing() }
+}
+
+pub(super) fn install_authorized() -> bool {
+    unsafe { okilum_updater_install_authorized() }
 }
 
 #[cfg(test)]
