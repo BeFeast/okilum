@@ -1104,6 +1104,7 @@ impl Reader {
             input.set_value(store.text().to_owned(), window, cx);
             if !plain_file {
                 input.lsp_mut().hover_provider = Some(embed_hover);
+                okilum_shell_text::extra_blank_line_hints::install(cx);
             }
             if !plain_file {
                 input.set_direction_exempt_lines(direction_exempt_lines(store.text()));

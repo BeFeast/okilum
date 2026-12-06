@@ -1,0 +1,136 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 73ef9e93..1d365f72 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -2040,6 +2040,7 @@ impl<M: InputModeKind> TextElement<M> {
+ }
+ 
+ pub(super) struct PrepaintState {
++    line_adornments: Vec<AnyElement>,
+     /// Buffer lines drawn by a rendered block instead of their text, and the
+     /// blocks' prepainted elements (S7a, #936).
+     block_lines: Vec<std::ops::Range<usize>>,
+@@ -2997,7 +2998,47 @@ impl<M: InputModeKind> Element for TextElement<M> {
+         let code_rows = marker_source.as_ref().map(|source|
+             super::marker_paint::code_rows(&last_layout, source)
+         ).unwrap_or_default();
++        let line_adornments = if let Some(adornments) = state
++            .line_adornments
++            .as_ref()
++            .filter(|hints| hints.source == last_layout.source_stamp && hints.source == state.source_stamp())
++        {
++            let render = adornments.render.clone();
++            let width = last_layout.line_number_width.min(px(16.));
++            let x = input_bounds.left() + last_layout.line_number_width - width;
++            let mut y = bounds.top() + last_layout.visible_top;
++            let positions = last_layout.lines.iter().zip(&last_layout.visible_buffer_lines)
++                .filter_map(|(line, &buffer_line)| {
++                    let top = y;
++                    y += line.size(&last_layout.rows).height;
++                    if current_row == Some(buffer_line) {
++                        y += ghost_lines_height;
++                    }
++                    let height = line.rows(&last_layout.rows).row_height(0);
++                    (width > px(0.) && top < input_bounds.bottom()
++                        && top + height > input_bounds.top()
++                        && adornments.lines.binary_search(&buffer_line).is_ok()
++                        && !block_lines.iter().any(|block| block.contains(&buffer_line)))
++                    .then_some((buffer_line, top, height))
++                })
++                .collect::<Vec<_>>();
++            window.with_content_mask(Some(gpui::ContentMask { bounds: input_bounds }), |window| {
++                positions.into_iter().map(|(line, top, height)| {
++                    let mut element = render(line, width, height, cx);
++                    element.prepaint_as_root(
++                        point(x, top),
++                        size(width, height).into(),
++                        window,
++                        cx,
++                    );
++                    element
++                }).collect()
++            })
++        } else {
++            Vec::new()
++        };
+         PrepaintState {
++            line_adornments,
+             block_lines,
+             block_elements,
+             block_hits,
+@@ -3585,6 +3626,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             });
+         }
+ 
++        window.with_content_mask(Some(gpui::ContentMask { bounds: input_bounds }), |window| {
++            for adornment in &mut prepaint.line_adornments {
++                adornment.paint(window, cx);
++            }
++        });
++
+         // Focus mode (#1643): wash every line it does not keep, text and
+         // rendered blocks alike, one quad per run of washed lines.
+         let focus = self.state.read(cx).focus_mode.as_ref().map(|mode| mode.wash());
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index eba138a4..ad4ab41f 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -415,6 +415,14 @@ impl FocusMode {
+     }
+ }
+ 
++type LineAdornmentRenderer = dyn Fn(usize, Pixels, Pixels, &mut App) -> gpui::AnyElement;
++
++pub(super) struct LineAdornments {
++    pub source: SourceStamp,
++    pub lines: Vec<usize>,
++    pub render: std::rc::Rc<LineAdornmentRenderer>,
++}
++
+ /// The shared text-editing engine behind [`crate::input::InputState`],
+ /// [`crate::input::TextareaState`] and [`crate::input::EditorState`].
+ ///
+@@ -446,6 +454,7 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) paragraph_direction: bool,
+     /// Buffer line ranges that keep one alignment (code blocks, tables).
+     direction_exempt: Vec<std::ops::Range<usize>>,
++    pub(super) line_adornments: Option<LineAdornments>,
+     /// Draws rendered projection blocks (S7a, #936).
+     pub(super) block_renderer: Option<crate::input::projection::BlockRenderer>,
+     /// Blocks the last paint drew, for the source revision it painted: (source
+@@ -938,6 +947,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             pending_selection_after: None,
+             paragraph_direction: false,
+             direction_exempt: Vec::new(),
++            line_adornments: None,
+             block_renderer: None,
+             painted_blocks: Default::default(),
+             block_press: Default::default(),
+@@ -1151,6 +1161,27 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self.projected_editor_style = style;
+     }
+ 
++    /// Draw revision-bound overlays at the right edge of the leading gutter.
++    /// Buffer lines must be sorted. The renderer receives the line, width and
++    /// first row height. Adornments do not participate in layout or selection.
++    pub fn set_line_adornments(
++        &mut self,
++        source: SourceStamp,
++        lines: Vec<usize>,
++        render: impl Fn(usize, Pixels, Pixels, &mut App) -> gpui::AnyElement + 'static,
++        cx: &mut Context<Self>,
++    ) {
++        if lines.is_empty() && self.line_adornments.is_none() {
++            return;
++        }
++        self.line_adornments = (!lines.is_empty()).then(|| LineAdornments {
++            source,
++            lines,
++            render: std::rc::Rc::new(render),
++        });
++        cx.notify();
++    }
++
+     /// Draw the projection's rendered blocks with `renderer`; None draws their
+     /// source text (S7a, #936).
+     pub fn set_block_renderer(
