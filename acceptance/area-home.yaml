@@ -4,6 +4,8 @@ open: state/health/sleep/@index.md
 appearance: light
 preferences:
   note_open_mode: read
+rig:
+  persistent_pointer: true
 region: [280, 90, 800, 650]
 ready_text: Sleep routine
 vault_read_only: true
@@ -69,6 +71,7 @@ mtime:
   state/health/exercise/Expired.md: 8
 steps:
   - id: generated-home
+    hover: [400, 140]
     wait: 1
     text_order: [Waiting, Await curtains, Today, Adjust bedtime, Key knowledge, Measure evening light, Changed in 7 days, Recorded a baseline, Original sleep notes]
   - id: generated-outline
@@ -76,11 +79,13 @@ steps:
     text_order: [Waiting, Today, Key knowledge, Changed in 7 days]
   - id: expand-health
     click_word: Health
+    wait: 1
     click_region: [0, 175, 255, 165]
     region: [0, 175, 255, 400]
     text: exercise
   - id: live-home
     click_word: exercise
+    wait: 2
     click_region: [0, 175, 255, 400]
     text_order: [Waiting, Pack walking shoes, Today, Training review, Key knowledge, Steady walking, Changed in 7 days, Weekend route, Original exercise notes]
     text_absent: Expired workout
