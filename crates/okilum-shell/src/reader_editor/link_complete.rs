@@ -340,6 +340,14 @@ fn row(title: &str, target: &str, folder: &str) -> Candidate {
     }
 }
 
+fn is_complete_language(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    providers::LANGUAGES.contains(&lower.as_str())
+        || okilum_core::code_language::ALIASES
+            .iter()
+            .any(|(alias, _)| *alias == lower)
+}
+
 fn catalog(query: &LinkQuery) -> Vec<Candidate> {
     let items = match query.kind {
         Kind::Language => providers::LANGUAGES
@@ -872,10 +880,12 @@ impl Reader {
         .then(|| caret_query(input))
         .flatten()
         .filter(|query| emoji || !matches!(query.kind, Kind::Emoji))
-        // An empty fence info string opens only on request: Enter after ```
-        // still enters the block.
+        // An empty or already-complete fence language opens only on request
+        // (Ctrl+Space): Enter after ``` still enters the block, and Up/Down
+        // still leave an existing fence line like ```cpp (#2340, #3695).
         .filter(|query| {
-            !(matches!(query.kind, Kind::Language) && query.query.is_empty())
+            !(matches!(query.kind, Kind::Language)
+                && (query.query.is_empty() || is_complete_language(&query.query)))
                 || requested == Some(query.start)
         });
         let source = input.text().clone();
@@ -3063,6 +3073,45 @@ mod tests {
             assert_eq!(languages(&note, visual), None, "{source}");
             assert_eq!(shown(&note, visual), source, "{source}");
         }
+    }
+
+    #[gpui::test]
+    fn issue3695_arrows_leave_complete_fence_language_unless_requested(cx: &mut TestAppContext) {
+        let (note, visual) = open(cx);
+        set(&note, visual, "BeforeFence\n```cpp|\nFirstCodeLine\n```");
+        assert_eq!(
+            languages(&note, visual),
+            None,
+            "a complete fence language does not open the popup unrequested"
+        );
+        keys(visual, "up");
+        assert_eq!(
+            shown(&note, visual),
+            "Before|Fence\n```cpp\nFirstCodeLine\n```",
+            "Up leaves the opening fence line"
+        );
+        keys(visual, "down");
+        assert_eq!(
+            shown(&note, visual),
+            "BeforeFence\n```cpp|\nFirstCodeLine\n```"
+        );
+        keys(visual, "down");
+        assert_eq!(
+            shown(&note, visual),
+            "BeforeFence\n```cpp\nFirstC|odeLine\n```",
+            "Down leaves the opening fence line"
+        );
+        keys(visual, "up");
+        assert_eq!(
+            shown(&note, visual),
+            "BeforeFence\n```cpp|\nFirstCodeLine\n```"
+        );
+        keys(visual, "ctrl-space");
+        assert_eq!(
+            languages(&note, visual),
+            Some(every_language("cpp")),
+            "Ctrl+Space still opens the filtered language list"
+        );
     }
 
     #[gpui::test]

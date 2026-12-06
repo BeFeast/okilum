@@ -793,6 +793,43 @@ def grab(rig, path):
     return start, time.monotonic(), path
 
 
+def stable_key_frames(rig, step, output, scratch, check):
+    """Compare every captured frame during a key sequence, at full RGB precision."""
+    rule = step['stable_frames']
+    x, y, width, height = rule['region']
+    before = output / f"{rule['from']}.png"
+    expected = command('convert', before, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-depth', '8', 'rgb:-', capture_output=True).stdout
+    frame = scratch / 'key-sequence.ppm'
+    started = time.monotonic()
+    check['stable_frames'] = 0
+    check['max_changed_pixels'] = 0
+    process = rig.start_key_sequence(step['key_sequence'], step.get('mods', ()))
+    while True:
+        grab(rig, frame)
+        with frame.open('rb') as stream:
+            require(stream.readline() == b'P6\n', 'Expected a raw RGB frame')
+            frame_width, frame_height = map(int, stream.readline().split())
+            require(stream.readline() == b'255\n', 'Expected eight-bit RGB channels')
+            require(x + width <= frame_width and y + height <= frame_height,
+                    'Stable frame region exceeds the screenshot')
+            rgb = stream.read()
+        stride = frame_width * 3
+        actual = b''.join(rgb[row * stride + x * 3:row * stride + (x + width) * 3]
+                          for row in range(y, y + height))
+        check['stable_frames'] += 1
+        if actual != expected:
+            check['max_changed_pixels'] = sum(
+                actual[i:i + 3] != expected[i:i + 3] for i in range(0, len(actual), 3))
+            command('convert', frame, check['screenshot'])
+            raise AssertionError(check)
+        if process.poll() is not None:
+            require(process.returncode == 0, 'Key sequence failed')
+            break
+        require(time.monotonic() - started < 15, 'Key sequence timed out')
+    require(check['stable_frames'] >= rule.get('min_frames', 2), check)
+
+
 def wait_first_frame(root, proc, previous_launches=()):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -1399,8 +1436,11 @@ def run_app(args, scenario, output, result):
                                 t3.reconnect()
                             if 'key_sequence' in step:
                                 require(key_sequence is None, 'Finish the previous key sequence first')
-                                key_sequence = rig.start_key_sequence(
-                                    step['key_sequence'], step.get('mods', ()))
+                                if 'stable_frames' in step:
+                                    stable_key_frames(rig, step, output, frames_dir, check)
+                                else:
+                                    key_sequence = rig.start_key_sequence(
+                                        step['key_sequence'], step.get('mods', ()))
                             if step.get('finish_key_sequence'):
                                 require(key_sequence is not None, 'No key sequence to finish')
                                 require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
@@ -1772,7 +1812,9 @@ def run_app(args, scenario, output, result):
                                             'png:-', capture_output=True).stdout
                             diff = output / f'{name}-diff.png'
                             diff.write_bytes(delta)
-                            check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
+                            regions = step.get('diff_regions', [scenario['region']])
+                            check['changed_pixels'] = sum(
+                                pixels(diff, region, 'max(r,max(g,b))>0.08?1:0') for region in regions)
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
                         if 'window_title' in step:
