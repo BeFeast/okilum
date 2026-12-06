@@ -2,6 +2,7 @@
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
 use okilum_core::document_links::HeadingEntry;
+use okilum_core::records::area_home;
 use okilum_core::tasks::Index as TasksIndex;
 use okilum_core::view;
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ pub(super) struct Content {
     heading_labels: Arc<BTreeMap<String, String>>,
     actions: Arc<actions::Blocks>,
     tree_expansion: tree::Expansion,
+    home_links: Option<Arc<[okilum_core::document_links::prepared::LinkIdentity]>>,
 }
 
 impl Content {
@@ -118,6 +120,7 @@ struct Request {
     source: Arc<str>,
     bindings: Option<Bindings>,
     tasks: Option<Arc<TasksIndex>>,
+    home_day: Option<time::Date>,
 }
 
 impl PartialEq for Request {
@@ -125,6 +128,7 @@ impl PartialEq for Request {
         self.epoch == other.epoch
             && self.source == other.source
             && self.bindings == other.bindings
+            && self.home_day == other.home_day
             && match (&self.tasks, &other.tasks) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -147,6 +151,7 @@ struct Evaluated {
     markdown: String,
     labels: BTreeMap<String, String>,
     blocks: actions::Blocks,
+    home: Option<area_home::Presentation>,
 }
 
 fn evaluate(
@@ -156,6 +161,25 @@ fn evaluate(
     vault: &Vault,
     searcher: Option<&Searcher>,
 ) -> Result<Evaluated, String> {
+    if let Some(scope) = vault
+        .folders()
+        .layout()
+        .and_then(|layout| area_home::Scope::for_path(layout, path))
+    {
+        let home = area_home::document(
+            vault,
+            path,
+            &scope,
+            &request.source,
+            index.home_projection(),
+        );
+        return Ok(Evaluated {
+            markdown: String::new(),
+            labels: BTreeMap::new(),
+            blocks: actions::Blocks::new(),
+            home: Some(home),
+        });
+    }
     let doc = view::parse(path, &request.source).map_err(|findings| {
         findings
             .into_iter()
@@ -170,6 +194,7 @@ fn evaluate(
                 markdown: markdown::unavailable(error),
                 labels: BTreeMap::new(),
                 blocks: actions::Blocks::new(),
+                home: None,
             })
         }
     };
@@ -186,17 +211,19 @@ fn evaluate(
         markdown,
         labels: result.heading_labels,
         blocks,
+        home: None,
     })
 }
 
 pub(super) fn render(
     reader: &Reader,
     source: Arc<str>,
+    home: bool,
     window: &mut Window,
     cx: &mut Context<Reader>,
 ) -> Option<AnyElement> {
     let path = reader.selected_file();
-    if reader.single_file || !reader.vault.folders().view_source(path) {
+    if reader.single_file || (!home && !reader.vault.folders().view_source(path)) {
         return None;
     }
     let cache = window.use_keyed_state(
@@ -213,6 +240,15 @@ pub(super) fn render(
         source,
         bindings: reader.pane.navigation.view_bindings().cloned(),
         tasks: reader.tasks_index.clone(),
+        home_day: home.then(|| {
+            reader
+                .view_query_index
+                .as_ref()
+                .and_then(|index| index.home_projection().ok())
+                .map_or_else(reader_tasks::today, |projection| {
+                    projection.schema().today_now()
+                })
+        }),
     };
     let Some(index) = &reader.view_query_index else {
         return Some(loading(reader, cx));
@@ -237,14 +273,20 @@ pub(super) fn render(
         let input = request.clone();
         let worker = cx.background_executor().spawn(async move {
             let _lease = lease;
-            evaluate(&input_path, &input, &index, &vault, searcher.as_deref())
-                .map(|evaluated| (note_outline(&evaluated.markdown), evaluated))
+            evaluate(&input_path, &input, &index, &vault, searcher.as_deref()).map(|evaluated| {
+                let markdown = evaluated
+                    .home
+                    .as_ref()
+                    .map_or(evaluated.markdown.as_str(), |home| &home.markdown);
+                (note_outline(markdown), evaluated)
+            })
         });
         let target = cache.downgrade();
         let task = cx.spawn_in(window, async move |reader, cx| {
             let output = worker.await;
             let _ = reader.update_in_own_window(cx, |reader, window, cx| {
                 let visible = reader.pane.id() == pane && reader.selected_file() == path;
+                let reader_handle = cx.weak_entity();
                 let _ = target.update(cx, |cache, cx| {
                     if cache.request.as_ref() != Some(&request) {
                         return;
@@ -263,13 +305,36 @@ pub(super) fn render(
                                 heading_labels: Arc::default(),
                                 actions: Arc::new(actions::Blocks::new()),
                                 tree_expansion: tree::Expansion::default(),
+                                home_links: None,
                             });
                             content.headings = headings.into();
                             content.heading_labels = Arc::new(evaluated.labels);
                             content.actions = Arc::new(evaluated.blocks);
-                            content
-                                .text
-                                .update(cx, |state, cx| state.set_text(&evaluated.markdown, cx));
+                            if let Some(home) = evaluated.home {
+                                let links: Arc<[_]> = home.identities.into();
+                                let configured = reader_plugins(
+                                    reader.vault_root.clone(),
+                                    TextView::new(&content.text),
+                                    reader_handle,
+                                    reader.sel_format,
+                                    reader.pane.link_presentations.clone(),
+                                    &links,
+                                    false,
+                                );
+                                content.text.update(cx, |state, cx| {
+                                    configured.prepare_state(state, cx);
+                                    state.set_text_with_source(
+                                        &home.markdown,
+                                        Some(home.original_body.into()),
+                                        cx,
+                                    );
+                                });
+                                content.home_links = Some(links);
+                            } else {
+                                content.text.update(cx, |state, cx| {
+                                    state.set_text(&evaluated.markdown, cx)
+                                });
+                            }
                         }
                         Err(reason) => {
                             if !cache.fallback && visible {
@@ -337,7 +402,19 @@ pub(super) fn render(
         .w_full()
         .h_full()
         .max_w(px(reader_ui_state::note_column_width(cx)));
-    let view = actions::install(view, cx.weak_entity());
+    let view = if let Some(links) = &content.home_links {
+        reader_plugins(
+            reader.vault_root.clone(),
+            view,
+            cx.weak_entity(),
+            reader.sel_format,
+            reader.pane.link_presentations.clone(),
+            links,
+            false,
+        )
+    } else {
+        actions::install(view, cx.weak_entity())
+    };
     Some(
         h_flex()
             .debug_selector(|| "native-query-view".into())
