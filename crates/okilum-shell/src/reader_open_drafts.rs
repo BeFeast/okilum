@@ -398,6 +398,7 @@ impl Reader {
                                     Item::Scratch(file) => file.to_string_lossy().into_owned(),
                                     Item::Note(path) => path.clone(),
                                 });
+                                let glyph = okilum_shell_kit::file_glyph::for_path(&key);
                                 let close_label = row.label.clone();
                                 h_flex()
                                     .id(key)
@@ -430,6 +431,7 @@ impl Reader {
                                                     )
                                                 },
                                             ))
+                                            .child(glyph.xsmall().text_color(muted))
                                             .child(
                                                 div()
                                                     .flex_1()

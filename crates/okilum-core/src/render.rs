@@ -9,7 +9,7 @@ use regex::Regex;
 pub mod block_embed;
 pub mod clipboard;
 mod extra_blank_lines;
-pub use extra_blank_lines::extra_blank_lines;
+pub use extra_blank_lines::{extra_blank_lines, BlankLineHints};
 pub mod image_reference;
 
 pub const WIKI_SCHEME: &str = "okilum://open/";

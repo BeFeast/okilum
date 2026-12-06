@@ -1,0 +1,42 @@
+# #3688: the same themed code controls visually distinguish four file types.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  C++ sample
+
+  ```cpp
+  Amber
+  ```
+
+  Python sample
+
+  ```py
+  Cedar
+  ```
+
+  Rust sample
+
+  ```rs
+  Hazel
+  ```
+
+  JSON sample
+
+  ```json
+  Maple
+  ```
+
+  Closing paragraph
+region: [350, 100, 665, 600]
+ready_text: C++ sample
+steps:
+  - id: language-glyphs
+    text_order: [Amber, Cedar, Hazel, Maple]
+    distinct_pixels:
+      expression: "r<0.25 && g>0.4 && b>0.52 ? 1 : 0"
+      min_difference: 8
+      regions:
+        - [963, 192, 16, 16]
+        - [963, 293, 16, 16]
+        - [963, 394, 16, 16]
+        - [963, 495, 16, 16]

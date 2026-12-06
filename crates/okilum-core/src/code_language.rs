@@ -143,6 +143,57 @@ pub fn file_extension(language: Option<&str>) -> String {
     }
 }
 
+/// The tree-sitter grammar for a source file, from its name or extension.
+/// `text` means a known code file without a compiled grammar. Content is
+/// never sniffed: a wrong guess would colour prose as code.
+pub fn for_path(rel: &str) -> Option<&'static str> {
+    let path = std::path::Path::new(rel);
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
+        "makefile" | "gnumakefile" => return Some("make"),
+        "cmakelists.txt" => return Some("cmake"),
+        "dockerfile" | "containerfile" | "justfile" | ".env" => return Some("text"),
+        _ => {}
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" | "pyw" | "pyi" => "python",
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "go" => "go",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" | "jsonc" | "okilog" | "har" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" | "xsd" | "xsl" => "xml",
+        "txt" | "csv" | "tsv" => "text",
+        "sql" => "sql",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "java" => "java",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "scala" => "scala",
+        "zig" => "zig",
+        "ex" | "exs" => "elixir",
+        "proto" => "proto",
+        "graphql" | "gql" => "graphql",
+        "diff" | "patch" => "diff",
+        "cmake" => "cmake",
+        "mk" => "make",
+        "ini" | "cfg" | "conf" | "env" | "fish" | "ps1" | "bat" | "dockerfile" => "text",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
