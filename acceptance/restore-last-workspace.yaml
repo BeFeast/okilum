@@ -32,9 +32,10 @@ steps:
     wait: 1
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: return-to-files
-    keys: [backslash]
-    mods: [ctrl, shift]
+    keys: [bar]
+    mods: [ctrl]
     text: Workspace entry
+    text_absent: Cedar Studio
   - id: expand-research
     keys: [Up, Up, Right]
     region: [0, 98, 260, 540]
@@ -68,6 +69,7 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
     text_absent: Survey results
   - id: retained-files
-    keys: [backslash]
-    mods: [ctrl, shift]
+    keys: [bar]
+    mods: [ctrl]
     text: Survey results
+    text_absent: Cedar Studio
