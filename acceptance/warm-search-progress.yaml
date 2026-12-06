@@ -1,0 +1,30 @@
+# Cold launch shows progress. An ordinary restart keeps the toolbar quiet
+# until the cached search generation is ready, with no query in flight.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  # Search Startup Anchor
+
+  Reading remains available during search preparation.
+region: [0, 0, 1366, 768]
+ready_text: Search Startup Anchor
+generate_numbered:
+  - path: notes/document-{i}.md
+    count: 12000
+    text: |
+      # Fixture document {i}
+
+      The quick brown fox jumps over the lazy dog. Search startup fixture.
+observe_startup:
+  region: [0, 0, 1366, 110]
+  text: Writing search
+  generation_cache_hit: false
+steps:
+  - id: warm-restart
+    restart: session
+    observe_startup:
+      region: [0, 0, 1366, 110]
+      text_absent: [Checking search data, Updating search data]
+      generation_cache_hit: true
+    text: Search Startup Anchor

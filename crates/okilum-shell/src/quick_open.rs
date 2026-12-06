@@ -670,6 +670,14 @@ impl Reader {
         self.select_palette_item(next, cx);
     }
 
+    pub(super) fn waiting_for_content_search(&self) -> bool {
+        self.quick_open.open
+            && self.quick_open.full_text
+            && !self.quick_open.query.is_empty()
+            && self.searcher.is_none()
+            && !LayoutSearch::enabled(self.single_file, &self.vault)
+    }
+
     fn quick_open_query(&self, cx: &App) -> String {
         self.quick_open.input.read(cx).value().trim().to_string()
     }

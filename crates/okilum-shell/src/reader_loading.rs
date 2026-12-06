@@ -96,6 +96,7 @@ enum Event {
     NetworkRoot(bool),
     LimitedExternalRefresh(bool),
     Progress(String),
+    SearchReindex,
     Siblings(Vault, Option<VaultWatcher>),
     SearchInventory {
         notes: Vec<okilum_core::vault::Note>,
@@ -981,6 +982,11 @@ fn prepare_rest_with_io_and_snapshot(
         if let Some(trace) = &opts.diagnostics {
             trace.event("reconcile_stats", serde_json::json!({ "notes": vault.notes.len(), "read": stats.read, "reused": stats.reused, "unreadable": vault.unreadable.len(), "cloud_pending": vault.cloud_placeholders.len(), "replay_force_all": replay.force_all, "manual_force_read": opts.force_source_read, "reuse": stats.reuse, "graph_reused": stats.graph_reused, "graph_refresh": stats.graph_refresh, "graph_updated_sources":if stats.graph_reused { stats.affected.len() } else { vault.notes.len() } }));
         }
+        if !stats.affected.is_empty()
+            || (!stats.graph_reused && stats.graph_refresh.changed_paths != 0)
+        {
+            search_reindex(send)?;
+        }
         let search_phase = opts
             .diagnostics
             .as_ref()
@@ -1134,6 +1140,7 @@ fn prepare_rest_with_io_and_snapshot(
                 total.saturating_add(document.text.len())
             });
             if source_bytes <= memory_search_budget {
+                search_reindex(send)?;
                 progress(send, "Preparing search in memory".into())?;
                 searcher = Some(
                     Searcher::build_snapshot_in_memory(&vault, &documents, &mut |_, _| {
@@ -1360,6 +1367,7 @@ fn prepare_search_generation_pinned(
         },
         true,
     );
+    search_reindex(send)?;
     progress(send, "Preparing search".into())?;
     let mut last = std::time::Instant::now();
     let built = Searcher::build_snapshot(vault, documents, &owned.0, &mut |phase, count| {
@@ -1488,6 +1496,11 @@ fn open_completed_unpinned(destination: &Path) -> Option<Searcher> {
             .filter_map(Result::ok)
             .find_map(|entry| open(&entry.path()))
     })
+}
+
+fn search_reindex(send: &async_channel::Sender<Event>) -> Result<()> {
+    send.send_blocking(Event::SearchReindex)
+        .map_err(|_| anyhow::anyhow!("Reader closed"))
 }
 
 fn progress(send: &async_channel::Sender<Event>, phase: String) -> Result<()> {
@@ -1974,7 +1987,6 @@ impl Reader {
             // Late Inbox rows must not re-center an already usable warm tree.
             self.inbox_ready_root = Some(self.vault_root.clone());
             self.loading.as_mut().unwrap().phase = "Checking search data".into();
-            self.delay_warm_progress(cx);
         }
         #[cfg(any(unix, windows))]
         {
@@ -2425,26 +2437,6 @@ impl Reader {
         .detach();
     }
 
-    fn delay_warm_progress(&self, cx: &mut Context<Self>) {
-        let generation = self.loading.as_ref().unwrap().generation;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(load) = this
-                    .loading
-                    .as_mut()
-                    .filter(|load| load.active && load.warm && load.generation == generation)
-                {
-                    load.show_progress = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn start_session_records(&mut self, cx: &mut Context<Self>) {
         let Some(directory) = self.session_directory.clone() else {
             return;
@@ -2887,7 +2879,6 @@ impl Reader {
         self.watch_network_progress(cx);
         if self.loading.as_ref().unwrap().warm {
             self.loading.as_mut().unwrap().phase = "Checking search data".into();
-            self.delay_warm_progress(cx);
         }
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
@@ -3277,6 +3268,13 @@ impl Reader {
                 load.progress_revision = load.progress_revision.wrapping_add(1);
                 if !load.warm {
                     load.phase = phase;
+                }
+            }
+            Event::SearchReindex => {
+                let load = self.loading.as_mut().unwrap();
+                if load.warm {
+                    load.phase = "Updating search data".into();
+                    load.show_progress = true;
                 }
             }
             Event::PanelPreferences {
@@ -3677,7 +3675,7 @@ impl Reader {
             .when_some(
                 self.loading.as_ref().filter(|load| {
                     if load.active {
-                        load.show_progress || load.network_waiting
+                        load.show_progress || load.network_waiting || self.waiting_for_content_search()
                     } else {
                         load.phase != "Ready"
                     }
@@ -6460,17 +6458,12 @@ mod tests {
         reader.read_with(visual, |v, _| {
             assert_eq!(v.quick_open.rows[0].path, "folder/old.md")
         });
-        visual.executor().advance_clock(Duration::from_millis(499));
+        visual.executor().advance_clock(Duration::from_secs(3));
         visual.run_until_parked();
         reader.read_with(visual, |v, _| {
             assert!(!v.loading.as_ref().unwrap().show_progress)
         });
-        visual.executor().advance_clock(Duration::from_millis(1));
-        visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
         let (content, selected, tree_offset) = reader.read_with(visual, |v, cx| {
-            assert!(v.loading.as_ref().unwrap().show_progress);
-            assert_eq!(v.loading.as_ref().unwrap().phase, "Checking search data");
             let selected = v.pane.content.read(cx).selected_text();
             assert!(
                 !selected.is_empty(),

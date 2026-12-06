@@ -141,6 +141,50 @@ def trace_events(root):
     return events
 
 
+def observe_startup(rig, proc, root, frames_dir, output, name, spec, check, previous_launches):
+    """Sample the toolbar from launch through vault readiness, then OCR the frames."""
+    deadline = time.monotonic() + 45
+    frames = []
+    x, y, width, height = spec['region']
+    while True:
+        frame = frames_dir / f'{name}-{len(frames):04d}.png'
+        command('grim', '-g', f'{x},{y} {width}x{height}', str(frame), env=rig.env)
+        frames.append(frame)
+        events = [e for e in trace_events(root) if e.get('launch') not in previous_launches]
+        if any(e.get('phase') == 'vault_ready' for e in events):
+            break
+        require(proc.poll() is None, f'App exited while indexing: {proc.returncode}')
+        require(time.monotonic() < deadline, 'Vault indexing did not finish')
+        time.sleep(.05)
+    check['startup_events'] = [
+        e for e in events if e.get('phase') in (
+            'reconcile_source_bank_load', 'background_reconcile', 'reconcile_stats',
+            'search_generation_cache', 'vault_ready'
+        )
+    ]
+    if 'generation_cache_hit' in spec:
+        require(any(e['phase'] == 'search_generation_cache'
+                    and e['details']['hit'] == spec['generation_cache_hit'] for e in events), check)
+    check['startup_frames'] = len(frames)
+    # A steady frame needs OCR only once.
+    seen = set()
+    for frame in frames:
+        digest = hashlib.sha256(frame.read_bytes()).digest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        visible = ' '.join(text(frame, (0, 0, width, height)).split())
+        if any(needle in visible for needle in spec.get('text_absent', [])):
+            screenshot = output / f'{name}-unexpected-progress.png'
+            shutil.copy2(frame, screenshot)
+            require(False, {**check, 'frame': str(screenshot), 'text': visible})
+        if 'progress_frame' not in check and spec.get('text') and spec['text'] in visible:
+            screenshot = output / f'{name}-progress.png'
+            shutil.copy2(frame, screenshot)
+            check['progress_frame'] = str(screenshot)
+    require(not spec.get('text') or 'progress_frame' in check, {**check, 'missing': spec.get('text')})
+
+
 def pixels(path, region, expression):
     x, y, width, height = region
     # ImageMagick 7.1.1 also emits "list" before the numeric -fx readout.
@@ -1290,6 +1334,10 @@ def run_app(args, scenario, output, result):
                 start = time.monotonic()
                 default_open = None if app == 'okilum-pdf' else 'scenario.md'
                 proc = launch(scenario.get('open', default_open))
+                if 'observe_startup' in scenario:
+                    result['cold_start'] = {}
+                    observe_startup(rig, proc, root, frames_dir, output, 'cold-start',
+                                    scenario['observe_startup'], result['cold_start'], set())
                 # The app's after-first-frame diagnostic, not a sleep/window-exists proxy.
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
@@ -1514,9 +1562,14 @@ def run_app(args, scenario, output, result):
                                 if t3 is not None:
                                     rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
                                 cutover = 'cutover' in step
+                                if 'observe_startup' in step:
+                                    launches = {e.get('launch') for e in trace_events(root)}
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
                                               cutover=cutover)
+                                if 'observe_startup' in step:
+                                    observe_startup(rig, proc, root, frames_dir, output, name,
+                                                    step['observe_startup'], check, launches)
                             time.sleep(step.get('wait', .4))
                             rig.shot(shot)
                             if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
