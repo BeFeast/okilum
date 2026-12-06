@@ -154,8 +154,8 @@ steps:
     text: Confirm harvest timing
     t3_sends: []
   - id: send-to-linked-goal
-    click: [1333, 747]
-    wait: 3
+    keys: [Return]
+    wait: 6
     region: [806, 38, 560, 720]
     text_order: [Confirm harvest timing, Linked manager reply]
     t3_commands: 0
