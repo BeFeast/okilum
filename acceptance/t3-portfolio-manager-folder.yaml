@@ -180,4 +180,4 @@ steps:
     keys: [Return]
     wait: 2
     region: [806, 38, 560, 720]
-    text_order: [T3 connection failed, reachable, Retry, T3 Settings]
+    text_order: [T3 connection failed, HTTP 503, reachable, Retry, Settings]
