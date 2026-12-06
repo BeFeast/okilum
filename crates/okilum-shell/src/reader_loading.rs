@@ -1007,7 +1007,7 @@ fn prepare_rest_with_io_and_snapshot(
         }
         drop(reconcile_phase);
         if let Some(trace) = &opts.diagnostics {
-            trace.event("reconcile_stats", serde_json::json!({ "notes": vault.notes.len(), "read": stats.read, "reused": stats.reused, "unreadable": vault.unreadable.len(), "cloud_pending": vault.cloud_placeholders.len(), "replay_force_all": replay.force_all, "manual_force_read": opts.force_source_read, "reuse": stats.reuse, "graph_reused": stats.graph_reused, "graph_updated_sources":if stats.graph_reused { stats.affected.len() } else { vault.notes.len() } }));
+            trace.event("reconcile_stats", serde_json::json!({ "notes": vault.notes.len(), "read": stats.read, "reused": stats.reused, "unreadable": vault.unreadable.len(), "cloud_pending": vault.cloud_placeholders.len(), "replay_force_all": replay.force_all, "manual_force_read": opts.force_source_read, "reuse": stats.reuse, "graph_reused": stats.graph_reused, "graph_refresh": stats.graph_refresh, "graph_updated_sources":if stats.graph_reused { stats.affected.len() } else { vault.notes.len() } }));
         }
         let search_phase = opts
             .diagnostics

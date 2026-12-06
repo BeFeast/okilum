@@ -634,9 +634,18 @@ pub struct ReconcileStats {
     pub reuse: ReuseDiagnostics,
     /// True when the previous graph was retained, including bounded refreshes.
     pub graph_reused: bool,
+    pub graph_refresh: GraphRefreshDiagnostics,
     /// Bounded graph/search batch against the retained baseline. Empty on a full
     /// rebuild; callers must first check `graph_reused`.
     pub affected: std::collections::BTreeSet<String>,
+}
+
+#[derive(Default, Debug, Serialize)]
+pub struct GraphRefreshDiagnostics {
+    changed_paths: usize,
+    affected_sources: usize,
+    limit: usize,
+    rebuild_reason: Option<&'static str>,
 }
 
 /// Counts only; no source contents or additional filesystem probes.
@@ -1310,21 +1319,37 @@ fn finish_reconcile(
             }
         }
     }
-    // Classification can change the searchable notes with identical source
-    // bytes. A graph and search generation built under another profile is stale.
-    let bounded = !force_read
-        && previous.is_some_and(|old| {
-            old.folders == **vault.folders() && old.nested_boundaries == *vault.nested_boundaries()
-        })
-        && affected.len() + topology.len() < crate::watch::BULK_THRESHOLD;
-    if bounded && !topology.is_empty() {
-        let candidates = crate::link_candidates::CandidateIndex::from_snapshot(previous.unwrap());
+    // Count a new or removed Markdown file once, even though it changes both
+    // source bytes and topology. A small share of a large vault is cheaper to
+    // update in place; cap the batch separately from the watcher's bulk mode.
+    let limit = (vault.notes.len() / 20).clamp(crate::watch::BULK_THRESHOLD, 128);
+    let changed_paths = affected.union(&topology).count();
+    // Classification can change searchable notes with identical source bytes.
+    let rebuild_reason = match previous {
+        _ if force_read => Some("forced"),
+        None => Some("missing_baseline"),
+        Some(old) if old.folders != **vault.folders() => Some("layout_changed"),
+        Some(old) if old.nested_boundaries != *vault.nested_boundaries() => {
+            Some("nested_boundaries_changed")
+        }
+        _ if changed_paths >= limit => Some("changed_paths_limit"),
+        _ => None,
+    };
+    if let Some(old) = previous.filter(|_| rebuild_reason.is_none() && !topology.is_empty()) {
+        let candidates = crate::link_candidates::CandidateIndex::from_snapshot(old);
         for path in &topology {
             affected.extend(candidates.referrers_for(path));
         }
     }
     // A topology with many referrers is deliberately the bulk/rescan path.
-    stats.graph_reused = bounded && affected.len() < crate::watch::BULK_THRESHOLD;
+    stats.graph_refresh = GraphRefreshDiagnostics {
+        changed_paths,
+        affected_sources: affected.len(),
+        limit,
+        rebuild_reason: rebuild_reason
+            .or_else(|| (affected.len() >= limit).then_some("referrer_limit")),
+    };
+    stats.graph_reused = stats.graph_refresh.rebuild_reason.is_none();
     if stats.graph_reused {
         vault.backlink_map = previous.unwrap().links.clone();
         if !affected.is_empty() {
@@ -3241,6 +3266,49 @@ mod tests {
         assert!(stats.affected.is_empty());
         let (_, _, forced) = reconcile(&root, Some(&previous), true, &mut |_, _| Ok(())).unwrap();
         assert!(!forced.graph_reused);
+    }
+
+    #[test]
+    fn replay_of_a_small_share_of_a_large_vault_keeps_the_graph() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        let cache = fixture.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("hub.md"), "# Hub").unwrap();
+        std::fs::write(root.join("referrer.md"), "[[added-0]]").unwrap();
+        for index in 0..1600 {
+            std::fs::write(root.join(format!("note-{index}.md")), "# Stable").unwrap();
+        }
+        let (vault, snapshot, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        assert!(vault.backlinks("hub.md").is_empty());
+        save_complete(&snapshot, &vault, &cache).unwrap();
+        let mut previous = Snapshot::load_checked(&cache, &root).unwrap();
+        let mut changed = Vec::new();
+        for index in 0..49 {
+            let path = format!("note-{index}.md");
+            std::fs::write(root.join(&path), "[[hub]]").unwrap();
+            changed.push(path);
+        }
+        for index in 0..16 {
+            let path = format!("added-{index}.md");
+            std::fs::write(root.join(&path), "[[hub]]").unwrap();
+            changed.push(path);
+        }
+        previous.invalidate_paths(&changed);
+
+        let (vault, _, stats) =
+            reconcile(&root, Some(&previous), false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (65, 1553));
+        assert!(
+            stats.graph_reused,
+            "a small batch of distinct paths should reuse the saved graph"
+        );
+        assert_eq!(stats.graph_refresh.changed_paths, 65);
+        assert_eq!(stats.affected.len(), 66, "include the existing referrer");
+        assert_eq!(vault.backlinks("hub.md").len(), 65);
+        assert_eq!(vault.backlinks("added-0.md").len(), 1);
+        let (full, _, _) = reconcile(&root, None, true, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(vault.backlink_map, full.backlink_map);
     }
 
     #[test]
