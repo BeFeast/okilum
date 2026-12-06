@@ -21,7 +21,7 @@ ready_text: Closing paragraph
 steps:
   - id: padding
     gate: padding
-    region: [350, 135, 160, 135]
+    region: [350, 135, 160, 150]
     layout:
       - a: Opening
         b: AMBER
