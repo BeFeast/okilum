@@ -6,6 +6,49 @@ use okilum_core::remote_log::{
 };
 
 #[gpui::test]
+fn deferred_source_requests_cannot_apply_in_a_new_logs_period(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    cx.update(crate::test_init);
+    let window = cx.add_window(|window, cx| {
+        Panel::new(directory.path().into(), directory.path().into(), window, cx)
+    });
+    let result = window.update(cx, |panel, window, cx| {
+        let source =
+            Source::direct("Synthetic", "https://logs.example", "events", "@timestamp").unwrap();
+        let old_access = NetworkAccess::new(true);
+        let saved = Box::new(SavedQuery {
+            remote_source: Some(source.clone()),
+            ..Default::default()
+        });
+        let pending = [
+            OpenSource::Select(source.id, old_access.clone()),
+            OpenSource::Investigation(saved, old_access.clone()),
+        ];
+        old_access.revoke();
+        panel.sources = vec![source.clone()];
+        panel.sources_loaded = true;
+        let generation = panel.generation;
+        panel.credentials.store = Some(Arc::default());
+
+        for request in pending {
+            panel.open_source = Some(request);
+            panel.open_requested_source(window, cx);
+            assert!(panel.open_source.is_none());
+            assert!(panel.draft.is_none());
+            assert_eq!(panel.generation, generation);
+        }
+
+        // The new period is live. An explicit selection still starts Apply.
+        let next_access = crate::hooks::access(cx);
+        panel.open_source = Some(OpenSource::Select(source.id, next_access));
+        panel.open_requested_source(window, cx);
+        assert_eq!(panel.draft.as_ref().unwrap().id, source.id);
+        assert!(panel.generation > generation);
+    });
+    result.unwrap();
+}
+
+#[gpui::test]
 fn direct_source_and_auth_replacement_keep_investigation_and_use_os_credentials(
     cx: &mut TestAppContext,
 ) {

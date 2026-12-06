@@ -28,10 +28,10 @@ struct Windows(std::collections::BTreeMap<WindowKey, WindowHandle<Root>>);
 impl Global for Windows {}
 
 enum OpenSource {
-    Select(Uuid),
+    Select(Uuid, NetworkAccess),
     Import(Box<Source>),
     Link(Box<RemoteLink>),
-    Investigation(Box<SavedQuery>),
+    Investigation(Box<SavedQuery>, NetworkAccess),
 }
 
 pub(crate) fn suspend(cx: &mut App) {
@@ -116,7 +116,7 @@ fn show_inner(
             // saved investigations explicitly replace that source's query.
             if request
                 .as_ref()
-                .is_some_and(|request| !matches!(request, OpenSource::Select(_)))
+                .is_some_and(|request| !matches!(request, OpenSource::Select(..)))
             {
                 if let Ok(panel) = root.view().clone().downcast::<Panel>() {
                     panel.update(cx, |panel, cx| {
@@ -1520,7 +1520,10 @@ impl Panel {
             return;
         }
         match self.open_source.take() {
-            Some(OpenSource::Select(id)) => {
+            // These selections may wait for source storage before automatically applying.
+            Some(OpenSource::Select(_, access) | OpenSource::Investigation(_, access))
+                if !access.allowed() => {}
+            Some(OpenSource::Select(id, _)) => {
                 if let Some(source) = self.sources.iter().find(|source| source.id == id).cloned() {
                     self.select_source(source, window, cx);
                 } else {
@@ -1528,7 +1531,7 @@ impl Panel {
                 }
             }
             Some(OpenSource::Import(source)) => self.choose(*source, window, cx),
-            Some(OpenSource::Investigation(saved)) => {
+            Some(OpenSource::Investigation(saved, _)) => {
                 self.navigate(reader_log::view_stack::Navigation::Saved(saved), window, cx);
             }
             Some(OpenSource::Link(link)) => match link.source_with_state(&self.sources) {

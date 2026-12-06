@@ -134,7 +134,12 @@ impl Panel {
                     .as_ref()
                     .is_some_and(|key| key.source != Some(compiled.id))
                 {
-                    self.open_source_window(compiled.id, OpenSource::Investigation(saved), cx);
+                    let access = crate::hooks::access(cx);
+                    self.open_source_window(
+                        compiled.id,
+                        OpenSource::Investigation(saved, access),
+                        cx,
+                    );
                     return;
                 }
                 let mut context = saved.remote_guided.clone().unwrap_or_else(|| RemoteGuided {
