@@ -318,8 +318,8 @@ def normalize_header_text(raw: str) -> str:
 
     Strips leading navigation icon OCR artifacts (arrows, circles, bullets) and
     normalizes breadcrumb chevrons and whitespace while preserving the actual
-    note title vs filename distinction (e.g. 'Hummingbird fixture body' vs 'Hummingbird',
-    or 'Okilum (бывшая Tessera)' vs '@index').
+    note title vs filename distinction (e.g. 'Hummingbird fixture body' vs
+    'Hummingbird', or 'Project Index' vs '@index').
     """
     text = raw.strip()
     # Strip leading navigation button glyphs OCR sometimes reads (← → ⊕ ○ o - > { } [ ])

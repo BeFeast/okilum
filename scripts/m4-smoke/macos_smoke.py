@@ -895,8 +895,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     stop_labels=vault_top_names,
                 )
                 if not check4["heading_found"] and seeded_drafts > 0 and ax_ok:
-                    send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
-                    time.sleep(0.8)
+                    # Only toggle Notes sidebar if it looks closed (no Vault Index / vault folder visible).
+                    crop_joined4 = "\n".join(str(l.get("text") or "").lower() for l in drafts_ocr_lines)
+                    sidebar_looks_open4 = (
+                        "vault index" in crop_joined4
+                        or any(n in crop_joined4 for n in vault_top_low)
+                    )
+                    if not sidebar_looks_open4:
+                        send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
+                        time.sleep(0.9)
+                    else:
+                        click_menu_item_pid(active_proc.pid, "View", "Now / Tree")
+                        time.sleep(0.9)
                     cap4_ok, win4, cap4_err = snap(png4)
                     if cap4_ok:
                         helper.crop_save(png4, png4_crop, SIDEBAR_CROP)
@@ -906,18 +916,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                             expected_drafts_min=1,
                             stop_labels=vault_top_names,
                         )
-                    if not check4["heading_found"]:
-                        click_menu_item_pid(active_proc.pid, "View", "Now / Tree")
-                        time.sleep(0.9)
-                        cap4_ok, win4, cap4_err = snap(png4)
-                        if cap4_ok:
-                            helper.crop_save(png4, png4_crop, SIDEBAR_CROP)
-                            drafts_ocr_lines = helper.ocr(png4, crop=SIDEBAR_CROP)
-                            check4 = lib.validate_drafts_ocr(
-                                drafts_ocr_lines,
-                                expected_drafts_min=1,
-                                stop_labels=vault_top_names,
-                            )
             else:
                 check4 = {
                     "ok": False,
