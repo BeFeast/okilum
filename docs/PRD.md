@@ -205,11 +205,11 @@ opt-in, off by default, with immediate UI/lifecycle changes and no disabled-modu
 requests. The existing managed Workspace is the Second brain surface; Now remains
 separate work in #1927.
 
-**Second brain module (#1927 / #2091, Oleg 2026-10-31):** [Now and Tree](now-sidebar.md)
-keeps Tree as the initial sidebar in every vault, with Now visible alongside it.
-Now is explicitly enabled by the user; link-rich or daily-note vaults receive
-one remembered inline offer. Saved manual choices and the existing Tree state
-survive switching. No note metadata changes are required.
+**Second brain vault navigation (#3662):** The [Now feed](now-sidebar.md)
+opens in the main pane on a fresh vault open. A restart restores the feed or
+note. Layout vaults default to Areas and offer Files as the second tab.
+Plain vaults keep Tree and Now. Temporary navigation leaves the saved tab
+choice in place. No note metadata changes are required.
 
 **Image import (#1743, 2026-10-29):** [WebP image paste and import](image-import.md)
 defines app-wide conversion, quality and optional original retention, with

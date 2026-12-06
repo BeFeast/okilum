@@ -1,8 +1,7 @@
-# #3486: Obsidianite draws a fenced block's language label as a chip:
-# accent cyan text (#0fb6d6 in dark) on a dark rounded background
-# (`.code-block-flair`). The label's layout box does not move.
+# #3486: Obsidianite colors the language glyph cyan over a dark rounded chip.
 appearance: dark
-preferences: {theme: obsidianite}
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
 note: |
   Plain words before the block
 
@@ -17,16 +16,15 @@ region: [300, 60, 800, 540]
 ready_text: Plain words
 steps:
   - id: code-badge
-    # OCR only the label row at the block's top-right corner: on the base
-    # the label reads `rust` (lowercase, muted grey).
-    region: [800, 168, 200, 40]
-    text: rust
+    region: [900, 175, 105, 45]
+    text_absent: rust
     pixels:
-      # The label at x 955-982, y 183-195, left of the copy button at x 990.
-      # Accent cyan: red low, green and blue high. The plain muted label
-      # (#9b98a8) is grey; Dracula's cyan type colour (#8be9fd) has red
-      # above the bound. The note has no heading or link.
-      region: [900, 176, 88, 26]
-      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
-      min: 20
-      max: 4000
+      region: [900, 175, 105, 45]
+      expression: 'r<0.25 && g>0.4 && b>0.52 ? 1 : 0'
+      min: 8
+      max: 400
+  - id: language-tooltip
+    hover: [971, 192]
+    wait: 1.2
+    region: [900, 165, 165, 90]
+    text: rust

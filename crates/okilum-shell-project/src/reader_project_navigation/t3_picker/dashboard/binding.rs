@@ -12,6 +12,7 @@ pub(super) fn controls<H: Host>(
         || directory.gateway.is_none()
         || host.session_directory().is_none()
         || !matches!(directory.manager_for(entry), ManagerMatch::None)
+        || directory.error.is_some()
         || directory.thread_error(entry).is_some()
     {
         return None;
@@ -102,8 +103,11 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
         return;
     };
     if portfolio::is_folder_entry(&entry.id)
+        || directory.portfolio.is_none()
         || directory.dashboard.manager_binding_busy
         || !matches!(directory.manager_for(entry), ManagerMatch::None)
+        || directory.error.is_some()
+        || directory.thread_error(entry).is_some()
     {
         return;
     }
@@ -134,13 +138,13 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
         let result = cx
             .background_executor()
             .spawn(async move {
-                let edit = ManagerBindingEdit::open(&bind_vault, &entry, &environment, &project)?;
                 if let Some(folder) = &entry.vault_folder {
                     anyhow::ensure!(
                         catalog::ManagerBinding::read(folder)?.is_none(),
                         "The project manifest now binds a manager. Reload before making changes."
                     );
                 }
+                let edit = ManagerBindingEdit::open(&bind_vault, &entry, &environment, &project)?;
                 match selection {
                     Some(id) => {
                         gateway.verify_manager_target(peer.as_deref(), &project, &id)?;
@@ -169,6 +173,7 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
                 Err(error) if active => {
                     navigation.t3.dashboard.manager_binding_busy = false;
                     navigation.t3.dashboard.manager_binding_error = Some(format!("{error:#}"));
+                    super::super::load_portfolio(host, cx);
                     cx.notify();
                 }
                 Err(_) => {}

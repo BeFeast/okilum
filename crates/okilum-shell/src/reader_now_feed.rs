@@ -174,11 +174,14 @@ impl Reader {
         self.start_now_feed(true, cx);
     }
 
-    fn showing_now_feed(&self) -> bool {
+    pub(super) fn showing_now_feed(&self) -> bool {
         !self.single_file
             && !self.vault_root.as_os_str().is_empty()
-            && self.sidebar.now_enabled()
-            && self.sidebar.left_mode == reader_sidebar::LeftMode::Now
+            && self.ui_state.now_page
+            && self.ui_state.dashboard_restore_pending.is_none()
+            && self.ui_state.workspace.is_none()
+            && self.project_navigation.active.is_none()
+            && self.project_navigation.section == reader_project_navigation::Section::Reader
     }
 
     fn ensure_now_feed_freshness_timer(&mut self, cx: &mut Context<Self>) {
@@ -210,7 +213,7 @@ impl Reader {
     }
 
     fn start_now_feed(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.showing_now_feed() {
+        if !self.showing_now_feed() && self.left_sidebar_mode() != reader_sidebar::LeftMode::Areas {
             self.now_feed.freshness_timer = None;
             return;
         }
@@ -249,6 +252,13 @@ impl Reader {
             });
         })
         .detach();
+    }
+
+    pub(super) fn now_urgent_count(&self) -> usize {
+        match &self.now_feed.phase {
+            Phase::Ready(feed) if self.now_feed_ready() => feed.urgent_count(),
+            _ => 0,
+        }
     }
 
     pub(super) fn now_feed_ready(&self) -> bool {
@@ -358,8 +368,8 @@ impl Reader {
         }
 
         v_flex()
-            .id("now-sidebar")
-            .debug_selector(|| "now-feed".into())
+            .id("now-feed-pane")
+            .debug_selector(|| "now-feed-pane".into())
             .key_context("NowFeed")
             .track_focus(&self.now_feed_focus)
             .on_action(
@@ -388,7 +398,9 @@ impl Reader {
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
             .child(toolbar)
             .child(body)
-            .child(self.now_tree_footer("Tree", cx))
+            .when(!self.has_sidebar_layout(), |feed| {
+                feed.child(self.now_tree_footer(reader_sidebar::LeftMode::Tree.label(false), cx))
+            })
             .into_any_element()
     }
 

@@ -1,16 +1,15 @@
 //! Table commands in the existing note editor (#1624). Commands transform
 //! exact source through the same Undo and safe-save path as list edits.
 mod grid;
-mod model;
 pub(super) use grid::TableGrid;
 
 use super::ime_guard::Trigger;
 use super::lists::ListEdit;
 use super::*;
 use gpui_component::input::{IndentInline, OutdentInline};
-use model::{Alignment, Command};
 use okilum_core::source_classifier::{self, decorations::Kind};
 use okilum_core::source_projection::Snapshot;
+use okilum_shell_editor::reader_editor::table_model::{self as model, Alignment, Command};
 use std::ops::Range;
 
 gpui::actions!(

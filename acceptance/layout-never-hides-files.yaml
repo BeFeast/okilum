@@ -66,29 +66,27 @@ generate:
       }
 steps:
   - id: tree-unchanged
+    click: [112, 110]
     wait: 2
     region: [0, 125, 280, 400]
     text_order: [inbox, knowledge, log, sources, state]
   - id: areas-domains
-    hover: [159, 110]
-    click: [159, 110]
+    click: [52, 110]
     wait: 2
     region: [0, 130, 280, 600]
     text_order: [Business, Dev, Finance, Health, HomeLab, Life, Music, SAP, Video, files]
   - id: all-files
-    hover: [18, 424]
-    click: [18, 424]
+    click_word: All
+    click_region: [0, 430, 270, 100]
     wait: 1.5
     region: [0, 130, 280, 600]
     text_order: [Video, files, inbox, knowledge, log, sources, state]
   - id: domain-folders
-    hover: [18, 200]
-    click: [18, 200]
+    click: [18, 248]
     wait: 1.5
     region: [0, 130, 280, 600]
     text_order: [Business, okilum, sample-app, AGENTS, Finance]
   - id: open-domain-file
-    hover: [70, 312]
-    click: [70, 312]
+    click: [70, 360]
     wait: 2
     text: Dev agents

@@ -1,4 +1,4 @@
-# Open an ordinary note, then navigate the Areas tree into the Health view.
+# Open an ordinary note, then navigate the authored sidebar into its bound Health view.
 vault: crates/okilum-core/tests/fixtures/views
 open: knowledge/sleep-hygiene.md
 appearance: light
@@ -18,15 +18,18 @@ steps:
       after: date >= 2026-11-01
     region: [10, 92, 205, 35]
     text: Areas
-  - id: starts-in-tree
+  - id: choose-files
+    click: [112, 110]
     region: [4, 164, 110, 78]
     text: inbox
   - id: health-count
-    click: [159, 110]
-    region: [0, 132, 250, 142]
+    click: [52, 110]
+    region: [0, 180, 250, 142]
     text: Health 4
+    text_absent: All
   - id: health-view
-    click: [50, 200]
+    click_word: Health
+    click_region: [0, 180, 260, 145]
     region: [340, 128, 430, 58]
     text: Health
   - id: bound-contents-title
@@ -40,19 +43,20 @@ steps:
     text_order: [decisions, Bedtime window]
     text_absent: Timeline shown as table
   - id: expand-health
-    click: [18, 200]
-    region: [4, 207, 260, 60]
+    click: [16, 242]
+    region: [4, 255, 260, 60]
     text: sleep-tracking
   - id: expand-context
-    click: [31, 228]
-    region: [4, 237, 260, 62]
+    click: [30, 270]
+    region: [4, 285, 260, 62]
     text: state 1
   - id: expand-layer
-    click: [45, 256]
-    region: [4, 266, 260, 34]
+    click: [44, 298]
+    region: [4, 314, 260, 34]
     text: Sleep tracking
   - id: open-project-leaf
-    click: [126, 284]
+    click: [126, 326]
+    wait: 1.5
     text: Logging bedtime and wake time every day.
   - id: reveal-in-tree
     keys: [l]

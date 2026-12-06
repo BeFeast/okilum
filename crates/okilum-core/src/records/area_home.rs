@@ -1,0 +1,541 @@
+//! Read-only presentation of lifecycle area and context homes.
+
+use super::{areas, FieldSchema, Fields, NoteRecord, Projection, Value};
+use crate::{
+    document_links::{self, IndexedResolver},
+    render,
+    vault::warm::Snapshot,
+    vault_descriptor::{suffix, Domain, Layout},
+    Resolution, Vault,
+};
+use comrak::{nodes::NodeValue, parse_document, Arena};
+use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, ops::Range, sync::Arc};
+use time::{Date, Duration};
+
+const START: &str = "<!-- okilum:home:start -->";
+const END: &str = "<!-- okilum:home:end -->";
+const LEGACY_START: &str = "<!-- waiting:start -->";
+const LEGACY_END: &str = "<!-- waiting:end -->";
+const HEADINGS: [&str; 4] = ["Ждёт", "Сегодня", "Ключевые знания", "Изменилось за 7 дней"];
+const LABELS: [&str; 4] = ["Waiting", "Today", "Key knowledge", "Changed in 7 days"];
+
+pub struct Scope<'a> {
+    layout: &'a Layout,
+    domain: &'a Domain,
+    context: Option<&'a str>,
+}
+
+impl<'a> Scope<'a> {
+    pub fn for_path(layout: &'a Layout, path: &'a str) -> Option<Self> {
+        let (parent, "@index.md") = path.rsplit_once('/')? else {
+            return None;
+        };
+        let domain = layout
+            .domains
+            .iter()
+            .filter(|domain| parent == domain.path || suffix(parent, &domain.path).is_some())
+            .max_by_key(|domain| domain.path.len())?;
+        let context = suffix(parent, &domain.path);
+        if context.is_some_and(|name| name.contains('/') || crate::vault_conventions::hidden(name))
+        {
+            return None;
+        }
+        Some(Self {
+            layout,
+            domain,
+            context,
+        })
+    }
+}
+
+pub fn inferred_records(vault: &Vault, snapshot: &Snapshot) -> Option<Arc<Projection>> {
+    let schema = FieldSchema::for_area_home(vault.folders().layout()?).ok()?;
+    Some(Arc::new(Projection::from_snapshot(
+        Arc::new(schema),
+        snapshot,
+    )))
+}
+
+#[derive(Default)]
+struct Block<'a> {
+    insert_at: usize,
+    replace: Option<Range<usize>>,
+    sections: [Option<&'a str>; 4],
+    finding: Option<&'static str>,
+}
+
+fn offset(lines: &[usize], line: usize, len: usize) -> usize {
+    lines.get(line.saturating_sub(1)).copied().unwrap_or(len)
+}
+
+fn marker_range(
+    markers: &[(usize, &str)],
+    start: &str,
+    end: &str,
+) -> Result<Option<(usize, usize)>, ()> {
+    let mut relevant = markers
+        .iter()
+        .filter(|(_, text)| *text == start || *text == end);
+    match (relevant.next(), relevant.next(), relevant.next()) {
+        (None, None, None) => Ok(None),
+        (Some(&(a, first)), Some(&(b, second)), None) if first == start && second == end => {
+            Ok(Some((a, b)))
+        }
+        _ => Err(()),
+    }
+}
+
+fn parse(body: &str) -> Block<'_> {
+    let lines = render::markdown_line_offsets(body);
+    let arena = Arena::new();
+    let root = parse_document(&arena, body, &render::comrak_options());
+    let mut first_h1 = None;
+    let mut headings = Vec::new();
+    let mut markers = Vec::new();
+    for node in root.children() {
+        let data = node.data.borrow();
+        let line = data.sourcepos.start.line;
+        match &data.value {
+            NodeValue::Heading(heading) if heading.level <= 2 => {
+                if heading.level == 1 && first_h1.is_none() {
+                    first_h1 = Some(data.sourcepos.end.line);
+                }
+                headings.push((
+                    line,
+                    data.sourcepos.end.line,
+                    heading.level,
+                    document_links::heading_text(node),
+                ));
+            }
+            NodeValue::HtmlBlock(html) => {
+                if let Some(marker) = [START, END, LEGACY_START, LEGACY_END]
+                    .into_iter()
+                    .find(|marker| *marker == html.literal.trim())
+                {
+                    markers.push((line, marker));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let at = |line| offset(&lines, line, body.len());
+    let insert_at = first_h1.map_or(0, |line| at(line + 1));
+    let mut block = Block {
+        insert_at,
+        ..Block::default()
+    };
+    match marker_range(&markers, START, END) {
+        Ok(Some((start, end))) => {
+            let inside: Vec<_> = headings
+                .iter()
+                .filter(|(line, ..)| (start + 1..end).contains(line))
+                .collect();
+            if at(start) >= insert_at && first_h1.is_some() {
+                block.replace = Some(at(start)..at(end + 1));
+            }
+            let valid = first_h1.is_some()
+                && at(start) >= insert_at
+                && body[insert_at..at(start)].trim().is_empty()
+                && inside.len() == HEADINGS.len()
+                && body[at(start + 1)..at(inside[0].0)].trim().is_empty()
+                && inside
+                    .iter()
+                    .zip(HEADINGS)
+                    .all(|((_, _, level, title), expected)| *level == 2 && title == expected);
+            if valid {
+                for (index, (_, last_line, _, _)) in inside.iter().enumerate() {
+                    let next = inside.get(index + 1).map_or(end, |heading| heading.0);
+                    block.sections[index] = Some(&body[at(last_line + 1)..at(next)]);
+                }
+                return block;
+            }
+        }
+        Ok(None) => {
+            match marker_range(&markers, LEGACY_START, LEGACY_END) {
+                Ok(Some((start, end))) => {
+                    block.sections[0] = Some(&body[at(start + 1)..at(end)]);
+                    block.replace = Some(at(start)..at(end + 1));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    block.finding =
+                        Some("The legacy Waiting block is malformed. Showing live sections.")
+                }
+            }
+            return block;
+        }
+        Err(()) => {}
+    }
+    block.finding = Some("The generated home block is malformed. Showing live sections.");
+    block
+}
+
+fn label<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
+    match fields.get(key)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn date(fields: &Fields, key: &str, zone: chrono_tz::Tz) -> Option<Date> {
+    let value = fields.get(key)?;
+    match value {
+        Value::DateTime(stamp) => super::value::local_day(*stamp, zone),
+        Value::String(text) => super::value::date(text),
+        _ => value.as_date(),
+    }
+}
+
+fn note_link(out: &mut String, note: &NoteRecord, text: Option<&str>) {
+    let label = text
+        .or_else(|| label(&note.fields, "title"))
+        .unwrap_or(&note.path);
+    let mut escaped = String::new();
+    for ch in label.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            escaped.push(' ');
+        } else {
+            if ch.is_ascii_punctuation() {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+    }
+    let url = document_links::encode(&note.path);
+    writeln!(out, "- [{escaped}]({}{url})", render::WIKI_SCHEME).unwrap();
+}
+
+fn live(
+    projection: &Projection,
+    vault: &Vault,
+    scope: &Scope<'_>,
+    home: &str,
+    today: Date,
+    authored_knowledge: &[String],
+) -> [String; 4] {
+    let zone = projection.schema().timezone;
+    let day = |fields: &Fields, key| date(fields, key, zone);
+    let log_root = format!("{}/{}", scope.layout.roots.log, scope.domain.id);
+    let mut waiting = Vec::new();
+    let mut active = String::new();
+    let mut knowledge = Vec::new();
+    let mut changed = Vec::new();
+    for note in projection.notes() {
+        let fields = &note.fields;
+        let layer = label(fields, "layer");
+        if suffix(&note.path, &scope.layout.roots.knowledge).is_some() {
+            let related = match fields.get("related_to") {
+                Some(Value::List(values)) => values.as_slice(),
+                Some(value) => std::slice::from_ref(value),
+                None => &[],
+            };
+            let matches = if scope.context.is_some() {
+                authored_knowledge.contains(&note.path) || related.iter().any(|value| {
+                    matches!(value, Value::Link(link)
+                        if matches!(link.resolve(vault, &note.path), Resolution::Resolved { path } if path == home))
+                })
+            } else {
+                label(fields, "area") == Some(scope.domain.name.as_str())
+            };
+            if matches {
+                knowledge.push((
+                    Reverse(day(fields, "updated").or_else(|| day(fields, "date"))),
+                    note,
+                ));
+            }
+            continue;
+        }
+        let relative =
+            suffix(&note.path, &scope.domain.path).or_else(|| suffix(&note.path, &log_root));
+        let Some(relative) = relative else { continue };
+        if note.path == home
+            || crate::vault_conventions::hidden(
+                relative.strip_suffix("/@index.md").unwrap_or(relative),
+            )
+        {
+            continue;
+        }
+        if scope
+            .context
+            .is_some_and(|context| suffix(relative, context).is_none())
+        {
+            continue;
+        }
+        if !matches!(layer, Some("state" | "log"))
+            || label(fields, "area") != Some(scope.domain.name.as_str())
+        {
+            continue;
+        }
+        let due = day(fields, "due");
+        let next_check = day(fields, "next_check");
+        let needs_decision = ["status", "case_status", "decision_status"]
+            .into_iter()
+            .any(|key| label(fields, key) == Some("needs-decision"));
+        if needs_decision || due.is_some() {
+            waiting.push((due, 0, note, None));
+        }
+        if due == Some(today) || next_check == Some(today) {
+            note_link(&mut active, note, None);
+        }
+        for task in &note.tasks {
+            if task.fields.get("checked") != Some(&Value::Bool(false)) {
+                continue;
+            }
+            let due = day(&task.fields, "due");
+            let text = label(&task.fields, "text");
+            let priority = match task.fields.get("priority") {
+                Some(Value::Number(value)) => value.as_i64().unwrap_or(0),
+                _ => 0,
+            };
+            waiting.push((due, priority, note, text));
+            if due == Some(today) || day(&task.fields, "next_check") == Some(today) {
+                note_link(&mut active, note, text);
+            }
+        }
+        let recent = day(
+            fields,
+            if layer == Some("log") {
+                "date"
+            } else {
+                "updated"
+            },
+        )
+        .or_else(|| day(fields, "updated"))
+        .or_else(|| day(fields, "date"));
+        if let Some(recent) =
+            recent.filter(|date| *date >= today - Duration::days(7) && *date <= today)
+        {
+            changed.push((Reverse(recent), note));
+        }
+    }
+    waiting.sort_by_key(|(due, priority, note, _)| (due.is_none(), *due, *priority, &note.path));
+    knowledge.sort_by_key(|(date, note)| (*date, &note.path));
+    changed.sort_by_key(|(date, note)| (*date, &note.path));
+    let mut pending = String::new();
+    for (_, _, note, text) in waiting.into_iter().take(25) {
+        note_link(&mut pending, note, text);
+    }
+    let mut key = String::new();
+    for (_, note) in knowledge.into_iter().take(5) {
+        note_link(&mut key, note, None);
+    }
+    let mut recent = String::new();
+    for (_, note) in changed.into_iter().take(10) {
+        note_link(&mut recent, note, None);
+    }
+    [pending, active, key, recent]
+}
+
+pub fn document(
+    vault: &Vault,
+    home: &str,
+    scope: &Scope<'_>,
+    source: &str,
+    projection: Result<&Projection, &str>,
+) -> Presentation {
+    let body = render::without_frontmatter(source);
+    let block = parse(body);
+    let missing = block.sections.iter().any(Option::is_none);
+    let fallback = if missing {
+        projection.ok().map(|projection| {
+            let authored_knowledge = if scope.context.is_some() && block.finding.is_none() {
+                areas::key_knowledge_links(body, home, scope.layout, &IndexedResolver::new(vault))
+            } else {
+                Vec::new()
+            };
+            live(
+                projection,
+                vault,
+                scope,
+                home,
+                projection.schema().today_now(),
+                &authored_knowledge,
+            )
+        })
+    } else {
+        None
+    };
+    let mut markdown = String::new();
+    if let Some(finding) = block.finding {
+        writeln!(markdown, "\n> {finding}").unwrap();
+    }
+    if missing && projection.is_err() {
+        markdown
+            .push_str("\n> Live home sections are unavailable. Check the vault field contract.\n");
+    }
+    for (index, heading) in LABELS.into_iter().enumerate() {
+        let text = block.sections[index]
+            .or_else(|| fallback.as_ref().map(|sections| sections[index].as_str()))
+            .unwrap_or_default()
+            .trim_matches(['\n', '\r']);
+        writeln!(markdown, "\n## {heading}\n\n{text}").unwrap();
+    }
+    markdown.push('\n');
+    let mut rest = body.to_owned();
+    let mut insert_at = block.insert_at;
+    if let Some(range) = block.replace {
+        insert_at -= range.end.min(insert_at).saturating_sub(range.start);
+        rest.replace_range(range, "");
+    }
+    rest.insert_str(insert_at, &markdown);
+    let frontmatter = &source[..source.len() - body.len()];
+    let document =
+        render::reader_document_from_source(vault, home, &format!("{frontmatter}{rest}"));
+    Presentation {
+        markdown: document.rendered,
+        original_body: body.to_owned(),
+        identities: document.links,
+        heading_labels: if missing {
+            BTreeMap::new()
+        } else {
+            HEADINGS
+                .into_iter()
+                .zip(LABELS)
+                .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                .collect()
+        },
+    }
+}
+
+pub struct Presentation {
+    pub markdown: String,
+    pub original_body: String,
+    pub identities: Vec<document_links::prepared::LinkIdentity>,
+    pub heading_labels: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "# Context\n\n<!-- okilum:home:start -->\n## Ждёт\n\nWait.\n## Сегодня\n\nNow.\n## Ключевые знания\n\nRead.\n## Изменилось за 7 дней\n\nChanged.\n<!-- okilum:home:end -->\n\nOriginal text.\n";
+
+    #[test]
+    fn generated_block_preserves_section_markdown_and_bounds() {
+        let block = parse(HOME);
+        assert_eq!(block.finding, None);
+        assert_eq!(
+            block.sections,
+            [
+                Some("\nWait.\n"),
+                Some("\nNow.\n"),
+                Some("\nRead.\n"),
+                Some("\nChanged.\n")
+            ]
+        );
+        assert_eq!(&HOME[block.replace.unwrap().end..], "\nOriginal text.\n");
+        for ending in ["\r\n", "\r"] {
+            let source = HOME.replace('\n', ending);
+            let block = parse(&source);
+            assert_eq!(block.finding, None);
+            assert_eq!(block.sections[0].unwrap().trim(), "Wait.");
+        }
+    }
+
+    #[test]
+    fn legacy_block_supplies_only_waiting() {
+        let source = "# Context\n\nParagraph.\n\n<!-- waiting:start -->\n- [[Queue]]\n<!-- waiting:end -->\nTail.\n";
+        let block = parse(source);
+        assert_eq!(block.finding, None);
+        assert_eq!(block.sections, [Some("- [[Queue]]\n"), None, None, None]);
+        assert_eq!(&source[block.replace.unwrap().end..], "Tail.\n");
+    }
+
+    #[test]
+    fn missing_block_and_literal_markers_in_code_use_live_sections() {
+        let block = parse("# Context\n\n```md\n<!-- okilum:home:start -->\n```\n");
+        assert_eq!(block.sections, [None; 4]);
+        assert_eq!(block.finding, None);
+        assert_eq!(block.replace, None);
+    }
+
+    #[test]
+    fn malformed_block_uses_live_sections_and_reports_the_finding() {
+        for source in [
+            HOME.replace(END, ""),
+            HOME.replace("## Сегодня", "## Ждёт"),
+            HOME.replace(START, &format!("{END}\n{START}")),
+            HOME.replace("# Context", "# Context\n\nBefore the block."),
+        ] {
+            let block = parse(&source);
+            assert_eq!(block.sections, [None; 4]);
+            assert_eq!(
+                block.finding,
+                Some("The generated home block is malformed. Showing live sections.")
+            );
+        }
+    }
+
+    #[test]
+    fn live_sections_use_scoped_records_and_note_ages() {
+        use crate::records::Source;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault");
+        let vault = Vault::scan(&root).unwrap();
+        let layout = vault.folders().layout().unwrap();
+        let home = "state/health/sleep/@index.md";
+        let scope = Scope::for_path(layout, home).unwrap();
+        let schema = Arc::new(FieldSchema::for_area_home(layout).unwrap());
+        let notes = [
+            (
+                "state/health/sleep/plan.md",
+                "---
+next_check: 2026-12-06
+---
+# Review sleep
+
+- [ ] Pack earplugs",
+                "2026-11-28T12:00:00Z",
+            ),
+            (
+                "state/health/sleep/new.md",
+                "# New routine",
+                "2026-12-06T12:00:00Z",
+            ),
+            (
+                "state/health/fitness/other.md",
+                "# Outside context
+
+- [ ] Other task",
+                "2026-12-06T12:00:00Z",
+            ),
+            (
+                "knowledge/guides/quiet-room.md",
+                "---
+related_to: '[[state/health/sleep/@index]]'
+---
+# Quiet room",
+                "2026-12-06T12:00:00Z",
+            ),
+        ];
+        let projection = Projection::build(
+            schema,
+            notes.into_iter().map(|(path, source, mtime)| Source {
+                path,
+                bytes: source.as_bytes(),
+                mtime: Some(chrono::DateTime::parse_from_rfc3339(mtime).unwrap()),
+            }),
+        );
+        let today = super::super::value::date("2026-12-06").unwrap();
+        let [waiting, today, knowledge, changed] =
+            live(&projection, &vault, &scope, home, today, &[]);
+        assert!(waiting.contains("Pack earplugs"));
+        assert!(!waiting.contains("Other task"));
+        assert!(today.contains("Review sleep"));
+        assert!(knowledge.contains("Quiet room"));
+        assert!(changed.contains("New routine"));
+        assert!(!changed.contains("Review sleep"));
+        assert!(!changed.contains("Outside context"));
+
+        let malformed = HOME.replace("## Сегодня", "## Ждёт");
+        let presentation = document(&vault, home, &scope, &malformed, Ok(&projection));
+        assert!(presentation
+            .markdown
+            .contains("generated home block is malformed"));
+        assert!(presentation.markdown.contains("Pack earplugs"));
+        assert!(presentation.markdown.ends_with("Original text.\n"));
+        assert_eq!(presentation.original_body, malformed);
+    }
+}

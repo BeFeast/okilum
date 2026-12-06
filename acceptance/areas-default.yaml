@@ -1,0 +1,72 @@
+# Open a fresh layout vault: Now starts in the pane, and Areas is selected.
+# Click an area, a context, then a state note. Expand the other layers to inspect their contents.
+vault: tests/fixtures/lifecycle-vault
+open: null
+generate:
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-27T18:05:00Z",
+        "warnings": [],
+        "groups": [
+          {
+            "id": "urgent",
+            "items": [{
+              "id": "u1", "group": "urgent", "kind": "task",
+              "title": "Check the weather", "area": "health", "project": "sleep",
+              "source_path": "inbox/Capture.md", "due": null, "next_check": null,
+              "overdue": true, "decider": "owner", "response": "act"
+            }]
+          },
+          {"id": "answer", "items": []},
+          {"id": "hands", "items": []},
+          {"id": "available", "items": []},
+          {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+        ]
+      }
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 800, 650]
+ready_text: Check the weather
+wait_for_vault: 20
+steps:
+  - id: areas-default
+    hover: [400, 140]
+    region: [0, 128, 255, 290]
+    text_order: [Now 1, Inbox 1, Dev, Health]
+    text_absent: All
+  - id: files-is-the-second-tab
+    region: [99, 98, 42, 27]
+    text: Files
+  - id: open-area
+    click_word: Health
+    click_region: [0, 175, 250, 160]
+    text: Wellness overview
+  - id: open-context
+    click_word: sleep
+    click_region: [0, 175, 250, 400]
+    text: Sleep routine
+  - id: three-clicks-to-note
+    click_word: Bedside
+    click_region: [0, 175, 250, 500]
+    text: Prepare the room
+  - id: journal-contents
+    click: [44, 410]
+    region: [0, 175, 250, 530]
+    text_order: [Choose a bedtime, Retired sleep plan]
+  - id: collapse-journal
+    click: [44, 410]
+  - id: context-knowledge
+    click: [44, 438]
+    region: [0, 175, 250, 530]
+    text_order: [Evening light, Quiet room, More]
+  - id: sources
+    click_word: Sources
+    click_region: [0, 175, 250, 540]
+    region: [0, 175, 250, 540]
+    text: Curtain specifications

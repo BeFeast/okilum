@@ -1,0 +1,91 @@
+# Open a generated context home, then a context whose sections come from live records.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/@index.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 800, 650]
+ready_text: Sleep routine
+vault_read_only: true
+wait_for_vault: 20
+generate:
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      <!-- okilum:home:start -->
+      ## Ждёт
+
+      Await curtains
+
+      ## Сегодня
+
+      Adjust bedtime
+
+      ## Ключевые знания
+
+      Measure evening light
+
+      ## Изменилось за 7 дней
+
+      Recorded a baseline
+      <!-- okilum:home:end -->
+
+      Original sleep notes.
+  - path: state/health/exercise/@index.md
+    kind: text
+    text: |
+      # Exercise routine
+
+      Original exercise notes.
+  - path: state/health/exercise/Training.md
+    kind: text
+    text: |
+      ---
+      next_check: '{now}'
+      ---
+      # Training review
+
+      - [ ] Pack walking shoes
+  - path: state/health/exercise/Fresh.md
+    kind: text
+    text: |
+      # Weekend route
+  - path: state/health/exercise/Expired.md
+    kind: text
+    text: |
+      # Expired workout
+  - path: knowledge/guides/steady-walking.md
+    kind: text
+    text: |
+      ---
+      area: Health
+      related_to: '[[state/health/exercise/@index]]'
+      ---
+      # Steady walking
+mtime:
+  state/health/exercise/Training.md: 9
+  state/health/exercise/Expired.md: 8
+steps:
+  - id: generated-home
+    hover: [400, 140]
+    wait: 1
+    text_order: [Waiting, Await curtains, Today, Adjust bedtime, Key knowledge, Measure evening light, Changed in 7 days, Recorded a baseline, Original sleep notes]
+  - id: generated-outline
+    region: [1087, 80, 278, 155]
+    text_order: [Waiting, Today, Key knowledge, Changed in 7 days]
+  - id: expand-health
+    click_word: Health
+    wait: 1
+    click_region: [0, 175, 255, 165]
+    region: [0, 175, 255, 400]
+    text: exercise
+  - id: live-home
+    click_word: exercise
+    wait: 2
+    click_region: [0, 175, 255, 400]
+    text_order: [Waiting, Pack walking shoes, Today, Training review, Key knowledge, Steady walking, Changed in 7 days, Weekend route, Original exercise notes]
+    text_absent: Expired workout

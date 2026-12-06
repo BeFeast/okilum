@@ -67,7 +67,7 @@ steps:
     keys: [Down, Return]
     wait: 2
     region: [806, 38, 560, 730]
-    text_order: [Manager, No manager thread, No open T3 manager thread found for Empty Area, Open]
+    text_order: [Manager, No manager thread, Empty Area, No manager binding, pinned, Open]
     text_absent: Loading manager
   - id: leave-empty
     keys: [p]

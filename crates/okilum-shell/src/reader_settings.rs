@@ -1833,7 +1833,7 @@ impl Settings {
                     let color_root = root.clone();
                     let weak = reader.downgrade();
                     let now_reader = weak.clone();
-                    let now_enabled = state.sidebar.now_enabled();
+                    let now_enabled = state.ui_state.now_page;
                     v_flex()
                         .debug_selector(|| "settings-current-vault".into())
                         .gap_4().p_3().border_1().border_color(p.accent).rounded(px(6.))
@@ -1916,11 +1916,11 @@ impl Settings {
                             reader_settings_vaults::Vaults::current_actions(vaults, &color_root, cx)
                         }))
                         .child(setting_row(
-                            "Now sidebar",
-                            "Show project activity alongside the file tree in this vault.",
+                            reader_sidebar::LeftMode::Now.label(false),
+                            "Show the Now feed in the main pane.",
                             div().debug_selector(|| "settings-now-sidebar".into()).child(
                                 Switch::new("settings-now-sidebar-switch")
-                                    .accessibility_label("Now sidebar")
+                                    .accessibility_label(reader_sidebar::LeftMode::Now.label(false))
                                     .checked(now_enabled)
                                     .on_click(move |_, window, cx| {
                                         let _ = now_reader.update(cx, |reader, cx| {
@@ -2005,10 +2005,9 @@ impl Settings {
                 content.child(card).children(self.vaults.clone()).into_any_element()
             }
             Section::Logs => {
-                let root = self
-                    .vault(cx)
-                    .map(|reader| reader.read(cx).vault_root.clone());
-                content
+                let feature = reader_features::Feature::Logs;
+                let remote = v_flex().gap_3().border_t_1().border_color(p.border_subtle).pt_4();
+                let content = content
                     .child(
                         div().text_sm().text_color(p.text_muted).child(
                             "For log files of software you build: where file:line links open.",
@@ -2024,9 +2023,23 @@ impl Settings {
                                 reader_ui_state::delete_log_regex(&name, cx);
                                 cx.notify();
                             })))
-                    }))
-                    .child(v_flex().gap_3().border_t_1().border_color(p.border_subtle).pt_4()
-                        .debug_selector(|| "settings-log-sources".into())
+                    }));
+                if !reader_features::enabled(feature, cx) {
+                    let error = reader_features::error(cx);
+                    return content.child(remote.items_start()
+                        .child(div().text_sm().text_color(p.text_muted)
+                            .child("Remote log sources are part of the Logs module"))
+                        .child(Button::new("settings-turn-on-logs")
+                            .label("Turn on Logs")
+                            .disabled(error.is_some())
+                            .on_click(move |_, _, cx| reader_features::set_enabled(feature, true, cx)))
+                        .children(error.map(|error| div().text_color(p.danger).child(error))))
+                        .into_any_element();
+                }
+
+                let root = self.vault(cx).map(|reader| reader.read(cx).vault_root.clone());
+                content
+                    .child(remote.debug_selector(|| "settings-log-sources".into())
                         .child(h_flex().gap_2()
                             .children(root.as_ref().and_then(|root| reader_ui_state::vault_color(root, cx)).map(|color| {
                                 div().size_2().flex_none().rounded_full().bg(color.color(cx))

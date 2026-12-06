@@ -49,7 +49,7 @@ steps:
     keys: [Return]
     wait: 2
     region: [806, 38, 560, 720]
-    text_order: [No manager thread, Choose existing thread]
+    text_order: [No manager thread, Spruce Workshop, No manager binding, Choose existing thread]
     text_absent: Possible Manager
     t3_sends: []
     t3_manager_creates: []
@@ -94,7 +94,9 @@ steps:
     text_order: [No manager thread, Create manager thread]
   - id: lose-create-reply
     t3_lost_acks: 1
-    click: [1045, 176]
+    click_word: Create
+    click_region: [806, 38, 560, 720]
+    hover: [1200, 400]
     wait: 10
     region: [806, 38, 560, 720]
     text: No manager thread
@@ -103,7 +105,8 @@ steps:
       - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
     state_files: {t3-manager-creates/*/intent.json: 1}
   - id: create-empty-and-bind
-    click: [1045, 176]
+    click_word: Create
+    click_region: [806, 38, 560, 720]
     wait: 10
     region: [806, 38, 560, 720]
     text_order: [Cedar Studio Manager, Write to manager]

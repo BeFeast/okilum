@@ -2819,6 +2819,7 @@ impl Reader {
             || self.pane.editing.is_some()
             || self.pane.file_preview.is_some()
             || self.pane.current_rel.is_empty()
+            || reader_typed_view::is_area_home(self)
         {
             return;
         }

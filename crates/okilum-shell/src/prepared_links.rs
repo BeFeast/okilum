@@ -378,6 +378,7 @@ impl Reader {
                 if this.pane.navigation.generation != navigation
                     && this.pane.editing.is_none()
                     && this.pane.navigation.view_bindings().is_none()
+                    && !reader_typed_view::is_area_home(this)
                 {
                     let tree_had_focus = this.tree_focus.contains_focused(window, cx);
                     if this.ui_state.source_mode {

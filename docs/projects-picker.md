@@ -11,6 +11,12 @@ directory belongs to the window's vault and uses the app's T3 connection.
   their latest T3 thread update or settle time, newest first. Settled threads
   contribute to the order. Project names break ties and order the rows under
   «No activity date». Live status badges remain visible on their rows.
+  Switching tabs returns to the top and selects the first project in the new order.
+
+**Groups** shows labelled sections in this order: Pinned, Сейчас and Активные
+(when present), Brain, Code, then linked environments by name. Ordinary
+sections sort projects by case-insensitive T3 name, with project ID breaking
+ties. The two priority sections sort by most recent activity.
 
 The row (two lines, 01.12 mockup) shows T3's icon and title, under it the
 repository display name and the vault folder, and at the right edge the live
@@ -35,7 +41,8 @@ is absent from T3 does not appear in the picker.
 Run `scripts/verify t3-projects-picker` for the isolated loopback T3 scenario.
 It exercises the real project and WebSocket transports with synthetic records.
 Run `scripts/verify t3-projects-picker-activity` to check the order with dated
-and undated projects.
+and undated projects. Run `scripts/verify t3-projects-picker-tab-scroll` to check
+the section headers and the top entries after switching tabs in either direction.
 
 ## Vault portfolio
 
@@ -133,10 +140,13 @@ listed on more than one machine, set `env` on the goal to disambiguate it.
 When the manifest and portfolio disagree, the Manager pane shows both pointers
 and requires the conflict to be resolved before opening the conversation.
 
-Choose an existing thread from the project, or create an idle Manager thread
-and save its binding. Creation waits for the first question in the composer.
-In a vault with a portfolio, choosing a Manager for a project without a
-portfolio row adds a row scoped to the project's environment and project ID.
+In a vault with a portfolio, choose an existing thread from the project or
+create an idle Manager thread and save its binding. The new thread waits for
+the first question in the composer. Binding a project without a portfolio
+row adds a row scoped to its T3 environment and project ID.
+Without a portfolio, Okilum checks the project manifest, then looks for a
+unique open pinned or manager-named thread. If nothing matches, the panel
+explains the portfolio requirement and offers **Open in T3**.
 
 For linked threads the conversation uses the native relay and the composer
 sends through T3 MCP. A lost response retains the original request ID, and

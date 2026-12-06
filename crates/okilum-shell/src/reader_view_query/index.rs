@@ -1,7 +1,7 @@
 use crate::sidebar_view_tree;
 use anyhow::Context as _;
 use okilum_core::{
-    records::{FieldSchema, Projection},
+    records::{area_home, FieldSchema, Projection},
     vault::warm::{incremental::Batch, Snapshot},
     Changes, Vault,
 };
@@ -13,6 +13,15 @@ pub(crate) type Index = Arc<Published>;
 pub(crate) struct Published {
     pub projection: Result<Arc<Projection>, String>,
     pub areas: sidebar_view_tree::Published,
+    home_fallback: Option<Arc<Projection>>,
+}
+
+impl Published {
+    pub(super) fn home_projection(&self) -> Result<&Projection, &str> {
+        self.projection
+            .as_deref()
+            .or_else(|error| self.home_fallback.as_deref().ok_or(error.as_str()))
+    }
 }
 
 /// The same accepted Markdown source bank used by the Reader and Now.
@@ -22,7 +31,15 @@ pub(crate) fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
         .map(|schema| Arc::new(Projection::from_snapshot(Arc::new(schema), snapshot)))
         .map_err(|error| format!("{error:#}"));
     let areas = sidebar_view_tree::build(projection.as_deref(), vault, snapshot);
-    Arc::new(Published { projection, areas })
+    let home_fallback = projection
+        .is_err()
+        .then(|| area_home::inferred_records(vault, snapshot))
+        .flatten();
+    Arc::new(Published {
+        projection,
+        areas,
+        home_fallback,
+    })
 }
 
 pub(crate) fn update(
@@ -37,9 +54,15 @@ pub(crate) fn update(
     else {
         return load(vault, snapshot);
     };
+    let sources_changed = !batch.changed.is_empty() || !batch.removed.is_empty();
+    if !sources_changed && !batch.topology_changed {
+        return index;
+    }
     let published = Arc::make_mut(&mut index);
-    if !batch.changed.is_empty() || !batch.removed.is_empty() {
+    if sources_changed {
         if let Ok(projection) = &mut published.projection {
+            Arc::make_mut(projection).apply_snapshot(snapshot, batch);
+        } else if let Some(projection) = &mut published.home_fallback {
             Arc::make_mut(projection).apply_snapshot(snapshot, batch);
         }
     }

@@ -107,7 +107,7 @@ steps:
     keys: [Return]
     wait: 2
     region: [806, 38, 560, 720]
-    text_order: [Manager thread missing, Check manager_thread]
+    text_order: [Manager thread missing, Bound thread missing, manager_thread]
   - id: leave-missing-thread
     keys: [p]
     mods: [ctrl, alt]
@@ -126,7 +126,7 @@ steps:
     keys: [Return]
     wait: 2
     region: [806, 38, 560, 720]
-    text_order: [No manager thread, Set manager_thread]
+    text_order: [No manager thread, No T3 project is available, manager_thread]
   - id: leave-unbound-goal
     keys: [p]
     mods: [ctrl, alt]

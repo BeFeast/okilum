@@ -2,13 +2,13 @@
 use super::*;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use okilum_core::{
-    records::Projection,
-    vault::{warm::Snapshot, EntryKind},
+    records::{areas, Projection},
+    vault::warm::Snapshot,
     vault_descriptor::Layout,
     view,
 };
 use reader_sidebar::LeftMode;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(super) type Published = Option<Result<Arc<Tree>, String>>;
 
@@ -16,6 +16,7 @@ pub(super) struct Tree {
     rows: Vec<Row>,
     template: Option<String>,
     notice: Option<String>,
+    inbox_count: usize,
 }
 
 struct Row {
@@ -30,6 +31,8 @@ enum Target {
         count: Option<usize>,
         end: usize,
         bindings: Option<reader_view_query::Bindings>,
+        home: Option<String>,
+        initially_expanded: bool,
     },
     Note(String),
     /// A file that is not a note: it opens in the file preview.
@@ -54,7 +57,7 @@ pub(super) fn build(
         .filter_map(|path| view::parse(path, &snapshot.source(path)?).ok())
         .filter(view::ViewDoc::is_sidebar_tree);
     let Some(definition) = definitions.next() else {
-        return Some(build_builtin_tree(layout?, vault).map(Arc::new));
+        return Some(build_builtin_tree(layout?, vault, projection.ok(), snapshot).map(Arc::new));
     };
     if let Some(other) = definitions.next() {
         return Some(Err(format!(
@@ -76,168 +79,77 @@ fn domain_template(vault: &Vault) -> Result<view::ViewDoc, String> {
     view::parse(view::builtin::DOMAIN_PATH, &source).map_err(|findings| findings[0].message.clone())
 }
 
-/// The built-in Areas groups the vault by its declared domains. Layout only
-/// groups: it never hides a file. Each domain expands into its folder on
-/// disk, and «All files» lists the whole vault as the Tree does.
-fn build_builtin_tree(layout: &Layout, vault: &Vault) -> Result<Tree, String> {
-    let template = domain_template(vault)?;
-    let listing = Listing::new(&vault.entries);
+fn build_builtin_tree(
+    layout: &Layout,
+    vault: &Vault,
+    projection: Option<&Projection>,
+    snapshot: &Snapshot,
+) -> Result<Tree, String> {
     let mut rows = Vec::new();
-    for (declared, domain) in layout
-        .domains
-        .iter()
-        .zip(view::builtin::sidebar_domains(layout, &template))
-    {
-        let index = rows.len();
-        rows.push(Row {
-            label: domain.label.clone(),
-            depth: 0,
-            target: Target::Branch {
-                key: domain.key.clone(),
-                count: Some(listing.count(&declared.path)),
-                end: 0,
-                bindings: Some(reader_view_query::Bindings {
-                    key: domain.key.clone(),
-                    label: domain.label,
-                    args: domain.args,
-                }),
-            },
-        });
-        listing.append(&mut rows, &declared.path, 1, &domain.key);
-        close_branch(&mut rows, index);
-    }
-    let index = rows.len();
-    rows.push(Row {
-        label: ALL_FILES.into(),
-        depth: 0,
-        target: Target::Branch {
-            key: ALL_FILES_KEY.into(),
-            count: Some(listing.count("")),
-            end: 0,
-            bindings: None,
-        },
-    });
-    listing.append(&mut rows, "", 1, ALL_FILES_KEY);
-    close_branch(&mut rows, index);
+    append_builtin(
+        &mut rows,
+        areas::build(layout, vault, projection, |path| snapshot.source(path))?,
+        0,
+    );
     Ok(Tree {
         rows,
-        template: Some(template.path().to_owned()),
+        template: None,
         notice: None,
+        inbox_count: vault.inbox_file_count(),
     })
 }
 
-const ALL_FILES: &str = "All files";
-const ALL_FILES_KEY: &str = "builtin-sidebar/@all-files";
+fn append_builtin(rows: &mut Vec<Row>, nodes: Vec<areas::Node>, depth: usize) {
+    for node in nodes {
+        match node {
+            areas::Node::Branch {
+                key,
+                label,
+                count,
+                home,
+                initially_expanded,
+                children,
+            } => {
+                let index = rows.len();
+                rows.push(Row {
+                    label,
+                    depth,
+                    target: Target::Branch {
+                        key,
+                        count,
+                        end: 0,
+                        bindings: None,
+                        home,
+                        initially_expanded,
+                    },
+                });
+                append_builtin(rows, children, depth + 1);
+                close_branch(rows, index);
+            }
+            areas::Node::File {
+                path,
+                label,
+                markdown,
+            } => {
+                let target = if markdown {
+                    Target::Note(path)
+                } else {
+                    Target::File(path)
+                };
+                rows.push(Row {
+                    label,
+                    depth,
+                    target,
+                });
+            }
+        }
+    }
+}
 
 fn close_branch(rows: &mut [Row], index: usize) {
     let len = rows.len();
     if let Target::Branch { end, .. } = &mut rows[index].target {
         *end = len;
-    }
-}
-
-/// The vault's folders and files as the Tree lists them: `@`/`.` items stay
-/// out unless they are a folder's index note, folders come first, then names
-/// without letter case. Every other inventory entry is listed.
-struct Listing {
-    children: BTreeMap<String, Vec<(String, EntryKind)>>,
-    counts: BTreeMap<String, usize>,
-}
-
-impl Listing {
-    fn new(entries: &[okilum_core::vault::VaultEntry]) -> Self {
-        let shown = |path: &str| {
-            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-            !okilum_core::vault_conventions::hidden(parent)
-                && (!okilum_core::vault_conventions::hidden(name)
-                    || okilum_core::vault_conventions::index_name(name))
-        };
-        let mut kinds = BTreeMap::new();
-        let mut counts = BTreeMap::<String, usize>::new();
-        for entry in entries.iter().filter(|entry| shown(&entry.path)) {
-            kinds.insert(entry.path.clone(), entry.kind);
-            // Folders the inventory implies are listed even without an entry.
-            let mut folder = entry.path.as_str();
-            while let Some((parent, _)) = folder.rsplit_once('/') {
-                kinds
-                    .entry(parent.to_owned())
-                    .or_insert(EntryKind::Directory);
-                folder = parent;
-            }
-            if entry.kind != EntryKind::Directory {
-                *counts.entry(String::new()).or_default() += 1;
-                let mut folder = entry.path.as_str();
-                while let Some((parent, _)) = folder.rsplit_once('/') {
-                    *counts.entry(parent.to_owned()).or_default() += 1;
-                    folder = parent;
-                }
-            }
-        }
-        let mut children = BTreeMap::<String, Vec<(String, EntryKind)>>::new();
-        for (path, kind) in kinds {
-            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-            children
-                .entry(parent.to_owned())
-                .or_default()
-                .push((path, kind));
-        }
-        for list in children.values_mut() {
-            list.sort_by_cached_key(|(path, kind)| {
-                let label = label_of(path, *kind);
-                (
-                    !okilum_core::vault_conventions::index_name(path),
-                    *kind != EntryKind::Directory,
-                    label.to_lowercase(),
-                    label,
-                    path.clone(),
-                )
-            });
-        }
-        Self { children, counts }
-    }
-
-    fn count(&self, folder: &str) -> usize {
-        self.counts.get(folder).copied().unwrap_or(0)
-    }
-
-    fn append(&self, rows: &mut Vec<Row>, folder: &str, depth: usize, group: &str) {
-        for (path, kind) in self.children.get(folder).into_iter().flatten() {
-            let label = label_of(path, *kind);
-            match kind {
-                EntryKind::Directory => {
-                    let index = rows.len();
-                    rows.push(Row {
-                        label,
-                        depth,
-                        target: Target::Branch {
-                            key: format!("{group}::{path}"),
-                            count: Some(self.count(path)),
-                            end: 0,
-                            bindings: None,
-                        },
-                    });
-                    self.append(rows, path, depth + 1, group);
-                    close_branch(rows, index);
-                }
-                EntryKind::Markdown => rows.push(Row {
-                    label,
-                    depth,
-                    target: Target::Note(path.clone()),
-                }),
-                EntryKind::Attachment => rows.push(Row {
-                    label,
-                    depth,
-                    target: Target::File(path.clone()),
-                }),
-            }
-        }
-    }
-}
-
-fn label_of(path: &str, kind: EntryKind) -> String {
-    match kind {
-        EntryKind::Markdown => Vault::title_of(path),
-        _ => path.rsplit('/').next().unwrap_or(path).to_owned(),
     }
 }
 
@@ -279,6 +191,7 @@ fn build_tree(
         });
     let mut tree = Tree {
         rows: Vec::new(),
+        inbox_count: vault.inbox_file_count(),
         template: template.as_ref().ok().map(|doc| doc.path().to_owned()),
         notice: template.as_ref().err().cloned().or_else(|| {
             section
@@ -330,6 +243,8 @@ fn append_rows(
                 count: Some(node.count),
                 end: 0,
                 bindings,
+                home: None,
+                initially_expanded: false,
             },
         });
         append_rows(rows, &node.children, section, source, template, branch);
@@ -345,10 +260,7 @@ fn append_rows(
                 target: Target::Note(row.path.clone()),
             });
         }
-        let len = rows.len();
-        if let Target::Branch { end, .. } = &mut rows[index].target {
-            *end = len;
-        }
+        close_branch(rows, index);
         branch.pop();
     }
 }
@@ -390,14 +302,43 @@ impl Reader {
         }
     }
 
+    pub(super) fn has_sidebar_layout(&self) -> bool {
+        !self.single_file
+            && (self.vault.folders().layout().is_some() || self.areas_tree().is_some())
+    }
+
     pub(super) fn left_sidebar_mode(&self) -> LeftMode {
         match self.sidebar.left_mode {
-            LeftMode::Areas if self.areas_tree().is_none() => LeftMode::Tree,
-            mode => mode,
+            LeftMode::Areas if self.has_sidebar_layout() => LeftMode::Areas,
+            _ => LeftMode::Tree,
         }
     }
 
-    pub(super) fn render_areas_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_areas_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
+                "areas-now",
+                LeftMode::Now.label(true),
+                self.now_urgent_count(),
+                cx.listener(|this, _, window, cx| this.set_left_mode(LeftMode::Now, window, cx)),
+            ))
+            .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
+                "areas-inbox",
+                reader_sidebar::Section::Inbox.label(),
+                self.areas_tree()
+                    .and_then(|tree| tree.as_ref().ok())
+                    .map_or(0, |tree| tree.inbox_count),
+                cx.listener(|this, _, window, cx| {
+                    let root = this.vault.folders().inbox_root().to_owned();
+                    this.reveal_in_tree(&root, window, cx);
+                }),
+            ))
+            .child(div().flex_1().min_h_0().child(self.render_areas_tree(cx)))
+            .into_any_element()
+    }
+
+    fn render_areas_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tree) = self.areas_tree() else {
             return div().into_any_element();
         };
@@ -412,8 +353,15 @@ impl Reader {
         let mut visible = Vec::new();
         let mut index = 0;
         while let Some(row) = tree.rows.get(index) {
-            if let Target::Branch { key, end, .. } = &row.target {
-                let expanded = self.sidebar.areas_expanded.contains(key);
+            if let Target::Branch {
+                key,
+                end,
+                initially_expanded,
+                ..
+            } = &row.target
+            {
+                // Default-open rows store a collapsed override under their stable key.
+                let expanded = *initially_expanded ^ self.sidebar.areas_expanded.contains(key);
                 visible.push((index, expanded));
                 index = if expanded { index + 1 } else { *end };
             } else {
@@ -501,6 +449,8 @@ fn area_row(
             key,
             count,
             bindings,
+            home,
+            end,
             ..
         } => {
             let toggle = reader.clone();
@@ -508,9 +458,11 @@ fn area_row(
             let toggle_key = key.clone();
             let key = key.clone();
             let view = template.map(str::to_owned).zip(bindings.clone());
+            let home = home.clone();
+            let has_children = *end > index + 1;
             element
                 .when(row.depth == 0, |row| row.font_weight(FontWeight::SEMIBOLD))
-                .when(count.is_some(), |row| {
+                .when(has_children, |row| {
                     row.child(
                         div()
                             .id("areas-disclosure")
@@ -558,7 +510,12 @@ fn area_row(
                                 window,
                                 cx,
                             );
-                        } else {
+                        } else if let Some(home) = &home {
+                            if has_children && !expanded {
+                                toggle_branch(reader, &key, cx);
+                            }
+                            reader.open_note(home, None, window, cx);
+                        } else if has_children {
                             toggle_branch(reader, &key, cx);
                         }
                     })
@@ -633,29 +590,6 @@ fn toggle_branch(reader: &mut Reader, key: &str, cx: &mut Context<Reader>) {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-    use okilum_core::vault::VaultEntry;
-
-    fn entry(path: &str, kind: EntryKind) -> VaultEntry {
-        VaultEntry {
-            path: path.into(),
-            kind,
-        }
-    }
-
-    fn listed(listing: &Listing, folder: &str) -> Vec<(String, usize)> {
-        let mut rows = Vec::new();
-        listing.append(&mut rows, folder, 1, "group");
-        rows.into_iter()
-            .map(|row| {
-                let path = match row.target {
-                    Target::Branch { key, .. } => key.trim_start_matches("group::").to_owned(),
-                    Target::Note(path) | Target::File(path) => path,
-                };
-                (path, row.depth)
-            })
-            .collect()
-    }
-
     #[test]
     fn expansion_keys_of_missing_nodes_are_dropped() {
         let branch = |key: &str| Row {
@@ -666,10 +600,13 @@ mod tests {
                 count: None,
                 end: 0,
                 bindings: None,
+                home: None,
+                initially_expanded: false,
             },
         };
         let mut tree = Tree {
             rows: vec![branch("health"), branch("health::sleep")],
+            inbox_count: 0,
             template: None,
             notice: None,
         };
@@ -687,59 +624,5 @@ mod tests {
         tree.notice = Some("Areas results were truncated".into());
         assert!(!retain_known_keys(&mut expanded, &tree));
         assert_eq!(expanded.len(), 2);
-    }
-
-    /// Every file the Tree shows by default is reachable under All files,
-    /// including folders the inventory only implies; a domain lists its own
-    /// folder. `@`/`.` items stay out, as in the Tree, except index notes.
-    #[test]
-    fn layout_groups_but_every_file_stays_listed() {
-        let entries = [
-            entry("inbox", EntryKind::Directory),
-            entry("inbox/Capture.md", EntryKind::Markdown),
-            entry("state", EntryKind::Directory),
-            entry("state/dev", EntryKind::Directory),
-            entry("state/dev/@index.md", EntryKind::Markdown),
-            entry("state/dev/AGENTS.md", EntryKind::Markdown),
-            entry("state/dev/okilum/plan.md", EntryKind::Markdown),
-            entry("sources/files/diagram.png", EntryKind::Attachment),
-            entry("@views/questions.md", EntryKind::Markdown),
-            entry("Root note.md", EntryKind::Markdown),
-        ];
-        let listing = Listing::new(&entries);
-        let all: Vec<_> = listed(&listing, "");
-        let paths: Vec<_> = all.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "inbox",
-                "inbox/Capture.md",
-                "sources",
-                "sources/files",
-                "sources/files/diagram.png",
-                "state",
-                "state/dev",
-                "state/dev/@index.md",
-                "state/dev/okilum",
-                "state/dev/okilum/plan.md",
-                "state/dev/AGENTS.md",
-                "Root note.md",
-            ]
-        );
-        assert_eq!(listing.count(""), 6, "all shown files");
-        assert_eq!(listing.count("state/dev"), 3);
-        assert_eq!(
-            listed(&listing, "state/dev"),
-            [
-                ("state/dev/@index.md".into(), 1),
-                ("state/dev/okilum".into(), 1),
-                ("state/dev/okilum/plan.md".into(), 2),
-                ("state/dev/AGENTS.md".into(), 1),
-            ]
-        );
-        assert!(
-            listed(&listing, "state/sap").is_empty(),
-            "missing domain folder"
-        );
     }
 }

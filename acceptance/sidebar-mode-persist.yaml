@@ -1,8 +1,13 @@
-# Explicitly select Now and confirm it survives a restart. Opening sidebar
-# Search and revealing a note each show Tree for navigation. Opening another
-# note from Search saves sidebar state, and both restarts must restore Now.
+# Select Areas, then check that Search, Reveal, and Files preserve the tab
+# across restart. Use the domain row as the positive control for selection.
 open: Fieldwork/Alpha.md
 generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}}'
+  - path: state/health/Anchor.md
+    kind: text
+    text: "# Orchard wellness"
   - path: Fieldwork/Alpha.md
     kind: text
     text: |
@@ -11,6 +16,11 @@ generate:
     kind: text
     text: |
       # Second field report
+features:
+  agents: true
+t3_projects:
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
 appearance: light
 rig:
   persistent_pointer: true
@@ -20,44 +30,75 @@ region: [282, 100, 900, 550]
 ready_text: First field report
 wait_for_vault: 20
 steps:
-  - id: enable-now
-    click: [245, 70]
+  - id: tabs
+    hover: [400, 39]
     wait: 1
-    region: [0, 45, 279, 690]
-    text: Rescan
-  - id: explicit-now-restored
-    restart: true
-    region: [0, 45, 279, 690]
-    text: Rescan
-  - id: close-notes
-    click: [26, 22]
-    region: [0, 45, 279, 690]
-    text_absent: Rescan
-  - id: reopen-notes-at-search
-    click: [26, 22]
-    region: [0, 45, 279, 690]
+    region: [99, 98, 40, 27]
+    text: Files
+  - id: select-files
+    click: [112, 110]
+    region: [0, 130, 275, 560]
     text: Fieldwork
-    text_absent: Rescan
-  - id: open-focused-search
-    keys: [Return]
-  - id: search-for-second-note
+  - id: files-restored
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Fieldwork
+    text_absent: Health
+  - id: select-areas
+    click: [52, 110]
+    region: [0, 130, 275, 560]
+    text: Health
+  - id: areas-restored
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Health
+  - id: search
+    keys: [k]
+    mods: [ctrl]
+  - id: find-bravo
     type: Bravo
-    region: [282, 45, 900, 550]
+    wait: 0.8
+    region: [370, 201, 420, 49]
     text: Second field report
   - id: open-search-result
-    keys: [Return]
+    click: [429, 219]
+    wait: 0.8
     text: Second field report
-  - id: now-restored-after-search
-    restart: true
-    region: [0, 45, 279, 690]
-    text: Rescan
+  - id: areas-still-visible-after-search
+    region: [0, 130, 275, 560]
+    text: Health
+  - id: areas-restored-after-search
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Health
   - id: reveal-current-note
     keys: [l]
     mods: [ctrl, shift]
-    region: [0, 45, 279, 690]
+    region: [0, 130, 275, 560]
     text: Fieldwork
-    text_absent: Rescan
-  - id: now-restored-after-reveal
-    restart: true
-    region: [0, 45, 279, 690]
-    text: Rescan
+  - id: revealed-note
+    region: [61, 222, 80, 20]
+    text: Bravo
+  - id: areas-restored-after-reveal
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Health
+  - id: pick-project
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cedar Studio
+  - id: enter-project
+    keys: [Return]
+    wait: 2
+    text: Cedar Studio
+  - id: open-files
+    keys: [bar]
+    mods: [ctrl]
+    wait: 0.8
+    region: [0, 130, 275, 560]
+    text: Fieldwork
+  - id: areas-restored-after-files
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Health
