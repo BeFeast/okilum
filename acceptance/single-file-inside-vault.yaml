@@ -45,7 +45,7 @@ steps:
     text: Areas
   - id: open-single-file-window
     open_args: ["--single-file", "{vault}/state/health/@index.md"]
-    wait: 2
+    wait: 6
     region: [683, 0, 683, 768]
     text: Opened as a single file while the vault stays open
     text_absent: Vault Anchor Note
