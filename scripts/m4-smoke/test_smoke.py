@@ -160,6 +160,39 @@ class TestRestoreEvaluation(unittest.TestCase):
         self.assertFalse(verdict["mode_ok"])
         self.assertTrue(any("manager unavailable" in f for f in verdict["failures"]))
 
+    def test_restored_header_3655_detects_filename_fallback(self) -> None:
+        before = lib.extract_note_header([{"text": "← → ⊕ Hummingbird fixture body"}])
+        after_bug = lib.extract_note_header([{"text": "← → ⊕ Hummingbird"}])
+        after_ok = lib.extract_note_header([{"text": "← → ⊕ Hummingbird fixture body"}])
+        v_bug = lib.evaluate_restored_header(before, after_bug)
+        self.assertFalse(v_bug["ok"])
+        self.assertIn("#3655", v_bug["reason"])
+        v_ok = lib.evaluate_restored_header(before, after_ok)
+        self.assertTrue(v_ok["ok"])
+
+    def test_restored_tree_selection_3656_detects_lost_highlight(self) -> None:
+        tree_ocr = [{"text": "Hummingbird"}]
+        v_bug = lib.evaluate_restored_tree_selection(
+            before_selection_px=590,
+            after_selection_px=0,
+            tree_ocr_lines=tree_ocr,
+            expected_note="Hummingbird.md",
+            note_title="Hummingbird fixture body",
+        )
+        self.assertFalse(v_bug["ok"])
+        self.assertTrue(v_bug["note_in_tree"])
+        self.assertFalse(v_bug["selected_after"])
+        self.assertIn("#3656", v_bug["reason"])
+
+        v_ok = lib.evaluate_restored_tree_selection(
+            before_selection_px=590,
+            after_selection_px=540,
+            tree_ocr_lines=tree_ocr,
+            expected_note="Hummingbird.md",
+            note_title="Hummingbird fixture body",
+        )
+        self.assertTrue(v_ok["ok"])
+
 
 class TestSummaryAndDailyLog(unittest.TestCase):
     def test_summarize_red_and_update_daily_log(self) -> None:

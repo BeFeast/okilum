@@ -305,6 +305,110 @@ def is_project_mode_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Tuple[bool, List
     return bool(markers), markers
 
 
+def normalize_header_text(raw: str) -> str:
+    """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
+
+    Strips leading navigation icon OCR artifacts (arrows, circles, bullets) and
+    normalizes breadcrumb chevrons and whitespace while preserving the actual
+    note title vs filename distinction (e.g. 'Hummingbird fixture body' vs 'Hummingbird',
+    or 'Okilum (бывшая Tessera)' vs '@index').
+    """
+    text = raw.strip()
+    # Strip leading navigation button glyphs OCR sometimes reads (← → ⊕ ○ o - >)
+    text = re.sub(r"^[\s←→↔⊕⊗⊙•·\-<>|+oO0]+(?=\S)", "", text)
+    text = re.sub(r"\s*[›>»]\s*", " > ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
+    """Extract the note header/breadcrumb line from OCR of the note header bar."""
+    candidates = [normalize_header_text(_extract_line_text(item)) for item in header_ocr_lines]
+    candidates = [c for c in candidates if c]
+    if not candidates:
+        return ""
+    # Prefer the longest non-empty line in the header strip (the breadcrumb + title).
+    return max(candidates, key=len)
+
+
+def evaluate_restored_header(before_header: str, after_header: str) -> Dict[str, Any]:
+    """Check #3655: note header after restart must equal the header before quit."""
+    before_norm = normalize_header_text(before_header)
+    after_norm = normalize_header_text(after_header)
+    if not before_norm:
+        return {
+            "ok": False,
+            "before_header": before_norm,
+            "after_header": after_norm,
+            "reason": "Pre-quit note header could not be read from OCR",
+        }
+    if not after_norm:
+        return {
+            "ok": False,
+            "before_header": before_norm,
+            "after_header": after_norm,
+            "reason": f"Post-restart note header missing (before={before_norm!r})",
+        }
+    if before_norm != after_norm:
+        return {
+            "ok": False,
+            "before_header": before_norm,
+            "after_header": after_norm,
+            "reason": f"Header changed after restart (#3655): before={before_norm!r} != after={after_norm!r}",
+        }
+    return {
+        "ok": True,
+        "before_header": before_norm,
+        "after_header": after_norm,
+        "reason": f"Note header preserved across restart ({after_norm!r})",
+    }
+
+
+def evaluate_restored_tree_selection(
+    *,
+    before_selection_px: int,
+    after_selection_px: int,
+    tree_ocr_lines: Sequence[Any],
+    expected_note: str,
+    note_title: Optional[str] = None,
+    min_selection_px: int = 80,
+) -> Dict[str, Any]:
+    """Check #3656: restored note must remain revealed and selected in the file tree."""
+    stem = Path(expected_note).stem.lower()
+    name = Path(expected_note).name.lower()
+    title_low = (note_title or "").strip().lower()
+    tree_texts = [_extract_line_text(item) for item in tree_ocr_lines if _extract_line_text(item)]
+    tree_joined = "\n".join(tree_texts).lower()
+
+    note_in_tree = any(
+        needle and needle in tree_joined
+        for needle in (stem, name, title_low)
+    )
+    selected_after = after_selection_px >= min_selection_px
+
+    failures: List[str] = []
+    if not note_in_tree:
+        failures.append(f"restored note ({Path(expected_note).name}) not visible in Tree sidebar")
+    if not selected_after:
+        failures.append(
+            f"no tree selection highlight after restart (#3656: after={after_selection_px}px < {min_selection_px}px, before={before_selection_px}px)"
+        )
+
+    return {
+        "ok": note_in_tree and selected_after,
+        "note_in_tree": note_in_tree,
+        "selected_after": selected_after,
+        "before_selection_px": before_selection_px,
+        "after_selection_px": after_selection_px,
+        "min_selection_px": min_selection_px,
+        "reason": (
+            f"Restored note selected in Tree ({after_selection_px}px highlight)"
+            if not failures
+            else "; ".join(failures)
+        ),
+    }
+
+
 def evaluate_restore_state(
     *,
     expected_vault: str,

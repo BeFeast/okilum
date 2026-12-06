@@ -111,8 +111,10 @@ def build_t3_prompt(
     )
     return (
         f"Okilum daily macOS smoke ({date_str}). Rules: no sudo, no network changes, "
-        f"no builds or updates, never touch corporate data, no SSH. Never leave Okilum windows "
-        f"in front afterwards (the driver restores the previous state automatically).\n"
+        f"no builds or updates, never touch corporate data, no SSH. Runs on a separate "
+        f"isolated Okilum profile (`OKILUM_STATE_DIR`) pointing read-only at the real vault — "
+        f"never touches the live Okilum profile or live Okilum process, and quits its isolated "
+        f"window on exit.\n"
         f"{idle_rule}\n"
         f"Run this exact command in your local shell and wait for completion:\n\n"
         f"```bash\n{mac_command}\n```\n\n"
