@@ -307,6 +307,22 @@ impl FieldSchema {
         })
     }
 
+    /// A layout can exist without a field contract. Area homes still use the
+    /// canonical source records, with inferred fields and dates in UTC.
+    pub(crate) fn for_area_home(descriptor: &crate::vault_descriptor::Layout) -> Result<Self> {
+        Self::from_documents_with_layout(Some(descriptor), |name| match name {
+            "fields.yaml" => Ok(
+                "version: '1'\ntimezone: UTC\nscope: {include: '**/*.md', exclude: []}\n\
+                     path_projection: {templates_from: 'layout.yaml#layers'}\n\
+                     fields: {layer: {type: string}, context: {type: string}}\n\
+                     builtins: {}\ntask_fields: {}\nsection_fields: {}\n"
+                    .into(),
+            ),
+            "frontmatter-schema.yaml" => Ok("ignore_globs: []".into()),
+            _ => bail!("Unexpected inferred record schema document {name:?}"),
+        })
+    }
+
     pub fn includes(&self, path: &str) -> bool {
         self.include.is_match(path) && !self.excludes(path)
     }

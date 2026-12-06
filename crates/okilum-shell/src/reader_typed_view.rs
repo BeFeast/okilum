@@ -156,6 +156,14 @@ impl Cached {
     }
 }
 
+pub(super) fn is_area_home(reader: &Reader) -> bool {
+    !reader.single_file
+        && reader.vault.folders().layout().is_some_and(|layout| {
+            okilum_core::records::area_home::Scope::for_path(layout, reader.selected_file())
+                .is_some()
+        })
+}
+
 pub(super) fn render(
     reader: &Reader,
     window: &mut Window,
@@ -169,6 +177,9 @@ pub(super) fn render(
         Some(source) => source,
         None => reader.pane.note_canonical_source.clone()?,
     };
+    if reader.view_query_index.is_some() && is_area_home(reader) {
+        return reader_view_query::render(reader, source, true, window, cx);
+    }
     let preferences = reader_ui_state::typed_views(cx);
     let today = reader_tasks::today();
     let cache = window.use_keyed_state(
@@ -190,7 +201,7 @@ pub(super) fn render(
     }
     let dashboard = match view {
         View::Markdown => return None,
-        View::Query => return reader_view_query::render(reader, source, window, cx),
+        View::Query => return reader_view_query::render(reader, source, false, window, cx),
         View::Fallback(reason) => {
             if changed {
                 reader_toast::transient(reason, window, cx);
