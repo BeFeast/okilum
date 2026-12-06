@@ -1,13 +1,13 @@
 //! Vault Markdown discovery and field extraction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{mpsc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use walkdir::{DirEntry, WalkDir};
 
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const EXCERPT_CHARS: usize = 320;
@@ -32,47 +32,82 @@ pub struct ParsedNote {
     pub area: String,
     pub excerpt: String,
     pub kind: String,
+    pub citations: Vec<String>,
+    pub superseded: bool,
 }
 
 /// Discover all eligible Markdown files in a vault with their (mtime, size) stamps.
 pub fn scan_vault(vault_root: &Path) -> io::Result<BTreeMap<String, FileStamp>> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let opaque_roots = load_opaque_roots(vault_root);
-    let mut files = BTreeMap::new();
+    let (send, receive) = mpsc::channel();
 
-    let walker = WalkDir::new(vault_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| should_visit(vault_root, entry, &opaque_roots));
+    // Check every note on every sync: modifying a file need not change its directory's mtime.
+    // Use a private, bounded pool so the embedded caller's work does not compete for Rayon workers.
+    let pool = POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok());
+    if let Some(pool) = pool {
+        pool.scope(|scope| {
+            scan_directory(Some(scope), vault_root, vault_root, &opaque_roots, &send);
+        });
+    } else {
+        scan_directory(None, vault_root, vault_root, &opaque_roots, &send);
+    }
+    drop(send);
+    Ok(receive.into_iter().flatten().collect())
+}
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+fn scan_directory<'scope>(
+    scope: Option<&rayon::Scope<'scope>>,
+    vault_root: &'scope Path,
+    directory: &Path,
+    opaque_roots: &'scope [String],
+    send: &'scope mpsc::Sender<Vec<(String, FileStamp)>>,
+) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
         };
-        if !entry.file_type().is_file() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if file_type.is_dir() {
+            if is_excluded_directory(&name) {
+                continue;
+            }
+        } else if !file_type.is_file() || !name.ends_with(".md") {
             continue;
         }
-        let Ok(rel) = entry.path().strip_prefix(vault_root) else {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(vault_root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !rel_str.ends_with(".md") || is_excluded_file(&rel_str) {
+        if is_opaque(&rel_str, &opaque_roots) {
             continue;
         }
-        if opaque_roots
-            .iter()
-            .any(|prefix| rel_str == *prefix || rel_str.starts_with(&format!("{prefix}/")))
-        {
-            continue;
+        if file_type.is_dir() {
+            if rel_str.ends_with("/.claude/worktrees") || rel_str == ".claude/worktrees" {
+                continue;
+            }
+            if let Some(scope) = scope {
+                scope.spawn(move |scope| {
+                    scan_directory(Some(scope), vault_root, &path, opaque_roots, send);
+                });
+            } else {
+                scan_directory(None, vault_root, &path, opaque_roots, send);
+            }
+        } else if !is_excluded_file(&rel_str) {
+            if let Ok(meta) = entry.metadata() {
+                files.push((rel_str, file_stamp(&meta)));
+            }
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let stamp = file_stamp(&meta);
-        files.insert(rel_str, stamp);
     }
-
-    Ok(files)
+    if !files.is_empty() {
+        send.send(files).expect("vault scan receiver is active");
+    }
 }
 
 fn load_opaque_roots(vault_root: &Path) -> Vec<String> {
@@ -88,39 +123,25 @@ fn load_opaque_roots(vault_root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn should_visit(vault_root: &Path, entry: &DirEntry, opaque_roots: &[String]) -> bool {
-    if entry.depth() == 0 {
-        return true;
-    }
-    let name = entry.file_name().to_string_lossy();
-    if entry.file_type().is_dir() {
-        if matches!(
-            name.as_ref(),
-            ".git"
-                | ".obsidian"
-                | ".trash"
-                | ".stfolder"
-                | ".stversions"
-                | ".okilum"
-                | "node_modules"
-                | "worktrees"
-        ) {
-            return false;
-        }
-        if let Ok(rel) = entry.path().strip_prefix(vault_root) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.ends_with("/.claude/worktrees") || rel_str == ".claude/worktrees" {
-                return false;
-            }
-            if opaque_roots
-                .iter()
-                .any(|prefix| rel_str == *prefix || rel_str.starts_with(&format!("{prefix}/")))
-            {
-                return false;
-            }
-        }
-    }
-    true
+fn is_opaque(path: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| {
+        path.strip_prefix(root.as_str())
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    })
+}
+
+fn is_excluded_directory(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".obsidian"
+            | ".trash"
+            | ".stfolder"
+            | ".stversions"
+            | ".okilum"
+            | "node_modules"
+            | "worktrees"
+    )
 }
 
 fn is_excluded_file(rel: &str) -> bool {
@@ -185,6 +206,26 @@ pub fn parse_markdown(rel_path: &str, raw: &str) -> ParsedNote {
 
     let body = truncate_utf8(body_raw, MAX_BODY_BYTES).to_owned();
     let excerpt = make_excerpt(body_raw);
+    let superseded = fm.as_ref().is_some_and(|value| {
+        value.get("status").and_then(serde_yaml::Value::as_str) == Some("superseded")
+            || value
+                .get("superseded_by")
+                .and_then(serde_yaml::Value::as_str)
+                .is_some_and(|link| !link.trim().is_empty())
+    }) || body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("# "))
+        .and_then(|line| {
+            line.split(|ch: char| !ch.is_alphanumeric())
+                .find(|word| !word.is_empty())
+        })
+        .is_some_and(|word| word.eq_ignore_ascii_case("superseded"));
+    let citations = if kind == "practice" {
+        practice_citations(&body)
+    } else {
+        Vec::new()
+    };
 
     ParsedNote {
         path: rel_path.to_owned(),
@@ -196,7 +237,38 @@ pub fn parse_markdown(rel_path: &str, raw: &str) -> ParsedNote {
         area,
         excerpt,
         kind,
+        citations,
+        superseded,
     }
+}
+
+// The knowledge compiler writes each thesis with a trailing vault-relative source.
+fn practice_citations(body: &str) -> Vec<String> {
+    let Some((_, content)) = body.split_once("<!-- knowledge-compiler:practice -->") else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .skip_while(|line| *line != "## Тезисы")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with("- "))
+        .filter_map(|line| {
+            let (_, target) = line.trim_end().strip_suffix("]]")?.rsplit_once(" — [[")?;
+            let target = target.split(['|', '#']).next()?.trim();
+            let (root, _) = target.split_once('/')?;
+            if !KNOWN_LAYERS.contains(&root) {
+                return None;
+            }
+            Some(if target.ends_with(".md") {
+                target.to_owned()
+            } else {
+                format!("{target}.md")
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {

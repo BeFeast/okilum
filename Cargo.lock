@@ -918,13 +918,13 @@ dependencies = [
 name = "brain-search"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "rust-stemmers",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
  "tantivy",
- "walkdir",
 ]
 
 [[package]]
