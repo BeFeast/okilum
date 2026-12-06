@@ -358,12 +358,7 @@ pub fn layout_folder(root: &Path, folders: &crate::vault_conventions::Folders) -
     {
         return Some(explicit);
     }
-    if let Some(from_yaml) = read_layout_yaml_daily_folder(root, folders.layout()) {
-        return Some(from_yaml);
-    }
-    folders
-        .layout()
-        .and_then(|layout| existing_layout_daily_folder(root, layout))
+    read_layout_yaml_daily_folder(root, folders.layout())
 }
 
 /// Sensible default folder for daily notes: the layout's daily-notes folder
@@ -371,6 +366,14 @@ pub fn layout_folder(root: &Path, folders: &crate::vault_conventions::Folders) -
 /// or [`DEFAULT_FOLDER`] (`Daily`) for plain vaults. Never empty.
 pub fn default_folder(root: &Path, folders: &crate::vault_conventions::Folders) -> String {
     if let Some(folder) = layout_folder(root, folders) {
+        return folder;
+    }
+    // A single existing log daily folder is a guess, not configuration: it only
+    // prefills the setup dialog, which the user still confirms (#3700 review).
+    if let Some(folder) = folders
+        .layout()
+        .and_then(|layout| existing_layout_daily_folder(root, layout))
+    {
         return folder;
     }
     if let Some(layout) = folders.layout() {
@@ -1361,8 +1364,9 @@ legacy:
             "log/life/journal/daily"
         );
 
-        // Layout vault without layout.yaml: unique existing log/<domain>/<context>/daily wins;
-        // multiple existing daily folders stay unconfigured (ambiguous) while default_folder is still non-empty.
+        // Layout vault without layout.yaml: an existing log/<domain>/<context>/daily folder is never
+        // configuration (the dialog still shows); a unique one only prefills default_folder, and
+        // multiple ones stay ambiguous while default_folder is still non-empty.
         let managed = dir.path().join("managed");
         std::fs::create_dir_all(managed.join(".okilum")).unwrap();
         std::fs::write(
@@ -1388,14 +1392,20 @@ legacy:
 
         std::fs::create_dir_all(managed.join("log/health/sleep/daily")).unwrap();
         assert_eq!(
-            layout_folder(&managed, &managed_folders).as_deref(),
-            Some("log/health/sleep/daily")
+            layout_folder(&managed, &managed_folders),
+            None,
+            "an existing folder alone never skips the setup dialog"
+        );
+        assert_eq!(
+            default_folder(&managed, &managed_folders),
+            "log/health/sleep/daily"
         );
 
         std::fs::create_dir_all(managed.join("log/dev/okilum/daily")).unwrap();
+        assert_eq!(layout_folder(&managed, &managed_folders), None);
         assert_eq!(
-            layout_folder(&managed, &managed_folders),
-            None,
+            default_folder(&managed, &managed_folders),
+            "log/dev/common/daily",
             "multiple daily folders without a layout rule do not guess"
         );
     }
