@@ -6560,7 +6560,6 @@ dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
- "unicode-width",
  "url",
  "uuid",
  "velopack",
@@ -6607,6 +6606,7 @@ name = "okilum-shell-editor"
 version = "0.1.0"
 dependencies = [
  "okilum-core",
+ "unicode-width",
 ]
 
 [[package]]

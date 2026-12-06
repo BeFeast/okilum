@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241100,
+      "max_lines": 240700,
       "measured": {
-        "lines": 240215,
-        "commit": "Pilot a separate Reader outline integration test harness (#3517)",
-        "date": "2026-12-04",
-        "lowered_from": 240580,
-        "reason": "Moved the crate root into src/lib.rs and 10 Reader outline GPUI tests outside src into tests/reader_outline.rs. Remeasured after integrating main (#3527, epic #3241)."
+        "lines": 239695,
+        "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
+        "date": "2026-12-06",
+        "lowered_from": 241100,
+        "reason": "Moved 1,284 lines of Markdown table transformations and their tests out of okilum-shell, leaving room for pending PRs (#3677, epic #3241)."
       },
       "raised": [
         {

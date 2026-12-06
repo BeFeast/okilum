@@ -4,7 +4,7 @@ use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Alignment {
+pub enum Alignment {
     Default,
     Left,
     Center,
@@ -12,7 +12,7 @@ pub(super) enum Alignment {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Command {
+pub enum Command {
     Next,
     Previous,
     InsertRow,
@@ -26,15 +26,15 @@ pub(super) enum Command {
 }
 
 #[derive(Debug)]
-pub(super) struct Change {
+pub struct Change {
     pub source: String,
     pub selection: Range<usize>,
 }
 
-pub(super) struct Table {
-    pub(super) rows: Vec<Vec<String>>,
-    pub(super) alignment: Vec<Alignment>,
-    pub(super) ranges: Vec<Vec<Range<usize>>>,
+pub struct Table {
+    pub rows: Vec<Vec<String>>,
+    pub alignment: Vec<Alignment>,
+    pub ranges: Vec<Vec<Range<usize>>>,
     indent: String,
     newline: &'static str,
     trailing_newline: bool,
@@ -90,7 +90,7 @@ fn cell_spans(line: &str, start: usize, trim: bool) -> Option<Vec<Range<usize>>>
 }
 
 impl Table {
-    pub(super) fn parse(source: &str) -> Option<Self> {
+    pub fn parse(source: &str) -> Option<Self> {
         if source.len() > 64 * 1024 || source.contains('\0') {
             return None;
         }
@@ -399,7 +399,7 @@ impl CellText {
     }
 }
 
-pub(super) fn cell_text(raw: &str) -> String {
+pub fn cell_text(raw: &str) -> String {
     CellText::read(raw).text
 }
 
@@ -407,7 +407,7 @@ pub(super) fn cell_text(raw: &str) -> String {
 /// leading/trailing spaces. Reparsing on every keystroke would mistake those
 /// spaces for original Markdown padding and gradually duplicate them.
 #[derive(Clone)]
-pub(super) struct CellGrid {
+pub struct CellGrid {
     source: String,
     ranges: Vec<Vec<Range<usize>>>,
 }
@@ -454,14 +454,14 @@ fn bare_row_needs_pipe(line: &str, header: bool) -> bool {
 }
 
 impl CellGrid {
-    pub(super) fn new(source: &str) -> Option<Self> {
+    pub fn new(source: &str) -> Option<Self> {
         Some(Self {
             source: source.to_owned(),
             ranges: Table::parse(source)?.ranges,
         })
     }
 
-    pub(super) fn format(&self, row: usize, column: usize) -> Option<(Self, Change)> {
+    pub fn format(&self, row: usize, column: usize) -> Option<(Self, Change)> {
         let mut table = Table::parse(&self.source)?;
         table.rows = self
             .ranges
@@ -481,11 +481,11 @@ impl CellGrid {
         Some((next, change))
     }
 
-    pub(super) fn value(&self, row: usize, column: usize) -> Option<&str> {
+    pub fn value(&self, row: usize, column: usize) -> Option<&str> {
         self.source.get(self.ranges.get(row)?.get(column)?.clone())
     }
 
-    pub(super) fn replace_text(
+    pub fn replace_text(
         &self,
         current: &str,
         row: usize,
@@ -500,7 +500,7 @@ impl CellGrid {
     /// Exact-source guard supplements the caller's document revision guard.
     /// Return the next session separately; publish it only after the editor
     /// accepts the transaction, so a failed write cannot advance cell offsets.
-    pub(super) fn replace(
+    fn replace(
         &self,
         current: &str,
         row: usize,
@@ -653,7 +653,7 @@ fn map_format_position(before: &str, after: &str, at: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn edit(source: &str, selection: Range<usize>, command: Command) -> Option<Change> {
+pub fn edit(source: &str, selection: Range<usize>, command: Command) -> Option<Change> {
     if selection.start > selection.end
         || !source.is_char_boundary(selection.start)
         || !source.is_char_boundary(selection.end)
