@@ -20,6 +20,7 @@ pub mod draft_storage;
 pub mod draft_title;
 pub mod draft_types;
 pub mod font_role;
+pub mod layout_search;
 pub mod lucide;
 #[cfg(target_os = "macos")]
 pub mod macos_cli;

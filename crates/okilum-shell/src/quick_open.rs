@@ -9,6 +9,7 @@ use super::*;
 use okilum_core::quick_open::FileFilter;
 use okilum_core::search_snippet::PlainSnippet;
 use okilum_core::SearchHit;
+use okilum_shell_kit::layout_search::{self, LayoutSearch};
 use okilum_shell_kit::quick_open::{
     assemble_items, eligible_paths, exact_note_fragment, filtered_entries, label_matches, matching,
     next_section_item, palette_footer, palette_key, palette_lines, render_all_projects_row,
@@ -68,6 +69,7 @@ pub(super) struct Palette {
     result_root: Option<PathBuf>,
     pub(super) input: Entity<InputState>,
     pub inventory: Option<Arc<Vec<okilum_core::vault::Note>>>,
+    layout_search: LayoutSearch,
     _subscription: Subscription,
     /// The Files section, or every row of a content search.
     pub(super) rows: Vec<SearchHit>,
@@ -122,6 +124,7 @@ impl Palette {
             result_root: None,
             input,
             inventory: None,
+            layout_search: LayoutSearch::default(),
             _subscription: subscription,
             rows: Vec::new(),
             snippets: Vec::new(),
@@ -430,6 +433,31 @@ impl Reader {
         )
     }
 
+    pub(super) fn sync_layout_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.index_dir.is_none() || !LayoutSearch::enabled(self.single_file, &self.vault) {
+            self.quick_open.layout_search = LayoutSearch::default();
+            return;
+        }
+        // Frame callbacks precede drawing. The second callback is after publication painted.
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, _, cx| {
+                if let Some(cache) = this
+                    .index_dir
+                    .as_deref()
+                    .filter(|_| LayoutSearch::enabled(this.single_file, &this.vault))
+                {
+                    this.quick_open.layout_search.schedule(
+                        &this.vault_root,
+                        cache,
+                        reader_loading::validate_external_cache,
+                        Self::refresh_quick_open,
+                        cx,
+                    );
+                }
+            });
+        });
+    }
+
     fn start_quick_open_query(&mut self, cx: &mut Context<Self>) {
         if self.quick_open.running || !self.quick_open.pending {
             return;
@@ -442,6 +470,8 @@ impl Reader {
         let vault = self.vault.clone();
         let names = self.quick_open.inventory.clone();
         let searcher = self.searcher.clone();
+        let layout = LayoutSearch::enabled(self.single_file, &vault);
+        let layout_index = self.quick_open.layout_search.index(&root);
         let prepared = self
             .loading
             .as_ref()
@@ -463,10 +493,10 @@ impl Reader {
             if let Some(hold) = hold {
                 let _ = hold.recv().await;
             }
-            let result = if full_text {
-                if query.is_empty() {
-                    return Ok((vec![], vec![], "Type to search note contents".to_string()));
-                }
+            if full_text && query.is_empty() {
+                return Ok((vec![], vec![], "Type to search note contents".to_string()));
+            }
+            let result = if full_text && !layout {
                 match searcher {
                     // Ownership applies before the top-N cut (#1589): the
                     // current inventory snapshot, narrowed by the filter.
@@ -543,7 +573,18 @@ impl Reader {
                         display_snippet: None,
                     })
                     .collect();
-                Ok((rows, String::new()))
+                if layout {
+                    layout_search::palette_results(
+                        layout_index.as_deref(),
+                        &vault,
+                        filter,
+                        &query,
+                        rows,
+                    )
+                    .map_err(|error| error.to_string())
+                } else {
+                    Ok((rows, String::new()))
+                }
             };
             result.map(|(mut rows, message)| {
                 for hit in &mut rows {
@@ -933,7 +974,7 @@ impl Reader {
                 })
                 .when_some(
                     snippets.get(row).filter(|s| {
-                        full_text
+                        (full_text || hit.display_snippet.is_some())
                             && (!s.text.is_empty()
                                 || s.hidden_match.is_some()
                                 || s.property_match.is_some()

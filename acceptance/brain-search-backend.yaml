@@ -1,0 +1,45 @@
+# From a layout vault note, Ctrl+K finds an inflected term in another note's
+# heading even though its file name does not match. Enter opens that note.
+vault: tests/fixtures/lifecycle-vault
+appearance: light
+preferences:
+  note_open_mode: read
+open: search-anchor.md
+ready_text: Search Start Screen
+generate:
+  - path: search-anchor.md
+    kind: text
+    text: |
+      # Search Start Screen
+  - path: state/dev/field-guide.md
+    kind: text
+    text: |
+      ---
+      title: Field Guide
+      ---
+
+      # Field Guide
+
+      ## Network
+
+      Signal routing reference.
+steps:
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 2
+  - id: rank-heading-match
+    type: networks
+    region: [280, 55, 806, 460]
+    text: Field Guide
+    max_ms: 2000
+  - id: open-top-hit
+    keys: [Return]
+    text: Signal routing reference
+  - id: reopen-palette
+    keys: [f]
+    mods: [ctrl, shift]
+  - id: abstain
+    type: quasar xylophone
+    region: [280, 55, 806, 530]
+    text: No confident match
