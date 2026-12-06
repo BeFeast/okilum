@@ -8,6 +8,7 @@ pub(super) fn controls<H: Host>(
 ) -> Option<AnyElement> {
     let directory = &host.navigation().t3;
     if portfolio::is_folder_entry(&entry.id)
+        || directory.portfolio.is_none()
         || directory.gateway.is_none()
         || host.session_directory().is_none()
         || !matches!(directory.manager_for(entry), ManagerMatch::None)
@@ -102,6 +103,7 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
         return;
     };
     if portfolio::is_folder_entry(&entry.id)
+        || directory.portfolio.is_none()
         || directory.dashboard.manager_binding_busy
         || !matches!(directory.manager_for(entry), ManagerMatch::None)
         || directory.error.is_some()

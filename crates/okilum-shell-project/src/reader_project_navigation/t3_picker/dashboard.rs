@@ -587,10 +587,8 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
                 if folder.is_some() {
                     "No T3 project is available for this goal and no Manager thread is bound. Set manager_thread under this goal in goals.yaml, then retry.".to_owned()
                 } else {
-                    let rule = if directory.discovers_unbound_managers()
-                        && matches!(directory.portfolio_manager(entry), Ok(None))
-                    {
-                        "No manager binding is set. No open pinned or manager-named thread matched."
+                    let rule = if directory.portfolio.is_none() {
+                        "No manager binding is set in the project manifest. No open pinned or manager-named thread matched. A portfolio is required to bind a Manager."
                     } else {
                         "No manager binding is set in the portfolio or project manifest."
                     };

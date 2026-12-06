@@ -1,4 +1,4 @@
-# An unbound T3 project can create its Manager even in a vault without a portfolio.
+# Explain Manager discovery and the binding prerequisite in a vault without a portfolio.
 note: '# Workspace entry'
 appearance: light
 features: {agents: true}
@@ -25,33 +25,8 @@ steps:
     keys: [Return]
     wait: 3
     region: [806, 38, 560, 720]
-    text_order: [No manager thread, Cedar Studio, Workstation, No manager binding, pinned, Create manager thread]
+    text_order: [No manager thread, Cedar Studio, Workstation, manifest, pinned, manager-named, portfolio is required, Open]
+    text_absent: Create manager thread
     t3_manager_creates: []
-  - id: lose-create-reply
-    t3_lost_acks: 1
-    click_word: Create
-    click_region: [806, 38, 560, 720]
-    hover: [1200, 400]
-    wait: 10
-    region: [806, 38, 560, 720]
-    text_order: [No manager thread, Create manager thread, T3 is unreachable]
     t3_sends: []
-    t3_manager_creates:
-      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
-    state_files: {t3-manager-creates/*/intent.json: 1}
-  - id: created-manager
-    click_word: Create
-    click_region: [806, 38, 560, 720]
-    wait: 8
-    region: [806, 38, 560, 720]
-    text_order: [Cedar Studio Manager, Write to manager]
-    t3_commands: 0
-    t3_sends: []
-    t3_manager_creates:
-      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
-      - {environmentId: workstation, projectId: cedar, title: Cedar Studio Manager}
-    state_files: {t3-manager-creates/*/intent.json: 0}
-    vault_text:
-      state/dev/portfolio/goals.yaml: |
-        discover_unbound_managers: true
-        projects: {t3-7085c3b925b287bf: {"env":"workstation","t3":["cedar"],"title":"Cedar Studio","manager_thread":"{t3_created_manager}"}}
+    vault_files: {state/dev/portfolio/goals.yaml: 0}

@@ -133,12 +133,13 @@ listed on more than one machine, set `env` on the goal to disambiguate it.
 When the manifest and portfolio disagree, the Manager pane shows both pointers
 and requires the conflict to be resolved before opening the conversation.
 
-Choose an existing thread from the project, or create an idle Manager thread
-and save its binding. Creation waits for the first question in the composer.
-Choosing a Manager for a project without a portfolio row adds a row scoped to
-its T3 environment and project ID. If the vault has no portfolio yet, Okilum
-creates one for the binding and retains pinned and title-based discovery for
-the other projects.
+In a vault with a portfolio, choose an existing thread from the project or
+create an idle Manager thread and save its binding. The new thread waits for
+the first question in the composer. Binding a project without a portfolio
+row adds a row scoped to its T3 environment and project ID.
+Without a portfolio, Okilum checks the project manifest, then looks for a
+unique open pinned or manager-named thread. If nothing matches, the panel
+explains the portfolio requirement and offers **Open in T3**.
 
 For linked threads the conversation uses the native relay and the composer
 sends through T3 MCP. A lost response retains the original request ID, and
