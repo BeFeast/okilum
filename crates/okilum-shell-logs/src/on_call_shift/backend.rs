@@ -140,7 +140,6 @@ pub(crate) async fn refresh_kibana(
     let stop_flag = stop.clone();
     let saved = saved.clone();
     let binding = binding.clone();
-    let window = window.clone();
     let page = executor
         .spawn(async move {
             if stop_flag.load(Ordering::Acquire) {

@@ -1075,8 +1075,13 @@ def run_app(args, scenario, output, result):
             result['build_seconds'] = round(time.monotonic() - start, 3)
             args.binary = str(Path(os.environ['CARGO_TARGET_DIR']) / 'debug/okilum-pdf')
         else:
-            command('cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum', cwd=ROOT,
-                    env=build_env)
+            cargo_features = scenario.get('cargo_features') or []
+            require(isinstance(cargo_features, list),
+                    'cargo_features must be a YAML list of feature names')
+            build_cmd = ['cargo', 'build', '-p', 'okilum-shell', '--bin', 'okilum']
+            if cargo_features:
+                build_cmd += ['--features', ','.join(cargo_features)]
+            command(*build_cmd, cwd=ROOT, env=build_env)
             result['build_seconds'] = round(time.monotonic() - start, 3)
             if args.measure_incremental:
                 source = ROOT / 'crates/okilum-shell/src/ui_zoom.rs'

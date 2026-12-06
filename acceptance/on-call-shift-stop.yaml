@@ -1,3 +1,4 @@
+appimage: true
 # On-call shift: Stop cancels an in-flight slow synthetic Kubernetes load before
 # it completes (OKILUM_ON_CALL_HARNESS opens the window and auto-refreshes).
 appearance: light
