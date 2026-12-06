@@ -1,5 +1,4 @@
 """Image comparison and OCR assertions for the M4 visual gate."""
-from PIL import Image, ImageChops, ImageDraw
 import re
 
 
@@ -13,6 +12,8 @@ SIZE = (1200, 720)
 
 
 def open_rgb(path):
+    from PIL import Image
+
     with Image.open(path) as image:
         if image.format != "PNG":
             raise ValueError(f"{path.name} is not a PNG")
@@ -25,6 +26,8 @@ def pixel_box(box):
 
 def compare(before, after, *, strict=False):
     """Return stats and a diff image. Resolution changes always fail."""
+    from PIL import Image, ImageChops, ImageDraw
+
     resized = before.size != after.size
     if resized:
         size = tuple(map(max, zip(before.size, after.size)))
@@ -116,6 +119,8 @@ def vault_menu(lines, many):
                     "Open folder", "Reveal vault in Finder", "Vault settings"), 1)
     find_text(lines, "Current")
     find_text(lines, "Unavailable")
+    if find_text(lines, "Recent in OrchardVault")[1] > 0.07:
+        raise ValueError("The vault menu must start with its recent section")
     switch = find_text(lines, "Switch vault")[1]
     actions = find_text(lines, "Vault actions")[1]
     rows = [box for i in range(1, 12) if (box := find_text(lines, f"Sample {i:02}", required=False))
@@ -126,6 +131,21 @@ def vault_menu(lines, many):
             raise ValueError("With twelve vaults, show six rows and an All vaults (12) entry")
     elif len(rows) != 4 or find_text(lines, "All vaults", required=False):
         raise ValueError("The compact menu must show the five known vaults directly")
+
+
+def vault_switcher(lines, filtered=False):
+    ordered(lines, ("Switch vault", "Current vault"), 1)
+    if not find_text(lines, "OrchardVault", required=False):
+        raise ValueError("Vault switcher does not show the current vault")
+    if filtered:
+        results = find_text(lines, "Search results")[1]
+        if (not any(box[1] < results for box in text_boxes(lines, "needle"))
+                or not any(box[1] > results for box in text_boxes(lines, "Sample 11"))):
+            raise ValueError("Vault search did not find the path-only match")
+        if find_text(lines, "Sample 06", required=False):
+            raise ValueError("Vault search still shows unrelated vaults")
+    else:
+        find_text(lines, "Unavailable")
 
 
 def notes(lines, build):

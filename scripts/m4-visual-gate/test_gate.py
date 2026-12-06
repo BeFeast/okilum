@@ -61,6 +61,17 @@ class CompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "installed-build"):
             compare.notes(result, "1234")
 
+    def test_switcher_search_accepts_path_only_match_and_checks_the_filter(self):
+        results = [line("Switch vault", .1, .1), line("needle", .1, .2),
+                   line("Current vault", .1, .3), line("OrchardVault", .1, .4),
+                   line("Search results", .1, .5), line("Sample 11", .1, .6),
+                   line("index-needle", .1, .7)]
+        compare.vault_switcher(results, True)
+        with self.assertRaisesRegex(ValueError, "path-only"):
+            compare.vault_switcher(results[2:] + [results[0]], True)
+        with self.assertRaisesRegex(ValueError, "unrelated"):
+            compare.vault_switcher(results + [line("Sample 06", .1, .8)], True)
+
 
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
@@ -108,6 +119,34 @@ class ReceiptTests(unittest.TestCase):
         result = json.loads(next((self.root / "42").glob("*/result.json")).read_text())
         self.assertEqual(result["status"], "ERROR")
         self.assertIn("Missing focus-safe mode", result["reason"])
+
+    def test_override_is_bound_to_source_and_cannot_bypass_mockup_assertions(self):
+        failure = None
+
+        def render(_, __, report, theme, build, errors):
+            for name in gate.REQUIRED:
+                Image.new("RGB", (2, 2)).save(report / "after" / f"{name}.png")
+            if failure:
+                errors.append(failure)
+
+        override = self.root / "override"
+        override.mkdir()
+        helper = self.root / "helper"
+        with (patch.object(gate, "capability"),
+              patch.object(gate, "compile_swift_helper", return_value=helper),
+              patch.object(gate.subprocess, "check_output", return_value=b'{"screen_recording":true}'),
+              patch.object(gate, "run_theme", side_effect=render)):
+            (override / "42").write_text("b" * 40)
+            self.assertEqual(gate.check(self.args), 1)
+            self.assertFalse(self.receipt.exists())
+            (override / "42").write_text(self.source)
+            failure = "Unexpected sidebar strip"
+            self.assertEqual(gate.check(self.args), 1)
+            self.assertFalse(self.receipt.exists())
+            failure = None
+            self.assertEqual(gate.check(self.args), 0)
+            self.assertTrue(self.receipt.exists())
+            self.assertFalse((self.root / "accepted.json").exists())
 
 
 if __name__ == "__main__":

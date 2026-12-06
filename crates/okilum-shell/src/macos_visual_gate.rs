@@ -124,7 +124,7 @@ fn command(
         "key" => {
             let key = request["key"].as_str().context("Missing key")?;
             ensure!(
-                matches!(key, "up" | "down" | "escape" | "x"),
+                matches!(key, "up" | "down" | "escape" | "x" | "n" | "e" | "d" | "l"),
                 "Unsupported test key"
             );
             window.dispatch_keystroke(

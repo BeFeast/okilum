@@ -854,13 +854,24 @@ class SprintQuitTests(unittest.TestCase):
     def test_visual_check_precedes_quit_and_baseline_follows_install(self):
         script = SCRIPT.read_text()
         check = script.index('scripts/m4-visual-gate/gate.py check')
-        dry_exit = script.index('if [[ $visual_gate_dry_run == 1 ]]; then exit "$gate_status"; fi')
+        dry_exit = script.index('if [[ $visual_gate_dry_run == 1 ]]; then exit 0; fi')
         install = script.index('ditto "$bundle_stage" "$app"')
         accept = script.index('scripts/m4-visual-gate/gate.py accept')
         self.assertLess(check, dry_exit)
         self.assertLess(dry_exit, script.index('closed=0; close_for_replacement || closed=$?'))
         self.assertLess(install, script.index('codesign --verify --deep --strict -v "$app"'))
         self.assertLess(script.index('codesign --verify --deep --strict -v "$app"'), accept)
+
+    def test_visual_watchdog_forwards_child_options_verbatim(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reporter = Path(directory) / 'sprint-report.py'
+            reporter.write_text(SOURCE)
+            result = subprocess.run([
+                sys.executable, str(reporter), '--visual-gate-command', sys.executable,
+                '-c', 'import sys; print(sys.argv[1]); sys.exit(12)', '--app',
+            ], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 12, result.stderr)
+            self.assertEqual(result.stdout.strip(), '--app')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

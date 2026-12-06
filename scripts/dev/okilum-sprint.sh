@@ -344,7 +344,7 @@ def send(context, stage, log, endpoint=ENDPOINT):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--context')
     parser.add_argument('--stage', default='manual')
     parser.add_argument('--collect', action='store_true')
@@ -928,7 +928,11 @@ if [[ -n $visual_gate_root ]]; then
     set_stage visual-gate
     visual_gate_receipt="$bootstrap/visual-pass.json"
     visual_flags=(--receipt "$visual_gate_receipt")
-    if [[ $visual_gate_dry_run == 1 ]]; then visual_flags=(--dry-run); fi
+    dry_json=false
+    if [[ $visual_gate_dry_run == 1 ]]; then
+        visual_flags=(--dry-run)
+        dry_json=true
+    fi
     # Preserve the structured result in the Sprint log even if Python fails
     # before it can create a report (startup error, crash or unavailable share).
     gate_status=0
@@ -937,14 +941,14 @@ if [[ -n $visual_gate_root ]]; then
         --build "$build" --source "$sha" "${visual_flags[@]}" \
         > "$bootstrap/visual-gate.log" 2>&1 || gate_status=$?
     cat "$bootstrap/visual-gate.log"
-    if [[ $visual_gate_dry_run == 1 ]]; then exit "$gate_status"; fi
-    if ((gate_status)) || [[ ! -s $visual_gate_receipt ]]; then
+    if ((gate_status)) || [[ $dry_json == false && ! -s $visual_gate_receipt ]]; then
         if ! grep -q '^M4 visual gate: {' "$bootstrap/visual-gate.log"; then
-            printf 'M4 visual gate: {"schema":1,"candidate":{"build":"%s","source":"%s"},"status":"ERROR","dry_run":false,"reason":"Gate exited without a PASS receipt (exit %s)"}\n' \
-                "$build" "$sha" "$gate_status"
+            printf 'M4 visual gate: {"schema":1,"candidate":{"build":"%s","source":"%s"},"status":"ERROR","dry_run":%s,"reason":"Gate exited without a PASS receipt (exit %s)"}\n' \
+                "$build" "$sha" "$dry_json" "$gate_status"
         fi
         exit 1
     fi
+    if [[ $visual_gate_dry_run == 1 ]]; then exit 0; fi
 fi
 # Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
 if [[ -d $app ]]; then

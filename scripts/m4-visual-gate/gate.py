@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import compare
+
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[1] / "tests/fixtures/lifecycle-vault"
@@ -55,6 +57,7 @@ CROPS = {
 REQUIRED = (
     "toolbar-light", "sidebar-light", "vault-menu", "tooltip", "editor", "fence-up",
     "fence-down", "whats-new", "toolbar-dark", "sidebar-dark", "vault-menu-many", "vault-switcher",
+    "vault-switcher-search",
 )
 
 
@@ -101,9 +104,11 @@ def install_fixture(root, theme, count):
                "recent": [[NOTE, at - 5], ["Field guide.md", at - 10]]})
     roots = [vault]
     for i in range(1, count):
-        other = root / f"Sample {i:02}"
+        other = root / ("index-needle" if i == 11 else f"Sample {i:02}")
         if i != 3:  # An unavailable vault is still a known vault.
             other.mkdir()
+            (other / ".okilum").mkdir()
+            write_json(other / ".okilum/vault.json", {"version": 1, "name": f"Sample {i:02}"})
         roots.append(other)
     write_json(state / "update-session.json", {
         "schema": 1,
@@ -124,7 +129,8 @@ class Reader:
         home = root / "home"
         home.mkdir()
         env.update(HOME=str(home), OKILUM_STATE_DIR=str(root / "state"), OKILUM_M4_VISUAL_FIXTURE=str(root),
-                   XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"))
+                   TMPDIR=str(root.parent), XDG_CACHE_HOME=str(root / "cache"),
+                   XDG_STATE_HOME=str(root / "state"))
         with (output / f"app-{theme}.log").open("w") as log:
             self.process = subprocess.Popen([str(executable)],
                                             env=env, stdin=subprocess.DEVNULL, stdout=log,
@@ -313,11 +319,19 @@ def run_theme(helper, executable, report, theme, build, errors):
                     time.sleep(0.35)
                 switcher = save_region(report, "vault-switcher", reader.frame(), CROPS["switcher"])
                 lines = reader.ocr(switcher)
-                for label in ("All vaults", "Search", "Current", "Unavailable"):
-                    assertion(errors, "Vault switcher", compare.find_text, lines, label)
+                assertion(errors, "Vault switcher", compare.vault_switcher, lines)
                 switcher.save(report / "vault-switcher-raw.png")
                 mask_fixture_paths(switcher, lines)
                 switcher.save(report / "after/vault-switcher.png")
+                if all_vaults:
+                    for key in "needle":
+                        reader.input("key", key=key)
+                    time.sleep(0.35)
+                filtered = save_region(report, "vault-switcher-search", reader.frame(), CROPS["switcher"])
+                lines = reader.ocr(filtered)
+                assertion(errors, "Vault switcher search", compare.vault_switcher, lines, True)
+                mask_fixture_paths(filtered, lines)
+                filtered.save(report / "after/vault-switcher-search.png")
                 return
             reader.input("key", key="escape")
             reader.input("move", x=730, y=500)
@@ -431,8 +445,10 @@ def check(args):
         # This query exits before any AppKit startup, including on unsupported
         # pre-gate builds, where the command-line parser rejects the flag.
         capability(executable)
-        global compare
-        import compare
+        try:
+            from PIL import Image as _Image
+        except ImportError as error:
+            raise RuntimeError("The visual gate Python needs Pillow") from error
         installed = bundle(args.installed)[0] if args.installed.is_dir() else None
         base = baseline(args.report_root, installed)
         result["baseline"] = installed if base else None
