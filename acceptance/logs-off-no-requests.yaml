@@ -57,11 +57,11 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 1.2
-    text: Remote log sources
+    region: [180, 45, 460, 80]
+    text: Features
   - id: turn-logs-off
     click: [741, 386]
     wait: 0.8
-    text: Remote log sources
   - id: retained-rows-and-no-requests
     focus_window: kibana
     wait: 8
