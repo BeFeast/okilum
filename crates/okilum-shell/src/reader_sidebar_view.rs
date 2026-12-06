@@ -2168,6 +2168,10 @@ impl Reader {
                     })
                     .child(self.render_tree_breadcrumbs(window, cx))
                     .child(
+                        gpui_base::Scrollbar::vertical(&self.tree_scroll)
+                            .mode(gpui_base::ScrollbarMode::Always),
+                    )
+                    .child(
                         canvas(
                             |_, _, _| (),
                             move |_, _, _, cx| {
