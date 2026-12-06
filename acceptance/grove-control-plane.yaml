@@ -59,7 +59,8 @@ steps:
   - id: restore-project
     restart: session
     text: Prepare the kiln
-    text_order: [Ceramic Studio, Prepare the kiln]
+    text_order: [Prepare the kiln, Confirm delivery]
+    text_absent: Maintain the shared archive
   - id: explicit-note
     reopen: scenario.md
     wait: 7
