@@ -481,13 +481,13 @@ impl Reader {
         }
         self.tree.clear_selection();
         self.resizing_panel = None;
-        if self.left_sidebar_mode() == reader_sidebar::LeftMode::Areas {
-            self.open_quick_open(false, window, cx);
-            return;
-        }
         self.panels.open(reader_layout::Panel::Notes);
+        let focus = match self.left_sidebar_mode() {
+            reader_sidebar::LeftMode::Areas => &self.focus_handle,
+            _ => &self.sidebar_search_focus,
+        };
+        focus.focus(window, cx);
         cx.notify();
-        self.sidebar_search_focus.focus(window, cx);
     }
 
     pub(super) fn scroll_tree_to(&self, ix: usize) {

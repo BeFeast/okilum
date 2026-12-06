@@ -27,6 +27,10 @@ generate:
 
       Opened as a single file while the vault stays open.
 steps:
+  - id: vault-has-areas-tab
+    wait: 2
+    region: [0, 90, 275, 45]
+    text: Areas
   - id: open-single-file-window
     open_args: ["--single-file", "{vault}/Beta.md"]
     wait: 2

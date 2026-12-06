@@ -2412,6 +2412,9 @@ mod tests {
             WorkspaceView::Files {
                 sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
             },
+            WorkspaceView::Now {
+                sidebar_tab: Some(reader_sidebar::LeftMode::Areas),
+            },
             WorkspaceView::VaultDashboard {
                 name: "Archive".into(),
             },

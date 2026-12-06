@@ -39,6 +39,11 @@ steps:
     click_region: [0, 90, 275, 41]
     region: [0, 130, 275, 560]
     text: Fieldwork
+  - id: files-restored
+    restart: session
+    region: [0, 130, 275, 560]
+    text: Fieldwork
+    text_absent: Health
   - id: select-areas
     click_word: Areas
     click_region: [0, 90, 275, 41]
