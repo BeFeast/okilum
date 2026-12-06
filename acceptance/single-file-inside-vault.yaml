@@ -23,6 +23,9 @@ generate:
   - path: state/health/@index.md
     kind: text
     text: |
+      ---
+      short_description: Keep the wellness notes together
+      ---
       # Standalone Beta Note
 
       Opened as a single file while the vault stays open.
@@ -65,4 +68,4 @@ steps:
   - id: standalone-has-no-home-sections
     region: [683, 42, 683, 650]
     text: A standalone file shows its authored Markdown
-    text_absent: Changed in 7 days
+    text_absent: [Changed in 7 days, "›", "Purpose:"]

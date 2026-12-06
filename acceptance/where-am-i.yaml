@@ -1,0 +1,96 @@
+# A read-only layout vault shows the current note's place and purpose.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/Bedside checklist.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 46, 806, 650]
+ready_text: Prepare the room
+vault_read_only: true
+wait_for_vault: 20
+generate:
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      ---
+      short_description: Keep a steady bedtime
+      ---
+      # Sleep routine
+
+      <!-- okilum:home:start -->
+      ## Ждёт
+
+      Await curtains
+
+      ## Сегодня
+
+      Adjust bedtime
+
+      ## Ключевые знания
+
+      Measure evening light
+
+      ## Изменилось за 7 дней
+
+      Recorded a baseline
+      <!-- okilum:home:end -->
+  - path: state/health/sleep/Bedside checklist.md
+    kind: text
+    text: |
+      ---
+      short_description: Set up the room before dusk
+      summary: A lower priority summary
+      ---
+      # Bedside checklist
+
+      Prepare the room
+
+      [[log/health/sleep/decisions/2026-11-24-lights-out|Chronicle]]
+  - path: log/health/sleep/decisions/2026-11-24-lights-out.md
+    kind: text
+    text: |
+      # Choose a bedtime
+
+      [[knowledge/evening-light|Reference]]
+  - path: knowledge/evening-light.md
+    kind: text
+    text: |
+      ---
+      area: Health
+      short_description: 'Материалы контекста «sleep» в области «Health».'
+      summary: 'Показывает текущие дела и знания области «Health».'
+      ---
+      # Evening light
+steps:
+  - id: state-location-and-own-purpose
+    wait: 1
+    text_order: [Health, sleep, Now, 'Purpose:', Set up the room before dusk, Prepare the room]
+    text_absent: A lower priority summary
+  - id: open-journal
+    click_word: Chronicle
+    click_region: [275, 145, 810, 570]
+    text_order: [Health, sleep, Journal, 'Purpose:', Keep a steady bedtime, Choose a bedtime]
+  - id: reveal-journal-in-areas
+    click_word: Journal
+    click_region: [280, 46, 806, 26]
+    region: [0, 175, 255, 550]
+    text_order: [sleep, Journal, Choose a bedtime]
+  - id: open-context-home
+    click_word: sleep
+    click_region: [280, 46, 806, 26]
+    text: Await curtains
+  - id: open-area-home
+    click_word: Health
+    click_region: [280, 46, 806, 26]
+    text: Wellness overview
+  - id: back-to-journal
+    click_word: Choose
+    click_region: [0, 175, 255, 550]
+    text: Reference
+  - id: knowledge-location-without-template-purpose
+    click_word: Reference
+    click_region: [275, 145, 810, 570]
+    text_order: [Health, Knowledge, Evening light]
+    text_absent: 'Purpose:'

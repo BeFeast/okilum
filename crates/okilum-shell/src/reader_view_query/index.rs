@@ -1,11 +1,11 @@
 use crate::sidebar_view_tree;
 use anyhow::Context as _;
 use okilum_core::{
-    records::{area_home, FieldSchema, Projection},
+    records::{area_home, note_header, FieldSchema, Projection},
     vault::warm::{incremental::Batch, Snapshot},
     Changes, Vault,
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) type Index = Arc<Published>;
 
@@ -13,6 +13,7 @@ pub(crate) type Index = Arc<Published>;
 pub(crate) struct Published {
     pub projection: Result<Arc<Projection>, String>,
     pub areas: sidebar_view_tree::Published,
+    pub headers: Option<Arc<BTreeMap<String, note_header::Header>>>,
     home_fallback: Option<Arc<Projection>>,
 }
 
@@ -38,6 +39,7 @@ pub(crate) fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
     Arc::new(Published {
         projection,
         areas,
+        headers: headers(vault, snapshot),
         home_fallback,
     })
 }
@@ -67,5 +69,16 @@ pub(crate) fn update(
         }
     }
     published.areas = sidebar_view_tree::build(published.projection.as_deref(), vault, snapshot);
+    published.headers = headers(vault, snapshot);
     index
+}
+
+fn headers(
+    vault: &Vault,
+    snapshot: &Snapshot,
+) -> Option<Arc<BTreeMap<String, note_header::Header>>> {
+    Some(Arc::new(note_header::build(
+        vault.folders().layout()?,
+        snapshot,
+    )))
 }

@@ -314,7 +314,67 @@ impl Reader {
         }
     }
 
+    pub(super) fn reveal_note_in_areas(&mut self, cx: &mut Context<Self>) {
+        let path = self.selected_file().to_owned();
+        self.sidebar.select_left_mode(LeftMode::Areas);
+        self.panels.open(reader_layout::Panel::Notes);
+        self.areas_unfiled_reveal = Some(path.clone());
+        if let Some(Ok(tree)) = self.areas_tree().cloned() {
+            if let Some(target) = tree
+                .rows
+                .iter()
+                .position(|row| matches!(&row.target, Target::Note(note) if *note == path))
+            {
+                self.areas_unfiled_reveal = None;
+                for row in &tree.rows[..target] {
+                    if let Target::Branch {
+                        key,
+                        end,
+                        initially_expanded,
+                        ..
+                    } = &row.target
+                    {
+                        if *end > target {
+                            if *initially_expanded {
+                                self.sidebar.areas_expanded.remove(key);
+                            } else {
+                                self.sidebar.areas_expanded.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = visible_rows(&tree, &self.sidebar.areas_expanded)
+                    .iter()
+                    .position(|&(index, _)| index == target)
+                {
+                    self.areas_scroll
+                        .scroll_to_item(slot, ScrollStrategy::Center);
+                }
+            }
+        }
+        self.save_sidebar(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_areas_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let revealed = self
+            .areas_unfiled_reveal
+            .as_deref()
+            .filter(|path| *path == self.selected_file())
+            .and_then(|_| self.note_location())
+            .and_then(|header| header.layer)
+            .map(|layer| {
+                let colors = brand::palette(cx);
+                v_flex()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(colors.accent.opacity(0.12))
+                    .text_sm()
+                    .child(div().text_color(colors.text_muted).child(layer))
+                    .child(div().truncate().child(self.pane.current_title.clone()))
+            });
         v_flex()
             .size_full()
             .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
@@ -325,7 +385,7 @@ impl Reader {
             ))
             .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
                 "areas-inbox",
-                reader_sidebar::Section::Inbox.label(),
+                areas::INBOX,
                 self.areas_tree()
                     .and_then(|tree| tree.as_ref().ok())
                     .map_or(0, |tree| tree.inbox_count),
@@ -334,6 +394,7 @@ impl Reader {
                     this.reveal_in_tree(&root, window, cx);
                 }),
             ))
+            .children(revealed)
             .child(div().flex_1().min_h_0().child(self.render_areas_tree(cx)))
             .into_any_element()
     }
@@ -350,25 +411,7 @@ impl Reader {
             let message = tree.notice.clone().unwrap_or_else(|| "No results".into());
             return status(message, cx).into_any_element();
         }
-        let mut visible = Vec::new();
-        let mut index = 0;
-        while let Some(row) = tree.rows.get(index) {
-            if let Target::Branch {
-                key,
-                end,
-                initially_expanded,
-                ..
-            } = &row.target
-            {
-                // Default-open rows store a collapsed override under their stable key.
-                let expanded = *initially_expanded ^ self.sidebar.areas_expanded.contains(key);
-                visible.push((index, expanded));
-                index = if expanded { index + 1 } else { *end };
-            } else {
-                visible.push((index, false));
-                index += 1;
-            }
-        }
+        let visible = visible_rows(&tree, &self.sidebar.areas_expanded);
         let current = self.selected_file().to_owned();
         let selected = self
             .pane
@@ -408,9 +451,37 @@ impl Reader {
             .overflow_hidden()
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
             .children(notice.map(|message| status(message, cx)))
-            .child(list.flex_1().min_h_0().w_full())
+            .child(
+                list.track_scroll(&self.areas_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+            )
             .into_any_element()
     }
+}
+
+fn visible_rows(tree: &Tree, overrides: &BTreeSet<String>) -> Vec<(usize, bool)> {
+    let mut visible = Vec::new();
+    let mut index = 0;
+    while let Some(row) = tree.rows.get(index) {
+        if let Target::Branch {
+            key,
+            end,
+            initially_expanded,
+            ..
+        } = &row.target
+        {
+            // Default-open rows store a collapsed override under their stable key.
+            let expanded = *initially_expanded ^ overrides.contains(key);
+            visible.push((index, expanded));
+            index = if expanded { index + 1 } else { *end };
+        } else {
+            visible.push((index, false));
+            index += 1;
+        }
+    }
+    visible
 }
 
 fn status(message: String, cx: &App) -> Div {
