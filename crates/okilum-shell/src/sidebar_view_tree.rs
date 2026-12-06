@@ -8,10 +8,12 @@ use okilum_core::{
     view,
 };
 use reader_sidebar::LeftMode;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(super) type Published = Option<Result<Arc<Tree>, String>>;
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Tree {
     rows: Vec<Row>,
     template: Option<String>,
@@ -19,12 +21,14 @@ pub(super) struct Tree {
     inbox_count: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Row {
     label: String,
     depth: usize,
     target: Target,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Target {
     Branch {
         key: String,
@@ -37,6 +41,52 @@ enum Target {
     Note(String),
     /// A file that is not a note: it opens in the file preview.
     File(String),
+}
+
+const CACHE_FILE: &str = "reader-areas-v1.json";
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) fn load_cached(dir: &Path, root: &Path) -> Option<Arc<Tree>> {
+    let file = std::fs::File::open(dir.join(CACHE_FILE)).ok()?;
+    if file.metadata().ok()?.len() > MAX_CACHE_BYTES {
+        return None;
+    }
+    reader_cache::validate_external_cache(dir, root).ok()?;
+    let (owner, tree): (PathBuf, Tree) =
+        serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    (owner == root
+        && tree
+            .rows
+            .iter()
+            .enumerate()
+            .all(|(index, row)| match &row.target {
+                Target::Branch { end, .. } => index < *end && *end <= tree.rows.len(),
+                _ => true,
+            }))
+    .then(|| Arc::new(tree))
+}
+
+pub(super) fn save_cached(dir: &Path, root: &Path, tree: Option<&Tree>) -> anyhow::Result<()> {
+    reader_cache::validate_external_cache(dir, root)?;
+    let path = dir.join(CACHE_FILE);
+    if let Some(tree) = tree {
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let mut writer = std::io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, &(root, tree))?;
+        // BufWriter::drop ignores flush errors (e.g. ENOSPC); never persist a truncated cache.
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
+        if file.as_file().metadata()?.len() <= MAX_CACHE_BYTES {
+            file.persist(&path)?;
+            return Ok(());
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) fn build(
@@ -287,7 +337,10 @@ fn retain_known_keys(expanded: &mut BTreeSet<String>, tree: &Tree) -> bool {
 
 impl Reader {
     pub(super) fn areas_tree(&self) -> Option<&Result<Arc<Tree>, String>> {
-        self.view_query_index.as_ref()?.areas.as_ref()
+        match &self.view_query_index {
+            Some(index) => index.areas.as_ref(),
+            None => self.areas_preview.as_ref(),
+        }
     }
 
     /// Saved Areas expansion is per vault app state; keys whose node is gone
@@ -643,7 +696,10 @@ fn with_areas(
     action: impl FnOnce(&mut Reader, &mut Context<Reader>),
 ) {
     let _ = reader.update(cx, |reader, cx| {
-        if reader.view_query_generation == epoch && reader.left_sidebar_mode() == LeftMode::Areas {
+        if reader.view_query_generation == epoch
+            && reader.view_query_index.is_some()
+            && reader.left_sidebar_mode() == LeftMode::Areas
+        {
             action(reader, cx);
         }
     });

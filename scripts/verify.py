@@ -793,8 +793,22 @@ def grab(rig, path):
     return start, time.monotonic(), path
 
 
-def timed_step(rig, step, scenario, output, scratch, check):
-    """Measure action -> condition. Frames are grabbed back to back with their
+def wait_first_frame(root, proc, previous_launches=()):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        for event in trace_events(root):
+            if (event.get('launch') not in previous_launches
+                    and event.get('phase') == 'ui_scale'
+                    and event.get('details', {}).get('reason') == 'first_frame'):
+                return time.monotonic(), event
+        if proc.poll() is not None:
+            raise RuntimeError(f'App exited before first frame: {proc.returncode}')
+        time.sleep(.05)
+    raise AssertionError('No first-frame diagnostic within 45s')
+
+
+def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None):
+    """Measure input or observed first frame -> condition. Frames are grabbed back to back with their
     timestamps and read (OCR) only afterwards, so reading costs no latency.
     Reported `ms` is when the grab that first showed the condition finished: an
     upper bound (`ms_lower` is when that grab started). The condition must be
@@ -810,11 +824,17 @@ def timed_step(rig, step, scenario, output, scratch, check):
             cache[key] = condition(frame[2], rule, region)
         return cache[key]
 
-    baseline = grab(rig, scratch / f'{name}-base.ppm')
-    require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
-    if probe:
-        require(not holds(baseline, probe)[0], {'id': name, 'error': 'probe condition already true before the action'})
-    t0 = act(rig, step)
+    if first_frame is None:
+        baseline = grab(rig, scratch / f'{name}-base.ppm')
+        require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
+        if probe:
+            require(not holds(baseline, probe)[0], {'id': name, 'error': 'probe condition already true before the action'})
+        t0 = act(rig, step)
+    else:
+        require(not (probe or 'keys' in step or 'click' in step),
+                f'First-frame step {name} cannot send input')
+        check['from'] = 'first_frame_observed'
+        t0 = first_frame
     window = max(step['max_ms'] * 1.5, step['max_ms'] + 500) / 1000
     if probe:
         window = max(window, probe.get('after_ms', 0) / 1000 + max(probe['max_ms'] * 1.5, probe['max_ms'] + 500) / 1000)
@@ -1290,20 +1310,11 @@ def run_app(args, scenario, output, result):
                 start = time.monotonic()
                 default_open = None if app == 'okilum-pdf' else 'scenario.md'
                 proc = launch(scenario.get('open', default_open))
+                result['checks'] = []
                 # The app's after-first-frame diagnostic, not a sleep/window-exists proxy.
-                deadline = time.monotonic() + 45
-                while time.monotonic() < deadline:
-                    frame = [e for e in trace_events(root) if e.get('phase') == 'ui_scale'
-                             and e.get('details', {}).get('reason') == 'first_frame']
-                    if frame:
-                        result['launch_to_first_frame_seconds'] = round(time.monotonic() - start, 3)
-                        result['first_frame_event'] = frame[0]
-                        break
-                    if proc.poll() is not None:
-                        raise RuntimeError(f'App exited before first frame: {proc.returncode}')
-                    time.sleep(.05)
-                else:
-                    raise AssertionError('No first-frame diagnostic within 45s')
+                first_frame, event = wait_first_frame(root, proc)
+                result['launch_to_first_frame_seconds'] = round(first_frame - start, 3)
+                result['first_frame_event'] = event
                 # Ready means fixture content is actually readable in the note pane.
                 shot = output / 'ready.png'
                 deadline = time.monotonic() + 20
@@ -1321,7 +1332,6 @@ def run_app(args, scenario, output, result):
                         require(proc.poll() is None, f'App exited while indexing: {proc.returncode}')
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
-                result['checks'] = []
                 layout_words = {}
                 key_sequence = None
                 for step in scenario['steps']:
@@ -1330,7 +1340,11 @@ def run_app(args, scenario, output, result):
                     check = {'id': name, 'screenshot': str(shot)}
                     result['checks'].append(check)
                     with check_gate(step, check, result):
-                        if 'max_ms' in step:
+                        from_first_frame = step.get('from') == 'first_frame'
+                        if from_first_frame:
+                            require('max_ms' in step and (step.get('restart') or 'reopen' in step),
+                                    'First-frame timing needs a restart or reopen and max_ms')
+                        if 'max_ms' in step and not from_first_frame:
                             timed_step(rig, step, scenario, output, frames_dir, check)
                         else:
                             if 'open_url' in step:
@@ -1465,7 +1479,7 @@ def run_app(args, scenario, output, result):
                                     offline.rename(vault)
                                 else:
                                     vault.rename(offline)
-                            if 'vault_replace' in step:
+                            if 'vault_replace' in step and not from_first_frame:
                                 replace_vault_text(vault, step['vault_replace'])
                             if 't3_answer_revision' in step:
                                 require(t3 is not None, 't3_answer_revision needs a T3 fixture')
@@ -1508,7 +1522,12 @@ def run_app(args, scenario, output, result):
                             if 'cutover' in step:
                                 vault = cutover_fixture(vault, step['cutover'])
                             if step.get('restart') or 'reopen' in step:
+                                previous_launches = {event.get('launch') for event in trace_events(root)}
                                 rig.close()
+                                # Edit the vault only once the previous app has exited, so its
+                                # watcher cannot rebuild the cached tree before the relaunch.
+                                if from_first_frame and 'vault_replace' in step:
+                                    replace_vault_text(vault, step['vault_replace'])
                                 rig = Rig(root, 1366, input_methods=None, **rig_options)
                                 rig.env['OKILUM_STATE_DIR'] = str(state)
                                 if t3 is not None:
@@ -1517,14 +1536,20 @@ def run_app(args, scenario, output, result):
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
                                               cutover=cutover)
-                            time.sleep(step.get('wait', .4))
-                            rig.shot(shot)
-                            if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
-                                deadline = time.monotonic() + 10
-                                while time.monotonic() < deadline and not condition(shot, step, scenario['region'])[0]:
-                                    require(proc.poll() is None, f'App exited: {proc.returncode}')
-                                    time.sleep(.2)
-                                    rig.shot(shot)
+                            if from_first_frame:
+                                first_frame, event = wait_first_frame(root, proc, previous_launches)
+                                check['first_frame_event'] = event
+                                timed_step(rig, step, scenario, output, frames_dir, check,
+                                           first_frame=first_frame)
+                            else:
+                                time.sleep(step.get('wait', .4))
+                                rig.shot(shot)
+                                if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
+                                    deadline = time.monotonic() + 10
+                                    while time.monotonic() < deadline and not condition(shot, step, scenario['region'])[0]:
+                                        require(proc.poll() is None, f'App exited: {proc.returncode}')
+                                        time.sleep(.2)
+                                        rig.shot(shot)
                         if (('max_ms' not in step and 'text' in step)
                                 or set(step) & {'text_absent', 'text_order', 'declared_tree_roots'}):
                             check['text'] = text(shot, step.get('region', scenario['region']))

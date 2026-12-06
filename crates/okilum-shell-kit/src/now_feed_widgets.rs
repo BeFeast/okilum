@@ -73,15 +73,19 @@ pub fn sidebar_link(
     count: usize,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = if count == 0 {
+        SharedString::from(label)
+    } else {
+        format!("{label}  {count}").into()
+    };
     Button::new(id)
         .ghost()
         .small()
-        .justify_start()
-        .label(if count == 0 {
-            label.into()
-        } else {
-            format!("{label}  {count}")
-        })
+        .h(px(crate::reader_sidebar::tree_chrome::TREE_ROW_HEIGHT))
+        .px_3()
+        .accessibility_label(label.clone())
+        // Button centers its inner content independently of the outer alignment.
+        .child(div().w_full().line_height(gpui::relative(1.)).child(label))
         .on_click(on_click)
         .into_any_element()
 }
