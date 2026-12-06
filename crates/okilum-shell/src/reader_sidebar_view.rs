@@ -1415,6 +1415,9 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.prioritize_document_paint() {
+            return div().flex_1().min_h_0().into_any_element();
+        }
         if self.project_navigation.active.is_some() {
             return div().into_any_element();
         }

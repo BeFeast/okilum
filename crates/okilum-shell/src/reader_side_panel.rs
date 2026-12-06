@@ -106,7 +106,9 @@ impl Render for SidePanel {
         let body = self
             .reader
             .update(cx, |reader, cx| {
-                if left {
+                if reader.prioritize_document_paint() {
+                    div().into_any_element()
+                } else if left {
                     reader.render_sidebar(window, cx)
                 } else if let Some(outline) = file_outline.filter(|_| {
                     reader.pane.file_preview.is_some() && reader.active_timeline().is_none()

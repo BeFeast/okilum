@@ -1119,6 +1119,15 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// The first frame that can show the open note should not spend the draw
+    /// building the full sidebar; the tree or Areas list catches up on the
+    /// next frame once the document has painted (#3563).
+    pub(super) fn prioritize_document_paint(&self) -> bool {
+        self.document_ready() && !self.document_painted
+    }
+}
+
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pane.editing.is_some() {
@@ -1155,21 +1164,24 @@ impl Render for Reader {
         let sync_started = std::time::Instant::now();
         let sync_timing =
             platform::text_diagnostics::time(platform::text_diagnostics::Work::ReaderUiSync);
-        if self
-            .tree
-            .set_note_titles(reader_ui_state::tree_note_titles(cx))
-        {
-            self.tree_sticky.clear();
-            self.tree_earlier_roots.clear();
-            self.tree_revealed.clear();
+        let defer_sidebar = self.prioritize_document_paint();
+        if !defer_sidebar {
+            if self
+                .tree
+                .set_note_titles(reader_ui_state::tree_note_titles(cx))
+            {
+                self.tree_sticky.clear();
+                self.tree_earlier_roots.clear();
+                self.tree_revealed.clear();
+            }
+            self.prepare_tree_follow(cx);
+            self.sync_tree();
+            self.schedule_tree_follow(cx);
+            self.sync_sidebar(cx);
+            self.ensure_now_feed(cx);
+            self.ensure_now_waiting(window, cx);
+            self.sync_agent_document(cx);
         }
-        self.prepare_tree_follow(cx);
-        self.sync_tree();
-        self.schedule_tree_follow(cx);
-        self.sync_sidebar(cx);
-        self.ensure_now_feed(cx);
-        self.ensure_now_waiting(window, cx);
-        self.sync_agent_document(cx);
         let restore_tree_focus = self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
@@ -2037,7 +2049,11 @@ impl Reader {
                                     if this.perf_probe.is_some() {
                                         this.drive_perf_probe(document_ready, window, cx);
                                     }
+                                    let painted = this.document_painted;
                                     this.document_painted |= document_ready;
+                                    if document_ready && !painted {
+                                        cx.defer_in(window, |_, _, cx| cx.notify());
+                                    }
                                 });
                                 let drag_view = view.clone();
                                 window.on_mouse_event(

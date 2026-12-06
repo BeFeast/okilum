@@ -1091,6 +1091,14 @@ pub fn run() {
         std::process::exit(code);
     }
     let diagnostics = reader_diagnostics::Trace::new_at(None, None, process_start);
+    if let Ok(click_wall_ms) = std::env::var("OKILUM_LAUNCHER_CLICK_WALL_MS") {
+        if let Ok(click_wall_ms) = click_wall_ms.parse::<f64>() {
+            diagnostics.event(
+                "launcher_click",
+                serde_json::json!({ "click_wall_ms": click_wall_ms }),
+            );
+        }
+    }
     // A QA binary built with GPUI test-support behaves differently (#1043).
     diagnostics.event(
         "build_info",
