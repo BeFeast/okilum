@@ -1194,8 +1194,8 @@ impl Reader {
         } else if mode == reader_sidebar::LeftMode::Areas {
             &SidebarAction::ALL[..0]
         } else if mode == reader_sidebar::LeftMode::Tree && project.is_none() {
-            // Creation and Collapse all have permanent slots beside Vault Index.
-            &SidebarAction::ALL[4..]
+            // Every tree action, Show hidden included, lives in the Vault Index row.
+            &SidebarAction::ALL[..0]
         } else {
             SidebarAction::available()
         };
