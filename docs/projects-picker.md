@@ -135,8 +135,10 @@ and requires the conflict to be resolved before opening the conversation.
 
 Choose an existing thread from the project, or create an idle Manager thread
 and save its binding. Creation waits for the first question in the composer.
-In a vault with a portfolio, choosing a Manager for a project without a
-portfolio row adds a row scoped to the project's environment and project ID.
+Choosing a Manager for a project without a portfolio row adds a row scoped to
+its T3 environment and project ID. If the vault has no portfolio yet, Okilum
+creates one for the binding and retains pinned and title-based discovery for
+the other projects.
 
 For linked threads the conversation uses the native relay and the composer
 sends through T3 MCP. A lost response retains the original request ID, and

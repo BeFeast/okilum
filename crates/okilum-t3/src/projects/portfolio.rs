@@ -38,6 +38,9 @@ impl Cadence {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Portfolio {
     projects: BTreeMap<String, Goal>,
+    /// Bootstrapped bindings leave discovery available for other projects.
+    #[serde(default)]
+    pub discover_unbound_managers: bool,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]

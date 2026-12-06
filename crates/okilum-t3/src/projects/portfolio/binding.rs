@@ -23,11 +23,16 @@ impl ManagerBindingEdit {
     pub fn open(vault: &Path, entry: &T3Entry, environment: &str, project: &str) -> Result<Self> {
         let root = vault.canonicalize()?;
         let path = root.join(GOALS);
-        ensure!(
-            path.canonicalize()? == path,
-            "Portfolio path has changed or contains a symlink"
-        );
-        let source = std::fs::read_to_string(&path)?;
+        let bootstrap = !Portfolio::source_present(&root);
+        let source = if bootstrap {
+            "discover_unbound_managers: true\nprojects: {}\n".to_owned()
+        } else {
+            ensure!(
+                path.canonicalize()? == path,
+                "Portfolio path has changed or contains a symlink"
+            );
+            std::fs::read_to_string(&path)?
+        };
         let portfolio =
             Portfolio::from_source(&root, &root, &source).context("Cannot read the portfolio")?;
         let (slug, new_row) = match portfolio
@@ -51,7 +56,7 @@ impl ManagerBindingEdit {
                 (slug, Some(row))
             }
         };
-        Ok(Self {
+        let mut edit = Self {
             root,
             path,
             source,
@@ -61,11 +66,26 @@ impl ManagerBindingEdit {
             project: project.into(),
             linked: entry.peer.is_some(),
             title: format!("{} Manager", entry.project.name),
-        })
+        };
+        if bootstrap {
+            // Record the unbound target before launching so a lost reply cannot
+            // turn the newly created thread into a title-based Manager.
+            let relative = Path::new(GOALS);
+            let seed = edit.updated(None)?;
+            okilum_core::note_files::create_folders(&edit.root, relative.parent().unwrap(), false)?;
+            okilum_core::note_files::create_attachment_with_source(
+                &edit.root,
+                relative,
+                seed.as_bytes(),
+            )?;
+            edit.source = seed;
+            edit.new_row = None;
+        }
+        Ok(edit)
     }
 
-    fn updated(&self, thread: &str) -> Result<String> {
-        let thread = crate::projects::thread_id(thread)?;
+    fn updated(&self, thread: Option<&str>) -> Result<String> {
+        let thread = thread.map(crate::projects::thread_id).transpose()?;
         let mut expected: Value = serde_yaml::from_str(&self.source)?;
         let mut parser = Parser::new();
         parser.set_language(&tree_sitter_yaml::LANGUAGE.into())?;
@@ -84,7 +104,7 @@ impl ManagerBindingEdit {
         let encoded = serde_json::to_string(&thread)?;
         let mut updated = self.source.clone();
         if let Some(mut row) = self.new_row.clone() {
-            row["manager_thread"] = Value::String(thread);
+            row["manager_thread"] = serde_yaml::to_value(thread)?;
             let entry = format!("{}: {}", self.slug, serde_json::to_string(&row)?);
             insert_pair(&mut updated, projects, &entry)?;
             expected["projects"][&self.slug] = row;
@@ -100,7 +120,7 @@ impl ManagerBindingEdit {
                 },
                 None => insert_pair(&mut updated, goal, &format!("manager_thread: {encoded}"))?,
             }
-            expected["projects"][&self.slug]["manager_thread"] = Value::String(thread);
+            expected["projects"][&self.slug]["manager_thread"] = serde_yaml::to_value(thread)?;
         }
         ensure!(
             serde_yaml::from_str::<Value>(&updated)? == expected,
@@ -110,7 +130,7 @@ impl ManagerBindingEdit {
     }
 
     pub fn save(self, state: &Path, thread: &str) -> Result<Portfolio> {
-        let updated = self.updated(thread)?;
+        let updated = self.updated(Some(thread))?;
         ensure!(
             self.path.canonicalize()? == self.path,
             "Portfolio path changed"
@@ -134,7 +154,7 @@ impl ManagerBindingEdit {
         origin: &str,
     ) -> Result<Portfolio> {
         use std::{fs::OpenOptions, io::Write};
-        self.updated("manager-binding-preview")?;
+        self.updated(Some("manager-binding-preview"))?;
         let peer = self.linked.then_some(self.environment.as_str());
         let hash = Sha256::digest(serde_json::to_vec(&(
             origin,
@@ -252,7 +272,7 @@ mod tests {
         let entry = entry("cedar", "/workspace/cedar");
         let edit = ManagerBindingEdit::open(&root, &entry, "peer", "cedar").unwrap();
         let expected = SOURCE.replace("manager_thread: null", "manager_thread: \"cedar-manager\"");
-        assert_eq!(edit.updated("cedar-manager").unwrap(), expected);
+        assert_eq!(edit.updated(Some("cedar-manager")).unwrap(), expected);
         let state = temp.path().join("state");
         let saved = edit.save(&state, "cedar-manager").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);

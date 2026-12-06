@@ -176,7 +176,7 @@ impl Directory {
         }
         // An available portfolio is authoritative for unbound T3 projects,
         // including linked projects that have yet to get their first row.
-        if self.portfolio.is_some() {
+        if !self.discovers_unbound_managers() {
             return ManagerMatch::None;
         }
         let threads: Vec<_> = self.threads_for(entry).collect();
@@ -187,6 +187,12 @@ impl Directory {
             }
             pinned => pinned,
         }
+    }
+
+    pub(super) fn discovers_unbound_managers(&self) -> bool {
+        self.portfolio
+            .as_ref()
+            .is_none_or(|portfolio| portfolio.discover_unbound_managers)
     }
 }
 
