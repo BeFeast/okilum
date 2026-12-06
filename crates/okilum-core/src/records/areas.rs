@@ -77,6 +77,7 @@ pub fn build<'a>(
         related: BTreeMap::new(),
         layout,
     };
+    let mut related = BTreeMap::<String, Vec<_>>::new();
     for entry in &vault.entries {
         let path = entry.path.as_str();
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -93,51 +94,47 @@ pub fn build<'a>(
             .filter_map(|(i, domain)| suffix(path, &domain.path).map(|relative| (i, relative)))
             .min_by_key(|(_, relative)| relative.len())
         {
-            if !relative.contains('/') {
-                if markdown {
-                    areas[index].now.push(entry);
-                    if relative == "@index.md" {
-                        areas[index].home = Some(path);
-                    }
-                }
-            } else if let Some((context, rest)) = relative.split_once('/') {
-                let context = areas[index].contexts.entry(context).or_default();
+            let area = &mut areas[index];
+            if let Some((context, rest)) = relative.split_once('/') {
+                let context = area.contexts.entry(context).or_default();
                 if entry.kind != EntryKind::Directory {
                     context.now.push((rest, entry));
                     if markdown && rest == "@index.md" {
                         context.home = Some(path);
                     }
                 }
-            }
-            continue;
-        }
-        if !markdown {
-            continue;
-        }
-        if let Some((domain, rest)) =
-            suffix(path, &layout.roots.log).and_then(|p| p.split_once('/'))
-        {
-            if let Some((context, rest)) = rest.split_once('/') {
-                if let Some(index) = layout.domains.iter().position(|area| area.id == domain) {
-                    let fields = paths.project(path);
-                    let date = builder
-                        .field(path, "date")
-                        .and_then(|value| value.as_date());
-                    areas[index]
-                        .contexts
-                        .entry(context)
-                        .or_default()
-                        .journal
-                        .push(JournalEntry {
-                            path,
-                            date: date.or(fields.date).or_else(|| layout::leading_date(name)),
-                            kind: fields
-                                .kind
-                                .or_else(|| rest.split_once('/').map(|(kind, _)| kind))
-                                .unwrap_or("Other"),
-                        });
+            } else if entry.kind == EntryKind::Directory {
+                area.contexts.entry(relative).or_default();
+            } else if markdown {
+                area.now.push(entry);
+                if relative == "@index.md" {
+                    area.home = Some(path);
                 }
             }
+            continue;
+        }
+        if let Some((domain, relative)) =
+            suffix(path, &layout.roots.log).and_then(|p| p.split_once('/'))
+        {
+            let Some(index) = layout.domains.iter().position(|area| area.id == domain) else {
+                continue;
+            };
+            if let Some((context, rest)) = relative.split_once('/')
+                && markdown
+            {
+                let fields = paths.project(path);
+                let date = builder.field(path, "date").and_then(|value| value.as_date());
+                areas[index].contexts.entry(context).or_default().journal.push(JournalEntry {
+                    path,
+                    date: date.or(fields.date).or_else(|| layout::leading_date(name)),
+                    kind: fields.kind.or_else(|| rest.split_once('/').map(|(kind, _)| kind))
+                        .unwrap_or("Other"),
+                });
+            } else if entry.kind == EntryKind::Directory && !relative.contains('/') {
+                areas[index].contexts.entry(relative).or_default();
+            }
+        } else if !markdown {
+            continue;
         } else if suffix(path, &layout.roots.knowledge).is_some() {
             for value in
                 builder
@@ -148,10 +145,10 @@ pub fn build<'a>(
                         value => std::slice::from_ref(value),
                     })
             {
-                if let Value::Link(link) = value {
-                    if let Resolution::Resolved { path: home } = link.resolve(vault, path) {
-                        builder.related.entry(home).or_default().push(path);
-                    }
+                if let Value::Link(link) = value
+                    && let Resolution::Resolved { path: home } = link.resolve(vault, path)
+                {
+                    related.entry(home).or_default().push(path);
                 }
             }
             for area in builder.matching_areas(path) {
@@ -163,6 +160,7 @@ pub fn build<'a>(
             }
         }
     }
+    builder.related = related;
     Ok(layout
         .domains
         .iter()
@@ -516,8 +514,18 @@ mod tests {
         write("log/health/survey/decisions/unfiled.md", "---\ndate: 2026-04-21\n---\n# Adopt survey");
         write("knowledge/unrelated.md", "---\narea: Health\nrelated_to: ['[[state/health/survey/@index]]']\n---\n# Unrelated");
         write("inbox/@index.md", "# The unrelated index");
+        write(
+            "state/health/ambiguous/@index.md",
+            "# Context\n\n## Ключевые знания\n\n- [[guide]]\n\n## Other\n\n- [[knowledge/unrelated]]",
+        );
+        write("knowledge/first/guide.md", "# First guide");
+        write("knowledge/second/guide.md", "# Second guide");
         let tree = project(root.path());
         let health = children(row(&tree, "Health"));
+        assert_eq!(
+            children(row(health, "ambiguous")).len(), 1,
+            "ambiguous targets and links in another section stay out of Knowledge"
+        );
         let context = row(health, "survey");
         assert!(matches!(context, Node::Branch { home: None, .. }));
         assert_eq!(children(context).len(), 1, "an unresolved path does not create a home or Knowledge layer");

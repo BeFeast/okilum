@@ -23,7 +23,7 @@ steps:
   - id: builtin-expanded
     region: [0, 175, 260, 300]
     text_order: [Health, Now, sleep, More, Knowledge, Sources]
-    text_absent: All files
+    text_absent: All
   - id: builtin-domain-no-draft-warning
     region: [960, 650, 405, 90]
     text_absent: Could not check saved drafts

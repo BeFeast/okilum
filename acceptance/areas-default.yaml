@@ -36,9 +36,13 @@ ready_text: Check the weather
 wait_for_vault: 20
 steps:
   - id: areas-default
-    region: [0, 95, 255, 380]
-    text_order: [Areas, Files, Now, Inbox, Dev, Health]
-    text_absent: All files
+    hover: [400, 140]
+    region: [0, 128, 255, 290]
+    text_order: [Now 1, Inbox 1, Dev, Health]
+    text_absent: All
+  - id: files-is-the-second-tab
+    region: [99, 98, 42, 27]
+    text: Files
   - id: open-area
     click_word: Health
     click_region: [0, 175, 250, 160]
@@ -61,7 +65,7 @@ steps:
     click_region: [0, 175, 250, 500]
   - id: context-knowledge
     click_word: Knowledge
-    click_region: [0, 325, 250, 45]
+    click_region: [0, 421, 250, 35]
     region: [0, 175, 250, 530]
     text_order: [Evening light, Quiet room, More]
   - id: sources
