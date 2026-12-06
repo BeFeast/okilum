@@ -46,6 +46,9 @@ steps:
     keys: [Down]
     mods: [ctrl]
     text: Survey results
+  - id: disconnect-t3-in-files
+    t3_disconnect: true
+    text: Survey results
   - id: restore-files
     restart: session
     wait: 2
@@ -55,6 +58,7 @@ steps:
     region: [0, 98, 260, 540]
     text_order: [Research, Fieldwork]
   - id: pick-project-again
+    t3_reconnect: true
     keys: [p]
     mods: [ctrl, alt]
     wait: 2

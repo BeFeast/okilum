@@ -53,7 +53,7 @@ steps:
     text: Printing Room
   - id: project
     click_word: Ceramic
-    click_region: [414, 235, 365, 40]
+    click_region: [414, 374, 365, 63]
     wait: 2
     text_order: [Ceramic Studio, Prepare the kiln]
   - id: restore-project
