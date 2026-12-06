@@ -5,6 +5,7 @@ features: {agents: true}
 preferences: {note_open_mode: read}
 ready_text: Workspace entry
 region: [0, 38, 1366, 725]
+rig: {persistent_pointer: true}
 generate:
   - path: state/dev/portfolio/goals.yaml
     kind: text
@@ -146,11 +147,15 @@ steps:
     region: [806, 38, 560, 720]
     text_order: [Cedar Lead, Earlier linked reply, Write to manager, Send]
     t3_sends: []
-  - id: send-to-linked-goal
-    click: [860, 741]
+  - id: compose-for-linked-goal
+    click: [860, 740]
     type: Confirm harvest timing.
-    keys_after_type: [Return]
-    wait: 2
+    region: [806, 700, 560, 68]
+    text: Confirm harvest timing
+    t3_sends: []
+  - id: send-to-linked-goal
+    click: [1333, 747]
+    wait: 3
     region: [806, 38, 560, 720]
     text_order: [Confirm harvest timing, Linked manager reply]
     t3_commands: 0
