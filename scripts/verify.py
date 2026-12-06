@@ -1350,6 +1350,7 @@ def run_app(args, scenario, output, result):
                             if 'open_args' in step:
                                 argv = [
                                     a.replace('{vault}', str(vault))
+                                     .replace('{scratch}', str(root))
                                      .replace('{companion}', str(companion or ''))
                                      .replace('{outside_file}', str(outside_file))
                                     for a in step['open_args']
@@ -1608,16 +1609,18 @@ def run_app(args, scenario, output, result):
                             check['t3_tracked'] = t3.tracked(rule['project'])
                             check['t3_mutations'] = list(t3.mutations)
                             require(not t3.violations and check['t3_tracked'] == rule['paths'], check)
-                        if 'vault_paths' in step:
-                            rule = step['vault_paths']
-                            check['vault_paths'] = {
-                                path: (vault / path).exists()
+                        for paths_key, directory in (('vault_paths', vault), ('scratch_paths', root)):
+                            if paths_key not in step:
+                                continue
+                            rule = step[paths_key]
+                            check[paths_key] = {
+                                path: (directory / path).exists()
                                 for path in rule.get('present', []) + rule.get('absent', [])}
-                            require(all(check['vault_paths'][p] for p in rule.get('present', []))
-                                    and not any(check['vault_paths'][p] for p in rule.get('absent', [])),
+                            require(all(check[paths_key][p] for p in rule.get('present', []))
+                                    and not any(check[paths_key][p] for p in rule.get('absent', [])),
                                     check)
                             for path, needle in rule.get('contains', {}).items():
-                                require(needle in (vault / path).read_text(encoding='utf-8'),
+                                require(needle in (directory / path).read_text(encoding='utf-8'),
                                         {**check, 'missing_text': {path: needle}})
                         if 'outside_paths' in step:
                             require(outside_dir is not None, 'outside_paths needs outside_generate or outside_note')

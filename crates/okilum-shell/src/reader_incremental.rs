@@ -282,6 +282,9 @@ impl Reader {
                                 this.sync_tree();
                             }
                             this.quick_open.inventory = Some(inventory);
+                            if !batch.affected.is_empty() || batch.topology_changed {
+                                this.sync_layout_search(window, cx);
+                            }
                             this.refresh_quick_open(cx);
                             let live_moved = this.apply_live_moves(&path_moves, window, cx);
                             if !live_moved

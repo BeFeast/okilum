@@ -2090,6 +2090,7 @@ impl Reader {
         } else if created_note && self.pane.editing.is_none() {
             self.toggle_source(window, cx);
         }
+        self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
         if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
             trace.event("document_published", serde_json::json!({ "notes": self.vault.notes.len(), "warm": warm, "unreadable": self.vault.unreadable.len() }));
@@ -3421,6 +3422,7 @@ impl Reader {
                 self.loading.as_mut().unwrap().network_poll_unavailable = false;
                 self.loading.as_mut().unwrap().active = false;
                 self.loading.as_mut().unwrap().warnings = warnings;
+                self.sync_layout_search(window, cx);
                 self.refresh_quick_open(cx);
                 self.check_stignore(window, cx);
                 self.loading.as_mut().unwrap().phase = "Ready".into();

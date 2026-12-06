@@ -915,6 +915,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-search"
+version = "0.1.0"
+dependencies = [
+ "rust-stemmers",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tantivy",
+ "walkdir",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6614,6 +6627,8 @@ name = "okilum-shell-kit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-lock",
+ "brain-search",
  "dirs 6.0.0",
  "flate2",
  "gpui-base",

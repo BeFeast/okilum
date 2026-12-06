@@ -44,11 +44,14 @@ steps:
     region: [0, 90, 275, 45]
     text: Areas
   - id: open-single-file-window
-    open_args: ["--single-file", "{vault}/state/health/@index.md"]
+    open_args: ["--index-dir", "{scratch}/single-file-index", "--single-file", "{vault}/state/health/@index.md"]
     wait: 6
     region: [683, 0, 683, 768]
     text: Opened as a single file while the vault stays open
     text_absent: Vault Anchor Note
+    scratch_paths:
+      present: [index/brain-search/tantivy/meta.json]
+      absent: [single-file-index/brain-search]
   - id: vault-window-untouched
     region: [0, 0, 683, 768]
     text: The open vault window stays on Alpha
