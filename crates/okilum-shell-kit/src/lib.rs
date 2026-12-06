@@ -19,7 +19,6 @@ pub mod count_label;
 pub mod draft_storage;
 pub mod draft_title;
 pub mod draft_types;
-pub mod file_glyph;
 pub mod font_role;
 pub mod layout_search;
 pub mod lucide;

@@ -1754,15 +1754,12 @@ impl Reader {
                         EntryKind::Directory if row.depth == 0 && row.nested_boundary.is_none() => {
                             None
                         }
-                        EntryKind::Directory if row.expanded => {
-                            Some(Icon::new(IconName::FolderOpen))
-                        }
-                        EntryKind::Directory => Some(Icon::new(IconName::Folder)),
+                        EntryKind::Directory if row.expanded => Some(IconName::FolderOpen),
+                        EntryKind::Directory => Some(IconName::Folder),
                         // The folder's index note has its own glyph (#1512).
-                        EntryKind::Markdown if row.index => Some(Icon::new(IconName::BookOpen)),
-                        EntryKind::Markdown | EntryKind::Attachment => {
-                            Some(okilum_shell_kit::file_glyph::for_path(&row.path))
-                        }
+                        EntryKind::Markdown if row.index => Some(IconName::BookOpen),
+                        EntryKind::Markdown => Some(IconName::FileText),
+                        EntryKind::Attachment => Some(IconName::File),
                     };
                     let group = SharedString::from(format!("tree-row-{}", row.path));
                     let pinnable =
@@ -1875,7 +1872,7 @@ impl Reader {
                             div().w(px(14.)).flex_none().into_any_element()
                         })
                         .when_some(icon, |d, icon| {
-                            d.child(icon.small().text_color(p.text_muted))
+                            d.child(Icon::new(icon).small().text_color(p.text_muted))
                         })
                         .when(vault_name.is_some(), |d| d.child(brand::logo(14., cx)))
                         .child(
