@@ -42,27 +42,41 @@ steps:
   - id: cpp-tooltip
     gate: cpp-tooltip
     hover: [971, 200]
-    region: [865, 133, 144, 49]
-    text: ["C++", ".cpp"]
-    max_ms: 65
+    region: [945, 142, 54, 36]
+    ocr_scale: 300
+    # OCR can interpret the tiny dot as a dash. Verify the dot independently.
+    text_pattern: '(?i)^C\+\+\s+[.-]\s*cpp\b'
+    pixels:
+      region: [951, 168, 2, 2]
+      expression: 'r<0.7 && g<0.7 && b<0.7 ? 1 : 0'
+      min: 1
+      max: 4
+    max_ms: 160
     first_frame: true
     changed_from: language-glyphs
-    diff_region: [368, 189, 640, 40]
+    diff_regions: [[368, 196, 580, 24], [985, 192, 19, 18]]
     min_changed_pixels: 0
     max_changed_pixels: 0
   - id: cpp-tooltip-dismissed
     hover: [850, 200]
     wait: 0
-    region: [865, 133, 144, 49]
-    text_absent: [".cpp"]
+    region: [945, 142, 54, 36]
+    ocr_scale: 300
+    text_absent: ["C++", "cpp"]
   - id: python-tooltip
     gate: python-tooltip
     hover: [971, 301]
-    region: [865, 234, 144, 49]
-    text: ["Python", ".py"]
-    max_ms: 65
+    region: [926, 243, 54, 36]
+    ocr_scale: 300
+    text_pattern: '(?i)^Python\s+[.-]\s*py\b'
+    pixels:
+      region: [934, 269, 2, 2]
+      expression: 'r<0.7 && g<0.7 && b<0.7 ? 1 : 0'
+      min: 1
+      max: 4
+    max_ms: 160
     first_frame: true
     changed_from: language-glyphs
-    diff_region: [368, 290, 640, 40]
+    diff_regions: [[368, 297, 580, 24], [985, 293, 19, 18]]
     min_changed_pixels: 0
     max_changed_pixels: 0

@@ -211,10 +211,10 @@ def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
     return metrics
 
 
-def text(path, region):
+def text(path, region, scale=200):
     x, y, width, height = region
     image = command('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
-                    '+repage', '-resize', '200%', 'png:-', capture_output=True).stdout
+                    '+repage', '-resize', f'{scale}%', 'png:-', capture_output=True).stdout
     return command('tesseract', 'stdin', 'stdout', '--psm', '6', input=image,
                    capture_output=True).stdout.decode()
 
@@ -769,12 +769,12 @@ def check_declared_tree_roots(vault, visible, check):
 def condition(path, rule, default_region):
     """Does the screenshot satisfy a step's `text` and/or `pixels` rule? (ok, details)"""
     details, ok = {}, True
-    if 'text' in rule:
-        details['text'] = text(path, rule.get('region', default_region))
-        needles = rule['text']
-        if isinstance(needles, str):
-            needles = [needles]
-        ok = ok and all(needle in details['text'] for needle in needles)
+    if set(rule) & {'text', 'text_pattern'}:
+        details['text'] = text(path, rule.get('region', default_region), rule.get('ocr_scale', 200))
+        if 'text' in rule:
+            ok = rule['text'] in details['text']
+        if 'text_pattern' in rule:
+            ok = ok and re.search(rule['text_pattern'], details['text']) is not None
     if 'pixels' in rule:
         spec = rule['pixels']
         details['pixels'] = pixels(path, spec['region'], spec['expression'])
@@ -859,7 +859,8 @@ def timed_step(rig, step, scenario, output, scratch, check):
     upper bound (`ms_lower` is when that grab started). The condition must be
     false in a frame taken before the action, or an unfired action would pass."""
     name, region = step['id'], scenario['region']
-    require('text' in step or 'pixels' in step, f'Timed step {name} needs a text or pixels condition')
+    require(set(step) & {'text', 'text_pattern', 'pixels'},
+            f'Timed step {name} needs a text or pixels condition')
     probe = step.get('probe')
     cache = {}
 
@@ -1592,7 +1593,8 @@ def run_app(args, scenario, output, result):
                                     rig.shot(shot)
                         if (('max_ms' not in step and 'text' in step)
                                 or set(step) & {'text_absent', 'text_order', 'declared_tree_roots'}):
-                            check['text'] = text(shot, step.get('region', scenario['region']))
+                            check['text'] = text(shot, step.get('region', scenario['region']),
+                                                 step.get('ocr_scale', 200))
                             if 'max_ms' not in step and 'text' in step:
                                 require(step['text'] in check['text'], check)
                             if 'text_absent' in step:
@@ -1812,8 +1814,9 @@ def run_app(args, scenario, output, result):
                                             'png:-', capture_output=True).stdout
                             diff = output / f'{name}-diff.png'
                             diff.write_bytes(delta)
-                            region = step.get('diff_region', scenario['region'])
-                            check['changed_pixels'] = pixels(diff, region, 'max(r,max(g,b))>0.08?1:0')
+                            regions = step.get('diff_regions', [scenario['region']])
+                            check['changed_pixels'] = sum(
+                                pixels(diff, region, 'max(r,max(g,b))>0.08?1:0') for region in regions)
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
                         if 'distinct_pixels' in step:

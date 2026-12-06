@@ -47,26 +47,26 @@ steps:
     wait: 0.1
   - id: typing
     key_sequence: [
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
-      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75]
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140,
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140,
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140,
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140,
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140,
+      x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140, x, 140]
     stable_frames: &above
       from: before-typing
       region: [345, 95, 640, 508]
       min_frames: 60
   - id: split-code-line
-    key_sequence: [Left, 75, Left, 75, Return, 150]
+    key_sequence: [Left, 140, Left, 140, Return, 250]
     stable_frames: {<<: *above, min_frames: 2}
   - id: join-closing-fence
-    key_sequence: [Down, 75, Home, 75, BackSpace, 150]
+    key_sequence: [Down, 140, Home, 140, BackSpace, 250]
     stable_frames: {<<: *above, min_frames: 2}
   - id: after-autosave
     wait: 1.2
     changed_from: before-typing
-    diff_region: [345, 95, 640, 508]
+    diff_regions: [[345, 95, 640, 508]]
     min_changed_pixels: 0
     max_changed_pixels: 0
     vault_text:

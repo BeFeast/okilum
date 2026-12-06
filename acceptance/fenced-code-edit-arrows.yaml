@@ -15,59 +15,62 @@ steps:
   - {id: start, keys: [Home], mods: [ctrl], wait: 0}
   - id: opening-fence-end
     keys: [Down, End]
-    wait: 0
-  - id: opening-up
-    gate: opening-up
-    keys: [Up]
-    wait: 0
-    pixels: &opening-up
-      region: [406, 103, 4, 17]
+    max_ms: 1100
+    pixels: &opening-end
+      region: [406, 123, 4, 17]
       expression: 'r<0.2 && g<0.2 && b<0.2 ? 1 : 0'
       min: 27
       max: 48
+  - id: opening-up
+    gate: opening-up
+    keys: [Up]
+    max_ms: 1100
+    pixels:
+      <<: *opening-end
+      region: [406, 103, 4, 17]
   - id: opening-back-from-up
     gate: opening-back-from-up
     keys: [Down]
-    wait: 0
-    pixels: &opening-end
-      <<: *opening-up
-      region: [406, 123, 4, 17]
+    max_ms: 1100
+    pixels: *opening-end
+  - {id: opening-reposition, keys: [Home], mods: [ctrl], wait: 0}
+  - {id: opening-fence-end-again, keys: [Down, End], max_ms: 1100, pixels: *opening-end}
   - id: opening-down
     gate: opening-down
     keys: [Down]
-    wait: 0
-    pixels: &opening-down
-      <<: *opening-up
+    max_ms: 1100
+    pixels:
+      <<: *opening-end
       region: [406, 143, 4, 17]
   - id: opening-back-from-down
     gate: opening-back-from-down
     keys: [Up]
-    wait: 0
+    max_ms: 1100
     pixels: *opening-end
   - {id: closing-start, keys: [Home], mods: [ctrl], wait: 0}
   - id: closing-fence-end
     keys: [Down, Down, Down, Down, End]
-    wait: 0
+    max_ms: 1100
     pixels: &closing-end
-      <<: *opening-up
+      <<: *opening-end
       region: [383, 183, 4, 17]
   - id: closing-up
     keys: [Up]
-    wait: 0
+    max_ms: 1100
     pixels:
       <<: *closing-end
       region: [383, 163, 4, 17]
   - id: closing-back-from-up
     keys: [Down]
-    wait: 0
+    max_ms: 1100
     pixels: *closing-end
   - id: closing-down
     keys: [Down]
-    wait: 0
+    max_ms: 1100
     pixels:
       <<: *closing-end
       region: [383, 203, 4, 17]
   - id: closing-back-from-down
     keys: [Up]
-    wait: 0
+    max_ms: 1100
     pixels: *closing-end
