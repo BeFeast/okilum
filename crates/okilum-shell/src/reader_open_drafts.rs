@@ -90,6 +90,9 @@ impl Reader {
         let minute = reader_sidebar::now() / 60;
         if self.open_drafts.minute != minute {
             self.open_drafts.minute = minute;
+            if !self.open_drafts.scratch.is_empty() {
+                self.load_open_drafts(cx);
+            }
             if self.panels.notes
                 && (!self.open_drafts.scratch.is_empty() || !self.open_drafts.vault.is_empty())
             {

@@ -411,13 +411,30 @@ fn prepare_first_existing_document(
         )
     })?;
     drop(resolve_phase);
+    let scratch = opts.session_directory.as_deref().is_some_and(|state| {
+        okilum_shell_kit::draft_storage::Storage::new(state).contains(&canonical_path)
+    });
+    if scratch {
+        anyhow::ensure!(
+            canonical_path.is_file()
+                && canonical_path.file_name()
+                    != Some(okilum_shell_kit::draft_storage::METADATA.as_ref()),
+            "Open scratch drafts from Open / Drafts."
+        );
+    }
+    let root = if scratch {
+        canonical_path.parent()
+    } else {
+        root
+    };
+    let single_file = opts.single_file || scratch;
     let reusable = opts
         .reusable_roots
         .iter()
         .find(|root| canonical_path.starts_with(root));
     // Direct file delivery uses quick mode. An explicit vault-mode switch
     // prepares the vault and mounts the same typed preview after publication.
-    let quick_file = opts.single_file || root.is_none();
+    let quick_file = single_file || root.is_none();
     if quick_file && canonical_path.is_file() && okilum_core::log::is_log_path(&canonical_path) {
         return prepare_log(&canonical_path, root, cancel);
     }
@@ -428,10 +445,10 @@ fn prepare_first_existing_document(
     {
         return prepare_plain_file(&canonical_path, root, cancel);
     }
-    if opts.single_file && canonical_path.is_dir() {
+    if single_file && canonical_path.is_dir() {
         return prepare_folder_view(&canonical_path, cancel);
     }
-    if opts.single_file || (canonical_path.is_file() && root.is_none() && reusable.is_none()) {
+    if single_file || (canonical_path.is_file() && root.is_none() && reusable.is_none()) {
         let mut intent = reader_open::OpenIntent::validate_cached(&canonical_path, root, None)?;
         intent.single_file = true;
         let rel = intent
@@ -1947,6 +1964,9 @@ impl Reader {
             self.reminder_notifier.reset_banner();
         }
         self.vault_root = pending.intent.root.clone();
+        self.scratch_storage = self.session_directory.as_deref().is_some_and(|state| {
+            okilum_shell_kit::draft_storage::Storage::new(state).contains(&self.vault_root)
+        });
         let opts = &self.loading.as_ref().unwrap().opts;
         self.single_file = pending.intent.single_file;
         if self.single_file {
@@ -8701,8 +8721,12 @@ impl Reader {
         }
     }
 
+    pub(super) fn can_switch_window_mode(&self) -> bool {
+        !self.read_only && !self.scratch_storage
+    }
+
     pub(super) fn switch_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if !self.can_switch_window_mode() {
             return;
         }
         // A folder view has no file yet and still converts to a vault (#3098);
@@ -8742,7 +8766,12 @@ impl Reader {
         self.refresh_single_folder_document(window, cx);
     }
 
-    fn publish_quick_folder(&mut self, vault: Vault, cx: &mut Context<Self>) {
+    fn publish_quick_folder(&mut self, mut vault: Vault, cx: &mut Context<Self>) {
+        if self.scratch_storage {
+            vault
+                .entries
+                .retain(|entry| entry.path != okilum_shell_kit::draft_storage::METADATA);
+        }
         // A content-only watcher event (notably Follow appends) can relist the
         // same shallow folder. Its metadata has no Reader/SidePanel consequence;
         // the open viewer owns source updates independently.

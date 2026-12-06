@@ -369,7 +369,7 @@ impl Reader {
             read_copy_available: self.read_copy_available(),
             use_html: self.pane.use_html,
             markdown_editing: self.pane.editing.as_ref().is_some_and(|e| e.is_markdown()),
-            read_only: self.read_only,
+            read_only: !self.can_switch_window_mode(),
             single_file: self.single_file,
             has_selected_file: !self.selected_file().is_empty(),
             window_mode_label: self.window_mode_label(),

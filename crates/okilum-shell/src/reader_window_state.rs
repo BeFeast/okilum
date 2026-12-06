@@ -129,6 +129,7 @@ impl Reader {
             open_started: None,
             note_body_trace: None,
             session_directory: opts.session_directory.clone(),
+            scratch_storage: false,
             session_records: None,
             title_note: None,
             index_dir,
@@ -385,6 +386,7 @@ impl Reader {
             if window.is_window_active() {
                 reader_open::focused(cx.entity().downgrade(), cx);
                 reader_open_windows::focused(window.window_handle(), cx);
+                this.load_open_drafts(cx);
                 this.recheck_agents_offer(cx);
             }
         })

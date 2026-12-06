@@ -101,7 +101,24 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
     base.restore_workspace = true;
     cx.spawn(async move |cx| {
         let mut opened = false;
+        let state = base
+            .session_directory
+            .clone()
+            .or_else(|| crate::reader_history::state_directory().ok());
+        let scratch = state
+            .as_deref()
+            .map(okilum_shell_kit::draft_storage::Storage::new);
         for window in windows {
+            let path = match &window {
+                Window::Vault { root, .. } | Window::Quick { root, .. } => root,
+                Window::File { path } => path,
+            };
+            if scratch
+                .as_ref()
+                .is_some_and(|storage| storage.contains(path))
+            {
+                continue;
+            }
             let (vault, note) = match window {
                 Window::Vault { root, note } => {
                     opened |= cx

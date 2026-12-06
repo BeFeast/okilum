@@ -1478,6 +1478,17 @@ def run_app(args, scenario, output, result):
                             if 'state_replace' in step:
                                 require(proc is None, 'state_replace requires a stopped app')
                                 replace_vault_text(state, step['state_replace'])
+                            if 'state_write' in step:
+                                require(proc is None, 'state_write requires a stopped app')
+                                for relative, snapshot in step['state_write'].items():
+                                    target = (state / relative).resolve()
+                                    require(target.is_relative_to(state), 'Snapshot must stay inside state')
+                                    snapshot = snapshot.replace('{state}', json.dumps(str(state))[1:-1])
+                                    snapshot = snapshot.replace('{vault}', json.dumps(str(vault))[1:-1])
+                                    target.write_text(snapshot, encoding='utf-8')
+                            if 'state_remove' in step:
+                                require(proc is None, 'state_remove requires a stopped app')
+                                remove_vault_file(state, step['state_remove'])
                             if 'vault_remove' in step:
                                 remove_vault_file(vault, step['vault_remove'])
                             if 'vault_move' in step:
@@ -1508,7 +1519,10 @@ def run_app(args, scenario, output, result):
                             if 'max_ms' not in step and 'text' in step:
                                 require(step['text'] in check['text'], check)
                             if 'text_absent' in step:
-                                require(step['text_absent'] not in check['text'], check)
+                                forbidden = step['text_absent']
+                                if isinstance(forbidden, str):
+                                    forbidden = [forbidden]
+                                require(not any(needle in check['text'] for needle in forbidden), check)
                             if 'text_order' in step:
                                 pos = 0
                                 for needle in step['text_order']:
@@ -1670,6 +1684,8 @@ def run_app(args, scenario, output, result):
                                 expected = {path: source.replace('{t3_created_manager}', f'created-{request}')
                                             for path, source in expected.items()}
                             check['vault_text'] = check_file_text(vault, expected)
+                        if 'state_text' in step:
+                            check['state_text'] = check_file_text(state, step['state_text'])
                         if 'data_text' in step:
                             expected = {path: source.replace('{binary}', str(binary))
                                         for path, source in step['data_text'].items()}

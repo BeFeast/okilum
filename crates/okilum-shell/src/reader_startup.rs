@@ -1048,6 +1048,7 @@ impl Entry {
                     Opts {
                         open_path: Some(file),
                         single_file: true,
+                        existing_path_only: true,
                         session_directory: self.state.directory.clone(),
                         ..Default::default()
                     },

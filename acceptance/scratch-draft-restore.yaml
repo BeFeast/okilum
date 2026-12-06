@@ -1,0 +1,85 @@
+# A previously listed draft disappears while the app is stopped. Legacy
+# window, layout and history snapshots still point at its storage folder.
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+note: '# Orchard landing'
+ready_text: Orchard landing
+region: [0, 0, 1366, 768]
+rig:
+  persistent_pointer: true
+generate:
+  - path: Harvest.md
+    kind: text
+    text: '# Golden pears are ready'
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Orchard Archive"}'
+state_files:
+  - path: untitled/80000000-1000-4000-8000-100000000001/draft.json
+    text: '{"created":1795000000,"number":1}'
+  - path: untitled/80000000-1000-4000-8000-100000000001/Untitled.md
+    text: "Fading lantern rehearsal\n"
+  - path: untitled/80000000-1000-4000-8000-100000000002/draft.json
+    text: '{"created":1795000000,"number":2}'
+  - path: untitled/80000000-1000-4000-8000-100000000002/Untitled.md
+    text: "Harbor notebook survives\n"
+steps:
+  - id: draft-was-listed
+    region: [0, 70, 280, 290]
+    text: Fading lantern rehearsal
+  - id: restart-returns-to-harvest
+    restart: session
+    state_remove: untitled/80000000-1000-4000-8000-100000000001/Untitled.md
+    state_write:
+      open-windows.json: |
+        {"version":1,"roots":["{state}/untitled/80000000-1000-4000-8000-100000000001"],
+         "notes":["Untitled.md"],"single_file":[true]}
+      reader-ui.json: |
+        {"version":1,"appearance":"light","vaults":{
+          "{state}/untitled/80000000-1000-4000-8000-100000000001":{"note":"Untitled.md"},
+          "{vault}":{"note":"Harvest.md","workspace_view":{"files":{"sidebar_tab":"tree"}}}}}
+      update-session.json: |
+        {"schema":1,"last_documents":{
+          "{state}/untitled/80000000-1000-4000-8000-100000000001":"Untitled.md",
+          "{vault}":"Harvest.md"},
+         "quick_roots":["{state}/untitled/80000000-1000-4000-8000-100000000001"],
+         "recent_roots":["{state}/untitled/80000000-1000-4000-8000-100000000001","{vault}"]}
+    text: Golden pears are ready
+    text_absent: [draft.json, Fading lantern rehearsal, Untitled, '80000000', Open folder as vault]
+    state_files:
+      untitled/80000000-1000-4000-8000-100000000001/Untitled.md: 0
+    state_text:
+      untitled/80000000-1000-4000-8000-100000000002/Untitled.md: "Harbor notebook survives\n"
+  - id: only-surviving-draft-in-sidebar
+    region: [0, 40, 278, 310]
+    text_order: [Orchard, Tree, Drafts, Harbor notebook survives]
+    text_absent: [Fading lantern rehearsal, draft.json, Untitled]
+  - id: open-surviving-draft
+    click: [88, 126]
+    wait: 3
+    region: [280, 103, 1086, 600]
+    text: Harbor notebook survives
+    window_title: Okilum — Untitled 2
+  - id: draft-header-uses-human-name
+    click: [709, 22]
+    wait: .8
+    region: [683, 47, 276, 44]
+    text: Drafts
+  - id: draft-chrome-hides-storage
+    text_absent: [draft.json, '80000000', Open folder as vault]
+  - id: no-real-vault-returns-to-start
+    restart: session
+    state_write:
+      open-windows.json: |
+        {"version":1,"roots":["{state}/untitled/80000000-1000-4000-8000-100000000001"],
+         "notes":["Untitled.md"]}
+      update-session.json: |
+        {"schema":1,"last_documents":{
+          "{state}/untitled/80000000-1000-4000-8000-100000000001":"Untitled.md"},
+         "recent_roots":["{state}/untitled/80000000-1000-4000-8000-100000000001"]}
+    text: Filter recent vaults
+    text_absent: [draft.json, '80000000', Fading lantern rehearsal]

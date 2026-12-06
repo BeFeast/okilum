@@ -573,6 +573,7 @@ struct Reader {
     panel_capture: reader_panel_resize::Capture,
     ui_state: reader_ui_state::Session,
     single_file: bool,
+    scratch_storage: bool,
     /// Strict read-only single-file open (#3491): no edit, save, file
     /// mutations, or conversion to a vault.
     read_only: bool,
