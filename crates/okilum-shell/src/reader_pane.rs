@@ -722,6 +722,11 @@ impl Reader {
             .min_w(px(0.))
             .overflow_hidden()
             .relative()
+            .children(
+                self.note_location_for(&other.current_rel)
+                    .filter(|_| other.file_preview.is_none())
+                    .map(|header| self.render_note_location(header, cx)),
+            )
             .child(
                 h_flex()
                     .px_4()

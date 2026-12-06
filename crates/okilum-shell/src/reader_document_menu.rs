@@ -71,7 +71,7 @@ impl Reader {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Option<AnyElement>; 6] {
+    ) -> [Option<AnyElement>; 7] {
         let header = div()
             .debug_selector(|| "document-header-viewport".into())
             .flex_none()
@@ -92,6 +92,8 @@ impl Reader {
         #[cfg(not(any(unix, windows)))]
         let missed_reminders = None;
         [
+            self.note_location()
+                .map(|header| self.render_note_location(header, cx)),
             Some(header),
             self.render_inbox_action(cx),
             banner,
@@ -99,6 +101,83 @@ impl Reader {
             archive_notice,
             missed_reminders,
         ]
+    }
+
+    pub(super) fn note_location(&self) -> Option<&okilum_core::records::note_header::Header> {
+        if self.showing_now_feed() || self.pane.file_preview.is_some() {
+            return None;
+        }
+        self.note_location_for(self.selected_file())
+    }
+
+    pub(super) fn note_location_for(
+        &self,
+        path: &str,
+    ) -> Option<&okilum_core::records::note_header::Header> {
+        if self.single_file {
+            return None;
+        }
+        self.view_query_index.as_ref()?.headers.as_ref()?.get(path)
+    }
+
+    #[inline(never)]
+    pub(super) fn render_note_location(
+        &self,
+        header: &okilum_core::records::note_header::Header,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = brand::palette(cx);
+        let mut line = h_flex()
+            .id("note-location")
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .px_4()
+            .pt_1()
+            .gap_2()
+            .text_sm()
+            .text_color(colors.text_muted);
+        for (index, crumb) in header.area.iter().chain(header.context.iter()).enumerate() {
+            if index > 0 {
+                line = line.child("›");
+            }
+            line = line.child(
+                div()
+                    .id(("note-location-home", index))
+                    .child(crumb.label.clone())
+                    .when_some(crumb.home.clone(), |crumb, home| {
+                        crumb
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_note(&home, None, window, cx);
+                            }))
+                    }),
+            );
+        }
+        if let Some(layer) = header.layer {
+            if header.area.is_some() || header.context.is_some() {
+                line = line.child("›");
+            }
+            line = line.child(
+                div()
+                    .id("note-location-layer")
+                    .cursor_pointer()
+                    .hover(|style| style.underline())
+                    .child(layer)
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_note_in_areas(cx))),
+            );
+        }
+        if let Some(purpose) = &header.purpose {
+            line = line.child(
+                div()
+                    .min_w_0()
+                    .ml_2()
+                    .truncate()
+                    .child(format!("Purpose: {purpose}")),
+            );
+        }
+        line.into_any_element()
     }
 
     #[inline(never)]
@@ -1433,7 +1512,7 @@ fn pinned_surface(pins: AnyElement, surface: AnyElement) -> AnyElement {
 }
 
 #[inline(never)]
-fn note_surface(header: [Option<AnyElement>; 6], main: AnyElement) -> AnyElement {
+fn note_surface(header: [Option<AnyElement>; 7], main: AnyElement) -> AnyElement {
     v_flex()
         .size_full()
         .min_h_0()

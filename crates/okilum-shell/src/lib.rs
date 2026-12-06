@@ -778,6 +778,8 @@ struct Reader {
     tree_focus: FocusHandle,
     now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
+    areas_scroll: UniformListScrollHandle,
+    areas_unfiled_reveal: Option<String>,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
     sidebar: reader_sidebar::State,
