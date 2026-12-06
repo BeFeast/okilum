@@ -229,6 +229,7 @@ impl Reader {
         self.backlink_titles = published.titles.clone();
         reader_drawing::invalidate(&self.vault_root, cx);
         self.invalidate_links();
+        self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
         let source = published.sources.get(&self.pane.current_rel);
         let source_changed =
