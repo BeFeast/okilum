@@ -1182,7 +1182,13 @@ impl Render for Reader {
             self.ensure_now_waiting(window, cx);
             self.sync_agent_document(cx);
         }
-        let restore_tree_focus = self.restore_ui_tree();
+        // Saved tree layout targets the post-sync Tree; do not consume it while
+        // sync_tree is skipped for the first document paint (#3563).
+        let restore_tree_focus = if defer_sidebar {
+            false
+        } else {
+            self.restore_ui_tree()
+        };
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
         self.restore_ui_split(window, cx);
