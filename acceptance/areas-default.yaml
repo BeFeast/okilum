@@ -56,16 +56,13 @@ steps:
     click_region: [0, 175, 250, 500]
     text: Prepare the room
   - id: journal-contents
-    click_word: Journal
-    click_region: [0, 175, 250, 500]
+    click: [44, 410]
     region: [0, 175, 250, 530]
-    text_order: [Journal, Choose a bedtime, Retired sleep plan]
+    text_order: [Choose a bedtime, Retired sleep plan]
   - id: collapse-journal
-    click_word: Journal
-    click_region: [0, 175, 250, 500]
+    click: [44, 410]
   - id: context-knowledge
-    click_word: Knowledge
-    click_region: [0, 421, 250, 35]
+    click: [44, 438]
     region: [0, 175, 250, 530]
     text_order: [Evening light, Quiet room, More]
   - id: sources

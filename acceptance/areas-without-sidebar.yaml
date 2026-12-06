@@ -21,8 +21,8 @@ steps:
     click_region: [0, 174, 260, 108]
     text: Wellness overview
   - id: builtin-expanded
-    region: [0, 175, 260, 300]
-    text_order: [Health, Now, sleep, More, Knowledge, Sources]
+    region: [0, 228, 260, 220]
+    text_order: [Now, sleep, More, Knowledge, Sources]
     text_absent: All
   - id: builtin-domain-no-draft-warning
     region: [960, 650, 405, 90]

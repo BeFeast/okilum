@@ -43,19 +43,20 @@ steps:
     text_order: [decisions, Bedtime window]
     text_absent: Timeline shown as table
   - id: expand-health
-    click: [18, 248]
+    click: [16, 242]
     region: [4, 255, 260, 60]
     text: sleep-tracking
   - id: expand-context
-    click: [31, 276]
+    click: [30, 270]
     region: [4, 285, 260, 62]
     text: state 1
   - id: expand-layer
-    click: [45, 304]
+    click: [44, 298]
     region: [4, 314, 260, 34]
     text: Sleep tracking
   - id: open-project-leaf
-    click: [126, 332]
+    click: [126, 326]
+    wait: 1.5
     text: Logging bedtime and wake time every day.
   - id: reveal-in-tree
     keys: [l]
