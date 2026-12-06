@@ -80,7 +80,7 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target, follow_symlinks=False)
         vendor = fresh / "vendor/gpui-component"
-        vendor.parent.mkdir()
+        vendor.parent.mkdir(exist_ok=True)
         run(["git", "clone", "--quiet", "--shared", str(ROOT / "vendor/gpui-component"),
              str(vendor)], fresh)
         run(["bash", "scripts/vendor-setup.sh"], fresh)
