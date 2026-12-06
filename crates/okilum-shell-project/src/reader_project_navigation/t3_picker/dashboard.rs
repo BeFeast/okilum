@@ -544,12 +544,23 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
         )
     } else if let Some(entry) = entry {
         show_open_in_t3 = folder.is_none() || entry.project.appearance.executor_project.is_some();
+        let project = linked::raw_project_id(entry);
         match directory.manager_for(entry) {
             ManagerMatch::Unavailable(id) => {
                 show_retry = true;
+                let scope = if folder.is_some() {
+                    "the goal's T3 environment scope".to_owned()
+                } else {
+                    let project = directory
+                        .manager_binding(entry)
+                        .and_then(|binding| binding.as_ref().ok())
+                        .and_then(|binding| binding.project_id.as_deref())
+                        .unwrap_or(project);
+                    format!("T3 project {project}")
+                };
                 (
                     "Manager thread missing",
-                    format!("T3 did not list the bound thread {id}. Check manager_thread and the T3 environment, then retry."),
+                    format!("Bound thread {id} did not match in {scope}. Check manager_thread and the T3 environment, then retry."),
                 )
             }
             ManagerMatch::InvalidBinding(error) => ("Invalid manager binding", error.to_owned()),
@@ -567,20 +578,31 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             ManagerMatch::Ambiguous => (
                 "Multiple manager threads",
                 format!(
-                    "More than one open manager thread matches {}.",
+                    "More than one open pinned or manager-named thread matches T3 project {} ({project}).",
                     entry.project.name
                 ),
             ),
-            ManagerMatch::None | ManagerMatch::Found(_) => (
+            ManagerMatch::None => (
                 "No manager thread",
                 if folder.is_some() {
-                    "Set manager_thread under this goal in goals.yaml, then retry.".to_owned()
+                    "No T3 project is available for this goal and no Manager thread is bound. Set manager_thread under this goal in goals.yaml, then retry.".to_owned()
                 } else {
-                    format!(
-                        "Choose or create a manager thread for {}.",
-                        entry.project.name
-                    )
+                    let rule = if directory.portfolio.is_none() {
+                        "No manager binding is set in the project manifest. No open pinned or manager-named thread matched. A portfolio is required to bind a Manager."
+                    } else {
+                        "No manager binding is set in the portfolio or project manifest."
+                    };
+                    let environment = entry
+                        .peer
+                        .as_ref()
+                        .or(directory.identity.as_ref())
+                        .map_or("the connected environment", |identity| identity.label.as_str());
+                    format!("T3 project {} ({project}) on {environment}. {rule}", entry.project.name)
                 },
+            ),
+            ManagerMatch::Found(thread) => (
+                "Manager unavailable",
+                format!("T3 project {project} matched thread {}, but the conversation could not open.", thread.id),
             ),
         }
     } else {
