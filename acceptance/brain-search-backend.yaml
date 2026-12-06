@@ -30,7 +30,7 @@ steps:
     mods: [ctrl]
     wait: 2
   - id: rank-heading-match
-    type: networks
+    keys: [n, e, t, w, o, r, k, s]
     region: [280, 55, 806, 460]
     text: Field Guide
     max_ms: 2000
