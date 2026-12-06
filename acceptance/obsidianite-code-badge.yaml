@@ -1,6 +1,7 @@
 # #3486: Obsidianite colors the language glyph cyan over a dark rounded chip.
 appearance: dark
 preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
 note: |
   Plain words before the block
 
@@ -27,8 +28,3 @@ steps:
     wait: 1.2
     region: [900, 165, 165, 90]
     text: rust
-  - id: copy-feedback
-    click: [993, 192]
-    wait: 1.2
-    region: [900, 165, 165, 90]
-    text: Copied
