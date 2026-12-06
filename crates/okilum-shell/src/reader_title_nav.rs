@@ -778,10 +778,10 @@ impl Reader {
                         .when(current, |row| row.bg(active))
                         .hover(move |row| row.bg(hover))
                         .child(
-                            Icon::new(if entry.folder {
-                                IconName::Folder
+                            (if entry.folder {
+                                Icon::new(IconName::Folder)
                             } else {
-                                IconName::FileText
+                                okilum_shell_kit::file_glyph::for_path(&entry.path)
                             })
                             .small()
                             .text_color(muted),

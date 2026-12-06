@@ -485,9 +485,14 @@ impl Reader {
         if !self.selected_json_association(cx)
             && !super::file_language_is_fixed(self.selected_file())
         {
+            let current = self.code_scope_for_display(cx, true);
             let mut language = ViewerAction::new(
                 "file-edit-language",
-                Icon::default().path("icons/code-xml.svg"),
+                okilum_shell_kit::file_glyph::for_language(
+                    current
+                        .as_ref()
+                        .map_or("text", |scope| scope.language.as_str()),
+                ),
                 "Language",
                 Rc::new(|_, _| {}),
             );

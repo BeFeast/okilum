@@ -6,6 +6,7 @@ mod source_edits;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use okilum_core::code_operations as model;
 use std::{
+    cell::RefCell,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -24,6 +25,7 @@ pub(super) struct State {
     notice_stamp: Option<SourceStamp>,
     preview: Option<Preview>,
     inventory: Option<Inventory>,
+    display_scope: RefCell<Option<(u64, Scope)>>,
     inventory_requested: Option<SourceStamp>,
     inventory_task: Option<Task<()>>,
     #[cfg(test)]
@@ -443,7 +445,8 @@ impl Reader {
         self.code_scope_for_display(cx, false)
     }
 
-    // Keep the last toolbar while the debounced fence inventory catches up.
+    // Advance the visible scope through body edits while the inventory catches
+    // up. Tracking each displayed revision also covers long typing bursts.
     // Actions still require the exact current revision through code_scope().
     fn code_scope_for_display(&self, cx: &App, retain_inventory: bool) -> Option<Scope> {
         let editing = self.pane.editing.as_ref()?;
@@ -454,13 +457,34 @@ impl Reader {
         }
         let input = editing.input.read(cx);
         let stamp = input.source_stamp();
+        if editing.markdown && retain_inventory {
+            let mut display = editing.operations.display_scope.borrow_mut();
+            let inventory = editing.operations.inventory.as_ref()?;
+            if inventory.stamp != stamp {
+                let (source_id, scope) = display.as_mut()?;
+                if scope.stamp != stamp {
+                    let source = input.source_snapshot().text;
+                    let edit = source.edit_since(*source_id)?;
+                    if edit.old.start < scope.range.start || edit.old.end > scope.range.end {
+                        return None;
+                    }
+                    scope.range.end = edit.forward(scope.range.end);
+                    scope.stamp = stamp;
+                    *source_id = source.id();
+                }
+                let selection = input.selected_range();
+                return (scope.range.start <= selection.start && selection.end <= scope.range.end)
+                    .then(|| scope.clone());
+            }
+            *display = None;
+        }
         let (range, language, line_ending, fixed) = if editing.markdown {
             let selection = input.selected_range();
             let inventory = editing
                 .operations
                 .inventory
                 .as_ref()
-                .filter(|i| retain_inventory || i.stamp == stamp)?;
+                .filter(|i| i.stamp == stamp)?;
             let at = inventory
                 .blocks
                 .partition_point(|block| block.body.end < selection.start);
@@ -496,13 +520,20 @@ impl Reader {
             .filter(|(start, _)| *start == range.start)
             .map(|(_, name)| name.clone())
             .unwrap_or(language);
-        Some(Scope {
+        let scope = Scope {
             line_ending,
             range,
             language,
             fixed,
             stamp,
-        })
+        };
+        if editing.markdown && retain_inventory {
+            editing
+                .operations
+                .display_scope
+                .replace(Some((input.source_snapshot().text.id(), scope.clone())));
+        }
+        Some(scope)
     }
 
     #[cfg(test)]
@@ -940,9 +971,11 @@ impl Reader {
             [
                 if target.fixed {
                     // Named by the fence: a label, not a choice (#2909).
-                    div()
+                    h_flex()
+                        .gap_1()
                         .text_sm()
                         .debug_selector(|| "source-code-language-label".into())
+                        .child(okilum_shell_kit::file_glyph::for_language(&target.language).small())
                         .child(
                             okilum_core::code_language::display_name(&target.language).to_owned(),
                         )
@@ -1007,6 +1040,7 @@ impl Reader {
             .disabled(disabled)
             .small()
             .ghost()
+            .icon(okilum_shell_kit::file_glyph::for_language(&language))
             .label(okilum_core::code_language::display_name(&language).to_owned())
             .debug_selector(|| "source-code-language".into())
             .dropdown_menu(move |menu, _, cx| {
@@ -1425,11 +1459,18 @@ mod tests {
 
     #[gpui::test]
     fn edit2803_typing_inside_a_code_body_keeps_the_toolbar_identity(cx: &mut TestAppContext) {
-        let (f, visual) = open(cx, "Before\n```json\n{ a: 1 }\n```\nAfter\n");
+        let source = "Before\n```json\n{ a: 1 }\n```\nAfter\n";
+        let (f, visual) = open(cx, source);
+        let end = source.find("}\n").unwrap() + 1;
+        f.input
+            .update(visual, |state, cx| state.set_selected_range(end..end, cx));
+        settle(visual);
         let key = f
             .reader
             .read_with(visual, |reader, cx| reader.code_operation_target_key(cx));
-        for _ in 0..8 {
+        assert!(key.is_some(), "the caret is at the end of the fenced body");
+        // A continuous burst exceeds the Rope's retained edit ancestry.
+        for _ in 0..40 {
             visual.simulate_input(" ");
             visual.run_until_parked();
             f.reader.read_with(visual, |reader, cx| {
@@ -1439,15 +1480,15 @@ mod tests {
                     "pending fence classification must not hide the toolbar on each key"
                 );
             });
-            settle(visual);
-            f.reader.read_with(visual, |reader, cx| {
-                assert_eq!(
-                    reader.code_operation_target_key(cx),
-                    key,
-                    "a key changes the body length, not its toolbar identity"
-                );
-            });
         }
+        settle(visual);
+        f.reader.read_with(visual, |reader, cx| {
+            assert_eq!(
+                reader.code_operation_target_key(cx),
+                key,
+                "a key changes the body length, not its toolbar identity"
+            );
+        });
         click(visual, "source-code-repair");
         click(visual, "source-code-repair-cancel");
         visual.simulate_input(" ");

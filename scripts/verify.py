@@ -148,6 +148,21 @@ def pixels(path, region, expression):
                          '+repage', '-fx', expression, '-format', '%[fx:mean*w*h]', 'info:').splitlines()[-1])
 
 
+def distinct_pixel_regions(path, rule):
+    masks = []
+    for x, y, width, height in rule['regions']:
+        mask = command('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-fx', rule['expression'], '-colorspace', 'Gray',
+                       '-depth', '8', 'gray:-', capture_output=True).stdout
+        # ImageMagick 7.1.1 prefixes -fx output with this diagnostic.
+        mask = mask.removeprefix(b'list\n')
+        require(any(mask) and len(mask) == width * height, {'empty_region': [x, y, width, height]})
+        masks.append(mask)
+    require(len({len(mask) for mask in masks}) == 1, 'Expected equally sized pixel regions')
+    return [sum(a != b for a, b in zip(left, right))
+            for i, left in enumerate(masks) for right in masks[i + 1:]]
+
+
 def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
     """Analyze signed 16-bit LE interleaved PCM captured by the rig audio sink."""
     frame_bytes = 2 * channels
@@ -1747,9 +1762,15 @@ def run_app(args, scenario, output, result):
                                             'png:-', capture_output=True).stdout
                             diff = output / f'{name}-diff.png'
                             diff.write_bytes(delta)
-                            check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
+                            region = step.get('diff_region', scenario['region'])
+                            check['changed_pixels'] = pixels(diff, region, 'max(r,max(g,b))>0.08?1:0')
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
+                        if 'distinct_pixels' in step:
+                            rule = step['distinct_pixels']
+                            check['pixel_differences'] = distinct_pixel_regions(shot, rule)
+                            require(check['pixel_differences']
+                                    and min(check['pixel_differences']) >= rule['min_difference'], check)
                         if 'window_title' in step:
                             check['window_title'] = (rig.window() or {}).get('name')
                             require(check['window_title'] == step['window_title'], check)

@@ -1,0 +1,73 @@
+# #3688: editing the last C++ fence keeps the preceding source and both fence
+# boundaries in place across keystrokes and the subsequent autosave.
+appearance: light
+preferences: {note_open_mode: read}
+note: |+
+  ---
+  type: note
+  area: QA
+  ---
+
+  # Source stability
+
+  > [!note]- Closed callout
+  > Callout contents
+
+  An earlier paragraph.
+
+  Paragraph with a footnote[^1].
+
+  Paragraph to embed. ^sample
+
+  Embedded paragraph follows:
+
+  ![[scenario#^sample]]
+
+  [^1]: Footnote sentinel.
+
+  ![[attachments/missing-reference.webp]]
+
+
+  ```cpp
+  #import
+  ```
+
+region: [345, 110, 640, 640]
+ready_text: Source stability
+steps:
+  - id: open-source
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+  - id: last-fence-in-view
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.6
+  - id: before-typing
+    # The caret starts on the final empty row. Move above the closing fence.
+    keys: [Up, Up, Up, End]
+    wait: 0.6
+    region: [290, 123, 245, 23]
+    text: Validation not checked for this revision
+    pixels: &closer
+      region: [357, 703, 30, 16]
+      expression: "r<0.6 && b>r ? 1 : 0"
+      min: 6
+      max: 20
+  - id: typing
+    key_sequence: [space, 55, s, 55, t, 55, d, 55, i, 55, o, 55, period, 55, h, 55, space, 55, s, 55, e, 55, n, 55, t, 55, i, 55, n, 55, e, 55, l]
+    wait: 0.05
+    changed_from: before-typing
+    diff_region: &above_code [345, 155, 640, 525]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+    pixels: *closer
+  - id: after-autosave
+    finish_key_sequence: true
+    wait: 1.6
+    text: "#import stdio.h sentinel"
+    changed_from: before-typing
+    diff_region: *above_code
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+    pixels: *closer
