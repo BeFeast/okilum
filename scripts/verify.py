@@ -1084,7 +1084,8 @@ def start_fake_kibana(server, spec, vault, state, log):
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
     proc = subprocess.Popen([server, f'127.0.0.1:{port}', mode, *outage_args],
-                            stdout=log, stderr=log)
+                            stdout=log, stderr=log,
+                            env={**os.environ, 'OKILUM_FAKE_KIBANA_LOG_REQUESTS': '1'})
     deadline = time.monotonic() + 15
     while True:
         require(proc.poll() is None, f'fake_kibana exited: {proc.returncode}')
@@ -1316,7 +1317,7 @@ def run_app(args, scenario, output, result):
         features = dict(scenario.get('features', {}))
         if 'kibana' in scenario and 'logs' not in features:
             features['logs'] = True
-        if features:
+        if features or 'features' in scenario:
             (state / 'features.json').write_text(json.dumps(features))
         for spec in scenario.get('state_files', ()):
             rel = spec['path']
@@ -1719,6 +1720,23 @@ def run_app(args, scenario, output, result):
                                         require(proc.poll() is None, f'App exited: {proc.returncode}')
                                         time.sleep(.2)
                                         rig.shot(shot)
+                        if 'kibana_requests_while_off' in step:
+                            require(kibana_link is not None, 'Request count needs a Kibana fixture')
+                            features_path = state / 'features.json'
+                            require(json.loads(features_path.read_text()).get('logs') is False,
+                                    'The Logs switch is still on')
+                            # The atomic rename updates ctime after the settings write completes.
+                            cutoff = features_path.stat().st_ctime_ns
+                            arrivals = [
+                                int(line.split()[1])
+                                for line in (output / 'fake-kibana.log').read_text().splitlines()
+                                if line.startswith('request ')
+                            ]
+                            check['kibana_requests_before_off'] = sum(at < cutoff for at in arrivals)
+                            check['kibana_requests_while_off'] = sum(at >= cutoff for at in arrivals)
+                            require(check['kibana_requests_before_off'] > 0, check)
+                            require(check['kibana_requests_while_off']
+                                    == step['kibana_requests_while_off'], check)
                         if (('max_ms' not in step and 'text' in step)
                                 or set(step) & {'text_absent', 'text_order', 'declared_tree_roots'}):
                             check['text'] = text(shot, step.get('region', scenario['region']))

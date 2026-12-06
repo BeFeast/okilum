@@ -185,6 +185,16 @@ fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
+    if std::env::var_os("OKILUM_FAKE_KIBANA_LOG_REQUESTS").is_some() {
+        let mut request = first.split_whitespace();
+        if let (Some(method), Some(path)) = (request.next(), request.next()) {
+            let arrival = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            println!("request {arrival} {method} {path}");
+        }
+    }
     let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();

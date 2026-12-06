@@ -1439,6 +1439,7 @@ pub fn run() {
         );
         okilum_shell_logs::hooks::install(
             okilum_shell_logs::hooks::LogsHooks {
+                access: |cx| reader_features::access(reader_features::Feature::Logs, cx),
                 release_version: env!("OKILUM_RELEASE_VERSION"),
                 source_commit: env!("OKILUM_SOURCE_COMMIT"),
                 toast_error: |message, window, cx| reader_toast::error(message, window, cx),

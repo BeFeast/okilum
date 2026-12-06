@@ -146,7 +146,7 @@ fn mounted_start_stream_rows_stop_and_stale_reply_keep_the_visible_session(
     let vault = dir.path().join("vault");
     std::fs::create_dir(&vault).unwrap();
     cx.update(|cx| {
-        gpui_component::init(cx);
+        crate::test_init(cx);
         crate::bind_keys(cx);
         cx.set_reduce_motion(true);
     });

@@ -12,6 +12,21 @@ use model::Source;
 struct Windows(std::collections::BTreeMap<String, WindowHandle<Root>>);
 impl Global for Windows {}
 
+pub(crate) fn suspend(cx: &mut App) {
+    let windows: Vec<_> = cx
+        .try_global::<Windows>()
+        .into_iter()
+        .flat_map(|windows| windows.0.values().copied())
+        .collect();
+    for handle in windows {
+        let _ = handle.update(cx, |root, _, cx| {
+            if let Ok(panel) = root.view().clone().downcast::<Panel>() {
+                panel.update(cx, Panel::suspend);
+            }
+        });
+    }
+}
+
 pub fn show(vault: PathBuf, cx: &mut App) {
     let scope = okilum_core::remote_log::vault_scope(&vault);
     if let Some(handle) = cx
@@ -138,7 +153,17 @@ impl Panel {
         self.worker = None;
         self.active = false;
     }
+    fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.stop();
+        self.message = "Logs turned off".into();
+        cx.notify();
+    }
     fn start(&mut self, cx: &mut Context<Self>) {
+        let access = crate::hooks::access(cx);
+        if !access.allowed() {
+            return;
+        }
+        let _permit = access.enter();
         let source = match self.candidate(cx) {
             Ok(source) => source,
             Err(error) => {
@@ -282,10 +307,10 @@ impl Render for Panel {
                 .child(h_flex().gap_2().child(div().w(px(180.)).child(Input::new(&self.name).small())).child(div().flex_1().child(Input::new(&self.url).small())).child(saved))
                 .child(h_flex().gap_2()
                     .child(Button::new("https-log-save").small().label("Save source").disabled(!self.loaded || self.saving).on_click(cx.listener(|this, _, _, cx| this.save(cx))))
-                    .child(Button::new("https-log-start").debug_selector(|| "https-log-start".into()).small().primary().label("Start").disabled(self.active).on_click(cx.listener(|this, _, _, cx| this.start(cx))))
+                    .child(Button::new("https-log-start").debug_selector(|| "https-log-start".into()).small().primary().label("Start").disabled(self.active || !crate::hooks::access(cx).allowed()).on_click(cx.listener(|this, _, _, cx| this.start(cx))))
                     .child(Button::new("https-log-stop").debug_selector(|| "https-log-stop".into()).small().label("Stop").disabled(!self.active).on_click(cx.listener(|this, _, _, cx| { this.stop(); this.message = "Stopped; loaded rows retained. An in-flight request may finish within 10 seconds.".into(); cx.notify(); }))))
                 .child(div().text_xs().child("Append-only HTTPS files with byte Range support. Credentials/query tokens are not supported. Same-size rewrites cannot be detected."))
-                .child(div().debug_selector(|| "https-log-status".into()).text_sm().child(format!("{}{}", self.active_source.as_ref().map(|s| format!("{} · ", s.name)).unwrap_or_default(), self.message))))
+                .child(div().debug_selector(|| "https-log-status".into()).text_sm().child(format!("{}{}", self.active_source.as_ref().map(|s| format!("{} · ", s.name)).unwrap_or_default(), if crate::hooks::access(cx).allowed() { self.message.as_str() } else { "Logs turned off" }))))
             .children(self.notice.as_ref().map(|notice| div().px_3().text_sm().child(notice.clone())))
             .child(div().flex_1().min_h_0().children(self.view.clone()))
     }

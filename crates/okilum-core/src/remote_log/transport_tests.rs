@@ -31,6 +31,34 @@ pub(super) fn client(server: &FakeKibana) -> Kibana {
     .unwrap()
 }
 #[test]
+fn retained_client_sends_no_requests_after_logs_access_is_revoked() {
+    let server = server(7, Scenario::default());
+    let permit = okilum_network_access::NetworkAccess::new(true);
+    let retained = {
+        let _period = permit.enter();
+        client(&server)
+    };
+    assert!(retained.version().is_some());
+    let before = server.state.lock().unwrap().calls.len();
+    assert!(
+        before > 0,
+        "positive control: the retained client reached Kibana"
+    );
+
+    permit.revoke();
+    let _next_period = okilum_network_access::NetworkAccess::new(true).enter();
+    let renewed_cancellation = retained.with_cancellation(Arc::new(AtomicBool::new(false)));
+    let error = renewed_cancellation
+        .request(Method::GET, "/api/status", &[], None, false)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Logs turned off");
+    assert_eq!(server.state.lock().unwrap().calls.len(), before);
+
+    assert!(client(&server).version().is_some());
+    assert_eq!(server.state.lock().unwrap().calls.len(), before + 1);
+}
+
+#[test]
 fn injected_http_deadline_cancels_a_held_poll_and_keeps_received_rows() {
     let server = server(
         9,
