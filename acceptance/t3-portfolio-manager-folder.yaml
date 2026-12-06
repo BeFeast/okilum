@@ -58,7 +58,8 @@ t3_projects:
       projects:
         - {id: cedar-workspace, title: Cedar Workspace, workspaceRoot: /example/cedar}
       threads:
-        - &linked {threadId: linked-lead, projectId: cedar-workspace, title: Cedar Lead, status: idle, updatedAt: '{now}'}
+        - &linked {threadId: linked-lead, projectId: cedar-workspace, title: Cedar Lead, status: idle,
+                   model: Codex, providerInstanceId: codex, runtimeMode: read-only, updatedAt: '{now}'}
       thread_details:
         linked-lead: *linked
       conversations:
