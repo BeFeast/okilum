@@ -63,6 +63,27 @@ generate:
       summary: 'Показывает текущие дела и знания области «Health».'
       ---
       # Evening light
+
+      Dim lamps after dusk.
+
+      [[knowledge/build-notes|Handbook]]
+  - path: state/dev/@index.md
+    kind: text
+    text: |
+      ---
+      kind: area
+      short_description: Track code and tools
+      ---
+      # Dev overview
+  - path: knowledge/build-notes.md
+    kind: text
+    text: |
+      ---
+      area: Dev
+      ---
+      # Build notes
+
+      Local build instructions.
 steps:
   - id: state-location-and-own-purpose
     wait: 1
@@ -94,3 +115,7 @@ steps:
     click_region: [275, 145, 810, 570]
     text_order: [Health, Knowledge, Evening light]
     text_absent: 'Purpose:'
+  - id: knowledge-area-home-purpose
+    click_word: Handbook
+    click_region: [275, 145, 810, 570]
+    text_order: [Dev, Knowledge, 'Purpose:', Track code and tools, Build notes]
