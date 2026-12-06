@@ -1,6 +1,6 @@
 # Second brain, stage 1: Areas, area home, «where am I», one search field
 
-Status: plan, approved for slicing on 2026-12-06. Nothing here is built yet.
+Status: plan, approved for slicing on 2026-12-06. Slice 1 (#3662) is on main since 2026-12-06; the other slices are in progress.
 The owner approved the stage-1 design on 2026-12-06. Its principle is
 **one store, two faces**. Files stay where the lifecycle layout puts them
 (`inbox / sources / knowledge / state / log`). The person sees areas and
@@ -40,9 +40,11 @@ Journal / Sources (owner decision 2026-12-06).
   the generated home block. Okilum reads; it never writes them.
 - **Vaults without a `layout` block are unchanged.** They keep the Tree / Now
   tabs as today.
-- **The toolbar is frozen** until the concept below is approved. Stage-1
-  slices change no toolbar control. Search uses the existing search button
-  and ⌘K / ⌘⇧F until then.
+- **The toolbar changes only in its own slice** (#3669, option B «Path»,
+  approved 2026-12-06). Slices #3662–#3665 change no toolbar control. #3666
+  backs the existing search entry points (search button, ⌘K / ⌘⇧F) with
+  `brain-search`; #3669 then places the single search field on the trailing
+  side of the toolbar.
 
 ## What exists on main
 
@@ -77,8 +79,9 @@ Files.
 
 - Areas gets a fixed first row **Now** (with the feed's urgent count), and
   then **Inbox** (count of `inbox/`). Clicking Now shows the feed in the pane.
-- Start rule. This is the existing `start.dashboard` rule, applied to the feed.
-  A vault opened without a saved workspace shows Now. A restart restores what
+- Start rule. With Agents enabled and a vault `start.dashboard` configured,
+  that dashboard opens first, as today. Otherwise a vault opened without a
+  saved workspace shows Now. A restart restores what
   was showing: the feed if the feed was showing, otherwise the note (#3648).
   An explicit note open or a deep link keeps its destination. The F-20
   protocol returns to Now before every question, so R1 does not depend on
@@ -419,15 +422,15 @@ slice may change the single-file path.
 6. #3667 **Stage-1 acceptance**: the layout-vault cold-start probe, then the F-20/R5
    run on the M4 and the Linux desktop.
 
-The toolbar concept (below) is not a slice until it is approved.
+7. #3669 **Toolbar B «Path»** (approved 2026-12-06), after #3662; independent of
+   #3663–#3665. It moves the search field to the trailing side.
 
 ## Toolbar and navigation concept
 
 The toolbar has been reordered three times in two weeks, each time for a
-single complaint and never by a rule. It is frozen until a concept is
-approved. Mockups of three options, 1366×768, light and dark, with every
-control labelled by level, are on a private page:
-[toolbar options](https://html.me.uk/t/okilum-navigation-concept/options.html).
+single complaint and never by a rule. Three options were mocked
+(1366×768, light and dark, every control labelled by level); the owner chose
+B on 2026-12-06. The mockups are kept outside this repository.
 
 **Rule (owner, 2026-12-06):** the toolbar reads left to right from general to
 specific. It goes from what spans everything (recent across all vaults,
@@ -442,7 +445,7 @@ vault's notes. Today the first is the toolbar «Recent files» button (its
 tooltip says «all vaults»). The second hides in the sidebar header's vault
 menu, and both open the same gallery.
 
-| | A · Ladder | B · Path (recommended) | C · Sidebar holds the inside |
+| | A · Ladder | B · Path (chosen) | C · Sidebar holds the inside |
 |---|---|---|---|
 | Left to right | ① Everywhere ▾, search · ② Vault ▾, Projects ▾ · ③ Recent in vault ▾, Pinned ▾ | ① Everywhere ▾ · ② ⌂ Vault › ◆ Project ▾ · ③ Pinned ▾ … search (scope ②) on the trailing side | ‹ › · ① Everywhere ▾ · ② Vault › Project ▾ · title · search; ③ moves to an «At hand» section on top of the sidebar |
 | Recent in this vault | own toolbar button | first section of the vault menu (and ⌘K) | sidebar rows |
@@ -486,8 +489,10 @@ What B keeps and reverses:
 1. **Toolbar: B «Path».** Built as its own slice after slice 1.
 2. **Label language: English**, as in the rest of the UI. Home-block headings
    stay as authored in the notes.
-3. **Start vs restore.** Start opens the Now feed; the sidebar defaults to
-   Areas with Files as the second tab. A restart restores what was showing.
-   The vault's `start.dashboard` (control-plane dashboard) applies only with
-   Agents enabled and keeps precedence over Now, as today.
+3. **Start vs restore.** One rule: with Agents enabled and a vault
+   `start.dashboard` configured, that dashboard opens first; otherwise a vault
+   opened without a saved workspace shows Now. A restart restores what was
+   showing. The sidebar defaults to Areas with Files as the second tab.
 4. **F-20.** The findability set has 20 questions, including the owner's ten.
+   The acceptance run (#3667) uses all 20; the earlier preliminary
+   10-question denominator is retired.
