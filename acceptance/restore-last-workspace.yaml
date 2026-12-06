@@ -1,0 +1,72 @@
+# A configured startup dashboard is the default for a vault. A restart
+# restores the view the user actually left, including a different T3 project.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [0, 38, 1366, 725]
+ready_text: Workspace entry
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "Orchard Archive", "start": {"dashboard": true}}'
+  - path: Research/Fieldwork.md
+    kind: text
+    text: '# Survey results'
+t3_projects:
+  projects:
+    - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
+steps:
+  - id: pick-project
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cedar Studio
+  - id: enter-project
+    keys: [Return]
+    wait: 1
+    text_order: [Cedar Studio, WAITING FOR YOU]
+  - id: return-to-files
+    click: [43, 23]
+    text: Workspace entry
+  - id: select-research
+    click_word: Research
+    click_region: [0, 98, 260, 540]
+  - id: expand-research
+    keys: [Right]
+    region: [0, 98, 260, 540]
+    text: Fieldwork
+  - id: read-survey
+    click_word: Fieldwork
+    click_region: [0, 98, 260, 540]
+    text: Survey results
+  - id: restore-files
+    restart: session
+    wait: 2
+    region: [275, 100, 750, 600]
+    text: Survey results
+  - id: restore-expanded-tree
+    region: [0, 98, 260, 540]
+    text_order: [Research, Fieldwork]
+  - id: pick-project-again
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 2
+    text: Cedar Studio
+  - id: leave-in-project
+    keys: [Return]
+    wait: 1
+    text_order: [Cedar Studio, WAITING FOR YOU]
+  - id: restore-project
+    restart: session
+    text: Cedar Studio
+    text_order: [Cedar Studio, WAITING FOR YOU]
+    text_absent: Survey results
+  - id: retained-files
+    click: [43, 23]
+    text: Survey results
