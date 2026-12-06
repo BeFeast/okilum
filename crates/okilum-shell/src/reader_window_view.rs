@@ -390,7 +390,12 @@ impl Reader {
                     )
                     .child(self.render_loading(cx))
                     .when(!self.single_file, |controls| {
-                        controls.child(self.render_toolbar_search(available < 960., cx))
+                        controls.child(
+                            self.render_toolbar_search(
+                                available < reader_title_nav::COMPACT_BELOW,
+                                cx,
+                            ),
+                        )
                     })
                     .child(reader_feedback::button(cx))
                     .child(reader_more_menu(

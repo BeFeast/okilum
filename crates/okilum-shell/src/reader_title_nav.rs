@@ -15,8 +15,8 @@ gpui::actions!(
 );
 
 const MENU_CONTEXT: &str = "TitleNavMenu";
-/// Below this window width Recent and Pinned shrink to their glyphs.
-const COMPACT_BELOW: f32 = 960.;
+/// Below this width the toolbar uses its compact controls.
+pub(super) const COMPACT_BELOW: f32 = 960.;
 const MENU_WIDTH: f32 = 350.;
 /// The Recent footer's words after its key caps (#1517).
 const CYCLE_HINT: &str = "cycles recent";

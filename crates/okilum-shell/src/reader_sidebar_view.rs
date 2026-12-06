@@ -72,8 +72,7 @@ pub(super) const SIDEBAR_NAME_GAP: f32 = 4.;
 /// The name button's padding and its ▾ caret around the text.
 const SIDEBAR_NAME_CHROME: f32 = 30.;
 /// The name keeps at least this much, caret included, before an action
-/// moves into ⋯; a longer name is cut with an ellipsis first (#1512). At the
-/// default 280 px width all five actions fit, vault colour dot included.
+/// moves into ⋯; a longer name is cut with an ellipsis first (#1512).
 pub(super) const SIDEBAR_NAME_MIN: f32 = 80.;
 
 /// The sidebar header's actions, in their fixed order (#1512). The order is
@@ -1242,7 +1241,7 @@ impl Reader {
                     if !name_items.contains(&SidebarNameItem::SwitchProject) {
                         return reader_vaults::menu(menu, menu_reader.clone(), window, cx);
                     }
-                    let menu = name_items.iter().fold(menu, |menu, item| {
+                    name_items.iter().fold(menu, |menu, item| {
                         let label = item.label();
                         let root = menu_root.clone();
                         let reader = menu_reader.clone();
@@ -1285,8 +1284,7 @@ impl Reader {
                                 }),
                             ),
                         }
-                    });
-                    menu
+                    })
                 })
         });
         let mut slots = header_controls().debug_selector(|| "sidebar-header-actions".into());

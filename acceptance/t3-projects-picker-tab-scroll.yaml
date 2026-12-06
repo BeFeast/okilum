@@ -37,14 +37,14 @@ t3_projects:
 steps:
   - id: open-groups
     click_word: Projects
-    click_region: [176, 0, 115, 44]
+    click_region: [0, 0, 750, 44]
     wait: 2
-    region: &results [189, 108, 442, 519]
+    region: &results [182, 108, 650, 519]
     text_order: [PINNED, Yarrow Studio, Zinc Studio, BRAIN, Research Desk, CODE, Birch Desk]
     text_absent: Zephyr Workshop
   - id: activity-starts-at-top
     click_word: activity
-    click_region: &tabs [185, 77, 138, 26]
+    click_region: &tabs [182, 77, 430, 26]
     wait: 0.2
     region: *results
     text_order: [RECENT ACTIVITY, Zephyr Workshop, Birch Desk, NO ACTIVITY DATE]

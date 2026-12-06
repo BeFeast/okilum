@@ -26,7 +26,7 @@ steps:
     mods: [ctrl, alt]
     wait: 1
     text_order: [Projects, Cedar Studio]
-    region: [285, 53, 390, 165]
+    region: [120, 48, 760, 185]
   - id: dashboard-without-board
     keys: [Return]
     wait: 1

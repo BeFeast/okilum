@@ -145,15 +145,17 @@ fn populate(
         menu = menu.label(format!("Recent in {vault_label}"));
         for entry in view.read(cx).recent_vault_entries(true).into_iter().take(5) {
             let reader = reader.clone();
-            menu = menu.item(
-                PopupMenuItem::new(entry.label)
-                    .icon(IconName::FileText)
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            this.open_note(&entry.path, None, window, cx);
-                        });
-                    }),
-            );
+            let label = match entry.location {
+                Some(location) => format!("{} — {location}", entry.label),
+                None => entry.label,
+            };
+            menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileText).on_click(
+                move |_, window, cx| {
+                    let _ = reader.update(cx, |this, cx| {
+                        this.open_note(&entry.path, None, window, cx);
+                    });
+                },
+            ));
         }
         menu = menu
             .item(
