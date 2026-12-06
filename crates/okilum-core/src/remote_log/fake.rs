@@ -65,6 +65,14 @@ pub struct FakeKibana {
 }
 impl FakeKibana {
     pub fn start(address: &str, count: usize, scenario: Scenario) -> std::io::Result<Self> {
+        Self::start_with_request_observer(address, count, scenario, None)
+    }
+    pub fn start_with_request_observer(
+        address: &str,
+        count: usize,
+        scenario: Scenario,
+        observe: Option<fn(&str, &str)>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         let endpoint = format!("http://{}", listener.local_addr()?);
@@ -87,7 +95,7 @@ impl FakeKibana {
                     Ok((stream, _)) => {
                         let state = shared.clone();
                         children.push(thread::spawn(move || {
-                            let _ = respond(stream, state);
+                            let _ = respond(stream, state, observe);
                         }));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -177,7 +185,11 @@ pub fn investigation_record(id: usize) -> Value {
     event
 }
 
-fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
+fn respond(
+    mut stream: TcpStream,
+    state: Arc<Mutex<State>>,
+    observe: Option<fn(&str, &str)>,
+) -> std::io::Result<()> {
     // Accepted sockets inherit the listener's nonblocking flag on macOS. A
     // buffered read must wait for later TCP segments, including a delayed body.
     stream.set_nonblocking(false)?;
@@ -185,15 +197,10 @@ fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
     reader.read_line(&mut first)?;
-    if std::env::var_os("OKILUM_FAKE_KIBANA_LOG_REQUESTS").is_some() {
-        let mut request = first.split_whitespace();
-        if let (Some(method), Some(path)) = (request.next(), request.next()) {
-            let arrival = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            println!("request {arrival} {method} {path}");
-        }
+    let mut request = first.split_whitespace();
+    let (method, path) = (request.next(), request.next());
+    if let (Some(observe), Some(method), Some(path)) = (observe, method, path) {
+        observe(method, path);
     }
     let mut headers = BTreeMap::new();
     loop {
@@ -208,9 +215,8 @@ fn respond(mut stream: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<(
     }
     let bytes = read_body(&mut reader, &headers)?;
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let mut request = first.split_whitespace();
-    let method = request.next().unwrap_or("");
-    let path = request.next().unwrap_or("");
+    let method = method.unwrap_or_default();
+    let path = path.unwrap_or_default();
     let (status, response, delay) = {
         let mut s = state.lock().unwrap();
         s.calls.push(Call {

@@ -16,11 +16,14 @@ preferences:
   settings_section: features
 kibana:
   scenario: live
-  outage_after: 120
+  # Keep the fixture connected and its rows stable throughout the switch.
+  outage_after: 3600
   outage_for: 20
   source:
     columns: [service, details]
 steps:
+  - id: reader-window
+    mark_window: reader
   - id: open-kibana
     open_url: '{kibana_logs_url}'
     text: Linked query and fixed time range loaded
@@ -50,12 +53,13 @@ steps:
     text_order: [Loaded 604 of 604, Already indexed]
     wait: 3
   - id: settings-features
+    focus_window: reader
     keys: [comma]
     mods: [ctrl]
     wait: 1.2
     text: Remote log sources
   - id: turn-logs-off
-    click: [1033, 510]
+    click: [741, 386]
     wait: 0.8
     text: Remote log sources
   - id: retained-rows-and-no-requests
