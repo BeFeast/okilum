@@ -502,9 +502,10 @@ impl Panel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(key) = &this.route {
                             if key.source != Some(source.id) {
+                                let access = crate::hooks::access(cx);
                                 this.open_source_window(
                                     source.id,
-                                    OpenSource::Select(source.id),
+                                    OpenSource::Select(source.id, access),
                                     cx,
                                 );
                             }
