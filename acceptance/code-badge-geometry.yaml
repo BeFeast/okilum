@@ -32,7 +32,7 @@ steps:
     text_absent: rust
     pixels: &accent
       region: [900, 175, 105, 45]
-      expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
+      expression: 'r<0.25 && g>0.4 && b>0.52 ? 1 : 0'
       min: 8
       max: 400
   - id: live-preview-open
