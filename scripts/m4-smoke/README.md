@@ -45,6 +45,10 @@ Support state directory), pointed read-only at the real target vault:
    filename).
 10. **`08c-restored-tree-selection`** (`#3656`): Verify the restored note is
     revealed and remains selected in the file tree (focus/selection highlight).
+11. **`08d-no-scratch-vault`** (`#3658`): Seeds a UUID scratch draft whose file
+    is deleted before restart and verifies after restart that no UUID vault
+    title appears, internal `draft.json` is not shown in the tree, and clicking
+    `Open / Drafts` entries never triggers a `"couldn't be opened"` toast.
 
 Every step saves a window-only PNG (`screencapture -x -l <window_id>` via local
 temp file before copying to `--output-dir`) plus `result.json` (build info from

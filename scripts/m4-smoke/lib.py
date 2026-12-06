@@ -426,6 +426,119 @@ def evaluate_restored_tree_selection(
     }
 
 
+_UUID_VAULT_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-", re.IGNORECASE)
+_COULDNT_OPEN_RE = re.compile(r"couldn['’]t\s+be\s+opened", re.IGNORECASE)
+
+
+def find_draft_entry_boxes(
+    sidebar_ocr_lines: Sequence[Dict[str, Any]],
+    *,
+    stop_labels: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Return OCR items (with normalized sidebar coords) for clickable Open / Drafts rows."""
+    stop_lower = {s.strip().lower() for s in stop_labels if s.strip()}
+    heading_idx: Optional[int] = None
+    for idx, item in enumerate(sidebar_ocr_lines):
+        if _DRAFT_HEADING_RE.match(_extract_line_text(item)):
+            heading_idx = idx
+            break
+    if heading_idx is None:
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    for item in sidebar_ocr_lines[heading_idx + 1 :]:
+        line = _extract_line_text(item)
+        if not line:
+            continue
+        if _AGE_ONLY_RE.match(line):
+            continue
+        stripped = re.sub(r"^\s*[•·›>»=]+\s*", "", line).strip()
+        if _NEXT_SECTION_RE.match(line) or stripped.lower() in stop_lower:
+            break
+        if isinstance(item, dict) and all(k in item for k in ("x", "y", "w", "h")):
+            rows.append(
+                {
+                    "text": stripped or line,
+                    "x": float(item["x"]),
+                    "y": float(item["y"]),
+                    "w": float(item["w"]),
+                    "h": float(item["h"]),
+                }
+            )
+    return rows
+
+
+def evaluate_no_scratch_vault(
+    *,
+    window_title: Optional[str],
+    open_windows: Optional[Dict[str, Any]],
+    post_restart_ocr_lines: Sequence[Any],
+    draft_click_ocr_texts: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Check #3658: restart never reopens a scratch draft folder as a UUID vault.
+
+    Fails if:
+    - Window title, top-left vault header OCR, or open-windows root basename
+      looks like a UUID (`[0-9a-f]{8}-[0-9a-f]{4}-`);
+    - Tree/window OCR exposes internal `draft.json`;
+    - Clicking any Open / Drafts entry produces a "couldn't be opened" toast.
+    """
+    failures: List[str] = []
+    uuid_hits: List[str] = []
+
+    if window_title and _UUID_VAULT_RE.search(window_title):
+        uuid_hits.append(f"window_title:{window_title}")
+
+    roots = (open_windows or {}).get("roots") or []
+    for root in roots:
+        base = Path(str(root)).name
+        if _UUID_VAULT_RE.search(base):
+            uuid_hits.append(f"open_windows_root:{base}")
+
+    ocr_texts: List[str] = []
+    for item in post_restart_ocr_lines:
+        txt = _extract_line_text(item)
+        if not txt:
+            continue
+        ocr_texts.append(txt)
+        is_header_area = (
+            not isinstance(item, dict)
+            or (float(item.get("y", 1.0)) < 0.14 and float(item.get("x", 1.0)) < 0.35)
+        )
+        if is_header_area and _UUID_VAULT_RE.search(txt):
+            uuid_hits.append(f"header_ocr:{txt}")
+
+    joined_post = "\n".join(ocr_texts)
+    draft_json_found = "draft.json" in joined_post.lower()
+
+    toast_hits: List[str] = []
+    for text in (joined_post, *draft_click_ocr_texts):
+        if _COULDNT_OPEN_RE.search(text or ""):
+            m = _COULDNT_OPEN_RE.search(text or "")
+            toast_hits.append(m.group(0) if m else "couldn't be opened")
+
+    if uuid_hits:
+        failures.append(f"UUID scratch vault title visible (#3658: {uuid_hits})")
+    if draft_json_found:
+        failures.append("internal 'draft.json' visible in tree/window OCR (#3658)")
+    if toast_hits:
+        failures.append(f"Open / Drafts entry showed '{toast_hits[0]}' toast (#3658)")
+
+    return {
+        "ok": len(failures) == 0,
+        "uuid_vault_found": bool(uuid_hits),
+        "uuid_hits": uuid_hits,
+        "draft_json_found": draft_json_found,
+        "couldnt_be_opened_toast": bool(toast_hits),
+        "failures": failures,
+        "reason": (
+            "No UUID scratch vault, no draft.json, and no dead-draft open toast after restart"
+            if not failures
+            else "; ".join(failures)
+        ),
+    }
+
+
 def evaluate_restore_state(
     *,
     expected_vault: str,

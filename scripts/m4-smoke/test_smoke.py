@@ -227,6 +227,59 @@ class TestRestoreEvaluation(unittest.TestCase):
         )
         self.assertTrue(v_ok["ok"])
 
+    def test_no_scratch_vault_3658_detects_uuid_draft_json_and_toast(self) -> None:
+        # Clean restored Grove view passes.
+        v_clean = lib.evaluate_no_scratch_vault(
+            window_title="Okilum — @index — Grove",
+            open_windows={"roots": ["/tmp/vaults/grove"], "notes": ["state/dev/okilum/@index.md"]},
+            post_restart_ocr_lines=[
+                {"text": "Grove v", "x": 0.02, "y": 0.06, "w": 0.08, "h": 0.02},
+                {"text": "• Open / Drafts", "x": 0.02, "y": 0.12, "w": 0.12, "h": 0.02},
+                {"text": "• Untitled 2", "x": 0.02, "y": 0.15, "w": 0.10, "h": 0.02},
+            ],
+            draft_click_ocr_texts=["Untitled 2\nDraft body"],
+        )
+        self.assertTrue(v_clean["ok"])
+
+        # UUID vault name + draft.json in tree fails (#3658).
+        v_uuid = lib.evaluate_no_scratch_vault(
+            window_title="Okilum — aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            open_windows={"roots": ["/tmp/state/untitled/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"]},
+            post_restart_ocr_lines=[
+                {"text": "aaaaaaaa-bbbb-4ccc", "x": 0.02, "y": 0.06, "w": 0.15, "h": 0.02},
+                {"text": "draft.json", "x": 0.02, "y": 0.18, "w": 0.08, "h": 0.02},
+            ],
+        )
+        self.assertFalse(v_uuid["ok"])
+        self.assertTrue(v_uuid["uuid_vault_found"])
+        self.assertTrue(v_uuid["draft_json_found"])
+        self.assertIn("#3658", v_uuid["reason"])
+
+        # Clicking a dead Open / Drafts entry producing "couldn't be opened" toast fails (#3658).
+        v_toast = lib.evaluate_no_scratch_vault(
+            window_title="Okilum — @index — Grove",
+            open_windows={"roots": ["/tmp/vaults/grove"]},
+            post_restart_ocr_lines=[{"text": "Grove v", "x": 0.02, "y": 0.06, "w": 0.08, "h": 0.02}],
+            draft_click_ocr_texts=[
+                "This note couldn’t be opened. Check that it is available and you have permission to read it"
+            ],
+        )
+        self.assertFalse(v_toast["ok"])
+        self.assertTrue(v_toast["couldnt_be_opened_toast"])
+        self.assertIn("#3658", v_toast["reason"])
+
+        # find_draft_entry_boxes returns clickable rows under "• Open / Drafts".
+        boxes = lib.find_draft_entry_boxes(
+            [
+                {"text": "• Open / Drafts", "x": 0.1, "y": 0.10, "w": 0.5, "h": 0.03},
+                {"text": "• Untitled 2", "x": 0.05, "y": 0.14, "w": 0.4, "h": 0.03},
+                {"text": "now X", "x": 0.7, "y": 0.14, "w": 0.2, "h": 0.03},
+                {"text": "• Smoke draft note", "x": 0.05, "y": 0.18, "w": 0.5, "h": 0.03},
+                {"text": "= Vault Index", "x": 0.05, "y": 0.23, "w": 0.4, "h": 0.03},
+            ]
+        )
+        self.assertEqual([b["text"] for b in boxes], ["Untitled 2", "Smoke draft note"])
+
 
 class TestSummaryAndDailyLog(unittest.TestCase):
     def test_summarize_red_and_update_daily_log(self) -> None:

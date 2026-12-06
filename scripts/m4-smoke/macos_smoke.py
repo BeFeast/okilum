@@ -232,14 +232,14 @@ def quit_isolated_process(proc: Optional[subprocess.Popen], *, ax_ok: bool, time
     return proc.poll() is not None
 
 
-def seed_isolated_profile(profile_dir: Path) -> int:
+def seed_isolated_profile(profile_dir: Path) -> Tuple[int, Path]:
     """Prepare a clean isolated Okilum state directory.
 
     - Enables Agents (`features.json`) so vault dashboards and Project View match
       the #3648 isolated verification setup.
-    - Seeds two isolated scratch drafts under `<profile>/untitled/` (one readable,
-      one backticks-only first line) so Step 04 validates Open / Drafts titles
-      without ever touching the user's live profile or writing to the vault.
+    - Seeds two live isolated scratch drafts (`Smoke draft note` and `` `` ``)
+      plus one UUID-named scratch draft whose `Untitled.md` will be deleted
+      before Step 07 restart to exercise #3658 (`08d-no-scratch-vault`).
     """
     profile_dir.mkdir(parents=True, exist_ok=True)
     (profile_dir / "features.json").write_text('{"agents": true}\n', encoding="utf-8")
@@ -258,7 +258,17 @@ def seed_isolated_profile(profile_dir: Path) -> int:
             encoding="utf-8",
         )
         (d / "Untitled.md").write_text(body, encoding="utf-8")
-    return len(seeded)
+
+    # Seed a UUID scratch draft whose file will be deleted before restart (#3658).
+    deleted_dir = untitled / "11111111-2222-4333-8444-555555555555"
+    deleted_dir.mkdir(parents=True, exist_ok=True)
+    (deleted_dir / "draft.json").write_text(
+        json.dumps({"created": now_s - 180, "number": 3}) + "\n",
+        encoding="utf-8",
+    )
+    deleted_file = deleted_dir / "Untitled.md"
+    deleted_file.write_text("Temporary draft deleted before restart\n", encoding="utf-8")
+    return len(seeded), deleted_file
 
 
 def read_json_file(path: Path) -> Optional[Dict[str, Any]]:
@@ -643,7 +653,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         prev_frontmost = frontmost_app_name()
         ax_ok = bool(perms.get("accessibility"))
-        seeded_drafts = seed_isolated_profile(profile_dir)
+        seeded_drafts, deleted_draft_file = seed_isolated_profile(profile_dir)
         iso_env = dict(os.environ)
         iso_env["OKILUM_STATE_DIR"] = str(profile_dir)
 
@@ -1121,6 +1131,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     },
                 )
 
+            # Delete the #3658 probe draft's Untitled.md right before restart,
+            # leaving its UUID folder and draft.json behind.
+            try:
+                if deleted_draft_file.exists():
+                    deleted_draft_file.unlink()
+            except OSError:
+                pass
+
             time.sleep(1.0)
             pre_restart_open_windows = read_json_file(profile_dir / "open-windows.json")
             pre_restart_reader_ui = read_json_file(profile_dir / "reader-ui.json")
@@ -1261,6 +1279,55 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "issue": "#3656",
                     **verdict8c,
                     "tree_ocr_sample": [l.get("text") for l in post_tree_ocr[:20]],
+                },
+            )
+
+            # ------------------------------------------------------------------
+            # Step 8d (#3658): No UUID scratch vault, no draft.json, no dead-draft toast
+            # ------------------------------------------------------------------
+            t8d = time.monotonic()
+            png8d = out_dir / "08d-no-scratch-vault.png"
+            draft_click_texts: List[str] = []
+            clicked_drafts: List[str] = []
+            if cap8_ok and ax_ok and win8.get("found"):
+                draft_boxes = lib.find_draft_entry_boxes(
+                    post_tree_ocr, stop_labels=vault_top_names
+                )
+                sx0, sy0, sw, sh = SIDEBAR_CROP
+                for box in draft_boxes[:4]:
+                    # Convert sidebar-crop normalized coords to full-window normalized coords.
+                    nx = sx0 + (box["x"] + box["w"] * 0.45) * sw
+                    ny = sy0 + (box["y"] + box["h"] * 0.5) * sh
+                    helper.click_window_norm(win8, nx, ny)
+                    time.sleep(0.8)
+                    cap_click_ok, _, _ = snap(png8d)
+                    clicked_drafts.append(box["text"])
+                    if cap_click_ok:
+                        click_ocr = helper.ocr(png8d)
+                        click_joined = ocr_text_joined(click_ocr)
+                        draft_click_texts.append(click_joined)
+                        if lib._COULDNT_OPEN_RE.search(click_joined):
+                            break
+            if not png8d.is_file() and png8.is_file():
+                shutil.copyfile(png8, png8d)
+
+            verdict8d = lib.evaluate_no_scratch_vault(
+                window_title=win8.get("title"),
+                open_windows=post_open_windows,
+                post_restart_ocr_lines=ocr8,
+                draft_click_ocr_texts=draft_click_texts,
+            )
+            add_step(
+                "08d-no-scratch-vault",
+                "PASS" if (cap8_ok and verdict8d["ok"]) else "FAIL",
+                verdict8d["reason"],
+                screenshot=png8d,
+                timings_ms={"step_ms": round((time.monotonic() - t8d) * 1000.0, 1)},
+                details={
+                    "issue": "#3658",
+                    "deleted_draft_folder": deleted_draft_file.parent.name,
+                    "clicked_drafts": clicked_drafts,
+                    **verdict8d,
                 },
             )
 
