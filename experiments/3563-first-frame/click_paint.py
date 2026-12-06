@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """#3563: desktop click → first painted document frame (Read), isolated fixture.
 
-Each trial: a Tk launcher button on workspace 9 (unfocused) records the click
-wall time, sets OKILUM_LAUNCHER_CLICK_WALL_MS, and starts the binary through
-hyprctl on workspace 9 silent. Metrics (ms):
+Flow: xdotool clicks the launcher control → Tk writes launch request with
+click_wall_ms → harness spawns Okilum with that stamp (no separate launch path).
 
-  click_to_doc_wall   wall clock from click to document_first_paint in the log;
-  doc_paint_ms        app trace from process start;
-  process_to_doc_ms   same as doc_paint_ms (diagnostic);
-  doc_in_first        document and reader_first_paint share one frame;
-  first_line          OCR control: pinned heading line visible in the screenshot.
+Metrics (ms):
+  doc_paint_ms              app diagnostic: process_start → document_first_paint;
+  click_to_log_paint_wall   wall: click → log line first observed;
+  visual_capture_wall       wall: click → grim at paint detection (upper bound);
+  first_line_ocr            visible heading in the paint-time screenshot.
 
 Usage: click_paint.py [--launcher hypr] NAME BIN [NAME BIN ...] OUT
-
-Round 0 per mode is warmup. Cold = fresh HOME/cache per launch; warm reuses one
-Mesa cache and index directory per binary (second launch).
 """
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -25,13 +23,12 @@ import sys
 import time
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
-_HERE = _ROOT / "scripts" / "perf"
-if not _HERE.is_dir():
-    _HERE = _ROOT / "perf"
-sys.path.insert(0, str(_HERE / "editor"))
-sys.path.insert(0, str(_HERE / "speed"))
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO / "scripts" / "perf" / "editor"))
+sys.path.insert(0, str(_REPO / "scripts" / "perf" / "speed"))
 import notes  # noqa: E402
+
+from fixtures import write_areas, write_reader_ui, write_tiny  # noqa: E402
 
 args = sys.argv[1:]
 launcher = "direct"
@@ -39,10 +36,24 @@ if args[:2] == ["--launcher", "hypr"]:
     launcher, args = "hypr", args[2:]
 ROUNDS = int(os.environ.get("AB_ROUNDS", "7"))
 MODES = os.environ.get("AB_MODES", "read").split(",")
+FIXTURE = os.environ.get("AB_FIXTURE", "tiny")
 out = Path(args[-1])
 bins = dict(zip(args[0:-1:2], map(Path, args[1:-1:2])))
 source_bytes = notes.checked()[notes.SMALL]
-FIRST_LINE = source_bytes.split(b"\n", 1)[0].decode("ascii", "replace")
+
+REAL_VAULT, REAL_NOTE = os.environ.get("AB_VAULT"), os.environ.get("AB_NOTE")
+LAUNCHER_REQ = out / "launcher.req"
+LAUNCHER_STOP = out / "launcher.stop"
+_ENV_KEYS = (
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "OKILUM_STATE_DIR",
+    "MESA_SHADER_CACHE_DIR",
+    "OKILUM_LAUNCHER_CLICK_WALL_MS",
+)
 
 
 def rows(log: Path):
@@ -54,11 +65,6 @@ def rows(log: Path):
             except ValueError:
                 pass
     return result
-
-
-REAL_VAULT, REAL_NOTE = os.environ.get("AB_VAULT"), os.environ.get("AB_NOTE")
-LAUNCHER_REQ = out / "launcher.req"
-LAUNCHER_STOP = out / "launcher.stop"
 
 
 def ensure_gui_env() -> None:
@@ -79,9 +85,40 @@ def _xdotool(*argv: str, check: bool = True) -> str:
     return done.stdout
 
 
+def launcher_geometry() -> tuple[int, int, int, int]:
+    wid = _xdotool("search", "--name", "okilum-3563-launcher").strip().split("\n")[0]
+    geom = {}
+    for line in _xdotool("getwindowgeometry", "--shell", wid).splitlines():
+        key, _, value = line.partition("=")
+        geom[key] = int(value)
+    return geom["X"], geom["Y"], geom["WIDTH"], geom["HEIGHT"]
+
+
+def click_launcher_button() -> None:
+    x, y, w, h = launcher_geometry()
+    _xdotool("mousemove", str(x + w // 2), str(y + h // 2))
+    _xdotool("click", "1")
+
+
+def click_negative_control(x: int, y: int) -> None:
+    _xdotool("mousemove", str(x), str(y))
+    _xdotool("click", "1")
+
+
+def wait_launch_request(timeout_s: float = 3.0) -> float:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if LAUNCHER_REQ.is_file():
+            data = json.loads(LAUNCHER_REQ.read_text(encoding="utf-8"))
+            return float(data["click_wall_ms"])
+        time.sleep(0.005)
+    raise RuntimeError("launcher click did not write launch request")
+
+
 def start_launcher_widget():
     ensure_gui_env()
     LAUNCHER_STOP.unlink(missing_ok=True)
+    LAUNCHER_REQ.unlink(missing_ok=True)
     for wid in _xdotool("search", "--name", "okilum-3563-launcher", check=False).split():
         subprocess.run(["xdotool", "windowkill", wid], timeout=5)
     env = {
@@ -103,21 +140,6 @@ def start_launcher_widget():
     raise RuntimeError("launcher widget did not map")
 
 
-def simulate_launcher_click() -> float:
-    """Physical left click on the launcher control (xdotool); returns click wall ms."""
-    wid = _xdotool("search", "--name", "okilum-3563-launcher").strip().split("\n")[0]
-    geom = {}
-    for line in _xdotool("getwindowgeometry", "--shell", wid).splitlines():
-        key, _, value = line.partition("=")
-        geom[key] = int(value)
-    x = geom["X"] + geom["WIDTH"] // 2
-    y = geom["Y"] + geom["HEIGHT"] // 2
-    _xdotool("mousemove", str(x), str(y))
-    click_wall_ms = time.time() * 1000
-    _xdotool("click", "1")
-    return click_wall_ms
-
-
 def stop_launcher_widget(proc):
     LAUNCHER_STOP.touch()
     try:
@@ -126,38 +148,104 @@ def stop_launcher_widget(proc):
         proc.kill()
 
 
-def ocr_first_line(png: Path) -> bool:
+def ocr_needle(png: Path, needle: str) -> bool:
     text = subprocess.run(
         ["tesseract", str(png), "stdout", "-l", "eng", "--psm", "6"],
         capture_output=True,
         text=True,
         timeout=30,
     ).stdout
-    return FIRST_LINE.split("#", 1)[-1].strip()[:24] in text.replace("\n", " ")
+    return needle[:24] in text.replace("\n", " ")
 
 
-def launch(binary: Path, base: Path, source_mode: bool, mesa_cache: Path | None, index: Path):
-    ensure_gui_env()
+def hypr_exec(env: dict[str, str], argv: list[str]) -> None:
+    envs = " ".join(f"{k}={v}" for k, v in env.items() if k in _ENV_KEYS)
+    done = subprocess.run(
+        [
+            "hyprctl",
+            "dispatch",
+            f"hl.dsp.exec_cmd([[env {envs} {' '.join(argv)}]], "
+            '{ workspace = "9 silent" })',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if done.returncode or done.stdout.strip() != "ok":
+        raise RuntimeError(f"hyprctl exec: {done.stdout} {done.stderr}")
+
+
+def window_for_index(index: Path):
+    marker = f"--index-dir {index} "
+    pids = set(
+        subprocess.run(
+            ["pgrep", "-f", "--", marker], capture_output=True, text=True, timeout=5
+        ).stdout.split()
+    )
+    clients = json.loads(
+        subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout
+    )
+    ours = [c for c in clients if str(c.get("pid")) in pids]
+    if len(ours) != 1:
+        return None, ours
+    if ours[0]["workspace"]["id"] != 9:
+        raise SystemExit(f"STOP: window workspace {[(c['workspace'], c.get('pid')) for c in ours]}")
+    return ours[0], ours
+
+
+def grim_client(geo: dict, path: Path) -> bool:
+    region = f"{geo['at'][0]},{geo['at'][1]} {geo['size'][0]}x{geo['size'][1]}"
+    done = subprocess.run(["grim", "-g", region, str(path)], capture_output=True, timeout=10)
+    return done.returncode == 0 and path.is_file()
+
+
+def kill_index(index: Path) -> None:
+    subprocess.run(["pkill", "-f", "--", f"--index-dir {index} "], timeout=5)
+    gone = time.monotonic() + 10
+    while (
+        time.monotonic() < gone
+        and subprocess.run(["pgrep", "-f", "--", f"--index-dir {index} "], capture_output=True).returncode == 0
+    ):
+        time.sleep(0.1)
+
+
+def prepare_vault(base: Path, source_mode: bool) -> tuple[Path, str, str, bool]:
     home = base / "home"
     state = home / "okilum"
-    state.mkdir(parents=True)
+    areas = FIXTURE == "areas" and not REAL_VAULT
     if REAL_VAULT:
-        vault, note = Path(REAL_VAULT), REAL_NOTE
+        vault, note = Path(REAL_VAULT), str(REAL_NOTE)
+        needle = os.environ.get("AB_OCR_NEEDLE", "")
+        write_reader_ui(state, vault, note, areas=False, source_mode=source_mode)
+        return vault, note, needle, False
+    vault = base / "notes"
+    if areas:
+        note, needle = write_areas(vault)
+        write_reader_ui(state, vault, note, areas=True, source_mode=source_mode)
     else:
-        vault, note = base / "notes", notes.SMALL
-        vault.mkdir(parents=True, exist_ok=True)
-        (vault / notes.SMALL).write_bytes(source_bytes)
-    layout = {"note": note, "source": source_mode, "live_preview": False}
-    (state / "reader-ui.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "appearance": "light",
-                "last_layout": layout,
-                "vaults": {str(vault): layout},
-            }
-        )
+        note = write_tiny(vault, source_bytes, notes.SMALL)
+        needle = source_bytes.split(b"\n", 1)[0].decode("ascii", "replace").lstrip("# ").strip()[:32]
+        write_reader_ui(state, vault, note, areas=False, source_mode=source_mode)
+    return vault, note, needle, areas
+
+
+def negative_control(index: Path) -> dict:
+    LAUNCHER_REQ.unlink(missing_ok=True)
+    nx, ny = 12, 12
+    click_negative_control(nx, ny)
+    time.sleep(1.0)
+    req_written = LAUNCHER_REQ.is_file()
+    launched = (
+        subprocess.run(["pgrep", "-f", "--", f"--index-dir {index} "], capture_output=True).returncode == 0
     )
+    return {"negative_click": {"request_written": req_written, "process_launched": launched, "at": [nx, ny]}}
+
+
+def launch(binary: Path, base: Path, source_mode: bool, mesa_cache: Path | None, index: Path, needle: str):
+    ensure_gui_env()
+    vault, note, _, _ = prepare_vault(base, source_mode)
+    home = base / "home"
+    state = home / "okilum"
     env = {
         **os.environ,
         "HOME": str(home),
@@ -182,105 +270,91 @@ def launch(binary: Path, base: Path, source_mode: bool, mesa_cache: Path | None,
         env.pop("MESA_SHADER_CACHE_DIR", None)
     argv = [str(binary), "--vault", str(vault), "--index-dir", str(index), "--note", note]
     log = state / "reader-diagnostic.log"
-    shot = base / "document.png"
+    shot = base / "document-at-paint.png"
+    shot_late = base / "document-late.png"
+    LAUNCHER_REQ.unlink(missing_ok=True)
 
-    click_wall_ms = simulate_launcher_click()
+    click_launcher_button()
+    click_wall_ms = wait_launch_request()
     env["OKILUM_LAUNCHER_CLICK_WALL_MS"] = str(click_wall_ms)
+    spawn_wall_ms = time.time() * 1000
     if launcher == "hypr":
-        envs = " ".join(
-            f"{k}={v}"
-            for k, v in env.items()
-            if k
-            in (
-                "HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CACHE_HOME",
-                "XDG_DATA_HOME",
-                "XDG_STATE_HOME",
-                "OKILUM_STATE_DIR",
-                "MESA_SHADER_CACHE_DIR",
-                "OKILUM_LAUNCHER_CLICK_WALL_MS",
-            )
-        )
-        done = subprocess.run(
-            [
-                "hyprctl",
-                "dispatch",
-                f"hl.dsp.exec_cmd([[env {envs} {' '.join(argv)}]], "
-                '{ workspace = "9 silent" })',
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if done.returncode or done.stdout.strip() != "ok":
-            raise RuntimeError(f"hyprctl exec: {done.stdout} {done.stderr}")
+        hypr_exec(env, argv)
     else:
         proc = subprocess.Popen(argv, env=env, stdout=(base / "app.log").open("wb"), stderr=subprocess.STDOUT)
     found = None
     t0 = time.monotonic()
+    geo_at_paint = None
     while time.monotonic() - t0 < 30:
         if launcher == "direct" and proc.poll() is not None:
             raise RuntimeError(f"app exited {proc.returncode}")
         evs = rows(log)
         doc = next((r for r in evs if r.get("phase") == "document_first_paint"), None)
         if doc:
-            found = (time.time() * 1000 - click_wall_ms, evs, doc)
+            seen_wall = time.time() * 1000
+            geo, _ = window_for_index(index)
+            if geo:
+                grim_client(geo, shot)
+                geo_at_paint = geo
+            found = (seen_wall - click_wall_ms, seen_wall, evs, doc, spawn_wall_ms - click_wall_ms)
             break
-        time.sleep(0.01)
+        time.sleep(0.005)
     if not found:
-        subprocess.run(["pkill", "-f", "--", f"--index-dir {index} "], timeout=5)
+        kill_index(index)
         raise RuntimeError(f"no document_first_paint within 30 s: {base}")
-    click_to_doc_wall, evs, doc = found
-    time.sleep(0.35)
-    evs = rows(log)
+    click_to_log_paint, paint_seen_wall, evs, doc, click_to_spawn = found
     get = lambda name: next((r for r in evs if r.get("phase") == name), None)
     first = get("reader_first_paint")
     launcher_ev = get("launcher_click")
     proc_start = get("process_start")
-    if not REAL_VAULT and (doc.get("details") or {}).get("notes") != 1:
+    if FIXTURE == "tiny" and not REAL_VAULT and (doc.get("details") or {}).get("notes") != 1:
         raise RuntimeError(f"unexpected document event {doc}")
-    pids = set(
-        subprocess.run(
-            ["pgrep", "-f", "--", f"--index-dir {index} "], capture_output=True, text=True, timeout=5
-        ).stdout.split()
-    )
-    clients = json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout)
-    ours = [c for c in clients if str(c.get("pid")) in pids]
-    subprocess.run(["pkill", "-f", "--", f"--index-dir {index} "], timeout=5)
-    gone = time.monotonic() + 10
-    while (
-        time.monotonic() < gone
-        and subprocess.run(["pgrep", "-f", "--", f"--index-dir {index} "], capture_output=True).returncode == 0
-    ):
-        time.sleep(0.1)
-    time.sleep(0.5)
-    if len(ours) != 1 or ours[0]["workspace"]["id"] != 9:
-        raise SystemExit(f"STOP: window placement {[(c['workspace'], c.get('focusHistoryID')) for c in ours]}")
-    if launcher == "hypr" and ours:
-        geo = ours[0]
-        region = f"{geo['at'][0]},{geo['at'][1]} {geo['size'][0]}x{geo['size'][1]}"
-        grim = subprocess.run(["grim", "-g", region, str(shot)], capture_output=True, timeout=10)
-        ocr_ok = ocr_first_line(shot) if grim.returncode == 0 and shot.exists() else None
-    else:
-        ocr_ok = None
+    if geo_at_paint is None:
+        geo_at_paint, ours = window_for_index(index)
+        if geo_at_paint:
+            grim_client(geo_at_paint, shot)
+    visual_capture_wall = paint_seen_wall - click_wall_ms
+    ocr_ok = ocr_needle(shot, needle) if shot.is_file() else False
+    kill_index(index)
+    time.sleep(0.35)
+    if geo_at_paint:
+        grim_client(geo_at_paint, shot_late)
+    ocr_late = ocr_needle(shot_late, needle) if shot_late.is_file() else None
     return {
-        "click_to_doc_wall_ms": round(click_to_doc_wall, 1),
+        "click_to_spawn_wall_ms": round(click_to_spawn, 1),
+        "click_to_log_paint_wall_ms": round(click_to_log_paint, 1),
+        "visual_capture_wall_ms": round(visual_capture_wall, 1),
         "doc_paint_ms": round(doc["elapsed_ms"], 1),
-        "process_to_doc_ms": round(doc["elapsed_ms"], 1),
         "doc_in_first": bool(first) and abs(first["elapsed_ms"] - doc["elapsed_ms"]) < 1,
         "launcher_logged": launcher_ev is not None,
         "first_line_ocr": ocr_ok,
-        "shot": str(shot) if shot.exists() else None,
+        "first_line_ocr_late": ocr_late,
+        "shot_at_paint": str(shot) if shot.exists() else None,
+        "shot_late": str(shot_late) if shot_late.exists() else None,
         "process_start_ms": round(proc_start["elapsed_ms"], 1) if proc_start else None,
+        "fixture": FIXTURE,
     }
 
 
 def main():
     ensure_gui_env()
     out.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "fixture": FIXTURE,
+        "modes": MODES,
+        "rounds": ROUNDS,
+        "bins": {k: str(v) for k, v in bins.items()},
+        "base_head": os.environ.get("AB_BASE_HEAD", ""),
+        "opt_head": os.environ.get("AB_OPT_HEAD", ""),
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     widget = start_launcher_widget()
     raw = {}
+    neg = negative_control(out / "unused-negative-index-marker")
+    print(f"negative_control {json.dumps(neg)}", flush=True)
+    if neg["negative_click"]["request_written"] or neg["negative_click"]["process_launched"]:
+        stop_launcher_widget(widget)
+        raise SystemExit("negative click control failed")
     try:
         for open_mode in MODES:
             for cache_mode in ("cold", "warm"):
@@ -289,33 +363,42 @@ def main():
                     order = list(bins) if rnd % 2 == 0 else list(reversed(bins))
                     for name in order:
                         base = out / open_mode / cache_mode / name / f"round{rnd}"
-                        index = out / f"index-{open_mode}-{name}" if cache_mode == "warm" else base / "index"
+                        index = out / f"index-{FIXTURE}-{open_mode}-{name}" if cache_mode == "warm" else base / "index"
+                        _, _, needle, _ = prepare_vault(base, open_mode == "source")
                         r = launch(
                             bins[name],
                             base,
                             open_mode == "source",
                             caches[name] if cache_mode == "warm" else None,
                             index,
+                            needle,
                         )
                         print(f"{open_mode} {cache_mode} round {rnd} {name}: {json.dumps(r)}", flush=True)
                         if rnd:
-                            raw.setdefault(f"{open_mode}/{cache_mode}/{name}", []).append(r)
+                            key = f"{FIXTURE}/{open_mode}/{cache_mode}/{name}"
+                            raw.setdefault(key, []).append(r)
     finally:
         stop_launcher_widget(widget)
     summary = {}
     for k, v in raw.items():
-        wall = [x["click_to_doc_wall_ms"] for x in v]
+        log_wall = [x["click_to_log_paint_wall_ms"] for x in v]
+        visual = [x["visual_capture_wall_ms"] for x in v]
         doc = [x["doc_paint_ms"] for x in v]
-        wall.sort()
+        log_wall.sort()
+        visual.sort()
         doc.sort()
         p90 = lambda xs: xs[min(len(xs) - 1, int(len(xs) * 0.9))]
         summary[k] = {
-            "click_to_doc_median_ms": round(statistics.median(wall), 1),
-            "click_to_doc_p90_ms": round(p90(wall), 1),
+            "click_to_log_paint_median_ms": round(statistics.median(log_wall), 1),
+            "click_to_log_paint_p90_ms": round(p90(log_wall), 1),
+            "visual_capture_median_ms": round(statistics.median(visual), 1),
+            "visual_capture_p90_ms": round(p90(visual), 1),
             "doc_paint_median_ms": round(statistics.median(doc), 1),
+            "ocr_at_paint": sum(1 for x in v if x["first_line_ocr"]),
             "doc_in_first": sum(x["doc_in_first"] for x in v),
             "n": len(v),
-            "click_to_doc_ms": [x["click_to_doc_wall_ms"] for x in v],
+            "click_to_log_paint_ms": log_wall,
+            "visual_capture_ms": visual,
         }
     print("CLICK_FP_SUMMARY " + json.dumps(summary))
 
