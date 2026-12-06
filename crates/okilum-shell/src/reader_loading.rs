@@ -95,8 +95,13 @@ fn warm_phase_needs_progress(phase: &str) -> bool {
         || phase == "Preparing search"
         || phase == "Preparing search in memory"
         || phase == "Updating changed notes"
-        || phase == "Preparing backlinks"
-        || phase.starts_with("Preparing backlinks ·")
+        || phase.starts_with("Preparing backlinks")
+        || phase.starts_with("Preparing aliases")
+        // Changed or full note reads are real rebuild work; the silent
+        // unchanged-vault phases ("Checking notes", "Checking changed folders")
+        // stay hidden.
+        || phase.starts_with("Reading changed notes")
+        || phase.starts_with("Reading notes")
         || phase.starts_with("Indexing ·")
 }
 
@@ -6654,6 +6659,8 @@ mod tests {
             "Watching for changes",
             "Discovering notes · 7,989 notes",
             "Checking notes · 7,989 notes",
+            "Checking changed folders · 40 notes",
+            "Checking changed notes · 40 notes",
         ] {
             assert!(
                 !warm_phase_needs_progress(silent),
@@ -6668,6 +6675,9 @@ mod tests {
             "Preparing backlinks",
             "Preparing backlinks · 12 notes",
             "Indexing · 42 notes",
+            "Reading changed notes · 3,000 notes",
+            "Reading notes · 7,989 notes",
+            "Preparing aliases · 7,989 notes",
         ] {
             assert!(
                 warm_phase_needs_progress(active),
