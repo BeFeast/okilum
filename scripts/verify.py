@@ -234,10 +234,12 @@ def word_gap(found, rule):
     return b['left'] - a['right'] if rule.get('axis', 'y') == 'x' else b['top'] - a['top']
 
 
-def check_layout(found, rules, check):
+def check_layout(found, rules, check, prior_words):
     """`layout:` rules over OCR boxes: {a, b, axis, min, max, more_than, less_than}.
-    `more_than`/`less_than` are {a, b, axis, by}: the gap must be at least
-    control + by (default 1), or below control + by (default 0)."""
+    `more_than`/`less_than` compare with control * ratio + by. A comparison
+    can name a prior layout step; otherwise it uses the current frame.
+    Ratio defaults to 1, and by to 1 for an absolute lower bound or 0 otherwise.
+    """
     check['layout'] = []
     for rule in rules:
         gap = word_gap(found, rule)
@@ -248,13 +250,18 @@ def check_layout(found, rules, check):
         if 'max' in rule:
             require(gap <= rule['max'], check)
         if 'more_than' in rule:
-            base = word_gap(found, rule['more_than'])
+            comparison = rule['more_than']
+            base = word_gap(prior_words[comparison['step']] if 'step' in comparison else found,
+                            comparison)
             entry['control_gap'] = base
-            require(gap >= base + rule['more_than'].get('by', 1), check)
+            require(gap >= base * comparison.get('ratio', 1)
+                    + comparison.get('by', 0 if 'ratio' in comparison else 1), check)
         if 'less_than' in rule:
-            base = word_gap(found, rule['less_than'])
+            comparison = rule['less_than']
+            base = word_gap(prior_words[comparison['step']] if 'step' in comparison else found,
+                            comparison)
             entry['control_gap_less'] = base
-            require(gap < base + rule['less_than'].get('by', 0), check)
+            require(gap < base * comparison.get('ratio', 1) + comparison.get('by', 0), check)
 
 SENTENCES = (
     'The river carried the morning light past the old stone bridge and into the quiet harbor.',
@@ -1312,6 +1319,7 @@ def run_app(args, scenario, output, result):
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
                 result['checks'] = []
+                layout_words = {}
                 key_sequence = None
                 for step in scenario['steps']:
                     name = step['id']
@@ -1641,8 +1649,9 @@ def run_app(args, scenario, output, result):
                                     'text_view_layouts', 'inline_layouts', 'inline_prepaints')),
                                 'Reader performance probe recorded no open layout work')
                         if 'layout' in step:
-                            check_layout(words(shot, step.get('region', scenario['region'])),
-                                         step['layout'], check)
+                            found = words(shot, step.get('region', scenario['region']))
+                            check_layout(found, step['layout'], check, layout_words)
+                            layout_words[name] = found
                         for key, directory in [('vault_files', vault), ('state_files', state),
                                                ('outside_files', outside_dir),
                                                ('config_files', config_home)]:

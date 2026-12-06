@@ -1,0 +1,156 @@
+diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+--- a/crates/base/src/text/style.rs
++++ b/crates/base/src/text/style.rs
+@@ -20,6 +20,8 @@
+     code_background: Hsla,
+     border: Hsla,
+     paragraph_gap: Rems,
++    prose_line_height: Option<f32>,
++    heading_spacing: (Rems, Rems),
+     /// Extra inset for an outer list; nested lists keep their existing step.
+     root_list_indent: Rems,
+     /// Space before the first block, included in its scrollable height.
+@@ -43,6 +45,8 @@
+ impl PartialEq for TextViewStyle {
+     fn eq(&self, other: &Self) -> bool {
+         self.paragraph_gap == other.paragraph_gap
++            && self.prose_line_height == other.prose_line_height
++            && self.heading_spacing == other.heading_spacing
+             && self.root_list_indent == other.root_list_indent
+             && self.top_padding == other.top_padding
+             && self.bottom_padding == other.bottom_padding
+@@ -105,6 +109,8 @@
+             code_background: colors.accent,
+             border: colors.border,
+             paragraph_gap: rems(1.),
++            prose_line_height: None,
++            heading_spacing: (rems(0.), rems(0.3)),
+             root_list_indent: rems(0.),
+             top_padding: px(0.),
+             bottom_padding: px(0.),
+@@ -213,6 +219,18 @@
+         self
+     }
+
++    /// Sets the prose line-height multiplier. None inherits the surrounding text style.
++    pub fn with_prose_line_height(mut self, multiplier: Option<f32>) -> Self {
++        self.prose_line_height = multiplier;
++        self
++    }
++
++    /// Sets padding above H2–H6 and below H1–H6, respectively.
++    pub fn with_heading_spacing(mut self, spacing: (Rems, Rems)) -> Self {
++        self.heading_spacing = spacing;
++        self
++    }
++
+     /// Sets the base font size headings are derived from. Defaults to 14px.
+     pub fn with_heading_base_font_size(mut self, size: Pixels) -> Self {
+         self.heading_base_font_size = size;
+@@ -350,6 +368,16 @@
+     /// The gap between paragraphs.
+     pub fn paragraph_gap(&self) -> Rems {
+         self.paragraph_gap
++    }
++
++    /// Prose line-height multiplier, when specified.
++    pub fn prose_line_height(&self) -> Option<f32> {
++        self.prose_line_height
++    }
++
++    /// Padding above H2–H6 and below H1–H6, respectively.
++    pub fn heading_spacing(&self) -> (Rems, Rems) {
++        self.heading_spacing
+     }
+
+     /// The base font size headings are derived from.
+diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
+--- a/crates/component/src/text/style.rs
++++ b/crates/component/src/text/style.rs
+@@ -13,6 +13,10 @@
+ pub struct TextViewStyle {
+     /// Gap of each paragraphs, default is 1 rem.
+     pub paragraph_gap: Rems,
++    /// Prose line-height multiplier. None inherits the surrounding text style.
++    pub prose_line_height: Option<f32>,
++    /// Padding above H2–H6 and below H1–H6, respectively.
++    pub heading_spacing: (Rems, Rems),
+     /// Additional outer-list inset; zero by default. Nested spacing is unchanged.
+     pub root_list_indent: Rems,
+     /// Space before the first block, included in its scrollable height.
+@@ -71,6 +75,8 @@
+     fn default() -> Self {
+         Self {
+             paragraph_gap: rems(1.),
++            prose_line_height: None,
++            heading_spacing: (rems(0.), rems(0.3)),
+             root_list_indent: rems(0.),
+             top_padding: px(0.),
+             bottom_padding: px(0.),
+@@ -93,6 +99,8 @@
+ impl PartialEq for TextViewStyle {
+     fn eq(&self, other: &Self) -> bool {
+         self.paragraph_gap == other.paragraph_gap
++            && self.prose_line_height == other.prose_line_height
++            && self.heading_spacing == other.heading_spacing
+             && self.root_list_indent == other.root_list_indent
+             && self.top_padding == other.top_padding
+             && self.bottom_padding == other.bottom_padding
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -372,6 +372,8 @@
+
+     let mut style = themed
+         .with_paragraph_gap(legacy.paragraph_gap)
++        .with_prose_line_height(legacy.prose_line_height)
++        .with_heading_spacing(legacy.heading_spacing)
+         .with_root_list_indent(legacy.root_list_indent)
+         .with_top_padding(legacy.top_padding)
+         .with_bottom_padding(legacy.bottom_padding)
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -3168,6 +3168,9 @@
+             BlockNode::Paragraph(paragraph) => div()
+                 .id(("p", ix))
+                 .pb(mb)
++                .when_some(node_cx.style.prose_line_height(), |d, height| {
++                    d.line_height(relative(height))
++                })
+                 .when_some(options.checked_task_text, |d, color| d.text_color(color).line_through())
+                 // #3483: optional blockquote lead mark painted in the quote's
+                 // left padding beside the first line of its first paragraph.
+@@ -3212,9 +3215,11 @@
+                     text_size = size;
+                 }
+
++                let (above, below) = node_cx.style.heading_spacing();
+                 div()
+                     .id(SharedString::from(format!("h{}-{}", level, ix)))
+-                    .pb(rems(0.3))
++                    .when(*level >= 2, |d| d.pt(above))
++                    .pb(below)
+                     .whitespace_normal()
+                     .when(rtl(&children.text()), |d| d.text_right())
+                     .text_size(text_size)
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -841,6 +841,16 @@
+             state.selection_format = self.selection_format;
+             state.scrollable = self.scrollable;
+             state.max_lines = max_lines;
++            if state.scrollable
++                && (state.text_view_style.prose_line_height() != text_view_style.prose_line_height()
++                    || state.text_view_style.heading_spacing() != text_view_style.heading_spacing()
++                    || state.text_view_style.paragraph_gap() != text_view_style.paragraph_gap())
++            {
++                let top = state.list_state.logical_scroll_top();
++                if top.item_ix > 0 || top.offset_in_item > px(0.) {
++                    state.preserve_zoom_anchor(None);
++                }
++            }
+             // End-space changes move no glyphs within their blocks and must
+             // not invalidate an existing selection during window resizing.
+             if state.text_view_style.clone().with_bottom_padding(text_view_style.bottom_padding()) != text_view_style {

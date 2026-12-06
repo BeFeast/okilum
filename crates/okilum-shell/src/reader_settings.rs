@@ -556,6 +556,7 @@ enum Section {
     /// The T3 server of the open project's Manager (#1507).
     T3,
     Appearance,
+    Reader,
     /// Editing notes: pasting and dropping files (#1611).
     Editor,
     Keyboard,
@@ -573,6 +574,7 @@ impl Section {
     const NAVIGATION: &'static [Self] = &[
         Self::Features,
         Self::Appearance,
+        Self::Reader,
         Self::Editor,
         Self::Keyboard,
         Self::Vaults,
@@ -599,6 +601,7 @@ impl Section {
             Self::Editor => "editor",
             Self::Keyboard => "keyboard",
             Self::Appearance => "appearance",
+            Self::Reader => "reader",
             Self::Vaults => "vaults",
             Self::Logs => "logs",
             Self::Updates => "updates",
@@ -615,6 +618,7 @@ impl Section {
             Some("editor") => Self::Editor,
             Some("keyboard") => Self::Keyboard,
             Some("appearance") => Self::Appearance,
+            Some("reader") => Self::Reader,
             Some("vaults") => Self::Vaults,
             Some("logs") => Self::Logs,
             Some("updates") => Self::Updates,
@@ -630,6 +634,7 @@ impl Section {
             Self::Features => Icon::new(IconName::Settings),
             Self::T3 => Icon::new(IconName::SquareTerminal),
             Self::Appearance => Icon::new(IconName::Palette),
+            Self::Reader => Icon::new(IconName::BookOpen),
             Self::Editor => Icon::new(IconName::FileText),
             Self::Keyboard => Icon::new(IconName::Settings),
             Self::Vaults => Icon::new(IconName::Folder),
@@ -646,6 +651,7 @@ impl Section {
             Self::Features => "Features",
             Self::T3 => "T3",
             Self::Appearance => "Appearance",
+            Self::Reader => "Reader",
             Self::Editor => "Editor",
             Self::Keyboard => "Keyboard Shortcuts",
             Self::Vaults => "Vaults",
@@ -1747,6 +1753,14 @@ impl Settings {
                     .child(self.font_picker.clone())
                     .into_any_element()
             }
+            Section::Reader => content
+                .child(setting_row(
+                    "Reading density",
+                    "Line and paragraph spacing in Markdown notes.",
+                    okilum_shell_kit::reading_density::control(cx),
+                    cx,
+                ))
+                .into_any_element(),
             Section::Keyboard => content.children(self.keyboard.clone()).into_any_element(),
             Section::Editor => content
                 .child(note_open_mode_setting(cx))
