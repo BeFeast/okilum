@@ -3013,7 +3013,8 @@ mod tests {
                     assert_eq!(reader.pane.current_rel, "a.md");
                     assert_eq!(
                         reader.pane.current_title,
-                        if *folder { "a" } else { "Zebra heading" }
+                        "Zebra heading",
+                        "the document title comes from the opened source in both modes (#3660)"
                     );
                     assert_eq!(
                         reader.pane.outline[0].text, "Zebra heading",

@@ -160,6 +160,8 @@ fn catalog() -> Vec<Entry> {
         menu_entry::<CanvasFit>("Fit Canvas to content", View),
         menu_entry::<CanvasZoomIn>("Zoom Canvas in", View),
         menu_entry::<CanvasZoomOut>("Zoom Canvas out", View),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        entry::<reader_media::ExitVideoFullscreen>("Exit video fullscreen", View),
         menu_entry::<ArchiveExtractSelected>("Extract selected entries…", Notes),
         menu_entry::<ArchiveExtractAll>("Extract all entries…", Notes),
         menu_entry::<ExpandDrawing>("Expand drawing", View),
