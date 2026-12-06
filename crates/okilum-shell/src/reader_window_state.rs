@@ -286,6 +286,8 @@ impl Reader {
             inbox: Vec::new(),
             projects: Arc::default(),
             view_query_index: None,
+            areas_preview: None,
+            areas_cache_write: None,
             view_query_generation: 0,
             workbench: Arc::default(),
             workbench_ready: None,

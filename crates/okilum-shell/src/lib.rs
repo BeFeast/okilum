@@ -802,6 +802,8 @@ struct Reader {
     inbox: Vec<reader_sidebar::InboxItem>,
     projects: Arc<okilum_core::projects::Index>,
     view_query_index: Option<reader_view_query::Index>,
+    areas_preview: sidebar_view_tree::Published,
+    areas_cache_write: Option<async_channel::Receiver<()>>,
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,

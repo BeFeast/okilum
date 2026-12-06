@@ -20,7 +20,7 @@ mod tree;
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Bindings {
     pub key: String,
     pub label: String,
@@ -93,12 +93,43 @@ impl Reader {
     }
 
     pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
+        let previous = self.areas_tree().and_then(|tree| tree.as_ref().ok());
+        let next = index.areas.as_ref().and_then(|tree| tree.as_ref().ok());
+        let cache_changed = match (previous, next) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            _ => previous.is_some() || next.is_some(),
+        };
+        if let Some(dir) = self.index_dir.clone().filter(|_| cache_changed) {
+            let tree = next.cloned();
+            let root = self.vault_root.clone();
+            let lease = self.cache_lease.clone();
+            let previous_write = self.areas_cache_write.take();
+            let (finish, finished) = async_channel::bounded(1);
+            self.areas_cache_write = Some(finished);
+            cx.background_executor()
+                .spawn(async move {
+                    // Preserve publication order when a rebuild and an edit finish close together.
+                    if let Some(previous) = previous_write {
+                        let _ = previous.recv().await;
+                    }
+                    let _lease = lease;
+                    if let Err(error) =
+                        crate::sidebar_view_tree::save_cached(&dir, &root, tree.as_deref())
+                    {
+                        diagnostic_error!("Could not save Areas cache: {error:#}");
+                    }
+                    drop(finish);
+                })
+                .detach();
+        }
         let retired = self.view_query_index.replace(index);
+        let preview = self.areas_preview.take();
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
         self.prune_areas_expanded(cx);
         cx.background_executor()
             .spawn(async move {
                 drop(retired);
+                drop(preview);
             })
             .detach();
     }
