@@ -139,9 +139,6 @@ impl Directory {
         self.active_id
             .as_deref()
             .is_some_and(|id| id.starts_with(LINKED_PREFIX))
-            || self
-                .active_entry()
-                .is_some_and(|entry| entry.peer.is_some())
     }
 
     pub(super) fn active_entry(&self) -> Option<&T3Entry> {

@@ -508,8 +508,8 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
         show_retry = true;
         show_settings = true;
         show_open_in_t3 = entry.is_some_and(|entry| entry.peer.is_some());
-        let auth_related = error.contains("Sign in")
-            || error.contains("T3 connection")
+        let auth_related = error == "not connected to T3"
+            || error.contains("Sign in")
             || error.contains("Pair")
             || error.contains("expired")
             || error.contains("credential")
@@ -517,9 +517,14 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             || error.contains("revoked")
             || error.contains("HTTP 401")
             || error.contains("HTTP 403");
-        let (title, action) = if auth_related {
+        let (title, action) = if error == "Choose a T3 connection in Settings" {
             (
-                "Connect to T3",
+                "T3 connection not configured",
+                "Open T3 Settings and select a connection.",
+            )
+        } else if auth_related {
+            (
+                "T3 authentication required",
                 "Check your sign-in and pairing in T3 Settings.",
             )
         } else {
@@ -2496,10 +2501,12 @@ mod tests {
         assert_eq!(fallback.title, "T3 connection failed");
         assert!(fallback.detail.starts_with("T3 returned HTTP 503"));
 
-        directory.error = Some("T3 returned HTTP 401".into());
-        let fallback = super::manager_fallback_info(&directory, Some(&demo));
-        assert_eq!(fallback.title, "Connect to T3");
-        assert!(fallback.detail.contains("sign-in and pairing"));
+        for error in ["T3 returned HTTP 401", "not connected to T3"] {
+            directory.error = Some(error.into());
+            let fallback = super::manager_fallback_info(&directory, Some(&demo));
+            assert_eq!(fallback.title, "T3 authentication required");
+            assert!(fallback.detail.contains("sign-in and pairing"));
+        }
 
         directory.error = None;
         assert_eq!(
