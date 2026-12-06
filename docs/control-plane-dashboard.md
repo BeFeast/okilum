@@ -154,8 +154,10 @@ other fields already present in that file. For a descriptor without a
 
 With Agents enabled, the root Пульт is the default on the first open of a vault.
 A session restore reopens Files or the project that was active
-when the session was saved. Direct opens of a note or deep link keep their
-destination. The root can show vault data before T3 connects. When the T3 entry
+when the session was saved. A lone vault window reopens the note saved with its
+layout. Multiple windows on the same vault each keep their own recorded note.
+Direct opens of a note or deep link keep their destination. The root can show
+vault data before T3 connects. When the T3 entry
 for that root arrives it supplies the live snapshot and Manager pane. Set
 `start.dashboard` to `false` or remove the key to disable the root dashboard
 default. Okilum only reads this setting.

@@ -220,9 +220,9 @@ impl Reader {
     }
 
     fn queue_workspace_restore(&mut self, saved: &Layout, cx: &mut Context<Self>) {
-        if let Some(WorkspaceView::Files { show_tree }) = &saved.workspace_view {
-            if *show_tree {
-                self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        if let Some(WorkspaceView::Files { sidebar_tab }) = &saved.workspace_view {
+            if let Some(tab) = sidebar_tab {
+                self.sidebar.left_mode = *tab;
             }
             return;
         }
@@ -524,7 +524,8 @@ impl Reader {
             })
         } else {
             Some(WorkspaceView::Files {
-                show_tree: self.sidebar.left_mode == reader_sidebar::LeftMode::Tree,
+                sidebar_tab: (self.sidebar.left_mode == reader_sidebar::LeftMode::Tree)
+                    .then_some(reader_sidebar::LeftMode::Tree),
             })
         };
         let saved = Layout {

@@ -82,9 +82,16 @@ pub struct Layout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceView {
-    Files { show_tree: bool },
-    VaultDashboard { name: String },
-    T3Project { id: String, origin: Option<String> },
+    Files {
+        sidebar_tab: Option<reader_sidebar::LeftMode>,
+    },
+    VaultDashboard {
+        name: String,
+    },
+    T3Project {
+        id: String,
+        origin: Option<String>,
+    },
 }
 
 /// The current `SplitLayout::version`. A record with another version is
@@ -589,16 +596,24 @@ pub fn layout(root: &Path, cx: &App) -> Option<(Layout, bool)> {
 /// selection. File existence is checked by the opening worker.
 pub fn notes(cx: &App) -> BTreeMap<PathBuf, String> {
     cx.try_global::<Store>()
-        .map(|store| {
-            store
-                .saved
-                .vaults
-                .iter()
-                .filter(|(_, layout)| valid_note(&layout.note))
-                .map(|(root, layout)| (root.clone(), layout.note.clone()))
-                .collect()
-        })
+        .map(|store| layout_notes(&store.saved))
         .unwrap_or_default()
+}
+
+/// Read the notes belonging to the saved vault layouts off the UI thread.
+pub fn persisted_notes(directory: &Path) -> BTreeMap<PathBuf, String> {
+    read(&directory.join("reader-ui.json"))
+        .map(|saved| layout_notes(&saved))
+        .unwrap_or_default()
+}
+
+fn layout_notes(saved: &Saved) -> BTreeMap<PathBuf, String> {
+    saved
+        .vaults
+        .iter()
+        .filter(|(_, layout)| valid_note(&layout.note))
+        .map(|(root, layout)| (root.clone(), layout.note.clone()))
+        .collect()
 }
 
 pub fn appearance(cx: &App) -> Option<AppearancePreference> {
@@ -2362,7 +2377,9 @@ mod tests {
             assert!(restored.inherited().project.is_none());
         }
         for view in [
-            WorkspaceView::Files { show_tree: true },
+            WorkspaceView::Files {
+                sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
+            },
             WorkspaceView::VaultDashboard {
                 name: "Archive".into(),
             },

@@ -51,6 +51,11 @@ steps:
     text: Survey results
   - id: restore-files
     restart: session
+    # The layout has the current note; the window list can lag that selection.
+    state_replace:
+      path: open-windows.json
+      before: '"Research/Fieldwork.md"'
+      after: '"scenario.md"'
     wait: 2
     region: [275, 100, 750, 600]
     text: Survey results
