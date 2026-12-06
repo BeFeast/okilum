@@ -1320,6 +1320,10 @@ impl Reader {
                     }),
             );
         }
+        // Nothing to show (vault menu lives in the toolbar, tree actions in the
+        // Vault Index row): no empty strip above the Areas/Files tabs.
+        let row_empty =
+            !has_name_menu && project.is_none() && !modes_inline && visible == 0 && !overflow;
         let in_vault = project.is_none() && !self.read_only;
         #[cfg(any(unix, windows))]
         let drop_root = self.vault_root.clone();
@@ -1388,7 +1392,7 @@ impl Reader {
         v_flex()
             .debug_selector(|| "sidebar-mode-header".into())
             .flex_none()
-            .child(row)
+            .when(!row_empty, |header| header.child(row))
             .when(modes_visible && !modes_inline, |header| {
                 header.child(div().px_3().py_1().child(self.render_left_modes(cx)))
             })
