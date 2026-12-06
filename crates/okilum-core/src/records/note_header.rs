@@ -120,6 +120,13 @@ pub fn build(layout: &Layout, snapshot: &Snapshot) -> BTreeMap<String, Header> {
             ]
             .into_iter()
             .find_map(|(root, label)| suffix(path, root).map(|_| label));
+            let home_purpose = |crumb: Option<&Crumb>| {
+                fields
+                    .get(crumb?.home.as_deref()?)?
+                    .as_ref()?
+                    .short_description
+                    .as_ref()
+            };
             let purpose = record
                 .and_then(|fields| {
                     fields
@@ -127,13 +134,8 @@ pub fn build(layout: &Layout, snapshot: &Snapshot) -> BTreeMap<String, Header> {
                         .as_ref()
                         .or(fields.alternate_purpose.as_ref())
                 })
-                .or_else(|| {
-                    fields
-                        .get(context.as_ref()?.home.as_deref()?)?
-                        .as_ref()?
-                        .short_description
-                        .as_ref()
-                })
+                .or_else(|| home_purpose(context.as_ref()))
+                .or_else(|| home_purpose(area.as_ref()))
                 .cloned();
             (area.is_some() || layer.is_some() || purpose.is_some()).then(|| {
                 (
@@ -148,4 +150,112 @@ pub fn build(layout: &Layout, snapshot: &Snapshot) -> BTreeMap<String, Header> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::warm;
+    use std::{fs, path::Path};
+
+    fn fixture() -> &'static Path {
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/lifecycle-vault"
+        ))
+    }
+
+    fn build_headers(files: &[(&str, &str)]) -> BTreeMap<String, Header> {
+        let root = tempfile::tempdir().unwrap();
+        let vault_json = root.path().join(".okilum/vault.json");
+        fs::create_dir_all(vault_json.parent().unwrap()).unwrap();
+        fs::copy(fixture().join(".okilum/vault.json"), vault_json).unwrap();
+        for (relative, text) in files {
+            let path = root.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let (vault, snapshot, _) =
+            warm::reconcile(root.path(), None, false, &mut |_, _| Ok(())).unwrap();
+        build(vault.folders().layout().unwrap(), &snapshot)
+    }
+
+    #[test]
+    fn purpose_falls_back_to_area_home_for_knowledge_notes() {
+        let headers = build_headers(&[
+            (
+                "state/dev/@index.md",
+                "---\nkind: area\nshort_description: Engineering projects and tools\n---\n# Dev",
+            ),
+            (
+                "state/dev/okilum/@index.md",
+                "---\nkind: context\nshort_description: Desktop Markdown reader\n---\n# Okilum",
+            ),
+            (
+                "state/dev/okilum/notes.md",
+                "# Context note without own description",
+            ),
+            (
+                "knowledge/build-notes.md",
+                "---\narea: Dev\n---\n# Build notes",
+            ),
+            (
+                "knowledge/own-purpose.md",
+                "---\narea: Dev\nshort_description: Own note description\n---\n# Own purpose",
+            ),
+            (
+                "knowledge/own-summary.md",
+                "---\narea: Dev\nsummary: Own alternate summary\n---\n# Own summary",
+            ),
+            (
+                "state/health/@index.md",
+                "---\nkind: area\nshort_description: 'Показывает текущие дела и знания области «Health».'\n---\n# Health",
+            ),
+            (
+                "knowledge/sleep-reference.md",
+                "---\narea: Health\n---\n# Sleep reference",
+            ),
+        ]);
+
+        assert_eq!(
+            headers["knowledge/build-notes.md"].purpose.as_deref(),
+            Some("Engineering projects and tools")
+        );
+        assert_eq!(
+            headers["knowledge/own-purpose.md"].purpose.as_deref(),
+            Some("Own note description")
+        );
+        assert_eq!(
+            headers["knowledge/own-summary.md"].purpose.as_deref(),
+            Some("Own alternate summary")
+        );
+        assert_eq!(
+            headers["state/dev/okilum/notes.md"].purpose.as_deref(),
+            Some("Desktop Markdown reader")
+        );
+        assert_eq!(headers["knowledge/sleep-reference.md"].purpose, None);
+    }
+
+    #[test]
+    fn context_without_purpose_falls_back_to_area_home() {
+        let headers = build_headers(&[
+            (
+                "state/dev/@index.md",
+                "---\nkind: area\nshort_description: Engineering projects and tools\n---\n# Dev",
+            ),
+            (
+                "state/dev/okilum/@index.md",
+                "---\nkind: context\nshort_description: 'Материалы контекста «okilum» в области «Dev».'\n---\n# Okilum",
+            ),
+            (
+                "state/dev/okilum/notes.md",
+                "# Context note with template context home",
+            ),
+        ]);
+
+        assert_eq!(
+            headers["state/dev/okilum/notes.md"].purpose.as_deref(),
+            Some("Engineering projects and tools")
+        );
+    }
 }
