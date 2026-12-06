@@ -68,6 +68,7 @@ pub mod note_title;
 pub mod now_actions;
 pub mod now_feed;
 pub mod obsidian;
+pub mod on_call_shift;
 pub mod open_diagnostics;
 pub mod projects;
 pub mod properties;

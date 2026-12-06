@@ -10,7 +10,7 @@ use crate::prelude::*;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use okilum_core::kubernetes::{choose_namespace, Contexts, Failure, NamespaceOrigin};
 
-mod backend;
+pub(crate) mod backend;
 mod dock;
 pub(crate) mod evidence;
 #[cfg(feature = "kubernetes-ui-harness")]

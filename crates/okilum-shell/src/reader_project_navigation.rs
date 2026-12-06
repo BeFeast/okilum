@@ -786,6 +786,14 @@ impl Reader {
                             })),
                     )
                     .child(
+                        Button::new("app-on-call-shift")
+                            .ghost()
+                            .label("On-call shift…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                on_call_shift::show(this.vault_root.clone(), cx)
+                            })),
+                    )
+                    .child(
                         Button::new("app-kubernetes-logs")
                             .ghost()
                             .label("Kubernetes logs…")

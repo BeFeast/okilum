@@ -29,7 +29,9 @@ mod desktop_app_menu;
 mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
-use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
+use okilum_shell_logs::{
+    kubernetes_workspace, on_call_shift, reader_log_kubernetes, reader_log_sftp,
+};
 mod linux_sprint;
 mod open_in;
 mod prepared_links;

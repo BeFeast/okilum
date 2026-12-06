@@ -13,6 +13,7 @@ mod diagnostic_io;
 
 pub mod hooks;
 pub mod kubernetes_workspace;
+pub mod on_call_shift;
 pub mod reader_log;
 pub mod reader_log_kubernetes;
 pub mod reader_log_sftp;
