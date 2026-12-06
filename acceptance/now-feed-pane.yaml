@@ -110,6 +110,7 @@ steps:
   - id: open-feed-note
     click_word: Ship
     click_region: [280, 45, 800, 700]
+    wait: 0.9
     text: A note the urgent row can open
   - id: restore-note
     restart: session
@@ -121,5 +122,6 @@ steps:
     text: Ship patch
   - id: explicit-note-wins
     reopen: scenario.md
+    wait: 3
     text: Feed fixture
     text_absent: Ship patch

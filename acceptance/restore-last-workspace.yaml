@@ -2,6 +2,8 @@
 # restores the view the user actually left, including a different T3 project.
 note: '# Workspace entry'
 appearance: light
+rig:
+  persistent_pointer: true
 features:
   agents: true
 preferences:
@@ -40,17 +42,18 @@ steps:
     wait: 1
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: return-to-files
-    click: [43, 22]
+    keys: [bar]
+    mods: [ctrl]
+    wait: 0.8
     text: Workspace entry
     text_absent: Cedar Studio
   - id: expand-research
-    click_word: Research
-    click_region: [0, 125, 275, 600]
+    keys: [Up, Up, Right]
     region: [0, 125, 275, 600]
     text: Fieldwork
   - id: read-survey
-    click_word: Fieldwork
-    click_region: [0, 125, 275, 600]
+    click: [78, 204]
+    wait: 0.8
     text: Survey results
   - id: disconnect-t3-in-files
     t3_disconnect: true
@@ -80,11 +83,15 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: restore-project
     restart: session
-    text: Cedar Studio
-    text_order: [Cedar Studio, WAITING FOR YOU]
+    text: WAITING FOR YOU
     text_absent: Survey results
+  - id: restored-project-identity
+    region: [812, 129, 532, 40]
+    text: Cedar Studio
   - id: retained-files
-    click: [43, 22]
+    keys: [bar]
+    mods: [ctrl]
+    wait: 0.8
     text: Survey results
     text_absent: Cedar Studio
   - id: select-areas

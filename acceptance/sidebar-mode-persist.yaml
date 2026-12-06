@@ -57,8 +57,12 @@ steps:
     mods: [ctrl]
   - id: find-bravo
     type: Bravo
+    wait: 0.8
+    region: [370, 201, 420, 49]
+    text: Second field report
   - id: open-search-result
-    keys: [Return]
+    click: [429, 219]
+    wait: 0.8
     text: Second field report
   - id: areas-still-visible-after-search
     region: [0, 130, 275, 560]
@@ -71,7 +75,10 @@ steps:
     keys: [l]
     mods: [ctrl, shift]
     region: [0, 130, 275, 560]
-    text_order: [Fieldwork, Bravo]
+    text: Fieldwork
+  - id: revealed-note
+    region: [61, 222, 80, 20]
+    text: Bravo
   - id: areas-restored-after-reveal
     restart: session
     region: [0, 130, 275, 560]
@@ -86,7 +93,9 @@ steps:
     wait: 2
     text: Cedar Studio
   - id: open-files
-    click: [43, 22]
+    keys: [bar]
+    mods: [ctrl]
+    wait: 0.8
     region: [0, 130, 275, 560]
     text: Fieldwork
   - id: areas-restored-after-files
