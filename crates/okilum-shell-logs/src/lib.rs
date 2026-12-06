@@ -70,6 +70,7 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
         hooks::LogsHooks {
             release_version: "0.0.0-test",
             source_commit: "test",
+            access: |_| okilum_network_access::NetworkAccess::new(true),
             toast_error: |_, _, _| {},
             toast_transient: |_, _, _| {},
             diagnostics_trace: |_| None,

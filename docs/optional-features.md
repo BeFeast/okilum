@@ -58,6 +58,13 @@ sockets close, panel navigation is released, polling stops and late Sync results
 are discarded. Ordinary update checks and explicit remote document/link actions
 are independent core features and are unaffected.
 
+Kibana history, background reconciliation, Discover lookups, and HTTPS file
+polls use the Logs period. Turning Logs off stops the sessions and keeps the
+rows already on screen with the status “Logs turned off”. After turning Logs
+back on, explicitly Refresh or Apply in Kibana, or Start in HTTPS log files,
+to connect with the new period. An already issued HTTPS file read may finish,
+and its result is discarded.
+
 Regressions cover default/persisted choices, malformed storage preservation,
 failed-save local revocation, actual Settings clicks, lazy/disabled Projects with
 an enabled positive control (#1521), retained HTTP/native/Sync clients, RPC

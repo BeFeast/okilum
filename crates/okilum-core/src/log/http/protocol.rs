@@ -13,6 +13,7 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    LogsOff,
     RangeUnsupported,
     InvalidRange,
     SourceChanged,
@@ -22,6 +23,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::LogsOff => f.write_str("Logs turned off"),
             Self::RangeUnsupported => {
                 f.write_str("Server does not support HTTP Range; remote follow stopped")
             }

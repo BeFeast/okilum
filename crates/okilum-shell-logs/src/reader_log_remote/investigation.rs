@@ -61,6 +61,9 @@ impl Panel {
     ) {
         match navigation {
             Navigation::Follow(request) => {
+                if !self.access.allowed() {
+                    return;
+                }
                 if let Some(view) = &self.view {
                     view.update(cx, |view, _| view.investigation.request = Some(request));
                 }
@@ -174,7 +177,7 @@ impl Panel {
                     self.saved_filter = Some(saved);
                 }
                 self.requested_definition = Some(context.source);
-                if same {
+                if same && self.access.allowed() {
                     self.requested = Some(compiled.clone());
                     self.busy = true;
                     self.message = "Restoring saved investigation from Kibana…".into();
@@ -185,7 +188,7 @@ impl Panel {
                     }
                     self.generation = self.worker.navigate(compiled);
                 } else {
-                    self.submit_query(compiled, false, false, self.generation, window, cx);
+                    self.submit_query(compiled, false, false, window, cx);
                 }
             }
         }
