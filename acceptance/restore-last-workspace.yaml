@@ -9,6 +9,8 @@ preferences:
 sidebar_state:
   left_mode: tree
   now_enabled: false
+rig:
+  persistent_pointer: true
 region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 generate:
@@ -32,7 +34,8 @@ steps:
     wait: 1
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: return-to-files
-    click: [43, 23]
+    keys: [backslash]
+    mods: [ctrl, shift]
     text: Workspace entry
   - id: select-research
     click_word: Research
@@ -68,5 +71,6 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
     text_absent: Survey results
   - id: retained-files
-    click: [43, 23]
+    keys: [backslash]
+    mods: [ctrl, shift]
     text: Survey results
