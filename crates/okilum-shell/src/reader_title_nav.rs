@@ -1,11 +1,6 @@
-//! Title-bar navigation (#1508, variant A): the project switcher
-//! «<project> ▾» (#1519), then Recent ▾ and Pinned ▾ (#1517), then search.
-//!
-//! Recent and Pinned left the sidebar, which is now only the tree. Inside a
-//! project both menus list that project's notes unless its This project /
-//! All vault switch, remembered per project, says otherwise. The stores are
-//! the vault-wide `reader_sidebar::State` lists; a project is a path prefix.
+//! Toolbar path (#3669): Everywhere, vault, project, then Pinned.
 use super::*;
+use gpui_component::menu::DropdownMenu as _;
 use std::cell::Cell;
 
 gpui::actions!(
@@ -20,8 +15,8 @@ gpui::actions!(
 );
 
 const MENU_CONTEXT: &str = "TitleNavMenu";
-/// Below this window width Recent and Pinned shrink to their glyphs.
-const COMPACT_BELOW: f32 = 960.;
+/// Below this width the toolbar uses its compact controls.
+pub(super) const COMPACT_BELOW: f32 = 960.;
 const MENU_WIDTH: f32 = 350.;
 /// The Recent footer's words after its key caps (#1517).
 const CYCLE_HINT: &str = "cycles recent";
@@ -456,43 +451,84 @@ impl Reader {
         }
     }
 
-    /// The left group of the title bar (#3434): Recent ▾ (all vaults, top of
-    /// the hierarchy), then [switcher] and Pinned ▾. The vault menu lives only
-    /// in the sidebar header (#3588).
-    /// The caller adds the panel toggle before it and search after it.
     pub(super) fn render_title_nav(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let compact = available < COMPACT_BELOW;
-        let mut row = header_controls();
-        // Each control is built in its own frame (#2825).
-        row = row.child(self.render_title_menu_button(
+        let mut row = header_controls().child(self.render_title_menu_button(
             Menu::Recent,
-            "Recent files",
+            "Everywhere",
             brand::READER_CLOCK_ICON,
             compact,
             cx,
         ));
         if self.single_file {
-            // Files opened on their own have no vault, project or pins, but
-            // Recent lists every file opened anywhere and the unsaved drafts (#1528, #3434).
             return row;
         }
+        row = row.child(self.render_title_vault(compact, cx));
         if reader_features::enabled(reader_features::Feature::Agents, cx) {
-            row = row.child(self.render_title_switcher(cx));
+            row = row
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .xsmall()
+                        .text_color(brand::palette(cx).text_muted),
+                )
+                .child(self.render_title_switcher(compact, cx));
         }
-        row = row.child(self.render_title_menu_button(
+        row.child(self.render_title_menu_button(
             Menu::Pinned,
             "Pinned",
             brand::READER_PIN_ICON,
             compact,
             cx,
-        ));
-        row
+        ))
     }
 
     #[inline(never)]
-    fn render_title_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_title_vault(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let title = vault_name::shown(&self.vault_root, cx);
+        let in_project = self.project_navigation.active.is_some();
+        let icon = Icon::default().path(brand::READER_VAULT_ICON);
+        let accent = reader_ui_state::vault_color(&self.vault_root, cx);
+        let face = Button::new("title-vault")
+            .ghost()
+            .h(px(28.))
+            .max_w(px(if compact { 126. } else { 180. }))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .debug_selector(|| "title-vault".into())
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .when_some(accent, |icon, color| {
+                                icon.text_color(color.color(cx))
+                                    .debug_selector(|| "title-vault-accent".into())
+                            })
+                            .child(icon.small()),
+                    )
+                    .child(div().min_w_0().truncate().child(title)),
+            );
+        if in_project {
+            return face
+                .tooltip(reader_shortcuts::hint("Return to Files", &ToggleNotes, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.show_project_files(window, cx)))
+                .into_any_element();
+        }
+        let reader = cx.entity().downgrade();
+        face.dropdown_caret(true)
+            .tooltip(vault_name::path_tooltip(&self.vault_root))
+            .dropdown_menu(move |menu, window, cx| {
+                reader_vaults::menu(menu, reader.clone(), window, cx)
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_title_switcher(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         // «Projects ▾» outside a project, «◆ <project> ▾» inside (#1519).
-        // The vault's own name lives in the sidebar header, not here.
         let active = self.project_navigation.active.as_ref();
         let (label, icon, tip) = switcher_face(active);
         let avatar = active.map(|project| {
@@ -525,7 +561,7 @@ impl Reader {
             face.dropdown_caret(true)
                 .selected(self.title_nav.switcher_open)
                 .h(px(28.))
-                .max_w(px(220.))
+                .max_w(px(if compact { 146. } else { 220. }))
                 .overflow_hidden()
                 .rounded(px(6.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -568,7 +604,7 @@ impl Reader {
     ) -> AnyElement {
         let selector = format!("title-{}", menu.id());
         let tooltip = match menu {
-            Menu::Recent => "Recent (all vaults)",
+            Menu::Recent => "Everywhere · Recent across all vaults",
             Menu::Pinned => label,
         };
         let button = Button::new(SharedString::from(selector.clone()))

@@ -309,24 +309,6 @@ impl Reader {
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
             .child(
                 header_controls()
-                    .when(self.project_navigation.active.is_some(), |controls| {
-                        controls.child(
-                            Button::new("reader-files")
-                                .debug_selector(|| "reader-files".into())
-                                .ghost()
-                                .small()
-                                .icon(IconName::Folder)
-                                .label("Files")
-                                .tooltip(reader_shortcuts::hint(
-                                    "Return to Files",
-                                    &ToggleNotes,
-                                    cx,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_project_files(window, cx)
-                                })),
-                        )
-                    })
                     .when(self.project_navigation.active.is_none(), |controls| {
                         controls.child(preserve_reader_selection(
                             "reader-notes-preserve",
@@ -345,32 +327,10 @@ impl Reader {
                             )),
                         ))
                     })
-                    // Variant A (#1508): switcher, Recent ▾, Pinned ▾, then search.
                     .child(title_nav)
-                    .child(
-                        div()
-                            .id("sidebar-search")
-                            .debug_selector(|| "sidebar-search".into())
-                            .track_focus(&self.sidebar_search_focus)
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.open_quick_open(false, window, cx);
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(
-                                reader_icon_button(
-                                    "reader-search",
-                                    IconName::Search,
-                                    reader_shortcuts::hint("Search in vault", &FullTextSearch, cx),
-                                    cx,
-                                )
-                                .debug_selector(|| "reader-search".into())
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.open_quick_open(true, window, cx),
-                                )),
-                            ),
-                    ),
+                    .when(self.single_file, |controls| {
+                        controls.child(self.render_toolbar_search(true, cx))
+                    }),
             )
             .child(div().flex_1().min_w_0())
             .child(
@@ -429,6 +389,14 @@ impl Reader {
                         },
                     )
                     .child(self.render_loading(cx))
+                    .when(!self.single_file, |controls| {
+                        controls.child(
+                            self.render_toolbar_search(
+                                available < reader_title_nav::COMPACT_BELOW,
+                                cx,
+                            ),
+                        )
+                    })
                     .child(reader_feedback::button(cx))
                     .child(reader_more_menu(
                         self.vault_root.clone(),
@@ -453,6 +421,45 @@ impl Reader {
                         })),
                     )),
             )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_toolbar_search(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let hint = reader_shortcuts::hint("Search in vault", &FullTextSearch, cx);
+        let button = if compact {
+            reader_icon_button("reader-search", IconName::Search, hint, cx)
+        } else {
+            let name = vault_name::shown(&self.vault_root, cx);
+            Button::new("reader-search")
+                .secondary()
+                .h(px(28.))
+                .w(px(204.))
+                .tooltip(hint)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(IconName::Search).small())
+                        .child(div().min_w_0().truncate().child(format!("Search {name}…"))),
+                )
+        };
+        let single_file = self.single_file;
+        div()
+            .id("sidebar-search")
+            .debug_selector(|| "sidebar-search".into())
+            .track_focus(&self.sidebar_search_focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.open_quick_open(!single_file, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(button.debug_selector(|| "reader-search".into()).on_click(
+                cx.listener(|this, _, window, cx| this.open_quick_open(true, window, cx)),
+            ))
             .into_any_element()
     }
 

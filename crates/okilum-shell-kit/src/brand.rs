@@ -39,6 +39,7 @@ pub const READER_LOCK_ICON: &str = "icons/lock.svg";
 pub const READER_DOWNLOAD_ICON: &str = "icons/download.svg";
 pub const READER_OPEN_ICON: &str = "icons/arrow-up-right.svg";
 pub const READER_PIN_ICON: &str = "icons/pin.svg";
+pub const READER_VAULT_ICON: &str = "icons/vault.svg";
 pub const READER_CLOCK_ICON: &str = "icons/clock.svg";
 pub const READER_COLLAPSE_ICON: &str = "icons/chevrons-down-up.svg";
 pub const READER_EXPAND_ICON: &str = "icons/chevrons-up-down.svg";
@@ -49,7 +50,7 @@ pub const NOTE_WIDTH_NORMAL_ICON: &str = "icons/fold-horizontal.svg";
 pub const NOTE_WIDTH_FULL_ICON: &str = "icons/unfold-horizontal.svg";
 pub const CODE_VIEW_TABLE_ICON: &str = "icons/view-table.svg";
 pub const CODE_VIEW_TREE_ICON: &str = "icons/view-tree.svg";
-const IMAGES: [(&str, &[u8]); 50] = [
+const IMAGES: &[(&str, &[u8])] = &[
     (
         CODE_VIEW_TABLE_ICON,
         include_bytes!("../../okilum-shell/assets/icons/view-table.svg"),
@@ -193,6 +194,10 @@ const IMAGES: [(&str, &[u8]); 50] = [
     (
         READER_PIN_ICON,
         include_bytes!("../../okilum-shell/assets/icons/pin.svg"),
+    ),
+    (
+        READER_VAULT_ICON,
+        include_bytes!("../../okilum-shell/assets/icons/vault.svg"),
     ),
     (
         READER_CLOCK_ICON,

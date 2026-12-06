@@ -58,34 +58,29 @@ steps:
     open_args: ["--vault", "{vault}", "--note", "orchard.md"]
     wait: 2
     text: Crisp apples in the quiet meadow
+  - id: focus-orchard
+    click: [500, 220]
+    text: Autumn Orchard
   - id: create-draft
     keys: [n]
     mods: [alt]
     hover: [950, 300]
-    wait: 3
+    wait: 8
   - id: name-draft
     type: Lantern scratch note
     wait: 2
     region: [683, 45, 683, 700]
     text: Lantern scratch note
-  # #3588: the vault menu lives only in the sidebar header; the narrow
-  # window starts with the sidebar hidden, so the panel toggle shows it.
-  - id: show-sidebar
-    click: [26, 22]
-    hover: [400, 400]
+  - id: toolbar-vault-menu
+    click: [118, 22]
     wait: 0.8
-    region: [0, 44, 280, 48]
-    text: OrchardVa
-  - id: vault-menu-links-to-file-history
-    click: [60, 67]
-    wait: 0.8
-  - id: vault-menu-has-one-entry-point
-    region: [0, 44, 680, 500]
-    text_absent: Cedar Cabin
+    region: [40, 44, 640, 500]
+    text_order: [Recent in OrchardVault, Autumn Orchard, Cedar Cabin, Known vaults]
+    text_absent: Lantern scratch note
   - id: vault-menu-opens-scoped-gallery
     region: [0, 55, 680, 640]
-    click_word: Opened
-    click_region: [0, 44, 680, 500]
+    click_word: View
+    click_region: [40, 44, 640, 500]
     wait: 1.5
     text_order: [Opened files in OrchardVault, Drafts, Lantern scratch note, Autumn Orchard]
     text_absent: Harbor Beacon

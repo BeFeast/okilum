@@ -59,10 +59,8 @@ pub(super) enum TreeKey {
     ExpandSubtree,
     CollapseSubtree,
 }
-/// #774: the accent line height and the space the name dot takes.
+/// #774: the vault accent line height.
 pub(super) const VAULT_ACCENT_LINE: f32 = 2.;
-/// 8 px dot + 4 px margin + the header row's 4 px gap.
-pub(super) const VAULT_DOT_SLOT: f32 = 16.;
 /// The project's avatar in the sidebar header (#1627).
 const SIDEBAR_AVATAR: f32 = 18.;
 
@@ -74,8 +72,7 @@ pub(super) const SIDEBAR_NAME_GAP: f32 = 4.;
 /// The name button's padding and its ▾ caret around the text.
 const SIDEBAR_NAME_CHROME: f32 = 30.;
 /// The name keeps at least this much, caret included, before an action
-/// moves into ⋯; a longer name is cut with an ellipsis first (#1512). At the
-/// default 280 px width all five actions fit, vault colour dot included.
+/// moves into ⋯; a longer name is cut with an ellipsis first (#1512).
 pub(super) const SIDEBAR_NAME_MIN: f32 = 80.;
 
 /// The sidebar header's actions, in their fixed order (#1512). The order is
@@ -1162,11 +1159,8 @@ impl Reader {
         items
     }
 
-    /// The sidebar's one header row (#1512, #1474): the vault or project
-    /// name on the left opens its menu, the sidebar actions sit in fixed
-    /// slots on the right, always in the same order. Hover never reveals,
-    /// hides or moves an action; only a narrow sidebar sends the trailing
-    /// ones into ⋯. The tree starts directly under this row.
+    /// Sidebar modes and file actions. A standalone file or project may
+    /// still have its own header menu; the vault menu is in the toolbar.
     pub(super) fn render_sidebar_header(
         &self,
         width: f32,
@@ -1178,17 +1172,14 @@ impl Reader {
         let title: SharedString = match &project {
             Some(project) => project.name.clone().into(),
             None if self.scratch_storage => "Drafts".into(),
-            None => vault_name::shown(&self.vault_root, cx).into(),
+            None if self.single_file => vault_name::shown(&self.vault_root, cx).into(),
+            None => "".into(),
         };
-        let accent = project
-            .is_none()
-            .then(|| reader_ui_state::vault_color(&self.vault_root, cx))
-            .flatten();
+        let has_name_menu = self.single_file || project.is_some();
         // In a project its avatar stands where the vault's dot does (#1627).
         let avatar = project.as_ref().map(|project| {
             okilum_shell_kit::project_avatar::project_avatar(project, SIDEBAR_AVATAR, cx)
         });
-        let dot = if accent.is_some() { VAULT_DOT_SLOT } else { 0. };
         // The avatar narrows the name, never the fixed action slots.
         let lead = if avatar.is_some() {
             SIDEBAR_AVATAR + 4. + SIDEBAR_NAME_GAP
@@ -1208,104 +1199,94 @@ impl Reader {
         } else {
             SidebarAction::available()
         };
-        let room = width - 24. - dot - 2. * SIDEBAR_NAME_GAP - if modes_inline { 132. } else { 0. };
-        let name = toolbar_text_width(&title, FontWeight::SEMIBOLD, window) + SIDEBAR_NAME_CHROME;
+        let room = width - 24. - 2. * SIDEBAR_NAME_GAP - if modes_inline { 132. } else { 0. };
+        let name = if has_name_menu {
+            toolbar_text_width(&title, FontWeight::SEMIBOLD, window) + SIDEBAR_NAME_CHROME
+        } else {
+            0.
+        };
         let visible = if modes_inline {
             0
         } else {
             sidebar_visible_actions(room, name, actions)
         };
-        let overflow = !modes_inline && visible < actions.len();
+        let overflow = visible < actions.len();
         let name_max =
             (room - lead - (visible + usize::from(overflow)) as f32 * SIDEBAR_ACTION_SLOT).max(0.);
         let show_hidden = self.sidebar.show_hidden;
         let reader = cx.entity().downgrade();
-        let name_items = self.sidebar_name_menu();
-        let menu_root = project
-            .as_ref()
-            .map_or_else(|| self.vault_root.clone(), |p| p.folder.clone());
-        let menu_reader = reader.clone();
-        let name_button = Button::new("sidebar-vault-title")
-            .ghost()
-            .label(title.clone())
-            .dropdown_caret(true)
-            .h(px(28.))
-            .px_1p5()
-            .min_w_0()
-            .max_w(px(name_max))
-            .overflow_hidden()
-            .rounded(px(6.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .tooltip(project.as_ref().map_or_else(
-                || vault_name::path_tooltip(&self.vault_root),
-                |_| title.to_string(),
-            ))
-            .debug_selector(|| "sidebar-vault-title".into())
-            .dropdown_menu(move |menu, window, cx| {
-                if !name_items.contains(&SidebarNameItem::SwitchProject) {
-                    return reader_vaults::menu(
-                        menu,
-                        menu_reader.clone(),
-                        if modes_inline { actions } else { &[] },
-                        show_hidden,
-                        window,
-                        cx,
-                    );
-                }
-                let menu = name_items.iter().fold(menu, |menu, item| {
-                    let label = item.label();
-                    let root = menu_root.clone();
-                    let reader = menu_reader.clone();
-                    match *item {
-                        SidebarNameItem::SwitchVault => {
-                            menu.menu(label, Box::new(reader_open::OpenFolder))
-                        }
-                        SidebarNameItem::RevealVault | SidebarNameItem::RevealProject => {
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                reader_files::reveal(&root, window, cx)
-                            }))
-                        }
-                        SidebarNameItem::VaultSettings => {
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                reader_settings::show_vault(Some(reader.clone()), cx)
-                            }))
-                        }
-                        SidebarNameItem::SwitchProject => {
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = reader.update(cx, |this, cx| {
-                                    this.toggle_project_switcher(window, cx)
-                                });
-                            }))
-                        }
-                        SidebarNameItem::LeaveProject => {
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = reader
-                                    .update(cx, |this, cx| this.leave_vault_project(window, cx));
-                            }))
-                        }
-                        SidebarNameItem::ChangeProjectIcon => {
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = reader.update(cx, |this, cx| {
-                                    if let Some(project) = this.project_navigation.active.clone() {
-                                        this.open_project_icon_dialog(project, window, cx)
-                                    }
-                                });
-                            }))
-                        }
+        let name_button = has_name_menu.then(|| {
+            let name_items = self.sidebar_name_menu();
+            let menu_root = project
+                .as_ref()
+                .map_or_else(|| self.vault_root.clone(), |p| p.folder.clone());
+            let menu_reader = reader.clone();
+            Button::new("sidebar-vault-title")
+                .ghost()
+                .label(title.clone())
+                .dropdown_caret(true)
+                .h(px(28.))
+                .px_1p5()
+                .min_w_0()
+                .max_w(px(name_max))
+                .overflow_hidden()
+                .rounded(px(6.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .tooltip(project.as_ref().map_or_else(
+                    || vault_name::path_tooltip(&self.vault_root),
+                    |_| title.to_string(),
+                ))
+                .debug_selector(|| "sidebar-vault-title".into())
+                .dropdown_menu(move |menu, window, cx| {
+                    if !name_items.contains(&SidebarNameItem::SwitchProject) {
+                        return reader_vaults::menu(menu, menu_reader.clone(), window, cx);
                     }
-                });
-                if modes_inline {
-                    actions.iter().fold(menu.separator(), |menu, &action| {
-                        menu.item(
-                            PopupMenuItem::new(action.label())
-                                .checked(action == SidebarAction::ShowHidden && show_hidden)
-                                .on_click(sidebar_action_click(menu_reader.clone(), action)),
-                        )
+                    name_items.iter().fold(menu, |menu, item| {
+                        let label = item.label();
+                        let root = menu_root.clone();
+                        let reader = menu_reader.clone();
+                        match *item {
+                            SidebarNameItem::SwitchVault => {
+                                menu.menu(label, Box::new(reader_open::OpenFolder))
+                            }
+                            SidebarNameItem::RevealVault | SidebarNameItem::RevealProject => menu
+                                .item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                    reader_files::reveal(&root, window, cx)
+                                })),
+                            SidebarNameItem::VaultSettings => {
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                    reader_settings::show_vault(Some(reader.clone()), cx)
+                                }))
+                            }
+                            SidebarNameItem::SwitchProject => menu.item(
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                    let _ = reader.update(cx, |this, cx| {
+                                        this.toggle_project_switcher(window, cx)
+                                    });
+                                }),
+                            ),
+                            SidebarNameItem::LeaveProject => menu.item(
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                    let _ = reader.update(cx, |this, cx| {
+                                        this.leave_vault_project(window, cx)
+                                    });
+                                }),
+                            ),
+                            SidebarNameItem::ChangeProjectIcon => menu.item(
+                                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                    let _ = reader.update(cx, |this, cx| {
+                                        if let Some(project) =
+                                            this.project_navigation.active.clone()
+                                        {
+                                            this.open_project_icon_dialog(project, window, cx)
+                                        }
+                                    });
+                                }),
+                            ),
+                        }
                     })
-                } else {
-                    menu
-                }
-            });
+                })
+        });
         let mut slots = header_controls().debug_selector(|| "sidebar-header-actions".into());
         for &action in &actions[..visible] {
             let toggled = action == SidebarAction::ShowHidden && show_hidden;
@@ -1353,17 +1334,6 @@ impl Reader {
             .border_b_1()
             .border_color(brand::palette(cx).border_subtle)
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
-            .when_some(accent, |header, color| {
-                header.child(
-                    div()
-                        .debug_selector(|| "sidebar-vault-dot".into())
-                        .flex_none()
-                        .size(px(8.))
-                        .ml_1()
-                        .rounded_full()
-                        .bg(color.color(cx)),
-                )
-            })
             .when_some(avatar, |header, avatar| {
                 header.child(
                     div()
@@ -1373,13 +1343,12 @@ impl Reader {
                         .child(avatar),
                 )
             })
-            .child(name_button)
+            .children(name_button)
             .child(div().flex_1().min_w_0())
-            .when_else(
-                modes_inline,
-                |header| header.child(self.render_left_modes(cx)),
-                |header| header.child(slots),
-            )
+            .when(modes_inline, |header| {
+                header.child(self.render_left_modes(cx))
+            })
+            .child(slots)
             // The row stands where the Folders header used to: dropping a
             // note on it still moves the note to the vault root.
             .map(|row| {
