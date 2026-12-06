@@ -1,35 +1,32 @@
-# State: an ordinary note is open in the views vault.
-# Action: expand Health in Areas, quit and relaunch.
-# Visible: Health is still expanded with the same children (#3499).
-vault: crates/okilum-core/tests/fixtures/views
-open: knowledge/sleep-hygiene.md
+# Expand Health and sleep in the built-in projection. Restart with the same
+# session and verify the two branches and the default-open Now layer (#3499).
+vault: tests/fixtures/lifecycle-vault
+open: inbox/Capture.md
 appearance: light
 preferences:
   note_open_mode: read
 rig:
   persistent_pointer: true
-region: [265, 90, 840, 645]
-ready_text: Sleep hygiene
+region: [280, 90, 800, 650]
+ready_text: Lifecycle entry
+wait_for_vault: 20
 steps:
-  - id: areas-tab
-    wait: 6
-    region: [10, 92, 205, 35]
-    text: Areas
   - id: health-collapsed
-    region: [0, 180, 250, 142]
-    text: Health 4
-    text_absent: sleep-tracking
+    region: [0, 175, 255, 420]
+    text: Health
+    text_absent: sleep
   - id: expand-health
-    click: [18, 248]
-    wait: 1
-    region: [4, 255, 260, 60]
-    text: sleep-tracking
+    click_word: Health
+    click_region: [0, 175, 255, 380]
+    text: Wellness overview
+  - id: expand-context
+    click_word: sleep
+    click_region: [0, 175, 255, 380]
+    text: Sleep routine
   - id: relaunch
-    restart: true
-    wait: 6
-    region: [10, 92, 205, 35]
-    text: Areas
-  - id: health-still-expanded
-    wait: 1
-    region: [0, 180, 260, 142]
-    text_order: [Health, sleep-tracking]
+    restart: session
+    wait: 2
+    text: Sleep routine
+  - id: health-and-context-still-expanded
+    region: [0, 175, 255, 540]
+    text_order: [Health, sleep, Sleep routine, Bedside checklist, Journal]
