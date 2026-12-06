@@ -71,6 +71,7 @@ steps:
   - id: vault-segment-returns-to-files
     region: [0, 0, 950, 44]
     click: [235, 22]
+    hover: [800, 400]
     wait: 1
     text_order: [Everywhere, OrchardVault, Projects, Pinned]
     text_absent: Cedar
