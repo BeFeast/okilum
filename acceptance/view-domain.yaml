@@ -1,4 +1,4 @@
-# Open an ordinary note, then navigate the Areas tree into the Health view.
+# Open an ordinary note, then navigate the authored sidebar into its bound Health view.
 vault: crates/okilum-core/tests/fixtures/views
 open: knowledge/sleep-hygiene.md
 appearance: light
@@ -19,11 +19,13 @@ steps:
     region: [10, 92, 205, 35]
     text: Areas
   - id: choose-files
-    click: [112, 110]
-    region: [4, 164, 110, 78]
+    click_word: Files
+    click_region: [0, 95, 165, 31]
+    region: [4, 130, 140, 185]
     text: inbox
   - id: health-count
-    click: [52, 110]
+    click_word: Areas
+    click_region: [0, 95, 165, 31]
     region: [0, 180, 250, 142]
     text: Health 4
   - id: health-view

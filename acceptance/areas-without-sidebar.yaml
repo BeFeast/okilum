@@ -19,7 +19,11 @@ steps:
   - id: builtin-domain
     click_word: Health
     click_region: [0, 174, 260, 108]
-    text_order: [Health, Projects and contexts, Sleep routine]
+    text: Wellness overview
+  - id: builtin-expanded
+    region: [0, 175, 260, 300]
+    text_order: [Health, Now, sleep, More, Knowledge, Sources]
+    text_absent: All files
   - id: builtin-domain-no-draft-warning
     region: [960, 650, 405, 90]
     text_absent: Could not check saved drafts
@@ -41,6 +45,6 @@ steps:
         levels: [area]
         ```
     wait: 2
-    text: Health 2
+    text: Health 5
     text_absent: Dev
     region: [0, 177, 250, 125]

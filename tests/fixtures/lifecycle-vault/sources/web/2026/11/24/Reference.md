@@ -1,1 +1,4 @@
+---
+area: Health
+---
 # Lamp specifications

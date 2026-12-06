@@ -44,3 +44,6 @@ steps:
   - id: standalone-has-no-areas-tab
     region: [683, 42, 240, 450]
     text_absent: Areas
+  - id: standalone-has-no-projected-area
+    region: [683, 90, 255, 300]
+    text_absent: Health

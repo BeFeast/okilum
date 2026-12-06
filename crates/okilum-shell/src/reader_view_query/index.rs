@@ -37,8 +37,12 @@ pub(crate) fn update(
     else {
         return load(vault, snapshot);
     };
+    let sources_changed = !batch.changed.is_empty() || !batch.removed.is_empty();
+    if !sources_changed && !batch.topology_changed {
+        return index;
+    }
     let published = Arc::make_mut(&mut index);
-    if !batch.changed.is_empty() || !batch.removed.is_empty() {
+    if sources_changed {
         if let Ok(projection) = &mut published.projection {
             Arc::make_mut(projection).apply_snapshot(snapshot, batch);
         }

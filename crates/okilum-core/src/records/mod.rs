@@ -1,4 +1,5 @@
 //! Rebuildable typed records over canonical Markdown source publications.
+pub mod areas;
 mod layout;
 mod note;
 mod schema;
