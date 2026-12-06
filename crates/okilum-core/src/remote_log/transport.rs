@@ -355,13 +355,10 @@ impl Kibana {
             tokio::select! {
                 result = execute => result,
                 _ = async {
-                    while self.access.allowed() && !self.cancelled.load(Ordering::Acquire) {
+                    while !self.cancelled.load(Ordering::Acquire) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                } => {
-                    ensure!(self.access.allowed(), "Logs turned off");
-                    bail!("Log request cancelled");
-                },
+                } => bail!("Log request cancelled"),
             }
         });
         if let Err(error) = &result {
