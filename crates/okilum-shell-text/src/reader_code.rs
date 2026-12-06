@@ -128,6 +128,7 @@ fn language_glyph(
 ) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
     let color = badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color);
+    let hover = brand::palette(cx).selected;
     let (name, extension) = code_language::fence_display(&language);
     let label = if name == language.as_ref() {
         language.clone()
@@ -153,6 +154,8 @@ fn language_glyph(
         })
         .when(!live, |glyph| {
             glyph
+                .rounded(px(4.))
+                .hover(move |style| style.bg(hover))
                 .on_hover(move |hovered, _, cx| {
                     state.update(cx, |state, cx| {
                         state.language_hovered = *hovered;

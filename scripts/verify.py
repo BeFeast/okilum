@@ -862,6 +862,8 @@ def timed_step(rig, step, scenario, output, scratch, check):
     require(set(step) & {'text', 'text_pattern', 'pixels'},
             f'Timed step {name} needs a text or pixels condition')
     probe = step.get('probe')
+    hover_marker = step.get('first_frame_on_hover')
+    hover_rule = {'pixels': hover_marker} if hover_marker else None
     cache = {}
 
     def holds(frame, rule):
@@ -872,6 +874,8 @@ def timed_step(rig, step, scenario, output, scratch, check):
 
     baseline = grab(rig, scratch / f'{name}-base.ppm')
     require(not holds(baseline, step)[0], {'id': name, 'error': 'condition already true before the action'})
+    if hover_rule:
+        require(not holds(baseline, hover_rule)[0], {'id': name, 'error': 'trigger was already hovered'})
     if probe:
         require(not holds(baseline, probe)[0], {'id': name, 'error': 'probe condition already true before the action'})
     t0 = act(rig, step)
@@ -914,8 +918,13 @@ def timed_step(rig, step, scenario, output, scratch, check):
     check['ms'] = round((frame[1] - t0) * 1000)
     check['ms_lower'] = round((frame[0] - t0) * 1000)
     require(check['ms'] <= step['max_ms'], check)
-    if step.get('first_frame'):
-        require(check['frame'] == 1, check)
+    if hover_rule:
+        # The compositor can repeat the old app buffer while processing input.
+        # Use the trigger's independent hover paint to identify the first
+        # application frame that responded to the pointer.
+        hover_frame, _ = first(hover_rule, t0)
+        check['first_hover_frame'] = frames.index(hover_frame) + 1 if hover_frame else None
+        require(check['frame'] == check['first_hover_frame'], check)
     if probe:
         pframe, pdetails = first(probe, t1)
         check['probe'] = {'after_ms': probe.get('after_ms', 0), 'max_ms': probe['max_ms'],

@@ -52,7 +52,11 @@ steps:
       min: 1
       max: 4
     max_ms: 160
-    first_frame: true
+    first_frame_on_hover:
+      region: [965, 195, 12, 10]
+      expression: 'abs(r-220/255)<0.01 && abs(g-236/255)<0.01 && abs(b-242/255)<0.01 ? 1 : 0'
+      min: 25
+      max: 120
     changed_from: language-glyphs
     diff_regions: [[368, 196, 580, 24], [985, 192, 19, 18]]
     min_changed_pixels: 0
@@ -75,7 +79,11 @@ steps:
       min: 1
       max: 4
     max_ms: 160
-    first_frame: true
+    first_frame_on_hover:
+      region: [965, 296, 12, 10]
+      expression: 'abs(r-220/255)<0.01 && abs(g-236/255)<0.01 && abs(b-242/255)<0.01 ? 1 : 0'
+      min: 25
+      max: 120
     changed_from: language-glyphs
     diff_regions: [[368, 297, 580, 24], [985, 293, 19, 18]]
     min_changed_pixels: 0
