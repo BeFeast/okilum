@@ -56,11 +56,17 @@ steps:
     focus_window: reader
     keys: [comma]
     mods: [ctrl]
-    wait: 1.2
+    # Let Sway finish resizing the newly opened Settings window before clicking.
+    wait: 8
     region: [180, 45, 460, 80]
     text: Features
+    pixels:
+      region: [1267, 375, 38, 24]
+      expression: 'r<0.16 && g>0.25 && g<0.65 && b>0.75 ? 1 : 0'
+      min: 220
+      max: 700
   - id: turn-logs-off
-    click: [741, 386]
+    click: [1285, 387]
     wait: 0.8
   - id: retained-rows-and-no-requests
     focus_window: kibana
