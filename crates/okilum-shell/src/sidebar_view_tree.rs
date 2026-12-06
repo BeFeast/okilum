@@ -16,6 +16,7 @@ pub(super) struct Tree {
     rows: Vec<Row>,
     template: Option<String>,
     notice: Option<String>,
+    inbox_count: usize,
 }
 
 struct Row {
@@ -123,6 +124,7 @@ fn build_builtin_tree(layout: &Layout, vault: &Vault) -> Result<Tree, String> {
         rows,
         template: Some(template.path().to_owned()),
         notice: None,
+        inbox_count: vault.inbox_file_count(),
     })
 }
 
@@ -279,6 +281,7 @@ fn build_tree(
         });
     let mut tree = Tree {
         rows: Vec::new(),
+        inbox_count: vault.inbox_file_count(),
         template: template.as_ref().ok().map(|doc| doc.path().to_owned()),
         notice: template.as_ref().err().cloned().or_else(|| {
             section
@@ -390,14 +393,43 @@ impl Reader {
         }
     }
 
+    pub(super) fn has_sidebar_layout(&self) -> bool {
+        !self.single_file
+            && (self.vault.folders().layout().is_some() || self.areas_tree().is_some())
+    }
+
     pub(super) fn left_sidebar_mode(&self) -> LeftMode {
         match self.sidebar.left_mode {
-            LeftMode::Areas if self.areas_tree().is_none() => LeftMode::Tree,
-            mode => mode,
+            LeftMode::Areas if self.has_sidebar_layout() => LeftMode::Areas,
+            _ => LeftMode::Tree,
         }
     }
 
-    pub(super) fn render_areas_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_areas_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
+                "areas-now",
+                LeftMode::Now.label(true),
+                self.now_urgent_count(),
+                cx.listener(|this, _, window, cx| this.set_left_mode(LeftMode::Now, window, cx)),
+            ))
+            .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
+                "areas-inbox",
+                reader_sidebar::Section::Inbox.label(),
+                self.areas_tree()
+                    .and_then(|tree| tree.as_ref().ok())
+                    .map_or(0, |tree| tree.inbox_count),
+                cx.listener(|this, _, window, cx| {
+                    let root = this.vault.folders().inbox_root().to_owned();
+                    this.reveal_in_tree(&root, window, cx);
+                }),
+            ))
+            .child(div().flex_1().min_h_0().child(self.render_areas_tree(cx)))
+            .into_any_element()
+    }
+
+    fn render_areas_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tree) = self.areas_tree() else {
             return div().into_any_element();
         };
@@ -670,6 +702,7 @@ mod tests {
         };
         let mut tree = Tree {
             rows: vec![branch("health"), branch("health::sleep")],
+            inbox_count: 0,
             template: None,
             notice: None,
         };

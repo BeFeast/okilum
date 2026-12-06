@@ -1,3 +1,4 @@
+open: null
 # A count-only snapshot explains the missing details. A replacement snapshot
 # publishes the rows and restores the existing disclosure.
 note: |
@@ -25,19 +26,19 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Waiting fixture
+region: [280, 40, 800, 705]
+ready_text: 2 more waiting
 steps:
   - id: count-only
     wait: 2.5
-    region: &sidebar [0, 45, 279, 700]
+    region: &pane [280, 40, 800, 705]
     text: 2 more waiting (details unavailable)
     text_absent: "+2 more"
   - id: close-waiting
     click_word: Waiting
-    click_region: *sidebar
-    hover: [650, 100]
-    region: *sidebar
+    click_region: *pane
+    hover: [140, 45]
+    region: *pane
     text: Waiting
     text_absent: details unavailable
   - id: publish-waiting-details
@@ -50,26 +51,26 @@ steps:
           {"id":"review","group":"waiting","kind":"note","area":"lab","title":"Review window","source_path":"notes/waiting.md","overdue":false}
         ]
     wait: 2.5
-    region: *sidebar
+    region: *pane
     text: Waiting
     text_absent: Vendor reply
   - id: open-waiting
     click_word: Waiting
-    click_region: *sidebar
-    hover: [650, 100]
-    region: *sidebar
+    click_region: *pane
+    hover: [140, 45]
+    region: *pane
     text: "+2 more"
     text_absent: Vendor reply
   - id: open-hidden-rows
     click_word: more
-    click_region: *sidebar
-    hover: [650, 100]
-    region: *sidebar
+    click_region: *pane
+    hover: [140, 45]
+    region: *pane
     text_order: [Vendor reply, Review window, Show less]
   - id: close-hidden-rows
     click_word: less
-    click_region: *sidebar
-    hover: [650, 100]
-    region: *sidebar
+    click_region: *pane
+    hover: [140, 45]
+    region: *pane
     text: "+2 more"
     text_absent: Vendor reply

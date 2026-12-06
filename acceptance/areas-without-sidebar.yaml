@@ -14,11 +14,11 @@ steps:
     text: Areas
     region: [10, 92, 205, 35]
   - id: layout-domains
-    click: [159, 110]
     text_order: [Dev, Health]
-    region: [0, 132, 250, 100]
+    region: [0, 177, 250, 125]
   - id: builtin-domain
-    click: [52, 172]
+    click_word: Health
+    click_region: [0, 174, 260, 108]
     text_order: [Health, Projects and contexts, Sleep routine]
   - id: builtin-domain-no-draft-warning
     region: [960, 650, 405, 90]
@@ -43,4 +43,4 @@ steps:
     wait: 2
     text: Health 2
     text_absent: Dev
-    region: [0, 132, 250, 100]
+    region: [0, 177, 250, 125]

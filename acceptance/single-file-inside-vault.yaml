@@ -11,6 +11,9 @@ open: Alpha.md
 region: [0, 0, 1366, 768]
 ready_text: The open vault window stays on Alpha
 generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}}'
   - path: Alpha.md
     kind: text
     text: |
@@ -24,6 +27,10 @@ generate:
 
       Opened as a single file while the vault stays open.
 steps:
+  - id: vault-has-areas-tab
+    wait: 2
+    region: [0, 90, 275, 45]
+    text: Areas
   - id: open-single-file-window
     open_args: ["--single-file", "{vault}/Beta.md"]
     wait: 2
@@ -34,3 +41,6 @@ steps:
     region: [0, 0, 683, 768]
     text: The open vault window stays on Alpha
     text_absent: Standalone Beta Note
+  - id: standalone-has-no-areas-tab
+    region: [683, 42, 240, 450]
+    text_absent: Areas

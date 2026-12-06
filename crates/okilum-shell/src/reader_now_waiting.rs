@@ -103,10 +103,7 @@ impl Reader {
     /// discovery then calls [`Self::refresh_waiting`]. Later reads stay on the
     /// explicit triggers below.
     pub(super) fn ensure_now_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.single_file
-            || self.vault_root.as_os_str().is_empty()
-            || !self.sidebar.now_enabled()
-            || self.sidebar.left_mode != reader_sidebar::LeftMode::Now
+        if !self.showing_now_feed()
             || !reader_features::enabled(reader_features::Feature::Agents, cx)
             || self.waiting.root == self.vault_root
         {
@@ -127,9 +124,7 @@ impl Reader {
     /// shown view. Called on project discovery, Rescan and showing Now; there
     /// is no poller, and Tree or a disabled Now never contacts T3 for it.
     pub(super) fn refresh_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.single_file
-            || !self.sidebar.now_enabled()
-            || self.sidebar.left_mode != reader_sidebar::LeftMode::Now
+        if !self.showing_now_feed()
             || !reader_features::enabled(reader_features::Feature::Agents, cx)
             || !self.project_navigation.discovered
         {

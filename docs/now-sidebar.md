@@ -1,31 +1,25 @@
-# Now sidebar, slice 1 (#1927)
+# Now feed and vault sidebar
 
-Second brain is an optional module (#2091, Oleg 2026-10-31). New vaults open
-**Tree**, regardless of project discovery. The **Tree | Now** tabs remain visible
-in vault mode; selecting Now explicitly enables the module for this vault and
-makes it the saved view. Existing explicit mode choices survive migration.
-Vault settings can disable Now without deleting its saved section state.
+Now opens in the main pane when a vault has no saved workspace. A restart
+restores the open feed or note. Explicit file opens and deep links keep their
+destinations. With Agents enabled, a configured `start.dashboard` takes
+precedence over the default Now page. Single-file windows keep their existing
+document-only experience.
 
-A vault with at least 100 prepared note-link edges or three date-only daily notes
-gets one inline offer to make Now its default. This is a contextual hint from the
-accepted snapshot, never a scan performed by rendering. **Use Now** enables it;
-**Not now** remembers refusal for that vault across restarts. A plain note vault
-and a project alone do not trigger the offer. Explicit activation or disabling
-also answers the offer. The shared Settings module switches belong to #2092.
+Layout vaults default to **Areas** and offer **Files** as their second tab.
+The first two rows in Areas open **Now** and **Inbox**. The sidebar preserves
+the last tab explicitly selected. Search leaves that tab in place. Files and
+Reveal temporarily show the tree without changing the saved preference.
+Switching tabs preserves the tree's expanded folders, cursor and scroll.
+Vaults without a layout or a custom Areas view have **Tree | Now** controls
+and keep the tree visible alongside the feed.
 
-The Tree and Now tabs, the View menu's Now / Tree command, and the Tree shortcut
-in the Now footer save the selected mode per vault. Switching modes retains
-the tree's expanded folders, cursor and scroll position. Search, Files and
-Reveal in Tree (Cmd/Ctrl+Shift+L) show Tree temporarily. Areas is also
-session-local. Reopening the vault restores the saved mode.
-
-With **Now** saved, opening the vault by its root or restoring its windows on
-launch opens the Feed note declared by `start.note` in `.okilum/vault.json`.
-Set it to an existing file relative to the vault root, such as
-`{"start":{"note":"Feed.md"}}`. If the target is absent or invalid, the usual
-restore and discovery rules apply. **Tree** uses those rules regardless of
-`start.note`. Explicit file opens, deep links, exact restores and single-file
-windows keep their requested targets.
+A saved `left_mode: now` opens the feed in the pane. Its sidebar uses Areas
+on a layout vault and Tree elsewhere. Older window layouts without
+`sidebar_tab` fall back to the per-vault preference and then the default.
+Vaults may still show the remembered contextual offer after opening a note
+directly. The Vault settings switch opens or closes Now without clearing its
+section state.
 
 Now keeps the In progress, Changes and Pinned section headers visible, with
 counts and collapse controls. In a vault with a lifecycle layout summary in

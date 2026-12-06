@@ -492,12 +492,14 @@ impl Reader {
 
     #[inline(never)]
     pub(super) fn render_project_center(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.viewing_t3_dashboard() {
             t3_picker::render_t3_dashboard(self, window, cx)
+        } else if self.showing_now_feed() {
+            self.render_workbench(window, cx)
         } else {
             self.render_document_surface(window, cx)
         }

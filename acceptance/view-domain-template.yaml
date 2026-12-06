@@ -14,11 +14,11 @@ steps:
     region: [10, 92, 205, 35]
     text: Areas
   - id: areas
-    click: [159, 110]
-    region: [0, 132, 250, 125]
+    region: [0, 177, 250, 130]
     text: Health
   - id: builtin
-    click: [53, 144]
+    click_word: Health
+    click_region: [0, 177, 250, 130]
     text_order:
       - Health
       - Projects and contexts
@@ -53,6 +53,7 @@ steps:
         ```
     wait: 2
   - id: override
-    click: [53, 144]
+    click_word: Health
+    click_region: [0, 177, 250, 130]
     text_order: [Health review, Sleep tracking]
     text_absent: Projects and contexts

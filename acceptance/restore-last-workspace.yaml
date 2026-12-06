@@ -2,6 +2,8 @@
 # restores the view the user actually left, including a different T3 project.
 note: '# Workspace entry'
 appearance: light
+rig:
+  persistent_pointer: true
 features:
   agents: true
 preferences:
@@ -14,7 +16,10 @@ ready_text: Workspace entry
 generate:
   - path: .okilum/vault.json
     kind: text
-    text: '{"version": 1, "name": "Orchard Archive", "start": {"dashboard": true}}'
+    text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}, "start":{"dashboard":true}}'
+  - path: state/health/Anchor.md
+    kind: text
+    text: "# Orchard wellness"
   - path: Research/Fieldwork.md
     kind: text
     text: '# Survey results'
@@ -22,6 +27,11 @@ t3_projects:
   projects:
     - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
 steps:
+  - id: layout-tabs
+    hover: [400, 39]
+    wait: 1
+    region: [99, 98, 40, 27]
+    text: Files
   - id: pick-project
     keys: [p]
     mods: [ctrl, alt]
@@ -34,17 +44,16 @@ steps:
   - id: return-to-files
     keys: [bar]
     mods: [ctrl]
+    wait: 0.8
     text: Workspace entry
     text_absent: Cedar Studio
   - id: expand-research
     keys: [Up, Up, Right]
-    region: [0, 98, 260, 540]
+    region: [0, 125, 275, 600]
     text: Fieldwork
-  - id: select-survey
-    keys: [Right]
   - id: read-survey
-    keys: [Down]
-    mods: [ctrl]
+    click: [78, 204]
+    wait: 0.8
     text: Survey results
   - id: disconnect-t3-in-files
     t3_disconnect: true
@@ -57,7 +66,7 @@ steps:
       before: '"Research/Fieldwork.md"'
       after: '"scenario.md"'
     wait: 2
-    region: [275, 100, 750, 600]
+    region: [280, 100, 790, 600]
     text: Survey results
   - id: restore-expanded-tree
     region: [0, 98, 260, 540]
@@ -74,11 +83,33 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: restore-project
     restart: session
-    text: Cedar Studio
-    text_order: [Cedar Studio, WAITING FOR YOU]
+    text: WAITING FOR YOU
     text_absent: Survey results
+  - id: restored-project-identity
+    region: [812, 129, 532, 40]
+    text: Cedar Studio
   - id: retained-files
     keys: [bar]
     mods: [ctrl]
+    wait: 0.8
     text: Survey results
     text_absent: Cedar Studio
+  - id: select-areas
+    click: [52, 110]
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-explicit-areas
+    restart: session
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-legacy-layout
+    restart: session
+    state_replace:
+      path: reader-ui.json
+      before: '"sidebar_tab":"areas"'
+      after: '"legacy_sidebar_field":null'
+      all: true
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-same-note
+    text: Survey results

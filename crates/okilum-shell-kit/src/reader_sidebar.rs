@@ -49,6 +49,24 @@ pub enum LeftMode {
     Tree,
 }
 
+impl LeftMode {
+    pub fn label(self, layout: bool) -> &'static str {
+        match self {
+            Self::Now => "Now",
+            Self::Areas => "Areas",
+            Self::Tree if layout => "Files",
+            Self::Tree => "Tree",
+        }
+    }
+
+    pub fn sidebar_tab(self) -> Option<Self> {
+        match self {
+            Self::Now => None,
+            tab => Some(tab),
+        }
+    }
+}
+
 impl Section {
     pub fn label(self) -> &'static str {
         match self {
@@ -67,12 +85,8 @@ pub struct State {
     /// The visible mode can change temporarily during navigation.
     #[serde(skip)]
     pub left_mode: LeftMode,
-    #[serde(
-        default,
-        rename = "left_mode",
-        deserialize_with = "read_saved_left_mode"
-    )]
-    saved_left_mode: LeftMode,
+    #[serde(default, rename = "left_mode", skip_serializing_if = "Option::is_none")]
+    saved_left_mode: Option<LeftMode>,
     /// Now is opt-in. Explicit choices are persisted per vault.
     #[serde(default)]
     pub now_enabled: Option<bool>,
@@ -144,15 +158,6 @@ pub mod inbox;
 pub mod moves;
 pub mod tree_chrome;
 
-fn read_saved_left_mode<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<LeftMode, D::Error> {
-    Ok(match LeftMode::deserialize(deserializer)? {
-        LeftMode::Areas => LeftMode::Tree,
-        mode => mode,
-    })
-}
-
 fn write_collapsed<S: serde::Serializer>(
     sections: &BTreeSet<Section>,
     serializer: S,
@@ -179,7 +184,7 @@ impl State {
                 let legacy_choice =
                     value.get("left_mode").is_some() && value.get("now_enabled").is_none();
                 let mut state: Self = serde_json::from_value(value).ok()?;
-                state.left_mode = state.saved_left_mode;
+                state.left_mode = state.saved_left_mode.unwrap_or_default();
                 // Existing persisted mode choices must survive this upgrade.
                 if legacy_choice {
                     state.now_enabled = Some(true);
@@ -193,16 +198,32 @@ impl State {
         self.now_enabled == Some(true)
     }
 
-    /// Apply an explicit mode choice. Areas remains session-local.
+    /// Apply an explicit mode choice.
     /// Return whether the visible mode or the saved preference changed.
     pub fn select_left_mode(&mut self, mode: LeftMode) -> bool {
         let visible_changed = self.left_mode != mode;
-        let saved_changed = mode != LeftMode::Areas && self.saved_left_mode != mode;
+        let saved_changed = self.saved_left_mode != Some(mode);
         self.left_mode = mode;
         if saved_changed {
-            self.saved_left_mode = mode;
+            self.saved_left_mode = Some(mode);
         }
         visible_changed || saved_changed
+    }
+
+    pub fn saved_tab(&self) -> Option<LeftMode> {
+        self.saved_left_mode.and_then(LeftMode::sidebar_tab)
+    }
+
+    pub fn tab_to_save(&self, layout: bool) -> Option<LeftMode> {
+        self.saved_tab().or(match (layout, self.legacy_now()) {
+            (true, _) => Some(LeftMode::Areas),
+            (false, true) => Some(LeftMode::Tree),
+            (false, false) => None,
+        })
+    }
+
+    pub fn legacy_now(&self) -> bool {
+        self.saved_left_mode == Some(LeftMode::Now) && self.now_enabled()
     }
 
     pub fn initialize_now(&mut self) -> bool {
@@ -210,15 +231,19 @@ impl State {
             return false;
         }
         self.now_enabled = Some(false);
-        self.select_left_mode(LeftMode::Tree);
         self.now_collapsed
             .extend(["changes", "pins"].map(str::to_owned));
         true
     }
 
-    pub fn choose_now(&mut self, enabled: bool) {
+    pub fn set_now_enabled(&mut self, enabled: bool) {
         self.now_offer_answered = true;
         self.now_enabled = Some(enabled);
+    }
+
+    /// Constructs a legacy sidebar choice for compatibility tests.
+    pub fn choose_now(&mut self, enabled: bool) {
+        self.set_now_enabled(enabled);
         self.select_left_mode(if enabled {
             LeftMode::Now
         } else {
@@ -436,7 +461,7 @@ mod tests {
         state.save(&state_path).unwrap();
 
         let reopened = State::load(&state_path);
-        assert_eq!(reopened.left_mode, LeftMode::Now);
+        assert_eq!(reopened.left_mode, LeftMode::Areas);
         assert_eq!(reopened.areas_expanded, state.areas_expanded);
         let other = State::path(directory.path(), &vault.with_file_name("other"));
         assert!(State::load(&other).areas_expanded.is_empty());
@@ -538,13 +563,30 @@ mod tests {
         for (mode, expected) in [
             ("tree", LeftMode::Tree),
             ("now", LeftMode::Now),
-            ("areas", LeftMode::Tree),
+            ("areas", LeftMode::Areas),
         ] {
             std::fs::write(&path, format!("{{\"left_mode\":\"{mode}\"}}")).unwrap();
             let mut state = State::load(&path);
             assert!(!state.initialize_now());
             assert!(state.now_enabled());
             assert_eq!(state.left_mode, expected);
+            assert_eq!(state.legacy_now(), mode == "now");
+            assert_eq!(
+                state.tab_to_save(true),
+                Some(if mode == "tree" {
+                    LeftMode::Tree
+                } else {
+                    LeftMode::Areas
+                })
+            );
+            assert_eq!(
+                state.tab_to_save(false),
+                Some(if mode == "areas" {
+                    LeftMode::Areas
+                } else {
+                    LeftMode::Tree
+                })
+            );
         }
     }
 

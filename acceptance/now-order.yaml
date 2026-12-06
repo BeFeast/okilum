@@ -1,3 +1,4 @@
+open: null
 # Now puts the projects with the newest activity first. Parked and dormant
 # projects sit in a collapsed «Other» group at the bottom, never at the top.
 # Context names are chosen so alphabetical order differs from activity order:
@@ -104,24 +105,25 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [265, 85, 950, 550]
-ready_text: Now order fixture
+region: [280, 40, 1060, 705]
+ready_text: Rescan
 steps:
   - id: now-open
     wait: 1.5
     text: Rescan
-    region: [0, 45, 279, 690]
+    region: [280, 40, 1060, 705]
   - id: active-by-recency
-    region: [0, 90, 279, 420]
+    region: [280, 40, 1060, 705]
     text_order: [IN PROGRESS, zinnia, maple, alder, OTHER]
   - id: parked-not-in-progress
-    region: [0, 90, 279, 420]
+    region: [280, 40, 1060, 705]
     text_absent: birch
   - id: dormant-collapsed
-    region: [0, 90, 279, 420]
+    region: [280, 40, 1060, 705]
     text_absent: cedar
   - id: other-expanded
-    click: [60, 350]
+    click_word: OTHER
+    click_region: [280, 40, 1060, 705]
     wait: 0.7
-    region: [0, 90, 279, 500]
+    region: [280, 40, 1060, 705]
     text_order: [alder, OTHER, birch, cedar]

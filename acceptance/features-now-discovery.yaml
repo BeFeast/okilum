@@ -35,5 +35,5 @@ steps:
   - id: select-now
     click: [245, 70]
     wait: 1
-    region: [0, 45, 279, 690]
+    region: [280, 40, 1060, 705]
     text: Rescan

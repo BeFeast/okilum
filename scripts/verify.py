@@ -646,8 +646,11 @@ def replace_vault_text(vault, spec):
     require(target.is_relative_to(vault), f'Path must stay inside the vault: {spec["path"]}')
     source = target.read_text()
     before = spec['before']
-    require(before and source.count(before) == 1, f'Expected one match in {spec["path"]}: {before!r}')
-    updated = source.replace(before, expand_now(spec['after']), 1)
+    count = source.count(before)
+    replace_all = spec.get('all', False)
+    require(before and (count > 0 if replace_all else count == 1),
+            f'Unexpected match count ({count}) in {spec["path"]}: {before!r}')
+    updated = source.replace(before, expand_now(spec['after']), count if replace_all else 1)
     if spec.get('atomic'):
         with tempfile.TemporaryDirectory(dir=target.parent) as staging:
             replacement = Path(staging) / target.name
