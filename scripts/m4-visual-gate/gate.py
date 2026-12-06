@@ -56,7 +56,8 @@ CROPS = {
 }
 REQUIRED = (
     "toolbar-light", "sidebar-light", "vault-menu", "tooltip", "editor", "fence-up",
-    "fence-down", "whats-new", "toolbar-dark", "sidebar-dark", "vault-menu-many", "vault-switcher",
+    "fence-down", "closing-fence-up", "closing-fence-down", "whats-new",
+    "toolbar-dark", "sidebar-dark", "vault-menu-many", "vault-switcher",
     "vault-switcher-search",
 )
 
@@ -118,10 +119,11 @@ def install_fixture(root, theme, count):
 
 
 class Reader:
-    def __init__(self, helper, executable, root, theme, count, output):
+    def __init__(self, helper, app, root, theme, count, output):
         self.helper = helper
+        self.app = app.resolve()
         self.root = root
-        self.output = output
+        self.log = output / f"app-{theme}.log"
         self.index = 0
         install_fixture(root, theme, count)
         # No inherited application CLI, profile, networking or service overrides.
@@ -129,29 +131,37 @@ class Reader:
         home = root / "home"
         home.mkdir()
         env.update(HOME=str(home), OKILUM_STATE_DIR=str(root / "state"), OKILUM_M4_VISUAL_FIXTURE=str(root),
+                   OKILUM_M4_VISUAL_PARENT_PID=str(os.getpid()),
                    TMPDIR=str(root.parent), XDG_CACHE_HOME=str(root / "cache"),
                    XDG_STATE_HOME=str(root / "state"))
-        with (output / f"app-{theme}.log").open("w") as log:
-            self.process = subprocess.Popen([str(executable)],
-                                            env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                            stderr=subprocess.STDOUT)
+        with self.log.open("w") as log:
+            started = subprocess.run([str(helper), "--gate-launch", str(self.app)], env=env,
+                                     stdin=subprocess.DEVNULL, stderr=log,
+                                     stdout=subprocess.PIPE, text=True, timeout=9)
+        if started.returncode:
+            raise RuntimeError(self.log.read_text().strip() or "LaunchServices did not launch the visual fixture")
+        self.pid = int(started.stdout)
+        if self.pid <= 0:
+            raise RuntimeError("LaunchServices returned no isolated Reader PID")
         self.id = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=2)
+        subprocess.run([str(self.helper), "--gate-stop", str(self.pid), str(self.app)],
+                       check=True, timeout=3)
+        diagnostic = self.root / "state/reader-diagnostic.log"
+        if diagnostic.is_file():
+            with self.log.open("ab") as output, diagnostic.open("rb") as source:
+                source.seek(max(0, diagnostic.stat().st_size - 20000))
+                shutil.copyfileobj(source, output)
 
     def alive(self):
-        if (code := self.process.poll()) is not None:
-            raise RuntimeError(f"Isolated Reader exited ({code})")
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError as error:
+            raise RuntimeError("Isolated Reader exited before the check finished") from error
 
     def wait_file(self, path, seconds):
         deadline = time.monotonic() + seconds
@@ -169,11 +179,11 @@ class Reader:
         self.alive()
         if self.id is None:
             self.id = int(self.wait_file(self.root / "window", 12))
-        window = self.run_helper("--find-window-pid", str(self.process.pid))
-        if window.get("window_id") != self.id or window.get("pid") != self.process.pid:
+        window = self.run_helper("--gate-window", str(self.pid), str(self.id))
+        if not window["owned"]:
             raise RuntimeError("WindowServer did not expose the isolated Reader window")
-        if self.run_helper("--frontmost-pid") == self.process.pid:
-            raise RuntimeError("Isolated Reader became the foreground application")
+        if not window["background"]:
+            raise RuntimeError("Could not verify that the isolated Reader stayed in the background")
         frame = self.root / "frame.png"
         frame.unlink(missing_ok=True)
         # Window-only capture. A desktop/rectangle fallback can expose other apps.
@@ -264,13 +274,15 @@ def check_editor(reader, report, errors):
         errors.append("Editor did not receive all 30 typed keys on the C++ line")
     if changed_frames:
         errors.append(f"{changed_frames}/30 captures moved or changed pixels above the C++ block")
-    for key, delta in (("up", -1), ("down", 1)):
-        start = reader.input("caret", marker="```cpp")
-        after = reader.input("key", key=key)
-        if not start or not after or after["line"] != start["line"] + delta:
-            errors.append(f"{key.title()} did not move one line from the end of the opening C++ fence")
-        time.sleep(0.12)
-        save_region(report, f"fence-{key}", reader.frame(), crop)
+    for position, marker, prefix in (("opening", "```cpp", "fence"),
+                                     ("closing", "return sample;\n```", "closing-fence")):
+        for key, delta in (("up", -1), ("down", 1)):
+            start = reader.input("caret", marker=marker)
+            after = reader.input("key", key=key)
+            if not start or not after or after["line"] != start["line"] + delta:
+                errors.append(f"{key.title()} did not move one line from the end of the {position} C++ fence")
+            time.sleep(0.12)
+            save_region(report, f"{prefix}-{key}", reader.frame(), crop)
 
 
 def mask_fixture_paths(image, lines):
@@ -289,10 +301,10 @@ def mask_fixture_paths(image, lines):
             draw.rectangle((left, top, right, bottom), fill=image.getpixel((left, top)))
 
 
-def run_theme(helper, executable, report, theme, build, errors):
+def run_theme(helper, app, report, theme, build, errors):
     dark = theme == "dark"
     with tempfile.TemporaryDirectory(prefix="okilum-visual-") as directory:
-        with Reader(helper, executable, Path(directory).resolve(), theme, 12 if dark else 5, report) as reader:
+        with Reader(helper, app, Path(directory).resolve(), theme, 12 if dark else 5, report) as reader:
             editor_box = CROPS["editor"]
             frame = reader.until_text(editor_box, "Input normalization", 12)
             toolbar_box = CROPS["toolbar"]
@@ -461,7 +473,7 @@ def check(args):
             if not permissions.get("screen_recording"):
                 raise RuntimeError("Window capture permission is unavailable")
             for theme in ("light", "dark"):
-                run_theme(helper, executable, report, theme, args.build, errors)
+                run_theme(helper, args.app, report, theme, args.build, errors)
         stats = comparison(base, report)
         result["regions"] = stats
         result["captures"] = region_hashes(report / "after")

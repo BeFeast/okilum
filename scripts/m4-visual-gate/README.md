@@ -9,9 +9,10 @@ compiler and the runner's existing Screen Recording permission.
 
 The staged executable opens the Reader on a temporary copy of the lifecycle
 fixture with its own `OKILUM_STATE_DIR`. The debug-only mode exposes one
-test window behind the active desktop windows with no key status or physical
-mouse input. GPUI receives test input in that Reader alone. The driver checks
-the window's process and captures that window ID. The fixture includes enough
+test window at desktop level with no key status or physical mouse input.
+LaunchServices requests a fresh background instance of that exact bundle.
+GPUI receives test input in that Reader alone. The driver verifies its
+background status and captures the window ID belonging to its PID. The fixture includes enough
 vaults to exercise the overflow switcher and is writable for the editor
 scenario. Production files are never opened as fixtures.
 
@@ -22,9 +23,9 @@ tolerance of 8, a changed-pixel budget of 0.1% per region and at most 40 changed
 pixels in a 64-pixel tile. The editor samples the area above the C++ block after
 each of 30 keystrokes with a zero-pixel budget. Fence captures accompany the
 cursor-line assertions. What's new compares its frame and checks the real body
-for the exact build and publication errors. Publish the release notes for the
-staged build number and source before this test, since a post-install publisher
-cannot satisfy this check.
+for published notes for the exact build or the app's local commit-history
+fallback. Without that fallback, publish notes for the staged build number
+and source before the test.
 
 Each attempt lives under `<gate-dir>/<build>/run-*/` and contains a
 `result.json`, `before/`, `after/`, and `diff/` where the inputs exist.

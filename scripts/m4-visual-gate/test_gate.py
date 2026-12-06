@@ -58,8 +58,9 @@ class CompareTests(unittest.TestCase):
         compare.notes(result, "123")
         with self.assertRaisesRegex(ValueError, "unpublished"):
             compare.notes(result + [line("Some release notes haven’t been published yet.", .1, .3)], "123")
-        with self.assertRaisesRegex(ValueError, "installed-build"):
+        with self.assertRaisesRegex(ValueError, "candidate build"):
             compare.notes(result, "1234")
+        compare.notes([result[0], line("From commit history", .1, .2), line("Fix sidebar tabs", .1, .3)], "123")
 
     def test_switcher_search_accepts_path_only_match_and_checks_the_filter(self):
         results = [line("Switch vault", .1, .1), line("needle", .1, .2),

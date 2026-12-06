@@ -13,6 +13,14 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::OnceLock, time::Instant};
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
+// CGWindowLevel.h. Order the fixture above the wallpaper but below the
+// desktop icons and all ordinary app windows.
+const DESKTOP_ICON_WINDOW_LEVEL: i32 = 18;
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGWindowLevelForKey(key: i32) -> i32;
+}
+
 pub(crate) fn initialize() -> Result<()> {
     let Some(root) = std::env::var_os("OKILUM_M4_VISUAL_FIXTURE") else {
         return Ok(());
@@ -53,6 +61,11 @@ pub(crate) fn accessory() -> Result<()> {
         let app = app
             .as_ref()
             .context("No NSApplication for visual fixture")?;
+        let active: Bool = msg_send![app, isActive];
+        ensure!(
+            !active.as_bool(),
+            "LaunchServices activated the visual fixture"
+        );
         let changed: Bool = msg_send![app, setActivationPolicy: 1isize];
         ensure!(
             changed.as_bool(),
@@ -69,7 +82,7 @@ pub(crate) fn prepare(options: &mut WindowOptions) {
     options.focus = false;
 }
 
-fn order_at_back(window: &mut Window) -> Result<i64> {
+fn show_at_desktop_level(window: &mut Window) -> Result<isize> {
     let raw = HasWindowHandle::window_handle(window)?.as_raw();
     let RawWindowHandle::AppKit(appkit) = raw else {
         anyhow::bail!("No AppKit Reader window");
@@ -87,8 +100,13 @@ fn order_at_back(window: &mut Window) -> Result<i64> {
         );
         let _: () = msg_send![native, setFrame: frame, display: Bool::NO];
         let _: () = msg_send![native, setIgnoresMouseEvents: Bool::YES];
-        let _: () = msg_send![native, orderBack: std::ptr::null::<AnyObject>()];
-        let id: i64 = msg_send![native, windowNumber];
+        let level = CGWindowLevelForKey(DESKTOP_ICON_WINDOW_LEVEL) as isize - 1;
+        let _: () = msg_send![native, setLevel: level];
+        // AppKit explicitly preserves the key and main window with this API.
+        let _: () = msg_send![native, orderFrontRegardless];
+        let key: Bool = msg_send![native, isKeyWindow];
+        ensure!(!key.as_bool(), "The visual fixture unexpectedly became key");
+        let id: isize = msg_send![native, windowNumber];
         ensure!(id > 0, "WindowServer did not assign a Reader window number");
         Ok(id)
     }
@@ -184,7 +202,9 @@ fn command(
 
 pub(crate) fn attach(handle: AnyWindowHandle, cx: &mut App) -> Result<()> {
     let root = ROOT.get().context("Missing visual fixture")?.clone();
-    let id = handle.update(cx, |_, window, _| order_at_back(window))??;
+    let driver: libc::pid_t = std::env::var("OKILUM_M4_VISUAL_PARENT_PID")?.parse()?;
+    ensure!(driver > 1, "Invalid visual fixture driver PID");
+    let id = handle.update(cx, |_, window, _| show_at_desktop_level(window))??;
     fs::write(root.join("window"), id.to_string())?;
     cx.spawn(async move |cx| {
         let deadline = Instant::now() + Duration::from_secs(165);
@@ -193,7 +213,9 @@ pub(crate) fn attach(handle: AnyWindowHandle, cx: &mut App) -> Result<()> {
             cx.background_executor()
                 .timer(Duration::from_millis(25))
                 .await;
-            if Instant::now() >= deadline {
+            // SAFETY: a positive, validated PID queried with signal 0 never
+            // delivers a signal. Exit promptly when the driver disappears.
+            if Instant::now() >= deadline || unsafe { libc::kill(driver, 0) } != 0 {
                 cx.update(|cx| cx.quit());
                 break;
             }

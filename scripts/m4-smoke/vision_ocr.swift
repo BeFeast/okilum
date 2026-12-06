@@ -317,6 +317,62 @@ func clickPoint(x: Double, y: Double) {
     up.post(tap: .cghidEventTap)
 }
 
+final class ForegroundHistory: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pids: Set<pid_t> = []
+
+    func record(_ pid: pid_t) {
+        lock.lock()
+        pids.insert(pid)
+        lock.unlock()
+    }
+
+    func contains(_ pid: pid_t) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pids.contains(pid)
+    }
+}
+
+func launchGateApp(_ path: String) {
+    let workspace = NSWorkspace.shared
+    let bundle = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = false
+    config.addsToRecentItems = false
+    config.createsNewApplicationInstance = true
+    config.environment = ProcessInfo.processInfo.environment
+    let foreground = ForegroundHistory()
+    let observation = workspace.notificationCenter.addObserver(
+        forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+    ) { notification in
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            foreground.record(app.processIdentifier)
+        }
+    }
+    workspace.openApplication(at: bundle, configuration: config) { app, error in
+        DispatchQueue.main.async {
+            guard let app, app.bundleURL?.resolvingSymlinksInPath().path == bundle.path else {
+                fputs("LaunchServices did not launch the requested fixture: \(String(describing: error))\n", stderr)
+                exit(3)
+            }
+            if foreground.contains(app.processIdentifier) ||
+                app.processIdentifier == workspace.frontmostApplication?.processIdentifier {
+                app.forceTerminate()
+                fputs("The isolated Reader unexpectedly became foreground\n", stderr)
+                exit(3)
+            }
+            emitJSON(app.processIdentifier)
+            exit(0)
+        }
+    }
+    withExtendedLifetime(observation) {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 8))
+    }
+    fputs("Timed out starting the isolated Reader through LaunchServices\n", stderr)
+    exit(3)
+}
+
 let args = CommandLine.arguments
 if args.count < 2 {
     fputs("Usage: vision_ocr (--check-permissions | --find-window <name> | --find-window-pid <pid> | --ocr <png> [--crop x,y,w,h] | --crop-save <src> <dst> x,y,w,h | --tree-selection <png> [x,y,w,h] | --click <x> <y>)\n", stderr)
@@ -326,8 +382,26 @@ if args.count < 2 {
 switch args[1] {
 case "--check-permissions":
     checkPermissions()
-case "--frontmost-pid":
-    emitJSON(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+case "--gate-launch":
+    guard args.count == 3 else { exit(2) }
+    launchGateApp(args[2])
+case "--gate-stop":
+    guard args.count == 4, let pid = pid_t(args[2]) else { exit(2) }
+    let expected = URL(fileURLWithPath: args[3], isDirectory: true).resolvingSymlinksInPath()
+    if let app = NSRunningApplication(processIdentifier: pid),
+       app.bundleURL?.resolvingSymlinksInPath().path == expected.path {
+        app.forceTerminate()
+    }
+case "--gate-window":
+    guard args.count == 4, let pid = Int(args[2]), let id = CGWindowID(args[3]),
+          let frontmost = NSWorkspace.shared.frontmostApplication else { exit(2) }
+    let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]] ?? []
+    let target = windows.first {
+        ($0[kCGWindowNumber as String] as? UInt32) == id &&
+        ($0[kCGWindowOwnerPID as String] as? Int) == pid
+    }
+    let background = frontmost.processIdentifier > 0 && Int(frontmost.processIdentifier) != pid
+    emitJSON(["owned": target != nil, "background": background])
 case "--find-window":
     let target = args.count > 2 ? args[2] : "Okilum"
     findWindow(target: target)

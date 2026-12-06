@@ -153,8 +153,10 @@ def notes(lines, build):
     find_text(lines, "What's new")
     if "haven't been published" in full:
         raise ValueError("What's new reports unpublished release notes")
-    if not any(clean(item["text"]) == f"0.1.{build}" for item in lines):
-        raise ValueError("What's new did not render the installed-build heading and release notes")
+    published = any(clean(item["text"]) == f"0.1.{build}" for item in lines)
+    local_history = find_text(lines, "From commit history", required=False)
+    if not published and not local_history:
+        raise ValueError("What's new did not render notes for the candidate build")
 
 
 def tooltip(lines, image):
