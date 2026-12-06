@@ -286,22 +286,45 @@ class MacHelper:
         return r.returncode == 0
 
 
-def capture_okilum_window(helper: MacHelper, out_png: Path) -> Tuple[bool, Dict[str, Any], str]:
-    """Capture only Okilum's window (`screencapture -x -l <wid>`) so other apps stay private."""
+def capture_okilum_window(
+    helper: MacHelper,
+    out_png: Path,
+    local_tmp: Optional[Path] = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    """Capture only Okilum's window (`screencapture -x -l <wid>`) so other apps stay private.
+
+    Captures into a local temporary file first and then copies to `out_png`,
+    avoiding macOS `screencapture` hangs when `--output-dir` is on NFS.
+    """
     out_png.parent.mkdir(parents=True, exist_ok=True)
+    target_png = (local_tmp / out_png.name) if local_tmp is not None else out_png
     win = helper.find_window("Okilum")
     if win.get("found") and win.get("window_id"):
         wid = str(win["window_id"])
-        r = run_cmd(["screencapture", "-x", "-o", "-l", wid, str(out_png)], timeout=15)
-        if r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1024:
-            return True, win, ""
-        # Retry without -o (drop shadow) or with region bounds
+        err_msg = ""
+        try:
+            r = run_cmd(["screencapture", "-x", "-o", "-l", wid, str(target_png)], timeout=15)
+            if r.returncode == 0 and target_png.is_file() and target_png.stat().st_size > 1024:
+                if target_png != out_png:
+                    shutil.copyfile(target_png, out_png)
+                return True, win, ""
+            err_msg = r.stderr.strip()
+        except subprocess.TimeoutExpired:
+            err_msg = "screencapture -l timed out after 15s"
+
+        # Retry with region bounds if window-id capture failed or timed out
         if all(win.get(k) is not None for k in ("x", "y", "w", "h")):
             rect = f"{int(win['x'])},{int(win['y'])},{int(win['w'])},{int(win['h'])}"
-            r2 = run_cmd(["screencapture", "-x", "-R", rect, str(out_png)], timeout=15)
-            if r2.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1024:
-                return True, win, ""
-        return False, win, (r.stderr.strip() or "screencapture failed (Screen Recording permission may be missing)")
+            try:
+                r2 = run_cmd(["screencapture", "-x", "-R", rect, str(target_png)], timeout=15)
+                if r2.returncode == 0 and target_png.is_file() and target_png.stat().st_size > 1024:
+                    if target_png != out_png:
+                        shutil.copyfile(target_png, out_png)
+                    return True, win, ""
+                err_msg = err_msg or r2.stderr.strip()
+            except subprocess.TimeoutExpired:
+                err_msg = err_msg or "screencapture -R timed out after 15s"
+        return False, win, (err_msg or "screencapture failed (Screen Recording permission may be missing)")
     return False, win, "Okilum window not found on screen"
 
 
@@ -553,6 +576,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 backed_up.append(fname)
 
         ax_ok = bool(perms.get("accessibility"))
+        cap_tmp = tmp_dir / "captures"
+        cap_tmp.mkdir(parents=True, exist_ok=True)
+
+        def snap(dest: Path) -> Tuple[bool, Dict[str, Any], str]:
+            return capture_okilum_window(helper, dest, local_tmp=cap_tmp)
 
         def add_step(
             step_id: str,
@@ -591,7 +619,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             metrics = wait_for_launch_metrics(diag_log, diag_offset, helper, t0, timeout_s=20.0)
             time.sleep(1.0)
             png1 = out_dir / "01-cold-start.png"
-            cap1_ok, win1, cap1_err = capture_okilum_window(helper, png1)
+            cap1_ok, win1, cap1_err = snap(png1)
             ocr1 = helper.ocr(png1) if cap1_ok else []
 
             ff = metrics.get("first_frame_ms") or metrics.get("wall_first_frame_ms")
@@ -647,7 +675,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             activate_okilum()
 
             png2 = out_dir / "02-open-grove-files.png"
-            cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+            cap2_ok, win2, cap2_err = snap(png2)
             ocr2 = helper.ocr(png2) if cap2_ok else []
             text2 = ocr_text_joined(ocr2)
 
@@ -661,14 +689,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     send_keystroke("p", ["command", "option"])
                 time.sleep(1.5)
-                cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                cap2_ok, win2, cap2_err = snap(png2)
                 ocr2 = helper.ocr(png2) if cap2_ok else []
                 text2 = ocr_text_joined(ocr2)
                 in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
                 if in_proj2:
                     send_keystroke("p", ["command", "option"])
                     time.sleep(1.2)
-                    cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                    cap2_ok, win2, cap2_err = snap(png2)
                     ocr2 = helper.ocr(png2) if cap2_ok else []
                     text2 = ocr_text_joined(ocr2)
                     in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
@@ -685,7 +713,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if ax_ok and not sidebar_visible2:
                 send_key_code(42, ["command", "shift"])  # Cmd+Shift+\ (ToggleNotes)
                 time.sleep(0.9)
-                cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                cap2_ok, win2, cap2_err = snap(png2)
                 ocr2 = helper.ocr(png2) if cap2_ok else []
                 text2 = ocr_text_joined(ocr2)
                 left_texts2 = [str(l.get("text") or "").strip().lower() for l in ocr2 if float(l.get("x", 1.0)) < 0.25]
@@ -725,7 +753,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             time.sleep(2.0)
             activate_okilum()
             png3 = out_dir / "03-open-note.png"
-            cap3_ok, _win3, cap3_err = capture_okilum_window(helper, png3)
+            cap3_ok, _win3, cap3_err = snap(png3)
             ocr3 = helper.ocr(png3) if cap3_ok else []
             text3 = ocr_text_joined(ocr3)
             ow3 = read_json_file(state_dir / "open-windows.json") or {}
@@ -752,7 +780,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             png4 = out_dir / "04-drafts-titles.png"
             png4_crop = out_dir / "04-drafts-section.png"
             sidebar_crop = (0.0, 0.04, 0.28, 0.85)
-            cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
+            cap4_ok, win4, cap4_err = snap(png4)
             drafts_ocr_lines: List[Dict[str, Any]] = []
             if cap4_ok:
                 # If still in Project mode (top-left Files button present), click Files first.
@@ -761,7 +789,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if ax_ok and files_btn4 is not None:
                     helper.click_window_norm(win4, files_btn4[0], files_btn4[1])
                     time.sleep(1.2)
-                    cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
+                    cap4_ok, win4, cap4_err = snap(png4)
                 helper.crop_save(png4, png4_crop, sidebar_crop)
                 drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
                 check4 = lib.validate_drafts_ocr(
@@ -773,7 +801,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     # Try toggling Notes sidebar on, then Now / Tree if needed.
                     send_key_code(42, ["command", "shift"])  # Cmd+Shift+\
                     time.sleep(0.8)
-                    cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
+                    cap4_ok, win4, cap4_err = snap(png4)
                     if cap4_ok:
                         helper.crop_save(png4, png4_crop, sidebar_crop)
                         drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
@@ -785,7 +813,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if not check4["heading_found"]:
                         click_menu_item("View", "Now / Tree")
                         time.sleep(0.9)
-                        cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
+                        cap4_ok, win4, cap4_err = snap(png4)
                         if cap4_ok:
                             helper.crop_save(png4, png4_crop, sidebar_crop)
                             drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
@@ -839,7 +867,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 time.sleep(0.7)
                 ok_type, err_type = send_keystroke(search_query)
                 time.sleep(0.9)
-                cap5a_ok, _, cap5a_err = capture_okilum_window(helper, png5a)
+                cap5a_ok, _, cap5a_err = snap(png5a)
                 ocr5a = helper.ocr(png5a) if cap5a_ok else []
                 text5a = ocr_text_joined(ocr5a)
                 search_found = search_marker.lower() in text5a.lower()
@@ -854,7 +882,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # 5b: Reveal in Tree (Cmd+Shift+L) and navigate tree
                 ok_tree, err_tree = send_keystroke("l", ["command", "shift"])
                 time.sleep(0.9)
-                cap5b_ok, _, cap5b_err = capture_okilum_window(helper, png5b)
+                cap5b_ok, _, cap5b_err = snap(png5b)
                 ocr5b = helper.ocr(png5b, crop=sidebar_crop) if cap5b_ok else []
                 tree_lines = [str(l.get("text") or "") for l in ocr5b if str(l.get("text") or "").strip()]
                 # Move down once in tree and open with Return
@@ -923,7 +951,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # Enter the highlighted project in the Projects picker if picker is open
                 send_key_code(36)  # Return
                 time.sleep(2.0)
-                cap6a_ok, win6a, cap6a_err = capture_okilum_window(helper, png6a)
+                cap6a_ok, win6a, cap6a_err = snap(png6a)
                 ocr6a = helper.ocr(png6a) if cap6a_ok else []
                 text6a = ocr_text_joined(ocr6a)
                 manager_unavailable = "manager unavailable" in text6a.lower()
@@ -942,7 +970,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 run_cmd([str(exe_path), note_url], timeout=15)
                 time.sleep(2.0)
                 activate_okilum()
-                cap6b_ok, win6b, cap6b_err = capture_okilum_window(helper, png6b)
+                cap6b_ok, win6b, cap6b_err = snap(png6b)
                 ocr6b = helper.ocr(png6b) if cap6b_ok else []
                 # If still showing Files return button, click it once more so we are truly in Files mode
                 files_btn6b = lib.find_header_files_button(ocr6b)
@@ -951,7 +979,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     time.sleep(1.2)
                     run_cmd([str(exe_path), note_url], timeout=15)
                     time.sleep(1.5)
-                    cap6b_ok, win6b, cap6b_err = capture_okilum_window(helper, png6b)
+                    cap6b_ok, win6b, cap6b_err = snap(png6b)
                     ocr6b = helper.ocr(png6b) if cap6b_ok else []
                 text6b = ocr_text_joined(ocr6b)
                 in_proj6b, proj_markers6b = lib.is_project_mode_ocr(ocr6b)
@@ -1013,7 +1041,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Wait extra 2.5s so any async dashboard restore finishes before checking.
             time.sleep(2.5)
             png7 = out_dir / "07-restart.png"
-            cap7_ok, win7, cap7_err = capture_okilum_window(helper, png7)
+            cap7_ok, win7, cap7_err = snap(png7)
 
             step7_fails: List[str] = []
             if not quit7_ok:
@@ -1048,7 +1076,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # ------------------------------------------------------------------
             t8 = time.monotonic()
             png8 = out_dir / "08-view-restored.png"
-            cap8_ok, win8, cap8_err = capture_okilum_window(helper, png8)
+            cap8_ok, win8, cap8_err = snap(png8)
             ocr8 = helper.ocr(png8) if cap8_ok else []
             text8 = ocr_text_joined(ocr8)
             post_open_windows = read_json_file(state_dir / "open-windows.json")
