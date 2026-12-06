@@ -4,7 +4,7 @@ use super::{
     reader_loading::now_start_note,
     reader_open, reader_path_moves,
     reader_recent_vaults::{self, Status, Unavailable},
-    Opts,
+    reader_ui_state, Opts,
 };
 use gpui::*;
 use gpui_component::Root;
@@ -447,6 +447,25 @@ fn restorable_windows(
     directory: &Path,
     windows: Vec<(super::reader_open_windows::Window, bool)>,
 ) -> Vec<(super::reader_open_windows::Window, bool)> {
+    let mut counts = std::collections::BTreeMap::new();
+    for ((root, _), _) in &windows {
+        *counts.entry(root.clone()).or_insert(0) += 1;
+    }
+    // A lone vault window uses the document captured with its layout. The
+    // window list can lag a note change. Siblings retain their separate notes.
+    let mut notes = reader_ui_state::persisted_notes(directory);
+    notes.retain(|root, _| counts.get(root) == Some(&1));
+    let windows: Vec<_> = windows
+        .into_iter()
+        .map(|((root, note), single_file)| {
+            let saved = if single_file {
+                None
+            } else {
+                notes.get(&root).cloned()
+            };
+            ((root, saved.or(note)), single_file)
+        })
+        .collect();
     let mut paths = std::collections::BTreeMap::<PathBuf, Vec<String>>::new();
     for ((root, note), single_file) in &windows {
         if let Some(note) = note.as_ref().filter(|_| !single_file) {
@@ -482,7 +501,7 @@ fn restorable_windows(
                     return ((cutover.grove.clone(), Some(note)), false);
                 }
             }
-            let start = (!single_file)
+            let start = (!single_file && !notes.contains_key(&root))
                 .then(|| now_start_note(directory, &root))
                 .flatten();
             let note = start.or_else(|| {
@@ -1439,6 +1458,41 @@ mod tests {
 
         std::fs::remove_file(root.join("Feed.md")).unwrap();
         assert_eq!(restorable_windows(&state, windows.clone()), windows);
+    }
+
+    #[test]
+    fn lone_vault_uses_its_layout_note_and_siblings_keep_their_window_notes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root = fixture.path().join("vault");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for note in ["Current.md", "Earlier.md", "Other.md"] {
+            std::fs::write(root.join(note), "# Note").unwrap();
+        }
+        std::fs::write(
+            state.join("reader-ui.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "vaults": { (root.to_str().unwrap()): { "note": "Current.md" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let earlier = ((root.clone(), Some("Earlier.md".into())), false);
+        assert_eq!(
+            restorable_windows(&state, vec![earlier.clone()]),
+            [((root.clone(), Some("Current.md".into())), false)],
+        );
+        for single_file in [false, true] {
+            let windows = vec![
+                earlier.clone(),
+                ((root.clone(), Some("Other.md".into())), single_file),
+            ];
+            assert_eq!(restorable_windows(&state, windows.clone()), windows);
+        }
     }
 
     #[gpui::test]

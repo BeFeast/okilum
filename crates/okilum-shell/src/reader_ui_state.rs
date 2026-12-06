@@ -3,6 +3,7 @@
 //! that quit and update restart record. Persistence lives in
 //! `okilum_shell_kit::reader_ui_state`, re-exported here under the same path.
 use super::*;
+use crate::reader_project_navigation::t3_picker;
 pub(crate) use okilum_shell_kit::reader_ui_state::*;
 // Names the root also defines: the kit's store functions win here, as they
 // did when this module defined them.
@@ -56,7 +57,7 @@ fn record_open_readers(cx: &mut App) {
 #[derive(Default)]
 pub(crate) struct Session {
     root: PathBuf,
-    pub(crate) workspace: Option<(PathBuf, u64)>,
+    pub(crate) workspace: Option<(WorkspaceRestore, u64)>,
     pub(super) restoring_workspace: bool,
     last: Option<Layout>,
     active: bool,
@@ -88,9 +89,15 @@ pub(crate) struct Session {
     reader_position_pending: bool,
     /// The saved second pane, reopened once the active pane is restored (#3522).
     pub(crate) split_restore: Option<reader_pane::SplitRestore>,
-    dashboard_restore_pending: bool,
+    dashboard_restore_pending: Option<u64>,
     pub(crate) ready: bool,
     pub(crate) interacted: bool,
+}
+
+pub(crate) enum WorkspaceRestore {
+    Folder(PathBuf),
+    Dashboard(String),
+    T3Project { id: String, origin: Option<String> },
 }
 
 impl Reader {
@@ -111,12 +118,17 @@ impl Reader {
             default_edit_pending: true,
             ..Default::default()
         };
-        if !interacted && !self.single_file && self.pane.queued_open_note.is_none() {
-            self.restore_configured_dashboard(cx);
-        }
+        let can_restore_workspace =
+            !interacted && !self.single_file && self.pane.queued_open_note.is_none();
         let Some((saved, known)) = layout(&self.vault_root, cx) else {
+            if can_restore_workspace {
+                self.restore_configured_dashboard(cx);
+            }
             return;
         };
+        if !self.single_file {
+            self.load_sidebar_state();
+        }
         if !interacted {
             self.panels = saved.panels.clone();
             self.panel_widths
@@ -156,20 +168,12 @@ impl Reader {
             .loading
             .as_ref()
             .is_some_and(|load| load.opts.restore_workspace);
-        if known && (!explicit || replay) && !interacted && self.pane.queued_open_note.is_none() {
-            self.ui_state.workspace = saved
-                .project
-                .as_ref()
-                .filter(|path| {
-                    path.components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-                })
-                .map(|path| {
-                    (
-                        self.vault_root.join(path),
-                        self.project_navigation.generation,
-                    )
-                });
+        if can_restore_workspace && (!explicit || replay) {
+            if known {
+                self.queue_workspace_restore(&saved, cx);
+            } else {
+                self.restore_configured_dashboard(cx);
+            }
         }
         if known && saved.note.is_empty() && !explicit {
             self.show_empty_vault(window, cx);
@@ -215,6 +219,40 @@ impl Reader {
         cx.notify();
     }
 
+    fn queue_workspace_restore(&mut self, saved: &Layout, cx: &mut Context<Self>) {
+        if let Some(WorkspaceView::Files { sidebar_tab }) = &saved.workspace_view {
+            if let Some(tab) = sidebar_tab {
+                self.sidebar.left_mode = *tab;
+            }
+            return;
+        }
+        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+            return;
+        }
+        let target = match &saved.workspace_view {
+            Some(WorkspaceView::T3Project { id, origin }) => {
+                t3_picker::ensure_t3_picker(self, cx);
+                WorkspaceRestore::T3Project {
+                    id: id.clone(),
+                    origin: origin.clone(),
+                }
+            }
+            Some(WorkspaceView::VaultDashboard { name }) => {
+                WorkspaceRestore::Dashboard(name.clone())
+            }
+            _ => {
+                let Some(folder) = saved.project.as_ref().filter(|path| {
+                    path.components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                }) else {
+                    return;
+                };
+                WorkspaceRestore::Folder(self.vault_root.join(folder))
+            }
+        };
+        self.ui_state.workspace = Some((target, self.project_navigation.generation));
+    }
+
     fn restore_configured_dashboard(&mut self, cx: &mut Context<Self>) {
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
             return;
@@ -231,41 +269,39 @@ impl Reader {
         }) {
             return;
         }
-        self.ui_state.dashboard_restore_pending = true;
         let root = self.vault_root.clone();
         let generation = self.project_navigation.generation;
-        let window = self.reader_window;
+        self.ui_state.dashboard_restore_pending = Some(generation);
         cx.spawn(async move |this, cx| {
             let read_root = root.clone();
-            let name = cx.background_executor()
-                .spawn(async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) })
-                .await;
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |reader, cx| {
-                    if reader.vault_root != root || reader.project_navigation.generation != generation {
-                        return;
-                    }
-                    if !std::mem::take(&mut reader.ui_state.dashboard_restore_pending)
-                        || reader.ui_state.interacted
-                    {
-                        return;
-                    }
-                    if let Some(name) = name {
-                        okilum_shell_project::reader_project_navigation::t3_picker::start_vault_dashboard(
-                            reader, name, window, cx,
-                        );
-                    } else {
-                        reader.restore_workspace_mode(window, cx);
-                    }
-                });
+            let name =
+                cx.background_executor()
+                    .spawn(async move {
+                        okilum_core::vault_descriptor::start_project_dashboard(&read_root)
+                    })
+                    .await;
+            let _ = this.update(cx, |reader, cx| {
+                if reader.vault_root != root
+                    || reader.ui_state.dashboard_restore_pending != Some(generation)
+                {
+                    return;
+                }
+                reader.ui_state.dashboard_restore_pending = None;
+                if reader.project_navigation.generation == generation && !reader.ui_state.interacted
+                {
+                    reader.ui_state.workspace =
+                        name.map(|name| (WorkspaceRestore::Dashboard(name), generation));
+                }
+                cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     /// Cancel before dispatching a newer user intent, not after its async I/O.
     /// Advancing the project generation makes the old validation callback inert.
     pub(crate) fn cancel_workspace_restore(&mut self) {
-        let dashboard = std::mem::take(&mut self.ui_state.dashboard_restore_pending);
+        let dashboard = self.ui_state.dashboard_restore_pending.take().is_some();
         let saved = self.ui_state.workspace.take().is_some();
         if dashboard || saved || self.ui_state.restoring_workspace {
             self.ui_state.restoring_workspace = false;
@@ -274,18 +310,40 @@ impl Reader {
     }
 
     pub(crate) fn restore_workspace_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui_state.dashboard_restore_pending
+        if self.ui_state.dashboard_restore_pending.is_some()
             || self.ui_state.tree.is_some()
             || self.restoring_source()
         {
             return;
         }
-        if let Some((folder, generation)) = self.ui_state.workspace.take() {
-            if generation == self.project_navigation.generation
-                && reader_features::enabled(reader_features::Feature::Agents, cx)
-            {
+        let Some((target, generation)) = self.ui_state.workspace.take() else {
+            return;
+        };
+        if generation != self.project_navigation.generation
+            || self.ui_state.interacted
+            || !reader_features::enabled(reader_features::Feature::Agents, cx)
+        {
+            return;
+        }
+        match target {
+            WorkspaceRestore::Folder(folder) => {
                 self.ui_state.restoring_workspace = true;
                 self.enter_project_folder(folder, window, cx);
+            }
+            WorkspaceRestore::Dashboard(name) => {
+                t3_picker::start_vault_dashboard(self, name, window, cx);
+            }
+            WorkspaceRestore::T3Project { id, origin } => {
+                if self.project_navigation.t3.workspace_project_available(
+                    &id,
+                    origin.as_deref(),
+                    &self.vault_root,
+                ) {
+                    t3_picker::enter_t3_project(self, &id, window, cx);
+                } else {
+                    self.ui_state.workspace =
+                        Some((WorkspaceRestore::T3Project { id, origin }, generation));
+                }
             }
         }
     }
@@ -387,7 +445,8 @@ impl Reader {
         if self.pane.navigation.pending_landing.is_none() {
             self.ui_state.reader_position_pending = false;
         }
-        if self.ui_state.workspace.is_some()
+        if self.ui_state.dashboard_restore_pending.is_some()
+            || self.ui_state.workspace.is_some()
             || self.ui_state.restoring_workspace
             || !self.ui_state.ready
             || self.ui_state.root != self.vault_root
@@ -416,8 +475,7 @@ impl Reader {
         let position = self
             .ui_state
             .source_reader_position
-            .or(self.pane.navigation.pending_landing)
-            .unwrap_or_else(|| self.pane.content.read(cx).list_state().logical_scroll_top());
+            .unwrap_or_else(|| self.retained_document_position(cx));
         let history = self
             .pane
             .navigation
@@ -449,18 +507,30 @@ impl Reader {
             .unwrap_or([0.; 2]);
         let world = self.project_navigation.saved.as_ref();
         let tree = world.map_or(&self.tree, |saved| &saved.tree);
+        let project = self
+            .project_navigation
+            .active
+            .as_ref()
+            .filter(|_| self.project_navigation.t3.active_id.is_none())
+            .and_then(|project| project.folder.strip_prefix(&self.vault_root).ok())
+            .map(Path::to_path_buf);
+        let workspace_view = if self.single_file || project.is_some() {
+            None
+        } else if self.project_navigation.dashboard_visible {
+            self.project_navigation.active.as_ref().and_then(|project| {
+                self.project_navigation
+                    .t3
+                    .active_workspace_view(&project.name)
+            })
+        } else {
+            Some(WorkspaceView::Files {
+                sidebar_tab: (self.sidebar.left_mode == reader_sidebar::LeftMode::Tree)
+                    .then_some(reader_sidebar::LeftMode::Tree),
+            })
+        };
         let saved = Layout {
-            project: self.project_navigation.active.as_ref().and_then(|project| {
-                project
-                    .folder
-                    .strip_prefix(&self.vault_root)
-                    .ok()
-                    .filter(|relative| {
-                        !relative.as_os_str().is_empty()
-                            || self.project_navigation.t3.active_id.is_none()
-                    })
-                    .map(Path::to_path_buf)
-            }),
+            project,
+            workspace_view,
             panels: world.map_or_else(
                 || self.panels.preferences(),
                 |saved| saved.panels.preferences(),

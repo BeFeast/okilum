@@ -37,8 +37,10 @@ pub struct Directory {
     pub entries: Vec<T3Entry>,
     pub error: Option<String>,
     pub active_id: Option<String>,
+    active_origin: Option<String>,
     // The root keeps its vault dashboard while the T3 directory is offline.
     vault_dashboard: Option<T3Entry>,
+    active_vault_dashboard: bool,
     portfolio: Option<Portfolio>,
     portfolio_loaded: bool,
     portfolio_invalid: bool,
@@ -75,6 +77,35 @@ pub struct Directory {
 }
 
 impl Directory {
+    pub fn active_workspace_view(
+        &self,
+        name: &str,
+    ) -> Option<okilum_shell_kit::reader_ui_state::WorkspaceView> {
+        use okilum_shell_kit::reader_ui_state::WorkspaceView;
+        self.active_id.as_ref().map(|id| {
+            if self.active_vault_dashboard {
+                WorkspaceView::VaultDashboard { name: name.into() }
+            } else {
+                WorkspaceView::T3Project {
+                    id: id.clone(),
+                    origin: self.active_origin.clone(),
+                }
+            }
+        })
+    }
+
+    pub fn workspace_project_available(
+        &self,
+        id: &str,
+        origin: Option<&str>,
+        vault: &Path,
+    ) -> bool {
+        self.origin.as_deref() == origin
+            && self
+                .entry(id)
+                .is_some_and(|entry| entry.vault_root.as_deref().is_none_or(|root| root == vault))
+    }
+
     pub fn uses_local_manager(&self) -> bool {
         self.active_id.as_ref().is_none_or(|id| {
             (self.portfolio_loaded || self.portfolio_load.is_none())
@@ -603,6 +634,7 @@ pub fn start_vault_dashboard<H: Host>(
         },
     });
     enter_t3_project(host, &target, window, cx);
+    host.navigation_mut().t3.active_vault_dashboard = true;
     ensure_t3_picker(host, cx);
 }
 
@@ -636,6 +668,8 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
         nav.t3.selected_portfolio_folder = portfolio::is_folder_entry(id).then(|| entry.clone());
         nav.generation = nav.generation.wrapping_add(1);
         nav.t3.active_id = Some(id.to_owned());
+        nav.t3.active_origin.clone_from(&nav.t3.origin);
+        nav.t3.active_vault_dashboard = false;
         nav.t3.dashboard = Default::default();
         project
     };

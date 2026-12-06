@@ -1,15 +1,19 @@
 # The vault-root dashboard shows work from other projects and drills into one.
 note: '# Workspace entry'
+open: null
 appearance: light
 features:
   agents: true
 preferences:
   note_open_mode: read
-ready_text: Workspace entry
+ready_text: Firing Worker
 rig:
   persistent_pointer: true
 region: [0, 38, 1040, 710]
 generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
   - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
   - {path: state/dev/ceramics/@index.md, kind: text, text: "# Ceramics\n\nPrepare the kiln."}
   - {path: state/dev/printing/@index.md, kind: text, text: "# Printing\n\nPrepare the press."}
@@ -30,15 +34,8 @@ t3_projects:
   threads:
     - {id: firing, projectId: ceramics, title: Firing Worker, status: running, updatedAt: '{now}'}
 steps:
-  - id: picker
-    keys: [p]
-    mods: [ctrl, alt]
-    wait: 2
-    text: Grove Desk
-  - id: grove
-    type: Grove Desk
-    keys_after_type: [Return]
-    wait: 3
+  - id: restore-grove
+    restart: session
     text: Firing Worker
     text_absent: Archived proposal
   - id: root-index
@@ -56,16 +53,14 @@ steps:
     text: Printing Room
   - id: project
     click_word: Ceramic
-    click_region: [414, 235, 365, 195]
+    click_region: [414, 374, 365, 63]
     wait: 2
     text_order: [Ceramic Studio, Prepare the kiln]
-  - id: restore-grove
-    vault_create:
-      path: .okilum/vault.json
-      source: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - id: restore-project
     restart: session
-    wait: 3
-    text: Firing Worker
+    text: Prepare the kiln
+    text_order: [Prepare the kiln, Confirm delivery]
+    text_absent: Maintain the shared archive
   - id: explicit-note
     reopen: scenario.md
     wait: 7

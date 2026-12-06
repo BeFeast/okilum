@@ -1475,6 +1475,9 @@ def run_app(args, scenario, output, result):
                                 proc.terminate()
                                 proc.wait(timeout=15)
                                 proc = None
+                            if 'state_replace' in step:
+                                require(proc is None, 'state_replace requires a stopped app')
+                                replace_vault_text(state, step['state_replace'])
                             if 'vault_remove' in step:
                                 remove_vault_file(vault, step['vault_remove'])
                             if 'vault_move' in step:

@@ -50,8 +50,10 @@ pub struct Visit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    /// Vault-relative project identity; None is an explicit World choice.
+    /// Vault-relative identity of a project opened from a local manifest.
     pub project: Option<PathBuf>,
+    /// Workspace selection for Files and T3 dashboards. Older state can lack it.
+    pub workspace_view: Option<WorkspaceView>,
     pub panels: reader_layout::Panels,
     pub widths: reader_layout::Widths,
     /// Legacy panels/widths stay the Tree layout; absent means first Project entry.
@@ -75,6 +77,21 @@ pub struct Layout {
     /// The second Reader pane (#3522). Absent in state written before split
     /// view, which restores one pane.
     pub split: Option<SplitLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceView {
+    Files {
+        sidebar_tab: Option<reader_sidebar::LeftMode>,
+    },
+    VaultDashboard {
+        name: String,
+    },
+    T3Project {
+        id: String,
+        origin: Option<String>,
+    },
 }
 
 /// The current `SplitLayout::version`. A record with another version is
@@ -117,6 +134,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             project: None,
+            workspace_view: None,
             panels: reader_layout::Panels {
                 notes: true,
                 backlinks: true,
@@ -150,6 +168,7 @@ impl Layout {
     fn inherited(&self) -> Self {
         Self {
             project: None,
+            workspace_view: None,
             folders: Default::default(),
             tree_cursor: None,
             tree_scroll: 0.,
@@ -577,16 +596,24 @@ pub fn layout(root: &Path, cx: &App) -> Option<(Layout, bool)> {
 /// selection. File existence is checked by the opening worker.
 pub fn notes(cx: &App) -> BTreeMap<PathBuf, String> {
     cx.try_global::<Store>()
-        .map(|store| {
-            store
-                .saved
-                .vaults
-                .iter()
-                .filter(|(_, layout)| valid_note(&layout.note))
-                .map(|(root, layout)| (root.clone(), layout.note.clone()))
-                .collect()
-        })
+        .map(|store| layout_notes(&store.saved))
         .unwrap_or_default()
+}
+
+/// Read the notes belonging to the saved vault layouts off the UI thread.
+pub fn persisted_notes(directory: &Path) -> BTreeMap<PathBuf, String> {
+    read(&directory.join("reader-ui.json"))
+        .map(|saved| layout_notes(&saved))
+        .unwrap_or_default()
+}
+
+fn layout_notes(saved: &Saved) -> BTreeMap<PathBuf, String> {
+    saved
+        .vaults
+        .iter()
+        .filter(|(_, layout)| valid_note(&layout.note))
+        .map(|(root, layout)| (root.clone(), layout.note.clone()))
+        .collect()
 }
 
 pub fn appearance(cx: &App) -> Option<AppearancePreference> {
@@ -2336,6 +2363,7 @@ mod tests {
     fn workspace_identity_is_optional_and_never_inherited() {
         let legacy: Layout = serde_json::from_str(r#"{"note":"home.md"}"#).unwrap();
         assert!(legacy.project.is_none());
+        assert!(legacy.workspace_view.is_none());
         let missing: Saved = serde_json::from_str("{}").unwrap();
         assert!(missing.vaults.is_empty());
         for relative in ["Work/App", "Music/Studio", ""] {
@@ -2347,6 +2375,27 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
             assert_eq!(restored.project, layout.project);
             assert!(restored.inherited().project.is_none());
+        }
+        for view in [
+            WorkspaceView::Files {
+                sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
+            },
+            WorkspaceView::VaultDashboard {
+                name: "Archive".into(),
+            },
+            WorkspaceView::T3Project {
+                id: "cedar".into(),
+                origin: Some("https://example.com".into()),
+            },
+        ] {
+            let layout = Layout {
+                workspace_view: Some(view),
+                ..Default::default()
+            };
+            let restored: Layout =
+                serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
+            assert_eq!(restored.workspace_view, layout.workspace_view);
+            assert!(restored.inherited().workspace_view.is_none());
         }
     }
 
