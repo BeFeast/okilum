@@ -1698,10 +1698,7 @@ mod tests {
                 visual.debug_bounds(copy).is_some(),
                 "rendered code positive control: {block:?}"
             );
-            assert!(
-                visual.debug_bounds(language).is_some(),
-                "quiet language label"
-            );
+            assert!(visual.debug_bounds(language).is_some(), "language glyph");
             visual.update(|_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()))
             });
@@ -1725,15 +1722,13 @@ mod tests {
             });
             let stamp = input.read_with(visual, |input, _| input.source_stamp());
             for body in [false, true] {
-                let header = visual
+                let glyph = visual
                     .debug_bounds(language)
-                    .expect("rendered language label");
+                    .expect("rendered language glyph");
                 let position = if body {
-                    // One control row below the header is the code body. Prove
-                    // it belongs to the painted block rather than empty space.
-                    point(header.center().x, header.bottom() + button.size.height)
+                    point(glyph.left() - px(24.), button.center().y)
                 } else {
-                    header.center()
+                    glyph.center()
                 };
                 if body {
                     visual.update(|window, cx| {
