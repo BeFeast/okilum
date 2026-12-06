@@ -277,6 +277,14 @@ class MacHelper:
         r = run_cmd(cmd, timeout=20)
         return r.returncode == 0 and dst.is_file()
 
+    def click_window_norm(self, win: Dict[str, Any], nx: float, ny: float) -> bool:
+        if not self.binary or not all(win.get(k) is not None for k in ("x", "y", "w", "h")):
+            return False
+        sx = float(win["x"]) + float(win["w"]) * nx
+        sy = float(win["y"]) + float(win["h"]) * ny
+        r = run_cmd([str(self.binary), "--click", f"{sx:.1f}", f"{sy:.1f}"], timeout=10)
+        return r.returncode == 0
+
 
 def capture_okilum_window(helper: MacHelper, out_png: Path) -> Tuple[bool, Dict[str, Any], str]:
     """Capture only Okilum's window (`screencapture -x -l <wid>`) so other apps stay private."""
@@ -446,7 +454,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "schema": 1,
         "started_utc": started_utc,
         "finished_utc": None,
-        "status": "BLOCKED",
+        "status": None,
         "blocked_reason": None,
         "app_path": None,
         "build_info": {},
@@ -631,48 +639,81 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
             # ------------------------------------------------------------------
-            # Step 2: Open Grove vault in Files mode
+            # Step 2: Open Grove vault in Files mode (leave Project/Dashboard + open Tree)
             # ------------------------------------------------------------------
             t2 = time.monotonic()
             run_cmd([str(exe_path), str(vault_path)], timeout=15)
             time.sleep(2.0)
             activate_okilum()
 
-            # Check if currently showing Project/Dashboard; if so, switch to Files.
             png2 = out_dir / "02-open-grove-files.png"
             cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
             ocr2 = helper.ocr(png2) if cap2_ok else []
             text2 = ocr_text_joined(ocr2)
-            if ax_ok and any(
-                m in text2.lower() for m in ("manager unavailable", "return to files", "control panel")
-            ):
-                # ToggleProject (Cmd+Option+P) leaves Project view to Files.
-                send_keystroke("p", ["command", "option"])
+
+            # If in Project/Dashboard mode, click the top-left 'Files' return button
+            # (or press Cmd+Option+P) to leave Project mode and open the Files tree.
+            in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
+            if ax_ok and in_proj2:
+                files_btn = lib.find_header_files_button(ocr2)
+                if files_btn is not None:
+                    helper.click_window_norm(win2, files_btn[0], files_btn[1])
+                else:
+                    send_keystroke("p", ["command", "option"])
                 time.sleep(1.5)
                 cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
                 ocr2 = helper.ocr(png2) if cap2_ok else []
                 text2 = ocr_text_joined(ocr2)
+                in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
+                if in_proj2:
+                    send_keystroke("p", ["command", "option"])
+                    time.sleep(1.2)
+                    cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                    text2 = ocr_text_joined(ocr2)
+                    in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
 
-            # Ensure Tree/Notes sidebar is open (check left 25% has text; else Cmd+Shift+\)
-            left_lines2 = [l for l in ocr2 if float(l.get("x", 1.0)) < 0.25]
-            if ax_ok and len(left_lines2) < 2:
+            # Ensure Tree/Notes sidebar is open (look for vault top-level folders or Open / Drafts in left 25%).
+            vault_top_names = sorted(
+                p.name for p in vault_path.iterdir() if not p.name.startswith(".")
+            )
+            vault_top_low = {n.lower() for n in vault_top_names}
+            left_texts2 = [str(l.get("text") or "").strip().lower() for l in ocr2 if float(l.get("x", 1.0)) < 0.25]
+            sidebar_visible2 = any(
+                ("open / drafts" in t or "drafts" in t or t in vault_top_low) for t in left_texts2
+            )
+            if ax_ok and not sidebar_visible2:
                 send_key_code(42, ["command", "shift"])  # Cmd+Shift+\ (ToggleNotes)
-                time.sleep(0.8)
+                time.sleep(0.9)
                 cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
                 ocr2 = helper.ocr(png2) if cap2_ok else []
                 text2 = ocr_text_joined(ocr2)
+                left_texts2 = [str(l.get("text") or "").strip().lower() for l in ocr2 if float(l.get("x", 1.0)) < 0.25]
+                sidebar_visible2 = any(
+                    ("open / drafts" in t or "drafts" in t or t in vault_top_low) for t in left_texts2
+                )
 
             ow2 = read_json_file(state_dir / "open-windows.json") or {}
             roots2 = [lib.normalize_path(str(r)) for r in (ow2.get("roots") or [])]
             vault_open = lib.normalize_path(str(vault_path)) in roots2 or vault_path.name.lower() in text2.lower()
-            step2_ok = cap2_ok and vault_open
+            step2_ok = cap2_ok and vault_open and not in_proj2
             add_step(
                 "02-open-grove-files",
                 "PASS" if step2_ok else "FAIL",
-                f"vault={vault_path.name} open in Files" if step2_ok else f"vault not confirmed (cap={cap2_ok}, roots={roots2})",
+                (
+                    f"vault={vault_path.name} open in Files (sidebar={sidebar_visible2})"
+                    if step2_ok
+                    else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2} {proj_markers2})"
+                ),
                 screenshot=png2,
                 timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
-                details={"open_windows_roots": roots2, "ocr_lines": len(ocr2)},
+                details={
+                    "open_windows_roots": roots2,
+                    "in_project_mode": in_proj2,
+                    "project_markers": proj_markers2,
+                    "sidebar_visible": sidebar_visible2,
+                    "ocr_lines": len(ocr2),
+                },
             )
 
             # ------------------------------------------------------------------
@@ -710,26 +751,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             t4 = time.monotonic()
             png4 = out_dir / "04-drafts-titles.png"
             png4_crop = out_dir / "04-drafts-section.png"
-            sidebar_crop = (0.0, 0.04, 0.30, 0.85)
-            vault_top_names = sorted(
-                p.name for p in vault_path.iterdir() if not p.name.startswith(".")
-            )
-            cap4_ok, _win4, cap4_err = capture_okilum_window(helper, png4)
+            sidebar_crop = (0.0, 0.04, 0.28, 0.85)
+            cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
             drafts_ocr_lines: List[Dict[str, Any]] = []
             if cap4_ok:
+                # If still in Project mode (top-left Files button present), click Files first.
+                ocr4_full = helper.ocr(png4)
+                files_btn4 = lib.find_header_files_button(ocr4_full)
+                if ax_ok and files_btn4 is not None:
+                    helper.click_window_norm(win4, files_btn4[0], files_btn4[1])
+                    time.sleep(1.2)
+                    cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
                 helper.crop_save(png4, png4_crop, sidebar_crop)
                 drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
-                # If sidebar appears to be in Now mode (no Open / Drafts heading when drafts exist),
-                # toggle Now / Tree via View menu if Accessibility is granted.
                 check4 = lib.validate_drafts_ocr(
                     drafts_ocr_lines,
                     expected_drafts_min=1 if draft_files_count > 0 else 0,
                     stop_labels=vault_top_names,
                 )
                 if not check4["heading_found"] and draft_files_count > 0 and ax_ok:
-                    click_menu_item("View", "Now / Tree")
-                    time.sleep(0.9)
-                    cap4_ok, _win4, cap4_err = capture_okilum_window(helper, png4)
+                    # Try toggling Notes sidebar on, then Now / Tree if needed.
+                    send_key_code(42, ["command", "shift"])  # Cmd+Shift+\
+                    time.sleep(0.8)
+                    cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
                     if cap4_ok:
                         helper.crop_save(png4, png4_crop, sidebar_crop)
                         drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
@@ -738,6 +782,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                             expected_drafts_min=1 if draft_files_count > 0 else 0,
                             stop_labels=vault_top_names,
                         )
+                    if not check4["heading_found"]:
+                        click_menu_item("View", "Now / Tree")
+                        time.sleep(0.9)
+                        cap4_ok, win4, cap4_err = capture_okilum_window(helper, png4)
+                        if cap4_ok:
+                            helper.crop_save(png4, png4_crop, sidebar_crop)
+                            drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
+                            check4 = lib.validate_drafts_ocr(
+                                drafts_ocr_lines,
+                                expected_drafts_min=1 if draft_files_count > 0 else 0,
+                                stop_labels=vault_top_names,
+                            )
             else:
                 check4 = {
                     "ok": False,
@@ -787,7 +843,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ocr5a = helper.ocr(png5a) if cap5a_ok else []
                 text5a = ocr_text_joined(ocr5a)
                 search_found = search_marker.lower() in text5a.lower()
-                # Confirm selection with Return
+                # Jump to the Files section (Tab moves from Projects -> Files) before Return
+                # so Quick Open opens the matched file rather than "All projects...".
+                if "all projects" in text5a.lower():
+                    send_key_code(48)  # Tab -> Next section (Files)
+                    time.sleep(0.3)
                 send_key_code(36)  # Return
                 time.sleep(1.0)
 
@@ -856,12 +916,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     details={"remediation": perms.get("remediation")},
                 )
             else:
+                send_key_code(53)  # Escape any stray popover
+                time.sleep(0.3)
                 ok_proj, err_proj = send_keystroke("p", ["command", "option"])
                 time.sleep(1.5)
                 # Enter the highlighted project in the Projects picker if picker is open
                 send_key_code(36)  # Return
                 time.sleep(2.0)
-                cap6a_ok, _, cap6a_err = capture_okilum_window(helper, png6a)
+                cap6a_ok, win6a, cap6a_err = capture_okilum_window(helper, png6a)
                 ocr6a = helper.ocr(png6a) if cap6a_ok else []
                 text6a = ocr_text_joined(ocr6a)
                 manager_unavailable = "manager unavailable" in text6a.lower()
@@ -870,17 +932,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                     for k in ("projects", "files", "manager", "control panel", "t3")
                 )
 
-                # Switch back to Files mode + Grove + target note
-                send_keystroke("p", ["command", "option"])
-                time.sleep(1.0)
+                # Switch back to Files mode (click top-left 'Files' button if present, else Cmd+Option+P)
+                files_btn6 = lib.find_header_files_button(ocr6a)
+                if files_btn6 is not None:
+                    helper.click_window_norm(win6a, files_btn6[0], files_btn6[1])
+                else:
+                    send_keystroke("p", ["command", "option"])
+                time.sleep(1.2)
                 run_cmd([str(exe_path), note_url], timeout=15)
                 time.sleep(2.0)
                 activate_okilum()
-                cap6b_ok, _, cap6b_err = capture_okilum_window(helper, png6b)
+                cap6b_ok, win6b, cap6b_err = capture_okilum_window(helper, png6b)
                 ocr6b = helper.ocr(png6b) if cap6b_ok else []
+                # If still showing Files return button, click it once more so we are truly in Files mode
+                files_btn6b = lib.find_header_files_button(ocr6b)
+                if files_btn6b is not None:
+                    helper.click_window_norm(win6b, files_btn6b[0], files_btn6b[1])
+                    time.sleep(1.2)
+                    run_cmd([str(exe_path), note_url], timeout=15)
+                    time.sleep(1.5)
+                    cap6b_ok, win6b, cap6b_err = capture_okilum_window(helper, png6b)
+                    ocr6b = helper.ocr(png6b) if cap6b_ok else []
                 text6b = ocr_text_joined(ocr6b)
+                in_proj6b, proj_markers6b = lib.is_project_mode_ocr(ocr6b)
                 back_in_files = (
-                    "manager unavailable" not in text6b.lower()
+                    not in_proj6b
                     and (
                         note_marker.lower() in text6b.lower()
                         or Path(note_rel).name.lower() in text6b.lower()
@@ -984,6 +1060,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 open_windows=post_open_windows,
                 reader_ui=post_reader_ui,
                 ocr_text=text8,
+                ocr_lines=ocr8,
                 note_marker=note_marker,
             )
             add_step(

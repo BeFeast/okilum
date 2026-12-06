@@ -204,6 +204,29 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             self.assertEqual(content2.count("M4 smoke:"), 1)
             self.assertIn(f"- {line2}", content2)
 
+    def test_overall_status_prefers_step_outcomes_over_initial_blocked(self) -> None:
+        res = {
+            "status": "BLOCKED",
+            "blocked_reason": None,
+            "steps": [
+                {"id": "01-cold-start", "status": "PASS"},
+                {"id": "08-check-view-restored", "status": "FAIL", "summary": "reopened dashboard"},
+            ],
+        }
+        self.assertEqual(lib.overall_status(res), "RED")
+        self.assertIn("M4 smoke: RED", lib.summarize_result(res))
+
+    def test_project_mode_ocr_detects_header_files_button(self) -> None:
+        ocr = [
+            {"text": "Files", "x": 0.04, "y": 0.015, "w": 0.03, "h": 0.02},
+            {"text": "No manager thread", "x": 0.72, "y": 0.12, "w": 0.15, "h": 0.02},
+        ]
+        in_proj, markers = lib.is_project_mode_ocr(ocr)
+        self.assertTrue(in_proj)
+        self.assertIn("header:Files-button", markers)
+        btn = lib.find_header_files_button(ocr)
+        self.assertIsNotNone(btn)
+
     def test_runner_read_result_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "result.json"

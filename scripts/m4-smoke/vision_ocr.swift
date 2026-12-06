@@ -199,9 +199,21 @@ func cropAndSave(srcPath: String, dstPath: String, crop: [Double]) {
     }
 }
 
+func clickPoint(x: Double, y: Double) {
+    let pt = CGPoint(x: x, y: y)
+    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+          let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+        fputs("Failed to create CGEvent\n", stderr)
+        exit(2)
+    }
+    down.post(tap: .cghidEventTap)
+    usleep(50_000)
+    up.post(tap: .cghidEventTap)
+}
+
 let args = CommandLine.arguments
 if args.count < 2 {
-    fputs("Usage: vision_ocr (--check-permissions | --find-window <name> | --ocr <png> [--crop x,y,w,h] | --crop-save <src> <dst> x,y,w,h)\n", stderr)
+    fputs("Usage: vision_ocr (--check-permissions | --find-window <name> | --ocr <png> [--crop x,y,w,h] | --crop-save <src> <dst> x,y,w,h | --click <x> <y>)\n", stderr)
     exit(1)
 }
 
@@ -225,6 +237,9 @@ case "--crop-save":
     let parts = args[4].split(separator: ",").compactMap { Double($0) }
     guard parts.count == 4 else { exit(1) }
     cropAndSave(srcPath: args[2], dstPath: args[3], crop: parts)
+case "--click":
+    guard args.count > 3, let x = Double(args[2]), let y = Double(args[3]) else { exit(1) }
+    clickPoint(x: x, y: y)
 default:
     fputs("Unknown mode: \(args[1])\n", stderr)
     exit(1)

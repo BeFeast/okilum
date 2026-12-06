@@ -263,6 +263,48 @@ def find_vault_layout(reader_ui: Dict[str, Any], vault_path: str) -> Optional[Di
     return None
 
 
+def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Return normalized (cx, cy) of the top-left 'Files' return button if visible.
+
+    In Okilum, the top-left header shows a 'Files' button (Return to Files) ONLY
+    while a Project/Dashboard view is active. In Files mode, that slot is an icon
+    button with no 'Files' label.
+    """
+    for item in ocr_lines:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        x = float(item.get("x", 1.0))
+        y = float(item.get("y", 1.0))
+        w = float(item.get("w", 0.0))
+        h = float(item.get("h", 0.0))
+        if y < 0.06 and x < 0.16 and re.search(r"\bfiles\b", text, re.IGNORECASE):
+            # If Vision merged "Files" with "Recent files", click near the left end of the box.
+            if "recent" in text.lower():
+                return (x + min(w * 0.18, 0.03), y + h * 0.5)
+            return (x + w * 0.5, y + h * 0.5)
+    return None
+
+
+def is_project_mode_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Tuple[bool, List[str]]:
+    """Detect whether the screenshot OCR indicates Project/Dashboard mode."""
+    markers: List[str] = []
+    if find_header_files_button(ocr_lines) is not None:
+        markers.append("header:Files-button")
+    joined = "\n".join(_extract_line_text(item) for item in ocr_lines).lower()
+    for phrase in (
+        "manager unavailable",
+        "no manager thread",
+        "start manager",
+        "control panel",
+        "return to files",
+        "open in t3",
+    ):
+        if phrase in joined:
+            markers.append(f"ocr:{phrase}")
+    return bool(markers), markers
+
+
 def evaluate_restore_state(
     *,
     expected_vault: str,
@@ -270,6 +312,7 @@ def evaluate_restore_state(
     open_windows: Optional[Dict[str, Any]],
     reader_ui: Optional[Dict[str, Any]],
     ocr_text: str,
+    ocr_lines: Optional[Sequence[Dict[str, Any]]] = None,
     note_marker: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Verify whether restart restored Files mode, target vault, and target note."""
@@ -302,16 +345,14 @@ def evaluate_restore_state(
 
     # 3. Mode check (must be Files mode, NOT Project / Dashboard view)
     layout_project = (layout or {}).get("project")
-    # Signs that Okilum reopened in Project/Dashboard view instead of Files:
-    # - layout.project is set
-    # - OCR shows Project View dashboard indicators ("manager unavailable",
-    #   "today's grove plan", "ai news", or the top-left "Files" return button
-    #   combined with absence of the note marker).
-    dashboard_markers = []
+    dashboard_markers: List[str] = []
     if layout_project:
         dashboard_markers.append(f"reader-ui.layout.project={layout_project!r}")
+    if ocr_lines is not None and find_header_files_button(ocr_lines) is not None:
+        dashboard_markers.append("header:Files-button")
     for phrase in (
         "manager unavailable",
+        "no manager thread",
         "start manager",
         "control panel",
         "return to files",
@@ -351,21 +392,28 @@ def evaluate_restore_state(
 
 
 def overall_status(result: Dict[str, Any]) -> str:
-    """Compute GREEN / RED / BLOCKED from a smoke result dictionary."""
+    """Compute GREEN / RED / BLOCKED from a smoke result dictionary.
+
+    Always derives status from `steps` when steps exist (so a stale pre-run
+    status never masks step failures). Falls back to `blocked_reason` / explicit
+    status when no steps were recorded (e.g. preflight or dry-run).
+    """
+    steps = result.get("steps") or []
+    statuses = [str(s.get("status") or "").upper() for s in steps]
+    if statuses:
+        if any(st == "FAIL" for st in statuses):
+            return "RED"
+        if any(st == "BLOCKED" for st in statuses) or result.get("blocked_reason"):
+            return "BLOCKED"
+        if all(st == "PASS" for st in statuses):
+            return "GREEN"
+        return "RED"
+    if result.get("blocked_reason"):
+        return "BLOCKED"
     explicit = str(result.get("status") or "").upper()
     if explicit in ("GREEN", "RED", "BLOCKED"):
         return explicit
-    steps = result.get("steps") or []
-    statuses = [str(s.get("status") or "").upper() for s in steps]
-    if not statuses:
-        return "BLOCKED"
-    if any(st == "FAIL" for st in statuses):
-        return "RED"
-    if any(st == "BLOCKED" for st in statuses):
-        return "BLOCKED"
-    if all(st == "PASS" for st in statuses):
-        return "GREEN"
-    return "RED"
+    return "BLOCKED"
 
 
 def summarize_result(result: Dict[str, Any]) -> str:
