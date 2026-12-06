@@ -166,7 +166,7 @@ fn evaluate(
         .layout()
         .and_then(|layout| area_home::Scope::for_path(layout, path))
     {
-        let home = area_home::document(
+        let mut home = area_home::document(
             vault,
             path,
             &scope,
@@ -175,7 +175,7 @@ fn evaluate(
         );
         return Ok(Evaluated {
             markdown: String::new(),
-            labels: BTreeMap::new(),
+            labels: std::mem::take(&mut home.heading_labels),
             blocks: actions::Blocks::new(),
             home: Some(home),
         });

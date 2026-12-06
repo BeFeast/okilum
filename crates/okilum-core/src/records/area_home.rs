@@ -9,7 +9,7 @@ use crate::{
     Resolution, Vault,
 };
 use comrak::{nodes::NodeValue, parse_document, Arena};
-use std::{cmp::Reverse, fmt::Write, ops::Range, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, ops::Range, sync::Arc};
 use time::{Date, Duration};
 
 const START: &str = "<!-- okilum:home:start -->";
@@ -86,8 +86,7 @@ fn marker_range(
 }
 
 fn parse(body: &str) -> Block<'_> {
-    let mut lines = vec![0];
-    lines.extend(body.match_indices('\n').map(|(byte, _)| byte + 1));
+    let lines = render::markdown_line_offsets(body);
     let arena = Arena::new();
     let root = parse_document(&arena, body, &render::comrak_options());
     let mut first_h1 = None;
@@ -101,7 +100,12 @@ fn parse(body: &str) -> Block<'_> {
                 if heading.level == 1 && first_h1.is_none() {
                     first_h1 = Some(data.sourcepos.end.line);
                 }
-                headings.push((line, heading.level, document_links::heading_text(node)));
+                headings.push((
+                    line,
+                    data.sourcepos.end.line,
+                    heading.level,
+                    document_links::heading_text(node),
+                ));
             }
             NodeValue::HtmlBlock(html) => {
                 if let Some(marker) = [START, END, LEGACY_START, LEGACY_END]
@@ -138,11 +142,11 @@ fn parse(body: &str) -> Block<'_> {
                 && inside
                     .iter()
                     .zip(HEADINGS)
-                    .all(|((_, level, title), expected)| *level == 2 && title == expected);
+                    .all(|((_, _, level, title), expected)| *level == 2 && title == expected);
             if valid {
-                for (index, (line, _, _)) in inside.iter().enumerate() {
+                for (index, (_, last_line, _, _)) in inside.iter().enumerate() {
                     let next = inside.get(index + 1).map_or(end, |heading| heading.0);
-                    block.sections[index] = Some(&body[at(line + 1)..at(next)]);
+                    block.sections[index] = Some(&body[at(last_line + 1)..at(next)]);
                 }
                 return block;
             }
@@ -220,7 +224,7 @@ fn live(
     for note in projection.notes() {
         let fields = &note.fields;
         let layer = label(fields, "layer");
-        if layer == Some("knowledge") {
+        if suffix(&note.path, &scope.layout.roots.knowledge).is_some() {
             let related = match fields.get("related_to") {
                 Some(Value::List(values)) => values.as_slice(),
                 Some(value) => std::slice::from_ref(value),
@@ -382,6 +386,15 @@ pub fn document(
         markdown: document.rendered,
         original_body: body.to_owned(),
         identities: document.links,
+        heading_labels: if missing {
+            BTreeMap::new()
+        } else {
+            HEADINGS
+                .into_iter()
+                .zip(LABELS)
+                .map(|(from, to)| (from.to_owned(), to.to_owned()))
+                .collect()
+        },
     }
 }
 
@@ -389,6 +402,7 @@ pub struct Presentation {
     pub markdown: String,
     pub original_body: String,
     pub identities: Vec<document_links::prepared::LinkIdentity>,
+    pub heading_labels: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -411,6 +425,12 @@ mod tests {
             ]
         );
         assert_eq!(&HOME[block.replace.unwrap().end..], "\nOriginal text.\n");
+        for ending in ["\r\n", "\r"] {
+            let source = HOME.replace('\n', ending);
+            let block = parse(&source);
+            assert_eq!(block.finding, None);
+            assert_eq!(block.sections[0].unwrap().trim(), "Wait.");
+        }
     }
 
     #[test]
@@ -482,7 +502,7 @@ next_check: 2026-12-06
                 "2026-12-06T12:00:00Z",
             ),
             (
-                "knowledge/quiet-room.md",
+                "knowledge/guides/quiet-room.md",
                 "---
 related_to: '[[state/health/sleep/@index]]'
 ---

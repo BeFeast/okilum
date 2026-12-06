@@ -56,7 +56,7 @@ generate:
     kind: text
     text: |
       # Expired workout
-  - path: knowledge/steady-walking.md
+  - path: knowledge/guides/steady-walking.md
     kind: text
     text: |
       ---
@@ -71,6 +71,9 @@ steps:
   - id: generated-home
     wait: 1
     text_order: [Waiting, Await curtains, Today, Adjust bedtime, Key knowledge, Measure evening light, Changed in 7 days, Recorded a baseline, Original sleep notes]
+  - id: generated-outline
+    region: [1087, 80, 278, 155]
+    text_order: [Waiting, Today, Key knowledge, Changed in 7 days]
   - id: expand-health
     click_word: Health
     click_region: [0, 175, 255, 165]
