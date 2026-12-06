@@ -167,6 +167,12 @@ pub(super) fn check(download: bool, foreground: bool) -> bool {
         status::set(CheckStatus::Checking);
         true
     } else {
+        // #3708: a foreground Retry queued behind a stuck Sparkle cycle
+        // returns false and may never run. Show the quit-and-reopen line now;
+        // if the cycle does finish, its Checking replaces this line.
+        if foreground && status::preparing_timed_out() {
+            status::note_stuck_retry();
+        }
         false
     }
 }

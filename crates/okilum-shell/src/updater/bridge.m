@@ -735,7 +735,9 @@ bool okilum_updater_check(bool download, bool foreground) {
             if (!foreground) return false;
             TSRetryAfterCycle = YES;
             TSRetryDownload = TSRetryDownload || download;
-            // Not started yet: keep the final timed-out UI, not another spinner.
+            // Not started yet: no spinner. Rust turns this false return after
+            // a Preparing timeout into the quit-and-reopen line (#3708); if
+            // this cycle does finish, the queued Retry's Checking replaces it.
             return false;
         }
         TSPreparingAbandoned = NO;

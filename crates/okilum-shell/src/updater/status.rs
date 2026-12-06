@@ -14,6 +14,11 @@ pub(crate) const PREPARING_TIMEOUT: Duration = Duration::from_secs(45);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const PREPARING_TIMEOUT_MESSAGE: &str =
     "Preparing the update is taking too long. Nothing was installed.";
+/// Shown when a foreground Retry is queued behind a Sparkle cycle that may
+/// never finish (#3708). The queued Retry runs if the cycle does finish; this
+/// line is never silent while the user waits.
+pub(crate) const STUCK_RETRY_MESSAGE: &str =
+    "Preparing the update is taking too long. Nothing was installed. Quit and reopen Okilum to check again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Attempt(u64);
@@ -165,6 +170,18 @@ impl UpdateState {
         true
     }
 
+    /// A Retry queued behind a stuck native cycle (#3708): say so at once
+    /// instead of leaving the timed-out line inert until restart. Keeping
+    /// `preparing_timed_out` set still rejects the stale cycle's late results;
+    /// a later Checking (the queued Retry actually running) reopens an attempt.
+    fn note_stuck_retry_at(&mut self, now: Instant) -> bool {
+        if !self.preparing_timed_out {
+            return false;
+        }
+        self.publish_at(CheckStatus::Failed(STUCK_RETRY_MESSAGE.into()), now);
+        true
+    }
+
     #[cfg(target_os = "linux")]
     fn set_fallback_dns(&mut self, used: bool) {
         if self.fallback_dns != used {
@@ -210,9 +227,12 @@ pub(crate) fn is_current(attempt: Attempt) -> bool {
 pub(crate) fn expire_preparing() -> bool {
     STATUS.lock().unwrap().expire_preparing_at(Instant::now())
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn preparing_timed_out() -> bool {
     STATUS.lock().unwrap().preparing_timed_out
+}
+pub(crate) fn note_stuck_retry() -> bool {
+    STATUS.lock().unwrap().note_stuck_retry_at(Instant::now())
 }
 pub(crate) fn get() -> CheckStatus {
     STATUS.lock().unwrap().status.clone()
@@ -474,6 +494,47 @@ mod tests {
         state.set_at(CheckStatus::Preparing, start + Duration::from_secs(91));
         assert!(!state.expire_preparing_at(start + Duration::from_secs(91)));
         assert!(state.expire_preparing_at(start + Duration::from_secs(136)));
+    }
+
+    #[test]
+    fn queued_retry_behind_stuck_cycle_shows_quit_and_reopen_message() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        // Control: no stuck cycle, so no quit-and-reopen message is shown.
+        assert!(!state.note_stuck_retry_at(start));
+        assert_eq!(state.status, CheckStatus::Idle);
+
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Preparing,
+            start + Duration::from_secs(5),
+        ));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(5) + PREPARING_TIMEOUT));
+        // A foreground Retry queued behind the never-finishing Sparkle cycle
+        // must not be inert: it replaces the timed-out line in place.
+        assert!(state.note_stuck_retry_at(start + Duration::from_secs(51)));
+        assert_eq!(
+            state.status,
+            CheckStatus::Failed(STUCK_RETRY_MESSAGE.into())
+        );
+        assert!(can_retry(&state.status));
+        assert!(
+            text(&state.status, SystemTime::now())
+                .unwrap()
+                .contains("Quit and reopen Okilum to check again"),
+            "the queued Retry shows the plain quit-and-reopen message"
+        );
+        // The stale cycle still cannot publish a late Ready.
+        assert!(!state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Ready,
+            start + Duration::from_secs(52),
+        ));
+        // If the abandoned cycle does finish and the queued Retry runs, its
+        // Checking reopens a fresh attempt instead of staying stuck.
+        state.set_at(CheckStatus::Checking, start + Duration::from_secs(53));
+        assert_eq!(state.status, CheckStatus::Checking);
     }
 
     #[test]
