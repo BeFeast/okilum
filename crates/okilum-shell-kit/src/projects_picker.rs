@@ -320,8 +320,14 @@ impl ProjectsPicker {
         self.rebuild(cx);
     }
     pub fn set_order(&mut self, order: Order, cx: &mut Context<Self>) {
+        if self.model.order() == order {
+            return;
+        }
         self.model.set_order(order);
-        self.rebuild(cx);
+        // Start at the first row in the new order, with no pending scroll to the old selection.
+        self.selected = None;
+        self.scroll = ScrollHandle::new();
+        self.refresh(cx);
     }
     pub fn set_filter(&mut self, filter: KindFilter, cx: &mut Context<Self>) {
         self.model.set_filter(filter);
@@ -390,7 +396,7 @@ impl ProjectsPicker {
             self.refresh(cx);
         }
     }
-    /// After the user changed what the list shows (search, order, filter):
+    /// After the user changed the search or filter:
     /// bring the selected row into view.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.rebuild_items();
@@ -538,6 +544,7 @@ impl ProjectsPicker {
             format!("{name} · {}", group.count)
         };
         let count = (t3 && group.unavailable.is_none()).then(|| group.count.to_string());
+        let emphasize_label = t3 && self.model.order() == Order::Groups;
         div()
             .id(("project-section", index))
             .debug_selector(move || format!("project-section-{index}"))
@@ -561,7 +568,14 @@ impl ProjectsPicker {
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(emphasize_label, |d| d.text_color(theme.foreground))
+                            .child(label),
+                    )
                     .children(count.map(|count| {
                         div()
                             .flex_none()
