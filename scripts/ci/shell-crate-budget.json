@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 240900,
+      "max_lines": 241100,
       "measured": {
         "lines": 240215,
         "commit": "Pilot a separate Reader outline integration test harness (#3517)",
@@ -31,6 +31,13 @@
           "pr": "#3614",
           "date": "2026-12-05",
           "reason": "Red main after #3614 (video poster and metadata): its branch was checked against the pre-#3622 budget and added +26 lines to okilum-shell (reader_viewer_chrome.rs external-open header action +21, reader_files.rs video file card wiring), and #3616 added +1 (reader_actions.rs), putting main at 240,859 over 240,850. The Reader viewer chrome has no okilum-shell-<area> crate yet; moving it next to the media viewer crate is follow-up work for epic #3241."
+        },
+        {
+          "to": 241100,
+          "from": 240900,
+          "pr": "#3642",
+          "date": "2026-12-05",
+          "reason": "Headroom fell to 8 lines (main 5a09abb77 measures 240,892) after #3633/#3634 (Inbox note actions and the revision-checked Inbox move, data-write, cross-family reviewed), which together added +166 net lines to okilum-shell; #3634 alone added +80, 70 of them in reader_move.rs, reader_move_picker.rs and reader_sidebar_view.rs, because the move reuses Reader's journaled move and has no okilum-shell-<area> crate yet. Two reviewed PRs waiting to merge need room: #3572 (macOS New draft shortcut after Quit, REVIEW PASS 0c9b60faf) merges to 240,978 (+86) and #3643 (file tree scrollbar, #3638) adds +4, together 240,982 over 240,900. Moving the Reader move/Inbox action code into a split crate is follow-up work for epic #3241."
         },
         {
           "to": 241400,
