@@ -1406,7 +1406,7 @@ mod tests {
     fn mode_switch_keeps_tree_cursor_expansion_scroll_and_persists(cx: &mut TestAppContext) {
         let (reader, visual, temp) = fixture(cx);
         assert!(visual.debug_bounds("left-mode-now").is_some());
-        assert!(visual.debug_bounds("now-feed-pane").is_some());
+        assert!(reader.read_with(visual, |r, _| r.showing_now_feed()));
         let toggle = visual.debug_bounds("left-mode-tree").unwrap();
         visual.simulate_click(toggle.center(), Modifiers::default());
         visual.run_until_parked();
@@ -1426,7 +1426,7 @@ mod tests {
         visual.dispatch_action(ToggleLeftMode);
         visual.run_until_parked();
         assert!(visual.debug_bounds("sidebar-tree-body").is_some());
-        assert!(visual.debug_bounds("now-feed-pane").is_some());
+        assert!(reader.read_with(visual, |r, _| r.showing_now_feed()));
         visual.dispatch_action(ToggleLeftMode);
         visual.run_until_parked();
         reader.read_with(visual, |r, _| {

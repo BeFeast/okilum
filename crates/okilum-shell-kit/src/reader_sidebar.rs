@@ -563,13 +563,30 @@ mod tests {
         for (mode, expected) in [
             ("tree", LeftMode::Tree),
             ("now", LeftMode::Now),
-            ("areas", LeftMode::Tree),
+            ("areas", LeftMode::Areas),
         ] {
             std::fs::write(&path, format!("{{\"left_mode\":\"{mode}\"}}")).unwrap();
             let mut state = State::load(&path);
             assert!(!state.initialize_now());
             assert!(state.now_enabled());
             assert_eq!(state.left_mode, expected);
+            assert_eq!(state.legacy_now(), mode == "now");
+            assert_eq!(
+                state.tab_to_save(true),
+                Some(if mode == "tree" {
+                    LeftMode::Tree
+                } else {
+                    LeftMode::Areas
+                })
+            );
+            assert_eq!(
+                state.tab_to_save(false),
+                Some(if mode == "areas" {
+                    LeftMode::Areas
+                } else {
+                    LeftMode::Tree
+                })
+            );
         }
     }
 
