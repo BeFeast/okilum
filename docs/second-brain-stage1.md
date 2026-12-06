@@ -19,9 +19,8 @@ Stage 1 delivers four things:
 The app still starts on the **Now** feed (the A2 feed approved on 2026-11-28).
 The selected sidebar tab is remembered across search, Reveal, Files and restart.
 
-UI labels in this document are English, as in the app today. Whether the
-Areas labels are shown in Russian (Области / Сейчас / Знания / Журнал /
-Источники) is an open question (see the end).
+UI labels are English, as in the rest of the app: Areas / Now / Knowledge /
+Journal / Sources (owner decision 2026-12-06).
 
 ## Invariants
 
@@ -463,7 +462,7 @@ Grounding:
 - Finder and Things: places spanning everything above areas and projects
   in the sidebar.
 
-**Recommendation: B.** One Recent in the toolbar, first, spanning everything.
+**Decision (owner, 2026-12-06): B.** One Recent in the toolbar, first, spanning everything.
 The vault's own recent list sits on the button that names the vault, so the
 two cannot be confused again. Search goes on the trailing side, against the
 literal order, for two reasons: the HIG puts it there, and its scope is the
@@ -482,17 +481,13 @@ What B keeps and reverses:
   the vault segment of the path.
 - Renamed: «Recent files» becomes «Everywhere».
 
-## Open questions
+## Decisions (2026-12-06)
 
-1. **Toolbar: B, A or C?** This is the question on the concept page.
-2. **Label language.** Should Areas, its layer rows and the home sections be
-   Russian (Области / Сейчас / Знания / Журнал / Источники), as in the
-   approved design, or English as in the rest of the UI? No earlier decision
-   was found. The plan assumes English labels with Russian home-block
-   headings as authored.
-3. **Start vs restore.** The plan applies the existing `start.dashboard` rule
-   to the feed: Now on a fresh open, a restart restores what was showing. The
-   vault's `start.dashboard` (the control-plane Пульт) applies only with Agents
-   enabled. It stays as configured and takes precedence over Now, as today.
-4. **F-20 questions.** Ten more questions are being dictated by the owner. Until
-   then the run reports a denominator of 10 and is marked preliminary.
+1. **Toolbar: B «Path».** Built as its own slice after slice 1.
+2. **Label language: English**, as in the rest of the UI. Home-block headings
+   stay as authored in the notes.
+3. **Start vs restore.** Start opens the Now feed; the sidebar defaults to
+   Areas with Files as the second tab. A restart restores what was showing.
+   The vault's `start.dashboard` (control-plane dashboard) applies only with
+   Agents enabled and keeps precedence over Now, as today.
+4. **F-20.** The findability set has 20 questions, including the owner's ten.
