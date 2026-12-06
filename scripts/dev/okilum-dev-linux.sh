@@ -443,7 +443,7 @@ fi
 pick_target
 printf '\nBuilding %s %s (profile %s, target %s)\n' "$ref" "$short_sha" "${OKILUM_DEV_PROFILE:-release}" "$target"
 build_started=$SECONDS
-if ! CARGO_TARGET_DIR="$target" OKILUM_LOCAL_DEV=1 OKILUM_BUILD_VERSION="$build" \
+if ! CARGO_TARGET_DIR="$target" OKILUM_LOCAL_DEV=1 OKILUM_LOCAL_NOTES=1 OKILUM_BUILD_VERSION="$build" \
     OKILUM_CARGO_PROFILE="${OKILUM_DEV_PROFILE:-release}" bash scripts/appimage/build.sh; then
     echo "Build failed (full log: $log). First compiler error, or else the last lines:" >&2
     { awk '/^error/ {print; n=8} n>0 {if ($0 !~ /^error/) print; n--}' "$log" | head -25 | grep . ||

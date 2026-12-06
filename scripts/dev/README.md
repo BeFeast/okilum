@@ -4,8 +4,8 @@ A dev build is a branch or commit built on the machine that will run it, when a
 fix has to be seen now (#2589). It replaces the installed Okilum: same app, same
 state, same Sync. It gets a build number one above every published build, so the
 updater never puts an older beta over it, and the next newer beta replaces it.
-It is not a release: no notarization, upload, feed entry or provenance record.
-Windows comes later.
+Local builds skip notarization, package upload and feed updates. Maestro can
+publish just the What's new sidecar for an installed build. Windows comes later.
 
 ## Mac: `okilum-sprint.sh <branch>`
 
@@ -24,9 +24,9 @@ What it does:
    `…/sprint/target` (`OKILUM_CHECKOUT` and `OKILUM_SPRINT_HOME` move them). No
    separate clone: an old `~/Developer/personal/okilum-sprint` clone is removed
    after its cache is moved. Local changes in the worktree stop the script.
-2. **Build number:** one above the newest build in
-   `https://updates.befeast.com/okilum/appcast.xml`. Without the feed, set
-   `OKILUM_SPRINT_BUILD=<number above the newest beta>`.
+2. **Build number:** one above the newest of the appcast, installed bundle,
+   and last local reservation. Without the feed, set `OKILUM_SPRINT_BUILD`
+   to a number above them. Sprint records the reservation under its build lock.
 3. Builds the `sprint` profile, adds the Sync helper and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).
    It does not notarize.
@@ -94,6 +94,29 @@ cd ~/Developer/personal/okilum && git fetch origin main && bash <(git show origi
 ```
 
 In bash the same value is `${PIPESTATUS[0]}`.
+
+### What's new for local deliveries
+
+The binary embeds Git titles at build time. Manual builds and m4tick use the
+installed Mac source as the comparison base when it is available in the checkout.
+What's new shows the embedded titles with **From commit history** when it cannot
+load the public sidecar.
+
+m4tick publishes notes from Maestro after seeing the successful Sprint receipt.
+For a manual install outside the cadence logs, run the same publisher on the
+release host, from the Okilum checkout:
+
+```bash
+python3 scripts/dev/publish-install-notes.py macos \
+  --build "$build" --source "$source" \
+  --previous-build "$previous_build" --previous-source "$previous_source"
+```
+
+The publisher uses the preconfigured release-store environment or the Maestro
+Infisical reference `services/prod/okilum`. The managed idunn AppImage delivery
+uses notes published by the release job before it exposes the signed beta
+descriptor. For a manually installed AppImage, use `linux-appimage` with its
+installed build and source. Publication can be retried independently of installs.
 
 The script from main also builds branches older than
 `okilum-macos-bundle-tools` (#2880): there it uses the old `bundled_plist` and

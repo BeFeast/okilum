@@ -10,6 +10,67 @@ fn run(command: &mut Command) {
     );
 }
 
+fn embed_change_history() {
+    for name in [
+        "OKILUM_CHANGE_HISTORY",
+        "OKILUM_NOTES_PREVIOUS_SOURCE",
+        "OKILUM_LOCAL_NOTES",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let local = env::var("OKILUM_LOCAL_NOTES").as_deref() == Ok("1");
+    println!("cargo:rustc-env=OKILUM_LOCAL_NOTES={local}");
+    let history = env::var("OKILUM_CHANGE_HISTORY").unwrap_or_else(|_| {
+        let Ok(source) = env::var("OKILUM_SOURCE_COMMIT") else {
+            return String::new();
+        };
+        let valid_sha = |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_sha(&source) {
+            return String::new();
+        }
+        let previous = env::var("OKILUM_NOTES_PREVIOUS_SOURCE").ok();
+        let range = previous
+            .as_deref()
+            .filter(|sha| valid_sha(sha))
+            .map_or_else(|| source.clone(), |sha| format!("{sha}..{source}"));
+        let output = Command::new("git")
+            .args([
+                "log",
+                "--first-parent",
+                "--format=%s",
+                "-n",
+                "100",
+                &range,
+                "--",
+            ])
+            .output();
+        output
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                let subjects = String::from_utf8_lossy(&output.stdout);
+                let mut titles = Vec::new();
+                for subject in subjects.lines() {
+                    if let Some((title, _)) = subject
+                        .strip_prefix("Merge pull request '")
+                        .and_then(|merge| merge.rsplit_once("' (#"))
+                    {
+                        if previous.is_none() && !titles.is_empty() {
+                            break;
+                        }
+                        titles.push(title);
+                    } else {
+                        titles.push(subject);
+                    }
+                }
+                titles.join("\n")
+            })
+            .unwrap_or_default()
+    });
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("change-history.txt");
+    std::fs::write(path, history).expect("cannot embed build change history");
+}
+
 /// Compiles the Sparkle bridge and links the vendored stock Sparkle.framework.
 fn main() {
     // All desktop platforms mount the same retained native Manager session.
@@ -46,6 +107,7 @@ fn main() {
         });
         println!("cargo:rustc-env={name}={value}");
     }
+    embed_change_history();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-env-changed=OKILUM_WINDOWS_ICON");
         let icon = env::var("OKILUM_WINDOWS_ICON")

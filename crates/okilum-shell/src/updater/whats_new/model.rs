@@ -1,5 +1,5 @@
 //! App-owned high-water mark and the publisher's per-source release-note chain.
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -10,6 +10,9 @@ use std::{
 };
 
 pub(super) const RELEASES: &str = "https://git.oklabs.uk/BeFeast/okilum/releases";
+pub(super) const CHANGE_HISTORY: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/change-history.txt"));
+pub(super) const LOCAL_NOTES: bool = matches!(env!("OKILUM_LOCAL_NOTES").as_bytes(), b"true");
 const NOTES_ROOT: &str = "https://updates.befeast.com/okilum/releases";
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_BUILDS: usize = 100;
@@ -93,9 +96,10 @@ impl Track {
         } else {
             "linux"
         };
-        let channel = match crate::updater::channel() {
-            "Beta" => "beta",
-            "Stable" => "stable",
+        let channel = match (LOCAL_NOTES, crate::updater::channel()) {
+            (true, _) => "beta",
+            (_, "Beta") => "beta",
+            (_, "Stable") => "stable",
             _ => return None,
         };
         Some(Self { platform, channel })
@@ -164,17 +168,17 @@ pub(super) fn collect(
     current: &Build,
     since: Option<u64>,
     track: Track,
-    mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    mut fetch: impl FnMut(&Build) -> Result<Option<Vec<u8>>>,
 ) -> Range {
     let mut result = Range::default();
     let mut next = current.clone();
     let mut visited = BTreeSet::new();
     let mut total = 0;
     for _ in 0..MAX_BUILDS {
-        if !valid_source(&next.source) || !visited.insert(next.source.clone()) {
+        if !valid_source(&next.source) || !visited.insert((next.build, next.source.clone())) {
             break;
         }
-        let bytes = match fetch(&next.source) {
+        let bytes = match fetch(&next) {
             Ok(Some(bytes)) => bytes,
             outcome => {
                 result.unavailable = Some(if matches!(outcome, Ok(None)) {
@@ -298,7 +302,7 @@ fn load_on_track(
     for _ in 0..profile.attempts.max(1) {
         let deadline = Instant::now() + profile.budget;
         let mut first_request = true;
-        let outcome = collect(current, since, track, |source| {
+        let outcome = collect(current, since, track, |build| {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .context("Notes deadline")?;
@@ -307,11 +311,26 @@ fn load_on_track(
             } else {
                 profile.request
             };
-            let url = format!(
-                "{}/{source}/{}/{}/notes.json",
-                profile.notes_root, track.platform, track.channel
+            let root = format!(
+                "{}/{}/{}/{}",
+                profile.notes_root, build.source, track.platform, track.channel
             );
-            fetch_notes(&client, &url, cap.min(remaining))
+            let canonical =
+                fetch_notes(&client, &format!("{root}/notes.json"), cap.min(remaining))?;
+            // Local and hosted builds can share a source. Use the build-keyed
+            // sidecar when the canonical file belongs to a different build.
+            if let Some(bytes) = canonical.as_deref() {
+                if !serde_json::from_slice::<Notes>(bytes)
+                    .is_ok_and(|notes| notes.build != build.build)
+                {
+                    return Ok(canonical);
+                }
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("Notes deadline")?;
+            let exact = format!("{root}/builds/{}/notes.json", build.build);
+            fetch_notes(&client, &exact, REQUEST.min(remaining))
         });
         if outcome.unavailable != Some(Unavailable::FetchFailed) {
             // Success and NotPublished are deterministic answers; keep the
