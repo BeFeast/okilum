@@ -119,19 +119,21 @@ pub fn build<'a>(
             let Some(index) = layout.domains.iter().position(|area| area.id == domain) else {
                 continue;
             };
-            if let Some((context, rest)) = relative.split_once('/')
-                && markdown
-            {
-                let fields = paths.project(path);
-                let date = builder.field(path, "date").and_then(|value| value.as_date());
-                areas[index].contexts.entry(context).or_default().journal.push(JournalEntry {
-                    path,
-                    date: date.or(fields.date).or_else(|| layout::leading_date(name)),
-                    kind: fields.kind.or_else(|| rest.split_once('/').map(|(kind, _)| kind))
-                        .unwrap_or("Other"),
-                });
-            } else if entry.kind == EntryKind::Directory && !relative.contains('/') {
-                areas[index].contexts.entry(relative).or_default();
+            match relative.split_once('/') {
+                Some((context, rest)) if markdown => {
+                    let fields = paths.project(path);
+                    let date = builder.field(path, "date").and_then(|value| value.as_date());
+                    areas[index].contexts.entry(context).or_default().journal.push(JournalEntry {
+                        path,
+                        date: date.or(fields.date).or_else(|| layout::leading_date(name)),
+                        kind: fields.kind.or_else(|| rest.split_once('/').map(|(kind, _)| kind))
+                            .unwrap_or("Other"),
+                    });
+                }
+                None if entry.kind == EntryKind::Directory => {
+                    areas[index].contexts.entry(relative).or_default();
+                }
+                _ => {}
             }
         } else if !markdown {
             continue;
@@ -145,9 +147,8 @@ pub fn build<'a>(
                         value => std::slice::from_ref(value),
                     })
             {
-                if let Value::Link(link) = value
-                    && let Resolution::Resolved { path: home } = link.resolve(vault, path)
-                {
+                let Value::Link(link) = value else { continue };
+                if let Resolution::Resolved { path: home } = link.resolve(vault, path) {
                     related.entry(home).or_default().push(path);
                 }
             }
