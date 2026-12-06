@@ -687,6 +687,17 @@ pub struct Vault {
 }
 
 impl Vault {
+    pub fn inbox_file_count(&self) -> usize {
+        let root = self.folders().inbox_root();
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.kind != EntryKind::Directory
+                    && crate::vault_descriptor::suffix(&entry.path, root).is_some()
+            })
+            .count()
+    }
+
     pub fn folders(&self) -> &std::sync::Arc<crate::vault_conventions::Folders> {
         &self.folders
     }

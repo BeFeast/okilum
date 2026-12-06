@@ -31,12 +31,12 @@ ready_text: First field report
 wait_for_vault: 20
 steps:
   - id: tabs
+    hover: [400, 39]
     wait: 1
-    region: [0, 48, 275, 90]
-    text_order: [Areas, Files]
+    region: [99, 98, 40, 27]
+    text: Files
   - id: select-files
-    click_word: Files
-    click_region: [0, 90, 275, 41]
+    click: [112, 110]
     region: [0, 130, 275, 560]
     text: Fieldwork
   - id: files-restored
@@ -45,8 +45,7 @@ steps:
     text: Fieldwork
     text_absent: Health
   - id: select-areas
-    click_word: Areas
-    click_region: [0, 90, 275, 41]
+    click: [52, 110]
     region: [0, 130, 275, 560]
     text: Health
   - id: areas-restored
@@ -87,8 +86,7 @@ steps:
     wait: 2
     text: Cedar Studio
   - id: open-files
-    click_word: Files
-    click_region: [0, 0, 1366, 48]
+    click: [43, 22]
     region: [0, 130, 275, 560]
     text: Fieldwork
   - id: areas-restored-after-files

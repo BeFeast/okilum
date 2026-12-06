@@ -26,9 +26,10 @@ t3_projects:
     - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
 steps:
   - id: layout-tabs
+    hover: [400, 39]
     wait: 1
-    region: [0, 90, 275, 41]
-    text_order: [Areas, Files]
+    region: [99, 98, 40, 27]
+    text: Files
   - id: pick-project
     keys: [p]
     mods: [ctrl, alt]
@@ -39,8 +40,7 @@ steps:
     wait: 1
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: return-to-files
-    click_word: Files
-    click_region: [0, 0, 1366, 48]
+    click: [43, 22]
     text: Workspace entry
     text_absent: Cedar Studio
   - id: expand-research
@@ -63,7 +63,7 @@ steps:
       before: '"Research/Fieldwork.md"'
       after: '"scenario.md"'
     wait: 2
-    region: [275, 100, 750, 600]
+    region: [280, 100, 790, 600]
     text: Survey results
   - id: restore-expanded-tree
     region: [0, 98, 260, 540]
@@ -84,13 +84,11 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
     text_absent: Survey results
   - id: retained-files
-    click_word: Files
-    click_region: [0, 0, 1366, 48]
+    click: [43, 22]
     text: Survey results
     text_absent: Cedar Studio
   - id: select-areas
-    click_word: Areas
-    click_region: [0, 90, 275, 41]
+    click: [52, 110]
     region: [0, 125, 275, 560]
     text: Health
   - id: restore-explicit-areas

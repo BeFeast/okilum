@@ -16,6 +16,7 @@ pub(super) struct Tree {
     rows: Vec<Row>,
     template: Option<String>,
     notice: Option<String>,
+    inbox_count: usize,
 }
 
 struct Row {
@@ -123,6 +124,7 @@ fn build_builtin_tree(layout: &Layout, vault: &Vault) -> Result<Tree, String> {
         rows,
         template: Some(template.path().to_owned()),
         notice: None,
+        inbox_count: vault.inbox_file_count(),
     })
 }
 
@@ -279,6 +281,7 @@ fn build_tree(
         });
     let mut tree = Tree {
         rows: Vec::new(),
+        inbox_count: vault.inbox_file_count(),
         template: template.as_ref().ok().map(|doc| doc.path().to_owned()),
         notice: template.as_ref().err().cloned().or_else(|| {
             section
@@ -396,10 +399,9 @@ impl Reader {
     }
 
     pub(super) fn left_sidebar_mode(&self) -> LeftMode {
-        if self.sidebar.left_mode == LeftMode::Areas && self.has_sidebar_layout() {
-            LeftMode::Areas
-        } else {
-            LeftMode::Tree
+        match self.sidebar.left_mode {
+            LeftMode::Areas if self.has_sidebar_layout() => LeftMode::Areas,
+            _ => LeftMode::Tree,
         }
     }
 
@@ -415,9 +417,12 @@ impl Reader {
             .child(okilum_shell_kit::now_feed_widgets::sidebar_link(
                 "areas-inbox",
                 reader_sidebar::Section::Inbox.label(),
-                self.inbox.len(),
+                self.areas_tree()
+                    .and_then(|tree| tree.as_ref().ok())
+                    .map_or(0, |tree| tree.inbox_count),
                 cx.listener(|this, _, window, cx| {
-                    this.show_app_section(reader_project_navigation::Section::Inbox, window, cx);
+                    let root = this.vault.folders().inbox_root().to_owned();
+                    this.reveal_in_tree(&root, window, cx);
                 }),
             ))
             .child(div().flex_1().min_h_0().child(self.render_areas_tree(cx)))
@@ -697,6 +702,7 @@ mod tests {
         };
         let mut tree = Tree {
             rows: vec![branch("health"), branch("health::sleep")],
+            inbox_count: 0,
             template: None,
             notice: None,
         };

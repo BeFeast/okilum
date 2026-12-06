@@ -80,11 +80,12 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: Ship patch
 steps:
   - id: plain-vault-tabs
-    region: [0, 45, 278, 120]
+    hover: [400, 39]
+    region: [150, 52, 119, 34]
     text_order: [Tree, Now]
     text_absent: Areas
   - id: open-note-after-migration
@@ -96,10 +97,9 @@ steps:
     text: A note the urgent row can open
     text_absent: Reply draft
   - id: open-now-in-pane
-    click_word: Now
-    click_region: [0, 45, 278, 84]
+    click: [245, 70]
     wait: 2.5
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Ship patch
     text_absent: Feed fixture
   - id: tree-stays-visible
@@ -108,5 +108,5 @@ steps:
     text_absent: Ship patch
   - id: restore-plain-feed
     restart: session
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Ship patch

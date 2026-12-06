@@ -26,12 +26,12 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: 2 more waiting
 steps:
   - id: count-only
     wait: 2.5
-    region: &pane [280, 40, 1060, 705]
+    region: &pane [280, 40, 800, 705]
     text: 2 more waiting (details unavailable)
     text_absent: "+2 more"
   - id: close-waiting

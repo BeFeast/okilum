@@ -57,22 +57,21 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: First delivery
 steps:
   - id: feed-present
     wait: 2.5
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text_order: [First delivery, Second delivery, Third delivery, Pine]
     text_absent: Release channel
   - id: click-first-row
     click_word: First
-    click_region: [280, 40, 1060, 705]
+    click_region: [280, 40, 800, 705]
     wait: 0.5
     text: Opened the first note
   - id: return-to-feed-before-open-third-row
-    click_word: Now
-    click_region: [0, 45, 275, 50]
+    click: [245, 70]
     wait: 0.7
     text: First delivery
   - id: open-third-row
@@ -80,22 +79,21 @@ steps:
     wait: 0.5
     text: Opened the third note
   - id: return-to-feed-before-open-fold
-    click_word: Now
-    click_region: [0, 45, 275, 50]
+    click: [245, 70]
     wait: 0.7
     text: First delivery
   - id: open-fold
     keys: [Down, Down, Right]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text_order: [Release channel, Review deadline]
   - id: close-fold-from-child
     keys: [Down, Left]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Pine
     text_absent: Release channel
   - id: reopen-fold-from-highlight
     keys: [Return]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text_order: [Release channel, Review deadline]
   - id: tab-into-decision
     keys: [Down, Tab]
@@ -103,7 +101,7 @@ steps:
     text: Use beta
   - id: escape-returns-to-fold-child
     keys: [Escape, Left]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Pine
     text_absent: Release channel
   - id: select-third-for-refresh
@@ -116,15 +114,14 @@ steps:
         {"id":"inserted","group":"urgent","kind":"task","area":"lab","title":"New delivery","source_path":"notes/second.md","overdue":false},
         {"id":"third","group":"urgent","kind":"task","area":"lab","title":"Refreshed delivery","source_path":"notes/refreshed.md","overdue":false}
     wait: 2.5
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text_order: [New delivery, Refreshed delivery]
   - id: activate-same-id-after-refresh
     keys: [Return]
     wait: 0.5
     text: Opened the refreshed note
   - id: return-to-feed-before-snapshot-removes-selected-id
-    click_word: Now
-    click_region: [0, 45, 275, 50]
+    click: [245, 70]
     wait: 0.7
     text: First delivery
   - id: snapshot-removes-selected-id
@@ -135,23 +132,23 @@ steps:
         {"id":"third","group":"urgent","kind":"task","area":"lab","title":"Refreshed delivery","source_path":"notes/refreshed.md","overdue":false}
       after: ''
     wait: 2.5
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: New delivery
     text_absent: Refreshed delivery
   - id: activate-nearest-row-after-removal
     keys: [Return]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Reply
     text_absent: Pine
   - id: close-sidebar-with-shortcut
     keys: [bar]
     mods: [ctrl]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: New delivery
   - id: reopen-sidebar-with-shortcut
     keys: [bar]
     mods: [ctrl]
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: New delivery
   - id: navigate-after-shortcut
     keys: [Up, Return]

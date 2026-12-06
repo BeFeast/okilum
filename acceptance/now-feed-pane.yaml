@@ -9,6 +9,9 @@ generate:
   - path: .okilum/vault.json
     kind: text
     text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}}'
+  - path: inbox/Capture.md
+    kind: text
+    text: "# Captured observation"
   - path: state/health/Anchor.md
     kind: text
     text: "# Orchard wellness"
@@ -83,17 +86,27 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: Ship patch
+wait_for_vault: 20
 steps:
+  - id: files-tab
+    hover: [400, 39]
+    region: [99, 98, 40, 27]
+    text: Files
   - id: areas-at-start
-    region: [0, 65, 270, 620]
-    text_order: [Areas, Files, Now, Inbox, Health]
+    region: [0, 125, 270, 550]
+    text_order: [Now 1, Inbox 1, Health]
     text_absent: Ship patch
   - id: restore-feed
     restart: session
     text: Ship patch
     text_absent: Feed fixture
+  - id: open-inbox-folder
+    click_word: Inbox
+    click_region: [0, 149, 275, 23]
+    region: [0, 130, 275, 560]
+    text: Capture
   - id: open-feed-note
     click_word: Ship
     click_region: [280, 45, 800, 700]
@@ -104,7 +117,7 @@ steps:
     text_absent: Reply draft
   - id: return-to-now
     click_word: Now
-    click_region: [0, 125, 275, 38]
+    click_region: [0, 127, 275, 23]
     text: Ship patch
   - id: explicit-note-wins
     reopen: scenario.md

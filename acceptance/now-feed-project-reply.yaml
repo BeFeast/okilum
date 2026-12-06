@@ -72,33 +72,34 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: Pick the release channel
 steps:
   - id: feed-present
     wait: 4
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text_order: [Pick the release channel, Rename the board]
   - id: reply-form-only-for-bound-project
-    region: [280, 40, 1060, 705]
-    text_order: [Pick the release channel, Answer, Send, Rename the board]
+    region: [280, 40, 800, 705]
+    text_order: [Pick the release channel, Answer, Rename the board]
     t3_sends: []
+  - id: send-control
+    region: [1038, 174, 38, 22]
+    text: Send
   - id: type-answer
-    click_word: Answer
-    click_region: [280, 40, 1060, 705]
+    click: [360, 183]
     type: Use the beta channel
     wait: 0.5
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: beta channel
     t3_sends: []
   - id: send-answer
-    click_word: Send
-    click_region: [280, 40, 1060, 705]
+    click: [1054, 183]
     wait: 1.0
     region: [960, 680, 406, 60]
     text: Sent to pine manager
   - id: row-leaves-feed
-    region: [280, 40, 1060, 705]
+    region: [280, 40, 800, 705]
     text: Rename the board
     text_absent: Pick the release channel
     t3_sends:

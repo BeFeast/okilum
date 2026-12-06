@@ -69,22 +69,20 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [280, 40, 1060, 705]
+region: [280, 40, 800, 705]
 ready_text: Decide Alpha
 steps:
   - id: decision-control
-    region: &feed [280, 40, 1060, 705]
+    region: &feed [280, 40, 800, 705]
     text_order: [Action only, Decide Alpha, Submit]
   - id: act-opens-without-reply
     region: [280, 105, 1060, 85]
     text_absent: Submit
   - id: type-decision
-    click_word: Decision
-    click_region: *feed
+    click: [360, 226]
     type: Proceed with launch
   - id: submit-decision
-    click_word: Submit
-    click_region: *feed
+    click: [1048, 226]
     wait: 1.5
     region: *feed
     text: Action only
@@ -103,8 +101,7 @@ steps:
     text: Earlier decision
     text_absent: Proceed with launch
   - id: undo-decision-restores-row
-    click_word: Now
-    click_region: &tabs [0, 45, 275, 50]
+    click: [245, 70]
     wait: 0.8
     region: *feed
     text: Decide Alpha
@@ -144,8 +141,7 @@ steps:
     text: Existing intention
     text_absent: Review drawings
   - id: undo-intention-clears-feed
-    click_word: Now
-    click_region: *tabs
+    click: [245, 70]
     wait: 0.8
     region: *feed
     text: Available

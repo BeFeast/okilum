@@ -76,6 +76,7 @@ pub fn sidebar_link(
     Button::new(id)
         .ghost()
         .small()
+        .justify_start()
         .label(if count == 0 {
             label.into()
         } else {

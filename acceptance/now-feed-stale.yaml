@@ -5,7 +5,7 @@ open: null
 note: |
   # Stale feed fixture
 
-  The editor shows this note. The sidebar feed checks snapshot freshness.
+  The feed checks snapshot freshness while this note is available in Tree.
 sidebar_state:
   left_mode: now
   now_enabled: true
