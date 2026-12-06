@@ -1,0 +1,29 @@
+# Drafts whose first line is only Markdown punctuation (such as `` or # ``)
+# fall back to readable text or the draft's file-name label in Open / Drafts.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [285, 95, 1000, 630]
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b61/draft.json
+    text: '{"created": 1795000000, "number": 1}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b61/Untitled.md
+    text: "``\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b62/draft.json
+    text: '{"created": 1795000001, "number": 2}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b62/Untitled.md
+    text: "# ``\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b63/draft.json
+    text: '{"created": 1795000002, "number": 3}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026b63/Untitled.md
+    text: "```\nLantern Report\n```\n"
+steps:
+  - id: sidebar-shows-fallback-titles
+    wait: .6
+    region: [0, 78, 277, 270]
+    text_order: [Open / Drafts, Untitled, Untitled 2, Lantern Report]
