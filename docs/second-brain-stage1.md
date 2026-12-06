@@ -407,17 +407,17 @@ slice may change the single-file path.
 
 ## Slices (build order)
 
-1. **Now in the pane, and the sidebar tab remembered.** The feed moves to the
+1. #3662 **Now in the pane, and the sidebar tab remembered.** The feed moves to the
    pane as the start page. The Areas | Files tabs replace Tree | Now on layout
    vaults. `sidebar_tab` saves Areas, and search/Reveal/Files no longer
    overwrite it. Extends the #3653 field.
-2. **Areas projection: area → context → Now / Knowledge / Journal / Sources.**
+2. #3663 **Areas projection: area → context → Now / Knowledge / Journal / Sources.**
    Areas becomes the default on layout vaults.
-3. **Area and context home pages**, from the `okilum:home` block with the live
+3. #3664 **Area and context home pages**, from the `okilum:home` block with the live
    fallback.
-4. **Where am I and purpose line** in every vault note header.
-5. **One search field on `brain-search`**, pinned at `4fc81b6`.
-6. **Stage-1 acceptance**: the layout-vault cold-start probe, then the F-20/R5
+4. #3665 **Where am I and purpose line** in every vault note header.
+5. #3666 **One search field on `brain-search`**, pinned at `4fc81b6`.
+6. #3667 **Stage-1 acceptance**: the layout-vault cold-start probe, then the F-20/R5
    run on the M4 and the Linux desktop.
 
 The toolbar concept (below) is not a slice until it is approved.
