@@ -9,8 +9,6 @@ preferences:
 sidebar_state:
   left_mode: tree
   now_enabled: false
-rig:
-  persistent_pointer: true
 region: [0, 38, 1366, 725]
 ready_text: Workspace entry
 generate:
@@ -37,16 +35,15 @@ steps:
     keys: [backslash]
     mods: [ctrl, shift]
     text: Workspace entry
-  - id: select-research
-    click_word: Research
-    click_region: [0, 98, 260, 540]
   - id: expand-research
-    keys: [Right]
+    keys: [Up, Up, Right]
     region: [0, 98, 260, 540]
     text: Fieldwork
+  - id: select-survey
+    keys: [Right]
   - id: read-survey
-    click_word: Fieldwork
-    click_region: [0, 98, 260, 540]
+    keys: [Down]
+    mods: [ctrl]
     text: Survey results
   - id: restore-files
     restart: session
