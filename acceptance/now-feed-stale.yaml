@@ -1,3 +1,4 @@
+open: null
 # A stale Now feed snapshot (>6h old) shows its date in the header and a
 # warning row above the groups without hiding items (#3493). Rewriting the
 # snapshot with a current generated_at clears the warning.
@@ -53,12 +54,12 @@ generate:
 appearance: light
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Stale feed fixture
+region: [280, 40, 1060, 705]
+ready_text: Ship patch
 steps:
   - id: stale-warning-and-date
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text_order: ["27.11", "Feed snapshot is", "Ship patch"]
   - id: fresh-snapshot-clears-warning
     vault_replace:
@@ -66,6 +67,6 @@ steps:
       before: '"generated_at": "2026-11-27T18:05:00Z"'
       after: '"generated_at": "{now}"'
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
     text: Ship patch
     text_absent: Feed snapshot is

@@ -5,7 +5,12 @@ use gpui::{
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window,
 };
-use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    tooltip::Tooltip,
+    v_flex, Sizable as _,
+};
 use okilum_core::now_feed::PresentedItem;
 
 pub fn item(
@@ -59,6 +64,24 @@ pub fn item(
     v_flex()
         .child(row)
         .children(control.map(|form| div().id(control_id).px_3().pb_1().child(form)))
+        .into_any_element()
+}
+
+pub fn sidebar_link(
+    id: &'static str,
+    label: &'static str,
+    count: usize,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Button::new(id)
+        .ghost()
+        .small()
+        .label(if count == 0 {
+            label.into()
+        } else {
+            format!("{label}  {count}")
+        })
+        .on_click(on_click)
         .into_any_element()
 }
 

@@ -1,0 +1,112 @@
+# A fresh layout vault starts on Now with Areas visible. Restart restores
+# the feed, then restores a note opened from it. Explicit note opens win.
+open: null
+note: |
+  # Feed fixture
+
+  This note is separate from the start page.
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}}'
+  - path: state/health/Anchor.md
+    kind: text
+    text: "# Orchard wellness"
+  - path: notes/ship-patch.md
+    kind: text
+    text: |
+      # Ship patch
+
+      A note the urgent row can open.
+  - path: "@Schema/people.yaml"
+    kind: text
+    text: |
+      roles:
+        coordinator:
+          display_name: Coordinator
+        external: {}
+  - path: "@views/out/now.json"
+    kind: text
+    text: |
+      {
+        "version": 2,
+        "generated_at": "2026-11-27T18:05:00Z",
+        "warnings": [],
+        "groups": [
+          {
+            "id": "urgent",
+            "items": [
+              {
+                "id": "u1",
+                "group": "urgent",
+                "kind": "task",
+                "title": "Ship patch",
+                "area": "lab",
+                "project": "alpha",
+                "source_path": "notes/ship-patch.md",
+                "due": null,
+                "next_check": null,
+                "overdue": true,
+                "waiting_on": {"who": "external", "what": "release window"},
+                "decider": "owner",
+                "response": "act"
+              }
+            ]
+          },
+          {
+            "id": "answer",
+            "items": [
+              {
+                "id": "a1",
+                "group": "answer",
+                "kind": "question",
+                "title": "Reply draft",
+                "area": "lab",
+                "project": null,
+                "source_path": "notes/ship-patch.md",
+                "due": null,
+                "next_check": null,
+                "overdue": false,
+                "waiting_on": null,
+                "decider": "owner",
+                "response": "answer"
+              }
+            ]
+          },
+          {"id": "hands", "items": []},
+          {"id": "available", "items": []},
+          {"id": "waiting", "items": [], "hidden_count": 0, "hidden_items": []}
+        ]
+      }
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [280, 40, 1060, 705]
+ready_text: Ship patch
+steps:
+  - id: areas-at-start
+    region: [0, 65, 270, 620]
+    text_order: [Areas, Files, Now, Inbox, Health]
+    text_absent: Ship patch
+  - id: restore-feed
+    restart: session
+    text: Ship patch
+    text_absent: Feed fixture
+  - id: open-feed-note
+    click_word: Ship
+    click_region: [280, 45, 1060, 700]
+    text: A note the urgent row can open
+  - id: restore-note
+    restart: session
+    text: A note the urgent row can open
+    text_absent: Reply draft
+  - id: return-to-now
+    click_word: Now
+    click_region: [0, 125, 275, 46]
+    text: Ship patch
+  - id: explicit-note-wins
+    reopen: scenario.md
+    text: Feed fixture
+    text_absent: Ship patch

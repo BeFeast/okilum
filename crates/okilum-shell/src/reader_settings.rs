@@ -1819,7 +1819,7 @@ impl Settings {
                     let color_root = root.clone();
                     let weak = reader.downgrade();
                     let now_reader = weak.clone();
-                    let now_enabled = state.sidebar.now_enabled();
+                    let now_enabled = state.ui_state.now_page;
                     v_flex()
                         .debug_selector(|| "settings-current-vault".into())
                         .gap_4().p_3().border_1().border_color(p.accent).rounded(px(6.))
@@ -1902,11 +1902,11 @@ impl Settings {
                             reader_settings_vaults::Vaults::current_actions(vaults, &color_root, cx)
                         }))
                         .child(setting_row(
-                            "Now sidebar",
-                            "Show project activity alongside the file tree in this vault.",
+                            reader_sidebar::LeftMode::Now.label(false),
+                            "Show the Now feed in the main pane.",
                             div().debug_selector(|| "settings-now-sidebar".into()).child(
                                 Switch::new("settings-now-sidebar-switch")
-                                    .accessibility_label("Now sidebar")
+                                    .accessibility_label(reader_sidebar::LeftMode::Now.label(false))
                                     .checked(now_enabled)
                                     .on_click(move |_, window, cx| {
                                         let _ = now_reader.update(cx, |reader, cx| {

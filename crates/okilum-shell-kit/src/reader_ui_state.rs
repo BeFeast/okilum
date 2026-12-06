@@ -52,7 +52,7 @@ pub struct Visit {
 pub struct Layout {
     /// Vault-relative identity of a project opened from a local manifest.
     pub project: Option<PathBuf>,
-    /// Workspace selection for Files and T3 dashboards. Older state can lack it.
+    /// Workspace selection for notes, Now and T3 dashboards. Older state can lack it.
     pub workspace_view: Option<WorkspaceView>,
     pub panels: reader_layout::Panels,
     pub widths: reader_layout::Widths,
@@ -85,6 +85,9 @@ pub enum WorkspaceView {
     Files {
         sidebar_tab: Option<reader_sidebar::LeftMode>,
     },
+    Now {
+        sidebar_tab: Option<reader_sidebar::LeftMode>,
+    },
     VaultDashboard {
         name: String,
     },
@@ -92,6 +95,35 @@ pub enum WorkspaceView {
         id: String,
         origin: Option<String>,
     },
+}
+
+impl WorkspaceView {
+    pub fn reader(now: bool, sidebar_tab: Option<reader_sidebar::LeftMode>) -> Self {
+        if now {
+            Self::Now { sidebar_tab }
+        } else {
+            Self::Files { sidebar_tab }
+        }
+    }
+
+    pub fn sidebar_tab(&self) -> Option<reader_sidebar::LeftMode> {
+        match self {
+            Self::Files { sidebar_tab } | Self::Now { sidebar_tab } => {
+                sidebar_tab.and_then(reader_sidebar::LeftMode::sidebar_tab)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shows_now(&self, legacy_now: bool) -> bool {
+        match self {
+            Self::Now { .. } => true,
+            Self::Files { sidebar_tab } => {
+                sidebar_tab.is_none_or(|tab| tab == reader_sidebar::LeftMode::Now) && legacy_now
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The current `SplitLayout::version`. A record with another version is

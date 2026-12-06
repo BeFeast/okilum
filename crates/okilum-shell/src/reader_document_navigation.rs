@@ -38,6 +38,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.cancel_workspace_restore();
+        self.ui_state.now_page = false;
         #[cfg(target_os = "macos")]
         let logical = reader_icloud::logical_path(Path::new(rel));
         #[cfg(target_os = "macos")]

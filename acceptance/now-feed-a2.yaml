@@ -1,10 +1,9 @@
-# Now replaces the activity lists with the unified feed when
-# @views/out/now.json is present. The note pane stays on the fixture note.
-# Sidebar text comes only from the snapshot groups.
+# Migrate a plain vault from the old Now sidebar and keep explicit note opens.
+open: null
 note: |
   # Feed fixture
 
-  The editor shows this note. The sidebar feed is separate.
+  This explicit open starts on the note.
 sidebar_state:
   left_mode: now
   now_enabled: true
@@ -81,10 +80,33 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Feed fixture
+region: [280, 40, 1060, 705]
+ready_text: Ship patch
 steps:
-  - id: feed-sidebar
+  - id: plain-vault-tabs
+    region: [0, 45, 278, 120]
+    text_order: [Tree, Now]
+    text_absent: Areas
+  - id: open-note-after-migration
+    click_word: Ship
+    click_region: [280, 45, 1060, 700]
+    text: A note the urgent row can open
+  - id: restore-note-after-migration
+    restart: session
+    text: A note the urgent row can open
+    text_absent: Reply draft
+  - id: open-now-in-pane
+    click_word: Now
+    click_region: [0, 45, 278, 84]
     wait: 2.5
-    region: [0, 45, 279, 700]
+    region: [280, 40, 1060, 705]
+    text: Ship patch
+    text_absent: Feed fixture
+  - id: tree-stays-visible
+    region: [0, 45, 278, 700]
+    text: notes
+    text_absent: Ship patch
+  - id: restore-plain-feed
+    restart: session
+    region: [280, 40, 1060, 705]
     text: Ship patch

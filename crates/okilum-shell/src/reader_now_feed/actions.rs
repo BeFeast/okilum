@@ -200,7 +200,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sidebar.now_enabled() || self.sidebar.left_mode != reader_sidebar::LeftMode::Now {
+        if !self.showing_now_feed() {
             return;
         }
         let Some(target) = self.now_feed.ideas.current_target(id, proposal).cloned() else {
@@ -651,8 +651,7 @@ impl Reader {
 
     fn now_live_current(&self, row: &Row, cx: &App) -> bool {
         self.now_feed_ready()
-            && self.sidebar.left_mode == reader_sidebar::LeftMode::Now
-            && self.sidebar.now_enabled()
+            && self.showing_now_feed()
             && reader_features::enabled(reader_features::Feature::Agents, cx)
             && okilum_t3::projects::waiting::sources(&self.project_navigation.discovery.projects)
                 .into_iter()

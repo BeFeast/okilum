@@ -546,6 +546,7 @@ impl Reader {
         }
         match FilePreview::load(&self.vault_root, rel) {
             Ok(preview) => {
+                self.ui_state.now_page = false;
                 // Read before this choice moves focus to the document.
                 let tree_had_focus = self.tree_focus.contains_focused(window, cx);
                 self.cancel_pending_landing();

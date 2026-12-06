@@ -59,6 +59,7 @@ pub(crate) struct Session {
     root: PathBuf,
     pub(crate) workspace: Option<(WorkspaceRestore, u64)>,
     pub(super) restoring_workspace: bool,
+    pub(super) now_page: bool,
     last: Option<Layout>,
     active: bool,
     tree: Option<Layout>,
@@ -89,7 +90,7 @@ pub(crate) struct Session {
     reader_position_pending: bool,
     /// The saved second pane, reopened once the active pane is restored (#3522).
     pub(crate) split_restore: Option<reader_pane::SplitRestore>,
-    dashboard_restore_pending: Option<u64>,
+    pub(super) dashboard_restore_pending: Option<u64>,
     pub(crate) ready: bool,
     pub(crate) interacted: bool,
 }
@@ -122,12 +123,20 @@ impl Reader {
             !interacted && !self.single_file && self.pane.queued_open_note.is_none();
         let Some((saved, known)) = layout(&self.vault_root, cx) else {
             if can_restore_workspace {
-                self.restore_configured_dashboard(cx);
+                self.ui_state.now_page = self.queue_vault_start(cx);
             }
             return;
         };
         if !self.single_file {
             self.load_sidebar_state();
+            if let Some(tab) = saved
+                .workspace_view
+                .as_ref()
+                .filter(|_| known && !interacted)
+                .and_then(WorkspaceView::sidebar_tab)
+            {
+                self.sidebar.select_left_mode(tab);
+            }
         }
         if !interacted {
             self.panels = saved.panels.clone();
@@ -172,7 +181,7 @@ impl Reader {
             if known {
                 self.queue_workspace_restore(&saved, cx);
             } else {
-                self.restore_configured_dashboard(cx);
+                self.ui_state.now_page = self.queue_vault_start(cx);
             }
         }
         if known && saved.note.is_empty() && !explicit {
@@ -220,10 +229,17 @@ impl Reader {
     }
 
     fn queue_workspace_restore(&mut self, saved: &Layout, cx: &mut Context<Self>) {
-        if let Some(WorkspaceView::Files { sidebar_tab }) = &saved.workspace_view {
-            if let Some(tab) = sidebar_tab {
-                self.sidebar.left_mode = *tab;
-            }
+        let legacy_now = self.sidebar.legacy_now();
+        self.ui_state.now_page = saved
+            .workspace_view
+            .as_ref()
+            .map_or(legacy_now && saved.project.is_none(), |view| {
+                view.shows_now(legacy_now)
+            });
+        if matches!(
+            saved.workspace_view,
+            Some(WorkspaceView::Files { .. } | WorkspaceView::Now { .. })
+        ) {
             return;
         }
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
@@ -253,10 +269,7 @@ impl Reader {
         self.ui_state.workspace = Some((target, self.project_navigation.generation));
     }
 
-    fn restore_configured_dashboard(&mut self, cx: &mut Context<Self>) {
-        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-            return;
-        }
+    fn queue_vault_start(&mut self, cx: &mut Context<Self>) -> bool {
         if self.loading.as_ref().is_some_and(|load| {
             load.opts.landing.is_some()
                 || (!load.opts.restore_workspace
@@ -267,7 +280,10 @@ impl Reader {
                             .as_ref()
                             .is_some_and(|path| path != &self.vault_root)))
         }) {
-            return;
+            return false;
+        }
+        if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+            return true;
         }
         let root = self.vault_root.clone();
         let generation = self.project_navigation.generation;
@@ -296,6 +312,7 @@ impl Reader {
             });
         })
         .detach();
+        true
     }
 
     /// Cancel before dispatching a newer user intent, not after its async I/O.
@@ -523,10 +540,10 @@ impl Reader {
                     .active_workspace_view(&project.name)
             })
         } else {
-            Some(WorkspaceView::Files {
-                sidebar_tab: (self.sidebar.left_mode == reader_sidebar::LeftMode::Tree)
-                    .then_some(reader_sidebar::LeftMode::Tree),
-            })
+            Some(WorkspaceView::reader(
+                self.ui_state.now_page,
+                self.sidebar.tab_to_save(self.has_sidebar_layout()),
+            ))
         };
         let saved = Layout {
             project,

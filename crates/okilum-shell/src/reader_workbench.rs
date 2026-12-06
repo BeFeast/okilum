@@ -165,7 +165,7 @@ impl Reader {
 
     pub(super) fn refresh_workbench_clock(&mut self, cx: &mut Context<Self>) {
         let minute = reader_sidebar::now() / 60;
-        if !self.sidebar.now_enabled()
+        if !self.showing_now_feed()
             || self.workbench_ready.is_none()
             || minute == self.workbench_clock_minute
         {
@@ -261,7 +261,7 @@ impl Reader {
                         cx.background_executor()
                             .spawn(async move { drop(retired) })
                             .detach();
-                        if initialized_now || this.sidebar.left_mode == LeftMode::Now {
+                        if initialized_now || this.showing_now_feed() {
                             this.refresh_now_feed(cx);
                             cx.notify();
                         }
@@ -292,29 +292,22 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.single_file
-            || self.project_navigation.active.is_some()
-            || (mode == LeftMode::Areas && self.areas_tree().is_none())
-        {
+        if self.single_file || self.project_navigation.active.is_some() {
             return;
         }
-        if mode == LeftMode::Now && !self.sidebar.now_enabled() {
-            self.set_now_enabled(true, window, cx);
-            return;
-        }
-        if !self.sidebar.select_left_mode(mode) {
-            return;
-        }
-        // Keep the tree object, cursor and scroll handle intact. No reveal or rebuild.
-        if mode != LeftMode::Tree && self.tree_focus.contains_focused(window, cx) {
-            self.focus_handle.focus(window, cx);
-        }
-        self.save_sidebar(cx);
         if mode == LeftMode::Now {
-            self.refresh_waiting(window, cx);
-            self.refresh_now_feed(cx);
+            self.set_now_enabled(true, window, cx);
+        } else {
+            self.sidebar.select_left_mode(mode);
+            if mode == LeftMode::Areas && self.tree_focus.contains_focused(window, cx) {
+                self.focus_handle.focus(window, cx);
+            }
+            if !self.has_sidebar_layout() {
+                self.ui_state.now_page = false;
+            }
+            self.save_sidebar(cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn set_now_enabled(
@@ -323,64 +316,76 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.single_file {
+        if self.single_file || !self.save_source(cx) {
             return;
         }
-        self.sidebar.choose_now(enabled);
-        if enabled && self.tree_focus.contains_focused(window, cx) {
-            self.focus_handle.focus(window, cx);
-        }
+        self.cancel_workspace_restore();
+        self.sidebar.set_now_enabled(enabled);
+        self.ui_state.now_page = enabled;
         self.save_sidebar(cx);
         if enabled {
+            self.project_navigation.section = reader_project_navigation::Section::Reader;
+            self.now_feed_focus.focus(window, cx);
             self.refresh_waiting(window, cx);
             self.refresh_now_feed(cx);
         } else {
-            // Disabling Now stops Waiting reads at once; nothing is written.
             self.waiting.cancel();
         }
         cx.notify();
     }
 
     pub(super) fn toggle_left_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = match self.left_sidebar_mode() {
-            LeftMode::Now | LeftMode::Areas => LeftMode::Tree,
-            LeftMode::Tree => LeftMode::Now,
+        let mode = match (self.has_sidebar_layout(), self.left_sidebar_mode()) {
+            (_, LeftMode::Areas) => LeftMode::Tree,
+            (true, _) => LeftMode::Areas,
+            (false, _) if self.showing_now_feed() => LeftMode::Tree,
+            (false, _) => LeftMode::Now,
         };
         self.set_left_mode(mode, window, cx);
     }
 
     pub(super) fn render_left_modes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let views: Vec<_> = [
-            ("left-mode-tree", "Tree", LeftMode::Tree),
-            ("left-mode-now", "Now", LeftMode::Now),
-            ("left-mode-areas", "Areas", LeftMode::Areas),
-        ]
-        .into_iter()
-        .filter(|(_, _, mode)| *mode != LeftMode::Areas || self.areas_tree().is_some())
-        .map(|(id, label, mode)| {
-            let reader = cx.entity().downgrade();
-            let icon = match mode {
-                LeftMode::Now => Icon::default().path(brand::READER_CLOCK_ICON),
-                LeftMode::Tree => Icon::default().path("icons/list.svg"),
-                LeftMode::Areas => Icon::default().path("icons/view-tree.svg"),
-            };
-            let mut action = reader_viewer_chrome::ViewerAction::new(
-                id,
-                icon,
-                label,
-                std::rc::Rc::new(move |window, cx| {
-                    let _ = reader.update(cx, |this, cx| this.set_left_mode(mode, window, cx));
-                }),
-            );
-            if mode != LeftMode::Areas {
-                action.tooltip = reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx);
-            }
-            reader_viewer_chrome::ViewerView {
-                action,
-                active: self.left_sidebar_mode() == mode,
-            }
-        })
-        .collect();
+        let layout = self.has_sidebar_layout();
+        let tabs = if layout {
+            [LeftMode::Areas, LeftMode::Tree]
+        } else {
+            [LeftMode::Tree, LeftMode::Now]
+        };
+        let views: Vec<_> = tabs
+            .into_iter()
+            .map(|mode| {
+                let id = match mode {
+                    LeftMode::Now => "left-mode-now",
+                    LeftMode::Tree => "left-mode-tree",
+                    LeftMode::Areas => "left-mode-areas",
+                };
+                let reader = cx.entity().downgrade();
+                let icon = match mode {
+                    LeftMode::Now => Icon::default().path(brand::READER_CLOCK_ICON),
+                    LeftMode::Tree => Icon::default().path("icons/list.svg"),
+                    LeftMode::Areas => Icon::default().path("icons/view-tree.svg"),
+                };
+                let mut action = reader_viewer_chrome::ViewerAction::new(
+                    id,
+                    icon,
+                    mode.label(layout),
+                    std::rc::Rc::new(move |window, cx| {
+                        let _ = reader.update(cx, |this, cx| this.set_left_mode(mode, window, cx));
+                    }),
+                );
+                if !layout {
+                    action.tooltip = reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx);
+                }
+                reader_viewer_chrome::ViewerView {
+                    action,
+                    active: match mode {
+                        LeftMode::Now => self.showing_now_feed(),
+                        LeftMode::Tree if !layout => !self.showing_now_feed(),
+                        _ => self.left_sidebar_mode() == mode,
+                    },
+                }
+            })
+            .collect();
         reader_segmented::render(&views, reader_segmented::Form::Full, cx)
     }
 
@@ -1093,8 +1098,8 @@ impl Reader {
             .count();
         let footer = self.now_tree_footer(format!("Tree · {file_count} files"), cx);
         v_flex()
-            .id("now-sidebar")
-            .debug_selector(|| "now-sidebar".into())
+            .id("now-feed-pane")
+            .debug_selector(|| "now-feed-pane".into())
             .w_full()
             .h_full()
             .min_h_0()
@@ -1188,7 +1193,8 @@ mod tests {
                 reader.vault_root = temp.path().join("vault");
                 reader.sidebar = reader_sidebar::State::default();
                 reader.sidebar.initialize_now();
-                reader.sidebar.choose_now(true);
+                reader.sidebar.set_now_enabled(true);
+                reader.ui_state.now_page = true;
                 reader.sidebar_path = Some(reader_sidebar::State::path(
                     &temp.path().join("state"),
                     &reader.vault_root,
@@ -1317,6 +1323,7 @@ mod tests {
             index.refresh(now, now - 100, now - workbench::DAY);
             assert!(index.view.suggest_now);
             reader.update(visual, |r, cx| {
+                r.ui_state.now_page = false;
                 r.sidebar = reader_sidebar::State::default();
                 r.sidebar.initialize_now();
                 r.workbench = Arc::new(index);
@@ -1341,14 +1348,7 @@ mod tests {
                 reader_sidebar::State::path(&temp.path().join("state"), &temp.path().join("vault"));
             let reopened = reader_sidebar::State::load(&path);
             assert_eq!(reopened.now_enabled(), accept);
-            assert_eq!(
-                reopened.left_mode,
-                if accept {
-                    LeftMode::Now
-                } else {
-                    LeftMode::Tree
-                }
-            );
+            assert_eq!(reopened.left_mode, LeftMode::Tree);
             assert!(reopened.now_offer_answered);
             reader.update(visual, |r, cx| {
                 r.sidebar = reopened;
@@ -1356,14 +1356,12 @@ mod tests {
             });
             visual.run_until_parked();
             assert!(visual.debug_bounds("second-brain-offer").is_none());
-            assert_eq!(visual.debug_bounds("now-sidebar").is_some(), accept);
+            assert_eq!(visual.debug_bounds("now-feed-pane").is_some(), accept);
         }
     }
 
     #[gpui::test]
-    fn plain_vault_keeps_tree_and_visible_now_tab_until_explicit_activation(
-        cx: &mut TestAppContext,
-    ) {
+    fn plain_vault_keeps_tree_when_now_opens_in_the_pane(cx: &mut TestAppContext) {
         let (reader, visual, temp) = fixture(cx);
         let now = reader_sidebar::now();
         let mut index = Index::default();
@@ -1373,6 +1371,7 @@ mod tests {
         reader.update(visual, |r, cx| {
             r.vault = Arc::new(Vault::from_note_paths(["Note.md".into()]));
             r.pane.current_rel = "Note.md".into();
+            r.ui_state.now_page = false;
             r.sidebar = reader_sidebar::State::default();
             r.sidebar.initialize_now();
             r.workbench = Arc::new(index);
@@ -1390,8 +1389,8 @@ mod tests {
         visual.simulate_click(now_tab.center(), Modifiers::default());
         visual.run_until_parked();
         assert!(visual.debug_bounds("left-mode-now").is_some());
-        assert!(visual.debug_bounds("now-sidebar").is_some());
-        assert!(visual.debug_bounds("sidebar-tree-body").is_none());
+        assert!(visual.debug_bounds("now-feed-pane").is_some());
+        assert!(visual.debug_bounds("sidebar-tree-body").is_some());
         let tree = visual.debug_bounds("left-mode-tree").unwrap();
         visual.simulate_click(tree.center(), Modifiers::default());
         visual.run_until_parked();
@@ -1407,7 +1406,7 @@ mod tests {
     fn mode_switch_keeps_tree_cursor_expansion_scroll_and_persists(cx: &mut TestAppContext) {
         let (reader, visual, temp) = fixture(cx);
         assert!(visual.debug_bounds("left-mode-now").is_some());
-        assert!(visual.debug_bounds("sidebar-new-folder").is_none());
+        assert!(visual.debug_bounds("now-feed-pane").is_some());
         let toggle = visual.debug_bounds("left-mode-tree").unwrap();
         visual.simulate_click(toggle.center(), Modifiers::default());
         visual.run_until_parked();
@@ -1426,8 +1425,8 @@ mod tests {
         // Now / Tree has no default chord since #773 gave it to Notes.
         visual.dispatch_action(ToggleLeftMode);
         visual.run_until_parked();
-        assert!(visual.debug_bounds("sidebar-tree-body").is_none());
-        assert!(visual.debug_bounds("sidebar-collapse-all").is_none());
+        assert!(visual.debug_bounds("sidebar-tree-body").is_some());
+        assert!(visual.debug_bounds("now-feed-pane").is_some());
         visual.dispatch_action(ToggleLeftMode);
         visual.run_until_parked();
         reader.read_with(visual, |r, _| {
@@ -1451,38 +1450,6 @@ mod tests {
         );
         let restored = reader_sidebar::State::load(&path);
         assert_eq!(restored.left_mode, LeftMode::Tree);
-    }
-
-    #[gpui::test]
-    fn navigation_keeps_saved_now_until_tree_is_explicitly_selected(cx: &mut TestAppContext) {
-        let (reader, visual, temp) = fixture(cx);
-        let note = "Dev/Projects/App/Note 090.md";
-        let path =
-            reader_sidebar::State::path(&temp.path().join("state"), &temp.path().join("vault"));
-        type Navigate = fn(&mut Reader, &mut Window, &mut Context<Reader>);
-        let navigation: [Navigate; 4] = [
-            Reader::focus_sidebar_search,
-            Reader::focus_current_folder,
-            Reader::show_vault_files,
-            |reader, window, cx| reader.reveal_in_tree("Dev/Projects/App", window, cx),
-        ];
-        for navigate in navigation {
-            reader.update_in(visual, |r, window, cx| {
-                r.sidebar.choose_now(true);
-                r.pane.current_rel = note.into();
-                navigate(r, window, cx);
-                assert_eq!(r.sidebar.left_mode, LeftMode::Tree);
-                // An unrelated save while viewing Tree must preserve Now.
-                r.save_sidebar(cx);
-            });
-            visual.run_until_parked();
-            assert_eq!(reader_sidebar::State::load(&path).left_mode, LeftMode::Now);
-        }
-
-        let tab = visual.debug_bounds("left-mode-tree").unwrap();
-        visual.simulate_click(tab.center(), Modifiers::default());
-        visual.run_until_parked();
-        assert_eq!(reader_sidebar::State::load(&path).left_mode, LeftMode::Tree);
     }
 
     #[gpui::test]
@@ -1522,7 +1489,7 @@ mod tests {
         visual.executor().advance_clock(Duration::from_millis(501));
         visual.run_until_parked();
         assert!(
-            visual.debug_bounds("now-sidebar").is_some(),
+            visual.debug_bounds("now-feed-pane").is_some(),
             "positive publication control"
         );
         reader.read_with(visual, |r, _| {
@@ -1546,8 +1513,8 @@ mod tests {
         assert!(!state.now_enabled());
         assert!(state.initialize_now());
         assert_eq!(state.left_mode, LeftMode::Tree);
-        state.choose_now(true);
-        assert_eq!(state.left_mode, LeftMode::Now);
+        state.set_now_enabled(true);
+        assert_eq!(state.left_mode, LeftMode::Tree);
         let mac = gpui::Keystroke::parse("cmd-|").unwrap();
         let binding =
             |key| gpui::KeybindingKeystroke::from_keystroke(gpui::Keystroke::parse(key).unwrap());

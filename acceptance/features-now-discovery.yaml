@@ -33,7 +33,8 @@ steps:
     text: scenario
     text_absent: Rescan
   - id: select-now
-    click: [245, 70]
+    click_word: Now
+    click_region: [0, 45, 275, 50]
     wait: 1
-    region: [0, 45, 279, 690]
+    region: [280, 40, 1060, 705]
     text: Rescan

@@ -1,3 +1,4 @@
+open: null
 # Snapshot → submit a decision and add an intention → see both updates and Undo.
 note: |
   # Inline actions fixture
@@ -68,79 +69,84 @@ rig:
   persistent_pointer: true
 preferences:
   note_open_mode: read
-region: [300, 90, 800, 540]
-ready_text: Inline actions fixture
+region: [280, 40, 1060, 705]
+ready_text: Decide Alpha
 steps:
-  - id: feed-present
-    wait: 2.5
-    region: [0, 45, 279, 700]
-    text: Decide Alpha
   - id: decision-control
-    region: [0, 45, 279, 700]
-    text: Submit
+    region: &feed [280, 40, 1060, 705]
+    text_order: [Action only, Decide Alpha, Submit]
   - id: act-opens-without-reply
-    region: [0, 147, 279, 72]
-    text: Action only
+    region: [280, 105, 1060, 85]
     text_absent: Submit
-  - id: open-case
-    click: [53, 233]
-    wait: 0.8
-    text: Earlier decision
   - id: type-decision
-    click: [80, 273]
+    click_word: Decision
+    click_region: *feed
     type: Proceed with launch
   - id: submit-decision
-    click: [240, 273]
+    click_word: Submit
+    click_region: *feed
     wait: 1.5
-    region: [0, 45, 279, 700]
+    region: *feed
     text: Action only
     text_absent: Decide Alpha
-  - id: decision-in-note
-    text_order: ["Coordinator: Proceed with launch", Earlier decision]
   - id: decision-undo-toast
-    region: [960, 590, 406, 157]
+    region: &toast [960, 590, 406, 157]
     text: Undo
-  - id: undo-decision-restores-row
-    click: [1158, 705]
-    wait: 1.0
-    region: [0, 45, 279, 700]
-    text: Decide Alpha
+  - id: decision-in-note
+    open_args: ["--vault", "{vault}", "--note", "state/lab/case-alpha.md"]
+    wait: 0.8
+    text_order: ["Coordinator: Proceed with launch", Earlier decision]
   - id: undo-decision-restores-note
+    click_word: Undo
+    click_region: *toast
+    wait: 1.0
     text: Earlier decision
     text_absent: Proceed with launch
-  - id: open-overview
-    open_args: ["--vault", "{vault}", "--note", "state/lab/@index.md"]
-    wait: 0.9
-    text: Existing intention
+  - id: undo-decision-restores-row
+    click_word: Now
+    click_region: &tabs [0, 45, 275, 50]
+    wait: 0.8
+    region: *feed
+    text: Decide Alpha
   - id: choose-area
-    click: [54, 352]
+    click_word: Intention
+    click_region: *feed
     wait: 0.6
-    region: [0, 356, 279, 94]
+    region: *feed
     text: Lab
   - id: open-intention-form
-    click: [50, 381]
+    click_word: Lab
+    click_region: *feed
     wait: 0.6
-    region: [0, 315, 279, 156]
+    region: *feed
     text_order: [Intention, Lab, Add]
   - id: type-intention
-    click: [81, 376]
+    click_word: New
+    click_region: *feed
     type: Review drawings
   - id: add-intention
-    click: [248, 376]
+    click_word: Add
+    click_region: *feed
     wait: 1.2
-    region: [0, 385, 279, 22]
+    region: *feed
     text: Review drawings
-  - id: intention-written-under-heading
-    text_order: [Existing intention, Review drawings, Next section]
   - id: intention-undo-toast
-    region: [960, 590, 406, 157]
+    region: *toast
     text: Intention added
+  - id: intention-written-under-heading
+    open_args: ["--vault", "{vault}", "--note", "state/lab/@index.md"]
+    wait: 0.8
+    text_order: [Existing intention, Review drawings, Next section]
   - id: undo-intention-restores-note
-    click: [1158, 705]
+    click_word: Undo
+    click_region: *toast
     wait: 1.0
     text: Existing intention
     text_absent: Review drawings
   - id: undo-intention-clears-feed
-    region: [0, 314, 279, 160]
+    click_word: Now
+    click_region: *tabs
+    wait: 0.8
+    region: *feed
     text: Available
     text_absent: Review drawings

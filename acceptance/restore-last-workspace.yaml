@@ -14,7 +14,10 @@ ready_text: Workspace entry
 generate:
   - path: .okilum/vault.json
     kind: text
-    text: '{"version": 1, "name": "Orchard Archive", "start": {"dashboard": true}}'
+    text: '{"version":1,"name":"Orchard Archive","layout":{"schema_version":1,"managed_by":"gardener","generated_at":"2026-12-06T00:00:00Z","contract":"@Schema/layout.yaml","roots":{"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},"domains":[{"id":"health","name":"Health","path":"state/health"}]}, "start":{"dashboard":true}}'
+  - path: state/health/Anchor.md
+    kind: text
+    text: "# Orchard wellness"
   - path: Research/Fieldwork.md
     kind: text
     text: '# Survey results'
@@ -22,6 +25,10 @@ t3_projects:
   projects:
     - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
 steps:
+  - id: layout-tabs
+    wait: 1
+    region: [0, 90, 275, 41]
+    text_order: [Areas, Files]
   - id: pick-project
     keys: [p]
     mods: [ctrl, alt]
@@ -32,19 +39,18 @@ steps:
     wait: 1
     text_order: [Cedar Studio, WAITING FOR YOU]
   - id: return-to-files
-    keys: [bar]
-    mods: [ctrl]
+    click_word: Files
+    click_region: [0, 0, 1366, 48]
     text: Workspace entry
     text_absent: Cedar Studio
   - id: expand-research
-    keys: [Up, Up, Right]
-    region: [0, 98, 260, 540]
+    click_word: Research
+    click_region: [0, 125, 275, 600]
+    region: [0, 125, 275, 600]
     text: Fieldwork
-  - id: select-survey
-    keys: [Right]
   - id: read-survey
-    keys: [Down]
-    mods: [ctrl]
+    click_word: Fieldwork
+    click_region: [0, 125, 275, 600]
     text: Survey results
   - id: disconnect-t3-in-files
     t3_disconnect: true
@@ -78,7 +84,27 @@ steps:
     text_order: [Cedar Studio, WAITING FOR YOU]
     text_absent: Survey results
   - id: retained-files
-    keys: [bar]
-    mods: [ctrl]
+    click_word: Files
+    click_region: [0, 0, 1366, 48]
     text: Survey results
     text_absent: Cedar Studio
+  - id: select-areas
+    click_word: Areas
+    click_region: [0, 90, 275, 41]
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-explicit-areas
+    restart: session
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-legacy-layout
+    restart: session
+    state_replace:
+      path: reader-ui.json
+      before: '"sidebar_tab":"areas"'
+      after: '"legacy_sidebar_field":null'
+      all: true
+    region: [0, 125, 275, 560]
+    text: Health
+  - id: restore-same-note
+    text: Survey results
