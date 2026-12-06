@@ -822,6 +822,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join(to)).unwrap(), b"Existing note");
     }
 
+    #[cfg(unix)]
     #[test]
     fn alias_ancestor_attachment_containment_keeps_outside_symlinks_refused() {
         let directory = tempfile::tempdir().unwrap();
