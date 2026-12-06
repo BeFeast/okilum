@@ -120,13 +120,16 @@ def parse_diagnostic_tail(lines: Iterable[str]) -> Dict[str, Any]:
     }
 
 
-_DRAFT_HEADING_RE = re.compile(r"^\s*(open\s*/\s*drafts|drafts)\b", re.IGNORECASE)
+_DRAFT_HEADING_RE = re.compile(
+    r"^\s*(?:[•·›>»⌄▾▸v\-*+]+\s*)?(open\s*/\s*drafts|drafts)\b",
+    re.IGNORECASE,
+)
 _NEXT_SECTION_RE = re.compile(
-    r"^\s*(recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)\s*(\(\d+\)|\d+)?\s*$",
+    r"^\s*(?:[•·›>»⌄▾▸v=]+\s*)?(?:vault\s+index\b.*|feed\s*[•·].*|(?:recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)(?:\s*(?:\(\d+\)|\d+))?)\s*$",
     re.IGNORECASE,
 )
 _AGE_ONLY_RE = re.compile(
-    r"^\s*(now|just now|\d+\s*[smhdw]|yesterday|today|\d{1,2}:\d{2})\s*$",
+    r"^\s*(now|just now|\d+\s*[smhdw]|yesterday|today|\d{1,2}:\d{2})(?:\s*[x×])?\s*$",
     re.IGNORECASE,
 )
 _RAW_MARKDOWN_FENCE_RE = re.compile(r"^[\s`~*_#>\-\[\]()|:.,!?\"'\\/+]+$")
@@ -201,16 +204,22 @@ def validate_drafts_ocr(
 
     entries: List[str] = []
     for line in texts[heading_idx + 1 :]:
-        low = line.lower()
-        if _NEXT_SECTION_RE.match(line) or low in stop_lower:
-            break
         if _AGE_ONLY_RE.match(line):
             continue
-        # Strip trailing relative timestamps that OCR may merge onto the same line,
-        # e.g. "`` 2m" or "Untitled 14h", so punctuation-only titles are still caught.
-        title = re.sub(r"\s+(just now|\d+\s*[smhdw]|today|yesterday)$", "", line, flags=re.IGNORECASE).strip()
+        stripped = re.sub(r"^\s*[•·›>»=]+\s*", "", line).strip()
+        low = stripped.lower()
+        if _NEXT_SECTION_RE.match(line) or low in stop_lower:
+            break
+        # Strip leading dirty-dot bullet and trailing relative timestamps / close-button
+        # glyphs that OCR may merge onto the same line, e.g. "• `` 2m ×" or "• Untitled 2 now X".
+        title = re.sub(
+            r"\s+(just now|now|\d+\s*[smhdw]|today|yesterday)(?:\s*[x×])?$",
+            "",
+            stripped,
+            flags=re.IGNORECASE,
+        ).strip()
         if not title:
-            title = line
+            title = stripped or line
         entries.append(title)
 
     bad_entries = [e for e in entries if is_unreadable_draft_title(e)]

@@ -103,6 +103,40 @@ class TestDraftsOcrValidation(unittest.TestCase):
         self.assertEqual(verdict["entries"], ["Untitled", "Weekly plan"])
         self.assertEqual(verdict["bad_entries"], [])
 
+    def test_validate_drafts_ocr_accepts_leading_chevron_or_bullet_heading(self) -> None:
+        for heading in ("• Open / Drafts", "› Open / Drafts", "> Open / Drafts", "v Open / Drafts"):
+            ocr = [
+                {"text": "Grove v"},
+                {"text": heading},
+                {"text": "• Untitled 2"},
+                {"text": "now X"},
+                {"text": "• Smoke draft note"},
+                {"text": "now X"},
+                {"text": "= Vault Index @"},
+                {"text": "› inbox"},
+            ]
+            verdict = lib.validate_drafts_ocr(
+                ocr,
+                expected_drafts_min=1,
+                stop_labels=("inbox", "state"),
+            )
+            self.assertTrue(verdict["ok"], f"heading={heading!r}: {verdict}")
+            self.assertTrue(verdict["heading_found"])
+            self.assertEqual(verdict["entries"], ["Untitled 2", "Smoke draft note"])
+            self.assertEqual(verdict["bad_entries"], [])
+
+        # Same real Vision OCR bullet prefix with a backticks-only draft title MUST FAIL.
+        bad_ocr = [
+            {"text": "• Open / Drafts"},
+            {"text": "• ``"},
+            {"text": "now X"},
+            {"text": "• Feed • snapshot 03:40"},
+        ]
+        bad_verdict = lib.validate_drafts_ocr(bad_ocr, expected_drafts_min=1)
+        self.assertFalse(bad_verdict["ok"])
+        self.assertTrue(bad_verdict["heading_found"])
+        self.assertEqual(bad_verdict["bad_entries"], ["``"])
+
     def test_validate_drafts_ocr_fails_when_drafts_removed_or_hidden(self) -> None:
         ocr = [
             {"text": "Open / Drafts"},
