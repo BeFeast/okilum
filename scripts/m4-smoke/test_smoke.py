@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Unit tests for the daily macOS smoke helpers and orchestration runner."""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import lib  # noqa: E402
+import run_via_t3  # noqa: E402
+
+
+class TestBuildInfoAndDiagnostics(unittest.TestCase):
+    def test_parse_build_info(self) -> None:
+        sample = (
+            "version: 0.1.43676\n"
+            "build: 43676\n"
+            "source: f58c3551d60836d287a5477c359307a54d45b7c2\n"
+            "install: app in ~/Applications\n"
+            "channel: Development\n"
+        )
+        parsed = lib.parse_build_info(sample)
+        self.assertEqual(parsed["version"], "0.1.43676")
+        self.assertEqual(parsed["build"], "43676")
+        self.assertEqual(parsed["source"], "f58c3551d60836d287a5477c359307a54d45b7c2")
+        self.assertEqual(parsed["channel"], "Development")
+
+    def test_parse_diagnostic_tail_picks_newest_launch(self) -> None:
+        lines = [
+            json.dumps({"launch": "old-1", "phase": "process_start", "elapsed_ms": 1.0}),
+            json.dumps({"launch": "old-1", "phase": "reader_first_paint", "elapsed_ms": 900.0}),
+            "not valid json",
+            json.dumps({"launch": "new-2", "phase": "process_start", "elapsed_ms": 0.5}),
+            json.dumps(
+                {
+                    "launch": "new-2",
+                    "phase": "ui_scale",
+                    "elapsed_ms": 412.3,
+                    "details": {"reason": "first_frame"},
+                }
+            ),
+            json.dumps({"launch": "new-2", "phase": "reader_first_paint", "elapsed_ms": 420.1}),
+            json.dumps({"launch": "new-2", "phase": "document_first_paint", "elapsed_ms": 588.7}),
+            json.dumps({"launch": "new-2", "phase": "inventory_first_paint", "elapsed_ms": 640.0}),
+        ]
+        res = lib.parse_diagnostic_tail(lines)
+        self.assertEqual(res["launch_id"], "new-2")
+        self.assertEqual(res["first_frame_ms"], 412.3)
+        self.assertEqual(res["reader_first_paint_ms"], 420.1)
+        self.assertEqual(res["document_first_paint_ms"], 588.7)
+        self.assertEqual(res["note_visible_ms"], 588.7)
+        self.assertEqual(res["event_count"], 5)
+
+
+class TestDraftsOcrValidation(unittest.TestCase):
+    def test_unreadable_draft_titles_fail(self) -> None:
+        for bad in ("", "   ", "``", "```", "#", "---", "**", "> ", "[]", "..."):
+            self.assertTrue(lib.is_unreadable_draft_title(bad), f"expected unreadable: {bad!r}")
+
+    def test_readable_draft_titles_pass(self) -> None:
+        for good in ("Untitled", "Untitled 2", "Meeting notes", "Заметки", "2026-12-06", "שלום"):
+            self.assertFalse(lib.is_unreadable_draft_title(good), f"expected readable: {good!r}")
+
+    def test_validate_drafts_ocr_catches_backticks_title(self) -> None:
+        ocr = [
+            {"text": "Open / Drafts"},
+            {"text": "Untitled"},
+            {"text": "2m"},
+            {"text": "`` 5m"},
+            {"text": "inbox"},
+            {"text": "state"},
+        ]
+        verdict = lib.validate_drafts_ocr(
+            ocr,
+            expected_drafts_min=1,
+            stop_labels=("inbox", "state"),
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertTrue(verdict["heading_found"])
+        self.assertEqual(verdict["bad_entries"], ["``"])
+        self.assertEqual(verdict["entries"], ["Untitled", "``"])
+
+    def test_validate_drafts_ocr_passes_clean_titles(self) -> None:
+        ocr = [
+            {"text": "Open / Drafts"},
+            {"text": "Untitled 3m"},
+            {"text": "Weekly plan"},
+            {"text": "1h"},
+            {"text": "inbox"},
+        ]
+        verdict = lib.validate_drafts_ocr(
+            ocr,
+            expected_drafts_min=1,
+            stop_labels=("inbox",),
+        )
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["entries"], ["Untitled", "Weekly plan"])
+        self.assertEqual(verdict["bad_entries"], [])
+
+    def test_validate_drafts_ocr_fails_when_drafts_removed_or_hidden(self) -> None:
+        ocr = [
+            {"text": "Open / Drafts"},
+            {"text": "inbox"},
+            {"text": "state"},
+        ]
+        verdict = lib.validate_drafts_ocr(
+            ocr,
+            expected_drafts_min=1,
+            stop_labels=("inbox", "state"),
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertIn("0 entries", verdict["reason"])
+
+
+class TestRestoreEvaluation(unittest.TestCase):
+    def test_restore_passes_for_files_vault_and_note(self) -> None:
+        verdict = lib.evaluate_restore_state(
+            expected_vault="/tmp/vaults/grove",
+            expected_note="notes/plan.md",
+            open_windows={"roots": ["/tmp/vaults/grove"], "notes": ["notes/plan.md"]},
+            reader_ui={
+                "layouts": {
+                    "/tmp/vaults/grove": {
+                        "project": None,
+                        "note": "notes/plan.md",
+                    }
+                }
+            },
+            ocr_text="grove\nOpen / Drafts\nProject Plan\nSome content",
+            note_marker="Project Plan",
+        )
+        self.assertTrue(verdict["ok"])
+        self.assertTrue(verdict["mode_ok"])
+        self.assertTrue(verdict["vault_ok"])
+        self.assertTrue(verdict["note_ok"])
+
+    def test_restore_fails_when_project_dashboard_reopens(self) -> None:
+        verdict = lib.evaluate_restore_state(
+            expected_vault="/tmp/vaults/grove",
+            expected_note="notes/plan.md",
+            open_windows={"roots": ["/tmp/vaults/grove"], "notes": ["notes/plan.md"]},
+            reader_ui={
+                "layouts": {
+                    "/tmp/vaults/grove": {
+                        "project": None,
+                        "note": "notes/plan.md",
+                    }
+                }
+            },
+            ocr_text="Files\nProjects\nManager unavailable\nControl Panel",
+            note_marker="Project Plan",
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertFalse(verdict["mode_ok"])
+        self.assertTrue(any("manager unavailable" in f for f in verdict["failures"]))
+
+
+class TestSummaryAndDailyLog(unittest.TestCase):
+    def test_summarize_red_and_update_daily_log(self) -> None:
+        result = {
+            "status": "RED",
+            "build_info": {"build": "43676", "source": "f58c3551d60836d2"},
+            "steps": [
+                {
+                    "id": "01-cold-start",
+                    "status": "PASS",
+                    "timings_ms": {"first_frame_ms": 620.4, "note_visible_ms": 840.9},
+                },
+                {
+                    "id": "04-drafts-titles",
+                    "status": "FAIL",
+                    "summary": "Unreadable draft title(s): ['``']",
+                },
+                {
+                    "id": "08-check-view-restored",
+                    "status": "FAIL",
+                    "summary": "mode!=Files (ocr:manager unavailable)",
+                },
+            ],
+        }
+        line = lib.summarize_result(result)
+        self.assertIn("M4 smoke: RED build 43676 (f58c3551d)", line)
+        self.assertIn("first-frame 620 ms", line)
+        self.assertIn("04-drafts-titles", line)
+        self.assertIn("08-check-view-restored", line)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            daily = Path(tmp) / "2026-12-06.md"
+            daily.write_text("# Okilum — 06.12\n\n## Status: RED\n\n- Old bullet\n", encoding="utf-8")
+            lib.update_daily_log(daily, line, "2026-12-06")
+            content = daily.read_text(encoding="utf-8")
+            self.assertIn(f"- {line}", content)
+
+            # Updating again replaces the existing M4 smoke line instead of duplicating.
+            line2 = "M4 smoke: GREEN build 43700 (abcdef123) (first-frame 410 ms, note 520 ms)"
+            lib.update_daily_log(daily, line2, "2026-12-06")
+            content2 = daily.read_text(encoding="utf-8")
+            self.assertEqual(content2.count("M4 smoke:"), 1)
+            self.assertIn(f"- {line2}", content2)
+
+    def test_runner_read_result_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "result.json"
+            p.write_text(json.dumps({"status": "GREEN", "build_info": {"build": "1"}, "steps": [{"id": "01-cold-start", "status": "PASS"}]}))
+            self.assertEqual(run_via_t3.process_result_file(p), 0)
+
+            p.write_text(json.dumps({"status": "RED", "build_info": {"build": "1"}, "steps": [{"id": "08-check-view-restored", "status": "FAIL", "summary": "bad"}]}))
+            self.assertEqual(run_via_t3.process_result_file(p), 1)
+
+            p.write_text(json.dumps({"status": "BLOCKED", "build_info": {"build": "1"}, "blocked_reason": "Accessibility missing", "steps": []}))
+            self.assertEqual(run_via_t3.process_result_file(p), 2)
+
+    def test_build_mac_command_uses_git_archive_and_machine_lease(self) -> None:
+        cmd = run_via_t3.build_mac_command(
+            mac_repo="~/Developer/okilum",
+            ref="main",
+            vault="~/vaults/notes",
+            note="index.md",
+            mac_output_dir="/tmp/out",
+            use_machine_lease=True,
+        )
+        self.assertIn("machine-lease run", cmd)
+        self.assertIn("git -C", cmd)
+        self.assertIn("archive origin/main scripts/m4-smoke", cmd)
+        self.assertNotIn("ssh ", cmd)
+
+
+class TestPublicRepoHygiene(unittest.TestCase):
+    def test_no_private_paths_or_identifiers_in_scripts(self) -> None:
+        forbidden = [
+            re.compile(r"/home/[a-z0-9_-]+/"),
+            re.compile(r"/Users/[A-Za-z0-9_-]+/"),
+            re.compile(r"/Volumes/[A-Za-z0-9_-]+/"),
+            re.compile(r"\b10\.\d+\.\d+\.\d+\b"),
+            re.compile(r"\b192\.168\.\d+\.\d+\b"),
+        ]
+        for path in SCRIPT_DIR.iterdir():
+            if not path.is_file() or path.name == "test_smoke.py":
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for pat in forbidden:
+                self.assertIsNone(
+                    pat.search(text),
+                    f"Forbidden private pattern {pat.pattern!r} found in {path.name}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

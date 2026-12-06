@@ -1,0 +1,1039 @@
+#!/usr/bin/env python3
+"""Daily macOS end-to-end smoke test of the installed Okilum app.
+
+Exercises the real user path on the installed macOS bundle (no sudo, no builds):
+  01-cold-start                Quit, wait, launch; time first frame + note visible
+  02-open-grove-files          Open target vault in Files mode with Tree sidebar
+  03-open-note                 Open a known note in the vault
+  04-drafts-titles             Check Open / Drafts in Tree view by OCR (no raw `` titles)
+  05-find-note-search-and-tree Find a note via Quick Switcher (Cmd+K) and Tree reveal
+  06-switch-project-files      Switch Project <-> Files and return to target note
+  07-restart                   Quit and relaunch with no arguments
+  08-check-view-restored       Verify mode (Files), vault, and note are restored
+
+Restores the user's previous Okilum state and hides/restores focus on exit.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import lib  # noqa: E402
+
+BUNDLE_ID = "com.befeast.okilum"
+STATE_BACKUP_FILES = ("reader-ui.json", "open-windows.json", "update-session.json")
+DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / BUNDLE_ID
+
+
+def run_cmd(
+    cmd: List[str], *, timeout: float = 30.0, check: bool = False
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=check,
+    )
+
+
+def hid_idle_seconds() -> Optional[float]:
+    """Return macOS HID idle time in seconds via `ioreg`, or None if unavailable."""
+    try:
+        r = run_cmd(["ioreg", "-c", "IOHIDSystem"], timeout=10)
+    except Exception:
+        return None
+    m = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', r.stdout)
+    if not m:
+        return None
+    return round(int(m.group(1)) / 1_000_000_000.0, 2)
+
+
+def detect_installed_app(explicit: Optional[str]) -> Optional[Path]:
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if (p / "Contents" / "MacOS").is_dir() else None
+
+    # Prefer currently running Okilum.app bundle if present.
+    try:
+        r = run_cmd(["ps", "-axo", "comm="], timeout=10)
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if "Okilum.app/Contents/MacOS/" in line:
+                app = Path(line.split("/Contents/MacOS/")[0])
+                if (app / "Contents" / "MacOS").is_dir():
+                    return app
+    except Exception:
+        pass
+
+    for candidate in (
+        Path.home() / "Applications" / "Okilum.app",
+        Path("/Applications/Okilum.app"),
+    ):
+        if (candidate / "Contents" / "MacOS").is_dir():
+            return candidate
+    return None
+
+
+def find_app_executable(app: Path) -> Path:
+    macos_dir = app / "Contents" / "MacOS"
+    for name in ("okilum", "Okilum"):
+        cand = macos_dir / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    for cand in sorted(macos_dir.iterdir()):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(f"No executable found in {macos_dir}")
+
+
+def okilum_pids() -> List[int]:
+    r = run_cmd(["pgrep", "-f", "Okilum.app/Contents/MacOS/"], timeout=10)
+    pids: List[int] = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.append(int(line))
+    return pids
+
+
+def frontmost_app_name() -> Optional[str]:
+    r = run_cmd(
+        [
+            "osascript",
+            "-e",
+            'tell application "System Events" to get name of first application process whose frontmost is true',
+        ],
+        timeout=10,
+    )
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def osascript(script: str, timeout: float = 15.0) -> Tuple[bool, str, str]:
+    try:
+        r = run_cmd(["osascript", "-e", script], timeout=timeout)
+        return r.returncode == 0, r.stdout.strip(), r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return False, "", "osascript timed out"
+
+
+def check_osascript_accessibility() -> Tuple[bool, str]:
+    ok, _out, err = osascript(
+        'tell application "System Events" to get name of first application process whose frontmost is true',
+        timeout=10,
+    )
+    if ok:
+        return True, ""
+    return False, err
+
+
+def quit_okilum(timeout: float = 15.0) -> bool:
+    if not okilum_pids():
+        return True
+    osascript(f'tell application id "{BUNDLE_ID}" to quit', timeout=10)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not okilum_pids():
+            return True
+        time.sleep(0.25)
+    # Fallback: graceful SIGTERM if AppleEvent quit did not exit in time.
+    for pid in okilum_pids():
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    deadline2 = time.monotonic() + 5.0
+    while time.monotonic() < deadline2:
+        if not okilum_pids():
+            return True
+        time.sleep(0.25)
+    return not okilum_pids()
+
+
+def read_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def read_lines_from_offset(path: Path, offset: int) -> List[str]:
+    try:
+        with path.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            start = offset if offset <= size else 0
+            fh.seek(start)
+            chunk = fh.read().decode("utf-8", errors="replace")
+            return chunk.splitlines()
+    except OSError:
+        return []
+
+
+def compile_swift_helper(work_dir: Path) -> Optional[Path]:
+    swift_src = SCRIPT_DIR / "vision_ocr.swift"
+    if not swift_src.is_file():
+        return None
+    out_bin = work_dir / "vision_ocr"
+    r = run_cmd(
+        ["swiftc", "-O", str(swift_src), "-o", str(out_bin)],
+        timeout=90,
+    )
+    if r.returncode == 0 and out_bin.is_file():
+        return out_bin
+    return None
+
+
+class MacHelper:
+    """Wrapper around the compiled Swift Vision/Window/TCC helper."""
+
+    def __init__(self, binary: Optional[Path]) -> None:
+        self.binary = binary
+
+    def check_permissions(self) -> Dict[str, Any]:
+        swift_ax: Optional[bool] = None
+        swift_sr: Optional[bool] = None
+        if self.binary:
+            r = run_cmd([str(self.binary), "--check-permissions"], timeout=15)
+            if r.returncode == 0:
+                try:
+                    data = json.loads(r.stdout)
+                    swift_ax = bool(data.get("accessibility"))
+                    swift_sr = bool(data.get("screen_recording"))
+                except ValueError:
+                    pass
+        osa_ax, osa_err = check_osascript_accessibility()
+        ax_ok = osa_ax and (swift_ax is not False)
+        return {
+            "accessibility": ax_ok,
+            "accessibility_swift": swift_ax,
+            "accessibility_osascript": osa_ax,
+            "accessibility_error": osa_err or None,
+            "screen_recording": swift_sr,
+            "remediation": (
+                None
+                if (ax_ok and swift_sr is not False)
+                else "Enable Privacy & Security -> Accessibility and Screen & System Audio Recording for the runner/terminal app in System Settings."
+            ),
+        }
+
+    def find_window(self, name: str = "Okilum") -> Dict[str, Any]:
+        if not self.binary:
+            return {"found": False}
+        r = run_cmd([str(self.binary), "--find-window", name], timeout=15)
+        if r.returncode != 0:
+            return {"found": False}
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return {"found": False}
+
+    def ocr(self, image_path: Path, crop: Optional[Tuple[float, float, float, float]] = None) -> List[Dict[str, Any]]:
+        if not self.binary or not image_path.is_file():
+            return []
+        cmd = [str(self.binary), "--ocr", str(image_path)]
+        if crop is not None:
+            cmd.extend(["--crop", ",".join(f"{v:.4f}" for v in crop)])
+        r = run_cmd(cmd, timeout=30)
+        if r.returncode != 0:
+            return []
+        try:
+            data = json.loads(r.stdout)
+            return data if isinstance(data, list) else []
+        except ValueError:
+            return []
+
+    def crop_save(self, src: Path, dst: Path, crop: Tuple[float, float, float, float]) -> bool:
+        if not self.binary or not src.is_file():
+            return False
+        cmd = [
+            str(self.binary),
+            "--crop-save",
+            str(src),
+            str(dst),
+            ",".join(f"{v:.4f}" for v in crop),
+        ]
+        r = run_cmd(cmd, timeout=20)
+        return r.returncode == 0 and dst.is_file()
+
+
+def capture_okilum_window(helper: MacHelper, out_png: Path) -> Tuple[bool, Dict[str, Any], str]:
+    """Capture only Okilum's window (`screencapture -x -l <wid>`) so other apps stay private."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    win = helper.find_window("Okilum")
+    if win.get("found") and win.get("window_id"):
+        wid = str(win["window_id"])
+        r = run_cmd(["screencapture", "-x", "-o", "-l", wid, str(out_png)], timeout=15)
+        if r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1024:
+            return True, win, ""
+        # Retry without -o (drop shadow) or with region bounds
+        if all(win.get(k) is not None for k in ("x", "y", "w", "h")):
+            rect = f"{int(win['x'])},{int(win['y'])},{int(win['w'])},{int(win['h'])}"
+            r2 = run_cmd(["screencapture", "-x", "-R", rect, str(out_png)], timeout=15)
+            if r2.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1024:
+                return True, win, ""
+        return False, win, (r.stderr.strip() or "screencapture failed (Screen Recording permission may be missing)")
+    return False, win, "Okilum window not found on screen"
+
+
+def activate_okilum() -> bool:
+    ok, _, _ = osascript(f'tell application id "{BUNDLE_ID}" to activate', timeout=10)
+    time.sleep(0.35)
+    return ok
+
+
+def send_keystroke(char: str, modifiers: Optional[List[str]] = None) -> Tuple[bool, str]:
+    mods = modifiers or []
+    mod_clause = ""
+    if mods:
+        mod_clause = " using {" + ", ".join(f"{m} down" for m in mods) + "}"
+    escaped = char.replace("\\", "\\\\").replace('"', '\\"')
+    script = (
+        f'tell application id "{BUNDLE_ID}" to activate\n'
+        "delay 0.15\n"
+        f'tell application "System Events" to keystroke "{escaped}"{mod_clause}'
+    )
+    ok, _, err = osascript(script, timeout=15)
+    return ok, err
+
+
+def send_key_code(code: int, modifiers: Optional[List[str]] = None) -> Tuple[bool, str]:
+    mods = modifiers or []
+    mod_clause = ""
+    if mods:
+        mod_clause = " using {" + ", ".join(f"{m} down" for m in mods) + "}"
+    script = (
+        f'tell application id "{BUNDLE_ID}" to activate\n'
+        "delay 0.15\n"
+        f'tell application "System Events" to key code {code}{mod_clause}'
+    )
+    ok, _, err = osascript(script, timeout=15)
+    return ok, err
+
+
+def click_menu_item(menu_name: str, item_name: str) -> Tuple[bool, str]:
+    script = (
+        f'tell application id "{BUNDLE_ID}" to activate\n'
+        "delay 0.15\n"
+        'tell application "System Events"\n'
+        '  tell process "Okilum"\n'
+        f'    click menu item "{item_name}" of menu 1 of menu bar item "{menu_name}" of menu bar 1\n'
+        "  end tell\n"
+        "end tell"
+    )
+    ok, _, err = osascript(script, timeout=15)
+    return ok, err
+
+
+def deep_link_for_note(vault_path: Path, rel_note: str) -> str:
+    vault_name = urllib.parse.quote(vault_path.name, safe="")
+    parts = [urllib.parse.quote(p, safe="") for p in rel_note.lstrip("/").split("/")]
+    return f"okilum://v/{vault_name}/" + "/".join(parts)
+
+
+def wait_for_launch_metrics(
+    diag_log: Path,
+    offset: int,
+    helper: MacHelper,
+    t0: float,
+    timeout_s: float = 20.0,
+) -> Dict[str, Any]:
+    """Poll Okilum's native diagnostic log and window server until launch settles."""
+    deadline = t0 + timeout_s
+    wall_window_ms: Optional[float] = None
+    wall_first_frame_ms: Optional[float] = None
+    wall_note_visible_ms: Optional[float] = None
+    trace: Dict[str, Any] = {}
+
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        if wall_window_ms is None:
+            win = helper.find_window("Okilum")
+            if win.get("found"):
+                wall_window_ms = round((now - t0) * 1000.0, 1)
+
+        lines = read_lines_from_offset(diag_log, offset)
+        if lines:
+            trace = lib.parse_diagnostic_tail(lines)
+            if wall_first_frame_ms is None and trace.get("first_frame_ms") is not None:
+                wall_first_frame_ms = round((now - t0) * 1000.0, 1)
+            if wall_note_visible_ms is None and trace.get("note_visible_ms") is not None:
+                wall_note_visible_ms = round((now - t0) * 1000.0, 1)
+            if (
+                wall_window_ms is not None
+                and trace.get("first_frame_ms") is not None
+                and trace.get("note_visible_ms") is not None
+            ):
+                break
+        time.sleep(0.15)
+
+    return {
+        "wall_window_ms": wall_window_ms,
+        "wall_first_frame_ms": wall_first_frame_ms,
+        "wall_note_visible_ms": wall_note_visible_ms,
+        "first_frame_ms": trace.get("first_frame_ms"),
+        "reader_first_paint_ms": trace.get("reader_first_paint_ms"),
+        "document_first_paint_ms": trace.get("document_first_paint_ms"),
+        "inventory_first_paint_ms": trace.get("inventory_first_paint_ms"),
+        "note_visible_ms": trace.get("note_visible_ms"),
+        "launch_id": trace.get("launch_id"),
+        "phases": trace.get("phases") or {},
+    }
+
+
+def ocr_text_joined(lines: List[Dict[str, Any]]) -> str:
+    return "\n".join(str(item.get("text") or "") for item in lines)
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Daily macOS smoke test of the installed Okilum app.")
+    ap.add_argument("--app", help="Path to Okilum.app (default: auto-detect)")
+    ap.add_argument("--vault", required=True, help="Path to the target vault directory")
+    ap.add_argument("--note", required=True, help="Vault-relative note path to open and verify")
+    ap.add_argument("--note-marker", help="Text expected in OCR when --note is visible")
+    ap.add_argument("--search-query", help="Search query for Quick Switcher (default: stem of --note)")
+    ap.add_argument("--search-marker", help="Expected text in Quick Switcher OCR (default: --search-query)")
+    ap.add_argument("--output-dir", required=True, help="Directory for screenshots and result.json")
+    ap.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="Okilum application support directory")
+    ap.add_argument("--min-idle-s", type=float, default=0.0, help="Refuse to run GUI steps if HID idle < N s")
+    ap.add_argument("--max-first-frame-ms", type=float, default=None, help="Optional cold-start first-frame gate in ms")
+    ap.add_argument("--max-note-visible-ms", type=float, default=None, help="Optional cold-start note-visible gate in ms")
+    ap.add_argument("--dry-run", action="store_true", help="Preflight only (build-info, permissions, idle); no GUI")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    if sys.platform != "darwin":
+        print("macos_smoke.py must run on macOS (darwin).", file=sys.stderr)
+        return 2
+
+    args = parse_args(argv)
+    out_dir = Path(args.output_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vault_path = Path(args.vault).expanduser().resolve()
+    state_dir = Path(args.state_dir).expanduser()
+    diag_log = state_dir / "reader-diagnostic.log"
+    drafts_dir = state_dir / "editor-drafts"
+
+    note_rel = args.note.lstrip("/")
+    note_marker = args.note_marker or Path(note_rel).stem
+    search_query = args.search_query or Path(note_rel).stem
+    search_marker = args.search_marker or search_query
+
+    started_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+    result: Dict[str, Any] = {
+        "schema": 1,
+        "started_utc": started_utc,
+        "finished_utc": None,
+        "status": "BLOCKED",
+        "blocked_reason": None,
+        "app_path": None,
+        "build_info": {},
+        "permissions": {},
+        "hid_idle_s": hid_idle_seconds(),
+        "vault": str(vault_path),
+        "note": note_rel,
+        "output_dir": str(out_dir),
+        "steps": [],
+        "baseline": {},
+    }
+
+    def save_result() -> None:
+        result["finished_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        result["status"] = lib.overall_status(result)
+        result["summary_line"] = lib.summarize_result(result)
+        (out_dir / "result.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    app_path = detect_installed_app(args.app)
+    if not app_path:
+        result["blocked_reason"] = "Installed Okilum.app not found in ~/Applications or /Applications"
+        save_result()
+        print(result["summary_line"])
+        return 2
+
+    exe_path = find_app_executable(app_path)
+    result["app_path"] = str(app_path)
+
+    bi_proc = run_cmd([str(exe_path), "--build-info"], timeout=15)
+    result["build_info"] = lib.parse_build_info(bi_proc.stdout)
+
+    if not vault_path.is_dir():
+        result["blocked_reason"] = f"Target vault directory not found: {vault_path}"
+        save_result()
+        print(result["summary_line"])
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="okilum-m4-smoke-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        helper_bin = compile_swift_helper(tmp_dir)
+        helper = MacHelper(helper_bin)
+        perms = helper.check_permissions()
+        result["permissions"] = perms
+
+        was_running = bool(okilum_pids())
+        prev_frontmost = frontmost_app_name()
+        draft_files_count = (
+            sum(1 for p in drafts_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+            if drafts_dir.is_dir()
+            else 0
+        )
+        result["baseline"] = {
+            "was_running": was_running,
+            "prev_frontmost": prev_frontmost,
+            "draft_files_count": draft_files_count,
+            "open_windows_before": read_json_file(state_dir / "open-windows.json"),
+        }
+
+        if args.dry_run:
+            result["status"] = "GREEN" if perms.get("accessibility") else "BLOCKED"
+            if not perms.get("accessibility"):
+                result["blocked_reason"] = perms.get("remediation")
+            save_result()
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0 if result["status"] == "GREEN" else 2
+
+        if args.min_idle_s > 0:
+            idle_now = result["hid_idle_s"]
+            if idle_now is None or idle_now < args.min_idle_s:
+                result["blocked_reason"] = (
+                    f"user_active (HID idle {idle_now}s < min {args.min_idle_s}s)"
+                )
+                save_result()
+                print(result["summary_line"])
+                return 2
+
+        if perms.get("screen_recording") is False:
+            result["blocked_reason"] = (
+                "Screen Recording permission denied: " + str(perms.get("remediation") or "")
+            )
+            save_result()
+            print(result["summary_line"])
+            return 2
+
+        # Backup user state JSON files (never touch editor-drafts/).
+        backup_dir = tmp_dir / "state-backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backed_up: List[str] = []
+        for fname in STATE_BACKUP_FILES:
+            src = state_dir / fname
+            if src.is_file():
+                shutil.copy2(src, backup_dir / fname)
+                backed_up.append(fname)
+
+        ax_ok = bool(perms.get("accessibility"))
+
+        def add_step(
+            step_id: str,
+            status: str,
+            summary: str,
+            *,
+            screenshot: Optional[Path] = None,
+            extra_screenshots: Optional[List[Path]] = None,
+            timings_ms: Optional[Dict[str, Any]] = None,
+            details: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            entry: Dict[str, Any] = {
+                "id": step_id,
+                "status": status,
+                "summary": summary,
+            }
+            if screenshot and screenshot.is_file():
+                entry["screenshot"] = screenshot.name
+            if extra_screenshots:
+                entry["extra_screenshots"] = [p.name for p in extra_screenshots if p.is_file()]
+            if timings_ms:
+                entry["timings_ms"] = timings_ms
+            if details:
+                entry["details"] = details
+            result["steps"].append(entry)
+
+        try:
+            # ------------------------------------------------------------------
+            # Step 1: Cold start with timing
+            # ------------------------------------------------------------------
+            quit_ok = quit_okilum(timeout=15.0)
+            time.sleep(2.0)
+            diag_offset = file_size(diag_log)
+            t0 = time.monotonic()
+            launch_proc = run_cmd(["open", "-a", str(app_path)], timeout=15)
+            metrics = wait_for_launch_metrics(diag_log, diag_offset, helper, t0, timeout_s=20.0)
+            time.sleep(1.0)
+            png1 = out_dir / "01-cold-start.png"
+            cap1_ok, win1, cap1_err = capture_okilum_window(helper, png1)
+            ocr1 = helper.ocr(png1) if cap1_ok else []
+
+            ff = metrics.get("first_frame_ms") or metrics.get("wall_first_frame_ms")
+            nv = metrics.get("note_visible_ms") or metrics.get("wall_note_visible_ms")
+            step1_fail: List[str] = []
+            if not quit_ok:
+                step1_fail.append("previous instance did not quit cleanly")
+            if launch_proc.returncode != 0:
+                step1_fail.append(f"launch rc={launch_proc.returncode}")
+            if not win1.get("found"):
+                step1_fail.append("window not visible after cold start")
+            if not cap1_ok:
+                step1_fail.append(f"screenshot failed: {cap1_err}")
+            if ff is None:
+                step1_fail.append("first_frame trace not observed")
+            if args.max_first_frame_ms is not None and ff is not None and float(ff) > args.max_first_frame_ms:
+                step1_fail.append(f"first_frame {ff}ms > budget {args.max_first_frame_ms}ms")
+            if args.max_note_visible_ms is not None and nv is not None and float(nv) > args.max_note_visible_ms:
+                step1_fail.append(f"note_visible {nv}ms > budget {args.max_note_visible_ms}ms")
+
+            add_step(
+                "01-cold-start",
+                "PASS" if not step1_fail else "FAIL",
+                (
+                    f"first_frame={ff}ms, note_visible={nv}ms"
+                    if not step1_fail
+                    else "; ".join(step1_fail)
+                ),
+                screenshot=png1,
+                timings_ms={
+                    "first_frame_ms": metrics.get("first_frame_ms"),
+                    "reader_first_paint_ms": metrics.get("reader_first_paint_ms"),
+                    "document_first_paint_ms": metrics.get("document_first_paint_ms"),
+                    "inventory_first_paint_ms": metrics.get("inventory_first_paint_ms"),
+                    "note_visible_ms": metrics.get("note_visible_ms"),
+                    "wall_window_ms": metrics.get("wall_window_ms"),
+                    "wall_first_frame_ms": metrics.get("wall_first_frame_ms"),
+                    "wall_note_visible_ms": metrics.get("wall_note_visible_ms"),
+                },
+                details={
+                    "launch_id": metrics.get("launch_id"),
+                    "phases": metrics.get("phases"),
+                    "ocr_sample": [l.get("text") for l in ocr1[:12]],
+                },
+            )
+
+            # ------------------------------------------------------------------
+            # Step 2: Open Grove vault in Files mode
+            # ------------------------------------------------------------------
+            t2 = time.monotonic()
+            run_cmd([str(exe_path), str(vault_path)], timeout=15)
+            time.sleep(2.0)
+            activate_okilum()
+
+            # Check if currently showing Project/Dashboard; if so, switch to Files.
+            png2 = out_dir / "02-open-grove-files.png"
+            cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+            ocr2 = helper.ocr(png2) if cap2_ok else []
+            text2 = ocr_text_joined(ocr2)
+            if ax_ok and any(
+                m in text2.lower() for m in ("manager unavailable", "return to files", "control panel")
+            ):
+                # ToggleProject (Cmd+Option+P) leaves Project view to Files.
+                send_keystroke("p", ["command", "option"])
+                time.sleep(1.5)
+                cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                ocr2 = helper.ocr(png2) if cap2_ok else []
+                text2 = ocr_text_joined(ocr2)
+
+            # Ensure Tree/Notes sidebar is open (check left 25% has text; else Cmd+Shift+\)
+            left_lines2 = [l for l in ocr2 if float(l.get("x", 1.0)) < 0.25]
+            if ax_ok and len(left_lines2) < 2:
+                send_key_code(42, ["command", "shift"])  # Cmd+Shift+\ (ToggleNotes)
+                time.sleep(0.8)
+                cap2_ok, win2, cap2_err = capture_okilum_window(helper, png2)
+                ocr2 = helper.ocr(png2) if cap2_ok else []
+                text2 = ocr_text_joined(ocr2)
+
+            ow2 = read_json_file(state_dir / "open-windows.json") or {}
+            roots2 = [lib.normalize_path(str(r)) for r in (ow2.get("roots") or [])]
+            vault_open = lib.normalize_path(str(vault_path)) in roots2 or vault_path.name.lower() in text2.lower()
+            step2_ok = cap2_ok and vault_open
+            add_step(
+                "02-open-grove-files",
+                "PASS" if step2_ok else "FAIL",
+                f"vault={vault_path.name} open in Files" if step2_ok else f"vault not confirmed (cap={cap2_ok}, roots={roots2})",
+                screenshot=png2,
+                timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
+                details={"open_windows_roots": roots2, "ocr_lines": len(ocr2)},
+            )
+
+            # ------------------------------------------------------------------
+            # Step 3: Open a note in the vault
+            # ------------------------------------------------------------------
+            t3 = time.monotonic()
+            note_url = deep_link_for_note(vault_path, note_rel)
+            open_note_proc = run_cmd([str(exe_path), note_url], timeout=15)
+            time.sleep(2.0)
+            activate_okilum()
+            png3 = out_dir / "03-open-note.png"
+            cap3_ok, _win3, cap3_err = capture_okilum_window(helper, png3)
+            ocr3 = helper.ocr(png3) if cap3_ok else []
+            text3 = ocr_text_joined(ocr3)
+            ow3 = read_json_file(state_dir / "open-windows.json") or {}
+            notes3 = [str(n).lstrip("/") for n in (ow3.get("notes") or [])]
+            note_visible = (
+                note_rel in notes3
+                or note_marker.lower() in text3.lower()
+                or Path(note_rel).name.lower() in text3.lower()
+            )
+            step3_ok = cap3_ok and open_note_proc.returncode == 0 and note_visible
+            add_step(
+                "03-open-note",
+                "PASS" if step3_ok else "FAIL",
+                f"opened {note_rel}" if step3_ok else f"note {note_rel} not confirmed (rc={open_note_proc.returncode}, notes={notes3})",
+                screenshot=png3,
+                timings_ms={"step_ms": round((time.monotonic() - t3) * 1000.0, 1)},
+                details={"url": note_url, "open_windows_notes": notes3, "marker": note_marker},
+            )
+
+            # ------------------------------------------------------------------
+            # Step 4: Tree view — check Open / Drafts titles by OCR
+            # ------------------------------------------------------------------
+            t4 = time.monotonic()
+            png4 = out_dir / "04-drafts-titles.png"
+            png4_crop = out_dir / "04-drafts-section.png"
+            sidebar_crop = (0.0, 0.04, 0.30, 0.85)
+            vault_top_names = sorted(
+                p.name for p in vault_path.iterdir() if not p.name.startswith(".")
+            )
+            cap4_ok, _win4, cap4_err = capture_okilum_window(helper, png4)
+            drafts_ocr_lines: List[Dict[str, Any]] = []
+            if cap4_ok:
+                helper.crop_save(png4, png4_crop, sidebar_crop)
+                drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
+                # If sidebar appears to be in Now mode (no Open / Drafts heading when drafts exist),
+                # toggle Now / Tree via View menu if Accessibility is granted.
+                check4 = lib.validate_drafts_ocr(
+                    drafts_ocr_lines,
+                    expected_drafts_min=1 if draft_files_count > 0 else 0,
+                    stop_labels=vault_top_names,
+                )
+                if not check4["heading_found"] and draft_files_count > 0 and ax_ok:
+                    click_menu_item("View", "Now / Tree")
+                    time.sleep(0.9)
+                    cap4_ok, _win4, cap4_err = capture_okilum_window(helper, png4)
+                    if cap4_ok:
+                        helper.crop_save(png4, png4_crop, sidebar_crop)
+                        drafts_ocr_lines = helper.ocr(png4, crop=sidebar_crop)
+                        check4 = lib.validate_drafts_ocr(
+                            drafts_ocr_lines,
+                            expected_drafts_min=1 if draft_files_count > 0 else 0,
+                            stop_labels=vault_top_names,
+                        )
+            else:
+                check4 = {
+                    "ok": False,
+                    "heading_found": False,
+                    "entries": [],
+                    "bad_entries": [],
+                    "reason": f"screenshot failed: {cap4_err}",
+                }
+
+            add_step(
+                "04-drafts-titles",
+                "PASS" if (cap4_ok and check4["ok"]) else "FAIL",
+                check4["reason"],
+                screenshot=png4,
+                extra_screenshots=[png4_crop],
+                timings_ms={"step_ms": round((time.monotonic() - t4) * 1000.0, 1)},
+                details={
+                    "draft_files_on_disk": draft_files_count,
+                    "heading_found": check4["heading_found"],
+                    "entries": check4["entries"],
+                    "bad_entries": check4["bad_entries"],
+                    "sidebar_ocr_raw": [l.get("text") for l in drafts_ocr_lines],
+                },
+            )
+
+            # ------------------------------------------------------------------
+            # Step 5: Find a note via Quick Switcher (Cmd+K) and via Tree
+            # ------------------------------------------------------------------
+            t5 = time.monotonic()
+            png5a = out_dir / "05a-quick-switcher.png"
+            png5b = out_dir / "05b-tree-navigation.png"
+            if not ax_ok:
+                add_step(
+                    "05-find-note-search-and-tree",
+                    "BLOCKED",
+                    f"Accessibility permission required for Quick Switcher / Tree keystrokes ({perms.get('accessibility_error') or 'AXIsProcessTrusted=false'})",
+                    timings_ms={"step_ms": round((time.monotonic() - t5) * 1000.0, 1)},
+                    details={"remediation": perms.get("remediation")},
+                )
+            else:
+                # 5a: Quick Switcher (Cmd+K)
+                ok_k, err_k = send_keystroke("k", ["command"])
+                time.sleep(0.7)
+                ok_type, err_type = send_keystroke(search_query)
+                time.sleep(0.9)
+                cap5a_ok, _, cap5a_err = capture_okilum_window(helper, png5a)
+                ocr5a = helper.ocr(png5a) if cap5a_ok else []
+                text5a = ocr_text_joined(ocr5a)
+                search_found = search_marker.lower() in text5a.lower()
+                # Confirm selection with Return
+                send_key_code(36)  # Return
+                time.sleep(1.0)
+
+                # 5b: Reveal in Tree (Cmd+Shift+L) and navigate tree
+                ok_tree, err_tree = send_keystroke("l", ["command", "shift"])
+                time.sleep(0.9)
+                cap5b_ok, _, cap5b_err = capture_okilum_window(helper, png5b)
+                ocr5b = helper.ocr(png5b, crop=sidebar_crop) if cap5b_ok else []
+                tree_lines = [str(l.get("text") or "") for l in ocr5b if str(l.get("text") or "").strip()]
+                # Move down once in tree and open with Return
+                send_key_code(125)  # Down arrow
+                time.sleep(0.3)
+                send_key_code(36)   # Return
+                time.sleep(0.8)
+
+                step5_fails: List[str] = []
+                if not ok_k:
+                    step5_fails.append(f"Cmd+K failed: {err_k}")
+                if not ok_type:
+                    step5_fails.append(f"typing search query failed: {err_type}")
+                if not cap5a_ok:
+                    step5_fails.append(f"quick-switcher screenshot failed: {cap5a_err}")
+                elif not search_found:
+                    step5_fails.append(f"search marker {search_marker!r} not visible in Quick Switcher OCR")
+                if not ok_tree:
+                    step5_fails.append(f"Reveal in Tree failed: {err_tree}")
+                if not cap5b_ok:
+                    step5_fails.append(f"tree screenshot failed: {cap5b_err}")
+                elif len(tree_lines) < 2:
+                    step5_fails.append("Tree sidebar OCR showed fewer than 2 items")
+
+                add_step(
+                    "05-find-note-search-and-tree",
+                    "PASS" if not step5_fails else "FAIL",
+                    (
+                        f"Quick Switcher matched {search_marker!r}; Tree showed {len(tree_lines)} items"
+                        if not step5_fails
+                        else "; ".join(step5_fails)
+                    ),
+                    screenshot=png5a,
+                    extra_screenshots=[png5b],
+                    timings_ms={"step_ms": round((time.monotonic() - t5) * 1000.0, 1)},
+                    details={
+                        "search_query": search_query,
+                        "search_found": search_found,
+                        "tree_items_count": len(tree_lines),
+                        "tree_items_sample": tree_lines[:12],
+                    },
+                )
+
+            # ------------------------------------------------------------------
+            # Step 6: Switch Project <-> Files and settle on target note
+            # ------------------------------------------------------------------
+            t6 = time.monotonic()
+            png6a = out_dir / "06a-project-view.png"
+            png6b = out_dir / "06b-back-to-files.png"
+            if not ax_ok:
+                # Still re-open target note via URL so Step 7/8 can test restart restore!
+                run_cmd([str(exe_path), note_url], timeout=15)
+                time.sleep(1.5)
+                add_step(
+                    "06-switch-project-files",
+                    "BLOCKED",
+                    "Accessibility permission required for Project <-> Files toggle (Cmd+Option+P)",
+                    timings_ms={"step_ms": round((time.monotonic() - t6) * 1000.0, 1)},
+                    details={"remediation": perms.get("remediation")},
+                )
+            else:
+                ok_proj, err_proj = send_keystroke("p", ["command", "option"])
+                time.sleep(1.5)
+                # Enter the highlighted project in the Projects picker if picker is open
+                send_key_code(36)  # Return
+                time.sleep(2.0)
+                cap6a_ok, _, cap6a_err = capture_okilum_window(helper, png6a)
+                ocr6a = helper.ocr(png6a) if cap6a_ok else []
+                text6a = ocr_text_joined(ocr6a)
+                manager_unavailable = "manager unavailable" in text6a.lower()
+                project_view_seen = any(
+                    k in text6a.lower()
+                    for k in ("projects", "files", "manager", "control panel", "t3")
+                )
+
+                # Switch back to Files mode + Grove + target note
+                send_keystroke("p", ["command", "option"])
+                time.sleep(1.0)
+                run_cmd([str(exe_path), note_url], timeout=15)
+                time.sleep(2.0)
+                activate_okilum()
+                cap6b_ok, _, cap6b_err = capture_okilum_window(helper, png6b)
+                ocr6b = helper.ocr(png6b) if cap6b_ok else []
+                text6b = ocr_text_joined(ocr6b)
+                back_in_files = (
+                    "manager unavailable" not in text6b.lower()
+                    and (
+                        note_marker.lower() in text6b.lower()
+                        or Path(note_rel).name.lower() in text6b.lower()
+                    )
+                )
+
+                step6_fails: List[str] = []
+                if not ok_proj:
+                    step6_fails.append(f"Cmd+Option+P failed: {err_proj}")
+                if not cap6a_ok:
+                    step6_fails.append(f"project screenshot failed: {cap6a_err}")
+                elif not project_view_seen:
+                    step6_fails.append("Project view not detected in OCR")
+                if not cap6b_ok:
+                    step6_fails.append(f"back-to-files screenshot failed: {cap6b_err}")
+                elif not back_in_files:
+                    step6_fails.append("Return to Files + target note not confirmed in OCR")
+
+                summary6 = (
+                    "Project <-> Files round-trip OK"
+                    + (" (note: #3646 'Manager unavailable' observed in Project view)" if manager_unavailable else "")
+                    if not step6_fails
+                    else "; ".join(step6_fails)
+                )
+                add_step(
+                    "06-switch-project-files",
+                    "PASS" if not step6_fails else "FAIL",
+                    summary6,
+                    screenshot=png6a,
+                    extra_screenshots=[png6b],
+                    timings_ms={"step_ms": round((time.monotonic() - t6) * 1000.0, 1)},
+                    details={
+                        "project_view_seen": project_view_seen,
+                        "manager_unavailable_3646": manager_unavailable,
+                        "back_in_files": back_in_files,
+                    },
+                )
+
+            # Give Okilum a brief beat to flush open-windows.json / reader-ui.json before restart.
+            time.sleep(1.0)
+            pre_restart_open_windows = read_json_file(state_dir / "open-windows.json")
+            pre_restart_reader_ui = read_json_file(state_dir / "reader-ui.json")
+
+            # ------------------------------------------------------------------
+            # Step 7: Restart Okilum (clean quit + no-arg relaunch)
+            # ------------------------------------------------------------------
+            t7 = time.monotonic()
+            quit7_ok = quit_okilum(timeout=15.0)
+            time.sleep(1.5)
+            diag_offset7 = file_size(diag_log)
+            t7_launch = time.monotonic()
+            relaunch_proc = run_cmd(["open", "-a", str(app_path)], timeout=15)
+            metrics7 = wait_for_launch_metrics(diag_log, diag_offset7, helper, t7_launch, timeout_s=20.0)
+            # Wait extra 2.5s so any async dashboard restore finishes before checking.
+            time.sleep(2.5)
+            png7 = out_dir / "07-restart.png"
+            cap7_ok, win7, cap7_err = capture_okilum_window(helper, png7)
+
+            step7_fails: List[str] = []
+            if not quit7_ok:
+                step7_fails.append("app did not quit cleanly before restart")
+            if relaunch_proc.returncode != 0:
+                step7_fails.append(f"relaunch rc={relaunch_proc.returncode}")
+            if not win7.get("found"):
+                step7_fails.append("window not visible after restart")
+            if not cap7_ok:
+                step7_fails.append(f"restart screenshot failed: {cap7_err}")
+
+            add_step(
+                "07-restart",
+                "PASS" if not step7_fails else "FAIL",
+                (
+                    f"restarted cleanly (first_frame={metrics7.get('first_frame_ms') or metrics7.get('wall_first_frame_ms')}ms)"
+                    if not step7_fails
+                    else "; ".join(step7_fails)
+                ),
+                screenshot=png7,
+                timings_ms={
+                    "step_ms": round((time.monotonic() - t7) * 1000.0, 1),
+                    "first_frame_ms": metrics7.get("first_frame_ms"),
+                    "note_visible_ms": metrics7.get("note_visible_ms"),
+                    "wall_window_ms": metrics7.get("wall_window_ms"),
+                },
+                details={"launch_id": metrics7.get("launch_id")},
+            )
+
+            # ------------------------------------------------------------------
+            # Step 8: Check the view is restored (mode, vault, note)
+            # ------------------------------------------------------------------
+            t8 = time.monotonic()
+            png8 = out_dir / "08-view-restored.png"
+            cap8_ok, win8, cap8_err = capture_okilum_window(helper, png8)
+            ocr8 = helper.ocr(png8) if cap8_ok else []
+            text8 = ocr_text_joined(ocr8)
+            post_open_windows = read_json_file(state_dir / "open-windows.json")
+            post_reader_ui = read_json_file(state_dir / "reader-ui.json")
+
+            verdict8 = lib.evaluate_restore_state(
+                expected_vault=str(vault_path),
+                expected_note=note_rel,
+                open_windows=post_open_windows,
+                reader_ui=post_reader_ui,
+                ocr_text=text8,
+                note_marker=note_marker,
+            )
+            add_step(
+                "08-check-view-restored",
+                "PASS" if (cap8_ok and verdict8["ok"]) else "FAIL",
+                (
+                    f"restored Files + {vault_path.name} + {note_rel}"
+                    if (cap8_ok and verdict8["ok"])
+                    else ("; ".join(verdict8["failures"]) or cap8_err or "restore check failed")
+                ),
+                screenshot=png8,
+                timings_ms={"step_ms": round((time.monotonic() - t8) * 1000.0, 1)},
+                details={
+                    **verdict8,
+                    "window_title": win8.get("title"),
+                    "pre_restart_open_windows": pre_restart_open_windows,
+                    "pre_restart_layout_project": (
+                        lib.find_vault_layout(pre_restart_reader_ui or {}, str(vault_path)) or {}
+                    ).get("project"),
+                    "ocr_sample": [l.get("text") for l in ocr8[:25]],
+                },
+            )
+
+        except Exception as exc:
+            result["blocked_reason"] = f"Unhandled smoke error: {type(exc).__name__}: {exc}"
+        finally:
+            # Always restore the user's baseline Okilum state and never leave windows in front.
+            try:
+                quit_okilum(timeout=10.0)
+                time.sleep(0.5)
+                for fname in backed_up:
+                    shutil.copy2(backup_dir / fname, state_dir / fname)
+                if was_running:
+                    run_cmd(["open", "-g", "-j", "-a", str(app_path)], timeout=10)
+                    time.sleep(1.0)
+                    osascript(
+                        'tell application "System Events" to set visible of process "Okilum" to false',
+                        timeout=10,
+                    )
+                if prev_frontmost and prev_frontmost.lower() != "okilum":
+                    escaped_app = prev_frontmost.replace('"', '\\"')
+                    osascript(f'tell application "{escaped_app}" to activate', timeout=10)
+            except Exception as restore_err:
+                result["baseline"]["restore_error"] = str(restore_err)
+            save_result()
+
+        print(result["summary_line"])
+        st = result["status"]
+        return 0 if st == "GREEN" else (2 if st == "BLOCKED" else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
