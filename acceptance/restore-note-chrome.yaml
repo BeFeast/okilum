@@ -1,0 +1,41 @@
+# #3655, #3656: open the note from the tree, then quit and relaunch the app.
+# The note header retains its H1 and the tree retains the focused row.
+note: '# Workspace entry'
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [280, 98, 800, 600]
+ready_text: Workspace entry
+wait_for_vault: 20
+rig:
+  persistent_pointer: true
+generate:
+  - path: Hummingbird.md
+    kind: text
+    text: |
+      # Hummingbird fixture body
+
+      Workspace restoration check.
+steps:
+  - id: open-from-tree
+    click: [100, 137]
+    wait: 1
+    text: Workspace restoration check
+  - id: header-before-quit
+    region: &header [280, 39, 660, 56]
+    text: Hummingbird fixture body
+    pixels: &tree_focus_frame
+      region: [5, 121, 269, 32]
+      expression: 'r<0.35 && g<0.65 && b>0.75 ? 1 : 0'
+      min: 150
+      max: 900
+  - id: restore-note
+    restart: session
+    text: Workspace restoration check
+  - id: header-after-restart
+    region: *header
+    text: Hummingbird fixture body
+    pixels: *tree_focus_frame

@@ -1160,10 +1160,21 @@ impl Render for Reader {
         self.ensure_now_feed(cx);
         self.ensure_now_waiting(window, cx);
         self.sync_agent_document(cx);
-        self.restore_ui_tree();
+        let restore_tree_focus = self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
         self.restore_ui_split(window, cx);
+        if restore_tree_focus
+            && self.project_navigation.active.is_none()
+            && self.left_sidebar_mode() == reader_sidebar::LeftMode::Tree
+            && self.panels.visible(
+                reader_layout::Panel::Notes,
+                window.viewport_size().width.into(),
+            )
+        {
+            self.tree_focus.focus(window, cx);
+        }
+        self.ui_state.tree_focused = self.tree_focus.is_focused(window);
         self.record_ui_state(window.is_window_active(), cx);
         {
             let _timing =

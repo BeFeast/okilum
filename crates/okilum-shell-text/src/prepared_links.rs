@@ -201,6 +201,8 @@ pub fn presentation(
 }
 
 pub struct PreparedDocument {
+    /// Display title derived from the same source as the note body.
+    pub title: Option<String>,
     pub canonical_source: Option<Arc<str>>,
     pub encoding_damaged: bool,
     /// Shipped content with no on-disk note, even when a view path is assigned.
@@ -218,6 +220,7 @@ pub struct PreparedDocument {
 impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
     fn from(document: okilum_core::render::ReaderDocument) -> Self {
         Self {
+            title: okilum_core::note_title::from_bytes(document.canonical_source.as_bytes()),
             canonical_source: (!document.encoding_damaged).then_some(document.canonical_source),
             encoding_damaged: document.encoding_damaged,
             built_in: false,
@@ -231,6 +234,20 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
 }
 
 impl PreparedDocument {
+    pub fn empty() -> Self {
+        Self {
+            title: None,
+            canonical_source: None,
+            encoding_damaged: false,
+            built_in: false,
+            source: String::new(),
+            original: Some(String::new()),
+            identities: Vec::new(),
+            frontmatter: None,
+            outline: None,
+        }
+    }
+
     pub fn html(vault: &Vault, rel: &str, source: Option<String>) -> anyhow::Result<Self> {
         let source = match source {
             Some(text) => okilum_core::vault::DisplayNote {
@@ -240,6 +257,7 @@ impl PreparedDocument {
             None => vault.read_note_display(rel)?,
         };
         Ok(Self {
+            title: okilum_core::note_title::from_bytes(source.text.as_bytes()),
             encoding_damaged: source.encoding_damaged,
             built_in: false,
             source: okilum_core::render::render_html_from_source(

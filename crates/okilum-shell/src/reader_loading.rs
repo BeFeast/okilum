@@ -240,19 +240,7 @@ fn prepare_log(path: &Path, root: Option<&Path>, cancel: &Cancellation) -> Resul
         cache_lease: None,
         searcher: None,
         snapshot: None,
-        document: Some((
-            String::new(),
-            prepared_links::PreparedDocument {
-                encoding_damaged: false,
-                built_in: false,
-                canonical_source: None,
-                source: String::new(),
-                original: Some(String::new()),
-                identities: Vec::new(),
-                frontmatter: None,
-                outline: None,
-            },
-        )),
+        document: Some((String::new(), prepared_links::PreparedDocument::empty())),
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
@@ -286,19 +274,7 @@ fn prepare_folder_view(root: &Path, cancel: &Cancellation) -> Result<Event> {
         cache_lease: None,
         searcher: None,
         snapshot: None,
-        document: Some((
-            String::new(),
-            prepared_links::PreparedDocument {
-                encoding_damaged: false,
-                built_in: false,
-                canonical_source: None,
-                source: String::new(),
-                original: Some(String::new()),
-                identities: Vec::new(),
-                frontmatter: None,
-                outline: None,
-            },
-        )),
+        document: Some((String::new(), prepared_links::PreparedDocument::empty())),
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
@@ -326,19 +302,7 @@ fn prepare_plain_file(path: &Path, root: Option<&Path>, cancel: &Cancellation) -
         cache_lease: None,
         searcher: None,
         snapshot: None,
-        document: Some((
-            String::new(),
-            prepared_links::PreparedDocument {
-                encoding_damaged: false,
-                built_in: false,
-                canonical_source: None,
-                source: String::new(),
-                original: Some(String::new()),
-                identities: Vec::new(),
-                frontmatter: None,
-                outline: None,
-            },
-        )),
+        document: Some((String::new(), prepared_links::PreparedDocument::empty())),
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
@@ -647,16 +611,7 @@ fn prepare_first_existing_document(
                 .is_some_and(|source| source.encoding_damaged);
             let saved = display.map(|source| source.text);
             let mut document = if rel.is_empty() {
-                prepared_links::PreparedDocument {
-                    encoding_damaged: false,
-                    built_in: false,
-                    source: String::new(),
-                    canonical_source: None,
-                    original: Some(String::new()),
-                    identities: Vec::new(),
-                    frontmatter: None,
-                    outline: None,
-                }
+                prepared_links::PreparedDocument::empty()
             } else if opts.use_html {
                 prepared_links::PreparedDocument::html(&vault, &rel, saved.clone())?
             } else {
