@@ -734,7 +734,10 @@ impl Reader {
     #[inline(never)]
     fn render_note_column(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
-        let mut style = reader_text_zoom::document_style(cx);
+        let mut style = okilum_shell_text::markdown_style::with_reading_density(
+            reader_text_zoom::document_style(cx),
+            cx,
+        );
         style.heading_base_font_size = px(reader_ui_state::font_size(cx));
         style.top_padding = px(44.);
         style.bottom_padding = reader_toast::bottom_space(window, cx);

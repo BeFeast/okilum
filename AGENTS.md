@@ -171,7 +171,9 @@ Word geometry:
   `top(b) - top(a)` on `axis: y` (default) or `left(b) - right(a)` on `axis: x`, in
   screenshot pixels. `more_than`/`less_than: {a, b, axis, by}` compare it with another
   pair's gap, so a rule like "one empty line more than a paragraph break" does not hard-code
-  font metrics. `result.json` records every gap (`acceptance/markdown-breaks.yaml`).
+  font metrics. Add `ratio` to multiply the control gap before adding `by`, and `step` to use
+  the control from an earlier layout frame. `result.json` records every gap
+  (`acceptance/markdown-breaks.yaml`, `acceptance/reading-density.yaml`).
 
 10. Run affected scenarios before pushing; during the direct-session experiment this own smoke replaces the daytime PR/CI gate.
 

@@ -1,0 +1,101 @@
+# A profile with no saved density opens in Spacious. Settings → Reader
+# switches the open note between the three modes. Spacious survives restart.
+note: |
+  # Field notebook
+
+  Morning light crossed the harbor.\
+  Mooring lamps marked the narrow channel.
+
+  Vessels followed the river inland.
+
+  ## Heading for the eastern shore
+
+  Travelers watched the tide from the bridge.
+
+  - One route follows the river upstream and crosses the village near the old
+    orchard before returning by the path along the eastern shore.
+  - Another route visits the harbor.
+
+  The [weather report](https://example.com) arrives in the afternoon.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: appearance
+  font_size: 15.5
+  reading_width: 740
+region: [300, 95, 770, 660]
+ready_text: Field notebook
+snapshot_vault_files: [scenario.md]
+steps:
+  - id: spacious-default
+    text: eastern shore
+    layout:
+      - {a: Morning, b: Mooring}
+      - {a: Mooring, b: Vessels}
+      - {a: Vessels, b: Heading, more_than: {a: Mooring, b: Vessels, ratio: 1.25}}
+      - {a: Heading, b: Travelers, less_than: {a: Vessels, b: Heading}}
+  - id: appearance
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: [480, 174, 200, 43]
+    text: Appearance
+  - id: reader-settings
+    click: [350, 244]
+    region: &settings_row [480, 221, 310, 71]
+    text: Reading density
+  - id: choose-compact
+    click: [835, 251]
+  - id: compact
+    keys: [Escape]
+    text: eastern shore
+    layout:
+      - {a: Morning, b: Mooring, less_than: {step: spacious-default, a: Morning, b: Mooring, ratio: 0.94}}
+      - {a: Mooring, b: Vessels, less_than: {step: spacious-default, a: Mooring, b: Vessels, ratio: 0.90}}
+      - {a: Vessels, b: Heading, less_than: {a: Mooring, b: Vessels, ratio: 1.20}}
+      - {a: Heading, b: Travelers}
+  - id: settings-after-compact
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: *settings_row
+    text: Reading density
+  - id: choose-comfortable
+    click: [923, 251]
+  - id: comfortable
+    keys: [Escape]
+    text: eastern shore
+    layout:
+      - {a: Morning, b: Mooring, more_than: {step: compact, a: Morning, b: Mooring, ratio: 1.03}}
+      - {a: Mooring, b: Vessels, more_than: {step: compact, a: Mooring, b: Vessels, ratio: 1.05}}
+      - {a: Vessels, b: Heading, more_than: {step: compact, a: Vessels, b: Heading, ratio: 1.20}}
+      - {a: Heading, b: Travelers, more_than: {step: compact, a: Heading, b: Travelers, ratio: 1.05}}
+  - id: settings-after-comfortable
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: *settings_row
+    text: Reading density
+  - id: choose-spacious
+    click: [1013, 251]
+  - id: spacious
+    keys: [Escape]
+    text: eastern shore
+    layout:
+      - {a: Morning, b: Mooring, more_than: {step: comfortable, a: Morning, b: Mooring, ratio: 1.04}}
+      - {a: Mooring, b: Vessels, more_than: {step: comfortable, a: Mooring, b: Vessels, ratio: 1.05}}
+      - {a: Vessels, b: Heading, more_than: {step: comfortable, a: Vessels, b: Heading, ratio: 1.05}}
+      - {a: Heading, b: Travelers}
+      - {a: Morning, b: Mooring, more_than: {step: spacious-default, a: Morning, b: Mooring, by: 0}}
+      - {a: Mooring, b: Vessels, more_than: {step: spacious-default, a: Mooring, b: Vessels, by: 0}}
+  - id: spacious-after-restart
+    restart: true
+    wait: 1
+    text: eastern shore
+    layout:
+      - {a: Morning, b: Mooring, more_than: {step: spacious, a: Morning, b: Mooring, by: 0}}
+      - {a: Mooring, b: Vessels, more_than: {step: spacious, a: Mooring, b: Vessels, by: 0}}
+      - {a: Vessels, b: Heading, more_than: {step: spacious, a: Vessels, b: Heading, by: 0}}
+    vault_file_bytes: {scenario.md: scenario.md}

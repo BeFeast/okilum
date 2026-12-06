@@ -5,6 +5,9 @@
 # decode and &nbsp; does not collapse. The note is a quoted string so the
 # trailing spaces survive editors. Bravo -> Charlie is the plain paragraph gap.
 note: "Alpha trailing spaces  \nBravo after spaces\n\nCharlie backslash\\\nDelta after backslash\n\nEcho tag<br>Foxtrot after tag<br/>Golf after slash<br />Hotel after spaced slash\n\nPapa&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Quebec Romeo &amp; Sierra Tango\n\nJuliet before entity\n\n&nbsp;\n\nKilo after entity\n\nLima before tag\n\n<br>\n\nMike after tag\n\n<br />\n<br />\n<br />\n\nNovember after three tags\n"
+preferences:
+  # Keep all break forms in one frame at the default Spacious density.
+  text_zoom: 0.85
 region: [300, 60, 800, 700]
 ready_text: Alpha
 steps:

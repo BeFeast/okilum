@@ -1,18 +1,17 @@
 # Markdown reading density
 
-Proposal for approval. Add an app-wide **Reading density** row to **Settings →
-Appearance**, immediately after **Text size**. Use the existing single-selection
-button-group pattern. Offer **Compact / Comfortable / Spacious**
-(«Плотно / Удобно / Свободно»). Switch the open Reader in place and remember the
-selection across launches.
+The app-wide **Reading density** row is in **Settings → Reader**.
+Its single-selection button group offers **Compact / Comfortable /
+Spacious** («Плотно / Удобно / Свободно»). Open Reader windows reflow in place,
+and the selection persists across launches.
 
-## Proposed values
+## Preset values
 
 | Mode | Prose line-height | Paragraph gap | Extra space above H2–H6 | Space below H1–H6 |
 | --- | ---: | ---: | ---: | ---: |
 | Compact | 1.618034 | 0.75 rem | 0 rem | 0.30 rem |
-| Comfortable (default) | 1.65 | 0.90 rem | 0.65 rem | 0.50 rem |
-| Spacious | 1.80 | 1.10 rem | 0.90 rem | 0.65 rem |
+| Comfortable | 1.65 | 0.90 rem | 0.65 rem | 0.50 rem |
+| Spacious (default) | 1.80 | 1.10 rem | 0.90 rem | 0.65 rem |
 
 Line-height multiplies the rendered font size. The other values use the GPUI
 window rem so they follow UI zoom and match existing block spacing units. Add the
@@ -22,10 +21,9 @@ the line boxes. H1 keeps the existing zero top inset. Tight lists retain their
 existing item spacing rules and inherit the prose line-height for wrapped text.
 
 At the 15.5 px default body size, GPUI rounds the three line heights to 25,
-26, and 28 px. The new default improves section grouping primarily through
-vertical space around headings, with a smaller increase in leading and
-paragraph separation. Spacious makes those differences more apparent. Compact
-preserves the current typography.
+26, and 28 px. Spacious gives the greatest vertical separation to heading
+groups, paragraphs, and lines. Comfortable provides an intermediate setting.
+Compact preserves the current typography.
 
 The reader column continues to use **Normal note width** (740 px by default,
 560–1200 px in 10 px steps), the existing full-width toggle, and the existing
@@ -59,21 +57,17 @@ stack applied.
 Persist `reading_density` in
 [`reader_ui_state::Saved`](../crates/okilum-shell-kit/src/reader_ui_state.rs#L184)
 as `compact`, `comfortable` or `spacious`. Missing or unknown values resolve
-to `comfortable`. Add independent dirty-state tracking for merge-on-save so
+to `spacious`. Add independent dirty-state tracking for merge-on-save so
 an unrelated preference write from a sibling process preserves the selected
 density. Reuse scheduled save and window refresh from the reading controls.
 
-Resolve one set of metrics at the main Reader's
-[`document_style` call](../crates/okilum-shell/src/reader_window_view.rs#L737).
-Pass relative line-height to the main TextView and use its existing
-`paragraph_gap` style field. Expose heading padding as an opt-in TextViewStyle
-value through the existing GPUI-kit compatibility adapter and a small vendored
-diff. Keep the vendored defaults (0 top / 0.30 rem bottom) for other callers.
-Preserve heading size, weight and color, list indentation, and fenced-code
-typography. Include the metrics in the style equality and remeasurement path
-so already-measured blocks reflow when the choice changes. Reuse the current
-visible block as the scroll anchor so toggling does not send a reader to the
-top of a long note.
+The main Reader applies the preset to its document style.
+GPUI-kit receives the prose line-height and heading padding through its
+TextViewStyle compatibility adapter, alongside the existing paragraph gap.
+Prose leading applies to paragraphs, including wrapped list text. Headings keep
+their size, weight, and color, and fenced code retains its own text style.
+The style change remeasures blocks and uses visible text as a scroll anchor
+when the note is scrolled.
 
 ## Native acceptance sketch
 
@@ -84,7 +78,7 @@ top of a long note.
    740 px normal width, 15.5 px body size, 100% text and UI zoom and a
    1366 × 768 light-theme rig.
 2. Capture a fresh profile, then select Compact, Comfortable, and Spacious
-   through Settings → Appearance with the note open. Reuse the same region
+   through Settings → Reader with the note open. Reuse the same region
    and `layout:` word pairs. Measure the two lines of prose, the last line of
    one paragraph to the next paragraph, the last line before H2 to H2, and H2
    to its following paragraph. Use `more_than` for paragraph gap versus the
@@ -93,7 +87,7 @@ top of a long note.
 3. The rig compares `more_than` and `less_than` pairs inside one frame.
    Compare the across-mode gap values in `result.json` for the same pairs:
    Compact < Comfortable < Spacious. The fresh profile must match
-   Comfortable, and Compact must match the pre-change baseline within OCR
+   Spacious, and Compact must match the pre-change baseline within OCR
    rounding tolerance. Use identical line-start markers on each side of a
    horizontal gap assertion or assert a stable soft-wrap boundary across
    modes. Add a 24 px body-size check if the default size's one-pixel

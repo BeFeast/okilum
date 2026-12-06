@@ -3,6 +3,21 @@
 //! (#3235, epic #3241).
 use crate::prelude::*;
 
+pub fn with_reading_density(mut style: TextViewStyle, cx: &App) -> TextViewStyle {
+    use okilum_shell_kit::reading_density::ReadingDensity::*;
+
+    let (line_height, paragraph_gap, above_heading, below_heading) =
+        match reader_ui_state::reading_density(cx) {
+            Compact => return style,
+            Comfortable => (1.65, 0.90, 0.65, 0.50),
+            Spacious => (1.80, 1.10, 0.90, 0.65),
+        };
+    style.prose_line_height = Some(line_height);
+    style.paragraph_gap = rems(paragraph_gap);
+    style.heading_spacing = (rems(above_heading), rems(below_heading));
+    style
+}
+
 /// Reader typography, derived from the live theme.
 ///
 /// Built on every `render_main` rather than cached: the theme flips between

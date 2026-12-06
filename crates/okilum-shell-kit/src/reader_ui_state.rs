@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::reading_density::ReadingDensity;
+
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -207,6 +209,7 @@ struct Saved {
     appearance: String,
     theme: String,
     font_size: f32,
+    reading_density: ReadingDensity,
     note_font: String,
     code_font: String,
     text_zoom: f32,
@@ -317,6 +320,7 @@ impl Default for Saved {
             appearance: "system".into(),
             theme: brand::ThemeId::default().key().into(),
             font_size: brand::READING_FONT_SIZE,
+            reading_density: ReadingDensity::default(),
             note_font: brand::SANS_FONT.into(),
             code_font: brand::MONO_FONT.into(),
             text_zoom: 1.,
@@ -375,6 +379,7 @@ struct Store {
     appearance_changed: bool,
     theme_changed: bool,
     font_changed: bool,
+    reading_density_changed: bool,
     font_families_changed: [bool; 2],
     zoom_changed: bool,
     ui_zoom_changed: bool,
@@ -524,6 +529,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         appearance_changed: migrated,
         theme_changed: migrated,
         font_changed: migrated,
+        reading_density_changed: false,
         font_families_changed: [false; 2],
         zoom_changed: migrated,
         ui_zoom_changed: migrated,
@@ -775,6 +781,7 @@ struct WriteJob {
     appearance_changed: bool,
     theme_changed: bool,
     font_changed: bool,
+    reading_density_changed: bool,
     font_families_changed: [bool; 2],
     zoom_changed: bool,
     ui_zoom_changed: bool,
@@ -866,6 +873,9 @@ impl WriteJob {
         }
         if self.font_changed {
             latest.font_size = self.saved.font_size;
+        }
+        if self.reading_density_changed {
+            latest.reading_density = self.saved.reading_density;
         }
         if self.font_families_changed[0] {
             latest.note_font = self.saved.note_font.clone();
@@ -1068,6 +1078,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.ui_zoom_step_changed
             && !state.zoom_changed
             && !state.font_changed
+            && !state.reading_density_changed
             && !state.font_families_changed.iter().any(|changed| *changed)
             && !state.width_changed
             && !state.find_changed
@@ -1115,6 +1126,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         appearance_changed: state.appearance_changed,
         theme_changed: state.theme_changed,
         font_changed: state.font_changed,
+        reading_density_changed: state.reading_density_changed,
         font_families_changed: state.font_families_changed,
         zoom_changed: state.zoom_changed,
         ui_zoom_changed: state.ui_zoom_changed,
@@ -2157,6 +2169,22 @@ pub fn set_full_note_width(value: bool, cx: &mut App) {
     schedule(cx);
     cx.refresh_windows();
 }
+pub fn reading_density(cx: &App) -> ReadingDensity {
+    cx.try_global::<Store>()
+        .map_or_else(ReadingDensity::default, |state| state.saved.reading_density)
+}
+
+pub fn set_reading_density(density: ReadingDensity, cx: &mut App) {
+    if !installed(cx) || reading_density(cx) == density {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.reading_density = density;
+    state.reading_density_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 pub fn set_reading_width(width: f32, cx: &mut App) {
     set_reading(base_font_size(cx), width, cx);
 }
@@ -2186,6 +2214,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.appearance_changed = false;
         state.theme_changed = false;
         state.font_changed = false;
+        state.reading_density_changed = false;
         state.font_families_changed = [false; 2];
         state.zoom_changed = false;
         state.ui_zoom_changed = false;
@@ -2443,6 +2472,49 @@ mod tests {
         let newer: Layout =
             serde_json::from_str(r#"{"note":"a.md","split":{"version":2,"note":"b.md"}}"#).unwrap();
         assert_eq!(newer.split.unwrap().version, 2);
+    }
+
+    #[gpui::test]
+    fn reading_density_persists_and_merges_independently(cx: &mut TestAppContext) {
+        use ReadingDensity::*;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            for input in [
+                r#"{"version":1}"#,
+                r#"{"version":1,"reading_density":"future","font_size":19}"#,
+            ] {
+                std::fs::write(&path, input).unwrap();
+                install(directory, cx);
+                assert_eq!(reading_density(cx), Spacious);
+            }
+            assert_eq!(base_font_size(cx), 19.);
+            for (density, key) in [
+                (Compact, "compact"),
+                (Comfortable, "comfortable"),
+                (Spacious, "spacious"),
+            ] {
+                set_reading_density(density, cx);
+                flush(cx);
+                let persisted: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(persisted["reading_density"], key);
+                install(directory, cx);
+                assert_eq!(reading_density(cx), density);
+            }
+
+            let mut sibling = read(&path).unwrap();
+            sibling.reading_density = Comfortable;
+            std::fs::write(&path, serde_json::to_vec(&sibling).unwrap()).unwrap();
+            set_reading_width(900., cx);
+            flush(cx);
+            let merged = read(&path).unwrap();
+            assert_eq!(merged.reading_density, Comfortable);
+            assert_eq!(merged.reading_width, 900.);
+            assert_eq!(merged.font_size, 19.);
+        });
     }
 
     #[gpui::test]
@@ -3302,6 +3374,7 @@ mod tests {
                 appearance_changed: false,
                 theme_changed: false,
                 font_changed: true,
+                reading_density_changed: false,
                 font_families_changed: [false; 2],
                 zoom_changed: false,
                 ui_zoom_changed: false,
