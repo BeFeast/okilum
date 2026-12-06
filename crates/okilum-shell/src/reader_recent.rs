@@ -1034,8 +1034,8 @@ impl Reader {
             self.source_text(cx)
                 .as_deref()
                 .or(self.pane.note_canonical_source.as_deref())
-                .and_then(reader_untitled::first_text_line)
-                .map_or_else(|| name.clone(), str::to_owned)
+                .and_then(reader_untitled::label)
+                .unwrap_or_else(|| name.clone())
         } else {
             self.note_label(path)
         };

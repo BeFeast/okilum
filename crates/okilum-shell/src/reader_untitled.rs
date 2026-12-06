@@ -422,32 +422,7 @@ fn fallback_label(folder: &Path, number: Option<u64>) -> String {
     }
 }
 
-/// The first non-empty line of a draft, without heading marks.
-pub(super) fn first_text_line(text: &str) -> Option<&str> {
-    text.lines()
-        .map(|line| line.trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())
-}
-
-pub(super) fn label(text: &str) -> Option<String> {
-    text.lines().find_map(|line| label_from_line(line.chars()))
-}
-
-pub(super) fn label_from_line(line: impl Iterator<Item = char>) -> Option<String> {
-    let mut characters = line
-        .skip_while(|&c| c == '#')
-        .skip_while(|c| c.is_whitespace());
-    let mut label: String = characters.by_ref().take(60).collect();
-    if label.is_empty() {
-        return None;
-    }
-    if characters.any(|c| !c.is_whitespace()) {
-        label.push('…');
-    } else {
-        label.truncate(label.trim_end().len());
-    }
-    Some(label)
-}
+pub(super) use okilum_shell_kit::draft_title::{label, label_from_line};
 
 /// A window can switch back to an empty draft as long as it still exists.
 pub(super) fn switchable(session: &Path, folder: &Path, cx: &App) -> bool {
