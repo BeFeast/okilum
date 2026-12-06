@@ -116,6 +116,7 @@ impl Reader {
             }
         }
         let prepared_links::PreparedDocument {
+            title,
             canonical_source,
             encoding_damaged,
             built_in,
@@ -338,8 +339,14 @@ impl Reader {
             .as_deref()
             .map(reader_untitled::default_label);
         self.pane.current_title = self.pane.draft_title.clone().unwrap_or_else(|| {
-            view.as_ref()
-                .map_or_else(|| self.note_label(rel), |view| view.label.clone())
+            view.as_ref().map_or_else(
+                || {
+                    quick_open::drawing_title(rel)
+                        .or(title)
+                        .unwrap_or_else(|| self.note_label(rel))
+                },
+                |view| view.label.clone(),
+            )
         });
         self.set_backlinks(self.vault.backlinks(rel), true);
         self.show_window_title(Some(self.pane.current_title.clone()), window, cx);

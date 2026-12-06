@@ -62,6 +62,7 @@ pub(crate) struct Session {
     last: Option<Layout>,
     active: bool,
     tree: Option<Layout>,
+    pub(super) tree_focused: bool,
     source: Option<[f32; 2]>,
     pub(super) live_preview: bool,
     /// This window keeps its chosen editing mode across Markdown file choices.
@@ -120,7 +121,7 @@ impl Reader {
         };
         let can_restore_workspace =
             !interacted && !self.single_file && self.pane.queued_open_note.is_none();
-        let Some((saved, known)) = layout(&self.vault_root, cx) else {
+        let Some((mut saved, known)) = layout(&self.vault_root, cx) else {
             if can_restore_workspace {
                 self.restore_configured_dashboard(cx);
             }
@@ -145,7 +146,6 @@ impl Reader {
         self.recent_expanded = saved.recent_expanded;
         self.pane.properties_open = saved.properties_open;
         self.pane.show_hidden_properties = saved.hidden_properties;
-        self.ui_state.tree = Some(saved.clone());
         self.ui_state.live_preview = saved.live_preview;
         if saved.source {
             self.ui_state.source_reader_position =
@@ -168,7 +168,10 @@ impl Reader {
             .loading
             .as_ref()
             .is_some_and(|load| load.opts.restore_workspace);
-        if can_restore_workspace && (!explicit || replay) {
+        let restore_workspace = can_restore_workspace && (!explicit || replay);
+        saved.tree_focused &= known && restore_workspace;
+        self.ui_state.tree = Some(saved.clone());
+        if restore_workspace {
             if known {
                 self.queue_workspace_restore(&saved, cx);
             } else {
@@ -348,13 +351,13 @@ impl Reader {
         }
     }
 
-    pub(crate) fn restore_ui_tree(&mut self) {
+    pub(crate) fn restore_ui_tree(&mut self) -> bool {
         // Keep expanded unknown folders until complete inventory is published.
         if !self.vault.inventory_scanned {
-            return;
+            return false;
         }
         let Some(saved) = self.ui_state.tree.take() else {
-            return;
+            return false;
         };
         self.tree.restore_expanded(saved.folders, saved.tree_cursor);
         self.tree_revealed = self.selected_file().to_owned();
@@ -369,6 +372,10 @@ impl Reader {
         // That request runs during layout and would overwrite this offset.
         scroll.deferred_scroll_to_item = None;
         scroll.base_handle.set_offset(point(px(0.), px(offset)));
+        saved.tree_focused
+            && !self.ui_state.interacted
+            && saved.note == self.selected_file()
+            && self.tree.cursor_index().is_some()
     }
 
     pub(crate) fn restore_ui_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -553,6 +560,7 @@ impl Reader {
             tree_cursor: pending
                 .and_then(|state| state.tree_cursor.clone())
                 .or_else(|| tree.cursor.clone()),
+            tree_focused: pending.map_or(self.ui_state.tree_focused, |state| state.tree_focused),
             tree_scroll: pending.map(|state| state.tree_scroll).unwrap_or_else(|| {
                 world.map_or_else(
                     || self.tree_scroll.0.borrow().base_handle.offset().y.into(),
