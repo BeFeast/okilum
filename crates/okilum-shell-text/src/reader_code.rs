@@ -193,12 +193,13 @@ fn draw_language_tooltip(
     let gap = window.rem_size() * 0.5 + px(4.);
     let above = trigger.top() - gap;
     let pane_top = window.content_mask().bounds.top().max(margin);
+    let above_anchor = (
+        Anchor::BottomRight,
+        point(trigger.right() + px(8.), above),
+        px(192.),
+    );
     let (anchor, position, max_width) = if above - height >= pane_top {
-        (
-            Anchor::BottomRight,
-            point(trigger.right() + px(8.), above),
-            px(192.),
-        )
+        above_anchor
     } else {
         // Below the controls, in the gutter to the right of the code. Its
         // edge is past gap_2, the xsmall Copy button, and the block's right inset.
@@ -218,6 +219,8 @@ fn draw_language_tooltip(
                 point(left, below),
                 (left - margin).min(px(192.)),
             )
+        } else if above - height >= margin {
+            above_anchor
         } else {
             return;
         }

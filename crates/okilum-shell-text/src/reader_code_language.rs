@@ -1,6 +1,7 @@
 //! Conservative display-only language inference, bounded and cached by CodeBlock.
 use gpui::SharedString;
 use gpui_base::text::{CodeBlock, CodeBlockLanguageFn};
+use gpui_component::highlighter::LanguageRegistry;
 use std::sync::{Arc, OnceLock};
 
 pub fn resolver() -> Arc<CodeBlockLanguageFn> {
@@ -11,7 +12,18 @@ pub fn resolver() -> Arc<CodeBlockLanguageFn> {
 
 fn language(block: &CodeBlock) -> Option<SharedString> {
     if let Some(explicit) = block.lang() {
-        return Some(normalize(&explicit).into());
+        let canonical = normalize(&explicit);
+        // Known grammars need their canonical key. Keep an unknown label as
+        // authored so the Reader can show it verbatim in the language card.
+        if canonical != explicit.as_ref()
+            && okilum_core::code_language::fence_display(&canonical)
+                .1
+                .is_none()
+            && LanguageRegistry::singleton().language(&canonical).is_none()
+        {
+            return Some(explicit);
+        }
+        return Some(canonical.into());
     }
     if !block.is_fenced() {
         return None;
@@ -165,6 +177,8 @@ mod tests {
         ] {
             assert_eq!(normalize(input), expected);
         }
+        let unknown = CodeBlock::from_code("example", Some("NovelLang"));
+        assert_eq!(language(&unknown).as_deref(), Some("NovelLang"));
     }
     #[test]
     fn strong_signatures_and_ambiguity() {

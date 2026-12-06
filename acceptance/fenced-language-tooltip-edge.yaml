@@ -1,0 +1,26 @@
+# #3690: a fence at the top of the pane flips its tooltip into the gutter.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
+note: |
+  ```NovelLang
+  Edge marker
+  ```
+
+  Following paragraph
+region: [350, 100, 665, 300]
+ready_text: Following paragraph
+steps:
+  - id: no-hover
+    text: Following paragraph
+  - id: unknown-language-hover
+    hover: [971, 157]
+    wait: 0.1
+    region: [1057, 182, 71, 24]
+    ocr_scale: 300
+    text: NovelLang
+    text_absent: [.NovelLang]
+    changed_from: no-hover
+    diff_regions: [[368, 150, 580, 24], [985, 151, 19, 18]]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
