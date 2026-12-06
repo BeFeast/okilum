@@ -5,6 +5,7 @@ appearance: light
 preferences:
   note_open_mode: read
 open: search-anchor.md
+region: [0, 0, 1366, 768]
 ready_text: Search Start Screen
 generate:
   - path: search-anchor.md
