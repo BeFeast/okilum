@@ -169,7 +169,11 @@ impl Reader {
             .as_ref()
             .is_some_and(|load| load.opts.restore_workspace);
         if can_restore_workspace && (!explicit || replay) {
-            self.queue_workspace_restore(&saved, cx);
+            if known {
+                self.queue_workspace_restore(&saved, cx);
+            } else {
+                self.restore_configured_dashboard(cx);
+            }
         }
         if known && saved.note.is_empty() && !explicit {
             self.show_empty_vault(window, cx);
@@ -233,16 +237,14 @@ impl Reader {
                     origin: origin.clone(),
                 }
             }
-            Some(WorkspaceView::VaultDashboard) => {
-                self.restore_configured_dashboard(cx);
-                return;
+            Some(WorkspaceView::VaultDashboard { name }) => {
+                WorkspaceRestore::Dashboard(name.clone())
             }
             _ => {
                 let Some(folder) = saved.project.as_ref().filter(|path| {
                     path.components()
                         .all(|part| matches!(part, std::path::Component::Normal(_)))
                 }) else {
-                    self.restore_configured_dashboard(cx);
                     return;
                 };
                 WorkspaceRestore::Folder(self.vault_root.join(folder))
@@ -515,7 +517,11 @@ impl Reader {
         let workspace_view = if self.single_file || project.is_some() {
             None
         } else if self.project_navigation.dashboard_visible {
-            self.project_navigation.t3.active_workspace_view()
+            self.project_navigation.active.as_ref().and_then(|project| {
+                self.project_navigation
+                    .t3
+                    .active_workspace_view(&project.name)
+            })
         } else {
             Some(WorkspaceView::Files {
                 show_tree: self.sidebar.left_mode == reader_sidebar::LeftMode::Tree,

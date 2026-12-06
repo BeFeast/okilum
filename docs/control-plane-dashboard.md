@@ -152,8 +152,8 @@ other fields already present in that file. For a descriptor without a
 "start": { "dashboard": true }
 ```
 
-With Agents enabled, the root Пульт is the default for a vault without a saved
-workspace view. A session restore reopens Files or the project that was active
+With Agents enabled, the root Пульт is the default on the first open of a vault.
+A session restore reopens Files or the project that was active
 when the session was saved. Direct opens of a note or deep link keep their
 destination. The root can show vault data before T3 connects. When the T3 entry
 for that root arrives it supplies the live snapshot and Manager pane. Set

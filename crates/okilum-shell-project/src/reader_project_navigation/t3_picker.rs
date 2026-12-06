@@ -79,11 +79,12 @@ pub struct Directory {
 impl Directory {
     pub fn active_workspace_view(
         &self,
+        name: &str,
     ) -> Option<okilum_shell_kit::reader_ui_state::WorkspaceView> {
         use okilum_shell_kit::reader_ui_state::WorkspaceView;
         self.active_id.as_ref().map(|id| {
             if self.active_vault_dashboard {
-                WorkspaceView::VaultDashboard
+                WorkspaceView::VaultDashboard { name: name.into() }
             } else {
                 WorkspaceView::T3Project {
                     id: id.clone(),

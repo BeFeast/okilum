@@ -52,7 +52,7 @@ pub struct Visit {
 pub struct Layout {
     /// Vault-relative identity of a project opened from a local manifest.
     pub project: Option<PathBuf>,
-    /// Absent in older state, where the vault can still choose its start view.
+    /// Workspace selection for Files and T3 dashboards. Older state can lack it.
     pub workspace_view: Option<WorkspaceView>,
     pub panels: reader_layout::Panels,
     pub widths: reader_layout::Widths,
@@ -83,7 +83,7 @@ pub struct Layout {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceView {
     Files { show_tree: bool },
-    VaultDashboard,
+    VaultDashboard { name: String },
     T3Project { id: String, origin: Option<String> },
 }
 
@@ -2363,7 +2363,9 @@ mod tests {
         }
         for view in [
             WorkspaceView::Files { show_tree: true },
-            WorkspaceView::VaultDashboard,
+            WorkspaceView::VaultDashboard {
+                name: "Archive".into(),
+            },
             WorkspaceView::T3Project {
                 id: "cedar".into(),
                 origin: Some("https://example.com".into()),
