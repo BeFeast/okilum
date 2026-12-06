@@ -266,9 +266,10 @@ def find_vault_layout(reader_ui: Dict[str, Any], vault_path: str) -> Optional[Di
 def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
     """Return normalized (cx, cy) of the top-left 'Files' return button if visible.
 
-    In Okilum, the top-left header shows a 'Files' button (Return to Files) ONLY
-    while a Project/Dashboard view is active. In Files mode, that slot is an icon
-    button with no 'Files' label.
+    In Okilum, the top-left header shows a standalone 'Files' button (Return to
+    Files) ONLY while a Project/Dashboard view is active, to the left of 'Recent
+    files'. In Files mode, that slot is a sidebar icon and only 'Recent files'
+    contains the word 'files' — which must NOT be mistaken for the 'Files' button.
     """
     for item in ocr_lines:
         if not isinstance(item, dict):
@@ -278,10 +279,17 @@ def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tu
         y = float(item.get("y", 1.0))
         w = float(item.get("w", 0.0))
         h = float(item.get("h", 0.0))
-        if y < 0.06 and x < 0.16 and re.search(r"\bfiles\b", text, re.IGNORECASE):
-            # If Vision merged "Files" with "Recent files", click near the left end of the box.
-            if "recent" in text.lower():
-                return (x + min(w * 0.18, 0.03), y + h * 0.5)
+        if y >= 0.06 or x >= 0.16:
+            continue
+        low = text.lower()
+        # Reject "Recent files" unless a separate "Files" appears before "Recent".
+        if "recent" in low:
+            files_m = re.search(r"\bfiles\b", low)
+            recent_m = re.search(r"\brecent\b", low)
+            if not (files_m and recent_m and files_m.start() < recent_m.start()):
+                continue
+            return (x + min(w * 0.18, 0.03), y + h * 0.5)
+        if re.search(r"\bfiles\b", low):
             return (x + w * 0.5, y + h * 0.5)
     return None
 
@@ -314,8 +322,8 @@ def normalize_header_text(raw: str) -> str:
     or 'Okilum (бывшая Tessera)' vs '@index').
     """
     text = raw.strip()
-    # Strip leading navigation button glyphs OCR sometimes reads (← → ⊕ ○ o - >)
-    text = re.sub(r"^[\s←→↔⊕⊗⊙•·\-<>|+oO0]+(?=\S)", "", text)
+    # Strip leading navigation button glyphs OCR sometimes reads (← → ⊕ ○ o - > { } [ ])
+    text = re.sub(r"^[\s←→↔⊕⊗⊙•·\-<>|+oO0{}\[\]()]+(?=\S)", "", text)
     text = re.sub(r"\s*[›>»]\s*", " > ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text

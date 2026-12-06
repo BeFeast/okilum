@@ -260,6 +260,28 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         btn = lib.find_header_files_button(ocr)
         self.assertIsNotNone(btn)
 
+        # Files mode header has "Recent files" without a leading "Files" button — must NOT match.
+        files_mode_ocr = [
+            {"text": "• Recent files", "x": 0.08, "y": 0.015, "w": 0.07, "h": 0.02},
+            {"text": "Projects v", "x": 0.17, "y": 0.015, "w": 0.05, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_header_files_button(files_mode_ocr))
+        in_proj2, markers2 = lib.is_project_mode_ocr(files_mode_ocr)
+        self.assertFalse(in_proj2)
+        self.assertEqual(markers2, [])
+
+        # Merged "D Files © Recent files" in Project mode MUST still match.
+        merged_ocr = [
+            {"text": "D Files © Recent files v", "x": 0.04, "y": 0.015, "w": 0.15, "h": 0.02},
+        ]
+        self.assertIsNotNone(lib.find_header_files_button(merged_ocr))
+
+        # OCR arrow artifact "{ → • state › dev › okilum › @index" normalizes cleanly.
+        self.assertEqual(
+            lib.extract_note_header([{"text": "{ → • state › dev › okilum › @index"}]),
+            "state > dev > okilum > @index",
+        )
+
     def test_runner_read_result_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "result.json"
