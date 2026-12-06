@@ -27,6 +27,10 @@ mod tables;
 #[cfg(test)]
 pub(crate) mod work;
 mod writing_modes;
+/// Hotfix #3695 (showstopper #3688): the edit-mode code toolbar and blank-line
+/// hints stay off until fenced-code editing keeps a constant height.
+pub(crate) const EDIT_CODE_CHROME: bool = false;
+
 use super::*;
 use crate::platform::labels::Os;
 use block_context::BlockNote;
@@ -1104,7 +1108,9 @@ impl Reader {
             input.set_value(store.text().to_owned(), window, cx);
             if !plain_file {
                 input.lsp_mut().hover_provider = Some(embed_hover);
-                okilum_shell_text::extra_blank_line_hints::install(cx);
+                if EDIT_CODE_CHROME {
+                    okilum_shell_text::extra_blank_line_hints::install(cx);
+                }
             }
             if !plain_file {
                 input.set_direction_exempt_lines(direction_exempt_lines(store.text()));

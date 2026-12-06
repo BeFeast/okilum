@@ -895,6 +895,10 @@ impl Reader {
     /// builder temporaries otherwise reserve hundreds of KiB on the native
     /// main stack for the whole nested Reader render (#2825).
     pub(super) fn render_code_operations(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Hotfix #3695: no code chrome in edit mode; it changed line heights while typing.
+        if !super::EDIT_CODE_CHROME {
+            return None;
+        }
         if self
             .pane
             .editing
