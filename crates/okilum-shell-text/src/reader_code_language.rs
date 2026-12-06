@@ -364,7 +364,7 @@ mod rendered_tests {
         assert_eq!(seen.lock().unwrap().last().unwrap(), &None);
     }
 
-    /// #3119: an unlabelled block has no empty header row above its code.
+    /// #3657: code actions share the first row with the code.
     struct Measured {
         text: Entity<TextViewState>,
         decorated: bool,
@@ -399,7 +399,7 @@ mod rendered_tests {
     }
 
     #[gpui::test]
-    fn only_a_labelled_block_reserves_a_header_row(cx: &mut gpui::TestAppContext) {
+    fn language_glyph_does_not_add_a_header_row(cx: &mut gpui::TestAppContext) {
         cx.update(crate::test_init);
         let unlabelled = "```\nordinary words\n```";
         let bare = measured_height(cx, unlabelled, false);
@@ -411,14 +411,14 @@ mod rendered_tests {
         let explicit = "```rs\nordinary words\n```";
         assert_eq!(
             measured_height(cx, explicit, true),
-            measured_height(cx, explicit, false) + px(24.),
-            "positive control: a label keeps its header"
+            measured_height(cx, explicit, false),
+            "an explicit language glyph shares the code row"
         );
         let inferred = "```\n{\"value\":42}\n```";
         assert_eq!(
             measured_height(cx, inferred, true),
-            measured_height(cx, inferred, false) + px(24.),
-            "an inferred label gets the header too"
+            measured_height(cx, inferred, false),
+            "an inferred language glyph shares the code row"
         );
     }
 }

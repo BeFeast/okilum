@@ -1,6 +1,7 @@
 //! Code-block actions. Copy is distinct from Markdown selection/copy.
 use crate::prelude::*;
 use gpui_base::text::CodeBlock;
+use gpui_component::tooltip::Tooltip;
 
 struct CopyState {
     value: SharedString,
@@ -53,8 +54,9 @@ impl RenderOnce for CodeActions {
             .flex()
             .items_center()
             .gap_2()
+            .ml_2()
             .when_some(language, |el, language| {
-                el.child(language_label(language, offset, cx))
+                el.child(language_glyph(language, offset, cx))
             })
             .tab_group()
             .child(
@@ -106,18 +108,25 @@ impl RenderOnce for CodeActions {
     }
 }
 
-/// Paint the badge on the same label box used by the plain fence language.
-fn language_label(language: SharedString, offset: usize, cx: &App) -> Div {
+fn language_glyph(language: SharedString, offset: usize, cx: &App) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
-    div()
-        .text_xs()
-        .truncate()
-        .max_w(px(160.))
-        .text_color(badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color))
-        .when_some(badge.and_then(|badge| badge.background), |label, bg| {
-            label.rounded(px(8.)).bg(bg)
+    let color = badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color);
+    h_flex()
+        .id("reader-code-language")
+        .role(accesskit::Role::Image)
+        .aria_label(language.clone())
+        .size_4()
+        .justify_center()
+        .when_some(badge.and_then(|badge| badge.background), |glyph, bg| {
+            glyph.rounded(px(4.)).bg(bg)
         })
-        .child(language)
+        .child(
+            Icon::default()
+                .path("icons/code-xml.svg")
+                .xsmall()
+                .text_color(color),
+        )
+        .tooltip(move |window, cx| Tooltip::new(language.clone()).build(window, cx))
         .debug_selector(move || format!("reader-code-language-{offset}"))
 }
 

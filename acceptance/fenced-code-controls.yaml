@@ -1,0 +1,34 @@
+# #3657: a short fence shares its first line with the controls. A wide fence
+# wraps before the controls, while both fences keep symmetric vertical padding.
+appearance: dark
+preferences: {theme: obsidianite, note_open_mode: read}
+note: |
+  Opening paragraph
+
+  ```rust
+  AMBER
+  ```
+
+  Middle paragraph
+
+  ```rust
+  BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL INDIA JULIET KILO LIMA OSCAR NOVEMBER
+  ```
+
+  Closing paragraph
+region: [300, 100, 760, 450]
+ready_text: Closing paragraph
+steps:
+  - id: padding
+    gate: padding
+    region: [350, 135, 160, 135]
+    layout:
+      - a: Opening
+        b: AMBER
+        more_than: {a: AMBER, b: Middle, by: -5}
+        less_than: {a: AMBER, b: Middle, by: 6}
+  - id: wide-code
+    gate: wide-code
+    region: [350, 250, 652, 115]
+    layout:
+      - {a: BRAVO, b: NOVEMBER, min: 12}

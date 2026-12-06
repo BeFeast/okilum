@@ -1,0 +1,122 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index f615802d..95e60a3f 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -1536,26 +1536,52 @@ impl CodeBlock {
+             .clone()
+             .filter(|_| self.copy_code.is_some());
+         let mut display = self.clone();
+-        // A header row exists only for a label to show (#3119): an empty row
+-        // above the code reads as a stray leading newline. An explicit fence
+-        // language reserves it before lazy resolution, so it never jumps.
+-        let mut header = false;
+         if let Some(resolver) = &resolver {
+-            let cached = self.language_cache.lock().ok().and_then(|cache| {
+-                cache
++            display.lang = self
++                .language_cache
++                .lock()
++                .ok()
++                .and_then(|cache| {
++                    cache
++                        .as_ref()
++                        .filter(|cached| Arc::ptr_eq(&cached.resolver, resolver))
++                        .map(|cached| cached.language.clone())
++                })
++                .unwrap_or_else(|| self.lang.clone());
++        }
++        let code = Inline::new(
++            "code",
++            self.state.clone(),
++            vec![],
++            node_cx.search_styles(
++                &self.state,
++                node_cx
++                    .code_block_highlighter
+                     .as_ref()
+-                    .filter(|c| Arc::ptr_eq(&c.resolver, resolver))
+-                    .map(|c| c.language.clone())
++                    .map(|highlighter| display.highlighted_styles(highlighter))
++                    .unwrap_or_default()
++                    .into_iter()
++                    .map(|(range, style)| (range, InlineHighlight::from(style)))
++                    .collect(),
++            ),
++            node_cx.link_click_handler.clone(),
++        )
++        .search_scroll(node_cx.search_scroll.clone());
++        // Give the controls their intrinsic width. A short line shares the
++        // row; long lines wrap in the remaining space using the same layout
++        // as selection and hit testing.
++        let content = div()
++            .flex()
++            .items_start()
++            .child(div().min_w_0().flex_1().self_center().child(code))
++            .when_some(node_cx.code_block_actions.as_ref(), |this, actions| {
++                this.child(
++                    div()
++                        .id("actions")
++                        .flex_none()
++                        .child(actions(&display, window, cx)),
++                )
+             });
+-            header = match &cached {
+-                Some(language) => language.is_some(),
+-                None => self.lang.is_some(),
+-            };
+-            display.lang = cached.flatten();
+-        }
+-        // Without a header the actions sit in the top-right corner; keep the
+-        // code clear of them instead of drawing text underneath.
+-        let corner_actions = !header && node_cx.code_block_actions.is_some();
+         let block = self.clone();
+
+         div()
+@@ -1575,8 +1601,6 @@ impl CodeBlock {
+                     .w_full()
+                     .min_w_0()
+                     .p_3()
+-                    .when(header, |el| el.pt(px(36.)))
+-                    .when(corner_actions, |el| el.pr(px(40.)))
+                     .on_prepaint(move |bounds, window, cx| {
+                         let Some(resolver) = &resolver else {
+                             return;
+@@ -1606,37 +1630,7 @@ impl CodeBlock {
+                     .text_size(cx.theme().tokens.typography.mono_md.size)
+                     .relative()
+                     .refine_style(&style.code_block())
+-                    .child(
+-                        Inline::new(
+-                            "code",
+-                            self.state.clone(),
+-                            vec![],
+-                            node_cx.search_styles(
+-                                &self.state,
+-                                node_cx
+-                                    .code_block_highlighter
+-                                    .as_ref()
+-                                    .map(|highlighter| display.highlighted_styles(highlighter))
+-                                    .unwrap_or_default()
+-                                    .into_iter()
+-                                    .map(|(range, style)| (range, InlineHighlight::from(style)))
+-                                    .collect(),
+-                            ),
+-                            node_cx.link_click_handler.clone(),
+-                        )
+-                        .search_scroll(node_cx.search_scroll.clone()),
+-                    )
+-                    .when_some(node_cx.code_block_actions.clone(), |this, actions| {
+-                        this.child(
+-                            div()
+-                                .id("actions")
+-                                .absolute()
+-                                .top_2()
+-                                .right_2()
+-                                .rounded(cx.theme().tokens.radius.md)
+-                                .child(actions(&display, window, cx)),
+-                        )
+-                    }),
++                    .child(content),
+             )
+             .into_any_element()
+     }

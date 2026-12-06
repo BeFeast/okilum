@@ -1,5 +1,5 @@
-# The themed fence keeps its lowercase label and shares the same code inset
-# as the unlabelled control. Check both the Reader and unfocused Live Preview.
+# Labelled and unlabelled fences share the same code inset in the Reader and
+# in unfocused Live Preview. Obsidianite colors the language glyph in both.
 appearance: dark
 preferences: {theme: obsidianite, note_open_mode: read}
 note: |
@@ -19,7 +19,7 @@ ready_text: Closing line
 steps:
   - id: reader-code-inset
     gate: reader-code-inset
-    region: [365, 204, 130, 83]
+    region: [365, 175, 130, 110]
     layout: &inset
       - a: Green
         b: Amber
@@ -28,13 +28,12 @@ steps:
         less_than: {a: Green, b: Green, axis: x, by: 2}
   - id: reader-badge
     gate: reader-badge
-    region: [810, 145, 180, 65]
-    layout: &lowercase
-      - {a: rust, b: rust, min: 0, max: 0}
+    region: [900, 175, 105, 45]
+    text_absent: rust
     pixels: &accent
-      region: [900, 145, 88, 65]
+      region: [900, 175, 105, 45]
       expression: 'r<0.25 && g>0.6 && b>0.7 ? 1 : 0'
-      min: 20
+      min: 8
       max: 400
   - id: live-preview-open
     keys: [e]
@@ -43,12 +42,12 @@ steps:
     text: Closing line
   - id: live-preview-code-inset
     gate: live-preview-code-inset
-    region: [365, 178, 130, 95]
+    region: [365, 130, 130, 125]
     layout: *inset
   - id: live-preview-badge
     gate: live-preview-badge
-    region: [810, 120, 180, 80]
-    layout: *lowercase
+    region: [900, 120, 105, 90]
+    text_absent: rust
     pixels:
       <<: *accent
-      region: [900, 120, 88, 80]
+      region: [900, 120, 105, 90]
