@@ -82,7 +82,7 @@ pub struct Layout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceView {
-    Files { left_mode: reader_sidebar::LeftMode },
+    Files { show_tree: bool },
     VaultDashboard,
     T3Project { id: String, origin: Option<String> },
 }
@@ -2362,9 +2362,7 @@ mod tests {
             assert!(restored.inherited().project.is_none());
         }
         for view in [
-            WorkspaceView::Files {
-                left_mode: reader_sidebar::LeftMode::Tree,
-            },
+            WorkspaceView::Files { show_tree: true },
             WorkspaceView::VaultDashboard,
             WorkspaceView::T3Project {
                 id: "cedar".into(),

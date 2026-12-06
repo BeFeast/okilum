@@ -126,6 +126,9 @@ impl Reader {
             }
             return;
         };
+        if !self.single_file {
+            self.load_sidebar_state();
+        }
         if !interacted {
             self.panels = saved.panels.clone();
             self.panel_widths
@@ -213,9 +216,10 @@ impl Reader {
     }
 
     fn queue_workspace_restore(&mut self, saved: &Layout, cx: &mut Context<Self>) {
-        if let Some(WorkspaceView::Files { left_mode }) = &saved.workspace_view {
-            self.load_sidebar_state();
-            self.sidebar.left_mode = *left_mode;
+        if let Some(WorkspaceView::Files { show_tree }) = &saved.workspace_view {
+            if *show_tree {
+                self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+            }
             return;
         }
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
@@ -514,7 +518,7 @@ impl Reader {
             self.project_navigation.t3.active_workspace_view()
         } else {
             Some(WorkspaceView::Files {
-                left_mode: self.sidebar.left_mode,
+                show_tree: self.sidebar.left_mode == reader_sidebar::LeftMode::Tree,
             })
         };
         let saved = Layout {
