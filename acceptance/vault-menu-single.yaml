@@ -1,7 +1,4 @@
-# #3588: one vault menu. The title bar holds Recent files, Projects and
-# Pinned only; the vault name and its menu live in the sidebar header.
-# With the sidebar hidden the vault name is gone everywhere, and the
-# sidebar toggle brings the header (and its menu) back.
+# #3588/#3669: the one vault menu is in the toolbar, even with the sidebar hidden.
 appearance: light
 preferences:
   note_open_mode: read
@@ -22,33 +19,32 @@ generate:
 
       Crisp apples and golden pears ripen beside the quiet meadow.
 steps:
-  - id: title-bar-has-no-vault-button
+  - id: title-bar-has-vault-menu
     wait: 1
     hover: [700, 400]
-    region: [0, 0, 1366, 44]
-    text: Recent
+    region: [0, 0, 900, 44]
+    text_order: [Everywhere, AlphaVault, Pinned]
+  - id: sidebar-header-has-no-vault-menu
+    region: [0, 44, 260, 65]
     text_absent: AlphaVault
-  - id: sidebar-header-shows-vault
-    region: [0, 44, 400, 60]
-    text: AlphaVault
-  - id: sidebar-header-menu-opens
-    click_word: AlphaVault
-    click_region: [0, 44, 400, 60]
-    wait: 0.8
-    region: [0, 44, 680, 600]
-    text_order: [Opened, Known vaults]
-  - id: close-menu
-    keys: [Escape]
-    wait: 0.4
   - id: hide-sidebar
     click: [26, 22]
     hover: [700, 400]
     wait: 0.8
-    region: [0, 0, 1366, 120]
-    text_absent: AlphaVault
-  - id: toggle-brings-vault-menu-back
+    region: [0, 0, 900, 44]
+    text_order: [Everywhere, AlphaVault, Pinned]
+  - id: toolbar-vault-menu-opens-with-sidebar-hidden
+    click_word: AlphaVault
+    click_region: [0, 0, 900, 44]
+    wait: 0.8
+    region: [100, 44, 680, 600]
+    text_order: [Recent in AlphaVault, Known vaults]
+  - id: close-menu
+    keys: [Escape]
+    wait: 0.4
+  - id: toggle-sidebar-back
     click: [26, 22]
     hover: [700, 400]
     wait: 0.8
-    region: [0, 44, 400, 60]
-    text: AlphaVault
+    region: [0, 44, 260, 65]
+    text_absent: AlphaVault

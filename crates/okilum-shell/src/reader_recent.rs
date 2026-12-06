@@ -501,34 +501,31 @@ impl Reader {
             entries.truncate(40);
             return entries;
         }
-        let Some(inventory) = &self.quick_open.inventory else {
-            return entries;
-        };
-        let scope = if vault_only {
-            Some(reader_title_nav::Scope::Vault)
-        } else {
-            self.nav_scope()
-        };
-        entries.extend(
-            self.nav_entries_in_scope(
-                reader_title_nav::Menu::Recent,
-                reader_sidebar::now(),
-                false,
-                scope,
-            )
-            .into_iter()
-            .filter(|entry| {
-                let absolute = Path::new(&entry.path).is_absolute();
-                !entry.folder
-                    && !(vault_only && absolute)
-                    && (self.sidebar.moved_uncertain.contains(&entry.path)
-                        || absolute
-                        || inventory.iter().any(|file| file.path == entry.path))
-            })
-            .take(40),
-        );
+        entries.extend(self.recent_vault_entries(vault_only).into_iter().take(40));
         entries.truncate(40);
         entries
+    }
+
+    pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
+        let Some(inventory) = &self.quick_open.inventory else {
+            return Vec::new();
+        };
+        self.nav_entries_in_scope(
+            reader_title_nav::Menu::Recent,
+            reader_sidebar::now(),
+            false,
+            Some(reader_title_nav::Scope::Vault),
+        )
+        .into_iter()
+        .filter(|entry| {
+            let absolute = Path::new(&entry.path).is_absolute();
+            !entry.folder
+                && !(vault_only && absolute)
+                && (self.sidebar.moved_uncertain.contains(&entry.path)
+                    || absolute
+                    || inventory.iter().any(|file| file.path == entry.path))
+        })
+        .collect()
     }
 
     pub(super) fn refresh_recent_drafts(
@@ -905,11 +902,6 @@ impl Reader {
                                 )
                             })
                             .when_some(
-                                self.nav_scope()
-                                    .filter(|_| !self.recent_switcher.gallery_vault_only),
-                                |row, scope| row.child(self.render_recent_gallery_scope(scope, cx)),
-                            )
-                            .when_some(
                                 self.session_directory
                                     .clone()
                                     .filter(|_| !self.recent_switcher.archived_drafts.is_empty()),
@@ -973,43 +965,6 @@ impl Reader {
                             let view = session.view.clone();
                             let input = session.input.clone();
                             view.update(cx, |view, cx| view.set_show_previews(choice, cx));
-                            input.update(cx, |input, cx| input.focus(window, cx));
-                        }
-                        cx.notify();
-                    }))
-            }),
-        )
-    }
-
-    /// The This project / All vault switch of #1517, inside the gallery.
-    fn render_recent_gallery_scope(
-        &self,
-        scope: reader_title_nav::Scope,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        use reader_title_nav::Scope;
-        gpui_component::button::ButtonGroup::new("recent-gallery-scope").children(
-            [
-                (Scope::Project, "This project"),
-                (Scope::Vault, "All vault"),
-            ]
-            .into_iter()
-            .map(|(choice, label)| {
-                let id = match choice {
-                    Scope::Project => "recent-gallery-scope-project",
-                    Scope::Vault => "recent-gallery-scope-vault",
-                };
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .selected(scope == choice)
-                    .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_nav_scope(choice, cx);
-                        this.refresh_recent_gallery(cx);
-                        if let Some(session) = &this.recent_switcher.gallery {
-                            let input = session.input.clone();
                             input.update(cx, |input, cx| input.focus(window, cx));
                         }
                         cx.notify();

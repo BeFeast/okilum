@@ -102,8 +102,8 @@ fn files_and_notes_shortcut_restore_the_global_tree_after_project_switches(
         assert!(visual.debug_bounds("sidebar-tree-body").is_none());
     }
     let files = visual
-        .debug_bounds("reader-files")
-        .expect("explicit Files control");
+        .debug_bounds("title-vault")
+        .expect("vault path segment");
     visual.simulate_click(files.center(), Modifiers::none());
     visual.run_until_parked();
     reader.read_with(visual, |reader, _| {

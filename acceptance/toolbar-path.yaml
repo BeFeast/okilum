@@ -1,0 +1,83 @@
+# #3669: the toolbar reads from all vaults to the open vault to its project.
+vault: tests/fixtures/project-record-views
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+  recent:
+    - [scenario.md, 1795000300]
+    - [ivy.md, 1795000200]
+rig:
+  persistent_pointer: true
+region: [270, 46, 1000, 650]
+ready_text: Workspace entry
+wait_for_vault: 20
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: ivy.md
+    kind: text
+    text: |
+      # Ivy Terrace
+
+      Moonlight reaches the garden gate.
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: '{vault}/Cedar Studio'
+steps:
+  - id: general-to-specific
+    region: [0, 0, 950, 44]
+    text_order: [Everywhere, OrchardVault, Projects, Pinned]
+  - id: vault-menu-starts-with-recent
+    click_region: [0, 0, 950, 44]
+    click_word: OrchardVault
+    wait: 1
+    region: [95, 40, 680, 530]
+    text_order: [Recent in OrchardVault, Workspace entry, Ivy Terrace, Known vaults]
+  - id: open-recent-note-from-vault-menu
+    click_word: Ivy
+    click_region: [95, 40, 680, 530]
+    wait: 1
+    text: Moonlight reaches the garden gate
+  - id: sidebar-header-has-no-vault-menu
+    region: [0, 44, 260, 85]
+    text_absent: OrchardVault
+  - id: project-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    region: [120, 43, 750, 300]
+    text: Cedar Studio
+  - id: active-project-path
+    region: [0, 0, 950, 44]
+    keys: [Return]
+    wait: 1
+    text_order: [Everywhere, OrchardVault, Cedar Studio, Pinned]
+    text_absent: Files
+  - id: search-stays-scoped-to-vault-in-project
+    click_word: Search
+    click_region: [850, 0, 516, 44]
+    wait: 0.5
+    type: moonlight
+    text: Ivy Terrace
+    region: [260, 40, 920, 520]
+  - id: dismiss-search
+    keys: [Escape]
+  - id: vault-segment-returns-to-files
+    region: [0, 0, 950, 44]
+    click_region: [0, 0, 950, 44]
+    click_word: OrchardVault
+    wait: 1
+    text_order: [Everywhere, OrchardVault, Projects, Pinned]
+    text_absent: Cedar Studio
+  - id: project-folder-visible-in-files
+    region: [0, 44, 255, 440]
+    text: Cedar Studio

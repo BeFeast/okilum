@@ -32,8 +32,6 @@ impl Availability {
 #[derive(Default)]
 struct Entries {
     rows: Vec<(PathBuf, Availability)>,
-    inline_actions: Vec<SidebarAction>,
-    show_hidden: bool,
     loaded: bool,
     removing: std::collections::BTreeSet<PathBuf>,
     error: Option<String>,
@@ -47,16 +45,10 @@ type Model = Rc<RefCell<Entries>>;
 pub(super) fn menu(
     menu: PopupMenu,
     reader: WeakEntity<Reader>,
-    inline_actions: &[SidebarAction],
-    show_hidden: bool,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let model = Rc::new(RefCell::new(Entries {
-        inline_actions: inline_actions.to_vec(),
-        show_hidden,
-        ..Entries::default()
-    }));
+    let model = Rc::new(RefCell::new(Entries::default()));
     let directory = reader
         .upgrade()
         .and_then(|reader| reader.read(cx).session_directory.clone());
@@ -150,15 +142,26 @@ fn populate(
     if !single_file {
         let open_recent = reader.clone();
         let vault_label = vault_name::shown(&current, cx);
+        menu = menu.label(format!("Recent in {vault_label}"));
+        for entry in view.read(cx).recent_vault_entries(true).into_iter().take(5) {
+            let reader = reader.clone();
+            menu = menu.item(
+                PopupMenuItem::new(entry.label)
+                    .icon(IconName::FileText)
+                    .on_click(move |_, window, cx| {
+                        let _ = reader.update(cx, |this, cx| {
+                            this.open_note(&entry.path, None, window, cx);
+                        });
+                    }),
+            );
+        }
         menu = menu
             .item(
-                PopupMenuItem::new(format!("Opened files in {vault_label}…")).on_click(
-                    move |_, window, cx| {
-                        let _ = open_recent.update(cx, |this, cx| {
-                            this.open_vault_recent_gallery(window, cx);
-                        });
-                    },
-                ),
+                PopupMenuItem::new("View full history…").on_click(move |_, window, cx| {
+                    let _ = open_recent.update(cx, |this, cx| {
+                        this.open_vault_recent_gallery(window, cx);
+                    });
+                }),
             )
             .separator();
     }
@@ -246,8 +249,6 @@ fn populate(
             }),
         );
     }
-    let inline_actions = state.inline_actions.clone();
-    let show_hidden = state.show_hidden;
     drop(state);
     let reveal = current.clone();
     let settings_reader = reader.clone();
@@ -267,19 +268,6 @@ fn populate(
                 reader_settings::show_vault(Some(settings_reader.clone()), cx)
             }),
         );
-    }
-    // Keep the header actions when asynchronous vault availability/removal
-    // rebuilds this menu; inline sidebar modes occupy their former slots.
-    if !inline_actions.is_empty() {
-        menu = inline_actions
-            .iter()
-            .fold(menu.separator(), |menu, &action| {
-                menu.item(
-                    PopupMenuItem::new(action.label())
-                        .checked(action == SidebarAction::ShowHidden && show_hidden)
-                        .on_click(sidebar_action_click(reader.clone(), action)),
-                )
-            });
     }
     menu
 }
@@ -429,7 +417,7 @@ mod tests {
             cx.notify();
         });
         visual.run_until_parked();
-        let title = visual.debug_bounds("sidebar-vault-title").unwrap();
+        let title = visual.debug_bounds("title-vault").unwrap();
         visual.simulate_click(title.center(), Modifiers::default());
         visual.run_until_parked();
         assert!(

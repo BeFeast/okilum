@@ -227,7 +227,7 @@ fn paths(view: &Reader, menu: Menu) -> Vec<String> {
 }
 
 #[gpui::test]
-fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut TestAppContext) {
+fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
     let vault = fixture.path().join("vault");
     write_project(&vault, "Dev/Areas/App");
@@ -259,12 +259,11 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     });
     visual.run_until_parked();
 
-    // #3434: panel toggle, Recent (all vaults), switcher, Pinned, search;
-    // no «name · Leave project» text button on the right. The vault menu is
-    // only in the sidebar header (#3588).
+    // #3669: panel toggle, Everywhere, vault, Projects, Pinned, search.
     let order: Vec<_> = [
         "reader-notes",
         "title-recent",
+        "title-vault",
         "title-switcher",
         "title-pinned",
         "sidebar-search",
@@ -279,7 +278,7 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
     assert!(visual.debug_bounds("leave-vault-project").is_none());
-    assert!(visual.debug_bounds("title-vault").is_none());
+    assert!(visual.debug_bounds("sidebar-vault-title").is_none());
 
     // The vault: everything but hidden notes (#635), no scope switch.
     reader.read_with(visual, |view, _| {
@@ -366,27 +365,16 @@ fn recent_and_pinned_menus_follow_the_project_scope_and_remember_it(cx: &mut Tes
     assert!(visual.debug_bounds("title-nav-pinned").is_none());
     assert!(visual.debug_bounds("recent-gallery-overlay").is_some());
 
-    assert!(visual.debug_bounds("recent-gallery-card-1").is_some());
-    assert!(visual.debug_bounds("recent-gallery-card-2").is_none());
-    // #1528: the gallery carries the same This project / All vault switch.
-    click(visual, "recent-gallery-scope-vault");
-    assert!(
-        visual.debug_bounds("recent-gallery-overlay").is_some(),
-        "the switch keeps the gallery open"
-    );
     assert!(visual.debug_bounds("recent-gallery-card-2").is_some());
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.nav_scope(), Some(Scope::Vault))
-    });
-    click(visual, "recent-gallery-scope-project");
-    assert!(visual.debug_bounds("recent-gallery-card-2").is_none());
+    assert!(visual
+        .debug_bounds("recent-gallery-scope-project")
+        .is_none());
     reader.read_with(visual, |view, _| {
         assert_eq!(view.nav_scope(), Some(Scope::Project))
     });
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    // #2329: Recent is now a gallery; the Pinned menu retains the shared
-    // project/vault scope control and persists it for both surfaces.
+    // Pinned retains and persists its project/vault scope control.
     click(visual, "title-pinned");
     click(visual, "title-nav-scope-vault");
     assert!(visual.debug_bounds("title-nav-pinned").is_some());
@@ -570,7 +558,8 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     visual.update(|window, _| window.refresh());
     visual.run_until_parked();
     assert!(visual.debug_bounds("projects-picker").is_none());
-    assert!(visual.debug_bounds("reader-files").is_some());
+    assert!(visual.debug_bounds("reader-files").is_none());
+    assert!(visual.debug_bounds("title-vault").is_some());
     assert!(visual.debug_bounds("sidebar-tree-body").is_none());
     assert_eq!(label(visual), "App", "inside a project: its name");
 

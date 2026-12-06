@@ -1618,7 +1618,9 @@ fn recursive_folder_actions_preserve_scroll_and_take_keyboard_focus(cx: &mut gpu
 /// of every window of that vault and a dot at the vault name, without
 /// moving the header. Another vault's window stays plain.
 #[gpui::test]
-fn vault_color_draws_line_and_dot_in_every_window_of_that_vault(cx: &mut gpui::TestAppContext) {
+fn vault_color_draws_line_and_toolbar_accent_in_every_window_of_that_vault(
+    cx: &mut gpui::TestAppContext,
+) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
     let other = fixture.path().join("other");
@@ -1655,9 +1657,9 @@ fn vault_color_draws_line_and_dot_in_every_window_of_that_vault(cx: &mut gpui::T
     let mut unrelated = open(&other, cx);
     for visual in [&mut first, &mut second, &mut unrelated] {
         assert!(visual.debug_bounds("vault-accent-line").is_none());
-        assert!(visual.debug_bounds("sidebar-vault-dot").is_none());
+        assert!(visual.debug_bounds("title-vault-accent").is_none());
     }
-    let title_before = first.debug_bounds("sidebar-vault-title").unwrap();
+    let title_before = first.debug_bounds("title-vault").unwrap();
     let actions = |visual: &mut gpui::VisualTestContext| {
         SidebarAction::available()
             .iter()
@@ -1679,20 +1681,16 @@ fn vault_color_draws_line_and_dot_in_every_window_of_that_vault(cx: &mut gpui::T
         assert_eq!(line.origin.y, px(0.));
         assert_eq!(line.size.height, px(VAULT_ACCENT_LINE));
         assert_eq!(line.size.width, px(1200.));
-        let dot = visual.debug_bounds("sidebar-vault-dot").unwrap();
-        let title = visual.debug_bounds("sidebar-vault-title").unwrap();
-        assert!(dot.right() <= title.left(), "dot sits before the name");
+        let accent = visual.debug_bounds("title-vault-accent").unwrap();
+        let title = visual.debug_bounds("title-vault").unwrap();
+        assert!(accent.left() >= title.left() && accent.right() <= title.right());
     }
-    let title_after = first.debug_bounds("sidebar-vault-title").unwrap();
+    let title_after = first.debug_bounds("title-vault").unwrap();
     assert_eq!(
         title_after.origin.y, title_before.origin.y,
         "the line is drawn over the header, not above it"
     );
-    assert_eq!(
-        title_after.left() - title_before.left(),
-        px(VAULT_DOT_SLOT),
-        "the dot takes exactly its slot before the name"
-    );
+    assert_eq!(title_after, title_before, "tint keeps the toolbar geometry");
     assert_eq!(
         actions(&mut first),
         actions_before,
@@ -1705,7 +1703,7 @@ fn vault_color_draws_line_and_dot_in_every_window_of_that_vault(cx: &mut gpui::T
     first.update(|_, cx| reader_ui_state::set_vault_color(&root, None, cx));
     first.run_until_parked();
     assert!(first.debug_bounds("vault-accent-line").is_none());
-    assert!(first.debug_bounds("sidebar-vault-dot").is_none());
+    assert!(first.debug_bounds("title-vault-accent").is_none());
 }
 
 /// #1474/#1508: the sidebar is a header plus the tree. Hundreds of pins
@@ -2019,13 +2017,14 @@ fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui
         assert_eq!(pair[0].center().y, pair[1].center().y, "one row: {idle:?}");
     }
     assert_eq!(idle[0].size.width, px(28.));
-    // The vault menu remains above the independent Vault Index action row.
+    // The toolbar owns the vault menu; Vault Index keeps its independent action row.
     let header = visual.debug_bounds("tree-index-header").unwrap();
     let mode_header = visual.debug_bounds("sidebar-mode-header").unwrap();
     let title = visual.debug_bounds("tree-vault-index").unwrap();
     assert_eq!(header.size.height, px(32.));
     assert_eq!(header.top(), mode_header.bottom());
-    assert!(visual.debug_bounds("sidebar-vault-title").unwrap().bottom() <= header.top());
+    assert!(visual.debug_bounds("sidebar-vault-title").is_none());
+    assert!(visual.debug_bounds("title-vault").unwrap().bottom() <= header.top());
     assert!(
         title.left() <= header.left() + px(16.),
         "name is left-aligned"
@@ -2131,10 +2130,8 @@ fn narrow_sidebar_spills_only_show_hidden() {
     assert_eq!(sidebar_visible_actions(60., min, all), 4);
     assert!(all[4].spills());
     assert!(!all[..4].iter().any(|action| action.spills()));
-    for dot in [0., VAULT_DOT_SLOT] {
-        let room = 280. - 24. - dot - 2. * SIDEBAR_NAME_GAP;
-        assert_eq!(sidebar_visible_actions(room, 200., all), 5, "dot {dot}");
-    }
+    let room = 280. - 24. - 2. * SIDEBAR_NAME_GAP;
+    assert_eq!(sidebar_visible_actions(room, 200., all), 5);
 }
 
 /// #2216: an old/open Notes flag must not recreate a Project folder browser.
@@ -2204,7 +2201,8 @@ fn project_workspace_suppresses_stale_folder_panel_and_its_layout_width(
         assert!(visual.debug_bounds("reader-notes-panel").is_none());
         assert!(visual.debug_bounds("sidebar-header").is_none());
         assert!(visual.debug_bounds("sidebar-tree-body").is_none());
-        assert!(visual.debug_bounds("reader-files").is_some());
+        assert!(visual.debug_bounds("reader-files").is_none());
+        assert!(visual.debug_bounds("title-vault").is_some());
         assert!(visual.debug_bounds("title-switcher").is_some());
         assert!(visual.debug_bounds("title-recent").is_some());
         assert!(visual.debug_bounds("title-pinned").is_some());
@@ -2906,7 +2904,7 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
     view.read_with(visual, |v, _| {
         assert_eq!(v.tree.cursor.as_deref(), Some("Work/Projects/Cafe/Plan.md"));
     });
-    // A single glyph search lives in the app header, independent of sidebar width.
+    // Search lives in the app header, independent of sidebar width.
     let header_button = visual.debug_bounds("sidebar-search").unwrap();
     let panel = visual.debug_bounds("reader-notes-panel").unwrap();
     assert!(header_button.bottom() <= panel.top() + px(READER_HEADER_HEIGHT));

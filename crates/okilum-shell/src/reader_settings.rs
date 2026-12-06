@@ -4215,7 +4215,7 @@ mod tests {
         for window in [&mut first, &mut second] {
             redraw(window);
             assert!(window.debug_bounds("vault-accent-line").is_some());
-            assert!(window.debug_bounds("sidebar-vault-dot").is_some());
+            assert!(window.debug_bounds("title-vault-accent").is_some());
         }
         redraw(&mut unrelated);
         assert!(

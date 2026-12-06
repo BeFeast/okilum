@@ -265,7 +265,7 @@ use reader_markdown::{
 #[cfg(test)]
 use reader_sidebar_view::{
     reader_item_menu, sidebar_visible_actions, SIDEBAR_ACTION_SLOT, SIDEBAR_NAME_GAP,
-    SIDEBAR_NAME_MIN, VAULT_DOT_SLOT,
+    SIDEBAR_NAME_MIN,
 };
 use reader_sidebar_view::{
     sidebar_action_click, SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU,
