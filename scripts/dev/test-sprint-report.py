@@ -471,7 +471,7 @@ class SprintTargetTests(unittest.TestCase):
         self.assertLess(script.index('lock_owned=1'), calls[0])
         self.assertLess(calls[0], script.index('if ! cargo build'))
         self.assertLess(script.index('codesign --verify --deep --strict "$bundle_stage"'), calls[1])
-        self.assertLess(calls[1], script.index('unregister "$bundle_stage"\n# Target only'))
+        self.assertLess(calls[1], script.index('\n    set_stage visual-gate'))
 
 
 class AppActivityTests(unittest.TestCase):
@@ -847,8 +847,20 @@ class SprintQuitTests(unittest.TestCase):
         self.assertLess(snapshot, script.index('mv "$app" "$backup"'))
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         self.assertLess(script.index('ditto "$bundle_stage" "$app"'), restart)
-        self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage launch'))
-        self.assertLess(restart, script.index('open "$app"\nrestore_on_failure=0'))
+        self.assertLess(script.index('\nkeep_one_registration\n'), restart)
+        self.assertLess(restart, script.index('set_stage launch'))
+        self.assertLess(restart, script.index('\n    open "$app"\nfi\nrestore_on_failure=0'))
+
+    def test_visual_check_precedes_quit_and_baseline_follows_install(self):
+        script = SCRIPT.read_text()
+        check = script.index('scripts/m4-visual-gate/gate.py check')
+        dry_exit = script.index('if [[ $visual_gate_dry_run == 1 ]]; then exit "$gate_status"; fi')
+        install = script.index('ditto "$bundle_stage" "$app"')
+        accept = script.index('scripts/m4-visual-gate/gate.py accept')
+        self.assertLess(check, dry_exit)
+        self.assertLess(dry_exit, script.index('closed=0; close_for_replacement || closed=$?'))
+        self.assertLess(install, script.index('codesign --verify --deep --strict -v "$app"'))
+        self.assertLess(script.index('codesign --verify --deep --strict -v "$app"'), accept)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

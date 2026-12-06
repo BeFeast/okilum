@@ -15,7 +15,12 @@ lock_owned=0
 restore_on_failure=0
 visual_gate_root=${OKILUM_SPRINT_VISUAL_GATE_DIR:-}
 visual_gate_python=${OKILUM_SPRINT_VISUAL_PYTHON:-python3}
+visual_gate_dry_run=${OKILUM_SPRINT_VISUAL_DRY_RUN:-0}
 visual_gate_receipt=
+if [[ $visual_gate_dry_run == 1 && -z $visual_gate_root ]]; then
+    echo 'A visual dry run requires OKILUM_SPRINT_VISUAL_GATE_DIR.' >&2
+    exit 2
+fi
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
 context="$bootstrap/sprint-context.json"
@@ -349,7 +354,19 @@ def main():
     parser.add_argument('--next-build', action='store_true', help='appcast on stdin')
     parser.add_argument('--registered-copies', nargs=2, metavar=('BUNDLE_ID', 'KEEP'), help='dump on stdin')
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
+    parser.add_argument('--visual-gate-command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.visual_gate_command:
+        # Independent deadline also covers interpreter startup and a crashed
+        # or wedged gate. The process group contains only the isolated driver,
+        # helpers and test Reader.
+        process = subprocess.Popen(args.visual_gate_command, start_new_session=True)
+        try:
+            raise SystemExit(process.wait(timeout=178))
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise SystemExit(124)
     if args.app_activity:
         print(app_activity(args.app_activity))
         return
@@ -699,6 +716,10 @@ sprint_exit() {
         restore_sprint_app || true
         if [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
+    if [[ $visual_gate_dry_run == 1 && -n $bundle_stage ]]; then
+        unregister "$bundle_stage"
+        rm -rf "$bundle_stage"
+    fi
     if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
     rm -rf "$bootstrap"
     exit "$result"
@@ -906,14 +927,17 @@ unregister "$bundle_stage"
 if [[ -n $visual_gate_root ]]; then
     set_stage visual-gate
     visual_gate_receipt="$bootstrap/visual-pass.json"
+    visual_flags=(--receipt "$visual_gate_receipt")
+    if [[ $visual_gate_dry_run == 1 ]]; then visual_flags=(--dry-run); fi
     # Preserve the structured result in the Sprint log even if Python fails
     # before it can create a report (startup error, crash or unavailable share).
     gate_status=0
-    "$visual_gate_python" scripts/m4-visual-gate/gate.py check \
+    python3 "$reporter" --visual-gate-command "$visual_gate_python" scripts/m4-visual-gate/gate.py check \
         --app "$bundle_stage" --installed "$app" --report-root "$visual_gate_root" \
-        --build "$build" --source "$sha" --receipt "$visual_gate_receipt" \
+        --build "$build" --source "$sha" "${visual_flags[@]}" \
         > "$bootstrap/visual-gate.log" 2>&1 || gate_status=$?
     cat "$bootstrap/visual-gate.log"
+    if [[ $visual_gate_dry_run == 1 ]]; then exit "$gate_status"; fi
     if ((gate_status)) || [[ ! -s $visual_gate_receipt ]]; then
         if ! grep -q '^M4 visual gate: {' "$bootstrap/visual-gate.log"; then
             printf 'M4 visual gate: {"schema":1,"candidate":{"build":"%s","source":"%s"},"status":"ERROR","dry_run":false,"reason":"Gate exited without a PASS receipt (exit %s)"}\n' \

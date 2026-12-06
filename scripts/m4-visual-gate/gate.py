@@ -120,8 +120,10 @@ class Reader:
         self.index = 0
         install_fixture(root, theme, count)
         # No inherited application CLI, profile, networking or service overrides.
-        env = {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "LANG") if key in os.environ}
-        env.update(OKILUM_STATE_DIR=str(root / "state"), OKILUM_M4_VISUAL_FIXTURE=str(root),
+        env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG") if key in os.environ}
+        home = root / "home"
+        home.mkdir()
+        env.update(HOME=str(home), OKILUM_STATE_DIR=str(root / "state"), OKILUM_M4_VISUAL_FIXTURE=str(root),
                    XDG_CACHE_HOME=str(root / "cache"), XDG_STATE_HOME=str(root / "state"))
         with (output / f"app-{theme}.log").open("w") as log:
             self.process = subprocess.Popen([str(executable)],

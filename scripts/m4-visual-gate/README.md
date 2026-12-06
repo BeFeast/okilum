@@ -46,6 +46,10 @@ Use the build and full source written in the bundle's `Contents/Info.plist`.
 An older installed app without the focus-safe fixture mode reports an error
 before opening a window. Use the same flags with a compatible staged app and
 the installed app's path supplied separately when checking a first candidate.
+For a native build and rehearsal in one command, set
+`OKILUM_SPRINT_VISUAL_DRY_RUN=1` alongside the report directory before invoking
+Sprint. It exits with the gate result, before replacement, and removes the
+staged rehearsal bundle.
 
 ```sh
 python3 scripts/m4-visual-gate/gate.py check --dry-run \

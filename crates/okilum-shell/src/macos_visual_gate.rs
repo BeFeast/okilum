@@ -9,7 +9,7 @@ use objc2::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value};
-use std::{fs, sync::OnceLock, time::Instant};
+use std::{fs, os::unix::fs::PermissionsExt, sync::OnceLock, time::Instant};
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -25,6 +25,7 @@ pub(crate) fn initialize() -> Result<()> {
             && root
                 .file_name()
                 .is_some_and(|name| name.to_string_lossy().starts_with("okilum-visual-"))
+            && fs::metadata(&root)?.permissions().mode() & 0o077 == 0
             && reader_history::isolated_state_directory().as_deref() == Some(profile.as_path())
             && fs::canonicalize(&profile)? == profile
             && fs::canonicalize(root.join("OrchardVault"))? == root.join("OrchardVault"),
@@ -112,7 +113,8 @@ fn command(
                 .editing
                 .as_ref()
                 .context("Editor did not open")?
-                .input();
+                .input()
+                .clone();
             let text = editor.read(cx).value().to_string();
             let offset = text.find(marker).context("Caret marker was not found")? + marker.len();
             editor.update(cx, |editor, cx| {
