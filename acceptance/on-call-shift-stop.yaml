@@ -1,0 +1,22 @@
+# On-call shift: Stop cancels an in-flight slow synthetic Kubernetes load before
+# it completes (OKILUM_ON_CALL_HARNESS opens the window and auto-refreshes).
+appearance: light
+rig:
+  floating: [1200, 860]
+env:
+  OKILUM_ON_CALL_HARNESS: slow
+region: [0, 0, 1200, 860]
+steps:
+  - id: refresh-started
+    wait: 0.5
+    text: Refreshing
+  - id: stop-while-refreshing
+    click_word: Stop
+    max_ms: 1500
+    text: Refresh cancelled
+    wait: 0.2
+  - id: refresh-again
+    click_word: Refresh
+    max_ms: 4000
+    text: Refreshed
+    wait: 0.2

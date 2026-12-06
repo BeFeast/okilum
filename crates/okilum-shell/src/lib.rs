@@ -1595,6 +1595,10 @@ pub fn run() {
         if kubernetes_workspace::harness::open(cx) {
             return;
         }
+        #[cfg(feature = "on-call-ui-harness")]
+        if on_call_shift::harness_open(cx) {
+            return;
+        }
         // A theme can swap the fonts behind a run; shaped lines start over.
         cx.observe_global::<Theme>(|_| {
             platform::shaped_line_cache::ShapedLineCache::clear_installed()

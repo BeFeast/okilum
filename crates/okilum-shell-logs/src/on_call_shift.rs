@@ -13,6 +13,23 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod backend;
+#[cfg(feature = "on-call-ui-harness")]
+mod harness;
+
+#[cfg(feature = "on-call-ui-harness")]
+/// Opens a synthetic on-call window when `OKILUM_ON_CALL_HARNESS` is set.
+pub fn harness_open(cx: &mut App) -> bool {
+    let mode = match std::env::var("OKILUM_ON_CALL_HARNESS").ok() {
+        Some(value) if !value.is_empty() => value,
+        _ => return false,
+    };
+    std::env::set_var("OKILUM_ON_CALL_SYNTHETIC", &mode);
+    let vault = std::env::var_os("OKILUM_VAULT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("on-call-ui-harness"));
+    show(vault, cx);
+    true
+}
 
 #[derive(Default)]
 struct Windows(std::collections::BTreeMap<String, WindowHandle<Root>>);
@@ -72,17 +89,19 @@ struct Panel {
     window_preset: WindowPreset,
     busy: bool,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    k8s_cancel: Option<Cancel>,
     digest_window: Option<TimeWindow>,
     incidents: Vec<IncidentCard>,
     suggested: Vec<SuggestedAction>,
     handover_preview: String,
     status_line: String,
     notice: Option<String>,
+    refresh_generation: u64,
     _tasks: Vec<Task<()>>,
 }
 
 impl Panel {
-    fn new(vault: PathBuf, state: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(vault: PathBuf, state: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profile = load_profile(&state, &vault).unwrap_or_else(|error| {
             diagnostic_error!("Using default on-call profile: {error}");
             Profile::synthetic_pilot()
@@ -99,7 +118,7 @@ impl Panel {
             .filter(|b| b.enabled)
             .map(|b| b.id)
             .collect();
-        let reader = backend::production_reader();
+        let reader = backend::reader();
         let receiver = backend::load_contexts(reader.clone());
         let executor = cx.background_executor().clone();
         let mut panel = Self {
@@ -114,12 +133,14 @@ impl Panel {
             window_preset: WindowPreset::Last4h,
             busy: false,
             cancel: None,
+            k8s_cancel: None,
             digest_window: None,
             incidents: Vec::new(),
             suggested: Vec::new(),
             handover_preview: "Refresh to build the shift digest.".into(),
             status_line: "Not refreshed yet".into(),
             notice: None,
+            refresh_generation: 0,
             _tasks: Vec::new(),
         };
         panel.reload_kibana_sources(cx);
@@ -130,6 +151,9 @@ impl Panel {
                 if let Some(result) = batch.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
                         this.contexts = Some(result);
+                        if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some() {
+                            this.maybe_run_harness(cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -138,11 +162,24 @@ impl Panel {
         panel
     }
 
+    #[cfg(feature = "on-call-ui-harness")]
+    fn maybe_run_harness(&mut self, cx: &mut Context<Self>) {
+        if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some() {
+            self.refresh_harness(cx);
+        }
+    }
+
+    #[cfg(not(feature = "on-call-ui-harness"))]
+    fn maybe_run_harness(&mut self, _: &mut Context<Self>) {}
+
     fn reload_kibana_sources(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let vault = self.vault.clone();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let sources = remote_log::load_sources(&state, &vault).unwrap_or_default();
+            let sources = executor
+                .spawn(async move { remote_log::load_sources(&state, &vault).unwrap_or_default() })
+                .await;
             this.update(cx, |this, cx| {
                 this.kibana_sources = sources;
                 cx.notify();
@@ -150,6 +187,11 @@ impl Panel {
             .ok();
         })
         .detach();
+    }
+
+    #[cfg(feature = "on-call-ui-harness")]
+    fn refresh_harness(&mut self, cx: &mut Context<Self>) {
+        self.start_refresh(cx);
     }
 
     fn toggle_k8s(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
@@ -171,6 +213,10 @@ impl Panel {
     }
 
     fn refresh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.start_refresh(cx);
+    }
+
+    fn start_refresh(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -187,10 +233,14 @@ impl Panel {
                 return;
             }
         };
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        let generation = self.refresh_generation;
         self.busy = true;
         self.notice = None;
         let cancel = backend::cancellation_flag();
+        let k8s_cancel = Cancel::new();
         self.cancel = Some(cancel.clone());
+        self.k8s_cancel = Some(k8s_cancel.clone());
         let mut profile = self.profile.clone();
         profile.window = self.window_preset;
         let window_bounds = window_for_profile(&profile, time::OffsetDateTime::now_utc());
@@ -212,23 +262,29 @@ impl Panel {
                     .map(|saved| (binding.clone(), saved.clone()))
             })
             .collect();
+        let executor = cx.background_executor().clone();
         cx.notify();
         self._tasks.push(cx.spawn(async move |this, cx| {
             let mut kibana_jobs = Vec::new();
-            for (binding, saved) in kibana_plan {
-                let identity = saved.credential_url(&vault);
-                let Some(credentials) =
-                    this.update(cx, |_, cx| cx.read_credentials(&identity)).ok()
-                else {
-                    continue;
-                };
-                if let Ok(Some((_, bytes))) = credentials.await {
-                    if let Ok(key) = ApiKey::new(bytes) {
-                        kibana_jobs.push((binding, saved, key));
+            #[cfg(feature = "on-call-ui-harness")]
+            let synthetic_kibana = harness::synthetic_kibana_enabled();
+            #[cfg(not(feature = "on-call-ui-harness"))]
+            let synthetic_kibana = false;
+            if !synthetic_kibana {
+                for (binding, saved) in kibana_plan {
+                    let identity = saved.credential_url(&vault);
+                    let Some(credentials) =
+                        this.update(cx, |_, cx| cx.read_credentials(&identity)).ok()
+                    else {
+                        continue;
+                    };
+                    if let Ok(Some((_, bytes))) = credentials.await {
+                        if let Ok(key) = ApiKey::new(bytes) {
+                            kibana_jobs.push((binding, saved, key));
+                        }
                     }
                 }
             }
-            let k8s_cancel = Cancel::new();
             let mut snapshot = RefreshSnapshot::default();
             for source in profile
                 .kubernetes
@@ -238,12 +294,24 @@ impl Panel {
                 if k8s_cancel.is_cancelled() || cancel.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                match backend::refresh_kubernetes(reader.clone(), &contexts, source, &k8s_cancel) {
+                match backend::refresh_kubernetes(
+                    reader.clone(),
+                    &contexts,
+                    source,
+                    &k8s_cancel,
+                    &cancel,
+                    &executor,
+                )
+                .await
+                {
                     Ok(outcome) => {
                         snapshot.kubernetes.push(outcome.digest);
                         snapshot.findings.extend(outcome.findings);
                     }
                     Err(failure) => {
+                        if matches!(failure, okilum_core::kubernetes::Failure::Cancelled) {
+                            break;
+                        }
                         snapshot.findings.push(
                             okilum_core::on_call_shift::RawFinding::unknown_kubernetes(
                                 &source.region,
@@ -255,31 +323,47 @@ impl Panel {
                 }
             }
             for binding in profile.kibana.iter().filter(|b| kibana_ids.contains(&b.id)) {
-                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) || k8s_cancel.is_cancelled() {
                     break;
                 }
-                let Some((_, saved, key)) =
-                    kibana_jobs.iter().find(|(job, _, _)| job.id == binding.id)
-                else {
-                    snapshot
-                        .findings
-                        .push(okilum_core::on_call_shift::RawFinding::unknown_kibana(
-                            &binding.region,
-                            if kibana_sources.iter().any(|s| s.id == binding.source_id) {
-                                "Authentication required"
-                            } else {
-                                "Unavailable"
-                            },
-                        ));
-                    continue;
+                let outcome = if synthetic_kibana {
+                    Ok(harness::refresh_kibana(binding, &profile, &window_bounds))
+                } else {
+                    let Some((_, saved, key)) =
+                        kibana_jobs.iter().find(|(job, _, _)| job.id == binding.id)
+                    else {
+                        snapshot.findings.push(
+                            okilum_core::on_call_shift::RawFinding::unknown_kibana(
+                                &binding.region,
+                                if kibana_sources.iter().any(|s| s.id == binding.source_id) {
+                                    "Authentication required"
+                                } else {
+                                    "Unavailable"
+                                },
+                            ),
+                        );
+                        continue;
+                    };
+                    backend::refresh_kibana(
+                        saved,
+                        binding,
+                        &profile,
+                        key.clone(),
+                        &window_bounds,
+                        cancel.clone(),
+                        &executor,
+                    )
+                    .await
                 };
-                let flag = cancel.clone();
-                match backend::refresh_kibana(saved, binding, key.clone(), &window_bounds, flag) {
+                match outcome {
                     Ok(outcome) => {
                         snapshot.kibana.push(outcome.digest);
                         snapshot.findings.extend(outcome.findings);
                     }
                     Err(error) => {
+                        if error.to_string().contains("cancelled") {
+                            break;
+                        }
                         snapshot.findings.push(
                             okilum_core::on_call_shift::RawFinding::unknown_kibana(
                                 &binding.region,
@@ -288,6 +372,19 @@ impl Panel {
                         );
                     }
                 }
+            }
+            if cancel.load(std::sync::atomic::Ordering::Acquire) || k8s_cancel.is_cancelled() {
+                let _ = this.update(cx, |this, cx| {
+                    if generation != this.refresh_generation {
+                        return;
+                    }
+                    this.busy = false;
+                    this.cancel = None;
+                    this.k8s_cancel = None;
+                    this.status_line = "Refresh cancelled".into();
+                    cx.notify();
+                });
+                return;
             }
             let now = time::OffsetDateTime::now_utc();
             let (digest, incidents, suggested) = assemble(&profile, snapshot, now);
@@ -298,25 +395,40 @@ impl Panel {
                 digest.kibana.len(),
                 incidents.len()
             );
+            let ready = std::env::var_os("OKILUM_ON_CALL_HARNESS_READY").map(PathBuf::from);
             let _ = this.update(cx, |this, cx| {
+                if generation != this.refresh_generation {
+                    return;
+                }
                 this.busy = false;
                 this.cancel = None;
+                this.k8s_cancel = None;
                 this.incidents = incidents;
                 this.suggested = suggested;
                 this.handover_preview = handover;
                 this.status_line = status;
                 cx.notify();
             });
+            if let Some(path) = ready {
+                let _ = std::fs::write(path, b"ready\n");
+            }
         }));
     }
 
     fn stop_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
         if let Some(flag) = &self.cancel {
             backend::cancel(flag);
         }
-        self.busy = false;
-        self.status_line = "Refresh cancelled".into();
-        cx.notify();
+        if let Some(cancel) = self.k8s_cancel.take() {
+            cancel.cancel();
+        }
+        if self.busy {
+            self.busy = false;
+            self.cancel = None;
+            self.status_line = "Refresh cancelled".into();
+            cx.notify();
+        }
     }
 
     fn copy_handover(&mut self, window: &mut Window, cx: &mut Context<Self>) {

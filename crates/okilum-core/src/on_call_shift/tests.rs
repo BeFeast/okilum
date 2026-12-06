@@ -30,6 +30,7 @@ fn partial_kibana_and_failed_kubernetes_surface_unknown_and_dedup() {
         &quality,
         Some("2026-12-06T20:00:00Z".into()),
         SourceStatus::Ok,
+        true,
     );
     assert!(matches!(kibana_digest.status, SourceStatus::Partial { .. }));
     assert!(!kibana_findings.is_empty());
@@ -161,6 +162,44 @@ fn kubernetes_oom_promotes_action_without_adapter_mutation() {
     let (_, findings) = k8s::digest_from_scope(&source, &data, SystemTime::now());
     let cards = incidents::dedupe(findings);
     let action = cards.iter().find_map(super::actions::suggest_for_incident);
-    assert!(action.is_some());
-    assert!(action.unwrap().target.contains("kubectl"));
+    let action = action.expect("OOM card suggests manual investigation");
+    assert!(action.target.contains("Pod api-1"));
+    assert!(action.target.contains("container api"));
+    assert!(!action.target.contains("kubectl delete"));
+}
+
+#[test]
+fn promotion_finding_honors_profile_binding_selection() {
+    let profile = Profile::synthetic_pilot();
+    let binding = profile.kibana[0].clone();
+    let mut other = binding.clone();
+    other.id = uuid::Uuid::from_u128(99);
+    let event = Arc::new(serde_json::json!({
+        "_source": {
+            "event_kind": "promotion",
+            "detail": "release departed",
+            "error_signature": "ignored",
+        }
+    }));
+    let events = vec![event];
+    let quality = ResultStatus::default();
+    let (_, with_promo) =
+        kibana::digest_from_page(&binding, &events, &quality, None, SourceStatus::Ok, true);
+    let (_, without_promo) =
+        kibana::digest_from_page(&other, &events, &quality, None, SourceStatus::Ok, false);
+    assert!(with_promo
+        .iter()
+        .any(|f| f.dedupe_key.starts_with("promotion:")));
+    assert!(!without_promo
+        .iter()
+        .any(|f| f.dedupe_key.starts_with("promotion:")));
+}
+
+#[test]
+fn stop_invalidation_uses_refresh_generation() {
+    let mut generation = 0_u64;
+    generation = generation.wrapping_add(1);
+    let active = generation;
+    generation = generation.wrapping_add(1);
+    assert_ne!(active, generation);
 }

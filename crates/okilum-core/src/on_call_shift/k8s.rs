@@ -75,6 +75,7 @@ pub fn digest_from_scope(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn digest_from_slots(
     source: &KubernetesSource,
     connection: &Connection,

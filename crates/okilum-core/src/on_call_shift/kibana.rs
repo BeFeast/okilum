@@ -67,6 +67,7 @@ pub fn digest_from_page(
     quality: &ResultStatus,
     observed_at: Option<String>,
     connectivity: SourceStatus,
+    track_promotion: bool,
 ) -> (KibanaDigest, Vec<RawFinding>) {
     let loaded_rows = events.len();
     let mut signatures: BTreeMap<String, usize> = BTreeMap::new();
@@ -96,7 +97,7 @@ pub fn digest_from_page(
                 *correlations.entry(id).or_default() += 1;
             }
         }
-        if promotion.is_none() {
+        if track_promotion && promotion.is_none() {
             if let (Some(field), Some(value)) = (
                 binding.promotion_marker_field.as_deref(),
                 binding.promotion_marker_value.as_deref(),

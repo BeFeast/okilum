@@ -3,8 +3,9 @@
 Read-only one-shift digest over configured Kubernetes scopes and saved Kibana
 sources. Kubernetes uses the typed read adapter and workspace loader; Kibana uses
 the internal-search transport and session or OS-stored API keys. Production
-changes are not executed in Okilum: suggested `kubectl` targets are copy-only
-hints with a post-check via Refresh.
+changes are not executed in Okilum: suggested actions describe manual
+investigation steps (pod and container named separately) with a post-check via
+Refresh. Okilum does not emit delete or restart command snippets.
 
 ## Entry
 
@@ -37,6 +38,9 @@ clipboard.
 ## Tests
 
 Synthetic unit tests live in `crates/okilum-core/src/on_call_shift/tests.rs`.
-They cover partial Kibana quality, unavailable Kubernetes, deduplication and
-read-only suggested actions. Native GUI acceptance is not part of the synthetic
-suite; macOS install smoke remains a separate operator check.
+They cover partial Kibana quality, unavailable Kubernetes, deduplication,
+promotion binding selection, and read-only suggested actions. Native acceptance
+uses the non-publishing `on-call-ui-harness` feature with
+`OKILUM_ON_CALL_SYNTHETIC` or `OKILUM_ON_CALL_HARNESS` (`acceptance/on-call-shift.yaml`,
+`acceptance/on-call-shift-stop.yaml`). macOS install smoke remains a separate
+operator check.
