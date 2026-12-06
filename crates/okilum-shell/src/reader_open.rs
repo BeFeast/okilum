@@ -1413,7 +1413,7 @@ pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Res
         })
         .context("No file or vault was requested")?;
     let plain_open = opts.open_path.is_some() && opts.vault.is_none();
-    let path = if opts.open_path.is_some() {
+    let path = if opts.open_path.is_some() && !opts.existing_path_only {
         let (path, created) = resolve_explicit_path(&path, opts.vault.as_deref())?;
         opts.created_note |= created;
         path

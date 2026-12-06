@@ -1173,6 +1173,7 @@ impl Reader {
         let project = self.project_navigation.active.clone();
         let title: SharedString = match &project {
             Some(project) => project.name.clone().into(),
+            None if self.scratch_storage => "Drafts".into(),
             None => vault_name::shown(&self.vault_root, cx).into(),
         };
         let accent = project

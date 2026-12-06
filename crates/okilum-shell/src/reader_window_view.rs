@@ -399,37 +399,43 @@ impl Reader {
                             )
                         },
                     )
-                    .when(self.single_file && !self.read_only, |controls| {
-                        if let Some(vault) = &self.quick_viewer_vault {
-                            controls.child(
-                                Button::new("open-in-vault")
-                                    .debug_selector(|| "open-in-vault".into())
-                                    .label(reader_archive_vault::open_in_vault_label(&vault.name))
-                                    .tooltip(vault_name::path_tooltip(&vault.root))
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick_viewer_in_vault(window, cx);
-                                    })),
-                            )
-                        } else {
-                            controls.child(
-                                Button::new("open-folder-as-vault")
-                                    .debug_selector(|| "open-folder-as-vault".into())
-                                    .label("Open folder as vault")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.switch_window_mode(window, cx);
-                                    })),
-                            )
-                        }
-                    })
+                    .when(
+                        self.single_file && self.can_switch_window_mode(),
+                        |controls| {
+                            if let Some(vault) = &self.quick_viewer_vault {
+                                controls.child(
+                                    Button::new("open-in-vault")
+                                        .debug_selector(|| "open-in-vault".into())
+                                        .label(reader_archive_vault::open_in_vault_label(
+                                            &vault.name,
+                                        ))
+                                        .tooltip(vault_name::path_tooltip(&vault.root))
+                                        .small()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_quick_viewer_in_vault(window, cx);
+                                        })),
+                                )
+                            } else {
+                                controls.child(
+                                    Button::new("open-folder-as-vault")
+                                        .debug_selector(|| "open-folder-as-vault".into())
+                                        .label("Open folder as vault")
+                                        .small()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_window_mode(window, cx);
+                                        })),
+                                )
+                            }
+                        },
+                    )
                     .child(self.render_loading(cx))
                     .child(reader_feedback::button(cx))
                     .child(reader_more_menu(
                         self.vault_root.clone(),
                         self.selected_file().to_owned(),
                         self.sidebar.show_hidden,
-                        (!self.read_only).then(|| self.window_mode_label()),
+                        self.can_switch_window_mode()
+                            .then(|| self.window_mode_label()),
                         cx.entity().downgrade(),
                         cx,
                     ))

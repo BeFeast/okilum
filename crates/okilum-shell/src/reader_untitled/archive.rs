@@ -6,9 +6,9 @@ use super::{
 use anyhow::{ensure, Context as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use okilum_core::file_editor::FileEditor;
+use okilum_shell_kit::draft_storage::ARCHIVE;
 use std::{collections::HashSet, fs, io::ErrorKind};
 
-const ARCHIVE: &str = "drafts-archive";
 pub(super) const RESTORED: &str = ".okilum-draft-restored";
 const DAY: u64 = 86_400;
 
@@ -416,7 +416,7 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
         && opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
-        for ((root, note), _) in reader_open_windows::load_session_windows(&session) {
+        for ((root, note), _) in reader_open_windows::load_recorded_windows(&session) {
             if let Some(note) = note {
                 startup.push(root.join(note));
             }

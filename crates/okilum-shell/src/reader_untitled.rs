@@ -8,20 +8,18 @@
 //! «Unsaved» badge until Save puts it in a chosen folder. Save proposes the
 //! folder of the file the draft was created from.
 use super::*;
+use okilum_shell_kit::draft_storage::{ACTIVE as DIRECTORY, METADATA as META};
 use serde::{Deserialize, Serialize};
 
 pub(super) mod archive;
 pub(super) mod discard;
 pub(super) mod types;
 
-/// Below the session directory; never inside a vault or an index.
-const DIRECTORY: &str = "untitled";
 /// The one document of a Markdown draft folder, the default type. A draft
 /// of another type (#3474) is `Untitled.<extension>`; `document` finds it.
 pub(super) const FILE: &str = "Untitled.md";
 /// The name of every draft document, before its extension.
 pub(super) use okilum_shell_kit::draft_types::STEM;
-const META: &str = "draft.json";
 /// Written when Save put the text and attachments elsewhere: a manifest of
 /// exactly what was saved. It counts only while it still matches the folder.
 const SAVED: &str = "saved";
@@ -1208,23 +1206,19 @@ impl Reader {
         if self.single_file && self.vault_root.join(self.selected_file()) == file {
             return;
         }
+        let existing_path_only = self.session_directory.as_deref().is_some_and(|state| {
+            okilum_shell_kit::draft_storage::Storage::new(state).contains(&file)
+        });
+        let opts = Opts {
+            open_path: Some(file),
+            single_file: true,
+            existing_path_only,
+            session_directory: self.session_directory.clone(),
+            ..Default::default()
+        };
         if self.single_file {
-            self.start_loading(
-                Opts {
-                    open_path: Some(file),
-                    single_file: true,
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
+            self.start_loading(opts, window, cx);
         } else {
-            let opts = Opts {
-                open_path: Some(file),
-                single_file: true,
-                session_directory: self.session_directory.clone(),
-                ..Default::default()
-            };
             // Window reuse inspects all Readers, including this one once its
             // current update has ended.
             cx.defer(move |cx| {

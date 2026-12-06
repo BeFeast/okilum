@@ -283,6 +283,11 @@ impl ReadingHistory {
         if history.schema != SCHEMA {
             return Err(InvalidHistory.into());
         }
+        let scratch = crate::draft_storage::Storage::new(directory);
+        history
+            .last_documents
+            .retain(|root, _| !scratch.contains(root));
+        history.quick_roots.retain(|root| !scratch.contains(root));
         for (root, document) in &history.last_documents {
             validate_document(root, document).map_err(|_| InvalidHistory)?;
         }
@@ -297,10 +302,14 @@ impl ReadingHistory {
         history
             .last_opened
             .retain(|root, _| history.last_documents.contains_key(root));
-        history.quick_files.retain(|(file, _)| file.is_absolute());
         history
-            .recent_documents
-            .retain(|doc| !doc.path.is_empty() && validate_document(&doc.root, &doc.path).is_ok());
+            .quick_files
+            .retain(|(file, _)| file.is_absolute() && !scratch.contains(file));
+        history.recent_documents.retain(|doc| {
+            !doc.path.is_empty()
+                && validate_document(&doc.root, &doc.path).is_ok()
+                && !scratch.contains(&doc.root.join(&doc.path))
+        });
         history
             .network_roots
             .retain(|root| history.last_documents.contains_key(root));
@@ -343,6 +352,9 @@ impl ReadingHistory {
         single_file: bool,
         opened_at: Option<u64>,
     ) -> Result<()> {
+        if crate::draft_storage::Storage::new(directory).contains(root) {
+            return Ok(());
+        }
         // #3208: a folder nobody chooses as a vault (a test fixture, a temp
         // or app-support folder) keeps its last note but is never listed or
         // reopened at startup from the user's own history.
@@ -747,6 +759,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stale_draft_entries_cannot_override_history_or_touch_draft_files() {
+        use crate::draft_storage::{ACTIVE, METADATA};
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let vault = fixture.path().join("orchard");
+        let missing = state.join(ACTIVE).join("missing");
+        let live = state.join(ACTIVE).join("live");
+        fs::create_dir_all(&missing).unwrap();
+        fs::create_dir_all(&live).unwrap();
+        fs::write(missing.join(METADATA), "{}").unwrap();
+        fs::write(missing.join("attachment.txt"), "Keep attachment").unwrap();
+        fs::write(live.join("Untitled.md"), "Keep draft").unwrap();
+        ReadingHistory::record_opened(&state, &vault, "Harvest.md", false, None, false).unwrap();
+        ReadingHistory::record_opened(&state, &missing, "Untitled.md", false, None, false).unwrap();
+        // Last vault in a legacy snapshot, including a default set in error.
+        let mut legacy: ReadingHistory =
+            serde_json::from_slice(&fs::read(state.join(FILE)).unwrap()).unwrap();
+        legacy.default_root = Some(missing.clone());
+        legacy.persist(&state).unwrap();
+        let previous = fs::read(state.join(FILE)).unwrap();
+
+        ReadingHistory::record_document_mode(&state, &live, "Untitled.md", true).unwrap();
+        assert_eq!(
+            ReadingHistory::startup_roots(&state).unwrap(),
+            (Some(vault.clone()), vec![vault.clone()])
+        );
+        assert_eq!(ReadingHistory::default_vault(&state).unwrap(), None);
+        let recent = ReadingHistory::recent_documents(&state).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].root, vault);
+        assert!(ReadingHistory::quick_files(&state).unwrap().is_empty());
+        assert_eq!(fs::read(state.join(FILE)).unwrap(), previous);
+        assert_eq!(
+            fs::read_to_string(missing.join("attachment.txt")).unwrap(),
+            "Keep attachment"
+        );
+        assert!(missing.join(METADATA).is_file());
+        assert!(!missing.join("Untitled.md").exists());
+        assert_eq!(
+            fs::read_to_string(live.join("Untitled.md")).unwrap(),
+            "Keep draft"
+        );
     }
     #[test]
     fn issue3208_no_history_environment_values() {

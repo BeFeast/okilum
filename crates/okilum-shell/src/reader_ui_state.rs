@@ -581,7 +581,7 @@ impl Reader {
         };
         if self.ui_state.last.as_ref() != Some(&saved) || (active && !self.ui_state.active) {
             self.ui_state.last = Some(saved.clone());
-            record(&self.vault_root, saved, active, cx);
+            record(&self.vault_root, saved, active && !self.scratch_storage, cx);
         }
         self.set_ui_active(active, cx);
     }
