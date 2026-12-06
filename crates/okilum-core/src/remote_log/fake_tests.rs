@@ -108,7 +108,7 @@ fn split_post_on_inherited_nonblocking_socket_waits_for_body() {
     accepted.set_nonblocking(true).unwrap();
     client.write_all(b"POST /internal/search/es HTTP/1.1\r\nAuthorization: ApiKey test-secret\r\nkbn-xsrf: true\r\nelastic-api-version: 1\r\nx-elastic-internal-origin: Kibana\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n").unwrap();
     let state = Arc::new(Mutex::new(State::default()));
-    let task = thread::spawn(move || respond(accepted, state));
+    let task = thread::spawn(move || respond(accepted, state, None));
     thread::sleep(Duration::from_millis(80));
     client.write_all(b"{}").unwrap();
     let mut response = String::new();
