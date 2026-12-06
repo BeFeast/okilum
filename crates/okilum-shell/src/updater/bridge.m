@@ -21,7 +21,6 @@ static TSReport TSReporter;
 static BOOL TSPreparingAbandoned;
 static BOOL TSRetryAfterCycle;
 static BOOL TSRetryDownload;
-static BOOL TSRetryForeground;
 typedef bool (*TSAutomaticAdmission)(bool automatic);
 static TSAutomaticAdmission TSAdmitAutomatic;
 static void TSSend(int kind, NSString *text) {
@@ -327,8 +326,8 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
     BOOL restart = TSRestartAfterCycle && !error;
     BOOL retry = TSRetryAfterCycle;
     BOOL retryDownload = TSRetryDownload;
-    BOOL retryForeground = TSRetryForeground;
     TSRetryAfterCycle = NO;
+    TSRetryDownload = NO;
     if (TSRestartAfterCycle && error) {
         // No replacement will start: a carried-over Restart cannot continue.
         TSEndReplacement();
@@ -345,9 +344,11 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
         void (^quit)(BOOL) = TSQuitAfterCycle; TSQuitAfterCycle = nil;
         dispatch_async(dispatch_get_main_queue(), ^{ quit(YES); });
     } else if (retry) {
+        // The explicit Retry becomes visible only now, when its new cycle can
+        // actually run. Checking also reopens Rust's timed-out attempt state.
+        TSSend(9, nil);
         TSInstallRequested = retryDownload;
-        if (retryForeground) [updater checkForUpdates];
-        else [updater checkForUpdatesInBackground];
+        [updater checkForUpdates];
     } else if (restart) {
         if (TSReplacementForeground) [updater checkForUpdates];
         else [updater checkForUpdatesInBackground];
@@ -528,8 +529,9 @@ static TSTerminationDelegate *TSTermination;
     __weak TSUserDriver *weakSelf = self;
     TSCheckFreshness(self.item, self.foreground, ^(BOOL current, NSError *error) {
         TSUserDriver *driver = weakSelf;
-        if (!driver || driver.generation != generation) return;
+        if (!driver || driver.generation != generation || TSPreparingAbandoned) return;
         driver.verifying = NO;
+        driver.preparing = NO;
         if (!current) { [driver cancelForReplacement:reply error:error]; return; }
         driver.restartReply = reply;
         if (driver.quitReply) {
@@ -570,8 +572,9 @@ static TSTerminationDelegate *TSTermination;
     __weak TSUserDriver *weakSelf = self;
     TSCheckFreshness(self.item, self.foreground, ^(BOOL current, NSError *error) {
         TSUserDriver *driver = weakSelf;
-        if (!driver || driver.generation != generation) return;
+        if (!driver || driver.generation != generation || TSPreparingAbandoned) return;
         driver.verifying = NO;
+        driver.preparing = NO;
         if (!driver.restartReply && !driver.retryTermination) return;
         if (!current) {
             if (driver.restartReply) [driver cancelForReplacement:driver.restartReply error:error];
@@ -598,6 +601,7 @@ static TSTerminationDelegate *TSTermination;
         if (!driver || driver.generation != generation || !driver.verifying) return;
         driver.generation += 1;
         driver.verifying = NO;
+        driver.preparing = NO;
         driver.restartRequested = NO;
         TSRestartWhenReady = NO;
         driver.verifiedRestart = NO;
@@ -726,11 +730,11 @@ void okilum_updater_set_automatic_admission(TSAutomaticAdmission admit) { TSAdmi
 bool okilum_updater_check(bool download, bool foreground) {
     if (TSUpdater && TSPreparingAbandoned) {
         if (TSUpdater.sessionInProgress) {
-            // Retry is a fresh user action, but Sparkle still owns the old
-            // extraction session. Start exactly one replacement at cycle end.
+            // Only an explicit foreground Retry may queue. Focus/Interval can
+            // neither replace nor downgrade the user's requested download.
+            if (!foreground) return false;
             TSRetryAfterCycle = YES;
-            TSRetryDownload = download;
-            TSRetryForeground = foreground;
+            TSRetryDownload = TSRetryDownload || download;
             // Not started yet: keep the final timed-out UI, not another spinner.
             return false;
         }
@@ -774,30 +778,38 @@ void okilum_updater_set_mode(int mode) {
 bool okilum_updater_can_cancel(void) { return TSDriver.cancellation != nil || TSDriver.restartReply != nil; }
 void okilum_updater_cancel(void) { [TSDriver cancel]; }
 
+bool okilum_updater_install_authorized(void) {
+    return TSGuardRequested || TSDriver.verifiedRestart || TSTermination.verifiedQuit;
+}
+
+static void TSAbandonPreparing(void) {
+    if (!TSDriver || (!TSDriver.preparing && !TSDriver.verifying)) return;
+    if (okilum_updater_install_authorized()) return;
+    TSPreparingAbandoned = YES;
+    TSCancelledCycle = YES;
+    TSInstallRequested = NO;
+    TSRestartAfterCycle = NO;
+    TSRestartWhenReady = NO;
+    TSDriver.generation += 1; // invalidate both freshness completions
+    TSDriver.preparing = NO;
+    TSDriver.verifying = NO;
+    TSDriver.restartRequested = NO;
+    TSDriver.retryTermination = nil;
+    TSDriver.verifiedRestart = NO;
+    TSGuardRequested = NO;
+    if (TSDriver.quitReply) {
+        void (^quit)(BOOL) = TSDriver.quitReply;
+        TSDriver.quitReply = nil;
+        quit(NO);
+    }
+    // Extraction offers no cancellation callback. If Ready was already
+    // presented, Skip now; otherwise showReady... does it when it arrives.
+    if (TSDriver.restartReply) [TSDriver cancel];
+}
+
 void okilum_updater_abandon_preparing(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!TSDriver || (!TSDriver.preparing && !TSDriver.verifying)) return;
-        TSPreparingAbandoned = YES;
-        TSCancelledCycle = YES;
-        TSInstallRequested = NO;
-        TSRestartAfterCycle = NO;
-        TSRestartWhenReady = NO;
-        TSDriver.generation += 1; // invalidate both freshness completions
-        TSDriver.preparing = NO;
-        TSDriver.verifying = NO;
-        TSDriver.restartRequested = NO;
-        TSDriver.retryTermination = nil;
-        TSDriver.verifiedRestart = NO;
-        TSGuardRequested = NO;
-        if (TSDriver.quitReply) {
-            void (^quit)(BOOL) = TSDriver.quitReply;
-            TSDriver.quitReply = nil;
-            quit(NO);
-        }
-        // Extraction offers no cancellation callback. If Ready was already
-        // presented, Skip now; otherwise showReady... does it when it arrives.
-        if (TSDriver.restartReply) [TSDriver cancel];
-    });
+    if (NSThread.isMainThread) TSAbandonPreparing();
+    else dispatch_async(dispatch_get_main_queue(), ^{ TSAbandonPreparing(); });
 }
 
 bool okilum_updater_beta(void) {
@@ -853,7 +865,8 @@ bool okilum_updater_restart(void) {
 // consume the install continuation. Repeated UI clicks cannot bypass them.
 bool okilum_updater_finish_restart(void) {
     NSCAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
-    if ((!TSDriver.restartReply && !TSDriver.retryTermination) || TSDriver.verifying || !TSDriver.verifiedRestart || !TSGuardRequested) return false;
+    if (TSPreparingAbandoned || (!TSDriver.restartReply && !TSDriver.retryTermination) || TSDriver.verifying || !TSDriver.verifiedRestart || !TSGuardRequested) return false;
+    TSDriver.preparing = NO;
     TSDriver.verifiedRestart = NO;
     TSGuardRequested = NO;
     if (TSDriver.quitReply) {
@@ -877,7 +890,6 @@ bool okilum_updater_finish_restart(void) {
         if (TSDriver.generation == generation && TSDriver.retryTermination) TSSend(10, nil);
         return true;
     }
-    TSDriver.preparing = NO;
     void (^continuation)(SPUUserUpdateChoice) = TSDriver.restartReply;
     TSDriver.restartReply = nil;
     // Clear retained handlers before consuming the verified continuation.

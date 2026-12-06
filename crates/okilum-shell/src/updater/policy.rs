@@ -124,6 +124,63 @@ pub(super) fn set_fallback_dns_enabled(enabled: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A terminal Windows result becomes visible only if its attempt is still
+/// current. Rejected publication must revoke the package before the worker
+/// releases the check gate.
+#[cfg(any(windows, test))]
+pub(super) fn publish_or_cleanup(publish: impl FnOnce() -> bool, cleanup: impl FnOnce()) -> bool {
+    let published = publish();
+    if !published {
+        cleanup();
+    }
+    published
+}
+
+/// Windows serializes its worker and a timeout Retry in one lock. The handoff
+/// either takes the queued retry or lets the caller claim the idle gate; it
+/// cannot leave a retry armed for an unrelated later check.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(super) struct CheckGate {
+    busy: bool,
+    retry: Option<bool>,
+}
+#[cfg(any(windows, test))]
+impl CheckGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            busy: false,
+            retry: None,
+        }
+    }
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy
+    }
+    pub(super) fn claim(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        true
+    }
+    pub(super) fn start(&mut self, download: bool, timed_out: bool) -> bool {
+        if !self.claim() {
+            if timed_out {
+                self.retry = Some(self.retry.unwrap_or(false) || download);
+            }
+            return false;
+        }
+        true
+    }
+    pub(super) fn finish(&mut self) -> Option<bool> {
+        self.busy = false;
+        self.retry.take()
+    }
+    pub(super) fn release(&mut self) {
+        self.busy = false;
+    }
+}
+
 /// A cancelled transfer keeps its single-flight claim until its worker exits.
 /// Final publication and cancellation use the same lock, so a late cancel
 /// cannot leave a cancelled package marked Ready (or clobber a completed one).
@@ -187,6 +244,55 @@ mod tests {
         save_fallback_dns(true, &path).unwrap();
         assert!(read_fallback_dns(&path));
     }
+    #[test]
+    fn rejected_terminal_publication_revokes_ready_package() {
+        let mut ready = true;
+        let mut discarded = false;
+        assert!(!publish_or_cleanup(
+            || false,
+            || {
+                ready = false;
+                discarded = true;
+            },
+        ));
+        assert!(!ready);
+        assert!(discarded);
+
+        let mut cleaned_current = false;
+        assert!(publish_or_cleanup(|| true, || cleaned_current = true));
+        assert!(
+            !cleaned_current,
+            "a current Ready keeps its verified package"
+        );
+    }
+
+    #[test]
+    fn retry_handoff_has_no_lost_or_stale_wakeup() {
+        let mut gate = CheckGate::new();
+        assert!(gate.start(false, false));
+        assert!(!gate.start(true, true));
+        assert!(
+            !gate.start(false, true),
+            "an automatic check cannot downgrade the queued download"
+        );
+        assert_eq!(gate.finish(), Some(true));
+        assert!(!gate.is_busy());
+        assert!(gate.start(false, false));
+        assert_eq!(gate.finish(), None, "the retry was consumed exactly once");
+
+        assert!(gate.start(false, false));
+        assert_eq!(gate.finish(), None);
+        assert!(
+            gate.start(true, true),
+            "a retry arriving after worker release claims the idle gate directly"
+        );
+        assert_eq!(
+            gate.finish(),
+            None,
+            "no flag remains for an unrelated check"
+        );
+    }
+
     #[test]
     fn cancellation_cannot_publish_ready_and_next_transfer_starts_clean() {
         let download = Download::default();

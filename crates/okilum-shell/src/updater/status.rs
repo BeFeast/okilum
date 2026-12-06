@@ -75,13 +75,18 @@ impl UpdateState {
         } else {
             self.preparing_since = None;
         }
+        if matches!(status, CheckStatus::Downloading(_)) && self.attempt_started.is_none() {
+            self.attempt_started = Some(now);
+        }
         if matches!(
             status,
             CheckStatus::Idle
                 | CheckStatus::UpToDate(_)
+                | CheckStatus::Available(_)
                 | CheckStatus::Ready
                 | CheckStatus::Note(_)
                 | CheckStatus::Failed(_)
+                | CheckStatus::Restarting
                 | CheckStatus::RestartRetry(_)
                 | CheckStatus::Relaunched
         ) {
@@ -437,6 +442,38 @@ mod tests {
             state.status,
             CheckStatus::Failed(PREPARING_TIMEOUT_MESSAGE.into())
         );
+    }
+
+    #[test]
+    fn ask_mode_download_gets_a_fresh_deadline_after_available() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Available("0.1.9999".into()),
+            start + Duration::from_secs(1),
+        ));
+        // A later user action can continue in the native driver without a new
+        // Checking callback. Its download clock starts here, not at discovery.
+        state.set_at(
+            CheckStatus::Downloading(Some(0)),
+            start + Duration::from_secs(120),
+        );
+        state.set_at(CheckStatus::Preparing, start + Duration::from_secs(121));
+        assert!(!state.expire_preparing_at(start + Duration::from_secs(121)));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(166)));
+    }
+
+    #[test]
+    fn restarting_does_not_inherit_the_old_check_deadline() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        state.set_at(CheckStatus::Checking, start);
+        state.set_at(CheckStatus::Restarting, start + Duration::from_secs(90));
+        state.set_at(CheckStatus::Preparing, start + Duration::from_secs(91));
+        assert!(!state.expire_preparing_at(start + Duration::from_secs(91)));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(136)));
     }
 
     #[test]
