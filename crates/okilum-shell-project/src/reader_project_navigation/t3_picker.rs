@@ -46,6 +46,8 @@ pub struct Directory {
     portfolio_load: Option<Task<()>>,
     portfolio_entries: Option<Vec<T3Entry>>,
     selected_portfolio_folder: Option<T3Entry>,
+    folder_manager_entry: Option<T3Entry>,
+    folder_manager_error: Option<&'static str>,
     projects: BTreeMap<String, okilum_t3::Project>,
     local_managers: BTreeSet<String>,
     manager_bindings: manager::Bindings,
@@ -60,6 +62,8 @@ pub struct Directory {
     rules_reread: dashboard::RulesReread,
     linked: BTreeMap<String, linked::Machine>,
     linked_discovery_error: Option<String>,
+    linked_loading: bool,
+    shell_loaded: bool,
     linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
@@ -103,6 +107,10 @@ impl Directory {
         self.linked_retry.take();
         self.linked.clear();
         self.linked_discovery_error = None;
+        self.linked_loading = false;
+        self.shell_loaded = false;
+        self.folder_manager_entry = None;
+        self.folder_manager_error = None;
         self.gateway = None;
         self.client = None;
         self.identity = None;
@@ -413,6 +421,10 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                 )
                                 .await;
                                 this.update(cx, |host, cx| {
+                                    let directory = &mut host.navigation_mut().t3;
+                                    if directory.epoch == epoch {
+                                        directory.shell_loaded = true;
+                                    }
                                     publish_t3_picker(host, epoch, Some(rows), None, cx)
                                 })?;
                             }
@@ -634,6 +646,7 @@ pub fn enter_t3_project<H: Host>(host: &mut H, id: &str, window: &mut Window, cx
         };
         let project = entry.project.clone();
         nav.t3.selected_portfolio_folder = portfolio::is_folder_entry(id).then(|| entry.clone());
+        nav.t3.folder_manager_entry = None;
         nav.generation = nav.generation.wrapping_add(1);
         nav.t3.active_id = Some(id.to_owned());
         nav.t3.dashboard = Default::default();

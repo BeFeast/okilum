@@ -71,17 +71,26 @@ impl Portfolio {
         entry: &T3Entry,
         local_environment: Option<&str>,
     ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
+        if let Some(slug) = entry.id.strip_prefix(FOLDER_PREFIX) {
+            return self
+                .projects
+                .get_key_value(slug)
+                .filter(|(_, goal)| !goal.scratch && !goal.missing)
+                .map_or(Ok(None), |(slug, goal)| goal.manager(slug));
+        }
         match self.listed_by(entry, local_environment).as_slice() {
             [] => Ok(None),
-            [slug] => match self.projects[*slug].manager_thread.as_ref() {
-                None | Some(serde_yaml::Value::Null) => Ok(Some((slug, None))),
-                Some(value) => value
-                    .as_str()
-                    .map(|id| Some((*slug, Some(id))))
-                    .ok_or("Portfolio manager_thread must be a thread ID."),
-            },
+            [slug] => self.projects[*slug].manager(slug),
             _ => Err("More than one portfolio goal lists this T3 project."),
         }
+    }
+
+    /// A folder-only goal without a T3 project ID can address its Manager by
+    /// thread ID. An explicit project list still uses the normal picker
+    /// assignment rules, even when none of its projects is currently visible.
+    pub fn folder_manager_scope(&self, id: &str) -> Option<Option<&str>> {
+        let goal = self.projects.get(id.strip_prefix(FOLDER_PREFIX)?)?;
+        (!goal.scratch && !goal.missing && goal.t3.is_empty()).then_some(goal.env.as_deref())
     }
 
     pub fn source_present(vault: &Path) -> bool {
@@ -264,6 +273,23 @@ impl Portfolio {
             })
             .map(|(key, _)| key.as_str())
             .collect()
+    }
+}
+
+impl Goal {
+    fn manager<'a>(
+        &'a self,
+        slug: &'a str,
+    ) -> Result<Option<(&'a str, Option<&'a str>)>, &'static str> {
+        let id = match self.manager_thread.as_ref() {
+            None | Some(serde_yaml::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or("Portfolio manager_thread must be a thread ID.")?,
+            ),
+        };
+        Ok(Some((slug, id)))
     }
 }
 

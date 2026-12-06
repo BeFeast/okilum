@@ -13,6 +13,77 @@ pub(super) fn uses_native_view(folder: &Path, binding: &catalog::ManagerBinding)
 }
 
 impl Directory {
+    pub(super) fn folder_manager_loading(&self) -> bool {
+        self.error.is_none()
+            && self.active_entry().is_some_and(|entry| {
+                portfolio::is_folder_entry(&entry.id)
+                    && matches!(self.portfolio_manager(entry), Ok(Some((_, Some(_)))))
+                    && (!self.shell_loaded || self.linked_loading)
+            })
+    }
+
+    pub(super) fn folder_manager_link_error(&self, entry: &T3Entry) -> Option<&str> {
+        if entry.project.appearance.executor_project.is_some()
+            || !matches!(self.portfolio_manager(entry), Ok(Some((_, Some(_)))))
+        {
+            return None;
+        }
+        let scope = self.portfolio.as_ref()?.folder_manager_scope(&entry.id)?;
+        if let Some(scope) = scope {
+            if self
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.environment_id == scope)
+            {
+                return None;
+            }
+            self.linked_error(scope)
+                .or(self.linked_discovery_error.as_deref())
+        } else {
+            self.linked_discovery_error.as_deref()
+        }
+    }
+
+    /// Resolve the conversation and activity without changing the picker row's
+    /// identity or the folder it opens. Never select by folder or title.
+    pub(super) fn update_folder_manager(&mut self) {
+        let target = (|| {
+            let entry = self.entry(self.active_id.as_deref()?)?;
+            portfolio::is_folder_entry(&entry.id).then_some(entry)?;
+            let scope = self.portfolio.as_ref()?.folder_manager_scope(&entry.id)?;
+            let (_, Some(id)) = self.portfolio_manager(entry).ok()?? else {
+                return None;
+            };
+            let mut matches = self.all_entries().filter(|candidate| {
+                let identity = candidate.peer.as_ref().or(self.identity.as_ref());
+                !candidate.archived_in_picker()
+                    && scope
+                        .is_none_or(|scope| identity.is_some_and(|id| id.environment_id == scope))
+                    && self.thread_for(candidate, id).is_some_and(|thread| {
+                        thread.project_id == linked::raw_project_id(candidate)
+                            && thread.archived_at.is_none()
+                            && thread.deleted_at.is_none()
+                    })
+            });
+            let project = matches.next()?;
+            if matches.next().is_some() {
+                return Some(Err(
+                    "The bound thread exists on multiple machines. Set env in goals.yaml.",
+                ));
+            }
+            let mut routed = entry.clone();
+            routed.peer.clone_from(&project.peer);
+            routed.project.appearance.executor_project =
+                Some(linked::raw_project_id(project).into());
+            Some(Ok(routed))
+        })();
+        (self.folder_manager_entry, self.folder_manager_error) = match target {
+            Some(Ok(entry)) => (Some(entry), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
+    }
+
     pub(super) fn portfolio_manager<'a>(
         &'a self,
         entry: &T3Entry,
@@ -41,6 +112,10 @@ impl Directory {
     }
 
     pub(super) fn manager_for<'a>(&'a self, entry: &'a T3Entry) -> ManagerMatch<'a> {
+        let folder_only = portfolio::is_folder_entry(&entry.id);
+        if let (true, Some(error)) = (folder_only, self.folder_manager_error) {
+            return ManagerMatch::InvalidBinding(error);
+        }
         match self.portfolio_manager(entry) {
             Err(error) => return ManagerMatch::InvalidBinding(error),
             Ok(Some((slug, manager))) => {
@@ -69,6 +144,9 @@ impl Directory {
                 let Some(id) = manager else {
                     return ManagerMatch::None;
                 };
+                if folder_only && entry.project.appearance.executor_project.is_none() {
+                    return ManagerMatch::Unavailable(id);
+                }
                 return match self.thread_for(entry, id) {
                     Some(thread)
                         if thread.project_id == project
