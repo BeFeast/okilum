@@ -6347,6 +6347,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "okilum-draft-shortcut"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dispatch2",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-service-management",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "okilum-gpui"
 version = "0.1.0"
 dependencies = [
@@ -6498,6 +6513,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "okilum-appimage",
  "okilum-core",
+ "okilum-draft-shortcut",
  "okilum-gpui",
  "okilum-http",
  "okilum-paste",

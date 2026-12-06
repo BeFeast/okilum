@@ -5,7 +5,9 @@ use gpui_component::{
     input::{Input, InputState},
     v_flex,
 };
+#[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::io::Write as _;
 
 #[cfg(target_os = "linux")]
@@ -17,7 +19,7 @@ mod kde;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -30,7 +32,7 @@ pub(crate) use wayland::activate_wayland;
 #[cfg(target_os = "linux")]
 const DEFAULT: &str = "Ctrl+Alt+N";
 #[cfg(target_os = "macos")]
-const DEFAULT: &str = "Ctrl+Alt+Cmd+N";
+use okilum_draft_shortcut::{BindingStatus, Preference};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Shortcut {
@@ -130,6 +132,7 @@ const fn super_label() -> &'static str {
 #[cfg(target_os = "linux")]
 use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Deserialize, Serialize)]
 struct Preference {
     enabled: bool,
@@ -138,6 +141,7 @@ struct Preference {
     backend: Option<Kind>,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for Preference {
     fn default() -> Self {
         Self {
@@ -154,6 +158,8 @@ struct State {
     preference: Preference,
     busy: bool,
     error: Option<String>,
+    #[cfg(target_os = "macos")]
+    macos: BindingStatus,
     #[cfg(target_os = "linux")]
     output: async_channel::Sender<Event>,
     #[cfg(target_os = "linux")]
@@ -186,6 +192,8 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         .detach();
     }
 
+    #[cfg(target_os = "macos")]
+    let isolated = session.is_some() || reader_history::isolated_state_directory().is_some();
     let Some(directory) = session
         .clone()
         .or_else(|| reader_history::state_directory().ok())
@@ -193,7 +201,11 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         return;
     };
     let path = directory.join("draft-shortcut.json");
-    let (preference, error) = match read_preference(&path) {
+    #[cfg(target_os = "macos")]
+    let loaded = okilum_draft_shortcut::load(&path);
+    #[cfg(target_os = "linux")]
+    let loaded = read_preference(&path);
+    let (preference, error) = match loaded {
         Ok(preference) => (preference, None),
         Err(error) => (Preference::default(), Some(error.to_string())),
     };
@@ -204,6 +216,8 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         preference: preference.clone(),
         busy: false,
         error,
+        #[cfg(target_os = "macos")]
+        macos: BindingStatus::new(isolated),
         #[cfg(target_os = "linux")]
         output,
         #[cfg(target_os = "linux")]
@@ -228,14 +242,15 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         }
     })
     .detach();
-    let needs_setup = preference.enabled;
     #[cfg(target_os = "linux")]
-    let needs_setup = needs_setup || preference.backend.is_some();
-    if needs_setup {
+    if preference.enabled || preference.backend.is_some() {
         apply(preference, false, cx);
     }
+    #[cfg(target_os = "macos")]
+    macos::start(preference, cx);
 }
 
+#[cfg(target_os = "linux")]
 fn read_preference(path: &Path) -> anyhow::Result<Preference> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -284,6 +299,7 @@ fn open(session_directory: Option<PathBuf>, token: Option<String>, cx: &mut App)
     );
 }
 
+#[cfg(target_os = "linux")]
 fn persist(path: &Path, value: &Preference) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let parent = path
@@ -325,30 +341,7 @@ impl Record for Preference {
 }
 
 #[cfg(target_os = "macos")]
-fn apply(next: Preference, user_change: bool, cx: &mut App) {
-    let state = cx.global_mut::<State>();
-    let previous = state.preference.clone();
-    let result = (|| -> anyhow::Result<()> {
-        let key = Shortcut::parse(&next.combination)?;
-        if user_change {
-            persist(&state.path, &next)?;
-        }
-        if let Err(error) = macos::set(next.enabled.then_some(key)) {
-            if user_change {
-                persist(&state.path, &previous)?;
-            }
-            return Err(error);
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            state.preference = next;
-            state.error = None;
-        }
-        Err(error) => state.error = Some(error.to_string()),
-    }
-}
+use macos::apply;
 
 #[cfg(target_os = "linux")]
 fn apply(mut next: Preference, user_change: bool, cx: &mut App) {
@@ -499,7 +492,7 @@ impl Render for Panel {
         #[cfg(target_os = "linux")]
         let portal_description = state.portal_description.clone();
         #[cfg(target_os = "macos")]
-        let description = "Opens a Markdown draft while Okilum is running.";
+        let description = state.macos.description(enabled);
         #[cfg(target_os = "linux")]
         let description = match state.preference.backend {
             Some(Kind::Portal) => {

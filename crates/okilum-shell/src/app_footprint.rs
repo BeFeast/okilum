@@ -1811,23 +1811,30 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
         // journal first, the same boundary as a quit for an update, so the
         // purge settles what the editors hold (#3307). Otherwise nothing is
         // removed.
-        if let Err(error) = cx.update(crate::reader_update_restart::protect_editors) {
-            UNINSTALLING.store(false, Ordering::Relaxed);
-            let message = format!("{error:#}");
-            let shown = asking.update(cx, |_, window, cx| {
-                window.prompt(
-                    gpui::PromptLevel::Critical,
-                    "Okilum was not uninstalled",
-                    Some(message.as_str()),
-                    &["OK"],
-                    cx,
-                )
-            });
-            if let Ok(answer) = shown {
-                let _ = answer.await;
+        let hotkey = cx.update(|cx| {
+            crate::reader_update_restart::protect_editors(cx)?;
+            crate::draft_shortcut::macos::begin_uninstall(cx)
+        });
+        let hotkey = match hotkey {
+            Ok(hotkey) => hotkey,
+            Err(error) => {
+                UNINSTALLING.store(false, Ordering::Relaxed);
+                let message = format!("{error:#}");
+                let shown = asking.update(cx, |_, window, cx| {
+                    window.prompt(
+                        gpui::PromptLevel::Critical,
+                        "Okilum was not uninstalled",
+                        Some(message.as_str()),
+                        &["OK"],
+                        cx,
+                    )
+                });
+                if let Ok(answer) = shown {
+                    let _ = answer.await;
+                }
+                return;
             }
-            return;
-        }
+        };
         // No Sync action of this app (Settings, Fix, forwarded `okilum sync`
         // commands, background serving) may run from the helper's stop to the
         // quit: closed admission refuses even actions already queued.
@@ -1843,12 +1850,16 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                 macos_uninstall(
                     || objc2::rc::autoreleasepool(|_| prepare_bundle_trash()),
                     || {
-                        stop_sync_for_uninstall().map_err(|error| {
+                        let plan = stop_sync_for_uninstall().map_err(|error| {
                             diagnostic_error!(
                                 "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
                             );
                             anyhow::anyhow!(SYNC_STOP_FAILED)
-                        })
+                        })?;
+                        if let Some(path) = hotkey.as_deref() {
+                            okilum_draft_shortcut::unregister_for_uninstall(path)?;
+                        }
+                        Ok(plan)
                     },
                     macos_cli::owned_command,
                     |app| objc2::rc::autoreleasepool(|_| trash_bundle(app)),
@@ -1905,6 +1916,7 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                 // Okilum stays: admit Sync actions and serve paired computers again.
                 crate::reader_settings_sync::ADMISSION.reopen();
                 cx.update(crate::reader_settings_sync::serve_paired);
+                cx.update(crate::draft_shortcut::macos::cancel_uninstall);
                 UNINSTALLING.store(false, Ordering::Relaxed);
                 if let Ok(answer) = shown {
                     let _ = answer.await;

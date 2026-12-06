@@ -1,0 +1,215 @@
+#[path = "carbon.rs"]
+mod carbon;
+
+pub use crate::control::{bundle_of, listen};
+pub use crate::service::{agent_available, set_service, ServiceStatus};
+
+use crate::control::{same_bundle, socket};
+use crate::service::{adopt_agent, Agent};
+pub use carbon::{native_key, HotKey, Key};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Preference {
+    pub enabled: bool,
+    pub combination: String,
+    // Older installs store only the human-readable combination. The UI derives
+    // the Carbon codes before registering the service for the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_key: Option<Key>,
+}
+
+impl Default for Preference {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            combination: "Ctrl+Alt+Cmd+N".into(),
+            native_key: None,
+        }
+    }
+}
+
+pub fn load(path: &Path) -> Result<Preference> {
+    crate::preference::read(path)
+}
+
+/// Saves the preference, excluding the agent's compare-and-write.
+pub fn persist(path: &Path, value: &Preference) -> Result<()> {
+    crate::preference::write(path, value)
+}
+
+/// Saves `next` only while the file still holds `expected`; `apply` runs in
+/// between and returns the undo for a failed write. The agent's Apply.
+pub fn compare_and_persist<U: FnOnce() -> Result<()>>(
+    path: &Path,
+    expected: &Preference,
+    next: &Preference,
+    apply: impl FnOnce() -> Result<U>,
+) -> Result<()> {
+    crate::preference::compare_and_write(path, expected, next, apply)
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Probe,
+    Apply {
+        previous: Preference,
+        next: Preference,
+    },
+    /// Sent to an agent from another bundle location; it replies, then exits
+    /// successfully so launchd does not restart it.
+    Quit,
+}
+
+/// Every reply names the bundle the agent launches, so a moved app can tell
+/// that the running agent is not its own.
+#[derive(Serialize, Deserialize)]
+pub struct AgentState {
+    pub active: bool,
+    pub bundle: PathBuf,
+}
+
+fn write_line<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    serde_json::to_writer(&mut *stream, value)?;
+    stream.write_all(b"\n")?;
+    Ok(())
+}
+
+fn read_line<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+    let mut line = String::new();
+    BufReader::new(stream.take(4096)).read_line(&mut line)?;
+    anyhow::ensure!(line.ends_with('\n'), "Incomplete shortcut agent message");
+    Ok(serde_json::from_str(&line)?)
+}
+
+pub fn request(path: &Path, request: Request) -> Result<Option<AgentState>> {
+    let mut stream = match UnixStream::connect(socket(path)) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    write_line(&mut stream, &request)?;
+    let reply: Result<AgentState, String> = read_line(&mut stream)?;
+    reply.map(Some).map_err(anyhow::Error::msg)
+}
+
+pub fn serve(
+    listener: UnixListener,
+    path: PathBuf,
+    configure: fn(&Path, Preference, Preference) -> Result<()>,
+    state: fn() -> AgentState,
+) {
+    for mut stream in listener.incoming().flatten() {
+        if stream.set_read_timeout(Some(TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(TIMEOUT)).is_err()
+        {
+            continue;
+        }
+        let Ok(request) = read_line(&mut stream) else {
+            continue;
+        };
+        dispatch2::DispatchQueue::main().exec_sync({
+            let path = path.clone();
+            move || {
+                // A timed-out client can re-read the authoritative preference.
+                let quit = matches!(request, Request::Quit);
+                let reply = match request {
+                    Request::Probe | Request::Quit => Ok(()),
+                    Request::Apply { previous, next } => configure(&path, previous, next),
+                }
+                .map(|()| state())
+                .map_err(|error| format!("{error:#}"));
+                let _ = write_line(&mut stream, &reply);
+                if quit {
+                    // Exiting releases the lock, the socket and the hot key.
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+}
+
+pub struct BindingStatus {
+    pub service: ServiceStatus,
+    pub managed: bool,
+    pub agent_has_key: bool,
+    pub local_has_key: bool,
+    pub uninstalling: bool,
+}
+
+impl BindingStatus {
+    pub fn new(isolated: bool) -> Self {
+        Self {
+            service: ServiceStatus::Unavailable,
+            managed: !isolated && agent_available(),
+            agent_has_key: false,
+            local_has_key: false,
+            uninstalling: false,
+        }
+    }
+
+    pub fn description(&self, enabled: bool) -> &'static str {
+        if !enabled {
+            return "Opens a new Markdown draft.";
+        }
+        if self.agent_has_key {
+            return "This shortcut can also start Okilum.";
+        }
+        match (self.local_has_key, self.service) {
+            (true, ServiceStatus::ApprovalRequired) =>
+                "Works while Okilum is open. Allow Okilum under System Settings → General → Login Items & Extensions to use it after Quit.",
+            (true, _) => "Works while Okilum is open.",
+            (false, _) => "The system shortcut is unavailable.",
+        }
+    }
+}
+
+/// The service status and, when this bundle's agent answers, whether it holds
+/// the shortcut. An agent started from another location of Okilum.app is
+/// replaced by this bundle's agent.
+pub fn probe(path: &Path) -> Result<(ServiceStatus, Option<bool>)> {
+    let own = std::env::current_exe()?;
+    let own = bundle_of(&own).context("Okilum is outside its app bundle")?;
+    adopt_agent(
+        || load(path).is_ok_and(|preference| preference.enabled),
+        || {
+            Ok(match request(path, Request::Probe)? {
+                None => Agent::Missing,
+                Some(agent) if same_bundle(&agent.bundle, &own) => Agent::Current {
+                    active: agent.active,
+                },
+                Some(_) => Agent::Stale,
+            })
+        },
+        || request(path, Request::Quit).map(drop),
+    )
+}
+
+pub fn unregister_for_uninstall(path: &Path) -> Result<()> {
+    let mut disabled = load(path).unwrap_or_default();
+    disabled.enabled = false;
+    // Suppress a queued press before removing the service. The preference
+    // is already in the settings purge plan.
+    persist(path, &disabled)?;
+    set_service(Some(false))?;
+    Ok(())
+}

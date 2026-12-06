@@ -1,7 +1,9 @@
+import hashlib
 import importlib.util
 import os
 import json
 import plistlib
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -103,8 +105,8 @@ class ShippingPolicy(unittest.TestCase):
     def test_build_records_executed_source_not_workflow_and_rejects_bad_outputs(self):
         repo = Path(__file__).resolve().parents[2]
         names = ['scripts/build-macos-ci.sh', 'scripts/ci/supervisor-bundle.sh',
-                 'scripts/updater/sign-bundle.sh', 'scripts/updater/make-dmg.sh',
-                 'scripts/updater/stapler.sh']
+                 'scripts/ci/draft-shortcut-bundle.sh', 'scripts/updater/sign-bundle.sh',
+                 'scripts/updater/make-dmg.sh', 'scripts/updater/stapler.sh']
         scripts = {name: (repo / name).read_bytes() for name in names}
         for wrong in [None, 'source', 'notary', 'plist']:
             with self.subTest(wrong=wrong), tempfile.TemporaryDirectory() as tmp:
@@ -148,10 +150,26 @@ class ShippingPolicy(unittest.TestCase):
                             self.assertEqual(receipt['source'], SOURCE)
                             self.assertEqual(receipt['workflow_sha'], WORKFLOW)
                             self.assertEqual(receipt['build'], 5600)
+                            # The executed helper signing script is the hashed snapshot.
+                            self.assertEqual(receipt['delivery_script_sha256'],
+                                             {n: hashlib.sha256(d).hexdigest() for n, d in scripts.items()})
                             self.assertEqual({x.name for x in Path('dist/shipping-download').iterdir()},
                                              {'app.zip', 'app.dmg', 'provenance.json', 'release.json'})
                 finally:
                     os.chdir(old)
+
+    def test_every_tool_the_build_sources_from_delivery_tools_is_snapshotted(self):
+        repo = Path(__file__).resolve().parents[2]
+        scripts = [repo / 'scripts/build-macos-ci.sh', repo / 'scripts/updater/sign-bundle.sh',
+                   repo / 'scripts/updater/make-dmg.sh']
+        sourced = set()
+        for script in scripts:
+            sourced |= set(re.findall(r'source "\$\{OKILUM_DELIVERY_TOOLS:-\$PWD\}/([^"]+)"', script.read_text()))
+        self.assertIn('scripts/ci/draft-shortcut-bundle.sh', sourced)
+        self.assertLessEqual(sourced | {'scripts/build-macos-ci.sh'}, set(m.DELIVERY_SCRIPTS))
+        # Helper signing never comes from the selected product tree.
+        build = (repo / 'scripts/build-macos-ci.sh').read_text()
+        self.assertNotRegex(build, r'(?m)^\s*source scripts/ci/draft-shortcut-bundle\.sh')
 
     def test_workflow_retains_local_signing_boundary_and_hosted_has_no_secret_bindings(self):
         root = Path(__file__).resolve().parents[2]
