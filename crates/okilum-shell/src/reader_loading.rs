@@ -79,6 +79,9 @@ pub(crate) struct FirstReceiver {
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
+// `First` is sent once per window preparation; boxing it would only add an
+// allocation on the startup path (#3705 grew it by the cached Areas tree).
+#[allow(clippy::large_enum_variant)]
 enum Event {
     First {
         intent: reader_open::OpenIntent,

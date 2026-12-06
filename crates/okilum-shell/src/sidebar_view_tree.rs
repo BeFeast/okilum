@@ -72,7 +72,11 @@ pub(super) fn save_cached(dir: &Path, root: &Path, tree: Option<&Tree>) -> anyho
     if let Some(tree) = tree {
         std::fs::create_dir_all(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(std::io::BufWriter::new(file.as_file_mut()), &(root, tree))?;
+        let mut writer = std::io::BufWriter::new(file.as_file_mut());
+        serde_json::to_writer(&mut writer, &(root, tree))?;
+        // BufWriter::drop ignores flush errors (e.g. ENOSPC); never persist a truncated cache.
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         if file.as_file().metadata()?.len() <= MAX_CACHE_BYTES {
             file.persist(&path)?;
             return Ok(());
