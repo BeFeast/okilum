@@ -6,8 +6,11 @@ four off, including profiles with old connection records but no feature choices.
 Logs (#3598) covers the remote log sources of the ⋯ → Logs section (Kibana, HTTPS
 log files); with it off the ⋯ menu has no Logs entry, and turning it off while that
 section is shown returns to the Reader. The section opens with Agents off.
-Opening local log files stays core.
-Saved sources, regexes and credentials are kept (`acceptance/logs-feature-switch.yaml`).
+Opening local log files stays core. Settings → Logs always shows file:line link
+preferences and saved regex definitions. Turn on Logs in that pane reveals HTTPS
+log files, Kibana sources, Discover import and source maps in place
+(`acceptance/logs-settings-remote.yaml`). Saved sources, regexes and credentials
+are kept (`acceptance/logs-feature-switch.yaml`).
 Settings → Sync is always visible on Linux/macOS. Selecting it or the main menu’s
 Share with another computer… entry enables only Sync on first use (#2419), with
 the same failed-save boundary as the welcome action. Opening another Settings

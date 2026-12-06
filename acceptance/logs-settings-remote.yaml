@@ -1,0 +1,27 @@
+# With Logs off, Settings keeps local log controls and offers to enable the
+# module. Turning it on reveals Kibana sources in the same pane (#3600).
+note: |
+  # Harbour schedule
+
+  Ferries leave at nine.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  vault_open: current
+  settings_section: logs
+region: [0, 0, 1366, 768]
+ready_text: Ferries leave at nine
+steps:
+  - id: logs-off
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text: Saved regex definitions
+    text_absent: Kibana sources
+    text_order: [Remote log sources are part of the Logs module, Turn on Logs]
+  - id: logs-on-in-place
+    click_word: Turn
+    wait: 0.8
+    text: Kibana sources
