@@ -176,6 +176,8 @@ impl CheckGate {
         self.busy = false;
         self.retry.take()
     }
+    // Used by the Windows restart path; unit tests compile the gate on every OS.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn release(&mut self) {
         self.busy = false;
     }
