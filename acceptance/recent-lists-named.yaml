@@ -58,19 +58,21 @@ steps:
     open_args: ["--vault", "{vault}", "--note", "orchard.md"]
     wait: 2
     text: Crisp apples in the quiet meadow
+  - id: focus-orchard
+    click: [500, 220]
+    text: Autumn Orchard
   - id: create-draft
     keys: [n]
     mods: [alt]
     hover: [950, 300]
-    wait: 3
+    wait: 8
   - id: name-draft
     type: Lantern scratch note
     wait: 2
     region: [683, 45, 683, 700]
     text: Lantern scratch note
   - id: toolbar-vault-menu
-    click_word: OrchardVault
-    click_region: [0, 0, 600, 44]
+    click: [118, 22]
     wait: 0.8
     region: [40, 44, 640, 500]
     text_order: [Recent in OrchardVault, Autumn Orchard, Cedar Cabin, Known vaults]

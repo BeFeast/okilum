@@ -25,7 +25,7 @@ steps:
     keys: [p]
     mods: [ctrl, alt]
     wait: 1
-    text_order: [Projects, Cedar Studio]
+    text_order: [Groups, Cedar Studio]
     region: [120, 48, 760, 185]
   - id: dashboard-without-board
     keys: [Return]

@@ -34,10 +34,9 @@ steps:
     region: [0, 0, 900, 44]
     text_order: [Everywhere, AlphaVault, Pinned]
   - id: toolbar-vault-menu-opens-with-sidebar-hidden
-    click_word: AlphaVault
-    click_region: [0, 0, 900, 44]
+    click: [240, 22]
     wait: 0.8
-    region: [100, 44, 680, 600]
+    region: [204, 43, 300, 190]
     text_order: [Recent in AlphaVault, Known vaults]
   - id: close-menu
     keys: [Escape]

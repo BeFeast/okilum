@@ -52,14 +52,12 @@ steps:
     text_order: [Everywhere, AlphaVault, Pinned]
     region: [0, 0, 900, 44]
   - id: open-vault-menu
-    click_word: AlphaVault
-    click_region: [0, 0, 900, 44]
+    click: [240, 22]
     wait: 0.5
-    region: [100, 44, 600, 450]
+    region: [204, 43, 300, 140]
     text_order: [Recent in AlphaVault, Autumn Orchard Notes, Cedar Cabin, Known vaults]
   - id: vault-menu-opens-scoped-gallery
-    click_word: View
-    click_region: [100, 44, 600, 450]
+    click: [240, 134]
     wait: 1
     region: [260, 60, 840, 640]
     text_order: [Opened files in AlphaVault, Autumn Orchard Notes, Cedar Cabin]
