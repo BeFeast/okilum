@@ -222,7 +222,10 @@ impl RenderOnce for MermaidView {
                 self.block.markdown,
             )
             .code_block_language(reader_code_language::resolver())
-            .code_block_actions(reader_code::actions)
+            .code_block_actions({
+                let live = self.live;
+                move |block, _, _| reader_code::actions_for_mode(block, live)
+            })
             .selectable(!self.live)
             .style(crate::hooks::document_style(cx))
             .text_size(px(reader_ui_state::font_size(cx)))

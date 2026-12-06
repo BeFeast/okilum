@@ -1,0 +1,68 @@
+# #3688, #3690: distinct 16 px glyphs and immediate language cards.
+appearance: light
+preferences: {theme: obsidianite, note_open_mode: read}
+rig: {persistent_pointer: true}
+note: |
+  C++ sample
+
+  ```cpp
+  Amber
+  ```
+
+  Python sample
+
+  ```py
+  Cedar
+  ```
+
+  Rust sample
+
+  ```rs
+  Hazel
+  ```
+
+  JSON sample
+
+  ```json
+  Maple
+  ```
+
+  Markdown sample
+
+  ```md
+  Willow
+  ```
+
+  Closing paragraph
+region: [350, 100, 665, 620]
+ready_text: C++ sample
+steps:
+  - id: language-glyphs
+    text_order: [Amber, Cedar, Hazel, Maple, Willow]
+  - id: cpp-tooltip
+    gate: cpp-tooltip
+    hover: [971, 200]
+    region: [865, 133, 144, 49]
+    text: ["C++", ".cpp"]
+    max_ms: 65
+    first_frame: true
+    changed_from: language-glyphs
+    diff_region: [368, 189, 640, 40]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+  - id: cpp-tooltip-dismissed
+    hover: [850, 200]
+    wait: 0
+    region: [865, 133, 144, 49]
+    text_absent: [".cpp"]
+  - id: python-tooltip
+    gate: python-tooltip
+    hover: [971, 301]
+    region: [865, 234, 144, 49]
+    text: ["Python", ".py"]
+    max_ms: 65
+    first_frame: true
+    changed_from: language-glyphs
+    diff_region: [368, 290, 640, 40]
+    min_changed_pixels: 0
+    max_changed_pixels: 0

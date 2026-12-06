@@ -602,13 +602,9 @@ fn area_row(
             element
                 .child(div().w(px(14.)).flex_none())
                 .child(
-                    Icon::new(if note {
-                        IconName::FileText
-                    } else {
-                        IconName::File
-                    })
-                    .small()
-                    .text_color(colors.text_muted),
+                    okilum_shell_kit::file_glyph::for_path(path)
+                        .small()
+                        .text_color(colors.text_muted),
                 )
                 .child(label)
                 .on_click(move |_, window, cx| {

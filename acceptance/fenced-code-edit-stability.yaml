@@ -1,0 +1,102 @@
+# #3695: a sustained burst and changes to the fence keep preceding source still.
+appearance: light
+preferences: {note_open_mode: read}
+note: |+
+  ---
+  type: note
+  area: QA
+  ---
+
+  # Source stability
+
+  > [!note]- Closed callout
+  > Callout contents
+
+  An earlier paragraph.
+
+  Paragraph with a footnote[^1].
+
+  Paragraph to embed. ^sample
+
+  Embedded paragraph follows:
+
+  ![[scenario#^sample]]
+
+  [^1]: Footnote sentinel.
+
+  ![[attachments/missing-reference.webp]]
+
+
+  ```cpp
+  #import
+  ```
+
+region: [345, 110, 640, 640]
+ready_text: Source stability
+steps:
+  - id: open-source
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+  - id: last-fence-in-view
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.6
+  - id: before-typing
+    keys: [Up, Up, Up, End]
+    wait: 0.1
+  - id: typing
+    key_sequence: [
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75,
+      x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75, x, 75]
+    stable_frames: &above
+      from: before-typing
+      region: [345, 95, 640, 508]
+      min_frames: 60
+  - id: split-code-line
+    key_sequence: [Left, 75, Left, 75, Return, 150]
+    stable_frames: {<<: *above, min_frames: 2}
+  - id: join-closing-fence
+    key_sequence: [Down, 75, Home, 75, BackSpace, 150]
+    stable_frames: {<<: *above, min_frames: 2}
+  - id: after-autosave
+    wait: 1.2
+    changed_from: before-typing
+    diff_region: [345, 95, 640, 508]
+    min_changed_pixels: 0
+    max_changed_pixels: 0
+    vault_text:
+      scenario.md: |+
+        ---
+        type: note
+        area: QA
+        ---
+
+        # Source stability
+
+        > [!note]- Closed callout
+        > Callout contents
+
+        An earlier paragraph.
+
+        Paragraph with a footnote[^1].
+
+        Paragraph to embed. ^sample
+
+        Embedded paragraph follows:
+
+        ![[scenario#^sample]]
+
+        [^1]: Footnote sentinel.
+
+        ![[attachments/missing-reference.webp]]
+
+
+        ```cpp
+        #importxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+        xx```
+

@@ -298,7 +298,7 @@ pub fn text_markdown_plugins(
     let footnote_link_handler = link_handler.clone();
     view.selection_format(sel_format)
         .code_block_language(reader_code_language::resolver())
-        .code_block_actions(reader_code::actions)
+        .code_block_actions(move |block, _, _| reader_code::actions_for_mode(block, live))
         .markdown_block_parser(reader_mermaid::parse)
         .markdown_block_renderer("mermaid", move |node, window, cx| {
             reader_mermaid::render(node, live, window, cx)

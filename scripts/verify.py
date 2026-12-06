@@ -148,6 +148,21 @@ def pixels(path, region, expression):
                          '+repage', '-fx', expression, '-format', '%[fx:mean*w*h]', 'info:').splitlines()[-1])
 
 
+def distinct_pixel_regions(path, rule):
+    masks = []
+    for x, y, width, height in rule['regions']:
+        mask = command('convert', path, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-fx', rule['expression'], '-colorspace', 'Gray',
+                       '-depth', '8', 'gray:-', capture_output=True).stdout
+        # ImageMagick 7.1.1 also emits this diagnostic on stdout.
+        mask = mask.removeprefix(b'list\n')
+        require(any(mask) and len(mask) == width * height, {'empty_region': [x, y, width, height]})
+        masks.append(mask)
+    require(len({len(mask) for mask in masks}) == 1, 'Expected equally sized pixel regions')
+    return [sum(a != b for a, b in zip(left, right))
+            for i, left in enumerate(masks) for right in masks[i + 1:]]
+
+
 def analyze_audio_pcm(raw_bytes, sample_rate=48000, channels=2, target_hz=None):
     """Analyze signed 16-bit LE interleaved PCM captured by the rig audio sink."""
     frame_bytes = 2 * channels
@@ -756,7 +771,10 @@ def condition(path, rule, default_region):
     details, ok = {}, True
     if 'text' in rule:
         details['text'] = text(path, rule.get('region', default_region))
-        ok = ok and rule['text'] in details['text']
+        needles = rule['text']
+        if isinstance(needles, str):
+            needles = [needles]
+        ok = ok and all(needle in details['text'] for needle in needles)
     if 'pixels' in rule:
         spec = rule['pixels']
         details['pixels'] = pixels(path, spec['region'], spec['expression'])
@@ -775,6 +793,10 @@ def act(rig, spec):
         started = time.monotonic()
         wlr('click', 'left')
         return started
+    if 'hover' in spec:
+        started = time.monotonic()
+        rig.move_pointer(*spec['hover'])
+        return started
     args = []
     for m in spec.get('mods', ()):
         args += ['-M', m]
@@ -791,6 +813,43 @@ def grab(rig, path):
     start = time.monotonic()
     subprocess.run(['grim', '-t', 'ppm', str(path)], env=rig.env, check=True)
     return start, time.monotonic(), path
+
+
+def stable_key_frames(rig, step, output, scratch, check):
+    """Compare every captured frame during a key sequence, at full RGB precision."""
+    rule = step['stable_frames']
+    x, y, width, height = rule['region']
+    before = output / f"{rule['from']}.png"
+    expected = command('convert', before, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-depth', '8', 'rgb:-', capture_output=True).stdout
+    frame = scratch / 'key-sequence.ppm'
+    started = time.monotonic()
+    check['stable_frames'] = 0
+    check['max_changed_pixels'] = 0
+    process = rig.start_key_sequence(step['key_sequence'], step.get('mods', ()))
+    while True:
+        grab(rig, frame)
+        with frame.open('rb') as stream:
+            require(stream.readline() == b'P6\n', 'Expected a raw RGB frame')
+            frame_width, frame_height = map(int, stream.readline().split())
+            require(stream.readline() == b'255\n', 'Expected eight-bit RGB channels')
+            require(x + width <= frame_width and y + height <= frame_height,
+                    'Stable frame region exceeds the screenshot')
+            rgb = stream.read()
+        stride = frame_width * 3
+        actual = b''.join(rgb[row * stride + x * 3:row * stride + (x + width) * 3]
+                          for row in range(y, y + height))
+        check['stable_frames'] += 1
+        if actual != expected:
+            check['max_changed_pixels'] = sum(
+                actual[i:i + 3] != expected[i:i + 3] for i in range(0, len(actual), 3))
+            command('convert', frame, check['screenshot'])
+            raise AssertionError(check)
+        if process.poll() is not None:
+            require(process.returncode == 0, 'Key sequence failed')
+            break
+        require(time.monotonic() - started < 15, 'Key sequence timed out')
+    require(check['stable_frames'] >= rule.get('min_frames', 2), check)
 
 
 def timed_step(rig, step, scenario, output, scratch, check):
@@ -850,9 +909,12 @@ def timed_step(rig, step, scenario, output, scratch, check):
         check['text'] = reads(frames[-1], step)[1]
         raise AssertionError({**check, 'error': f'condition not seen within {round(window * 1000)} ms'})
     check.update(details)
+    check['frame'] = frames.index(frame) + 1
     check['ms'] = round((frame[1] - t0) * 1000)
     check['ms_lower'] = round((frame[0] - t0) * 1000)
     require(check['ms'] <= step['max_ms'], check)
+    if step.get('first_frame'):
+        require(check['frame'] == 1, check)
     if probe:
         pframe, pdetails = first(probe, t1)
         check['probe'] = {'after_ms': probe.get('after_ms', 0), 'max_ms': probe['max_ms'],
@@ -1385,8 +1447,11 @@ def run_app(args, scenario, output, result):
                                 t3.reconnect()
                             if 'key_sequence' in step:
                                 require(key_sequence is None, 'Finish the previous key sequence first')
-                                key_sequence = rig.start_key_sequence(
-                                    step['key_sequence'], step.get('mods', ()))
+                                if 'stable_frames' in step:
+                                    stable_key_frames(rig, step, output, frames_dir, check)
+                                else:
+                                    key_sequence = rig.start_key_sequence(
+                                        step['key_sequence'], step.get('mods', ()))
                             if step.get('finish_key_sequence'):
                                 require(key_sequence is not None, 'No key sequence to finish')
                                 require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
@@ -1747,9 +1812,15 @@ def run_app(args, scenario, output, result):
                                             'png:-', capture_output=True).stdout
                             diff = output / f'{name}-diff.png'
                             diff.write_bytes(delta)
-                            check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
+                            region = step.get('diff_region', scenario['region'])
+                            check['changed_pixels'] = pixels(diff, region, 'max(r,max(g,b))>0.08?1:0')
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
+                        if 'distinct_pixels' in step:
+                            rule = step['distinct_pixels']
+                            check['pixel_differences'] = distinct_pixel_regions(shot, rule)
+                            require(check['pixel_differences']
+                                    and min(check['pixel_differences']) >= rule['min_difference'], check)
                         if 'window_title' in step:
                             check['window_title'] = (rig.window() or {}).get('name')
                             require(check['window_title'] == step['window_title'], check)

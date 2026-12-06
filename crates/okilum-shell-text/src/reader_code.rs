@@ -1,15 +1,22 @@
 //! Code-block actions. Copy is distinct from Markdown selection/copy.
 use crate::prelude::*;
-use gpui_base::text::CodeBlock;
+use gpui_base::{text::CodeBlock, ElementExt as _, Positioner};
 use gpui_component::tooltip::Tooltip;
+use okilum_core::code_language;
+use okilum_shell_kit::file_glyph;
 
-struct CopyState {
+struct ActionsState {
     value: SharedString,
     copied: bool,
     generation: u64,
+    language_hovered: bool,
 }
 
 pub fn actions(block: &CodeBlock, _: &mut Window, _: &mut App) -> AnyElement {
+    actions_for_mode(block, false)
+}
+
+pub(crate) fn actions_for_mode(block: &CodeBlock, live: bool) -> AnyElement {
     let Some(value) = block.copy_code() else {
         return div().into_any_element();
     };
@@ -17,6 +24,7 @@ pub fn actions(block: &CodeBlock, _: &mut Window, _: &mut App) -> AnyElement {
         value,
         language: block.lang(),
         offset: block.span.map(|span| span.start).unwrap_or_default(),
+        live,
     }
     .into_any_element()
 }
@@ -28,6 +36,7 @@ struct CodeActions {
     value: SharedString,
     language: Option<SharedString>,
     offset: usize,
+    live: bool,
 }
 
 impl RenderOnce for CodeActions {
@@ -36,11 +45,13 @@ impl RenderOnce for CodeActions {
             value,
             offset,
             language,
+            live,
         } = self;
-        let state = window.use_keyed_state("reader-code-copy-state", cx, |_, _| CopyState {
+        let state = window.use_keyed_state("reader-code-copy-state", cx, |_, _| ActionsState {
             value: value.clone(),
             copied: false,
             generation: 0,
+            language_hovered: false,
         });
         if state.read(cx).value != value {
             state.update(cx, |s, _| {
@@ -56,7 +67,7 @@ impl RenderOnce for CodeActions {
             .gap_2()
             .ml_2()
             .when_some(language, |el, language| {
-                el.child(language_glyph(language, offset, cx))
+                el.child(language_glyph(language, offset, live, &state, cx))
             })
             .tab_group()
             .child(
@@ -108,26 +119,165 @@ impl RenderOnce for CodeActions {
     }
 }
 
-fn language_glyph(language: SharedString, offset: usize, cx: &App) -> impl IntoElement {
+fn language_glyph(
+    language: SharedString,
+    offset: usize,
+    live: bool,
+    state: &Entity<ActionsState>,
+    cx: &App,
+) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
     let color = badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color);
+    let (name, extension) = code_language::fence_display(&language);
+    let label = if name == language.as_ref() {
+        language.clone()
+    } else {
+        SharedString::from(name.to_owned())
+    };
+    let icon = file_glyph::for_language_extension(extension);
+    let state = state.clone();
+    let hovered = state.read(cx).language_hovered;
     h_flex()
         .id("reader-code-language")
         .role(accesskit::Role::Image)
-        .aria_label(language.clone())
+        .aria_label(label.clone())
+        .relative()
         .size_4()
         .justify_center()
         .when_some(badge.and_then(|badge| badge.background), |glyph, bg| {
             glyph.rounded(px(4.)).bg(bg)
         })
-        .child(
-            Icon::default()
-                .path("icons/code-xml.svg")
-                .xsmall()
-                .text_color(color),
-        )
-        .tooltip(move |window, cx| Tooltip::new(language.clone()).build(window, cx))
+        .child(icon.clone().size(px(16.)).text_color(color))
+        .when(live, |glyph| {
+            glyph.tooltip(move |window, cx| Tooltip::new(language.clone()).build(window, cx))
+        })
+        .when(!live, |glyph| {
+            glyph
+                .on_hover(move |hovered, _, cx| {
+                    state.update(cx, |state, cx| {
+                        state.language_hovered = *hovered;
+                        cx.notify();
+                    });
+                })
+                .when(hovered, |glyph| {
+                    glyph.on_prepaint(move |bounds, window, cx| {
+                        if bounds
+                            .intersect(&window.content_mask().bounds)
+                            .contains(&window.mouse_position())
+                        {
+                            draw_language_tooltip(
+                                bounds, icon, color, label, extension, window, cx,
+                            );
+                        }
+                    })
+                })
+        })
         .debug_selector(move || format!("reader-code-language-{offset}"))
+}
+
+fn draw_language_tooltip(
+    trigger: Bounds<Pixels>,
+    icon: Icon,
+    color: Hsla,
+    label: SharedString,
+    extension: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let height = px(48.);
+    let margin = px(4.) + window.client_inset().unwrap_or(px(0.));
+    // Leave the code block's top inset and its Copy control clear.
+    let gap = window.rem_size() * 0.5 + px(4.);
+    let above = trigger.top() - gap;
+    let pane_top = window.content_mask().bounds.top().max(margin);
+    let (anchor, position, max_width) = if above - height >= pane_top {
+        (
+            Anchor::BottomRight,
+            point(trigger.right() + px(8.), above),
+            px(192.),
+        )
+    } else {
+        // Below the controls, in the gutter to the right of the code. Its
+        // edge is past gap_2, the xsmall Copy button, and the block's right inset.
+        let right = trigger.right() + window.rem_size() * 2.25 + px(4.);
+        let right_space = window.viewport_size().width - right - margin;
+        let left = window.content_mask().bounds.left() - px(4.);
+        let below = trigger.bottom() + px(4.);
+        if right_space >= px(96.) {
+            (
+                Anchor::TopLeft,
+                point(right, below),
+                right_space.min(px(192.)),
+            )
+        } else if left - margin >= px(96.) {
+            (
+                Anchor::TopRight,
+                point(left, below),
+                (left - margin).min(px(192.)),
+            )
+        } else {
+            return;
+        }
+    };
+    let palette = brand::palette(cx);
+    let badge = brand::reader_palette(cx).code_language;
+    let chip = badge
+        .and_then(|badge| badge.background)
+        .unwrap_or(palette.surface_raised);
+    let content = gpui_base::Tooltip::new("reader-code-language-tooltip")
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(height)
+        .max_w(max_width)
+        .px_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_md()
+        .child(
+            h_flex()
+                .flex_none()
+                .justify_center()
+                .size(px(32.))
+                .rounded(px(5.))
+                .bg(chip)
+                .child(icon.size(px(24.)).text_color(color)),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .font_family(cx.theme().font_family.clone())
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child(label),
+                )
+                .when_some(extension, |el, extension| {
+                    el.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(palette.text_muted)
+                            .child(format!(".{extension}")),
+                    )
+                }),
+        );
+    let mut tooltip = Positioner::corner(anchor, position)
+        .child(content)
+        .into_any_element();
+    tooltip.layout_as_root(
+        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+        window,
+        cx,
+    );
+    window.defer_draw(tooltip, point(px(0.), px(0.)), 200, None);
 }
 
 #[cfg(test)]

@@ -36,13 +36,18 @@ pub fn display_name(language: &str) -> &str {
         "cpp" => "C++",
         "csharp" => "C#",
         "css" => "CSS",
+        "dart" => "Dart",
         "diff" => "Diff",
+        "dockerfile" => "Dockerfile",
         "ejs" => "EJS",
         "elixir" => "Elixir",
         "erb" => "ERB",
+        "fish" => "fish",
         "go" => "Go",
         "graphql" => "GraphQL",
+        "haskell" => "Haskell",
         "html" => "HTML",
+        "ini" => "INI",
         "java" => "Java",
         "javascript" => "JavaScript",
         "jsdoc" => "JSDoc",
@@ -54,9 +59,12 @@ pub fn display_name(language: &str) -> &str {
         "make" => "Makefile",
         "markdown" => "Markdown",
         "markdown_inline" => "Markdown (inline)",
+        "perl" => "Perl",
         "php" => "PHP",
+        "powershell" => "PowerShell",
         "proto" => "Protocol Buffers",
         "python" => "Python",
+        "r" => "R",
         "ruby" => "Ruby",
         "rust" => "Rust",
         "scala" => "Scala",
@@ -68,6 +76,7 @@ pub fn display_name(language: &str) -> &str {
         "toml" => "TOML",
         "tsx" => "TypeScript (TSX)",
         "typescript" => "TypeScript",
+        "vue" => "Vue",
         "xml" => "XML",
         "yaml" => "YAML",
         "zig" => "Zig",
@@ -88,6 +97,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("diff", "diff"),
     ("dockerfile", "dockerfile"),
     ("elixir", "ex"),
+    ("fish", "fish"),
     ("go", "go"),
     ("graphql", "graphql"),
     ("haskell", "hs"),
@@ -96,6 +106,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("java", "java"),
     ("javascript", "js"),
     ("json", "json"),
+    ("jsonc", "jsonc"),
     ("jsx", "jsx"),
     ("kotlin", "kt"),
     ("lua", "lua"),
@@ -125,6 +136,31 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("zig", "zig"),
 ];
 
+/// The usual extension of an explicitly recognized language, without guessing
+/// from an unknown fence label. The input is a canonical language name.
+fn known_file_extension(language: &str) -> Option<&'static str> {
+    EXTENSIONS
+        .iter()
+        .find_map(|&(name, extension)| (name == language).then_some(extension))
+}
+
+/// Resolve fence labels for display. A known extension is also accepted as a
+/// label (e.g. `md` for Markdown); an unknown label has no inferred extension.
+pub fn fence_display(language: &str) -> (&str, Option<&'static str>) {
+    let canonical = canonical(language);
+    EXTENSIONS
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .or_else(|| {
+            EXTENSIONS
+                .iter()
+                .find(|(_, extension)| *extension == canonical)
+        })
+        .map_or((language, None), |&(name, extension)| {
+            (display_name(name), Some(extension))
+        })
+}
+
 /// The file extension for a code block's language, for a temporary file an
 /// external editor opens (#1993). A known language (by any alias) gets its
 /// usual extension; an unknown one that is a short plain word is used as
@@ -133,14 +169,65 @@ pub fn file_extension(language: Option<&str>) -> String {
     let Some(language) = language.map(canonical).filter(|l| !l.is_empty()) else {
         return "txt".into();
     };
-    if let Some((_, extension)) = EXTENSIONS.iter().find(|(name, _)| *name == language) {
-        return (*extension).into();
+    if let Some(extension) = known_file_extension(&language) {
+        return extension.into();
     }
     if language.len() <= 16 && language.bytes().all(|b| b.is_ascii_alphanumeric()) {
         language
     } else {
         "txt".into()
     }
+}
+
+/// The tree-sitter grammar for a source file, from its name or extension.
+/// `text` means a known code file without a compiled grammar. Content is
+/// never sniffed: a wrong guess would colour prose as code.
+pub fn for_path(rel: &str) -> Option<&'static str> {
+    let path = std::path::Path::new(rel);
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    match name.as_str() {
+        "makefile" | "gnumakefile" => return Some("make"),
+        "cmakelists.txt" => return Some("cmake"),
+        "dockerfile" | "containerfile" | "justfile" | ".env" => return Some("text"),
+        _ => {}
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" | "pyw" | "pyi" => "python",
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "go" => "go",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" | "jsonc" | "okilog" | "har" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" | "xsd" | "xsl" => "xml",
+        "txt" | "csv" | "tsv" => "text",
+        "sql" => "sql",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "java" => "java",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "scala" => "scala",
+        "zig" => "zig",
+        "ex" | "exs" => "elixir",
+        "proto" => "proto",
+        "graphql" | "gql" => "graphql",
+        "diff" | "patch" => "diff",
+        "cmake" => "cmake",
+        "mk" => "make",
+        "ini" | "cfg" | "conf" | "env" | "fish" | "ps1" | "bat" | "dockerfile" => "text",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -193,6 +280,18 @@ mod tests {
             ("custom-language", "custom-language"),
         ] {
             assert_eq!(display_name(language), expected);
+        }
+    }
+
+    #[test]
+    fn fence_labels_only_show_extensions_for_recognized_languages() {
+        for (label, expected) in [
+            ("cpp", ("C++", Some("cpp"))),
+            ("Py", ("Python", Some("py"))),
+            ("md", ("Markdown", Some("md"))),
+            ("Custom-Lang", ("Custom-Lang", None)),
+        ] {
+            assert_eq!(fence_display(label), expected);
         }
     }
 
