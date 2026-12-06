@@ -298,8 +298,8 @@ def main():
                             index,
                         )
                         print(f"{open_mode} {cache_mode} round {rnd} {name}: {json.dumps(r)}", flush=True)
-                if rnd:
-                    raw.setdefault(f"{open_mode}/{cache_mode}/{name}", []).append(r)
+                        if rnd:
+                            raw.setdefault(f"{open_mode}/{cache_mode}/{name}", []).append(r)
     finally:
         stop_launcher_widget(widget)
     summary = {}
