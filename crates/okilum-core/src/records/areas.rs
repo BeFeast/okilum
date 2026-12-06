@@ -122,13 +122,22 @@ pub fn build<'a>(
             match relative.split_once('/') {
                 Some((context, rest)) if markdown => {
                     let fields = paths.project(path);
-                    let date = builder.field(path, "date").and_then(|value| value.as_date());
-                    areas[index].contexts.entry(context).or_default().journal.push(JournalEntry {
-                        path,
-                        date: date.or(fields.date).or_else(|| layout::leading_date(name)),
-                        kind: fields.kind.or_else(|| rest.split_once('/').map(|(kind, _)| kind))
-                            .unwrap_or("Other"),
-                    });
+                    let date = builder
+                        .field(path, "date")
+                        .and_then(|value| value.as_date());
+                    areas[index]
+                        .contexts
+                        .entry(context)
+                        .or_default()
+                        .journal
+                        .push(JournalEntry {
+                            path,
+                            date: date.or(fields.date).or_else(|| layout::leading_date(name)),
+                            kind: fields
+                                .kind
+                                .or_else(|| rest.split_once('/').map(|(kind, _)| kind))
+                                .unwrap_or("Other"),
+                        });
                 }
                 None if entry.kind == EntryKind::Directory => {
                     areas[index].contexts.entry(relative).or_default();
@@ -252,7 +261,12 @@ impl<'a, F: Fn(&str) -> Option<String>> Builder<'a, F> {
         }
         if !more.is_empty() {
             children.push(branch(
-                format!("{key}/More"), &format!("More ({})", more.len()), None, None, false, more,
+                format!("{key}/More"),
+                &format!("More ({})", more.len()),
+                None,
+                None,
+                false,
+                more,
             ));
         }
         self.add_notes(&mut children, &key, "Knowledge", area.knowledge);
@@ -450,56 +464,101 @@ mod tests {
     use std::{fs, path::Path, sync::Arc};
 
     fn fixture() -> &'static Path {
-        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/lifecycle-vault"))
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/lifecycle-vault"
+        ))
     }
 
     fn project(root: &Path) -> Vec<Node> {
         let (vault, snapshot, _) = warm::reconcile(root, None, false, &mut |_, _| Ok(())).unwrap();
         let schema = FieldSchema::load(root).unwrap();
         let projection = Projection::from_snapshot(Arc::new(schema), &snapshot);
-        build(vault.folders().layout().unwrap(), &vault, Some(&projection), |path| snapshot.source(path)).unwrap()
+        build(
+            vault.folders().layout().unwrap(),
+            &vault,
+            Some(&projection),
+            |path| snapshot.source(path),
+        )
+        .unwrap()
     }
 
     fn row<'a>(nodes: &'a [Node], label: &str) -> &'a Node {
-        nodes.iter().find(|node| match node {
-            Node::Branch { label: name, .. } | Node::File { label: name, .. } => name == label,
-        }).unwrap_or_else(|| panic!("Missing {label:?}"))
+        nodes
+            .iter()
+            .find(|node| match node {
+                Node::Branch { label: name, .. } | Node::File { label: name, .. } => name == label,
+            })
+            .unwrap_or_else(|| panic!("Missing {label:?}"))
     }
 
     fn children(node: &Node) -> &[Node] {
-        let Node::Branch { children, .. } = node else { panic!("Expected a branch") };
+        let Node::Branch { children, .. } = node else {
+            panic!("Expected a branch")
+        };
         children
     }
 
     fn paths(nodes: &[Node]) -> Vec<&str> {
-        nodes.iter().map(|node| match node {
-            Node::File { path, .. } => path.as_str(),
-            _ => panic!("Expected a file"),
-        }).collect()
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::File { path, .. } => path.as_str(),
+                _ => panic!("Expected a file"),
+            })
+            .collect()
     }
 
     #[test]
     fn areas_publish_home_notes_and_hide_empty_layers() {
         let tree = project(fixture());
-        assert!(matches!(&tree[0], Node::Branch { label, children, .. } if label == "Dev" && children.is_empty()));
+        assert!(
+            matches!(&tree[0], Node::Branch { label, children, .. } if label == "Dev" && children.is_empty())
+        );
         let health = row(&tree, "Health");
-        assert!(matches!(health, Node::Branch { home: Some(path), .. } if path == "state/health/@index.md"));
+        assert!(
+            matches!(health, Node::Branch { home: Some(path), .. } if path == "state/health/@index.md")
+        );
         let health = children(health);
-        assert_eq!(paths(children(row(health, "Now"))), ["state/health/@index.md"]);
+        assert_eq!(
+            paths(children(row(health, "Now"))),
+            ["state/health/@index.md"]
+        );
         let sleep = children(row(health, "sleep"));
         let now = row(sleep, "Now");
-        assert!(matches!(now, Node::Branch { initially_expanded: true, .. }));
+        assert!(matches!(
+            now,
+            Node::Branch {
+                initially_expanded: true,
+                ..
+            }
+        ));
         assert_eq!(paths(&children(now)[..1]), ["state/health/sleep/@index.md"]);
-        assert_eq!(paths(children(row(sleep, "Knowledge"))), ["knowledge/evening-light.md", "knowledge/quiet-room.md"]);
+        assert_eq!(
+            paths(children(row(sleep, "Knowledge"))),
+            ["knowledge/evening-light.md", "knowledge/quiet-room.md"]
+        );
         let more = children(row(health, "More (1)"));
-        assert_eq!(children(row(more, "fitness")).len(), 1, "only Now has files");
-        assert_eq!(paths(children(row(health, "Sources"))), ["sources/web/2026/11/24/Curtains.md"]);
+        assert_eq!(
+            children(row(more, "fitness")).len(),
+            1,
+            "only Now has files"
+        );
+        assert_eq!(
+            paths(children(row(health, "Sources"))),
+            ["sources/web/2026/11/24/Curtains.md"]
+        );
     }
 
     #[test]
     fn journal_includes_a_log_only_context_and_groups_large_timelines() {
         let root = tempfile::tempdir().unwrap();
-        for relative in [".okilum/vault.json", "@Schema/fields.yaml", "@Schema/frontmatter-schema.yaml", "@Schema/tags.yaml"] {
+        for relative in [
+            ".okilum/vault.json",
+            "@Schema/fields.yaml",
+            "@Schema/frontmatter-schema.yaml",
+            "@Schema/tags.yaml",
+        ] {
             let path = root.path().join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::copy(fixture().join(relative), path).unwrap();
@@ -510,10 +569,19 @@ mod tests {
             fs::write(path, text).unwrap();
         };
         for day in 1..=20 {
-            write(&format!("log/health/survey/reports/2026-04-{day:02}-report.md"), "# Survey");
+            write(
+                &format!("log/health/survey/reports/2026-04-{day:02}-report.md"),
+                "# Survey",
+            );
         }
-        write("log/health/survey/decisions/unfiled.md", "---\ndate: 2026-04-21\n---\n# Adopt survey");
-        write("knowledge/unrelated.md", "---\narea: Health\nrelated_to: ['[[state/health/survey/@index]]']\n---\n# Unrelated");
+        write(
+            "log/health/survey/decisions/unfiled.md",
+            "---\ndate: 2026-04-21\n---\n# Adopt survey",
+        );
+        write(
+            "knowledge/unrelated.md",
+            "---\narea: Health\nrelated_to: ['[[state/health/survey/@index]]']\n---\n# Unrelated",
+        );
         write("inbox/@index.md", "# The unrelated index");
         write(
             "state/health/ambiguous/@index.md",
@@ -524,14 +592,22 @@ mod tests {
         let tree = project(root.path());
         let health = children(row(&tree, "Health"));
         assert_eq!(
-            children(row(health, "ambiguous")).len(), 1,
+            children(row(health, "ambiguous")).len(),
+            1,
             "ambiguous targets and links in another section stay out of Knowledge"
         );
         let context = row(health, "survey");
         assert!(matches!(context, Node::Branch { home: None, .. }));
-        assert_eq!(children(context).len(), 1, "an unresolved path does not create a home or Knowledge layer");
+        assert_eq!(
+            children(context).len(),
+            1,
+            "an unresolved path does not create a home or Knowledge layer"
+        );
         let journal = children(row(children(context), "Journal"));
-        assert_eq!(paths(children(row(journal, "decisions"))), ["log/health/survey/decisions/unfiled.md"]);
+        assert_eq!(
+            paths(children(row(journal, "decisions"))),
+            ["log/health/survey/decisions/unfiled.md"]
+        );
         let reports = paths(children(row(journal, "reports")));
         assert_eq!(reports.len(), 20);
         assert!(reports[0].ends_with("2026-04-20-report.md"));
