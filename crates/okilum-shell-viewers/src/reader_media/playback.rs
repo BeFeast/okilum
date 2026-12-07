@@ -164,6 +164,25 @@ pub(super) fn player(
 
 const POSTER_LIMIT: u32 = 960;
 
+/// Longest edge for decoded playback frames. The poster stays capped at
+/// `POSTER_LIMIT` for a cheap preview, but playback must not reuse that cap:
+/// a 1080p/4K source decoded at 960px is visibly upscaled in the file pane
+/// and in fullscreen (#3717). Native up to 4K keeps fullscreen sharp while
+/// bounding one BGRA frame to about 33 MiB.
+const PLAYBACK_FRAME_LIMIT: u32 = 3840;
+
+fn bounded_native_frame_size((width, height): (u32, u32)) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let scale = (f64::from(PLAYBACK_FRAME_LIMIT) / f64::from(width.max(height))).min(1.);
+    let even = |value: u32| {
+        let scaled = ((f64::from(value) * scale).floor() as u32).max(2);
+        scaled - scaled % 2
+    };
+    (even(width), even(height))
+}
+
 fn codec_label(name: &str) -> String {
     match name {
         "h264" | "avc1" => "H.264".into(),
@@ -195,6 +214,11 @@ impl Poster {
     fn frame_size(&self) -> (u32, u32) {
         let size = self.image.size(0);
         (size.width.0 as u32, size.height.0 as u32)
+    }
+
+    fn playback_frame_size(&self) -> (u32, u32) {
+        self.display_size
+            .map_or_else(|| self.frame_size(), bounded_native_frame_size)
     }
 
     fn backdrop(&self) -> Option<Arc<RenderImage>> {
@@ -445,7 +469,16 @@ impl VideoPlayer {
         let root = self.root.clone();
         let relative = self.relative.clone();
         let mut options = SessionOptions {
-            frame_size: self.poster.as_ref().map(Poster::frame_size),
+            // File playback fills the pane/fullscreen, so decode at native
+            // (bounded) size; inline embeds stay at the poster size they
+            // are displayed at.
+            frame_size: self.poster.as_ref().map(|poster| {
+                if self.controls.is_some() {
+                    poster.playback_frame_size()
+                } else {
+                    poster.frame_size()
+                }
+            }),
             from,
             playing,
             rate: 1.,

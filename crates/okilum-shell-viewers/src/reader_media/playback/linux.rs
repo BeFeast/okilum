@@ -800,6 +800,14 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
             }
         }
     }
+    // Without stream mapping, the first input video stream is the only
+    // source-size report left; playback needs it to avoid the poster cap.
+    if display_size.is_none() {
+        display_size = input
+            .lines()
+            .find(|line| line.contains("Video: "))
+            .and_then(size);
+    }
     let frame = image::RgbaImage::from_raw(width, height, pixels)
         .ok_or_else(|| anyhow::anyhow!("FFmpeg returned an incomplete video poster."))?;
     Ok(Poster::new(frame, display_size, codec))
@@ -1642,6 +1650,100 @@ Output #0, rawvideo, to 'pipe:1':
             result.is_err(),
             "corrupt MKV must fail with a readable error"
         );
+    }
+
+    #[test]
+    fn playback_frame_size_uses_native_source_not_the_poster_cap() {
+        // #3717: the poster is capped at 960px, but file playback must decode
+        // at the source size or the pane/fullscreen view upscales a low-res frame.
+        let poster = Poster::new(image::RgbaImage::new(960, 540), Some((1920, 1080)), None);
+        assert_eq!(poster.frame_size(), (960, 540));
+        assert_eq!(poster.playback_frame_size(), (1920, 1080));
+
+        let portrait = Poster::new(image::RgbaImage::new(540, 960), Some((1080, 1920)), None);
+        assert_eq!(portrait.playback_frame_size(), (1080, 1920));
+
+        // Small sources are never upscaled beyond native.
+        let small = Poster::new(image::RgbaImage::new(640, 360), Some((640, 360)), None);
+        assert_eq!(small.playback_frame_size(), (640, 360));
+
+        // Very large sources stay bounded for BGRA frame memory.
+        let huge = Poster::new(image::RgbaImage::new(960, 540), Some((7680, 4320)), None);
+        assert_eq!(huge.playback_frame_size(), (3840, 2160));
+
+        // Odd native sizes become even, as the poster scaler produces.
+        let odd = Poster::new(image::RgbaImage::new(852, 480), Some((853, 480)), None);
+        assert_eq!(odd.playback_frame_size(), (852, 480));
+
+        // Without a reported source size, fall back to the poster frame.
+        let unknown = Poster::new(image::RgbaImage::new(320, 180), None, None);
+        assert_eq!(unknown.playback_frame_size(), (320, 180));
+    }
+
+    #[test]
+    fn ffmpeg_playback_decodes_at_native_size_above_the_poster_cap() {
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sharp.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=1280x720:r=12:d=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "mp4",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let poster = poster(dir.path(), "sharp.mp4").unwrap();
+        assert!(
+            poster.frame_size().0 <= 960,
+            "poster must stay capped, got {:?}",
+            poster.frame_size()
+        );
+        let size = poster.playback_frame_size();
+        assert_eq!(size, (1280, 720));
+        let (frame_tx, frame_rx) = async_channel::bounded(FRAME_QUEUE_CAP);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = stopped.clone();
+        let file = File::open(&path).unwrap();
+        let handle = thread::spawn(move || {
+            decode_video(
+                file,
+                VideoContainer::Mp4,
+                Some(size),
+                Duration::ZERO,
+                frame_tx,
+                Arc::new(AtomicBool::new(false)),
+                stopped_worker,
+            )
+        });
+        let first = frame_rx
+            .recv_blocking()
+            .expect("expected a native-size decoded frame");
+        assert_eq!(first.pixels.len(), 1280 * 720 * 4);
+        stopped.store(true, Ordering::Release);
+        drop(frame_rx);
+        handle.join().unwrap().unwrap();
     }
 
     #[test]
