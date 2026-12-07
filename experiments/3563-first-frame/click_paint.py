@@ -28,7 +28,7 @@ sys.path.insert(0, str(_REPO / "scripts" / "perf" / "editor"))
 sys.path.insert(0, str(_REPO / "scripts" / "perf" / "speed"))
 import notes  # noqa: E402
 
-from fixtures import write_areas, write_reader_ui, write_tiny  # noqa: E402
+from vault_fixtures import write_areas, write_reader_ui, write_tiny  # noqa: E402
 
 args = sys.argv[1:]
 launcher = "direct"
