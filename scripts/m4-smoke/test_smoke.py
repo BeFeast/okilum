@@ -374,12 +374,19 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
             {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
             {"text": "Files", "x": 0.06, "y": 0.020, "w": 0.03, "h": 0.02},
-            {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
+            {"text": "B Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
         ]
         self.assertIsNone(lib.find_header_files_button(ocr))
         in_proj, markers = lib.is_project_mode_ocr(ocr)
         self.assertFalse(in_proj)
         self.assertEqual(markers, [])
+
+        # Legacy `• Tree O Now` with OCR-read icon glyphs also suppresses hover tooltip.
+        tree_now_ocr = [
+            {"text": "Files", "x": 0.06, "y": 0.020, "w": 0.03, "h": 0.02},
+            {"text": "• Tree O Now", "x": 0.01, "y": 0.055, "w": 0.10, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_header_files_button(tree_now_ocr))
 
         tab = lib.find_sidebar_files_tab(ocr)
         self.assertIsNotNone(tab)

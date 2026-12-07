@@ -308,18 +308,26 @@ def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tu
     return None
 
 
+# Vision OCR frequently reads the small sidebar tab icons (tree / list / clock)
+# as either punctuation (`•`, `=`) or a single stray letter (`B`, `E`, `O`).
+# Allow at most one isolated single-letter icon glyph while still rejecting real
+# words like "› Areas and Files".
 _COMBINED_AREAS_FILES_RE = re.compile(
-    r"^[^a-zA-Z]*areas[^a-zA-Z]+files[^a-zA-Z]*$",
+    r"^(?:[^a-zA-Z]*|[^a-zA-Z]*[a-zA-Z]\s+)areas"
+    r"(?:[^a-zA-Z]+|[^a-zA-Z]*\s+[a-zA-Z]\s+[^a-zA-Z]*)files[^a-zA-Z]*$",
     re.IGNORECASE,
 )
 _COMBINED_TREE_NOW_RE = re.compile(
-    r"^[^a-zA-Z]*tree[^a-zA-Z]+now[^a-zA-Z]*$",
+    r"^(?:[^a-zA-Z]*|[^a-zA-Z]*[a-zA-Z]\s+)tree"
+    r"(?:[^a-zA-Z]+|[^a-zA-Z]*\s+[a-zA-Z]\s+[^a-zA-Z]*)now[^a-zA-Z]*$",
     re.IGNORECASE,
 )
 
 
 def _strip_tab_glyphs(text: str) -> str:
-    return re.sub(r"^[^a-zA-Z]+|[^a-zA-Z]+$", "", text.strip().lower())
+    cleaned = re.sub(r"^[^a-zA-Z]+|[^a-zA-Z]+$", "", text.strip().lower())
+    # Strip a single stray OCR-read icon letter before the tab label (e.g. "B Areas", "O Now").
+    return re.sub(r"^[a-z]\s+", "", cleaned)
 
 
 def find_sidebar_files_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
