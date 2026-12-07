@@ -193,8 +193,29 @@ def window_for_index(index: Path):
     return ours[0], ours
 
 
-def grim_client(geo: dict, path: Path) -> bool:
-    region = f"{geo['at'][0]},{geo['at'][1]} {geo['size'][0]}x{geo['size'][1]}"
+def capture_app_window(index: Path, path: Path) -> bool:
+    marker = f"--index-dir {index} "
+    pids = [
+        p
+        for p in subprocess.run(
+            ["pgrep", "-f", "--", marker], capture_output=True, text=True, timeout=5
+        ).stdout.split()
+        if p
+    ]
+    if len(pids) != 1:
+        return False
+    wids = [w for w in _xdotool("search", "--pid", pids[0], check=False).strip().split() if w]
+    if not wids:
+        return False
+    wid = wids[0]
+    geom = {}
+    for line in _xdotool("getwindowgeometry", "--shell", wid).splitlines():
+        key, _, value = line.partition("=")
+        geom[key] = int(value)
+    width, height = geom.get("WIDTH", 0), geom.get("HEIGHT", 0)
+    if width < 400 or height < 300 or width > 1800:
+        return False
+    region = f"{geom['X']},{geom['Y']} {width}x{height}"
     done = subprocess.run(["grim", "-g", region, str(path)], capture_output=True, timeout=10)
     return done.returncode == 0 and path.is_file()
 
@@ -292,10 +313,8 @@ def launch(binary: Path, base: Path, source_mode: bool, mesa_cache: Path | None,
         doc = next((r for r in evs if r.get("phase") == "document_first_paint"), None)
         if doc:
             seen_wall = time.time() * 1000
-            geo, _ = window_for_index(index)
-            if geo:
-                grim_client(geo, shot)
-                geo_at_paint = geo
+            if capture_app_window(index, shot):
+                geo_at_paint = True
             found = (seen_wall - click_wall_ms, seen_wall, evs, doc, spawn_wall_ms - click_wall_ms)
             break
         time.sleep(0.005)
@@ -309,16 +328,13 @@ def launch(binary: Path, base: Path, source_mode: bool, mesa_cache: Path | None,
     proc_start = get("process_start")
     if FIXTURE == "tiny" and not REAL_VAULT and (doc.get("details") or {}).get("notes") != 1:
         raise RuntimeError(f"unexpected document event {doc}")
-    if geo_at_paint is None:
-        geo_at_paint, ours = window_for_index(index)
-        if geo_at_paint:
-            grim_client(geo_at_paint, shot)
+    if not shot.is_file():
+        capture_app_window(index, shot)
     visual_capture_wall = paint_seen_wall - click_wall_ms
     ocr_ok = ocr_needle(shot, needle) if shot.is_file() else False
     kill_index(index)
     time.sleep(0.35)
-    if geo_at_paint:
-        grim_client(geo_at_paint, shot_late)
+    capture_app_window(index, shot_late)
     ocr_late = ocr_needle(shot_late, needle) if shot_late.is_file() else None
     return {
         "click_to_spawn_wall_ms": round(click_to_spawn, 1),
