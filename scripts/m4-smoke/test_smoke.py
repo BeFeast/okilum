@@ -450,10 +450,11 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "Grove v", "x": 0.17, "y": 0.015, "w": 0.05, "h": 0.02},
             {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
             {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
+            {"text": "Control Panel Setup", "x": 0.28, "y": 0.10, "w": 0.20, "h": 0.02},
             {"text": "Project Plan", "x": 0.28, "y": 0.18, "w": 0.15, "h": 0.03},
             {"text": "Project threads in T3", "x": 0.28, "y": 0.35, "w": 0.20, "h": 0.02},
             {"text": "T3 activity unavailable", "x": 0.28, "y": 0.40, "w": 0.20, "h": 0.02},
-            {"text": "Open in T3", "x": 0.28, "y": 0.45, "w": 0.12, "h": 0.02},
+            {"text": "Open in T3", "x": 0.68, "y": 0.45, "w": 0.12, "h": 0.02},
             {"text": "WAITING FOR YOU", "x": 0.28, "y": 0.50, "w": 0.14, "h": 0.02},
             {"text": "RUNNING NOW", "x": 0.28, "y": 0.55, "w": 0.12, "h": 0.02},
         ]
@@ -549,6 +550,38 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             lib.extract_note_header(after_chevron_body, note_path="state/dev/okilum/@index.md"),
             "state > dev > okilum > @index",
         )
+
+        # Root note ("Welcome.md") with header changing from "Welcome Guide" to
+        # "Welcome" at y=0.30 while body has "Build > Release" at y=0.77: MUST catch #3655!
+        root_before = [
+            {"text": "Welcome Guide", "x": 0.02, "y": 0.30, "w": 0.30, "h": 0.18},
+            {"text": "Build > Release", "x": 0.02, "y": 0.77, "w": 0.30, "h": 0.20},
+        ]
+        root_after = [
+            {"text": "Welcome", "x": 0.02, "y": 0.30, "w": 0.20, "h": 0.18},
+            {"text": "Build > Release", "x": 0.02, "y": 0.77, "w": 0.30, "h": 0.20},
+        ]
+        rb = lib.extract_note_header(root_before, note_path="Welcome.md")
+        ra = lib.extract_note_header(root_after, note_path="Welcome.md")
+        self.assertEqual(rb, "Welcome Guide")
+        self.assertEqual(ra, "Welcome")
+        self.assertFalse(lib.evaluate_restored_header(rb, ra)["ok"])
+
+        # Nested note where a longer body line at y=0.77 ALSO starts with the
+        # expected directory prefix: header row at y=0.30 MUST still win!
+        nested_prefixed_before = [
+            {"text": "state › dev › demo › Guide Title", "x": 0.02, "y": 0.30, "w": 0.45, "h": 0.18},
+            {"text": "state > dev > demo > Build and Release Workflow", "x": 0.02, "y": 0.77, "w": 0.75, "h": 0.20},
+        ]
+        nested_prefixed_after = [
+            {"text": "state › dev › demo › index", "x": 0.02, "y": 0.30, "w": 0.35, "h": 0.18},
+            {"text": "state > dev > demo > Build and Release Workflow", "x": 0.02, "y": 0.77, "w": 0.75, "h": 0.20},
+        ]
+        npb = lib.extract_note_header(nested_prefixed_before, note_path="state/dev/demo/index.md")
+        npa = lib.extract_note_header(nested_prefixed_after, note_path="state/dev/demo/index.md")
+        self.assertEqual(npb, "state > dev > demo > Guide Title")
+        self.assertEqual(npa, "state > dev > demo > index")
+        self.assertFalse(lib.evaluate_restored_header(npb, npa)["ok"])
 
         # Flat root note (no breadcrumb separator) with body text below: top header row wins.
         flat_with_body_ocr = [

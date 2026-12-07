@@ -439,10 +439,37 @@ def find_project_dashboard_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[
     return markers
 
 
+def _has_files_sidebar(ocr_lines: Sequence[Dict[str, Any]]) -> bool:
+    """Return True when left-sidebar Files/Tree chrome is visibly open."""
+    if find_sidebar_files_tab(ocr_lines) is not None:
+        return True
+    for item in ocr_lines:
+        if not isinstance(item, dict):
+            continue
+        if item.get("x") is None or item.get("y") is None:
+            continue
+        if float(item["x"]) >= 0.25:
+            continue
+        low = str(item.get("text") or "").strip().lower()
+        if "open / drafts" in low or "vault index" in low:
+            return True
+    return False
+
+
 def _scoped_legacy_project_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[str]:
-    """Match legacy Project-mode phrases only in their actual UI chrome regions."""
+    """Match legacy Project-mode phrases only in corroborated dashboard/Manager chrome."""
     markers: List[str] = []
     seen: set[str] = set()
+    files_sidebar_open = _has_files_sidebar(ocr_lines)
+    has_manager_pane_header = any(
+        isinstance(item, dict)
+        and item.get("x") is not None
+        and item.get("y") is not None
+        and float(item["x"]) >= 0.60
+        and float(item["y"]) < 0.14
+        and "manager" in str(item.get("text") or "").strip().lower()
+        for item in ocr_lines
+    )
     for item in ocr_lines:
         if not isinstance(item, dict):
             continue
@@ -458,17 +485,27 @@ def _scoped_legacy_project_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[
             if m not in seen:
                 seen.add(m)
                 markers.append(m)
-        if "control panel" in low and (not has_coords or y < 0.24):
+        if files_sidebar_open and has_coords:
+            # Files sidebar is open: text in the note pane or an auxiliary
+            # panel is not a Project dashboard takeover.
+            continue
+        if "control panel" in low and (not has_coords or (y < 0.24 and x < 0.25)):
             m = "ocr:control panel"
             if m not in seen:
                 seen.add(m)
                 markers.append(m)
         for phrase in _MANAGER_PANE_PHRASES:
-            if phrase in low and (not has_coords or x >= 0.62):
-                m = f"ocr:{phrase}"
-                if m not in seen:
-                    seen.add(m)
-                    markers.append(m)
+            if phrase not in low:
+                continue
+            if has_coords:
+                if x < 0.62:
+                    continue
+                if phrase == "open in t3" and not has_manager_pane_header:
+                    continue
+            m = f"ocr:{phrase}"
+            if m not in seen:
+                seen.add(m)
+                markers.append(m)
     return markers
 
 
@@ -506,6 +543,17 @@ def normalize_header_text(raw: str) -> str:
     return text
 
 
+def _pick_from_row(
+    row: Sequence[Tuple[str, str, Optional[float]]],
+    path_prefix: Optional[str],
+) -> str:
+    if path_prefix:
+        matches = [norm for norm, _, _ in row if norm.lower().startswith(path_prefix)]
+        if matches:
+            return max(matches, key=len)
+    return max((norm for norm, _, _ in row), key=len)
+
+
 def extract_note_header(
     header_ocr_lines: Sequence[Any],
     *,
@@ -513,10 +561,10 @@ def extract_note_header(
 ) -> str:
     """Extract the note breadcrumb/title header line from OCR of the note header bar.
 
-    Ignores the optional `#note-location` / `Purpose:` context strip rendered
-    above the note breadcrumb header, and never lets body text (even with `>`
-    chevrons like 'Build > Release') lower in the crop override the actual note
-    header row.
+    Selects by visual row position first: drops any `#note-location` / `Purpose:`
+    row at the top of the crop, then picks the note header row (never a body
+    line lower in the crop, even if that body line contains `>` chevrons or
+    matches the note's directory prefix).
     """
     parsed: List[Tuple[str, str, Optional[float]]] = []
     purpose_ys: List[float] = []
@@ -546,61 +594,43 @@ def extract_note_header(
     if not parsed:
         return ""
 
-    # If the expected vault-relative note path is known (e.g. state/dev/okilum/@index.md),
-    # match the exact directory breadcrumb prefix ("state > dev > okilum > ") directly.
+    path_prefix: Optional[str] = None
     if note_path:
         parent_parts = [
             p for p in Path(note_path.lstrip("/").replace("\\", "/")).parent.parts
             if p not in ("", ".")
         ]
         if parent_parts:
-            prefix = " > ".join(parent_parts).lower() + " > "
-            path_matches = [norm for norm, _, _ in parsed if norm.lower().startswith(prefix)]
-            if path_matches:
-                return max(path_matches, key=len)
+            path_prefix = " > ".join(parent_parts).lower() + " > "
 
-    # Prefer breadcrumb lines (" > "); body lines lower in the crop must never
-    # displace the header breadcrumb.
-    breadcrumbs = [(norm, raw, y) for norm, raw, y in parsed if " > " in norm]
-    if breadcrumbs:
-        positioned = [(norm, raw, y) for norm, raw, y in breadcrumbs if y is not None]
-        if len(positioned) >= 2:
-            min_y = min(y for _, _, y in positioned)
-            max_y = max(y for _, _, y in positioned)
-            if (max_y - min_y) >= 0.22:
-                upper = [(norm, raw, y) for norm, raw, y in positioned if (y - min_y) <= 0.18]
-                lower = [(norm, raw, y) for norm, raw, y in positioned if (max_y - y) <= 0.18]
-                # Only treat the upper row as `#note-location` (picking the lower
-                # breadcrumb row) when the upper row sits in the top location slot
-                # (y <= 0.22), the lower row sits in the header bar slot (y <= 0.65),
-                # and either the lower row carries nav icons or the upper row ends
-                # with a known location layer. Otherwise keep the uppermost row so
-                # body lines with `>` (e.g. "Build > Release" at y=0.77) never win.
-                upper_is_location = (
-                    min_y <= 0.22
-                    and max_y <= 0.65
-                    and (
-                        any(_NAV_PREFIX_RE.match(raw) for _, raw, _ in lower)
-                        or any(_LOCATION_LAYER_END_RE.search(norm) for norm, _, _ in upper)
-                    )
-                )
-                chosen = lower if upper_is_location else upper
-                if chosen:
-                    return max((norm for norm, _, _ in chosen), key=len)
-        return max((norm for norm, _, _ in breadcrumbs), key=len)
+    positioned = sorted(
+        ((norm, raw, y) for norm, raw, y in parsed if y is not None),
+        key=lambda t: t[2],
+    )
+    if positioned:
+        rows: List[List[Tuple[str, str, float]]] = []
+        for entry in positioned:
+            if not rows or (entry[2] - rows[-1][0][2]) > 0.18:
+                rows.append([entry])
+            else:
+                rows[-1].append(entry)
 
-    # Flat/root note without breadcrumb separators: header is at the top of the
-    # crop, so keep the uppermost row and ignore any body text lower down.
-    positioned = [(norm, raw, y) for norm, raw, y in parsed if y is not None]
-    if len(positioned) >= 2:
-        min_y = min(y for _, _, y in positioned)
-        max_y = max(y for _, _, y in positioned)
-        if (max_y - min_y) >= 0.22:
-            upper = [norm for norm, _, y in positioned if (y - min_y) <= 0.18]
-            if upper:
-                return max(upper, key=len)
+        chosen_row = rows[0]
+        if len(rows) >= 2:
+            row0_y = rows[0][0][2]
+            row1_y = rows[1][0][2]
+            row0_has_crumb = any(" > " in norm for norm, _, _ in rows[0])
+            row1_is_note_header = (
+                (path_prefix is not None and any(norm.lower().startswith(path_prefix) for norm, _, _ in rows[1]))
+                or any(_NAV_PREFIX_RE.match(raw) for _, raw, _ in rows[1])
+                or any(_LOCATION_LAYER_END_RE.search(norm) for norm, _, _ in rows[0])
+            )
+            if row0_y <= 0.22 and row1_y <= 0.65 and row0_has_crumb and row1_is_note_header:
+                chosen_row = rows[1]
 
-    return max((norm for norm, _, _ in parsed), key=len)
+        return _pick_from_row(chosen_row, path_prefix)
+
+    return _pick_from_row(parsed, path_prefix)
 
 
 def evaluate_restored_header(before_header: str, after_header: str) -> Dict[str, Any]:
