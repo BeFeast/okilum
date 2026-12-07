@@ -75,5 +75,6 @@ steps:
   - id: select-second-vault
     keys: [Down, Return]
     wait: 1.5
-    region: [270, 45, 1090, 650]
-    text: A lighthouse shines over the southern bay
+    region: [0, 0, 900, 44]
+    text_order: [Everywhere, Beacon, South, Pinned]
+    text_absent: [OrchardVault, North]
