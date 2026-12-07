@@ -416,6 +416,8 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "WAITING FOR YOU", "x": 0.02, "y": 0.14, "w": 0.12, "h": 0.02},
             {"text": "RUNNING NOW", "x": 0.33, "y": 0.14, "w": 0.10, "h": 0.02},
             {"text": "project threads in T3", "x": 0.50, "y": 0.14, "w": 0.12, "h": 0.02},
+            # Colliding note title in dashboard card body MUST NOT veto dashboard detection.
+            {"text": "Vault Index", "x": 0.05, "y": 0.49, "w": 0.08, "h": 0.02},
         ]
         in_proj, markers = lib.is_project_mode_ocr(dashboard_ocr)
         self.assertTrue(in_proj)
@@ -432,11 +434,13 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertIn("dashboard:grove-overview", grove_markers)
 
         # Project dashboard when T3 thread query errors (omits "Running now")
-        # and Manager panel has no fallback text: detected via card title+subtitle.
+        # and Manager panel has no fallback text: detected via card title+subtitle,
+        # even when a recent note titled "Vault Index" appears in the left card.
         thread_error_dashboard_ocr = [
             {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
             {"text": "NOTES", "x": 0.03, "y": 0.14, "w": 0.06, "h": 0.02},
             {"text": "project folder + log", "x": 0.22, "y": 0.14, "w": 0.12, "h": 0.02},
+            {"text": "Vault Index", "x": 0.05, "y": 0.49, "w": 0.08, "h": 0.02},
         ]
         in_err_dash, err_markers = lib.is_project_mode_ocr(thread_error_dashboard_ocr)
         self.assertTrue(in_err_dash)

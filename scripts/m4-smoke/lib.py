@@ -310,6 +310,10 @@ _COMBINED_AREAS_FILES_RE = re.compile(
     r"^[^a-zA-Z]*areas[^a-zA-Z]+files[^a-zA-Z]*$",
     re.IGNORECASE,
 )
+_COMBINED_TREE_NOW_RE = re.compile(
+    r"^[^a-zA-Z]*tree[^a-zA-Z]+now[^a-zA-Z]*$",
+    re.IGNORECASE,
+)
 
 
 def _strip_tab_glyphs(text: str) -> str:
@@ -447,18 +451,33 @@ def find_project_dashboard_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[
 
 
 def _has_files_sidebar(ocr_lines: Sequence[Dict[str, Any]]) -> bool:
-    """Return True when left-sidebar Files/Tree chrome is visibly open."""
+    """Return True when the top-of-sidebar tab switcher (`Areas | Files` or `Tree | Now`) is visible.
+
+    Restricted strictly to the sidebar tab-bar band (`y in [0.040, 0.105], x < 0.25`)
+    so note titles listed inside Project dashboard cards (e.g. 'Vault Index' at y=0.49)
+    never suppress dashboard detection.
+    """
     if find_sidebar_files_tab(ocr_lines) is not None:
         return True
+    band: List[Tuple[str, float, float]] = []
     for item in ocr_lines:
         if not isinstance(item, dict):
             continue
         if item.get("x") is None or item.get("y") is None:
             continue
-        if float(item["x"]) >= 0.25:
+        x = float(item["x"])
+        y = float(item["y"])
+        if y < 0.040 or y > 0.105 or x >= 0.25:
             continue
-        low = str(item.get("text") or "").strip().lower()
-        if "open / drafts" in low or "vault index" in low:
+        text = str(item.get("text") or "").strip()
+        if _COMBINED_TREE_NOW_RE.match(text):
+            return True
+        band.append((text, x, y))
+    tree_boxes = [(x, y) for text, x, y in band if _strip_tab_glyphs(text) == "tree"]
+    for text, x, y in band:
+        if _strip_tab_glyphs(text) != "now":
+            continue
+        if any(tx < x and abs(ty - y) <= 0.025 for tx, ty in tree_boxes):
             return True
     return False
 
