@@ -170,7 +170,7 @@ steps:
     wait: 2
     text_order: [Okilum, Projects and Sync in daily use]
   - id: picker-popover
-    click: [306, 22]
+    click: [150, 22]
     wait: 1
     text_order: [Brain, Okilum, Scribe]
   - id: close-popover

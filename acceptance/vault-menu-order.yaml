@@ -25,9 +25,9 @@ known_vaults:
   - path: cold archives/OfflineCabin
 steps:
   - id: menu-order-and-vault-states
-    click: [232, 22]
+    click: [90, 22]
     wait: 1
-    region: &menu [186, 43, 399, 490]
+    region: &menu [44, 43, 399, 490]
     text_order: [Recent in OrchardVault, Ivy Notes, Terrace, View full history, Current vault actions,
                  Show vault in File Manager, Vault settings, Switch vault, OrchardVault, Current,
                  OfflineCabin, Unavailable, archives/OfflineCabin, Open folder]
@@ -40,10 +40,10 @@ steps:
   - id: unavailable-reason-on-hover
     hover: [270, 343]
     wait: 1
-    region: [285, 357, 560, 42]
+    region: [143, 357, 560, 42]
     text_order: [Folder was moved or deleted, cold archives/OfflineCabin]
   - id: row-actions
-    click: [565, 351]
+    click: [423, 351]
     wait: 0.5
     region: *menu
     text: Remove from list

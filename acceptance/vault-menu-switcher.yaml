@@ -29,9 +29,9 @@ known_vaults:
   - {path: private-archives/south, name: Beacon South, note: "# South Harbor\n\nA lighthouse shines over the southern bay."}
 steps:
   - id: compact-six-vaults
-    click: [232, 22]
+    click: [90, 22]
     wait: 1
-    region: &menu [186, 43, 399, 550]
+    region: &menu [44, 43, 399, 550]
     text_order: [Switch vault, OrchardVault, Atlas Library, Birch, Cedar Studio, Dogwood Cabin,
                  Elm Workshop, All vaults, '(12)', Open folder]
     text_absent: [Fir, Juniper, Larch, Maple, Beacon North, Beacon South, Remove from list]

@@ -1,4 +1,4 @@
-# #3588/#3669: the one vault menu is in the toolbar, even with the sidebar hidden.
+# #3588/#3669/#3720: the one vault menu is in the toolbar, even with the sidebar hidden.
 appearance: light
 preferences:
   note_open_mode: read
@@ -22,8 +22,8 @@ steps:
   - id: title-bar-has-vault-menu
     wait: 1
     hover: [700, 400]
-    region: [0, 0, 900, 44]
-    text_order: [Everywhere, AlphaVault, Pinned]
+    region: [0, 0, 1366, 44]
+    text_order: [AlphaVault, Pinned, Search AlphaVault, Everywhere]
   - id: sidebar-header-has-no-vault-menu
     region: [0, 44, 260, 65]
     text_absent: AlphaVault
@@ -31,12 +31,12 @@ steps:
     click: [26, 22]
     hover: [700, 400]
     wait: 0.8
-    region: [0, 0, 900, 44]
-    text_order: [Everywhere, AlphaVault, Pinned]
+    region: [0, 0, 1366, 44]
+    text_order: [AlphaVault, Pinned, Search AlphaVault, Everywhere]
   - id: toolbar-vault-menu-opens-with-sidebar-hidden
-    click: [240, 22]
+    click: [90, 22]
     wait: 0.8
-    region: [190, 43, 435, 230]
+    region: [44, 43, 435, 230]
     text_order: [Recent in AlphaVault, Current vault actions]
   - id: close-menu
     keys: [Escape]

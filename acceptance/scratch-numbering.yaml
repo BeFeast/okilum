@@ -56,14 +56,14 @@ steps:
     region: [685, 92, 210, 230]
     text: Untitled 3
   - id: recent-distinguishes-drafts
-    click: [56, 22]
+    click: [569, 22]
     wait: 1.5
     text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
   - id: restart
     restart: true
     wait: 3
   - id: recent-keeps-draft-names
-    click: [56, 22]
+    click: [569, 22]
     wait: 1.5
     text_order: [Meadow notebook, Untitled 2, Lantern rehearsal]
   - id: reopen-empty-second-draft
