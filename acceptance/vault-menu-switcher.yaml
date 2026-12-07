@@ -65,12 +65,12 @@ steps:
     keys: [u]
     mods: [ctrl, alt]
     wait: 0.5
-    region: [380, 45, 580, 650]
+    region: [425, 85, 505, 60]
     text: Search vaults
   - id: filter-after-reopening
     type: Beacon
     wait: 0.5
-    region: [380, 45, 580, 650]
+    region: [410, 90, 550, 570]
     text_order: [Beacon North, Beacon South]
   - id: select-second-vault
     keys: [Down, Return]
