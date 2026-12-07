@@ -60,15 +60,13 @@ python3 scripts/brand-assets.py verify
 # artifacts cannot accept fixture trust, even with the QA CLI arguments.
 # forgejo-linux-pr/hourly-<sha> is the write-once beta producer ref: production.
 build_features=()
-if [[ -n $qa_dir ]]; then
-    build_features=(--features on-call-ui-harness)
-elif [[ "${GITHUB_REF_NAME:-}" == forgejo-linux-pr/* && "${GITHUB_REF_NAME}" != forgejo-linux-pr/hourly-* ]]; then
+if [[ "${GITHUB_REF_NAME:-}" == forgejo-linux-pr/* && "${GITHUB_REF_NAME}" != forgejo-linux-pr/hourly-* ]]; then
     build_features=(--features appimage-acceptance-harness)
 fi
 if [[ $app == okilum-pdf ]]; then
     cargo build --profile "$cargo_profile" --locked -p okilum-pdf-app --bin okilum-pdf
 else
-    cargo build --profile "$cargo_profile" --locked -p okilum-shell -p okilum-sync-controller --bin okilum --bin okilum-sync-launch ${build_features[@]+"${build_features[@]}"}
+    cargo build --profile "$cargo_profile" --locked -p okilum-shell -p okilum-sync-controller --bin okilum --bin okilum-sync-launch "${build_features[@]}"
 fi
 # Cargo names the dev profile's directory "debug"; others use the profile name.
 profile_dir=$cargo_profile

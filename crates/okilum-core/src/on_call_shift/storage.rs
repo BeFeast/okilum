@@ -7,7 +7,7 @@ pub fn load_profile(state: &Path, vault: &Path) -> Result<Profile> {
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Profile::synthetic_pilot());
+            return Ok(Profile::empty());
         }
         Err(error) => return Err(error.into()),
     };

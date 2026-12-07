@@ -98,6 +98,16 @@ fn default_window() -> WindowPreset {
 }
 
 impl Profile {
+    pub fn empty() -> Self {
+        Self {
+            version: 1,
+            window: default_window(),
+            kubernetes: Vec::new(),
+            kibana: Vec::new(),
+            promotion: None,
+        }
+    }
+
     pub fn synthetic_pilot() -> Self {
         Self {
             version: 1,

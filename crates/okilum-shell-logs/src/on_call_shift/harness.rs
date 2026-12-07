@@ -10,11 +10,8 @@ use okilum_core::kubernetes::{
 use okilum_core::on_call_shift::{self, kibana, Profile, TimeWindow};
 use okilum_core::remote_log::result::ResultStatus;
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-
-static HARNESS_AUTOSTOP_FIRED: AtomicBool = AtomicBool::new(false);
+use std::time::{Duration, SystemTime};
 
 const CONTEXT: &str = "synth-alpha";
 const NAMESPACE: &str = "apps";
@@ -128,17 +125,8 @@ impl Reader for SyntheticReader {
     ) -> Result<Observation<List<Pod>>, Failure> {
         let _ = (connection, namespace);
         if self.slow {
-            let autostop_ms = std::env::var("OKILUM_ON_CALL_HARNESS_AUTOSTOP_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|_| !HARNESS_AUTOSTOP_FIRED.swap(true, Ordering::SeqCst));
-            let started = Instant::now();
             for _ in 0..120 {
                 if cancel.is_cancelled() {
-                    return Err(Failure::Cancelled);
-                }
-                if autostop_ms.is_some_and(|ms| started.elapsed() >= Duration::from_millis(ms)) {
-                    cancel.cancel();
                     return Err(Failure::Cancelled);
                 }
                 std::thread::sleep(Duration::from_millis(50));

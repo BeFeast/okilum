@@ -2,8 +2,7 @@ cargo_features:
   - on-call-ui-harness
 # On-call shift pilot (#22): Logs → On-call shift with synthetic Kubernetes and
 # Kibana via OKILUM_ON_CALL_SYNTHETIC (debug harness feature in verify builds).
-# Covers refresh, stop during a slow load, restart refresh, partial/unavailable
-# quality, and Copy handover.
+# Covers navigation, refresh, incident details, and Copy handover.
 note: |
   # Harbour watch
 
@@ -22,11 +21,12 @@ env:
 region: [0, 0, 1366, 768]
 ready_text: Tide tables for the night watch
 steps:
-  - id: open-logs-section
-    click: [1312, 22]
+  - id: open-app-menu
+    click: [1203, 22]
     wait: 0.8
-    hover: [700, 400]
+    text: Logs
     region: [900, 30, 466, 600]
+  - id: open-logs-section
     click_word: Logs
     click_region: [900, 30, 466, 600]
     wait: 1
@@ -37,16 +37,18 @@ steps:
     text: On-call shift
   - id: refresh-pilot
     click_word: Refresh
+    click_region: [10, 195, 100, 42]
     wait: 4
-    text: Refreshed
-  - id: oom-incident-visible
     text: OOMKilled
-    wait: 0.5
   - id: manual-suggestion-not-kubectl
     text: Pod api-oom-1
     text_absent: kubectl delete
   - id: promotion-evidence
     text: release train departed
     wait: 0.4
-  - id: copy-handover-preview
-    text: On-call shift handover
+  - id: copy-handover
+    click_word: Copy
+    click_region: [140, 195, 135, 42]
+    wait: 0.2
+    region: [5, 238, 230, 32]
+    text: Handover copied

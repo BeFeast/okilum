@@ -20,17 +20,23 @@ mod backend;
 #[cfg(feature = "on-call-ui-harness")]
 mod harness;
 
-fn harness_profile(state: &Path, vault: &Path) -> Profile {
+fn panel_profile(state: &Path, vault: &Path) -> (Profile, Option<String>) {
     #[cfg(feature = "on-call-ui-harness")]
     if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some()
         || std::env::var_os("OKILUM_ON_CALL_SYNTHETIC").is_some()
     {
-        return Profile::synthetic_pilot();
+        return (Profile::synthetic_pilot(), None);
     }
-    load_profile(state, vault).unwrap_or_else(|error| {
-        diagnostic_error!("Using default on-call profile: {error}");
-        Profile::synthetic_pilot()
-    })
+    match load_profile(state, vault) {
+        Ok(profile) => (profile, None),
+        Err(error) => {
+            diagnostic_error!("Cannot load on-call profile: {error}");
+            (
+                Profile::empty(),
+                Some("Unable to load the on-call profile.".into()),
+            )
+        }
+    }
 }
 
 #[cfg(feature = "on-call-ui-harness")]
@@ -119,7 +125,14 @@ struct Panel {
 
 impl Panel {
     fn new(vault: PathBuf, state: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let profile = harness_profile(&state, &vault);
+        let (profile, notice) = panel_profile(&state, &vault);
+        let has_kubernetes = !profile.kubernetes.is_empty();
+        let window_preset = profile.window;
+        let status_line = if !has_kubernetes && profile.kibana.is_empty() {
+            "No on-call sources configured. Add a profile in the app state."
+        } else {
+            "Not refreshed yet"
+        };
         let selected_k8s = profile
             .kubernetes
             .iter()
@@ -142,7 +155,7 @@ impl Panel {
             kibana_sources: Vec::new(),
             selected_k8s,
             selected_kibana,
-            window_preset: WindowPreset::Last4h,
+            window_preset,
             busy: false,
             cancel: None,
             k8s_cancel: None,
@@ -150,8 +163,8 @@ impl Panel {
             incidents: Vec::new(),
             suggested: Vec::new(),
             handover_preview: "Refresh to build the shift digest.".into(),
-            status_line: "Not refreshed yet".into(),
-            notice: None,
+            status_line: status_line.into(),
+            notice,
             refresh_generation: 0,
             _tasks: Vec::new(),
         };
@@ -162,7 +175,7 @@ impl Panel {
             panel.contexts = Some(panel.reader.clone().contexts(&cancel));
             panel.status_line = "Ready to refresh".into();
         }
-        if panel.contexts.is_none() {
+        if has_kubernetes && panel.contexts.is_none() {
             let receiver = backend::load_contexts(reader);
             let executor = cx.background_executor().clone();
             panel._tasks.push(cx.spawn(async move |this, cx| {
@@ -192,6 +205,7 @@ impl Panel {
         self.schedule_harness_refresh_after(cx, std::time::Duration::from_millis(2_500));
     }
 
+    #[cfg(feature = "on-call-ui-harness")]
     fn schedule_harness_refresh_after(
         &mut self,
         cx: &mut Context<Self>,
@@ -259,22 +273,10 @@ impl Panel {
     }
 
     fn start_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || (self.selected_k8s.is_empty() && self.selected_kibana.is_empty()) {
             return;
         }
-        let contexts = match &self.contexts {
-            Some(Ok(contexts)) => contexts.clone(),
-            Some(Err(failure)) => {
-                self.notice = Some(failure.summary());
-                cx.notify();
-                return;
-            }
-            None => {
-                self.notice = Some("Kubernetes contexts are not loaded yet".into());
-                cx.notify();
-                return;
-            }
-        };
+        let contexts = self.contexts.clone();
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         let generation = self.refresh_generation;
         self.busy = true;
@@ -359,16 +361,31 @@ impl Panel {
                 if k8s_cancel.is_cancelled() || cancel.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
-                match backend::refresh_kubernetes(
-                    reader.clone(),
-                    &contexts,
-                    source,
-                    &k8s_cancel,
-                    &cancel,
-                    &executor,
-                )
-                .await
-                {
+                let outcome = match &contexts {
+                    Some(Ok(contexts)) => {
+                        backend::refresh_kubernetes(
+                            reader.clone(),
+                            contexts,
+                            source,
+                            &k8s_cancel,
+                            &cancel,
+                            &executor,
+                        )
+                        .await
+                    }
+                    Some(Err(failure)) => Err(failure.clone()),
+                    None => {
+                        snapshot.findings.push(
+                            okilum_core::on_call_shift::RawFinding::unknown_kubernetes(
+                                &source.region,
+                                &source.label,
+                                "Kubernetes contexts are not loaded yet",
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                match outcome {
                     Ok(outcome) => {
                         snapshot.kubernetes.push(outcome.digest);
                         snapshot.findings.extend(outcome.findings);
@@ -462,7 +479,6 @@ impl Panel {
                 digest.kibana.len(),
                 incidents.len()
             );
-            let ready = std::env::var_os("OKILUM_ON_CALL_HARNESS_READY").map(PathBuf::from);
             let _ = this.update(cx, |this, cx| {
                 if generation != this.refresh_generation {
                     return;
@@ -475,10 +491,13 @@ impl Panel {
                 this.handover_preview = handover;
                 this.status_line = status;
                 cx.notify();
+                #[cfg(feature = "on-call-ui-harness")]
+                if let Some(path) =
+                    std::env::var_os("OKILUM_ON_CALL_HARNESS_READY").map(PathBuf::from)
+                {
+                    let _ = std::fs::write(path, b"ready\n");
+                }
             });
-            if let Some(path) = ready {
-                let _ = std::fs::write(path, b"ready\n");
-            }
         }));
     }
 
@@ -502,9 +521,10 @@ impl Panel {
         }
     }
 
-    fn copy_handover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_handover(&mut self, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.handover_preview.clone()));
-        reader_toast::transient("Handover copied", window, cx);
+        self.status_line = "Handover copied".into();
+        cx.notify();
     }
 }
 
@@ -569,7 +589,10 @@ impl Render for Panel {
                     } else {
                         "Refresh"
                     })
-                    .disabled(self.busy)
+                    .disabled(
+                        self.busy
+                            || (self.selected_k8s.is_empty() && self.selected_kibana.is_empty()),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .child(
@@ -581,7 +604,7 @@ impl Render for Panel {
             .child(
                 Button::new("copy-handover")
                     .label("Copy handover")
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_handover(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_handover(cx))),
             );
         let incidents = v_flex()
             .gap_2()
@@ -658,36 +681,41 @@ impl Render for Panel {
                     .child(n.clone())
             }))
             .child(
-                div().flex_1().child(
-                    v_flex()
-                        .child(
-                            div()
-                                .p_3()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Incident cards"),
-                        )
-                        .child(incidents)
-                        .child(
-                            div()
-                                .p_3()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Suggested actions (manual only)"),
-                        )
-                        .child(suggested)
-                        .child(
-                            div()
-                                .p_3()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Handover preview"),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .pb_4()
-                                .text_sm()
-                                .child(self.handover_preview.clone()),
-                        ),
-                ),
+                div()
+                    .id("on-call-digest")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .p_3()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Incident cards"),
+                            )
+                            .child(incidents)
+                            .child(
+                                div()
+                                    .p_3()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Suggested actions (manual only)"),
+                            )
+                            .child(suggested)
+                            .child(
+                                div()
+                                    .p_3()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Handover preview"),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .pb_4()
+                                    .text_sm()
+                                    .child(self.handover_preview.clone()),
+                            ),
+                    ),
             )
     }
 }

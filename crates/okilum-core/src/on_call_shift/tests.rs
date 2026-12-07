@@ -6,6 +6,15 @@ use std::time::SystemTime;
 use time::OffsetDateTime;
 
 #[test]
+fn missing_profile_has_no_live_sources() {
+    let state = tempfile::tempdir().unwrap();
+    let profile = load_profile(state.path(), std::path::Path::new("vault")).unwrap();
+    assert!(profile.kubernetes.is_empty());
+    assert!(profile.kibana.is_empty());
+    assert_eq!(profile.promotion, None);
+}
+
+#[test]
 fn partial_kibana_and_failed_kubernetes_surface_unknown_and_dedup() {
     let profile = Profile::synthetic_pilot();
     let binding = profile.kibana[0].clone();

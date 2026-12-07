@@ -10,8 +10,8 @@ Refresh. Okilum does not emit delete or restart command snippets.
 ## Entry
 
 Logs → **On-call shift…** opens one window per vault. Configure sources in app
-state (`on-call-shift/<vault-scope>.json`); when missing, a generic synthetic
-pilot profile is used for local development only.
+state (`on-call-shift/<vault-scope>.json`). The panel has no sources until a
+profile is configured. Synthetic sources are available in the test harness.
 
 ## Refresh
 
