@@ -1,4 +1,5 @@
-appimage: true
+cargo_features:
+  - on-call-ui-harness
 # On-call shift pilot (#22): Logs → On-call shift with synthetic Kubernetes and
 # Kibana via OKILUM_ON_CALL_SYNTHETIC (debug harness feature in verify builds).
 # Covers refresh, stop during a slow load, restart refresh, partial/unavailable

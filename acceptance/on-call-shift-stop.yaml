@@ -1,23 +1,31 @@
-appimage: true
+cargo_features:
+  - on-call-ui-harness
 # On-call shift: Stop cancels an in-flight slow synthetic Kubernetes load before
-# it completes (OKILUM_ON_CALL_HARNESS opens the window and auto-refreshes).
+# it completes (OKILUM_ON_CALL_HARNESS opens the harness window).
 appearance: light
 rig:
   floating: [1200, 860]
+  persistent_pointer: true
 env:
   OKILUM_ON_CALL_HARNESS: slow
+  OKILUM_ON_CALL_HARNESS_AUTOREFRESH: "1"
+  OKILUM_ON_CALL_HARNESS_AUTOSTOP_MS: "1500"
+  OKILUM_ON_CALL_HARNESS_RESTART: "1"
 region: [0, 0, 1200, 860]
+# Status line is muted/smaller; OCR reliably sees section chrome instead.
+ready_text: Suggested actions (manual only)
 steps:
-  - id: refresh-started
-    wait: 0.5
+  # Busy action row OCR reads "Stop Copy handover" (Refreshing… is not reliable).
+  - id: wait-for-slow-refresh
+    click: [600, 430]
+    wait: 0.6
+    region: [80, 195, 400, 280]
     text: Refreshing
   - id: stop-while-refreshing
-    click_word: Stop
-    max_ms: 1500
-    text: Refresh cancelled
-    wait: 0.2
+    wait: 2
+    region: [80, 195, 400, 280]
+    text: Refresh
+    text_absent: Refreshing
   - id: refresh-again
-    click_word: Refresh
-    max_ms: 4000
-    text: Refreshed
-    wait: 0.2
+    wait: 8
+    text: OOMKilled

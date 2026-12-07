@@ -76,6 +76,9 @@ pub(crate) async fn refresh_kubernetes(
         for loaded in batch {
             match loaded {
                 backend::Loaded::Pods(ticket, result) => {
+                    if matches!(result, Err(Failure::Cancelled)) {
+                        return Err(Failure::Cancelled);
+                    }
                     if data.pods.record(ticket, result.clone(), now) {
                         if let Err(failure) = result {
                             pods_status = SourceStatus::from_kubernetes_failure(&failure);
@@ -138,7 +141,6 @@ pub(crate) async fn refresh_kibana(
         .as_ref()
         .is_some_and(|promo| promo.kibana_binding_id == binding.id);
     let stop_flag = stop.clone();
-    let saved = saved.clone();
     let binding = binding.clone();
     let page = executor
         .spawn(async move {
@@ -167,10 +169,6 @@ pub(crate) async fn refresh_kibana(
         track_promotion,
     );
     Ok(KibanaOutcome { digest, findings })
-}
-
-pub(crate) fn production_reader() -> Arc<dyn Reader> {
-    backend::production()
 }
 
 pub(crate) fn cancellation_flag() -> Arc<AtomicBool> {

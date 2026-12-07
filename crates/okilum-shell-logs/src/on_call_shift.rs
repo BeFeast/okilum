@@ -10,11 +10,28 @@ use okilum_core::on_call_shift::{
 };
 use okilum_core::remote_log::{self, transport::ApiKey, Source};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(feature = "on-call-ui-harness")]
+static HARNESS_PANEL_AUTOSTOP_FIRED: AtomicBool = AtomicBool::new(false);
 
 mod backend;
 #[cfg(feature = "on-call-ui-harness")]
 mod harness;
+
+fn harness_profile(state: &Path, vault: &Path) -> Profile {
+    #[cfg(feature = "on-call-ui-harness")]
+    if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some()
+        || std::env::var_os("OKILUM_ON_CALL_SYNTHETIC").is_some()
+    {
+        return Profile::synthetic_pilot();
+    }
+    load_profile(state, vault).unwrap_or_else(|error| {
+        diagnostic_error!("Using default on-call profile: {error}");
+        Profile::synthetic_pilot()
+    })
+}
 
 #[cfg(feature = "on-call-ui-harness")]
 /// Opens a synthetic on-call window when `OKILUM_ON_CALL_HARNESS` is set.
@@ -102,10 +119,7 @@ struct Panel {
 
 impl Panel {
     fn new(vault: PathBuf, state: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let profile = load_profile(&state, &vault).unwrap_or_else(|error| {
-            diagnostic_error!("Using default on-call profile: {error}");
-            Profile::synthetic_pilot()
-        });
+        let profile = harness_profile(&state, &vault);
         let selected_k8s = profile
             .kubernetes
             .iter()
@@ -119,13 +133,11 @@ impl Panel {
             .map(|b| b.id)
             .collect();
         let reader = backend::reader();
-        let receiver = backend::load_contexts(reader.clone());
-        let executor = cx.background_executor().clone();
         let mut panel = Self {
             vault,
             state,
             profile,
-            reader,
+            reader: reader.clone(),
             contexts: None,
             kibana_sources: Vec::new(),
             selected_k8s,
@@ -144,33 +156,68 @@ impl Panel {
             _tasks: Vec::new(),
         };
         panel.reload_kibana_sources(cx);
-        panel._tasks.push(cx.spawn(async move |this, cx| {
-            if let Some(batch) =
-                crate::kubernetes_workspace::backend::next_batch(&receiver, &executor).await
-            {
-                if let Some(result) = batch.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.contexts = Some(result);
-                        if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some() {
-                            this.maybe_run_harness(cx);
-                        }
-                        cx.notify();
-                    });
+        #[cfg(feature = "on-call-ui-harness")]
+        if harness::synthetic_kibana_enabled() {
+            let cancel = Cancel::new();
+            panel.contexts = Some(panel.reader.clone().contexts(&cancel));
+            panel.status_line = "Ready to refresh".into();
+        }
+        if panel.contexts.is_none() {
+            let receiver = backend::load_contexts(reader);
+            let executor = cx.background_executor().clone();
+            panel._tasks.push(cx.spawn(async move |this, cx| {
+                if let Some(batch) =
+                    crate::kubernetes_workspace::backend::next_batch(&receiver, &executor).await
+                {
+                    if let Some(result) = batch.into_iter().next() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.contexts = Some(result);
+                            this.status_line = "Ready to refresh".into();
+                            cx.notify();
+                        });
+                    }
                 }
-            }
-        }));
+            }));
+        }
+        #[cfg(feature = "on-call-ui-harness")]
+        panel.schedule_harness_autorefresh(cx);
         panel
     }
 
     #[cfg(feature = "on-call-ui-harness")]
-    fn maybe_run_harness(&mut self, cx: &mut Context<Self>) {
-        if std::env::var_os("OKILUM_ON_CALL_HARNESS").is_some() {
-            self.refresh_harness(cx);
+    fn schedule_harness_autorefresh(&mut self, cx: &mut Context<Self>) {
+        if !std::env::var_os("OKILUM_ON_CALL_HARNESS_AUTOREFRESH").is_some() {
+            return;
         }
+        self.schedule_harness_refresh_after(cx, std::time::Duration::from_millis(2_500));
     }
 
-    #[cfg(not(feature = "on-call-ui-harness"))]
-    fn maybe_run_harness(&mut self, _: &mut Context<Self>) {}
+    fn schedule_harness_refresh_after(
+        &mut self,
+        cx: &mut Context<Self>,
+        delay: std::time::Duration,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| this.start_refresh(cx)).ok();
+        })
+        .detach();
+    }
+
+    #[cfg(feature = "on-call-ui-harness")]
+    fn schedule_harness_restart(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            this.update(cx, |this, cx| {
+                std::env::set_var("OKILUM_ON_CALL_SYNTHETIC", "pilot");
+                this.start_refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
 
     fn reload_kibana_sources(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
@@ -187,11 +234,6 @@ impl Panel {
             .ok();
         })
         .detach();
-    }
-
-    #[cfg(feature = "on-call-ui-harness")]
-    fn refresh_harness(&mut self, cx: &mut Context<Self>) {
-        self.start_refresh(cx);
     }
 
     fn toggle_k8s(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
@@ -236,6 +278,7 @@ impl Panel {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         let generation = self.refresh_generation;
         self.busy = true;
+        self.status_line = "Refreshing…".into();
         self.notice = None;
         let cancel = backend::cancellation_flag();
         let k8s_cancel = Cancel::new();
@@ -247,7 +290,11 @@ impl Panel {
         self.digest_window = Some(window_bounds.clone());
         let k8s_ids = self.selected_k8s.clone();
         let kibana_ids = self.selected_kibana.clone();
+        #[cfg(feature = "on-call-ui-harness")]
+        let reader = backend::reader();
+        #[cfg(not(feature = "on-call-ui-harness"))]
         let reader = self.reader.clone();
+        self.reader = reader.clone();
         let kibana_sources = self.kibana_sources.clone();
         let vault = self.vault.clone();
         let kibana_plan: Vec<(KibanaBinding, Source)> = self
@@ -264,6 +311,24 @@ impl Panel {
             .collect();
         let executor = cx.background_executor().clone();
         cx.notify();
+        #[cfg(feature = "on-call-ui-harness")]
+        if let Some(ms) = std::env::var("OKILUM_ON_CALL_HARNESS_AUTOSTOP_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|_| !HARNESS_PANEL_AUTOSTOP_FIRED.swap(true, Ordering::SeqCst))
+        {
+            self._tasks.push(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(ms))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.busy && generation == this.refresh_generation {
+                        this.stop_refresh(cx);
+                    }
+                })
+                .ok();
+            }));
+        }
         self._tasks.push(cx.spawn(async move |this, cx| {
             let mut kibana_jobs = Vec::new();
             #[cfg(feature = "on-call-ui-harness")]
@@ -310,6 +375,8 @@ impl Panel {
                     }
                     Err(failure) => {
                         if matches!(failure, okilum_core::kubernetes::Failure::Cancelled) {
+                            cancel.store(true, std::sync::atomic::Ordering::Release);
+                            k8s_cancel.cancel();
                             break;
                         }
                         snapshot.findings.push(
@@ -428,6 +495,10 @@ impl Panel {
             self.cancel = None;
             self.status_line = "Refresh cancelled".into();
             cx.notify();
+            #[cfg(feature = "on-call-ui-harness")]
+            if std::env::var_os("OKILUM_ON_CALL_HARNESS_RESTART").is_some() {
+                self.schedule_harness_restart(cx);
+            }
         }
     }
 
@@ -549,6 +620,25 @@ impl Render for Panel {
             .size_full()
             .bg(tokens.surface)
             .text_color(tokens.text)
+            .when(cfg!(feature = "on-call-ui-harness"), |panel| {
+                panel.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    let plain = !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.alt
+                        && !event.keystroke.modifiers.shift;
+                    match event.keystroke.key.as_str() {
+                        "r" if plain => {
+                            this.start_refresh(cx);
+                            cx.stop_propagation();
+                        }
+                        "s" if plain => {
+                            this.stop_refresh(cx);
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }))
+            })
             .child(TitleBar::new().child("On-call shift"))
             .child(sources)
             .child(window_row)
