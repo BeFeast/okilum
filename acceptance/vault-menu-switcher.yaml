@@ -40,8 +40,7 @@ steps:
     click_region: *menu
     wait: 0.6
     region: [410, 90, 550, 570]
-    text_order: [All vaults, vaults by name or path, Atlas Library, collections/Atlas, Birch,
-                 Unavailable, Juniper]
+    text_order: [All vaults, Atlas Library, collections/Atlas, Birch, Unavailable, Juniper]
   - id: filter-by-display-name
     type: Beacon
     wait: 0.5
@@ -66,7 +65,7 @@ steps:
     mods: [ctrl, alt]
     wait: 0.5
     region: [425, 85, 505, 60]
-    text: vaults by name or path
+    text: All vaults
   - id: filter-after-reopening
     type: Beacon
     wait: 0.5
