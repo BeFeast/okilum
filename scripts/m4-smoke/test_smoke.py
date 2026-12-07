@@ -381,12 +381,21 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertFalse(in_proj)
         self.assertEqual(markers, [])
 
-        # Legacy `• Tree O Now` with OCR-read icon glyphs also suppresses hover tooltip.
+        # Legacy `• Tree O Now` with one OCR-read icon glyph also suppresses hover tooltip.
         tree_now_ocr = [
             {"text": "Files", "x": 0.06, "y": 0.020, "w": 0.03, "h": 0.02},
             {"text": "• Tree O Now", "x": 0.01, "y": 0.055, "w": 0.10, "h": 0.02},
         ]
         self.assertIsNone(lib.find_header_files_button(tree_now_ocr))
+
+        # Two stray letters (`B Areas E Files`, `B Tree O Now`) exceed the
+        # single-glyph limit and MUST NOT suppress the header Files button.
+        for bad_label in ("B Areas E Files", "B Tree O Now"):
+            bad_ocr = [
+                {"text": "Files", "x": 0.04, "y": 0.015, "w": 0.03, "h": 0.02},
+                {"text": bad_label, "x": 0.01, "y": 0.055, "w": 0.10, "h": 0.02},
+            ]
+            self.assertIsNotNone(lib.find_header_files_button(bad_ocr), bad_label)
 
         tab = lib.find_sidebar_files_tab(ocr)
         self.assertIsNotNone(tab)
