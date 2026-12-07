@@ -75,7 +75,7 @@ steps:
     click: [118, 22]
     wait: 0.8
     region: [40, 44, 640, 500]
-    text_order: [Recent in OrchardVault, Autumn Orchard, Cedar Cabin, Known vaults]
+    text_order: [Recent in OrchardVault, Autumn Orchard, Cedar Cabin, Current vault actions]
     text_absent: Lantern scratch note
   - id: vault-menu-opens-scoped-gallery
     region: [0, 55, 680, 640]

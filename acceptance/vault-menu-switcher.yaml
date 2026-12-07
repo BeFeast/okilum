@@ -1,0 +1,79 @@
+# #3694: the dark menu limits its list to six, and all vaults stay searchable.
+appearance: dark
+preferences:
+  note_open_mode: read
+  vault_open: current
+rig:
+  persistent_pointer: true
+region: [270, 50, 900, 500]
+note: |
+  # Orchard Entrance
+
+  Apples ripen beside the quiet meadow.
+ready_text: Apples ripen beside the quiet meadow
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+known_vaults:
+  - {path: collections/Atlas, name: Atlas Library, note: "# Atlas"}
+  - {path: collections/Birch}
+  - {path: collections/Cedar, name: Cedar Studio, note: "# Cedar"}
+  - {path: collections/Dogwood, name: Dogwood Cabin, note: "# Dogwood"}
+  - {path: collections/Elm, name: Elm Workshop, note: "# Elm"}
+  - {path: Fir}
+  - {path: Juniper}
+  - {path: Larch}
+  - {path: Maple}
+  - {path: private-archives/north, name: Beacon North, note: "# North Harbor\n\nA lighthouse shines over the northern bay."}
+  - {path: private-archives/south, name: Beacon South, note: "# South Harbor\n\nA lighthouse shines over the southern bay."}
+steps:
+  - id: compact-six-vaults
+    click: [90, 22]
+    wait: 1
+    region: &menu [44, 43, 399, 550]
+    text_order: [Switch vault, OrchardVault, Atlas Library, Birch, Cedar Studio, Dogwood Cabin,
+                 Elm Workshop, All vaults, '(12)', Open folder]
+    text_absent: [Fir, Juniper, Larch, Maple, Beacon North, Beacon South, Remove from list]
+  - id: open-all-vaults
+    click_word: All
+    click_region: *menu
+    wait: 0.6
+    region: [410, 90, 550, 570]
+    text_order: [All vaults, Atlas Library, collections/Atlas, Birch, Unavailable, Juniper]
+  - id: filter-by-display-name
+    type: Beacon
+    wait: 0.5
+    region: [410, 90, 550, 570]
+    text_order: [Beacon North, Beacon South]
+    text_absent: [OrchardVault, Atlas]
+  - id: filter-by-parent-path
+    keys: [a]
+    mods: [ctrl]
+    type: private-archives
+    wait: 0.5
+    region: [410, 90, 550, 570]
+    text_order: [Beacon North, Beacon South]
+    text_absent: Atlas
+  - id: escape-switcher
+    keys: [Escape]
+    wait: 0.4
+    region: [380, 45, 580, 650]
+    text_absent: All vaults
+  - id: open-switcher-by-shortcut
+    keys: [u]
+    mods: [ctrl, alt]
+    wait: 0.5
+    region: [425, 85, 505, 60]
+    text: All vaults
+  - id: filter-after-reopening
+    type: Beacon
+    wait: 0.5
+    region: [410, 90, 550, 570]
+    text_order: [Beacon North, Beacon South]
+  - id: select-second-vault
+    keys: [Down, Return]
+    wait: 1.5
+    region: [0, 0, 900, 44]
+    text_order: [Everywhere, Beacon, South, Pinned]
+    text_absent: [OrchardVault, North]

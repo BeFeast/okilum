@@ -1813,6 +1813,23 @@ impl Reader {
                 #[cfg(not(any(unix, windows)))]
                 let _ = (this, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::RevealVault, window, cx| {
+                    reader_files::reveal(&this.vault_root, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::ShowVaultSettings, _, cx| {
+                    if !this.single_file {
+                        reader_settings::show_vault(Some(cx.entity().downgrade()), cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::ShowAllVaults, window, cx| {
+                    reader_vaults::show_all(this, window, cx);
+                }),
+            )
             .on_action(cx.listener(|_, _: &reader_settings::OpenSettings, _, cx| {
                 reader_settings::show(Some(cx.entity().downgrade()), cx);
                 cx.stop_propagation();

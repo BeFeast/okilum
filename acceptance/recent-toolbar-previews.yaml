@@ -55,10 +55,11 @@ steps:
   - id: open-vault-menu
     click: [90, 22]
     wait: 0.5
-    region: [44, 43, 320, 140]
-    text_order: [Recent in AlphaVault, Autumn Orchard Notes, Cedar Cabin, Known vaults]
+    region: [44, 43, 435, 205]
+    text_order: [Recent in AlphaVault, Autumn Orchard Notes, Cedar Cabin, Current vault actions]
   - id: vault-menu-opens-scoped-gallery
-    click: [110, 134]
+    click_word: View
+    click_region: [44, 95, 435, 100]
     wait: 1
     region: [260, 60, 840, 640]
     text_order: [Opened files in AlphaVault, Autumn Orchard Notes, Cedar Cabin]
