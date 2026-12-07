@@ -602,14 +602,47 @@ impl ReadingHistory {
             .collect())
     }
 
+    /// The current full vault leads the switcher even before a note records
+    /// it in history. Keep an explicit removal from the list effective.
+    pub(crate) fn switcher_roots(
+        directory: &Path,
+        current: Option<&Path>,
+    ) -> Result<Vec<(PathBuf, bool)>> {
+        let state = Self::load(directory)?;
+        let mut roots = state.as_ref().map_or_else(Vec::new, Self::known_roots);
+        if let Some(current) = current.filter(|root| {
+            !state
+                .as_ref()
+                .is_some_and(|state| state.hidden_roots.contains(*root))
+        }) {
+            roots.retain(|root| root != current);
+            roots.insert(0, current.to_path_buf());
+        }
+        Ok(roots
+            .into_iter()
+            .map(|root| {
+                let network = state
+                    .as_ref()
+                    .is_some_and(|state| state.network_roots.contains(&root));
+                (root, network)
+            })
+            .collect())
+    }
+
+    fn known_roots(&self) -> Vec<PathBuf> {
+        self.listed_roots()
+            .into_iter()
+            .filter(|root| !self.quick_roots.contains(root))
+            .collect()
+    }
+
     pub fn known_vaults(directory: &Path) -> Result<Vec<KnownVault>> {
         let Some(state) = Self::load(directory)? else {
             return Ok(Vec::new());
         };
         Ok(state
-            .listed_roots()
+            .known_roots()
             .into_iter()
-            .filter(|root| !state.quick_roots.contains(root))
             .map(|root| KnownVault {
                 last_opened: state.last_opened.get(&root).copied(),
                 is_default: state.default_root.as_ref() == Some(&root),

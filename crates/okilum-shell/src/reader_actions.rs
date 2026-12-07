@@ -229,6 +229,7 @@ pub(super) const HIDDEN_FILES_KEYS: [&str; 2] = ["ctrl-shift-.", "ctrl->"];
 pub(super) const HIDDEN_FILES_KEY_MAC: &str = "cmd->";
 
 pub(super) fn bind_keys(cx: &mut App) {
+    reader_vaults::bind_keys(cx);
     cx.bind_keys([KeyBinding::new(
         reader_read_menu::COPY_MARKDOWN_KEY,
         reader_read_menu::CopyAsMarkdown,

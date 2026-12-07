@@ -1193,6 +1193,25 @@ def run_app(args, scenario, output, result):
             write_fixtures(companion, spec.get('generate', ()))
         state = root / 'home/state/okilum'
         state.mkdir(parents=True)
+        if 'known_vaults' in scenario:
+            # Ordered most recently opened first. An entry without a note
+            # represents a vault whose recorded folder is now unavailable.
+            documents = {}
+            for spec in scenario['known_vaults']:
+                folder = (root / spec['path']).resolve()
+                require(folder.is_relative_to(root) and folder != root,
+                        f'Known vault must stay inside the rig: {folder}')
+                documents[str(folder)] = 'index.md'
+                if 'note' in spec:
+                    folder.mkdir(parents=True)
+                    (folder / 'index.md').write_text(spec['note'], encoding='utf-8')
+                    if 'name' in spec:
+                        (folder / '.okilum').mkdir()
+                        (folder / '.okilum/vault.json').write_text(
+                            json.dumps({'version': 1, 'name': spec['name']}))
+            (state / 'update-session.json').write_text(json.dumps({
+                'schema': 1, 'last_documents': documents, 'recent_roots': list(documents),
+            }))
         if 'sidebar_state' in scenario:
             key = hashlib.sha256(os.fsencode(vault)).hexdigest()[:24]
             sidebar = state / 'sidebar'
