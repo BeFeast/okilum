@@ -20,9 +20,7 @@ pub(crate) use okilum_shell_text::prepared_links::{
 pub(crate) enum Landing {
     /// An explicit bare document link opens at the top, without a flash.
     Top,
-    /// A template opened from an Areas branch with its typed arguments.
-    View(reader_view_query::Bindings),
-    Task(okilum_core::tasks::Task),
+    Task(Box<okilum_core::tasks::Task>),
     /// A file line from an external link (#1049), 1-based.
     Line(u32),
     /// The file line the editor showed at its top when it was left (#1296),
@@ -36,7 +34,6 @@ pub(crate) struct DocumentRequest {
     pub heading: Option<String>,
     pub history_index: Option<usize>,
     pub restore_position: Option<ListOffset>,
-    pub view: Option<reader_view_query::Bindings>,
 }
 
 enum LinkSource {
@@ -68,7 +65,7 @@ impl Reader {
         self.prepare_document_target(
             &task.path,
             (None, None),
-            Some(Landing::Task(task.clone())),
+            Some(Landing::Task(Box::new(task.clone()))),
             window,
             cx,
         );
@@ -147,10 +144,6 @@ impl Reader {
             jump: location.0.map(str::to_owned),
             heading: location.1.map(str::to_owned),
             history_index: self.pane.navigation.history_nav,
-            view: match &landing {
-                Some(Landing::View(bindings)) => Some(bindings.clone()),
-                _ => None,
-            },
             restore_position: self
                 .pane
                 .navigation
@@ -179,11 +172,6 @@ impl Reader {
             Some(Landing::Line(line)) => Some(*line),
             _ => None,
         };
-        let domain_view = rel == okilum_core::view::builtin::DOMAIN_PATH
-            && (request.view.is_some()
-                || request
-                    .history_index
-                    .is_some_and(|index| self.pane.navigation.history_views.contains_key(&index)));
         let quiet = matches!(landing, Some(Landing::Top | Landing::Place(_)));
         let started = std::time::Instant::now();
         self.open_started = Some(started);
@@ -227,17 +215,6 @@ impl Reader {
                 .spawn(async move {
                     let worker_started = std::time::Instant::now();
                     let prepare = || {
-                        if domain_view {
-                            let source = okilum_core::view::builtin::domain_source(&vault.root)
-                                .map_err(anyhow::Error::msg)?;
-                            let mut document = PreparedDocument::from(
-                                okilum_core::render::reader_document_from_source(
-                                    &vault, &rel, &source,
-                                ),
-                            );
-                            document.built_in = matches!(source, std::borrow::Cow::Borrowed(_));
-                            return Ok((document, None));
-                        }
                         // Generated from @views/out/digests.json unless the vault
                         // has its own note at this path (#3354).
                         if rel == okilum_core::ai_digest::VIEW_PATH {
@@ -267,7 +244,7 @@ impl Reader {
                             let target = match landing {
                                 // Acceptance already starts a replacement at the
                                 // top; an empty document needs no pending landing.
-                                Some(Landing::Top | Landing::View(_)) => None,
+                                Some(Landing::Top) => None,
                                 Some(Landing::Task(task)) => {
                                     let original = document.original.as_deref().ok_or_else(|| {
                                         anyhow::anyhow!("Task navigation is unavailable in HTML mode")
@@ -377,7 +354,6 @@ impl Reader {
                 // chosen editor. Explicit link landings above keep ownership.
                 if this.pane.navigation.generation != navigation
                     && this.pane.editing.is_none()
-                    && this.pane.navigation.view_bindings().is_none()
                     && !reader_typed_view::is_area_home(this)
                 {
                     let tree_had_focus = this.tree_focus.contains_focused(window, cx);

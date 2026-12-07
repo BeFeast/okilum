@@ -563,7 +563,7 @@ impl Reader {
                     .map(String::as_str)
                     != Some(rel)
                 {
-                    self.pane.navigation.push_history(rel.into(), None);
+                    self.pane.navigation.push_history(rel.into());
                 }
                 let mut preview = preview;
                 if okilum_core::excalidraw::is_drawing(rel) {

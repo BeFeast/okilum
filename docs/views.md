@@ -69,8 +69,8 @@ except `sections` adds `markdown` and `tree` adds `nodes`):
 - `tree`: the Reader shows the first grouping level with counts. Click a
   branch to expand or collapse it, or click a leaf to open its source. Missing
   values are grouped under `(none)`. Expansion stays in memory for the view.
-  A single-block tree with `sidebar: true` also appears as the **Areas** tab,
-  where clicking a bound node opens `node_view` with the node's path bindings.
+  `sidebar: true` is still parsed, but the Reader no longer shows such a tree
+  in the sidebar (the Areas tab was removed in #3723).
 - When `limit` cuts rows, the Reader displays `Showing N of M` in muted text
   under the section; when `budget` truncates rows, it displays
   `Output budget reached.`. No notice is shown when all matching rows are

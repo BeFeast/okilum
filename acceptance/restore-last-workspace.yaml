@@ -27,11 +27,12 @@ t3_projects:
   projects:
     - {id: cedar, title: Cedar Studio, workspaceRoot: /fixture/cedar}
 steps:
-  - id: layout-tabs
+  - id: tree-and-now-controls
     hover: [400, 39]
     wait: 1
-    region: [99, 98, 40, 27]
-    text: Files
+    region: [150, 52, 119, 34]
+    text_order: [Tree, Now]
+    text_absent: Areas
   - id: pick-project
     keys: [p]
     mods: [ctrl, alt]
@@ -52,7 +53,7 @@ steps:
     region: [0, 125, 275, 600]
     text: Fieldwork
   - id: read-survey
-    click: [78, 204]
+    click: [78, 166]
     wait: 0.8
     text: Survey results
   - id: disconnect-t3-in-files
@@ -94,22 +95,16 @@ steps:
     wait: 0.8
     text: Survey results
     text_absent: Cedar Studio
-  - id: select-areas
-    click: [52, 110]
-    region: [0, 125, 275, 560]
-    text: Health
-  - id: restore-explicit-areas
-    restart: session
-    region: [0, 125, 275, 560]
-    text: Health
-  - id: restore-legacy-layout
+  # A window saved with the retired Areas tab (#3723) reopens on the tree.
+  - id: restore-retired-areas-tab
     restart: session
     state_replace:
       path: reader-ui.json
-      before: '"sidebar_tab":"areas"'
-      after: '"legacy_sidebar_field":null'
+      before: '"sidebar_tab":"tree"'
+      after: '"sidebar_tab":"areas"'
       all: true
-    region: [0, 125, 275, 560]
-    text: Health
+    region: [0, 46, 275, 600]
+    text_order: [Tree, Now, Research]
+    text_absent: Areas
   - id: restore-same-note
     text: Survey results

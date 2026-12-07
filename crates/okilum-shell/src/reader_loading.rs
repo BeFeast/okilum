@@ -79,15 +79,11 @@ pub(crate) struct FirstReceiver {
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-// `First` is sent once per window preparation; boxing it would only add an
-// allocation on the startup path (#3705 grew it by the cached Areas tree).
-#[allow(clippy::large_enum_variant)]
 enum Event {
     First {
         intent: reader_open::OpenIntent,
         cache_lease: Option<Arc<reader_cache::Lease>>,
         vault: Vault,
-        areas_preview: Option<Arc<sidebar_view_tree::Tree>>,
         searcher: Option<Box<Searcher>>,
         snapshot: Option<Box<okilum_core::vault::warm::Snapshot>>,
         document: Option<(String, prepared_links::PreparedDocument)>,
@@ -241,7 +237,6 @@ fn prepare_log(path: &Path, root: Option<&Path>, cancel: &Cancellation) -> Resul
     Ok(Event::First {
         intent,
         vault,
-        areas_preview: None,
         cache_lease: None,
         searcher: None,
         snapshot: None,
@@ -276,7 +271,6 @@ fn prepare_folder_view(root: &Path, cancel: &Cancellation) -> Result<Event> {
     Ok(Event::First {
         intent,
         vault,
-        areas_preview: None,
         cache_lease: None,
         searcher: None,
         snapshot: None,
@@ -305,7 +299,6 @@ fn prepare_plain_file(path: &Path, root: Option<&Path>, cancel: &Cancellation) -
     Ok(Event::First {
         intent,
         vault,
-        areas_preview: None,
         cache_lease: None,
         searcher: None,
         snapshot: None,
@@ -438,7 +431,6 @@ fn prepare_first_existing_document(
         return Ok(Event::First {
             intent,
             vault,
-            areas_preview: None,
             cache_lease: None,
             searcher: None,
             snapshot: None,
@@ -653,14 +645,10 @@ fn prepare_first_existing_document(
     if let Some(trace) = &opts.diagnostics {
         trace.event("first_worker_ready", serde_json::json!({ "notes": vault.notes.len(), "warm": snapshot.is_some(), "cached_search": searcher.is_some() }));
     }
-    let areas_preview = reader_open::cache_path_for(&intent.root, opts)
-        .ok()
-        .and_then(|dir| sidebar_view_tree::load_cached(&dir, &intent.root));
     Ok(Event::First {
         cache_lease: opts.cache_lease.clone(),
         intent,
         vault,
-        areas_preview,
         searcher: searcher.map(Box::new),
         snapshot: snapshot.and_then(|snapshot| snapshot.into_previous()),
         document,
@@ -1523,7 +1511,6 @@ pub(crate) struct PendingDocument {
     intent: reader_open::OpenIntent,
     path_moves: reader_path_moves::Plan,
     vault: Vault,
-    areas_preview: Option<Arc<sidebar_view_tree::Tree>>,
     searcher: Option<Box<Searcher>>,
     rel: String,
     document: prepared_links::PreparedDocument,
@@ -1621,7 +1608,6 @@ impl Reader {
         &mut self,
         intent: reader_open::OpenIntent,
         vault: Vault,
-        areas_preview: Option<Arc<sidebar_view_tree::Tree>>,
         document: Option<(String, prepared_links::PreparedDocument)>,
         searcher: Option<Box<Searcher>>,
         published: Option<async_channel::Sender<()>>,
@@ -1708,7 +1694,6 @@ impl Reader {
             intent,
             path_moves,
             vault,
-            areas_preview,
             searcher,
             rel,
             document,
@@ -1961,7 +1946,6 @@ impl Reader {
         self.panel_preferences_ready = false;
         self.resizing_panel = None;
         self.vault = Arc::new(pending.vault);
-        self.areas_preview = pending.areas_preview.map(Ok);
         if !self.single_file {
             self.apply_startup_moves(&pending.path_moves, cx);
         }
@@ -2004,7 +1988,6 @@ impl Reader {
         self.deferred_vault_changes = Default::default();
         if !preserve_document {
             self.pane.navigation.history.clear();
-            self.pane.navigation.history_views.clear();
             self.pane.navigation.history_positions.clear();
             self.pane.navigation.history_ix = 0;
         }
@@ -2028,7 +2011,6 @@ impl Reader {
         } else {
             self.accept_prepared_document_using(
                 prepared_links::DocumentRequest {
-                    view: None,
                     rel: pending.rel,
                     jump: None,
                     heading: None,
@@ -2374,7 +2356,6 @@ impl Reader {
                     // replacement instead of substituting the not-yet-landed top.
                     let position = this.retained_document_position(cx);
                     let request = prepared_links::DocumentRequest {
-                        view: None,
                         rel,
                         jump: None,
                         heading: None,
@@ -2823,9 +2804,6 @@ impl Reader {
             cancel.cancel();
         }
         self.incremental_epoch = self.incremental_epoch.wrapping_add(1);
-        if let Some(index) = &self.view_query_index {
-            self.areas_preview = index.areas.clone();
-        }
         let retired = (
             self.incremental_state.take(),
             self.tasks_index.take(),
@@ -3248,7 +3226,6 @@ impl Reader {
                 intent,
                 cache_lease,
                 vault,
-                areas_preview,
                 document,
                 searcher,
                 snapshot: _,
@@ -3262,16 +3239,7 @@ impl Reader {
                 }
                 self.loading.as_mut().unwrap().opts.cache_lease = cache_lease;
                 self.stage_first_document(
-                    intent,
-                    vault,
-                    areas_preview,
-                    document,
-                    searcher,
-                    published,
-                    log,
-                    path_moves,
-                    window,
-                    cx,
+                    intent, vault, document, searcher, published, log, path_moves, window, cx,
                 );
                 #[cfg(target_os = "linux")]
                 reader_sync_conflicts::show_startup_notice(window, cx);

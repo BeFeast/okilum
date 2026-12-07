@@ -1916,11 +1916,11 @@ impl Settings {
                             reader_settings_vaults::Vaults::current_actions(vaults, &color_root, cx)
                         }))
                         .child(setting_row(
-                            reader_sidebar::LeftMode::Now.label(false),
+                            reader_sidebar::LeftMode::Now.label(),
                             "Show the Now feed in the main pane.",
                             div().debug_selector(|| "settings-now-sidebar".into()).child(
                                 Switch::new("settings-now-sidebar-switch")
-                                    .accessibility_label(reader_sidebar::LeftMode::Now.label(false))
+                                    .accessibility_label(reader_sidebar::LeftMode::Now.label())
                                     .checked(now_enabled)
                                     .on_click(move |_, window, cx| {
                                         let _ = now_reader.update(cx, |reader, cx| {

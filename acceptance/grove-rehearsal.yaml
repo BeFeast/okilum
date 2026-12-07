@@ -104,22 +104,12 @@ steps:
     text_absent: repo-seed
   - id: close-search
     keys: [Escape, Escape]
-  - id: areas-button
-    gate: areas
+  # The sidebar is the file tree only: no Areas tab (#3723).
+  - id: no-areas-tab
+    gate: sidebar
     region: [0, 46, 278, 80]
-    text: Areas
-  - id: areas
-    gate: areas
-    click: [159, 110]
-    region: [0, 130, 260, 595]
-    # Tesseract reads the adjacent uppercase I as a lowercase l in this row.
-    text_order: [Al, Business, Dev, Finance, Health, HomeLab, Life, Music, SAP, Video]
-  - id: domain-view
-    gate: areas
-    click: [43, 339]
-    wait: 2
-    region: [280, 90, 807, 625]
-    text_order: [Music, Projects and contexts, Recent decisions]
+    text: Tree
+    text_absent: Areas
   - id: open-nested-folder-note
     gate: nested-icon
     reopen: state/life/ivan-pip/Pokutan/Obsidian Vaults/Life/To buy.md

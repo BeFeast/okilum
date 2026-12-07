@@ -1,8 +1,6 @@
 # The gardener's Grove layout block (roots, domains, nested_roots) on a
-# Grove-shaped vault. Layout may group the sidebar but never hide a file:
-# Areas lists the domains, each expands into its folder on disk, and
-# All files lists the whole vault as the Tree does. Before the fix Areas
-# showed only the domain names.
+# Grove-shaped vault. Layout never hides a file: the sidebar is the plain
+# file tree with every root (#3723 removed the Areas grouping).
 open: state/dev/okilum/assistant/state.md
 appearance: light
 preferences:
@@ -66,27 +64,14 @@ generate:
       }
 steps:
   - id: tree-unchanged
-    click: [112, 110]
     wait: 2
-    region: [0, 125, 280, 400]
+    region: [0, 90, 280, 400]
     text_order: [inbox, knowledge, log, sources, state]
-  - id: areas-domains
-    click: [52, 110]
-    wait: 2
-    region: [0, 130, 280, 600]
-    text_order: [Business, Dev, Finance, Health, HomeLab, Life, Music, SAP, Video, files]
-  - id: all-files
-    click_word: All
-    click_region: [0, 430, 270, 100]
-    wait: 1.5
-    region: [0, 130, 280, 600]
-    text_order: [Video, files, inbox, knowledge, log, sources, state]
+    text_absent: Areas
   - id: domain-folders
-    click: [18, 248]
+    # The disclosure of the state root expands it in place.
+    click: [15, 250]
+    hover: [700, 400]
     wait: 1.5
-    region: [0, 130, 280, 600]
-    text_order: [Business, okilum, sample-app, AGENTS, Finance]
-  - id: open-domain-file
-    click: [70, 360]
-    wait: 2
-    text: Dev agents
+    region: [0, 90, 280, 600]
+    text_order: [state, ai, dev, health, life]
