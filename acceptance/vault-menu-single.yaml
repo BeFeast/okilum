@@ -36,8 +36,8 @@ steps:
   - id: toolbar-vault-menu-opens-with-sidebar-hidden
     click: [240, 22]
     wait: 0.8
-    region: [204, 43, 300, 190]
-    text_order: [Recent in AlphaVault, Known vaults]
+    region: [190, 43, 435, 230]
+    text_order: [Recent in AlphaVault, Current vault actions]
   - id: close-menu
     keys: [Escape]
     wait: 0.4

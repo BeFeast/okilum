@@ -43,12 +43,21 @@ retention (three vaults) only ever evicts caches of that instance (#1129). This 
 only per-user override on Windows. `--index-dir` is separate: it is the index of the
 vault the instance is launched on and is not inherited by windows opened later.
 
-## Known vaults in the name menu (#2002, slice 1)
+## Vault menu (#2002, #3694)
 
-The vault-name menu lists known full vaults with a check beside the current one
-and an absolute path tooltip. Clicking a row follows the same destination policy
-and save/conflict guard as Open folder. Open folder, Reveal and Vault settings
-remain available; the project-name menu keeps its project actions.
+The toolbar vault menu starts with the current vault's recent notes and full
+history. Reveal and Vault settings follow, above Switch vault. Open folder is
+the last action. Switch vault leads with the current vault, then shows the most
+recently opened vaults up to six rows. Rows show the name and abbreviated path,
+with the full path and any availability error on hover.
+
+All vaults… appears when the list has more than six entries. It opens a
+searchable modal with the same rows and matches display names or full paths.
+Arrow keys move between available rows, Enter opens the selection, and Escape
+closes the modal. The Reader shortcuts are Cmd+Option+U for All vaults,
+Cmd+Option+R for Reveal vault, and Cmd+Option+, for Vault settings. Linux and
+Windows use Ctrl+Alt for these chords. Opening a row uses the same destination
+policy and save/conflict guard as Open folder.
 
 The list uses the existing application-state `update-session.json` reading
 history, outside the vault and disposable caches. Quick-viewer folders do not
@@ -56,7 +65,7 @@ become known vaults. Paths are checked independently in the background whenever
 the menu opens: a missing/unmounted path is marked Unavailable and retained.
 Opening the menu again rechecks a remounted path. No path probe runs in render.
 
-Remove from list hides only the history list entry, including it in startup
+Remove from list in a row's … menu hides only the history list entry, including it in startup
 recency suppression; it does not delete, rename or write the vault, or erase its
 last reading position. The additive `hidden_roots` field is omitted while empty;
 existing history remains readable without migration. Successfully opening/using

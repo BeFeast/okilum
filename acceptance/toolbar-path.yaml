@@ -39,10 +39,11 @@ steps:
   - id: vault-menu-starts-with-recent
     click: [235, 22]
     wait: 1
-    region: [204, 43, 300, 140]
-    text_order: [Recent in OrchardVault, Workspace entry, Ivy Terrace, Known vaults]
+    region: [190, 43, 435, 205]
+    text_order: [Recent in OrchardVault, Workspace entry, Ivy Terrace, Current vault actions]
   - id: open-recent-note-from-vault-menu
-    click: [235, 105]
+    click_word: Ivy
+    click_region: [190, 70, 435, 60]
     wait: 1
     text: Moonlight reaches the garden gate
   - id: sidebar-header-has-no-vault-menu

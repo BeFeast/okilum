@@ -1,0 +1,55 @@
+# #3694: current vault actions precede switching, with removal under the row menu.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+rig:
+  persistent_pointer: true
+region: [270, 50, 900, 500]
+note: |
+  # Orchard Entrance
+
+  Apples ripen beside the quiet meadow.
+ready_text: Apples ripen beside the quiet meadow
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: Terrace/ivy.md
+    kind: text
+    text: '# Ivy Notes'
+sidebar_state:
+  recent:
+    - [Terrace/ivy.md, 1795000200]
+known_vaults:
+  - path: cold archives/OfflineCabin
+steps:
+  - id: menu-order-and-vault-states
+    click: [232, 22]
+    wait: 1
+    region: &menu [186, 43, 399, 490]
+    text_order: [Recent in OrchardVault, Ivy Notes, Terrace, View full history, Current vault actions,
+                 Show vault in File Manager, Vault settings, Switch vault, OrchardVault, Current,
+                 OfflineCabin, Unavailable, archives/OfflineCabin, Open folder]
+    text_absent: Remove from list
+  - id: folder-hint-and-second-line
+    region: *menu
+    layout:
+      - {a: OfflineCabin, b: archives/OfflineCabin, min: 10, max: 24}
+      - {a: Notes, b: Terrace, axis: x, min: 220}
+  - id: unavailable-reason-on-hover
+    hover: [270, 343]
+    wait: 1
+    region: [285, 357, 560, 42]
+    text_order: [Folder was moved or deleted, cold archives/OfflineCabin]
+  - id: row-actions
+    click: [565, 351]
+    wait: 0.5
+    region: *menu
+    text: Remove from list
+  - id: remove-without-switching
+    click_word: Remove
+    wait: 0.8
+    region: *menu
+    text: OrchardVault
+    text_absent: OfflineCabin

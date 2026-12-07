@@ -1,325 +1,195 @@
-//! Known vaults live in application state, never in a vault or derived index.
+//! The Reader's toolbar menu and the normal vault opener.
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use std::{cell::RefCell, rc::Rc};
+use okilum_shell_kit::vault_switcher::{self, OpenVault, Vaults, MENU_LIMIT};
+use std::rc::Rc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Availability {
-    Checking,
-    Available,
-    Unavailable,
+gpui::actions!(vault_menu, [RevealVault, ShowVaultSettings, ShowAllVaults]);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    let context = Some(reader_actions::READER_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("secondary-alt-r", RevealVault, context),
+        KeyBinding::new("secondary-alt-,", ShowVaultSettings, context),
+        KeyBinding::new("secondary-alt-u", ShowAllVaults, context),
+    ]);
+    vault_switcher::bind_keys(cx);
 }
 
-impl Availability {
-    /// Runs only on a worker: a disconnected mount must not block the UI.
-    fn probe(root: &Path) -> Self {
-        if std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
-            Self::Available
-        } else {
-            Self::Unavailable
-        }
-    }
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Checking => " — Checking…",
-            Self::Available => "",
-            Self::Unavailable => " — Unavailable",
-        }
-    }
+fn source(reader: &Reader, cx: &App) -> (Option<PathBuf>, Option<(PathBuf, String)>) {
+    let current = (!reader.single_file).then(|| {
+        let root = reader.vault_root.clone();
+        let name = vault_name::shown(&root, cx);
+        (root, name)
+    });
+    (reader.session_directory.clone(), current)
 }
 
-#[derive(Default)]
-struct Entries {
-    rows: Vec<(PathBuf, Availability)>,
-    loaded: bool,
-    removing: std::collections::BTreeSet<PathBuf>,
-    error: Option<String>,
+fn opener(reader: WeakEntity<Reader>) -> OpenVault {
+    Rc::new(move |root, cx| open(&reader, root, cx))
 }
 
-type Model = Rc<RefCell<Entries>>;
+pub(super) fn show_all(reader: &Reader, window: &mut Window, cx: &mut Context<Reader>) {
+    let (directory, current) = source(reader, cx);
+    let model = Vaults::load(directory, current, vault_name::stored, vault_name::read, cx);
+    vault_switcher::show(model, opener(cx.entity().downgrade()), window, cx);
+}
 
-/// Read history afresh on every opening. The menu appears immediately, and
-/// each path is checked independently so one unresponsive mount holds no
-/// other row back. A closed menu drops its pending results.
 pub(super) fn menu(
     menu: PopupMenu,
     reader: WeakEntity<Reader>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let model = Rc::new(RefCell::new(Entries::default()));
-    let directory = reader
-        .upgrade()
-        .and_then(|reader| reader.read(cx).session_directory.clone());
-    let loading = model.clone();
-    let view = reader.clone();
-    cx.spawn_in(window, async move |menu, cx| {
-        let result = cx
-            .background_executor()
-            .spawn(async move {
-                let directory =
-                    directory.ok_or_else(|| anyhow::anyhow!("Application state is unavailable"))?;
-                reader_history::ReadingHistory::known_vault_roots(&directory)
-            })
-            .await;
-        let _ = menu.update_in(cx, |menu, window, cx| {
-            let roots = {
-                let mut state = loading.borrow_mut();
-                state.loaded = true;
-                match result {
-                    Ok(roots) => {
-                        state.rows = roots
-                            .iter()
-                            .cloned()
-                            .map(|root| (root, Availability::Checking))
-                            .collect();
-                        roots
-                    }
-                    Err(error) => {
-                        state.error = Some(format!("Known vaults could not be loaded: {error:#}"));
-                        Vec::new()
-                    }
-                }
-            };
-            rebuild(menu, view.clone(), loading.clone(), window, cx);
-            for root in roots {
-                let model = loading.clone();
-                let reader = view.clone();
-                cx.spawn_in(window, async move |menu, cx| {
-                    let checked_root = root.clone();
-                    let availability = cx
-                        .background_executor()
-                        .spawn(async move { Availability::probe(&checked_root) })
-                        .await;
-                    let _ = menu.update_in(cx, |menu, window, cx| {
-                        if let Some((_, status)) = model
-                            .borrow_mut()
-                            .rows
-                            .iter_mut()
-                            .find(|(path, _)| *path == root)
-                        {
-                            *status = availability;
-                        }
-                        rebuild(menu, reader, model, window, cx);
-                    });
-                })
-                .detach();
-            }
+    let Some(view) = reader.upgrade() else {
+        return menu;
+    };
+    let (directory, current) = source(view.read(cx), cx);
+    let model = Vaults::load(directory, current, vault_name::stored, vault_name::read, cx);
+    let observed = reader.clone();
+    let observation = cx.observe_in(&model, window, move |menu, model, window, cx| {
+        menu.rebuild(window, cx, |menu, window, cx| {
+            populate(menu, &observed, &model, window, cx)
         });
-    })
-    .detach();
-    populate(menu, reader, model, cx)
+    });
+    // The loading menu has no rows to own the model yet.
+    let session = model.clone();
+    cx.on_release(move |_, _| drop((observation, session)))
+        .detach();
+    populate(menu, &reader, &model, window, cx)
 }
 
-fn rebuild(
-    menu: &mut PopupMenu,
-    reader: WeakEntity<Reader>,
-    model: Model,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) {
-    menu.rebuild(window, cx, |menu, _, cx| populate(menu, reader, model, cx));
+fn heading(label: impl Into<SharedString>, icon: impl Into<Icon>) -> PopupMenuItem {
+    let label = label.into();
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(label.clone())
+    })
+    .icon(icon)
+    .disabled(true)
 }
 
 fn populate(
     menu: PopupMenu,
-    reader: WeakEntity<Reader>,
-    model: Model,
+    reader: &WeakEntity<Reader>,
+    model: &Entity<Vaults>,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(view) = reader.upgrade() else {
         return menu;
     };
-    let current = view.read(cx).vault_root.clone();
-    let single_file = view.read(cx).single_file;
-    let state = model.borrow();
+    let view = view.read(cx);
+    let state = model.read(cx);
+    let reveal = view.vault_root.clone();
+    let height = (window.viewport_size().height - px(56.)).clamp(px(150.), px(650.));
+    let width = (window.viewport_size().width - px(20.)).clamp(px(220.), px(410.));
     let mut menu = menu
-        .min_w(px(340.))
-        .max_w(px(620.))
-        .max_h(px(480.))
-        .scrollable(true);
-    if !single_file {
-        let open_recent = reader.clone();
-        let vault_label = vault_name::shown(&current, cx);
-        menu = menu.label(format!("Recent in {vault_label}"));
-        for entry in view.read(cx).recent_vault_entries(true).into_iter().take(5) {
+        .min_w(width)
+        .max_w(width)
+        .max_h(height)
+        .scrollable(true)
+        .action_context(view.focus_handle.clone());
+    if !view.single_file {
+        let vault_label = vault_name::shown(&view.vault_root, cx);
+        menu = menu.item(heading(
+            format!("Recent in {vault_label}"),
+            Icon::default().path(brand::READER_CLOCK_ICON),
+        ));
+        for entry in view.recent_vault_entries(true).into_iter().take(5) {
             let reader = reader.clone();
-            let label = match entry.location {
-                Some(location) => format!("{} — {location}", entry.label),
-                None => entry.label,
-            };
-            menu = menu.item(PopupMenuItem::new(label).icon(IconName::FileText).on_click(
-                move |_, window, cx| {
-                    let _ = reader.update(cx, |this, cx| {
-                        this.open_note(&entry.path, None, window, cx);
-                    });
-                },
-            ));
+            let path = entry.path.clone();
+            menu = menu.item(
+                PopupMenuItem::element(move |_, cx| {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(entry.label.clone()),
+                        )
+                        .children(entry.location.as_ref().map(|location| {
+                            div()
+                                .max_w(px(146.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(location.clone())
+                        }))
+                })
+                .icon(IconName::FileText)
+                .on_click(move |_, window, cx| {
+                    let _ = reader.update(cx, |this, cx| this.open_note(&path, None, window, cx));
+                }),
+            );
         }
+        let recent = reader.clone();
         menu = menu
             .item(
-                PopupMenuItem::new("View full history…").on_click(move |_, window, cx| {
-                    let _ = open_recent.update(cx, |this, cx| {
-                        this.open_vault_recent_gallery(window, cx);
-                    });
-                }),
+                PopupMenuItem::new("View full history…")
+                    .icon(IconName::ArrowRight)
+                    .on_click(move |_, window, cx| {
+                        let _ = recent
+                            .update(cx, |this, cx| this.open_vault_recent_gallery(window, cx));
+                    }),
             )
             .separator();
     }
-    menu = menu.label("Known vaults");
-    if !state.loaded {
-        menu = menu.label("Loading…");
-    } else if state.rows.is_empty() && state.error.is_none() {
-        menu = menu.label("No known vaults");
-    }
-    if let Some(error) = &state.error {
-        menu = menu.label(error.clone());
-    }
-    for (index, (root, availability)) in state.rows.iter().enumerate() {
-        let root = root.clone();
-        let availability = *availability;
-        let available = availability == Availability::Available;
-        let label = format!("{}{}", vault_name::shown(&root, cx), availability.suffix());
-        let tooltip = vault_name::path_tooltip(&root);
-        let removing = state.removing.contains(&root);
-        let checked = !single_file && root == current;
-        let click_root = root.clone();
-        let click_reader = reader.clone();
-        let remove_root = root.clone();
-        let remove_reader = reader.clone();
-        let remove_model = model.clone();
-        let popup = cx.entity().downgrade();
-        menu = menu.item(
-            PopupMenuItem::element(move |_, _| {
-                let remove_root = remove_root.clone();
-                let remove_reader = remove_reader.clone();
-                let remove_model = remove_model.clone();
-                let popup = popup.clone();
-                let tooltip = tooltip.clone();
-                h_flex()
-                    .id(("known-vault", index))
-                    .debug_selector(move || format!("known-vault-{index}"))
-                    .flex_1()
-                    .gap_3()
-                    .min_w_0()
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                    })
-                    .child(
-                        div()
-                            .debug_selector(move || {
-                                format!("known-vault-status-{index}-{availability:?}")
-                            })
-                            .flex_1()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .child(label.clone()),
-                    )
-                    .child(
-                        Button::new(("remove-known-vault", index))
-                            .debug_selector(move || format!("remove-known-vault-{index}"))
-                            .small()
-                            .ghost()
-                            .label(if removing {
-                                "Removing…"
-                            } else {
-                                "Remove from list"
-                            })
-                            .disabled(removing)
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = popup.update(cx, |menu, cx| {
-                                    remove(
-                                        menu,
-                                        remove_reader.clone(),
-                                        remove_model.clone(),
-                                        remove_root.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-            })
-            .checked(checked)
-            .on_click(move |_, _, cx| {
-                if available && !removing {
-                    open(&click_reader, &click_root, cx);
-                }
-            }),
-        );
-    }
-    drop(state);
-    let reveal = current.clone();
-    let settings_reader = reader.clone();
     menu = menu
-        .separator()
-        .menu(
-            SidebarNameItem::SwitchVault.label(),
-            Box::new(reader_open::OpenFolder),
-        )
+        .item(heading("Current vault actions", IconName::Settings))
         .item(
             PopupMenuItem::new(SidebarNameItem::RevealVault.label())
+                .icon(IconName::Folder)
+                .action(Box::new(RevealVault))
                 .on_click(move |_, window, cx| reader_files::reveal(&reveal, window, cx)),
         );
-    if !single_file {
+    if !view.single_file {
+        let settings = reader.clone();
         menu = menu.item(
-            PopupMenuItem::new(SidebarNameItem::VaultSettings.label()).on_click(move |_, _, cx| {
-                reader_settings::show_vault(Some(settings_reader.clone()), cx)
-            }),
+            PopupMenuItem::new(SidebarNameItem::VaultSettings.label())
+                .icon(IconName::Settings)
+                .action(Box::new(ShowVaultSettings))
+                .on_click(move |_, _, cx| reader_settings::show_vault(Some(settings.clone()), cx)),
         );
     }
-    menu
-}
-
-fn remove(
-    menu: &mut PopupMenu,
-    reader: WeakEntity<Reader>,
-    model: Model,
-    root: PathBuf,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) {
-    let Some(directory) = reader
-        .upgrade()
-        .and_then(|reader| reader.read(cx).session_directory.clone())
-    else {
-        return;
-    };
-    if !model.borrow_mut().removing.insert(root.clone()) {
-        return;
+    menu = menu.separator().item(heading(
+        "Switch vault",
+        Icon::default().path(brand::READER_VAULT_ICON),
+    ));
+    if let Some(status) = state.status() {
+        menu = menu.label(status.to_owned());
     }
-    rebuild(menu, reader.clone(), model.clone(), window, cx);
-    cx.spawn_in(window, async move |menu, cx| {
-        let removed_root = root.clone();
-        let result = cx
-            .background_executor()
-            .spawn(async move {
-                reader_history::ReadingHistory::remove_from_list(&directory, &removed_root)
-            })
-            .await;
-        let _ = menu.update_in(cx, |menu, window, cx| {
-            {
-                let mut state = model.borrow_mut();
-                state.removing.remove(&root);
-                match result {
-                    Ok(()) => {
-                        state.rows.retain(|(path, _)| *path != root);
-                        state.error = None;
-                    }
-                    Err(error) => {
-                        state.error = Some(format!(
-                            "Vault could not be removed from the list: {error:#}"
-                        ))
-                    }
-                }
-            }
-            rebuild(menu, reader, model, window, cx);
-        });
-    })
-    .detach();
+    let open = opener(reader.clone());
+    for (index, row) in state.rows.iter().take(MENU_LIMIT).enumerate() {
+        menu = menu.item(row.menu_item(index, model.clone(), open.clone(), cx));
+    }
+    if state.rows.len() > MENU_LIMIT {
+        let model = model.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format!("All vaults… ({})", state.rows.len()))
+                .icon(IconName::Search)
+                .action(Box::new(ShowAllVaults))
+                .on_click(move |_, window, cx| {
+                    let model = model.clone();
+                    let open = open.clone();
+                    // Let the popup restore Reader focus before the modal saves it.
+                    window.defer(cx, move |window, cx| {
+                        vault_switcher::show(model, open, window, cx)
+                    });
+                }),
+        );
+    }
+    menu.separator().item(
+        PopupMenuItem::new(SidebarNameItem::SwitchVault.label())
+            .icon(IconName::FolderOpen)
+            .action(Box::new(reader_open::OpenFolder)),
+    )
 }
 
 /// Reuse the normal opener, including existing-window focus, the configured
@@ -349,32 +219,6 @@ fn open(reader: &WeakEntity<Reader>, root: &Path, cx: &mut App) {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-
-    #[test]
-    fn missing_paths_are_marked_without_creating_or_forgetting_them() {
-        let fixture = tempfile::tempdir().unwrap();
-        let state = fixture.path().join("state");
-        let root = fixture.path().join("unmounted-vault");
-        reader_history::ReadingHistory::record_usable_document(&state, &root, "note.md").unwrap();
-        let roots = reader_history::ReadingHistory::known_vault_roots(&state).unwrap();
-        assert_eq!(roots, std::slice::from_ref(&root));
-        assert_eq!(Availability::probe(&root), Availability::Unavailable);
-        assert_eq!(Availability::Unavailable.suffix(), " — Unavailable");
-        assert!(!root.exists());
-        std::fs::create_dir(&root).unwrap();
-        assert_eq!(
-            Availability::probe(&root),
-            Availability::Available,
-            "positive control: a remounted directory becomes usable"
-        );
-        assert_eq!(
-            reader_history::ReadingHistory::known_vault_roots(&state).unwrap(),
-            roots
-        );
-        let file = fixture.path().join("not-a-vault");
-        std::fs::write(&file, b"file").unwrap();
-        assert_eq!(Availability::probe(&file), Availability::Unavailable);
-    }
 
     #[gpui::test]
     fn name_menu_loads_missing_vault_and_remove_button_does_not_switch_or_touch_files(
@@ -432,7 +276,10 @@ mod tests {
                 .is_some(),
             "the absent vault is marked and remains listed"
         );
-        let remove = visual.debug_bounds("remove-known-vault-1").unwrap();
+        let remove = visual.debug_bounds("known-vault-actions-1").unwrap();
+        visual.simulate_click(remove.center(), Modifiers::default());
+        visual.run_until_parked();
+        let remove = visual.debug_bounds("remove-known-vault").unwrap();
         visual.simulate_click(remove.center(), Modifiers::default());
         visual.run_until_parked();
         assert!(
