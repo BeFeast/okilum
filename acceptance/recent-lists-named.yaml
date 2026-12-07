@@ -93,7 +93,7 @@ steps:
     keys: [Escape]
     wait: 0.4
   - id: toolbar-opens-the-same-global-gallery
-    click: [55, 22]
+    click: [569, 22]
     wait: 1.2
   - id: toolbar-has-all-vaults-and-drafts
     region: [0, 55, 680, 640]

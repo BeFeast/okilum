@@ -106,7 +106,7 @@ steps:
     wait: 1.2
     text: Relative destination body
   - id: recent-list
-    click: [95, 20]
+    click: [1197, 22]
     region: [280, 35, 810, 610]
     text: Recent beacon
     text_order: [moved, Retired]
@@ -118,7 +118,7 @@ steps:
     keys: [Return]
     text: Recent destination body
   - id: pinned-list
-    click: [207, 20]
+    click: [190, 20]
     region: [95, 25, 400, 230]
     text: Pinned beacon
     text_order: [Pinned beacon, Nested beacon]
@@ -127,7 +127,7 @@ steps:
     keys: [Down, Return]
     text_order: [vaults, Nested destination body]
   - id: reopen-pinned-list
-    click: [207, 20]
+    click: [190, 20]
     region: [95, 25, 400, 230]
     text: Pinned beacon
   - id: bookmark-open

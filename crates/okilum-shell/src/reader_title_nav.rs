@@ -1,4 +1,5 @@
-//! Toolbar path (#3669): Everywhere, vault, project, then Pinned.
+//! Toolbar path (#3669, #3720): vault, project, then Pinned; Everywhere sits
+//! at the right edge, before Feedback.
 use super::*;
 use gpui_component::menu::DropdownMenu as _;
 use std::cell::Cell;
@@ -453,13 +454,7 @@ impl Reader {
 
     pub(super) fn render_title_nav(&self, available: f32, cx: &mut Context<Self>) -> Div {
         let compact = available < COMPACT_BELOW;
-        let mut row = header_controls().child(self.render_title_menu_button(
-            Menu::Recent,
-            "Everywhere",
-            brand::READER_CLOCK_ICON,
-            compact,
-            cx,
-        ));
+        let mut row = header_controls();
         if self.single_file {
             return row;
         }
@@ -480,6 +475,17 @@ impl Reader {
             compact,
             cx,
         ))
+    }
+
+    /// Everywhere: recent across all vaults, the rightmost menu (#3720).
+    pub(super) fn render_title_everywhere(
+        &self,
+        available: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let compact = available < COMPACT_BELOW;
+        let icon = brand::READER_CLOCK_ICON;
+        self.render_title_menu_button(Menu::Recent, "Everywhere", icon, compact, cx)
     }
 
     #[inline(never)]

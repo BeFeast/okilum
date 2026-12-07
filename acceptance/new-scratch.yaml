@@ -24,7 +24,7 @@ steps:
     wait: 1.5
     text: Lantern rehearsal
   - id: recent-lists-unsaved-draft
-    click: [56, 22]
+    click: [569, 22]
     wait: 1.5
     region: [0, 50, 1366, 650]
     text: scratch

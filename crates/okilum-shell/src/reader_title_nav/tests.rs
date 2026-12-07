@@ -259,14 +259,16 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     });
     visual.run_until_parked();
 
-    // #3669: panel toggle, Everywhere, vault, Projects, Pinned, search.
+    // #3669/#3720: panel toggle, vault, Projects, Pinned, search, then
+    // Everywhere at the right edge, just before Feedback.
     let order: Vec<_> = [
         "reader-notes",
-        "title-recent",
         "title-vault",
         "title-switcher",
         "title-pinned",
         "sidebar-search",
+        "title-recent",
+        "reader-feedback",
     ]
     .iter()
     .map(|s| {
@@ -277,6 +279,14 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     })
     .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    let (everywhere, feedback) = (
+        visual.debug_bounds("title-recent").unwrap(),
+        visual.debug_bounds("reader-feedback").unwrap(),
+    );
+    assert!(
+        feedback.left() - everywhere.right() <= px(4.),
+        "{everywhere:?} {feedback:?}"
+    );
     assert!(visual.debug_bounds("leave-vault-project").is_none());
     assert!(visual.debug_bounds("sidebar-vault-title").is_none());
 
