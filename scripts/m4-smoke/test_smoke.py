@@ -387,7 +387,7 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertGreater(tab[0], 0.06)
         self.assertAlmostEqual(tab[1], 0.065, places=3)
 
-        # Separate "Files" OCR box in the sidebar switcher also resolves cleanly.
+        # Separate "Files" OCR box paired with neighboring "Areas" tab resolves cleanly.
         split_ocr = [
             {"text": "Areas", "x": 0.01, "y": 0.055, "w": 0.04, "h": 0.02},
             {"text": "Files", "x": 0.06, "y": 0.055, "w": 0.04, "h": 0.02},
@@ -398,19 +398,54 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         assert split_tab is not None
         self.assertAlmostEqual(split_tab[0], 0.08, places=3)
 
-    def test_project_mode_detects_new_path_toolbar_dashboard(self) -> None:
+        # Legacy folder row named "Project Files" at y=0.09 without a neighboring
+        # "Areas" tab MUST NOT match as the sidebar Files tab.
+        legacy_folder_ocr = [
+            {"text": "Tree Now", "x": 0.01, "y": 0.055, "w": 0.10, "h": 0.02},
+            {"text": "› Project Files", "x": 0.02, "y": 0.090, "w": 0.11, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_sidebar_files_tab(legacy_folder_ocr))
+
+    def test_project_mode_detects_new_path_toolbar_dashboard_structurally(self) -> None:
         dashboard_ocr = [
             {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
             {"text": "WAITING FOR YOU", "x": 0.02, "y": 0.14, "w": 0.12, "h": 0.02},
             {"text": "RUNNING NOW", "x": 0.33, "y": 0.14, "w": 0.10, "h": 0.02},
-            {"text": "T3 activity unavailable.", "x": 0.33, "y": 0.18, "w": 0.14, "h": 0.02},
+            {"text": "project threads in T3", "x": 0.50, "y": 0.14, "w": 0.12, "h": 0.02},
         ]
         in_proj, markers = lib.is_project_mode_ocr(dashboard_ocr)
         self.assertTrue(in_proj)
-        self.assertIn("ocr:waiting-for-you+running-now", markers)
-        self.assertIn("ocr:t3 activity unavailable", markers)
+        self.assertIn("dashboard:waiting-for-you+running-now", markers)
 
-    def test_extract_note_header_ignores_where_am_i_purpose_strip(self) -> None:
+        # Negative control: ordinary Stage 1 Files view with "Projects v" and
+        # "Areas = Files" and a note whose body mentions dashboard phrases MUST
+        # NOT trigger Project mode or fail restore.
+        note_body_ocr = [
+            {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
+            {"text": "Grove v", "x": 0.17, "y": 0.015, "w": 0.05, "h": 0.02},
+            {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
+            {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
+            {"text": "Project Plan", "x": 0.28, "y": 0.18, "w": 0.15, "h": 0.03},
+            {"text": "Project threads in T3", "x": 0.28, "y": 0.35, "w": 0.20, "h": 0.02},
+            {"text": "T3 activity unavailable", "x": 0.28, "y": 0.40, "w": 0.20, "h": 0.02},
+            {"text": "WAITING FOR YOU", "x": 0.28, "y": 0.45, "w": 0.14, "h": 0.02},
+            {"text": "RUNNING NOW", "x": 0.28, "y": 0.50, "w": 0.12, "h": 0.02},
+        ]
+        in_proj_note, markers_note = lib.is_project_mode_ocr(note_body_ocr)
+        self.assertFalse(in_proj_note)
+        self.assertEqual(markers_note, [])
+        verdict = lib.evaluate_restore_state(
+            expected_vault="/tmp/vaults/grove",
+            expected_note="notes/plan.md",
+            open_windows={"roots": ["/tmp/vaults/grove"], "notes": ["notes/plan.md"]},
+            reader_ui={"layouts": {"/tmp/vaults/grove": {"project": None, "note": "notes/plan.md"}}},
+            ocr_text="\n".join(item["text"] for item in note_body_ocr),
+            ocr_lines=note_body_ocr,
+            note_marker="Project Plan",
+        )
+        self.assertTrue(verdict["ok"], f"unexpected restore failure: {verdict}")
+
+    def test_extract_note_header_ignores_where_am_i_purpose_strip_and_body_text(self) -> None:
         header_ocr = [
             {
                 "text": "Dev › okilum › Now Purpose: Build and test the app cleanly.",
@@ -451,6 +486,27 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertEqual(
             lib.extract_note_header(no_purpose_location_ocr),
             "state > dev > okilum > Project Title",
+        )
+
+        # Legacy layout where widened crop includes note body text ("Introduction")
+        # below the breadcrumb row: breadcrumb row MUST win, never the body line.
+        legacy_with_body_ocr = [
+            {"text": "← → state › dev › okilum › Project Title", "x": 0.02, "y": 0.30, "w": 0.55, "h": 0.18},
+            {"text": "Introduction", "x": 0.02, "y": 0.77, "w": 0.25, "h": 0.20},
+        ]
+        self.assertEqual(
+            lib.extract_note_header(legacy_with_body_ocr),
+            "state > dev > okilum > Project Title",
+        )
+
+        # Flat root note (no breadcrumb separator) with body text below: top header row wins.
+        flat_with_body_ocr = [
+            {"text": "← → Hummingbird fixture body", "x": 0.02, "y": 0.24, "w": 0.45, "h": 0.18},
+            {"text": "Introduction and long body paragraph line", "x": 0.02, "y": 0.77, "w": 0.75, "h": 0.20},
+        ]
+        self.assertEqual(
+            lib.extract_note_header(flat_with_body_ocr),
+            "Hummingbird fixture body",
         )
 
     def test_runner_read_result_exit_codes(self) -> None:

@@ -1070,10 +1070,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ocr6a = helper.ocr(png6a) if cap6a_ok else []
                 text6a = ocr_text_joined(ocr6a)
                 manager_unavailable = "manager unavailable" in text6a.lower()
-                project_view_seen = any(
-                    k in text6a.lower()
-                    for k in ("projects", "files", "manager", "control panel", "t3", "waiting for you", "running now")
-                )
+                project_view_seen, proj_markers6a = lib.is_project_mode_ocr(ocr6a)
 
                 # Switch back to Files mode and open + reveal target note in Tree before quit.
                 files_btn6 = lib.find_header_files_button(ocr6a)
@@ -1156,6 +1153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     timings_ms={"step_ms": round((time.monotonic() - t6) * 1000.0, 1)},
                     details={
                         "project_view_seen": project_view_seen,
+                        "project_markers": proj_markers6a,
                         "manager_unavailable_3646": manager_unavailable,
                         "back_in_files": back_in_files,
                         "sidebar_files_tab_clicked": sidebar_files_tab_clicked,

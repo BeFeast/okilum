@@ -306,8 +306,18 @@ def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tu
     return None
 
 
+def _strip_tab_glyphs(text: str) -> str:
+    return re.sub(r"^[^a-zA-Z]+|[^a-zA-Z]+$", "", text.strip().lower())
+
+
 def find_sidebar_files_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
-    """Return normalized (cx, cy) of the 'Files' tab in the `Areas | Files` sidebar switcher."""
+    """Return normalized (cx, cy) of the 'Files' tab in the `Areas | Files` sidebar switcher.
+
+    Matches either a combined 'Areas ... Files' box or an exact 'Files' label
+    paired with a neighboring exact 'Areas' label on the same visual row, so
+    tree rows like 'Project Files' are never mistaken for the sidebar tab.
+    """
+    band_items: List[Tuple[str, float, float, float, float]] = []
     for item in ocr_lines:
         if not isinstance(item, dict):
             continue
@@ -323,21 +333,58 @@ def find_sidebar_files_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tupl
             continue
         if re.search(r"\bareas\b", low) and re.search(r"\bfiles\b", low):
             return (x + w * 0.78, y + h * 0.5)
-        if re.search(r"\bfiles\b", low) and not re.search(r"\bareas\b", low):
-            return (x + w * 0.5, y + h * 0.5)
+        band_items.append((text, x, y, w, h))
+
+    areas_boxes = [
+        (x, y, w, h)
+        for text, x, y, w, h in band_items
+        if _strip_tab_glyphs(text) == "areas"
+    ]
+    for text, x, y, w, h in band_items:
+        if _strip_tab_glyphs(text) != "files":
+            continue
+        for ax, ay, _aw, _ah in areas_boxes:
+            if ax < x and abs(ay - y) <= 0.025:
+                return (x + w * 0.5, y + h * 0.5)
     return None
 
 
-_PROJECT_MODE_PHRASES = (
+_LEGACY_PROJECT_MODE_PHRASES = (
     "manager unavailable",
     "no manager thread",
     "start manager",
     "control panel",
     "return to files",
     "open in t3",
-    "t3 activity unavailable",
-    "project threads in t3",
 )
+
+
+def find_project_dashboard_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[str]:
+    """Structurally detect the Stage 1 Project dashboard chrome from OCR boxes.
+
+    The Project dashboard renders side-by-side column headers 'WAITING FOR YOU'
+    (left column, x < 0.25) and 'RUNNING NOW' (middle column, 0.25 <= x < 0.60)
+    on the same top header row (y < 0.24). Requiring column geometry avoids
+    false positives when a normal note mentions those phrases in its body.
+    """
+    waiting_ys: List[float] = []
+    running_ys: List[float] = []
+    for item in ocr_lines:
+        if not isinstance(item, dict):
+            continue
+        low = str(item.get("text") or "").strip().lower()
+        x = float(item.get("x", 1.0))
+        y = float(item.get("y", 1.0))
+        if y >= 0.24:
+            continue
+        if "waiting for you" in low and x < 0.25:
+            waiting_ys.append(y)
+        if "running now" in low and 0.25 <= x < 0.60:
+            running_ys.append(y)
+    for wy in waiting_ys:
+        if any(abs(ry - wy) <= 0.03 for ry in running_ys):
+            return ["dashboard:waiting-for-you+running-now"]
+    return []
 
 
 def is_project_mode_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Tuple[bool, List[str]]:
@@ -345,12 +392,11 @@ def is_project_mode_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Tuple[bool, List
     markers: List[str] = []
     if find_header_files_button(ocr_lines) is not None:
         markers.append("header:Files-button")
+    markers.extend(find_project_dashboard_markers(ocr_lines))
     joined = "\n".join(_extract_line_text(item) for item in ocr_lines).lower()
-    for phrase in _PROJECT_MODE_PHRASES:
+    for phrase in _LEGACY_PROJECT_MODE_PHRASES:
         if phrase in joined:
             markers.append(f"ocr:{phrase}")
-    if "waiting for you" in joined and "running now" in joined:
-        markers.append("ocr:waiting-for-you+running-now")
     return bool(markers), markers
 
 
@@ -377,8 +423,8 @@ def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
     """Extract the note breadcrumb/title header line from OCR of the note header bar.
 
     Ignores the optional `#note-location` / `Purpose:` context strip rendered
-    above the note breadcrumb header, so `#3655` compares the note breadcrumb +
-    title line consistently even when the async context index is still loading.
+    above the note breadcrumb header, and never lets body text lower in the crop
+    override a breadcrumb or top-row header line.
     """
     parsed: List[Tuple[str, Optional[float]]] = []
     purpose_ys: List[float] = []
@@ -407,17 +453,32 @@ def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
     if not parsed:
         return ""
 
-    # If two distinct vertical rows remain in the header crop (e.g. an upper
-    # where-am-i location strip without a Purpose suffix above the note
-    # breadcrumb row), prefer the lower row (the note breadcrumb header).
+    # Prefer breadcrumb lines (" > "); body lines like "Introduction" lower in
+    # the crop must never displace the header breadcrumb.
+    breadcrumbs = [(text, y) for text, y in parsed if " > " in text]
+    if breadcrumbs:
+        positioned = [(text, y) for text, y in breadcrumbs if y is not None]
+        if len(positioned) >= 2:
+            min_y = min(y for _, y in positioned)
+            max_y = max(y for _, y in positioned)
+            # Two stacked breadcrumb rows = upper `#note-location` strip above
+            # the lower note breadcrumb row.
+            if (max_y - min_y) >= 0.22:
+                lower = [text for text, y in positioned if (max_y - y) <= 0.18]
+                if lower:
+                    return max(lower, key=len)
+        return max((text for text, _ in breadcrumbs), key=len)
+
+    # Flat/root note without breadcrumb separators: header is at the top of the
+    # crop, so keep the uppermost row and ignore any body text lower down.
     positioned = [(text, y) for text, y in parsed if y is not None]
     if len(positioned) >= 2:
         min_y = min(y for _, y in positioned)
         max_y = max(y for _, y in positioned)
         if (max_y - min_y) >= 0.22:
-            lower = [text for text, y in positioned if (max_y - y) <= 0.18]
-            if lower:
-                return max(lower, key=len)
+            upper = [text for text, y in positioned if (y - min_y) <= 0.18]
+            if upper:
+                return max(upper, key=len)
 
     return max((text for text, _ in parsed), key=len)
 
@@ -658,11 +719,11 @@ def evaluate_restore_state(
         dashboard_markers.append(f"reader-ui.layout.project={layout_project!r}")
     if ocr_lines is not None and find_header_files_button(ocr_lines) is not None:
         dashboard_markers.append("header:Files-button")
-    for phrase in _PROJECT_MODE_PHRASES:
+    if ocr_lines is not None:
+        dashboard_markers.extend(find_project_dashboard_markers(ocr_lines))
+    for phrase in _LEGACY_PROJECT_MODE_PHRASES:
         if phrase in ocr_low:
             dashboard_markers.append(f"ocr:{phrase}")
-    if "waiting for you" in ocr_low and "running now" in ocr_low:
-        dashboard_markers.append("ocr:waiting-for-you+running-now")
 
     # Check if the note content itself disappeared behind a dashboard view
     if note_marker and not marker_ok:
