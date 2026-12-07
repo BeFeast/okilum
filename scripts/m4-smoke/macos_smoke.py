@@ -41,7 +41,7 @@ import lib  # noqa: E402
 
 BUNDLE_ID = "com.befeast.okilum"
 LIVE_STATE_DIR = (Path.home() / "Library" / "Application Support" / BUNDLE_ID).resolve()
-HEADER_CROP = (0.18, 0.04, 0.56, 0.06)
+HEADER_CROP = (0.18, 0.04, 0.56, 0.08)
 SIDEBAR_CROP = (0.0, 0.04, 0.28, 0.85)
 TREE_SELECT_CROP = (0.0, 0.10, 0.24, 0.85)
 
@@ -1054,7 +1054,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 manager_unavailable = "manager unavailable" in text6a.lower()
                 project_view_seen = any(
                     k in text6a.lower()
-                    for k in ("projects", "files", "manager", "control panel", "t3")
+                    for k in ("projects", "files", "manager", "control panel", "t3", "waiting for you", "running now")
                 )
 
                 # Switch back to Files mode and open + reveal target note in Tree before quit.
@@ -1067,9 +1067,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 forward_isolated([note_url])
                 time.sleep(1.5)
                 activate_pid(active_proc.pid)
-                # Reveal in Tree (Cmd+Shift+L) so the note is selected in Tree before quit (#3656).
-                send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
-                time.sleep(1.0)
                 cap6b_ok, win6b, cap6b_err = snap(png6b)
                 ocr6b = helper.ocr(png6b) if cap6b_ok else []
                 files_btn6b = lib.find_header_files_button(ocr6b)
@@ -1078,10 +1075,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                     time.sleep(1.2)
                     forward_isolated([note_url])
                     time.sleep(1.2)
-                    send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
-                    time.sleep(1.0)
                     cap6b_ok, win6b, cap6b_err = snap(png6b)
                     ocr6b = helper.ocr(png6b) if cap6b_ok else []
+
+                # Explicitly select the Files sidebar tab (`Areas | Files`) so the
+                # persisted sidebar mode is Tree/Files across restart; Cmd+Shift+L
+                # alone switches the sidebar temporarily without persisting left_mode.
+                sidebar_files_tab = lib.find_sidebar_files_tab(ocr6b)
+                sidebar_files_tab_clicked = False
+                if sidebar_files_tab is not None and win6b.get("found"):
+                    sidebar_files_tab_clicked = helper.click_window_norm(
+                        win6b, sidebar_files_tab[0], sidebar_files_tab[1]
+                    )
+                    time.sleep(0.8)
+
+                # Reveal in Tree (Cmd+Shift+L) so the note is selected in Tree before quit (#3656).
+                send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
+                time.sleep(1.0)
+                cap6b_ok, win6b, cap6b_err = snap(png6b)
+                ocr6b = helper.ocr(png6b) if cap6b_ok else []
 
                 text6b = ocr_text_joined(ocr6b)
                 in_proj6b, proj_markers6b = lib.is_project_mode_ocr(ocr6b)
@@ -1093,8 +1105,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
 
+                pre_header_ocr: List[Dict[str, Any]] = []
                 if cap6b_ok:
-                    pre_quit_header = lib.extract_note_header(helper.ocr(png6b, crop=HEADER_CROP))
+                    pre_header_ocr = helper.ocr(png6b, crop=HEADER_CROP)
+                    pre_quit_header = lib.extract_note_header(pre_header_ocr)
                     pre_quit_selection_px = helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP)
 
                 step6_fails: List[str] = []
@@ -1126,7 +1140,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "project_view_seen": project_view_seen,
                         "manager_unavailable_3646": manager_unavailable,
                         "back_in_files": back_in_files,
+                        "sidebar_files_tab_clicked": sidebar_files_tab_clicked,
                         "pre_quit_header": pre_quit_header,
+                        "pre_header_ocr_raw": [l.get("text") for l in pre_header_ocr],
                         "pre_quit_selection_px": pre_quit_selection_px,
                     },
                 )

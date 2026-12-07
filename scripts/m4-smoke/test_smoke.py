@@ -369,6 +369,90 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             "state > dev > okilum > @index",
         )
 
+    def test_areas_files_sidebar_tab_not_mistaken_for_project_mode(self) -> None:
+        ocr = [
+            {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
+            {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
+            {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_header_files_button(ocr))
+        in_proj, markers = lib.is_project_mode_ocr(ocr)
+        self.assertFalse(in_proj)
+        self.assertEqual(markers, [])
+
+        tab = lib.find_sidebar_files_tab(ocr)
+        self.assertIsNotNone(tab)
+        assert tab is not None
+        # Right half of the combined "Areas = Files" tab switcher.
+        self.assertGreater(tab[0], 0.06)
+        self.assertAlmostEqual(tab[1], 0.065, places=3)
+
+        # Separate "Files" OCR box in the sidebar switcher also resolves cleanly.
+        split_ocr = [
+            {"text": "Areas", "x": 0.01, "y": 0.055, "w": 0.04, "h": 0.02},
+            {"text": "Files", "x": 0.06, "y": 0.055, "w": 0.04, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_header_files_button(split_ocr))
+        split_tab = lib.find_sidebar_files_tab(split_ocr)
+        self.assertIsNotNone(split_tab)
+        assert split_tab is not None
+        self.assertAlmostEqual(split_tab[0], 0.08, places=3)
+
+    def test_project_mode_detects_new_path_toolbar_dashboard(self) -> None:
+        dashboard_ocr = [
+            {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
+            {"text": "WAITING FOR YOU", "x": 0.02, "y": 0.14, "w": 0.12, "h": 0.02},
+            {"text": "RUNNING NOW", "x": 0.33, "y": 0.14, "w": 0.10, "h": 0.02},
+            {"text": "T3 activity unavailable.", "x": 0.33, "y": 0.18, "w": 0.14, "h": 0.02},
+        ]
+        in_proj, markers = lib.is_project_mode_ocr(dashboard_ocr)
+        self.assertTrue(in_proj)
+        self.assertIn("ocr:waiting-for-you+running-now", markers)
+        self.assertIn("ocr:t3 activity unavailable", markers)
+
+    def test_extract_note_header_ignores_where_am_i_purpose_strip(self) -> None:
+        header_ocr = [
+            {
+                "text": "Dev › okilum › Now Purpose: Build and test the app cleanly.",
+                "x": 0.02,
+                "y": 0.10,
+                "w": 0.90,
+                "h": 0.22,
+            },
+            {
+                "text": "← → • state › dev › okilum › Project Title",
+                "x": 0.02,
+                "y": 0.56,
+                "w": 0.60,
+                "h": 0.22,
+            },
+        ]
+        self.assertEqual(
+            lib.extract_note_header(header_ocr),
+            "state > dev > okilum > Project Title",
+        )
+
+        # Even if OCR splits the where-am-i breadcrumbs and Purpose onto two boxes on the same row.
+        split_purpose_ocr = [
+            {"text": "Dev › okilum › Now", "x": 0.02, "y": 0.10, "w": 0.20, "h": 0.20},
+            {"text": "Purpose: Build and test.", "x": 0.25, "y": 0.11, "w": 0.40, "h": 0.20},
+            {"text": "← → state › dev › okilum › Project Title", "x": 0.02, "y": 0.58, "w": 0.55, "h": 0.20},
+        ]
+        self.assertEqual(
+            lib.extract_note_header(split_purpose_ocr),
+            "state > dev > okilum > Project Title",
+        )
+
+        # Two breadcrumb rows without a Purpose suffix: lower row is the note header.
+        no_purpose_location_ocr = [
+            {"text": "Dev › okilum › Now", "x": 0.02, "y": 0.10, "w": 0.30, "h": 0.20},
+            {"text": "← → state › dev › okilum › Project Title", "x": 0.02, "y": 0.56, "w": 0.55, "h": 0.20},
+        ]
+        self.assertEqual(
+            lib.extract_note_header(no_purpose_location_ocr),
+            "state > dev > okilum > Project Title",
+        )
+
     def test_runner_read_result_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "result.json"
