@@ -278,9 +278,11 @@ def find_header_files_button(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tu
     In legacy toolbar layouts, the top-left titlebar (`y < 0.042`) showed a
     standalone 'Files' button ONLY while a Project/Dashboard view was active, to
     the left of 'Recent files'. In newer layouts with the `Areas | Files` sidebar
-    tab switcher (`y >= 0.042`), the sidebar tab row must NOT be mistaken for a
-    Project-mode 'Files' return button.
+    tab switcher (`y >= 0.042`), neither the sidebar tab row nor a 'Files' hover
+    tooltip above it may be mistaken for a Project-mode 'Files' return button.
     """
+    if _has_files_sidebar(ocr_lines):
+        return None
     for item in ocr_lines:
         if not isinstance(item, dict):
             continue

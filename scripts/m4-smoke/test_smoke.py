@@ -373,6 +373,7 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         ocr = [
             {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
             {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
+            {"text": "Files", "x": 0.06, "y": 0.020, "w": 0.03, "h": 0.02},
             {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
         ]
         self.assertIsNone(lib.find_header_files_button(ocr))
