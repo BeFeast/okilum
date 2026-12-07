@@ -1123,7 +1123,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pre_header_ocr: List[Dict[str, Any]] = []
                 if cap6b_ok:
                     pre_header_ocr = helper.ocr(png6b, crop=HEADER_CROP)
-                    pre_quit_header = lib.extract_note_header(pre_header_ocr)
+                    pre_quit_header = lib.extract_note_header(pre_header_ocr, note_path=note_rel)
                     pre_quit_selection_px = helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP)
 
                 step6_fails: List[str] = []
@@ -1277,7 +1277,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             # ------------------------------------------------------------------
             t8b = time.monotonic()
             post_header_ocr = helper.ocr(png8, crop=HEADER_CROP) if cap8_ok else []
-            post_header = lib.extract_note_header(post_header_ocr)
+            post_header = lib.extract_note_header(post_header_ocr, note_path=note_rel)
             verdict8b = lib.evaluate_restored_header(pre_quit_header, post_header)
             add_step(
                 "08b-restored-note-header",

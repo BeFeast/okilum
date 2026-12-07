@@ -398,13 +398,17 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         assert split_tab is not None
         self.assertAlmostEqual(split_tab[0], 0.08, places=3)
 
-        # Legacy folder row named "Project Files" at y=0.09 without a neighboring
-        # "Areas" tab MUST NOT match as the sidebar Files tab.
+        # Legacy folder rows like "› Project Files" or "› Areas and Files" at
+        # y=0.09 MUST NOT match as the sidebar Files tab.
         legacy_folder_ocr = [
             {"text": "Tree Now", "x": 0.01, "y": 0.055, "w": 0.10, "h": 0.02},
             {"text": "› Project Files", "x": 0.02, "y": 0.090, "w": 0.11, "h": 0.02},
         ]
         self.assertIsNone(lib.find_sidebar_files_tab(legacy_folder_ocr))
+        areas_and_files_folder = [
+            {"text": "› Areas and Files", "x": 0.02, "y": 0.090, "w": 0.12, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_sidebar_files_tab(areas_and_files_folder))
 
     def test_project_mode_detects_new_path_toolbar_dashboard_structurally(self) -> None:
         dashboard_ocr = [
@@ -417,9 +421,30 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertTrue(in_proj)
         self.assertIn("dashboard:waiting-for-you+running-now", markers)
 
-        # Negative control: ordinary Stage 1 Files view with "Projects v" and
-        # "Areas = Files" and a note whose body mentions dashboard phrases MUST
-        # NOT trigger Project mode or fail restore.
+        # Grove overview (`dashboard/grove.rs`) with Russian activity cards.
+        grove_overview_ocr = [
+            {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
+            {"text": "Ждёт тебя", "x": 0.03, "y": 0.28, "w": 0.10, "h": 0.02},
+            {"text": "Работают сейчас", "x": 0.34, "y": 0.28, "w": 0.12, "h": 0.02},
+        ]
+        in_grove, grove_markers = lib.is_project_mode_ocr(grove_overview_ocr)
+        self.assertTrue(in_grove)
+        self.assertIn("dashboard:grove-overview", grove_markers)
+
+        # Project dashboard when T3 thread query errors (omits "Running now")
+        # and Manager panel has no fallback text: detected via card title+subtitle.
+        thread_error_dashboard_ocr = [
+            {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
+            {"text": "NOTES", "x": 0.03, "y": 0.14, "w": 0.06, "h": 0.02},
+            {"text": "project folder + log", "x": 0.22, "y": 0.14, "w": 0.12, "h": 0.02},
+        ]
+        in_err_dash, err_markers = lib.is_project_mode_ocr(thread_error_dashboard_ocr)
+        self.assertTrue(in_err_dash)
+        self.assertIn("dashboard:card:notes", err_markers)
+
+        # Negative control: ordinary Stage 1 Files view with "Projects v",
+        # "Areas = Files", and a note whose body mentions dashboard & Manager
+        # phrases (including "Open in T3") MUST NOT trigger Project mode.
         note_body_ocr = [
             {"text": "Everywhere v", "x": 0.08, "y": 0.015, "w": 0.08, "h": 0.02},
             {"text": "Grove v", "x": 0.17, "y": 0.015, "w": 0.05, "h": 0.02},
@@ -428,8 +453,9 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "Project Plan", "x": 0.28, "y": 0.18, "w": 0.15, "h": 0.03},
             {"text": "Project threads in T3", "x": 0.28, "y": 0.35, "w": 0.20, "h": 0.02},
             {"text": "T3 activity unavailable", "x": 0.28, "y": 0.40, "w": 0.20, "h": 0.02},
-            {"text": "WAITING FOR YOU", "x": 0.28, "y": 0.45, "w": 0.14, "h": 0.02},
-            {"text": "RUNNING NOW", "x": 0.28, "y": 0.50, "w": 0.12, "h": 0.02},
+            {"text": "Open in T3", "x": 0.28, "y": 0.45, "w": 0.12, "h": 0.02},
+            {"text": "WAITING FOR YOU", "x": 0.28, "y": 0.50, "w": 0.14, "h": 0.02},
+            {"text": "RUNNING NOW", "x": 0.28, "y": 0.55, "w": 0.12, "h": 0.02},
         ]
         in_proj_note, markers_note = lib.is_project_mode_ocr(note_body_ocr)
         self.assertFalse(in_proj_note)
@@ -497,6 +523,31 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertEqual(
             lib.extract_note_header(legacy_with_body_ocr),
             "state > dev > okilum > Project Title",
+        )
+
+        # Legacy layout where body heading ALSO contains `>` ("Build > Release" at y=0.77)
+        # while the breadcrumb header at y=0.30 changes after restart: MUST catch #3655!
+        before_chevron_body = [
+            {"text": "state › dev › okilum › Project Title", "x": 0.02, "y": 0.30, "w": 0.55, "h": 0.18},
+            {"text": "Build > Release", "x": 0.02, "y": 0.77, "w": 0.30, "h": 0.20},
+        ]
+        after_chevron_body = [
+            {"text": "state › dev › okilum › @index", "x": 0.02, "y": 0.30, "w": 0.45, "h": 0.18},
+            {"text": "Build > Release", "x": 0.02, "y": 0.77, "w": 0.30, "h": 0.20},
+        ]
+        h_before = lib.extract_note_header(before_chevron_body)
+        h_after = lib.extract_note_header(after_chevron_body)
+        self.assertEqual(h_before, "state > dev > okilum > Project Title")
+        self.assertEqual(h_after, "state > dev > okilum > @index")
+        self.assertFalse(lib.evaluate_restored_header(h_before, h_after)["ok"])
+        # Same with explicit note_path matching.
+        self.assertEqual(
+            lib.extract_note_header(before_chevron_body, note_path="state/dev/okilum/@index.md"),
+            "state > dev > okilum > Project Title",
+        )
+        self.assertEqual(
+            lib.extract_note_header(after_chevron_body, note_path="state/dev/okilum/@index.md"),
+            "state > dev > okilum > @index",
         )
 
         # Flat root note (no breadcrumb separator) with body text below: top header row wins.
