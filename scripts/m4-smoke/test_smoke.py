@@ -450,7 +450,10 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "Grove v", "x": 0.17, "y": 0.015, "w": 0.05, "h": 0.02},
             {"text": "Projects v", "x": 0.24, "y": 0.015, "w": 0.07, "h": 0.02},
             {"text": "Areas = Files", "x": 0.01, "y": 0.055, "w": 0.09, "h": 0.02},
+            {"text": "Vault Index", "x": 0.02, "y": 0.12, "w": 0.08, "h": 0.02},
+            {"text": "Meeting Notes", "x": 0.06, "y": 0.16, "w": 0.10, "h": 0.02},
             {"text": "Control Panel Setup", "x": 0.28, "y": 0.10, "w": 0.20, "h": 0.02},
+            {"text": "project folder + log", "x": 0.28, "y": 0.17, "w": 0.18, "h": 0.02},
             {"text": "Project Plan", "x": 0.28, "y": 0.18, "w": 0.15, "h": 0.03},
             {"text": "Project threads in T3", "x": 0.28, "y": 0.35, "w": 0.20, "h": 0.02},
             {"text": "T3 activity unavailable", "x": 0.28, "y": 0.40, "w": 0.20, "h": 0.02},
@@ -514,6 +517,23 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             lib.extract_note_header(no_purpose_location_ocr),
             "state > dev > okilum > Project Title",
         )
+
+        # Layer-only `#note-location` ("Knowledge" at y=0.10, no area/purpose)
+        # above note breadcrumb ("← → knowledge › Guide Title" at y=0.56):
+        # MUST extract the note breadcrumb and catch title->filename fallback!
+        layer_only_before = [
+            {"text": "Knowledge", "x": 0.02, "y": 0.10, "w": 0.12, "h": 0.20},
+            {"text": "← → knowledge › Guide Title", "x": 0.02, "y": 0.56, "w": 0.45, "h": 0.20},
+        ]
+        layer_only_after = [
+            {"text": "Knowledge", "x": 0.02, "y": 0.10, "w": 0.12, "h": 0.20},
+            {"text": "← → knowledge › guide", "x": 0.02, "y": 0.56, "w": 0.35, "h": 0.20},
+        ]
+        lob = lib.extract_note_header(layer_only_before, note_path="knowledge/guide.md")
+        loa = lib.extract_note_header(layer_only_after, note_path="knowledge/guide.md")
+        self.assertEqual(lob, "knowledge > Guide Title")
+        self.assertEqual(loa, "knowledge > guide")
+        self.assertFalse(lib.evaluate_restored_header(lob, loa)["ok"])
 
         # Legacy layout where widened crop includes note body text ("Introduction")
         # below the breadcrumb row: breadcrumb row MUST win, never the body line.

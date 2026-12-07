@@ -395,6 +395,9 @@ def find_project_dashboard_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[
     Anchoring the left column at x < 0.19 (the sidebar slot in Files mode)
     prevents single-column note body prose (x >= 0.20) from matching.
     """
+    if _has_files_sidebar(ocr_lines):
+        return []
+
     boxes: List[Tuple[str, float, float]] = []
     for item in ocr_lines:
         if not isinstance(item, dict):
@@ -418,7 +421,11 @@ def find_project_dashboard_markers(ocr_lines: Sequence[Dict[str, Any]]) -> List[
 
     if not markers:
         for title, subtitles in _DASHBOARD_CARD_SUBTITLES:
-            title_boxes = [(x, y) for low, x, y in boxes if y < 0.45 and x < 0.19 and title in low]
+            title_boxes = [
+                (x, y)
+                for low, x, y in boxes
+                if y < 0.45 and x < 0.19 and _strip_tab_glyphs(low) == title
+            ]
             if not title_boxes:
                 continue
             for tx, ty in title_boxes:
@@ -620,12 +627,17 @@ def extract_note_header(
             row0_y = rows[0][0][2]
             row1_y = rows[1][0][2]
             row0_has_crumb = any(" > " in norm for norm, _, _ in rows[0])
-            row1_is_note_header = (
+            row0_is_layer_only = any(_LOCATION_LAYER_END_RE.match(norm) for norm, _, _ in rows[0])
+            row1_has_header_signal = (
                 (path_prefix is not None and any(norm.lower().startswith(path_prefix) for norm, _, _ in rows[1]))
                 or any(_NAV_PREFIX_RE.match(raw) for _, raw, _ in rows[1])
-                or any(_LOCATION_LAYER_END_RE.search(norm) for norm, _, _ in rows[0])
+                or any(" > " in norm for norm, _, _ in rows[1])
             )
-            if row0_y <= 0.22 and row1_y <= 0.65 and row0_has_crumb and row1_is_note_header:
+            row0_is_location = (
+                (row0_has_crumb and (row1_has_header_signal or any(_LOCATION_LAYER_END_RE.search(norm) for norm, _, _ in rows[0])))
+                or (row0_is_layer_only and row1_has_header_signal)
+            )
+            if row0_y <= 0.22 and row1_y <= 0.65 and row0_is_location:
                 chosen_row = rows[1]
 
         return _pick_from_row(chosen_row, path_prefix)
