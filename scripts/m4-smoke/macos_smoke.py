@@ -519,6 +519,24 @@ def wait_for_launch_metrics(
     }
 
 
+def wait_for_diagnostic_phase(
+    diag_log: Path,
+    offset: int,
+    phase: str,
+    timeout_s: float = 20.0,
+) -> Optional[float]:
+    """Wait until `phase` appears in the newest launch's diagnostic trace."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        lines = read_lines_from_offset(diag_log, offset)
+        if lines:
+            phases = lib.parse_diagnostic_tail(lines).get("phases") or {}
+            if phase in phases:
+                return float(phases[phase])
+        time.sleep(0.25)
+    return None
+
+
 def ocr_text_joined(lines: List[Dict[str, Any]]) -> str:
     return "\n".join(str(item.get("text") or "") for item in lines)
 
@@ -1209,6 +1227,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Step 8: Check restored view (mode, vault, note)
             # ------------------------------------------------------------------
             t8 = time.monotonic()
+            # Wait for vault inventory sync (`inventory_ui_sync`) before checking
+            # restored tree expansion/selection (#3656): on a fresh isolated
+            # profile, the first session may quit before finishing the full warm
+            # cache, so `restore_ui_tree()` waits until `inventory_scanned`.
+            inv_sync_ms = wait_for_diagnostic_phase(
+                diag_log, diag_offset7, "inventory_ui_sync", timeout_s=20.0
+            )
+            if inv_sync_ms is not None:
+                time.sleep(0.6)
             png8 = out_dir / "08-view-restored.png"
             cap8_ok, win8, cap8_err = snap(png8)
             ocr8 = helper.ocr(png8) if cap8_ok else []
@@ -1237,6 +1264,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 timings_ms={"step_ms": round((time.monotonic() - t8) * 1000.0, 1)},
                 details={
                     **verdict8,
+                    "inventory_ui_sync_ms": inv_sync_ms,
                     "window_title": win8.get("title"),
                     "pre_restart_open_windows": pre_restart_open_windows,
                     "pre_restart_layout_project": (
