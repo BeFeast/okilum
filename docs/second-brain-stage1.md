@@ -1,6 +1,11 @@
 # Second brain, stage 1: Areas, area home, «where am I», one search field
 
 Status: plan, approved for slicing on 2026-12-06. Slice 1 (#3662) is on main since 2026-12-06; the other slices are in progress.
+
+**Update 2026-12-07 (#3723):** on owner feedback the Areas sidebar (with its
+Areas | Files tabs and Now / Inbox rows) and the «where am I» / Purpose line
+above the note toolbar were removed from the Reader. The file tree is again
+the only sidebar. Sections below describe the retired design.
 The owner approved the stage-1 design on 2026-12-06. Its principle is
 **one store, two faces**. Files stay where the lifecycle layout puts them
 (`inbox / sources / knowledge / state / log`). The person sees areas and

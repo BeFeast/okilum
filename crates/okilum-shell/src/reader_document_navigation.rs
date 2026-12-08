@@ -142,16 +142,6 @@ impl Reader {
             }
         };
         let rel = request.rel.as_str();
-        let view = request.view.or_else(|| {
-            request.history_index.and_then(|index| {
-                let navigation = &self.pane.navigation;
-                navigation
-                    .history_views
-                    .get(&index)
-                    .filter(|_| navigation.history.get(index).map(String::as_str) == Some(rel))
-                    .cloned()
-            })
-        });
         let jump_term = request.jump.as_deref();
         let heading = request.heading.as_deref();
         let heading_ix = if let Some(target) = heading {
@@ -340,14 +330,9 @@ impl Reader {
             .as_deref()
             .map(reader_untitled::default_label);
         self.pane.current_title = self.pane.draft_title.clone().unwrap_or_else(|| {
-            view.as_ref().map_or_else(
-                || {
-                    quick_open::drawing_title(rel)
-                        .or(title)
-                        .unwrap_or_else(|| self.note_label(rel))
-                },
-                |view| view.label.clone(),
-            )
+            quick_open::drawing_title(rel)
+                .or(title)
+                .unwrap_or_else(|| self.note_label(rel))
         });
         self.set_backlinks(self.vault.backlinks(rel), true);
         self.show_window_title(Some(self.pane.current_title.clone()), window, cx);
@@ -359,11 +344,10 @@ impl Reader {
                     .history
                     .get(self.pane.navigation.history_ix)
                     .map(String::as_str)
-                    != Some(rel)
-                || self.pane.navigation.view_bindings() != view.as_ref())
+                    != Some(rel))
         {
             // A new branch: forward entries are dropped, like a browser.
-            self.pane.navigation.push_history(rel.to_owned(), view);
+            self.pane.navigation.push_history(rel.to_owned());
         }
         if self.pane.find_open {
             self.run_find(window, cx);

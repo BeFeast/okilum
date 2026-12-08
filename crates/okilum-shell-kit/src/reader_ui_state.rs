@@ -2446,7 +2446,7 @@ mod tests {
                 sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
             },
             WorkspaceView::Now {
-                sidebar_tab: Some(reader_sidebar::LeftMode::Areas),
+                sidebar_tab: Some(reader_sidebar::LeftMode::Tree),
             },
             WorkspaceView::VaultDashboard {
                 name: "Archive".into(),

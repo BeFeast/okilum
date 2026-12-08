@@ -20,13 +20,6 @@ mod tree;
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Bindings {
-    pub key: String,
-    pub label: String,
-    pub args: BTreeMap<String, serde_json::Value>,
-}
-
 #[derive(Default)]
 pub(super) struct Navigation {
     pub active: std::cell::RefCell<Option<Content>>,
@@ -80,11 +73,6 @@ impl Content {
 }
 
 impl Reader {
-    pub(super) fn is_bound_domain_view(&self) -> bool {
-        self.pane.current_rel == view::builtin::DOMAIN_PATH
-            && self.pane.navigation.view_bindings().is_some()
-    }
-
     /// The read-only AI digest document generated from the gardener's index.
     pub(super) fn is_generated_ai_digest(&self) -> bool {
         self.pane.built_in_document
@@ -93,44 +81,10 @@ impl Reader {
     }
 
     pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
-        let previous = self.areas_tree().and_then(|tree| tree.as_ref().ok());
-        let next = index.areas.as_ref().and_then(|tree| tree.as_ref().ok());
-        let cache_changed = match (previous, next) {
-            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-            _ => previous.is_some() || next.is_some(),
-        };
-        if let Some(dir) = self.index_dir.clone().filter(|_| cache_changed) {
-            let tree = next.cloned();
-            let root = self.vault_root.clone();
-            let lease = self.cache_lease.clone();
-            let previous_write = self.areas_cache_write.take();
-            let (finish, finished) = async_channel::bounded(1);
-            self.areas_cache_write = Some(finished);
-            cx.background_executor()
-                .spawn(async move {
-                    // Preserve publication order when a rebuild and an edit finish close together.
-                    if let Some(previous) = previous_write {
-                        let _ = previous.recv().await;
-                    }
-                    let _lease = lease;
-                    if let Err(error) =
-                        crate::sidebar_view_tree::save_cached(&dir, &root, tree.as_deref())
-                    {
-                        diagnostic_error!("Could not save Areas cache: {error:#}");
-                    }
-                    drop(finish);
-                })
-                .detach();
-        }
         let retired = self.view_query_index.replace(index);
-        let preview = self.areas_preview.take();
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
-        self.prune_areas_expanded(cx);
         cx.background_executor()
-            .spawn(async move {
-                drop(retired);
-                drop(preview);
-            })
+            .spawn(async move { drop(retired) })
             .detach();
     }
 
@@ -149,7 +103,6 @@ impl Reader {
 struct Request {
     epoch: u64,
     source: Arc<str>,
-    bindings: Option<Bindings>,
     tasks: Option<Arc<TasksIndex>>,
     home_day: Option<time::Date>,
 }
@@ -158,7 +111,6 @@ impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         self.epoch == other.epoch
             && self.source == other.source
-            && self.bindings == other.bindings
             && self.home_day == other.home_day
             && match (&self.tasks, &other.tasks) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -233,9 +185,6 @@ fn evaluate(
         .with_vault_snapshots();
     run.generation = request.epoch;
     run.searcher = searcher;
-    if let Some(bindings) = &request.bindings {
-        run.args = bindings.args.clone();
-    }
     let result = view::run(&doc, &run);
     let (markdown, blocks) = markdown::render(&result, projection, vault, request.tasks.as_ref());
     Ok(Evaluated {
@@ -269,7 +218,6 @@ pub(super) fn render(
     let request = Request {
         epoch: reader.view_query_generation,
         source,
-        bindings: reader.pane.navigation.view_bindings().cloned(),
         tasks: reader.tasks_index.clone(),
         home_day: home.then(|| {
             reader
@@ -293,9 +241,11 @@ pub(super) fn render(
         let input_path = path.clone();
         let pane = reader.pane.id();
         cache.update(cx, |cache, _| {
-            if cache.request.as_ref().is_none_or(|previous| {
-                previous.source != request.source || previous.bindings != request.bindings
-            }) {
+            if cache
+                .request
+                .as_ref()
+                .is_none_or(|previous| previous.source != request.source)
+            {
                 cache.content = None;
                 cache.fallback = false;
             }

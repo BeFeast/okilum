@@ -5,12 +5,7 @@ use gpui::{
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window,
 };
-use gpui_component::{
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    tooltip::Tooltip,
-    v_flex, Sizable as _,
-};
+use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 use okilum_core::now_feed::PresentedItem;
 
 pub fn item(
@@ -64,29 +59,6 @@ pub fn item(
     v_flex()
         .child(row)
         .children(control.map(|form| div().id(control_id).px_3().pb_1().child(form)))
-        .into_any_element()
-}
-
-pub fn sidebar_link(
-    id: &'static str,
-    label: &'static str,
-    count: usize,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let label = if count == 0 {
-        SharedString::from(label)
-    } else {
-        format!("{label}  {count}").into()
-    };
-    Button::new(id)
-        .ghost()
-        .small()
-        .h(px(crate::reader_sidebar::tree_chrome::TREE_ROW_HEIGHT))
-        .px_3()
-        .accessibility_label(label.clone())
-        // Button centers its inner content independently of the outer alignment.
-        .child(div().w_full().line_height(gpui::relative(1.)).child(label))
-        .on_click(on_click)
         .into_any_element()
 }
 

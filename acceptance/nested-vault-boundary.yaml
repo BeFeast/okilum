@@ -81,39 +81,39 @@ steps:
   - id: close-search
     keys: [Escape, Escape]
   - id: nested-folders
-    region: [0, 130, 265, 330]
+    region: [0, 92, 265, 330]
     text_order: [Amber Vault, Birch Vault, Cedar Unit]
   - id: declared-vault-icon
     pixels:
-      region: [25, 166, 17, 20]
+      region: [25, 128, 17, 20]
       expression: "r<0.30 && g>0.33 && g<0.51 && b>0.86 ? 1 : 0"
       min: 8
       max: 100
   - id: marked-vault-icon
     pixels:
-      region: [25, 194, 17, 20]
+      region: [25, 156, 17, 20]
       expression: "r<0.30 && g>0.33 && g<0.51 && b>0.86 ? 1 : 0"
       min: 8
       max: 100
   - id: unit-has-no-vault-icon
     pixels:
-      region: [25, 222, 17, 20]
+      region: [25, 184, 17, 20]
       expression: "r<0.30 && g>0.33 && g<0.51 && b>0.86 ? 1 : 0"
       min: 0
       max: 0
   - id: nested-vault-tooltip
-    hover: [80, 176]
+    hover: [80, 138]
     wait: 1.5
-    region: [0, 178, 440, 135]
+    region: [0, 140, 440, 135]
     text_order: [Separate vault, Amber Library]
   - id: expand-declared-vault
-    click: [15, 176]
+    click: [15, 138]
     hover: [380, 100]
     wait: 1
-    region: [0, 188, 265, 35]
+    region: [0, 150, 265, 35]
     text: Boundary Amber
   - id: open-nested-note
-    click: [119, 204]
+    click: [119, 166]
     wait: 1
     text_order: [Amber sample, Lantern specimen]
   - id: quick-open-after-browsing
@@ -132,5 +132,5 @@ steps:
     keys: [l]
     mods: [ctrl, shift]
     wait: 1
-    region: [0, 156, 265, 83]
+    region: [0, 118, 265, 83]
     text_order: [Amber Vault, Boundary Amber, Birch Vault]

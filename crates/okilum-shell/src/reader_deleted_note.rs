@@ -169,8 +169,7 @@ impl Reader {
     /// Inventory reconciliation of the note on screen. Looks at the note's own
     /// place and records whether it went away or came back. Returns true when
     /// the displayed document must be kept as it is: its file is gone, or came
-    /// back different and the person has not chosen to reload it. Bound domain
-    /// views also keep their prepared template until the next Areas navigation.
+    /// back different and the person has not chosen to reload it.
     pub(super) fn track_deleted_note(
         &mut self,
         sources: &std::collections::HashMap<String, String>,
@@ -178,9 +177,6 @@ impl Reader {
     ) -> bool {
         if self.pane.deleted_note.is_some() && self.deleted_current().is_none() {
             self.pane.deleted_note = None;
-        }
-        if self.is_bound_domain_view() && self.pane.editing.is_none() {
-            return true;
         }
         // The generated AI digest has no file of its own (#3354).
         if self.is_generated_ai_digest() {
@@ -224,9 +220,6 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> bool {
         let editing = self.pane.editing.is_some();
-        if self.is_bound_domain_view() && !editing {
-            return true;
-        }
         if self.is_generated_ai_digest() {
             return false;
         }
@@ -1607,7 +1600,6 @@ mod tests {
         reader.update_in(visual, |r, window, cx| {
             r.accept_prepared_document(
                 prepared_links::DocumentRequest {
-                    view: None,
                     rel: "Other.md".into(),
                     jump: None,
                     heading: None,

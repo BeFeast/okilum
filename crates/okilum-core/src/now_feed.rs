@@ -281,14 +281,6 @@ fn waiting_on_text(who: Option<String>, what: String) -> Option<WaitingOn> {
 }
 
 impl NowFeed {
-    pub fn urgent_count(&self) -> usize {
-        self.groups
-            .iter()
-            .filter(|group| group.id == "urgent")
-            .map(|group| group.items.len())
-            .sum()
-    }
-
     pub fn load(vault_root: &Path) -> LoadOutcome {
         match read_snapshot(vault_root) {
             Ok(outcome) => outcome,

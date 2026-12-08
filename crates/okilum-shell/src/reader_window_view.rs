@@ -1172,7 +1172,6 @@ impl Render for Reader {
         self.restore_ui_split(window, cx);
         if restore_tree_focus
             && self.project_navigation.active.is_none()
-            && self.left_sidebar_mode() == reader_sidebar::LeftMode::Tree
             && self.panels.visible(
                 reader_layout::Panel::Notes,
                 window.viewport_size().width.into(),

@@ -207,8 +207,8 @@ separate work in #1927.
 
 **Second brain vault navigation (#3662):** The [Now feed](now-sidebar.md)
 opens in the main pane on a fresh vault open. A restart restores the feed or
-note. Layout vaults default to Areas and offer Files as the second tab.
-Plain vaults keep Tree and Now. Temporary navigation leaves the saved tab
+note. Every vault's sidebar is the file tree with Tree and Now controls; the
+Areas tab and the note location/purpose line were removed in #3723. Temporary navigation leaves the saved tab
 choice in place. No note metadata changes are required.
 
 **Image import (#1743, 2026-10-29):** [WebP image paste and import](image-import.md)
