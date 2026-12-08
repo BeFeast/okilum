@@ -17,6 +17,8 @@ pub const DEFAULT_FOLDER: &str = crate::vault_conventions::LEGACY_DAILY_FOLDER;
 pub const DEFAULT_ENTRY: &str = "## {{time:HH:mm}}\n";
 /// Offered for templates when the vault's templates folder is not there.
 pub const FALLBACK_TEMPLATES: &str = "Templates";
+const DAILY_KIND: &str = "daily";
+const LAYOUT_YAML: &str = "@Schema/layout.yaml";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -55,6 +57,344 @@ fn inside_vault(path: &str) -> bool {
     Path::new(path)
         .components()
         .all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Clean and validate a vault-relative daily notes folder: never empty (the
+/// vault root), never `.` or `..`, never outside the vault or inside service
+/// metadata (`.obsidian`, `.okilum`, …).
+pub fn valid_folder(text: &str) -> Option<String> {
+    let folder = trimmed(text);
+    if folder.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = folder.split('/').map(str::trim).collect();
+    let valid = parts.iter().all(|part| {
+        !part.is_empty()
+            && *part != "."
+            && *part != ".."
+            && !part.chars().any(|c| c.is_control() || c == '\\')
+    });
+    if !valid {
+        return None;
+    }
+    let joined = parts.join("/");
+    (inside_vault(&joined) && !crate::vault::service_path(Path::new(&joined))).then_some(joined)
+}
+
+fn context_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if dash && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else {
+            dash = true;
+        }
+    }
+    out
+}
+
+/// Parse the vault's daily-notes folder from `@Schema/layout.yaml`, if
+/// configured (`daily_notes:` or the `legacy:` placement rule for `Daily/**`).
+pub fn parse_layout_yaml_daily_folder(
+    text: &str,
+    descriptor: Option<&crate::vault_descriptor::Layout>,
+) -> Option<String> {
+    let value: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    if let Some(explicit) = value
+        .get("daily_notes")
+        .and_then(serde_yaml::Value::as_str)
+        .and_then(valid_folder)
+    {
+        return Some(explicit);
+    }
+    let mut domain_dirs = std::collections::BTreeMap::<String, String>::new();
+    if let Some(domains) = value
+        .get("domains")
+        .and_then(serde_yaml::Value::as_sequence)
+    {
+        for row in domains {
+            let Some(area) = row
+                .get("area")
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            let Some(dir) = row
+                .get("dir")
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if !area.is_empty() && !dir.is_empty() && !dir.contains('/') {
+                domain_dirs.insert(area.to_lowercase(), dir.to_owned());
+                domain_dirs.insert(dir.to_lowercase(), dir.to_owned());
+            }
+        }
+    }
+    if let Some(descriptor) = descriptor {
+        for domain in &descriptor.domains {
+            domain_dirs
+                .entry(domain.name.to_lowercase())
+                .or_insert_with(|| domain.id.clone());
+            domain_dirs
+                .entry(domain.id.to_lowercase())
+                .or_insert_with(|| domain.id.clone());
+        }
+    }
+    if let Some(aliases) = value
+        .get("area_aliases")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        for (alias, target) in aliases {
+            let (Some(alias), Some(target)) = (alias.as_str(), target.as_str()) else {
+                continue;
+            };
+            if let Some(dir) = domain_dirs.get(&target.trim().to_lowercase()).cloned() {
+                domain_dirs
+                    .entry(alias.trim().to_lowercase())
+                    .or_insert(dir);
+            }
+        }
+    }
+    let default_context = value
+        .get("default_context")
+        .and_then(serde_yaml::Value::as_str)
+        .map(context_slug)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "common".to_owned());
+    let default_daily_kind = value
+        .get("types")
+        .and_then(|types| types.get(DAILY_KIND))
+        .and_then(|rule| rule.get("kind"))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DAILY_KIND);
+    let log_root = descriptor
+        .map(|d| d.roots.log.as_str())
+        .or_else(|| {
+            value
+                .get("layers")
+                .and_then(|layers| layers.get("log"))
+                .and_then(serde_yaml::Value::as_str)
+                .and_then(|tpl| tpl.trim().split('/').next())
+                .filter(|seg| !seg.is_empty() && !seg.contains('{'))
+        })
+        .unwrap_or("log");
+    let state_root = descriptor
+        .map(|d| d.roots.state.as_str())
+        .or_else(|| {
+            value
+                .get("layers")
+                .and_then(|layers| layers.get("state"))
+                .and_then(serde_yaml::Value::as_str)
+                .and_then(|tpl| tpl.trim().split('/').next())
+                .filter(|seg| !seg.is_empty() && !seg.contains('{'))
+        })
+        .unwrap_or("state");
+
+    let legacy = value.get("legacy")?.as_sequence()?;
+    for rule in legacy {
+        if rule
+            .get("files_only")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(false)
+            || rule.get("name").is_some()
+        {
+            continue;
+        }
+        let Some(pattern) = rule.get("match").and_then(serde_yaml::Value::as_str) else {
+            continue;
+        };
+        let pattern = trimmed(pattern);
+        let Some(prefix) = pattern
+            .strip_suffix("/**")
+            .or_else(|| pattern.strip_suffix("/*"))
+        else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(DEFAULT_FOLDER) {
+            continue;
+        }
+        if let Some(target) = rule
+            .get("target")
+            .and_then(serde_yaml::Value::as_str)
+            .and_then(valid_folder)
+        {
+            return Some(target);
+        }
+        let layer = rule
+            .get("layer")
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("log");
+        let domain = rule
+            .get("domain")
+            .and_then(serde_yaml::Value::as_str)
+            .and_then(|d| domain_dirs.get(&d.trim().to_lowercase()))?;
+        let context = rule
+            .get("context")
+            .and_then(serde_yaml::Value::as_str)
+            .map(context_slug)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_context.clone());
+        let folder = match layer {
+            "log" => {
+                let kind = rule
+                    .get("kind")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_daily_kind);
+                [log_root, domain.as_str(), context.as_str(), kind].join("/")
+            }
+            "state" => {
+                let base = [state_root, domain.as_str(), context.as_str()].join("/");
+                match rule.get("rest").and_then(serde_yaml::Value::as_str) {
+                    Some(rest) => {
+                        let sub = rest.trim().trim_end_matches("{rest}").trim_matches('/');
+                        if sub.is_empty() {
+                            base
+                        } else {
+                            format!("{base}/{sub}")
+                        }
+                    }
+                    None => base,
+                }
+            }
+            _ => return None,
+        };
+        return valid_folder(&folder);
+    }
+    None
+}
+
+fn read_layout_yaml_daily_folder(
+    root: &Path,
+    descriptor: Option<&crate::vault_descriptor::Layout>,
+) -> Option<String> {
+    let schema = root.join("@Schema");
+    if std::fs::symlink_metadata(&schema)
+        .ok()
+        .is_none_or(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return None;
+    }
+    let path = root.join(LAYOUT_YAML);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > (1 << 20) {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    parse_layout_yaml_daily_folder(&text, descriptor)
+}
+
+fn existing_layout_daily_folder(
+    root: &Path,
+    descriptor: &crate::vault_descriptor::Layout,
+) -> Option<String> {
+    let log_dir = root.join(&descriptor.roots.log);
+    if !std::fs::symlink_metadata(&log_dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+        return None;
+    }
+    let mut found = None;
+    for domain in &descriptor.domains {
+        let domain_dir = log_dir.join(&domain.id);
+        if !std::fs::symlink_metadata(&domain_dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&domain_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(context) = name.to_str() else {
+                continue;
+            };
+            if context.is_empty() || context.starts_with(['.', '@']) {
+                continue;
+            }
+            let daily_dir = entry.path().join(DAILY_KIND);
+            if std::fs::symlink_metadata(&daily_dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+                let candidate = [
+                    descriptor.roots.log.as_str(),
+                    domain.id.as_str(),
+                    context,
+                    DAILY_KIND,
+                ]
+                .join("/");
+                let Some(candidate) = valid_folder(&candidate) else {
+                    continue;
+                };
+                if found.replace(candidate).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The daily-notes folder configured by the vault's layout
+/// (`.okilum/vault.json` layout block or `@Schema/layout.yaml`), if any.
+pub fn layout_folder(root: &Path, folders: &crate::vault_conventions::Folders) -> Option<String> {
+    if folders.layout_unavailable() {
+        return None;
+    }
+    if let Some(explicit) = folders
+        .layout()
+        .and_then(|layout| layout.daily_notes.as_deref())
+        .and_then(valid_folder)
+    {
+        return Some(explicit);
+    }
+    read_layout_yaml_daily_folder(root, folders.layout())
+}
+
+/// Sensible default folder for daily notes: the layout's daily-notes folder
+/// when configured, a valid log daily folder for an unconfigured layout vault,
+/// or [`DEFAULT_FOLDER`] (`Daily`) for plain vaults. Never empty.
+pub fn default_folder(root: &Path, folders: &crate::vault_conventions::Folders) -> String {
+    if let Some(folder) = layout_folder(root, folders) {
+        return folder;
+    }
+    // A single existing log daily folder is a guess, not configuration: it only
+    // prefills the setup dialog, which the user still confirms (#3700 review).
+    if let Some(folder) = folders
+        .layout()
+        .and_then(|layout| existing_layout_daily_folder(root, layout))
+    {
+        return folder;
+    }
+    if let Some(layout) = folders.layout() {
+        let candidate = if layout.domains.iter().any(|d| d.id == "life") {
+            [layout.roots.log.as_str(), "life", "journal", DAILY_KIND].join("/")
+        } else if let Some(domain) = layout.domains.first() {
+            [
+                layout.roots.log.as_str(),
+                domain.id.as_str(),
+                "common",
+                DAILY_KIND,
+            ]
+            .join("/")
+        } else {
+            [layout.roots.log.as_str(), DAILY_KIND].join("/")
+        };
+        if let Some(valid) = valid_folder(&candidate) {
+            return valid;
+        }
+    }
+    DEFAULT_FOLDER.to_owned()
 }
 
 impl Settings {
@@ -962,5 +1302,111 @@ mod tests {
             Some("_meta/tpl/My daily plan.md")
         );
         assert_eq!(suggested_template(&["Templates/Meeting.md".into()]), None);
+    }
+
+    #[test]
+    fn layout_folder_and_default_folder_resolve_grove_and_plain_vaults() {
+        let grove_yaml = r#"
+version: 1
+layers:
+  state: "state/{domain}/{context}/{rest}"
+  log: "log/{domain}/{context}/{kind}/{date}-{slug}.md"
+domains:
+  - { area: Dev, dir: dev }
+  - { area: Life, dir: life }
+default_context: common
+types:
+  daily: { layer: log, kind: daily }
+legacy:
+  - { match: "Daily/2026/sync.md", layer: state, target: "state/life/journal/sync.md", reason: "scratch" }
+  - { match: "Daily/**", layer: log, domain: Life, context: journal, kind: daily }
+"#;
+        assert_eq!(
+            parse_layout_yaml_daily_folder(grove_yaml, None).as_deref(),
+            Some("log/life/journal/daily")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        // Plain vault: no layout folder configured; default is Daily.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_folders = crate::vault_conventions::Folders::load(&plain);
+        assert_eq!(layout_folder(&plain, &plain_folders), None);
+        assert_eq!(default_folder(&plain, &plain_folders), "Daily");
+
+        // Layout vault with @Schema/layout.yaml: configured to log/life/journal/daily.
+        let grove = dir.path().join("grove");
+        std::fs::create_dir_all(grove.join(".okilum")).unwrap();
+        std::fs::create_dir_all(grove.join("@Schema")).unwrap();
+        std::fs::write(grove.join("@Schema/layout.yaml"), grove_yaml).unwrap();
+        std::fs::write(
+            grove.join(".okilum/vault.json"),
+            r#"{
+              "name": "Grove",
+              "layout": {
+                "schema_version": 1,
+                "managed_by": "gardener",
+                "contract": "@Schema/layout.yaml",
+                "roots": {"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},
+                "domains": [{"id":"dev","name":"Dev","path":"state/dev"},{"id":"life","name":"Life","path":"state/life"}],
+                "generated_at": "2026-12-06T00:00:00Z"
+              }
+            }"#,
+        )
+        .unwrap();
+        let grove_folders = crate::vault_conventions::Folders::load(&grove);
+        assert_eq!(
+            layout_folder(&grove, &grove_folders).as_deref(),
+            Some("log/life/journal/daily")
+        );
+        assert_eq!(
+            default_folder(&grove, &grove_folders),
+            "log/life/journal/daily"
+        );
+
+        // Layout vault without layout.yaml: an existing log/<domain>/<context>/daily folder is never
+        // configuration (the dialog still shows); a unique one only prefills default_folder, and
+        // multiple ones stay ambiguous while default_folder is still non-empty.
+        let managed = dir.path().join("managed");
+        std::fs::create_dir_all(managed.join(".okilum")).unwrap();
+        std::fs::write(
+            managed.join(".okilum/vault.json"),
+            r#"{
+              "layout": {
+                "schema_version": 1,
+                "managed_by": "gardener",
+                "contract": "@Schema/layout.yaml",
+                "roots": {"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},
+                "domains": [{"id":"dev","name":"Dev","path":"state/dev"},{"id":"health","name":"Health","path":"state/health"}],
+                "generated_at": "2026-12-06T00:00:00Z"
+              }
+            }"#,
+        )
+        .unwrap();
+        let managed_folders = crate::vault_conventions::Folders::load(&managed);
+        assert_eq!(layout_folder(&managed, &managed_folders), None);
+        assert_eq!(
+            default_folder(&managed, &managed_folders),
+            "log/dev/common/daily"
+        );
+
+        std::fs::create_dir_all(managed.join("log/health/sleep/daily")).unwrap();
+        assert_eq!(
+            layout_folder(&managed, &managed_folders),
+            None,
+            "an existing folder alone never skips the setup dialog"
+        );
+        assert_eq!(
+            default_folder(&managed, &managed_folders),
+            "log/health/sleep/daily"
+        );
+
+        std::fs::create_dir_all(managed.join("log/dev/okilum/daily")).unwrap();
+        assert_eq!(layout_folder(&managed, &managed_folders), None);
+        assert_eq!(
+            default_folder(&managed, &managed_folders),
+            "log/dev/common/daily",
+            "multiple daily folders without a layout rule do not guess"
+        );
     }
 }
