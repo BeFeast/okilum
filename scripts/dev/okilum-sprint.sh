@@ -18,7 +18,6 @@ reporter="$bootstrap/sprint-report.py"
 context="$bootstrap/sprint-context.json"
 branch=$1
 sha=unknown
-short_sha=unknown
 root="$bootstrap"
 # One app (Oleg, 2026-11-04 #2589): the fast local build replaces the working Okilum.
 # It lives in ~/Applications (28.11): an account without admin rights can
@@ -66,9 +65,8 @@ SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 STAGE_DIR = 'staging.noindex'
 
 
-def next_build(appcast):
-    """One above every build in the appcast: Sparkle offers no older beta over
-    this build and offers the next newer one. Returns (build, newest, newest beta)."""
+def next_build(appcast, minimum=1):
+    """Pick a build above the appcast and respect the local reservation floor."""
     builds, betas = [], []
     for item in ElementTree.fromstring(appcast).iter('item'):
         version = item.findtext(SPARKLE + 'version')
@@ -81,7 +79,7 @@ def next_build(appcast):
                 betas.append(int(version.strip()))
     if not builds:
         raise ValueError('no published Mac build in the update feed')
-    return max(builds) + 1, max(builds), max(betas) if betas else 0
+    return max(max(builds) + 1, minimum), max(builds), max(betas) if betas else 0
 
 
 def registered_copies(dump, bundle_id, keep):
@@ -344,6 +342,7 @@ def main():
     parser.add_argument('--repair-cache')
     parser.add_argument('--trim-target')
     parser.add_argument('--next-build', action='store_true', help='appcast on stdin')
+    parser.add_argument('--minimum-build', type=int, default=1)
     parser.add_argument('--registered-copies', nargs=2, metavar=('BUNDLE_ID', 'KEEP'), help='dump on stdin')
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     args = parser.parse_args()
@@ -357,7 +356,7 @@ def main():
         repair_cache(args.repair_cache)
         return
     if args.next_build:
-        print(*next_build(sys.stdin.buffer.read()))
+        print(*next_build(sys.stdin.buffer.read(), args.minimum_build))
         return
     if args.registered_copies:
         for copy in registered_copies(sys.stdin.read(), *args.registered_copies):
@@ -779,26 +778,47 @@ if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
 fi
 git checkout --detach "refs/remotes/origin/$branch"
 sha=$(git rev-parse HEAD)
-short_sha=$(git rev-parse --short HEAD)
 export CC=/usr/bin/clang CXX=/usr/bin/clang++
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
 export CARGO_TARGET_DIR="$root/target" CARGO_INCREMENTAL="${CARGO_INCREMENTAL-1}"
-# One above every published Mac build: Sparkle neither puts an older beta over
-# this build nor holds back the next newer beta (a fixed number did both, 04.11).
+previous_plist="$app/Contents/Info.plist"
+if [[ ! -f $previous_plist ]]; then previous_plist="$legacy_app/Contents/Info.plist"; fi
+installed_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$previous_plist" 2>/dev/null) || installed_build=0
+[[ $installed_build =~ ^[1-9][0-9]*$ ]] || installed_build=0
+last_file="$root/last-sprint-build"
+last_build=0
+if [[ -f $last_file ]]; then
+    read -r last_build < "$last_file"
+    [[ $last_build =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid Sprint build counter.' >&2; exit 1; }
+fi
+minimum=$((1 + (installed_build > last_build ? installed_build : last_build)))
+# A stale appcast can assign the same number to consecutive local builds.
+# Reserve under the build lock so retries and consecutive branches increase.
 if [[ -n ${OKILUM_SPRINT_BUILD:-} ]]; then
     [[ $OKILUM_SPRINT_BUILD =~ ^[1-9][0-9]*$ ]] || { echo 'OKILUM_SPRINT_BUILD must be a number.' >&2; exit 1; }
     build=$OKILUM_SPRINT_BUILD
+    if ((build < minimum)); then
+        printf 'OKILUM_SPRINT_BUILD must be at least %s (installed %s, last reserved %s).\n' "$minimum" "$installed_build" "$last_build" >&2
+        exit 1
+    fi
     printf 'Build %s (OKILUM_SPRINT_BUILD)\n' "$build"
 else
     appcast=$(curl -fsSL -A curl --max-time 30 https://updates.befeast.com/okilum/appcast.xml) || {
         echo 'Cannot read the Mac update feed; set OKILUM_SPRINT_BUILD to a number above the newest beta and rerun.' >&2; exit 1; }
-    versions=$(printf '%s' "$appcast" | python3 "$reporter" --next-build)
+    versions=$(printf '%s' "$appcast" | python3 "$reporter" --next-build --minimum-build "$minimum")
     read -r build newest newest_beta <<< "$versions"
-    printf 'Build %s: one above the newest published Mac build %s (newest beta %s).\n' "$build" "$newest" "$newest_beta"
+    printf 'Build %s (newest published %s, newest beta %s, installed %s, last reserved %s).\n' "$build" "$newest" "$newest_beta" "$installed_build" "$last_build"
 fi
+printf '%s\n' "$build" > "$last_file.new"
+mv -f "$last_file.new" "$last_file"
 export OKILUM_SOURCE_COMMIT="$sha" OKILUM_BUILD_VERSION="$build"
 export OKILUM_RELEASE_VERSION="0.1.$build"
+export OKILUM_LOCAL_NOTES=1
+if previous_source=$(/usr/libexec/PlistBuddy -c 'Print :OkilumSourceCommit' "$previous_plist" 2>/dev/null) &&
+    [[ $previous_source =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$previous_source^{commit}" 2>/dev/null; then
+    export OKILUM_NOTES_PREVIOUS_SOURCE="$previous_source"
+fi
 # Sync needs the Developer ID-signed helper and the bundled Syncthing runtime;
 # the app compiles this team and bundle into its helper policy (#2589).
 SPRINT_BUNDLE_ID=com.befeast.okilum
@@ -960,4 +980,4 @@ if [[ $app != "$legacy_app" && -f "$HOME/Library/Application Support/Okilum/Sync
 fi
 write_context
 cp "$context" "$root/sprint-context.json"
-printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s\n' "$branch" "$short_sha" "$build" "$build" "$((SECONDS - started))" "$app"
+printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s\n' "$branch" "$sha" "$build" "$build" "$((SECONDS - started))" "$app"

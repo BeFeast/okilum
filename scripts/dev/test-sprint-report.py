@@ -47,6 +47,15 @@ def endpoint():
 
 
 class SprintTests(unittest.TestCase):
+    def test_unchanged_appcast_cannot_repeat_a_reserved_build(self):
+        appcast = b"""<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+            <channel><item><sparkle:version>43981</sparkle:version>
+            <sparkle:channel>beta</sparkle:channel></item></channel></rss>"""
+        next_build = MODULE['next_build']
+        self.assertEqual(next_build(appcast), (43982, 43981, 43981))
+        self.assertEqual(next_build(appcast, 43983), (43983, 43981, 43981))
+        self.assertEqual(next_build(appcast, 43984), (43984, 43981, 43981))
+
     def test_failure_upload_is_bounded_redacted_and_returns_issue(self):
         context = dict(branch='fix/example', sha='abcd123456', root='/tmp/sprint', durations={'fetch': 2})
         log = MODULE['redact']('Authorization: Bearer private-token\nclipboard=private clipboard\nsecret=not-for-server\n')

@@ -81,7 +81,7 @@ fn failed_or_busy_bookkeeping_never_announces_or_overwrites_the_state() {
 #[test]
 fn update_range_is_cumulative_newest_first_and_about_only_fetches_current() {
     let current = build(15053, 'a');
-    let range = collect(&current, Some(15001), TRACK, fixture);
+    let range = collect(&current, Some(15001), TRACK, |b| fixture(&b.source));
     assert!(range.unavailable.is_none());
     assert_eq!(
         range.builds.iter().map(|n| n.build).collect::<Vec<_>>(),
@@ -93,11 +93,18 @@ fn update_range_is_cumulative_newest_first_and_about_only_fetches_current() {
         "https://git.oklabs.uk/BeFeast/okilum/pulls/1482"
     );
     assert_eq!(
-        collect(&current, Some(15032), TRACK, fixture).builds.len(),
+        collect(&current, Some(15032), TRACK, |b| fixture(&b.source))
+            .builds
+            .len(),
         1
     );
-    assert_eq!(collect(&current, None, TRACK, fixture).builds.len(), 1);
-    let earliest = collect(&build(15001, 'c'), Some(1), TRACK, fixture);
+    assert_eq!(
+        collect(&current, None, TRACK, |b| fixture(&b.source))
+            .builds
+            .len(),
+        1
+    );
+    let earliest = collect(&build(15001, 'c'), Some(1), TRACK, |b| fixture(&b.source));
     assert!(earliest.unavailable.is_none());
     assert!(earliest.builds[0].items.is_empty());
 }
@@ -110,9 +117,9 @@ fn offline_and_partial_failure_keep_the_current_build_and_safe_links() {
     assert!(offline.builds.is_empty());
     assert!(current.link().ends_with(&"a".repeat(40)));
     // Positive control: the exact same first fixture succeeds before the gap.
-    let partial = collect(&current, Some(15001), TRACK, |sha| {
-        if sha == current.source {
-            fixture(sha)
+    let partial = collect(&current, Some(15001), TRACK, |b| {
+        if b.source == current.source {
+            fixture(&b.source)
         } else {
             anyhow::bail!("Offline")
         }
@@ -161,7 +168,7 @@ fn notes_from_another_platform_or_channel_are_not_presented() {
             channel: "stable",
         },
     ] {
-        let range = collect(&current, None, track, fixture);
+        let range = collect(&current, None, track, |b| fixture(&b.source));
         assert_eq!(range.unavailable, Some(Unavailable::FetchFailed));
         assert!(range.builds.is_empty());
     }
@@ -182,7 +189,7 @@ fn half_a_predecessor_pair_keeps_current_notes_but_marks_history_incomplete() {
         assert_eq!(range.builds[0].items[0].pr, 1482);
     }
     // Positive end-of-history control: both absent is a legitimate first release.
-    let earliest = collect(&build(15001, 'c'), Some(1), TRACK, fixture);
+    let earliest = collect(&build(15001, 'c'), Some(1), TRACK, |b| fixture(&b.source));
     assert!(earliest.unavailable.is_none());
     assert_eq!(earliest.builds.len(), 1);
 }
@@ -193,9 +200,9 @@ fn unpublished_current_or_predecessor_keeps_its_distinct_status_and_available_it
     let unpublished = collect(&current, None, TRACK, |_| Ok(None));
     assert_eq!(unpublished.unavailable, Some(Unavailable::NotPublished));
     assert!(unpublished.builds.is_empty());
-    let partial = collect(&current, Some(15001), TRACK, |sha| {
-        if sha == current.source {
-            fixture(sha)
+    let partial = collect(&current, Some(15001), TRACK, |b| {
+        if b.source == current.source {
+            fixture(&b.source)
         } else {
             Ok(None)
         }
@@ -204,9 +211,11 @@ fn unpublished_current_or_predecessor_keeps_its_distinct_status_and_available_it
     assert_eq!(partial.builds.len(), 1);
     assert_eq!(partial.builds[0].items[0].pr, 1482);
     // Same chain, fully published: the fallback disappears.
-    assert!(collect(&current, Some(15001), TRACK, fixture)
-        .unavailable
-        .is_none());
+    assert!(
+        collect(&current, Some(15001), TRACK, |b| fixture(&b.source))
+            .unavailable
+            .is_none()
+    );
 }
 
 #[test]
@@ -253,8 +262,9 @@ fn appimage_chain_uses_embedded_builds_and_rejects_publication_scale() {
         channel: "beta",
     };
     let current = build(6955, 'a');
-    let fetch = |source: &str| {
-        let (number, previous_build, previous_source) = if source == "a".repeat(40) {
+    let fetch = |build: &Build| {
+        let source = &build.source;
+        let (number, previous_build, previous_source) = if source == &"a".repeat(40) {
             (6955, Some(6950), Some("b".repeat(40)))
         } else {
             (6950, Some(6931), Some("c".repeat(40)))
@@ -445,6 +455,35 @@ fn current_fixture() -> Vec<u8> {
 }
 fn previous_fixture() -> Vec<u8> {
     fixture(&"b".repeat(40)).unwrap().unwrap()
+}
+
+#[test]
+fn a_local_build_can_load_its_own_notes_when_the_source_has_hosted_notes() {
+    let current = build(15053, 'a');
+    let mut hosted: serde_json::Value = serde_json::from_slice(&current_fixture()).unwrap();
+    hosted["build"] = 15054.into();
+    let server = FakeServer::start(vec![
+        Reply::notes(&serde_json::to_vec(&hosted).unwrap()),
+        Reply::notes(&current_fixture()),
+    ]);
+    let range = load_on_track(&current, None, Some(TRACK), &test_profile(&server.url, 1));
+    assert_eq!(range.unavailable, None);
+    assert_eq!(range.builds[0].build, 15053);
+    assert_eq!(server.served(), 2);
+}
+
+#[test]
+fn a_missing_current_build_stays_unpublished_when_both_sidecars_return_404() {
+    let current = build(15053, 'a');
+    let server = FakeServer::start(vec![Reply::error(404), Reply::error(404)]);
+    let range = load_on_track(&current, None, Some(TRACK), &test_profile(&server.url, 2));
+    assert_eq!(range.unavailable, Some(Unavailable::NotPublished));
+    assert!(range.builds.is_empty());
+    assert_eq!(
+        server.served(),
+        2,
+        "a missing sidecar does not trigger a retry"
+    );
 }
 
 #[test]

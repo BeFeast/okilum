@@ -1070,6 +1070,8 @@ def run_app(args, scenario, output, result):
             require(app == 'okilum' and type(version) is int and 0 < version < 2**64,
                     'build_version requires a positive Okilum build number')
             build_env['OKILUM_BUILD_VERSION'] = str(version)
+        if 'build_change_history' in scenario:
+            build_env['OKILUM_CHANGE_HISTORY'] = scenario['build_change_history']
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)
