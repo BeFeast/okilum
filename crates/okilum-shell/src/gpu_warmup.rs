@@ -88,6 +88,13 @@ pub(crate) fn child_entry() -> Option<i32> {
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
         return None;
     }
+    // No core dump: writing one for this binary keeps a crashed helper (and
+    // the waiting window) alive until the limit. `execve` resets this flag,
+    // so the helper sets it itself.
+    // SAFETY: plain `prctl` on the calling process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
     std::thread::spawn(|| {
         std::thread::sleep(CHILD_DEADLINE);
         // SAFETY: `_exit` ends the process without running any handlers.
