@@ -1,0 +1,1041 @@
+//! Linux cold start (#3563): build GPUI's render pipelines into Mesa's
+//! on-disk shader cache before the first window needs them.
+//!
+//! gpui-pre-wgpu creates its nine render pipelines one after another on the
+//! main thread, inside the first `open_window`. With an empty Mesa shader
+//! cache (the first launch, and the first after a Mesa or GPUI shader change)
+//! Intel's Vulkan driver compiles each one: ~115 ms headless on Iris Xe, and
+//! ~190 ms of the 256 ms `window_platform_create` on idunn. With the cache
+//! warm the same pipelines take ~11 ms.
+//!
+//! A short-lived helper process (this binary, [`CHILD_FLAG`]) compiles the
+//! same pipelines on its own Vulkan device, one thread each, while GPUI
+//! connects to the display. When it exits, the results are in Mesa's cache.
+//! The app never loads Vulkan for the warm-up, so a driver that stalls or
+//! crashes in the helper cannot hold the loader lock GPUI needs or take the
+//! app down. The first window of any kind waits for the helper at the start
+//! of the GPUI launch callback, at most [`WAIT_LIMIT`] after it started. On
+//! timeout the helper is killed and the window compiles what is still
+//! missing, as before; it never compiles alongside a running helper.
+//!
+//! The helper writes a marker into the app's cache directory only after
+//! every pipeline compiled without a device error. The marker is keyed by
+//! the shaders, the installed Vulkan drivers (ICD manifests and the size and
+//! mtime of their libraries) and `MESA_SHADER_CACHE_DIR`, all read without
+//! loading Vulkan. With it, later launches start no helper and do not wait.
+//!
+//! Scope: on by default only where the cache reuse was measured, a single
+//! Intel GPU on Mesa's ANV driver (idunn, Iris Xe, Wayland): GPUI picks that
+//! Vulkan adapter and a BGRA surface there, and `window_platform_create`
+//! drops to the warm time, which shows that its pipelines hit. ANV's key
+//! does not include the blend state (measured), so the Wayland renderer's
+//! premultiplied pipelines and its later straight-alpha rebuild both hit.
+//! `OKILUM_GPU_WARMUP=1` enables any single hardware Vulkan adapter,
+//! `OKILUM_GPU_WARMUP=0` disables it.
+//!
+//! `gpu_warmup/*.wgsl` are byte-identical copies of gpui-pre-wgpu 0.3.3's
+//! shaders (Apache-2.0, Zed Industries). The cache key covers the compiled
+//! SPIR-V, so a copy that drifts on a GPUI upgrade only loses the gain;
+//! `shaders_match_gpui` fails when it does.
+
+use std::io::BufRead;
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_wgpu::wgpu;
+use sha2::{Digest, Sha256};
+
+use crate::reader_diagnostics::Trace;
+
+const SHADERS: &str = concat!(
+    include_str!("gpu_warmup/shaders.wgsl"),
+    include_str!("gpu_warmup/shaders_storage.wgsl"),
+);
+const SUBPIXEL_SHADERS: &str = concat!(
+    "enable dual_source_blending;\n",
+    include_str!("gpu_warmup/shaders.wgsl"),
+    include_str!("gpu_warmup/shaders_storage.wgsl"),
+    include_str!("gpu_warmup/shaders_subpixel.wgsl"),
+);
+
+/// The hidden first argument that makes this binary the warm-up helper.
+pub(crate) const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
+/// Set by the parent to its pid; the helper refuses to run without a match.
+const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
+
+/// Longest the first window waits, counted from the helper's start. A cold
+/// warm-up measured 67–127 ms on Iris Xe (helper start included).
+const WAIT_LIMIT: Duration = Duration::from_millis(150);
+
+/// The helper gives up on its own after this, should the app not reap it.
+const CHILD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The surface format GPUI prefers and Mesa's Vulkan drivers offer.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+const INTEL: u32 = 0x8086;
+const ANV: &str = "Intel open-source Mesa driver";
+
+struct Pending {
+    done: mpsc::Receiver<()>,
+    child: Arc<Mutex<Child>>,
+    started: Instant,
+}
+
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+/// In the helper process: compile, report one JSON line on stdout, exit.
+pub(crate) fn child_entry() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
+        return None;
+    }
+    // Internal only: exactly one argument, started by a still-living Okilum
+    // that announced its pid (also closes the fork→prctl parent-death race).
+    // SAFETY: `getppid` has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    let announced = std::env::var(PARENT_ENV)
+        .ok()
+        .and_then(|pid| pid.parse::<i32>().ok());
+    if args.next().is_some() || announced != Some(parent) {
+        return Some(2);
+    }
+    // No core dump: writing one for this binary keeps a crashed helper (and
+    // the waiting window) alive until the limit. `execve` resets this flag,
+    // so the helper sets it itself.
+    // SAFETY: plain `prctl` on the calling process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(CHILD_DEADLINE);
+        // SAFETY: `_exit` ends the process without running any handlers.
+        unsafe { libc::_exit(3) }
+    });
+    match std::env::var("OKILUM_GPU_WARMUP_FAULT").as_deref() {
+        // Validation hooks: a helper that hangs or dies natively.
+        Ok("stall") => std::thread::sleep(CHILD_DEADLINE * 2),
+        Ok("crash") => std::process::abort(),
+        _ => {}
+    }
+    let forced = std::env::var_os("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
+    diagnostic_println!("{}", warm(forced));
+    Some(0)
+}
+
+/// Start the helper. Call once, before GPUI initializes.
+pub(crate) fn start(trace: &Trace) {
+    let env = |name: &str| std::env::var_os(name);
+    let reason = disabled_reason(env).or_else(|| {
+        let forced = env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
+        (!forced && !only_intel_gpus(drm_vendors())).then_some("not a single Intel GPU")
+    });
+    if let Some(reason) = reason {
+        trace.event(
+            "gpu_pipeline_warmup",
+            serde_json::json!({ "outcome": "off", "reason": reason }),
+        );
+        return;
+    }
+    // Warm already: no helper, no Vulkan, no wait.
+    if marker_path().is_some_and(|marker| marker.exists()) {
+        trace.event("gpu_pipeline_warmup", skipped("already warm"));
+        return;
+    }
+    // `/proc/self/exe` pins this process's own image: a package update that
+    // replaces the installed file cannot make the helper a different build.
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(CHILD_FLAG)
+        .env(PARENT_ENV, std::process::id().to_string());
+    match supervise(command, trace.clone()) {
+        Ok(pending) => {
+            *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
+        }
+        Err(error) => trace.event(
+            "gpu_pipeline_warmup",
+            serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
+        ),
+    }
+}
+
+/// Run `command` as the helper: its one stdout line (or its end) releases
+/// the waiter; a supervisor thread reaps it and logs the result.
+fn supervise(mut command: Command, trace: Trace) -> std::io::Result<Pending> {
+    use std::os::unix::process::CommandExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `prctl` is async-signal-safe; the helper dies with the app.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let child = Arc::new(Mutex::new(child));
+    let (send, done) = mpsc::channel();
+    let reaped = Arc::clone(&child);
+    let killer = Arc::clone(&child);
+    let spawned = std::thread::Builder::new()
+        .name("gpu-warmup".into())
+        .spawn(move || {
+            let mut line = String::new();
+            if let Some(stdout) = stdout {
+                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+            }
+            let _ = send.send(());
+            // Poll, so a kill from `finish` never waits on this lock.
+            let status = loop {
+                let polled = reaped
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .try_wait();
+                match polled {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => break Err(error),
+                }
+            };
+            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
+                |_| serde_json::json!({ "outcome": "failed", "error": "no helper report" }),
+            );
+            details["duration_ms"] = (started.elapsed().as_secs_f64() * 1000.).into();
+            details["exit"] = status
+                .map(|status| format!("{status}"))
+                .unwrap_or_else(|error| error.to_string())
+                .into();
+            trace.event("gpu_pipeline_warmup", details);
+        });
+    if let Err(error) = spawned {
+        // No supervisor: kill and reap here so no helper or zombie outlives this.
+        let mut child = killer.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(Pending {
+        done,
+        child,
+        started,
+    })
+}
+
+/// Before the first window's renderer exists: let a running helper finish,
+/// or kill it at the limit.
+pub(crate) fn wait(trace: Option<&Trace>) {
+    let Some(pending) = PENDING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let waiting = Instant::now();
+    let outcome = finish(pending, WAIT_LIMIT);
+    if let Some(trace) = trace {
+        trace.event(
+            "gpu_pipeline_warmup_wait",
+            serde_json::json!({
+                "outcome": outcome,
+                "waited_ms": waiting.elapsed().as_secs_f64() * 1000.,
+            }),
+        );
+    }
+}
+
+fn finish(pending: Pending, limit: Duration) -> &'static str {
+    let limit = limit.saturating_sub(pending.started.elapsed());
+    match pending.done.recv_timeout(limit) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => "ready",
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Reaped only under this lock, so the pid is still ours.
+            let _ = pending
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .kill();
+            "timeout"
+        }
+    }
+}
+
+fn disabled_reason(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&'static str> {
+    let set = |name: &str| {
+        env(name).is_some_and(|value| {
+            matches!(
+                value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "y"
+            )
+        })
+    };
+    if env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "0") {
+        Some("OKILUM_GPU_WARMUP=0")
+    } else if set("MESA_SHADER_CACHE_DISABLE") {
+        // Nothing would survive the helper.
+        Some("MESA_SHADER_CACHE_DISABLE")
+    } else if ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES"]
+        .iter()
+        .any(|name| env(name).is_some())
+    {
+        // A user-selected driver cannot be fingerprinted reliably (#3726 review).
+        Some("explicit Vulkan driver files")
+    } else if env("ZED_DEVICE_ID").is_some() {
+        // GPUI picks a user-chosen adapter; leave that path untouched.
+        Some("ZED_DEVICE_ID")
+    } else {
+        None
+    }
+}
+
+/// PCI vendor ids of the DRM cards (`/sys/class/drm/cardN/device/vendor`).
+fn drm_vendors() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("card")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("device/vendor")).ok())
+        .collect()
+}
+
+/// The default scope, checked without loading Vulkan: Intel GPUs only.
+fn only_intel_gpus(vendors: Vec<String>) -> bool {
+    !vendors.is_empty()
+        && vendors.iter().all(|vendor| {
+            u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16) == Ok(INTEL)
+        })
+}
+
+fn skipped(reason: &str) -> serde_json::Value {
+    serde_json::json!({ "outcome": "skipped", "reason": reason })
+}
+
+/// Everything that decides whether Mesa's cache already holds the result.
+fn marker_name(drivers: &str, mesa_cache: Option<&std::ffi::OsStr>) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        SHADERS.as_bytes(),
+        SUBPIXEL_SHADERS.as_bytes(),
+        drivers.as_bytes(),
+        mesa_cache.map_or(&[][..], |dir| dir.as_encoded_bytes()),
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    format!("{:x}", hash.finalize())[..32].to_owned()
+}
+
+/// The installed Vulkan drivers, read without loading them: each ICD
+/// manifest and the size and mtime of its library. A Mesa upgrade replaces
+/// `libvulkan_intel.so`, so its marker no longer matches.
+fn vulkan_drivers() -> String {
+    let mut parts: Vec<String> = ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES"]
+        .iter()
+        .map(|name| format!("{name}={:?}", std::env::var_os(name)))
+        .collect();
+    for dir in [
+        "/usr/share/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut manifests: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        manifests.sort();
+        for manifest in manifests {
+            let Ok(text) = std::fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let library = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| json["ICD"]["library_path"].as_str().map(str::to_owned))
+                .and_then(|library| locate_library(&manifest, &library));
+            let library = library
+                .and_then(|path| Some((std::fs::metadata(&path).ok()?, path)))
+                .map(|(meta, path)| {
+                    format!(
+                        "{} {} {:?}",
+                        path.display(),
+                        meta.len(),
+                        meta.modified().ok()
+                    )
+                });
+            parts.push(format!("{}\n{text}\n{library:?}", manifest.display()));
+        }
+    }
+    parts.join("\n")
+}
+
+fn locate_library(manifest: &std::path::Path, library: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(library);
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    if library.contains('/') {
+        return manifest.parent().map(|dir| dir.join(path));
+    }
+    [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib64",
+        "/usr/local/lib",
+    ]
+    .iter()
+    .map(|dir| std::path::Path::new(dir).join(path))
+    .find(|path| path.exists())
+}
+
+/// Where this driver set's marker lives, or would.
+fn marker_path() -> Option<std::path::PathBuf> {
+    marker_dir().map(|dir| {
+        dir.join(marker_name(
+            &vulkan_drivers(),
+            std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
+        ))
+    })
+}
+
+fn marker_dir() -> Option<std::path::PathBuf> {
+    crate::reader_open::cache_base()
+        .ok()
+        .map(|base| base.join("okilum").join("gpu-pipelines"))
+}
+
+/// In the helper.
+fn warm(forced: bool) -> serde_json::Value {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
+    let adapters: Vec<_> =
+        futures::executor::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            .into_iter()
+            .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+            .collect();
+    let [adapter] = adapters.as_slice() else {
+        return skipped(if adapters.is_empty() {
+            "no hardware Vulkan adapter"
+        } else {
+            "several hardware adapters"
+        });
+    };
+    let info = adapter.get_info();
+    if !forced && (info.vendor != INTEL || info.driver != ANV) {
+        return skipped("not Intel ANV");
+    }
+    let marker = marker_path();
+    if marker.as_ref().is_some_and(|marker| marker.exists()) {
+        return skipped("already warm");
+    }
+    let built = match build(adapter) {
+        Ok(built) => built,
+        Err(error) => return serde_json::json!({ "outcome": "failed", "error": error }),
+    };
+    // Every pipeline compiled and the device is gone. Markers of other
+    // drivers or cache directories stay: another instance may use them.
+    if let Some(marker) = marker {
+        if marker
+            .parent()
+            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        {
+            let _ = std::fs::write(&marker, b"");
+        }
+    }
+    serde_json::json!({
+        "outcome": "built",
+        "pipelines": built.pipelines,
+        "device_ms": built.device_ms,
+        "pipelines_ms": built.pipelines_ms,
+        "adapter": info.name,
+        "driver": info.driver_info,
+    })
+}
+
+struct Built {
+    pipelines: usize,
+    device_ms: f64,
+    pipelines_ms: f64,
+}
+
+/// The device, bind group layouts and pipelines of gpui-pre-wgpu 0.3.3
+/// (`WgpuContext::create_device`, `WgpuRenderer::create_bind_group_layouts`,
+/// `WgpuRenderer::create_pipelines`) for the storage-buffer path. `Ok` only
+/// when every pipeline was created without a device error.
+fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
+    let started = Instant::now();
+    let dual_source_blending = adapter
+        .features()
+        .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+    let (device, _queue) = futures::executor::block_on(
+        adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gpui_device"),
+            required_features: if dual_source_blending {
+                wgpu::Features::DUAL_SOURCE_BLENDING
+            } else {
+                wgpu::Features::empty()
+            },
+            required_limits: wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits())
+                .using_alignment(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    let device_error: Arc<Mutex<Option<String>>> = Arc::default();
+    let recorded = Arc::clone(&device_error);
+    device.on_uncaptured_error(Arc::new(move |error| {
+        recorded
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(|| error.to_string());
+    }));
+    let device_ms = started.elapsed().as_secs_f64() * 1000.;
+    let path_sample_count = [4, 2, 1]
+        .into_iter()
+        .find(|&count| {
+            adapter
+                .get_texture_format_features(FORMAT)
+                .flags
+                .sample_count_supported(count)
+        })
+        .unwrap_or(1);
+    let layouts = Layouts::new(&device);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gpui_shaders"),
+        source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
+    });
+    let subpixel_module = dual_source_blending.then(|| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_subpixel_shaders"),
+            source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
+        })
+    });
+    let specs = pipeline_specs(path_sample_count, dual_source_blending);
+    let created = std::thread::scope(|scope| {
+        let threads: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                let (device, layouts) = (&device, &layouts);
+                let module = match (spec.subpixel, &subpixel_module) {
+                    (true, Some(subpixel)) => subpixel,
+                    _ => &module,
+                };
+                std::thread::Builder::new()
+                    .name("gpu-warmup-pipeline".into())
+                    .spawn_scoped(scope, move || {
+                        drop(create_pipeline(device, layouts, module, spec));
+                    })
+            })
+            .collect();
+        // A thread that could not start or panicked counts as not compiled.
+        threads
+            .into_iter()
+            .map(|thread| thread.is_ok_and(|thread| thread.join().is_ok()))
+            .filter(|compiled| *compiled)
+            .count()
+    });
+    if created != specs.len() {
+        return Err(format!("{created} of {} pipelines compiled", specs.len()));
+    }
+    if let Some(error) = device_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        return Err(error);
+    }
+    Ok(Built {
+        pipelines: specs.len(),
+        device_ms,
+        pipelines_ms: started.elapsed().as_secs_f64() * 1000. - device_ms,
+    })
+}
+
+struct Layouts {
+    globals: wgpu::BindGroupLayout,
+    instances: wgpu::BindGroupLayout,
+    texture: wgpu::BindGroupLayout,
+    surfaces: wgpu::BindGroupLayout,
+}
+
+/// Sizes of gpui-pre-wgpu's `GlobalParams`, `GammaParams` and `SurfaceParams`.
+const GLOBAL_PARAMS_SIZE: u64 = 16;
+const GAMMA_PARAMS_SIZE: u64 = 32;
+const SURFACE_PARAMS_SIZE: u64 = 32;
+
+impl Layouts {
+    fn new(device: &wgpu::Device) -> Self {
+        use wgpu::ShaderStages as Stages;
+        let uniform = |binding, visibility, size| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(size),
+            },
+            count: None,
+        };
+        let texture = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries,
+            })
+        };
+        Self {
+            globals: layout(
+                "globals_layout",
+                &[
+                    uniform(0, Stages::VERTEX_FRAGMENT, GLOBAL_PARAMS_SIZE),
+                    uniform(1, Stages::FRAGMENT, GAMMA_PARAMS_SIZE),
+                ],
+            ),
+            instances: layout(
+                "instances_layout",
+                &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: Stages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            ),
+            texture: layout(
+                "texture_layout",
+                &[
+                    texture(0, Stages::VERTEX_FRAGMENT),
+                    sampler(1, Stages::VERTEX_FRAGMENT),
+                ],
+            ),
+            surfaces: layout(
+                "surfaces_layout",
+                &[
+                    uniform(0, Stages::VERTEX_FRAGMENT, SURFACE_PARAMS_SIZE),
+                    texture(1, Stages::FRAGMENT),
+                    texture(2, Stages::FRAGMENT),
+                    sampler(3, Stages::FRAGMENT),
+                ],
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Spec {
+    name: &'static str,
+    vertex: &'static str,
+    fragment: &'static str,
+    surfaces: bool,
+    texture: bool,
+    triangle_list: bool,
+    blend: wgpu::BlendState,
+    write_mask: wgpu::ColorWrites,
+    sample_count: u32,
+    subpixel: bool,
+}
+
+fn pipeline_specs(path_sample_count: u32, dual_source_blending: bool) -> Vec<Spec> {
+    let add = wgpu::BlendOperation::Add;
+    let paths_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: add,
+        },
+    };
+    let subpixel_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Src1,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+            operation: add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: add,
+        },
+    };
+    let spec = |name, vertex, fragment, texture| Spec {
+        name,
+        vertex,
+        fragment,
+        surfaces: false,
+        texture,
+        triangle_list: false,
+        // An opaque window's blend; the key does not depend on it.
+        blend: wgpu::BlendState::ALPHA_BLENDING,
+        write_mask: wgpu::ColorWrites::ALL,
+        sample_count: 1,
+        subpixel: false,
+    };
+    let mut specs = vec![
+        spec("quads", "vs_quad", "fs_quad", false),
+        spec("shadows", "vs_shadow", "fs_shadow", false),
+        Spec {
+            triangle_list: true,
+            blend: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            sample_count: path_sample_count,
+            ..spec(
+                "path_rasterization",
+                "vs_path_rasterization",
+                "fs_path_rasterization",
+                false,
+            )
+        },
+        Spec {
+            blend: paths_blend,
+            ..spec("paths", "vs_path", "fs_path", true)
+        },
+        spec("underlines", "vs_underline", "fs_underline", false),
+        spec("mono_sprites", "vs_mono_sprite", "fs_mono_sprite", true),
+        spec("poly_sprites", "vs_poly_sprite", "fs_poly_sprite", true),
+        Spec {
+            surfaces: true,
+            ..spec("surfaces", "vs_surface", "fs_surface", false)
+        },
+    ];
+    if dual_source_blending {
+        specs.push(Spec {
+            blend: subpixel_blend,
+            write_mask: wgpu::ColorWrites::COLOR,
+            subpixel: true,
+            ..spec(
+                "subpixel_sprites",
+                "vs_subpixel_sprite",
+                "fs_subpixel_sprite",
+                true,
+            )
+        });
+    }
+    specs
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    layouts: &Layouts,
+    module: &wgpu::ShaderModule,
+    spec: &Spec,
+) -> wgpu::RenderPipeline {
+    let data = if spec.surfaces {
+        &layouts.surfaces
+    } else {
+        &layouts.instances
+    };
+    let mut bind_group_layouts = vec![Some(&layouts.globals), Some(data)];
+    if spec.texture {
+        bind_group_layouts.push(Some(&layouts.texture));
+    }
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{}_layout", spec.name)),
+        bind_group_layouts: &bind_group_layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(spec.name),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(spec.vertex),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(spec.fragment),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: FORMAT,
+                blend: Some(spec.blend),
+                write_mask: spec.write_mask,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: if spec.triangle_list {
+                wgpu::PrimitiveTopology::TriangleList
+            } else {
+                wgpu::PrimitiveTopology::TriangleStrip
+            },
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: spec.sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The copies must equal the shaders of the gpui-pre-wgpu in the build
+    /// graph, or the warm-up compiles pipelines no window will ask for.
+    #[test]
+    fn shaders_match_gpui() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let output = std::process::Command::new(cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .output()
+            .expect("run cargo metadata");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let manifests: Vec<_> = metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|package| package["name"] == "gpui-pre-wgpu")
+            .map(|package| package["manifest_path"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(manifests.len(), 1, "one gpui-pre-wgpu: {manifests:?}");
+        let source = std::path::Path::new(&manifests[0])
+            .parent()
+            .unwrap()
+            .join("src");
+        for (name, copy) in [
+            ("shaders.wgsl", include_str!("gpu_warmup/shaders.wgsl")),
+            (
+                "shaders_storage.wgsl",
+                include_str!("gpu_warmup/shaders_storage.wgsl"),
+            ),
+            (
+                "shaders_subpixel.wgsl",
+                include_str!("gpu_warmup/shaders_subpixel.wgsl"),
+            ),
+        ] {
+            let upstream = std::fs::read_to_string(source.join(name)).unwrap();
+            assert!(
+                upstream == copy,
+                "{name} differs from {}; copy it from there",
+                source.display()
+            );
+        }
+        let renderer = std::fs::read_to_string(source.join("wgpu_renderer.rs")).unwrap();
+        for spec in pipeline_specs(4, true) {
+            for needle in [spec.name, spec.vertex, spec.fragment] {
+                assert!(
+                    renderer.contains(&format!("\"{needle}\"")),
+                    "gpui-pre-wgpu no longer builds {needle}"
+                );
+            }
+        }
+        assert_eq!(
+            renderer.matches("create_pipeline(\n").count(),
+            pipeline_specs(4, true).len(),
+            "gpui-pre-wgpu builds a different set of pipelines"
+        );
+    }
+
+    #[test]
+    fn specs_follow_dual_source_blending() {
+        let names = |dual| -> Vec<_> {
+            pipeline_specs(4, dual)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        assert_eq!(names(false).len(), 8);
+        assert_eq!(names(true).len(), 9);
+        assert!(names(true).contains(&"subpixel_sprites"));
+        let specs = pipeline_specs(2, false);
+        let path = specs
+            .iter()
+            .find(|spec| spec.name == "path_rasterization")
+            .unwrap();
+        assert_eq!((path.sample_count, path.triangle_list), (2, true));
+    }
+
+    #[test]
+    fn opt_outs() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert_eq!(disabled_reason(env(&[])), None);
+        assert_eq!(
+            disabled_reason(env(&[("OKILUM_GPU_WARMUP", "0")])),
+            Some("OKILUM_GPU_WARMUP=0")
+        );
+        assert_eq!(disabled_reason(env(&[("OKILUM_GPU_WARMUP", "1")])), None);
+        assert_eq!(
+            disabled_reason(env(&[("MESA_SHADER_CACHE_DISABLE", "true")])),
+            Some("MESA_SHADER_CACHE_DISABLE")
+        );
+        assert_eq!(
+            disabled_reason(env(&[("MESA_SHADER_CACHE_DISABLE", "false")])),
+            None
+        );
+        assert_eq!(
+            disabled_reason(env(&[("VK_DRIVER_FILES", "/opt/intel_icd.json")])),
+            Some("explicit Vulkan driver files")
+        );
+        assert_eq!(
+            disabled_reason(env(&[("ZED_DEVICE_ID", "0x9a49")])),
+            Some("ZED_DEVICE_ID")
+        );
+    }
+
+    #[test]
+    fn default_scope_is_intel_only() {
+        let v = |ids: &[&str]| ids.iter().map(|id| format!("{id}\n")).collect::<Vec<_>>();
+        assert!(only_intel_gpus(v(&["0x8086"])));
+        assert!(only_intel_gpus(v(&["0x8086", "0x8086"])));
+        assert!(!only_intel_gpus(v(&["0x8086", "0x10de"])));
+        assert!(!only_intel_gpus(v(&["0x1002"])));
+        assert!(!only_intel_gpus(v(&[])));
+    }
+
+    /// The helper plus the directory its diagnostics go to.
+    fn pending(script: &str) -> (Pending, tempfile::TempDir) {
+        let state = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let trace = Trace::new(Some(state.path().to_owned()), None);
+        (supervise(command, trace).expect("spawn helper"), state)
+    }
+
+    /// A helper that hangs is killed at the limit; the window goes on.
+    #[test]
+    fn stalled_helper_is_killed_at_the_limit() {
+        let started = Instant::now();
+        let (pending, _state) = pending("sleep 30");
+        let child = Arc::clone(&pending.child);
+        assert_eq!(finish(pending, Duration::from_millis(150)), "timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reaped = child.lock().unwrap().try_wait().ok().flatten().is_some();
+            if reaped || Instant::now() > deadline {
+                // Killed: either reaped here or by the supervisor thread.
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "helper still running after kill"
+        );
+    }
+
+    /// A helper that dies natively releases the window at once.
+    #[test]
+    fn crashed_helper_releases_the_window() {
+        let started = Instant::now();
+        assert_eq!(
+            finish(pending("kill -SEGV $$").0, Duration::from_secs(5)),
+            "ready"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn finished_helper_releases_the_window() {
+        let (pending, _state) = pending("echo '{\"outcome\":\"built\"}'; sleep 30");
+        assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
+    }
+
+    #[test]
+    fn marker_follows_drivers_and_cache_dir() {
+        let base = marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None);
+        assert_eq!(
+            base,
+            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None)
+        );
+        assert_ne!(
+            base,
+            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 2", None)
+        );
+        assert_ne!(
+            base,
+            marker_name(
+                "intel_icd.json 1.4.354 libvulkan_intel.so 1",
+                Some(std::ffi::OsStr::new("/x"))
+            )
+        );
+    }
+
+    #[test]
+    fn libraries_resolve_like_the_loader() {
+        let manifest = std::path::Path::new("/usr/share/vulkan/icd.d/x.json");
+        assert_eq!(
+            locate_library(manifest, "/opt/lib/x.so"),
+            Some("/opt/lib/x.so".into())
+        );
+        assert_eq!(
+            locate_library(manifest, "../../lib/x.so"),
+            Some("/usr/share/vulkan/icd.d/../../lib/x.so".into())
+        );
+        assert_eq!(locate_library(manifest, "no-such-driver-3563.so"), None);
+    }
+}

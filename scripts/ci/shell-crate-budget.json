@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 240700,
+      "max_lines": 241200,
       "measured": {
         "lines": 239695,
         "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
@@ -73,6 +73,13 @@
           "pr": "#3476",
           "date": "2026-12-04",
           "reason": "data-write draft retype (#3474) tied to reader_untitled internals; draft storage core split tracked by epic #3241. The type table, recent types and type picker moved to okilum-shell-kit (-433 lines); the PR adds +1,587 lines to okilum-shell (retype, storage.rs, reader_untitled.rs and their tests need Reader), unchanged across the merge of main 542cdda2d (238,945 lines): the merge measures 240,532, with 48 lines headroom."
+        },
+        {
+          "to": 241200,
+          "from": 240700,
+          "pr": "#3726",
+          "date": "2026-12-09",
+          "reason": "Linux cold start (#3563): the GPU pipeline warm-up helper gpu_warmup.rs (+1,057 lines incl. tests) hooks into okilum-shell's run() before GPUI starts and uses Reader diagnostics and the Reader cache base. Main f51552e83 measures 239,992; with #3726 (+1,057) and #3728 (red-main fix, +79) it measures about 241,128. Moving gpu_warmup into okilum-shell-platform is follow-up work for epic #3241."
         }
       ]
     }
