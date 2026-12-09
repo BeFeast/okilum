@@ -87,16 +87,78 @@ pub(crate) fn reopen(cx: &mut App) {
     launch(base, cx);
 }
 
-/// Startup history, restorable windows, and pre-resolved first window loaded
-/// off the main thread so disk I/O overlaps with platform initialization.
-pub(crate) struct Preloaded {
-    restorable: Vec<(super::reader_open_windows::Window, bool)>,
-    first_resolved: Option<anyhow::Result<Opts>>,
+struct FallbackData {
     history: anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)>,
     names: Vec<(PathBuf, String)>,
     status: Vec<(PathBuf, Status)>,
     sync_names: Vec<(PathBuf, String)>,
     listing: Listing,
+}
+
+/// Startup history, restorable windows, and pre-resolved first window loaded
+/// off the main thread so disk I/O overlaps with platform initialization.
+pub(crate) struct Preloaded {
+    directory: Option<PathBuf>,
+    restorable: Vec<(super::reader_open_windows::Window, bool)>,
+    first_resolved: Option<anyhow::Result<Opts>>,
+    names: Vec<(PathBuf, String)>,
+    sync_names: Vec<(PathBuf, String)>,
+    fallback: Option<FallbackData>,
+}
+
+fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
+    let history = history(directory);
+    let listing = history
+        .as_ref()
+        .map(|(dir, _, _)| Listing::read(dir))
+        .unwrap_or_default();
+    // Why a listed vault cannot be opened (#1368, #3208), each folder on its
+    // own thread with a deadline: a dead share must not hold up start screen.
+    let status: Vec<(PathBuf, Status)> = history
+        .as_ref()
+        .map(|(_, roots, restore)| {
+            let mut checked: Vec<PathBuf> = roots
+                .iter()
+                .take(2 * reader_recent_vaults::LIMIT)
+                .cloned()
+                .collect();
+            if let Some((last, Err(_))) = restore {
+                if !checked.contains(last) {
+                    checked.push(last.clone());
+                }
+            }
+            reader_recent_vaults::check_all(
+                &checked,
+                &listing.network,
+                reader_recent_vaults::CHECK_PATIENCE,
+            )
+        })
+        .unwrap_or_default();
+    let names = history
+        .as_ref()
+        .map(|(_, roots, _)| {
+            roots
+                .iter()
+                .filter(|root| {
+                    !status
+                        .iter()
+                        .any(|(c, s)| c == *root && s.unavailable().is_some())
+                })
+                .filter_map(|root| super::vault_name::read(root).map(|name| (root.clone(), name)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let sync_names = history
+        .as_ref()
+        .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
+        .unwrap_or_default();
+    FallbackData {
+        history,
+        names,
+        status,
+        sync_names,
+        listing,
+    }
 }
 
 fn load_startup_data(
@@ -110,102 +172,65 @@ fn load_startup_data(
     let directory = directory
         .map(Ok)
         .unwrap_or_else(reader_history::state_directory);
-    // #3208: the user's own history drops folders nobody chose
-    // as a vault (fixtures, temp and app-support folders).
-    if let Ok(directory) = &directory {
-        if reader_recent_vaults::users_history(directory) {
+    // #3208: the user's own history drops folders nobody chose as a vault.
+    if let Ok(dir) = &directory {
+        if reader_recent_vaults::users_history(dir) {
             if let Err(error) =
-                reader_recent_vaults::prune(directory, reader_recent_vaults::Places::current())
+                reader_recent_vaults::prune(dir, reader_recent_vaults::Places::current())
             {
                 diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
             }
         }
     }
-    // The window set does not depend on the reading history: a
-    // damaged history still reopens every recorded window.
     let restorable = directory
         .as_deref()
-        .map(|directory| {
-            restorable_windows(
-                directory,
-                super::reader_open_windows::load_session_windows(directory),
-            )
-        })
+        .map(|dir| restorable_windows(dir, super::reader_open_windows::load_session_windows(dir)))
         .unwrap_or_default();
     let first_resolved = resolve_base.and_then(|mut base| {
-        // The front window (recorded last) reopens first: see `restore_order`.
         let ((root, note), single_file) = restorable.last()?.clone();
         if let Ok(dir) = &directory {
             base.session_directory = Some(dir.clone());
         }
         let state = base.session_directory.clone();
-        let opts = Opts {
-            vault: Some(root),
-            note,
-            single_file,
-            restore_workspace: true,
-            ..base
-        };
-        Some(reader_open::resolve_sync(opts, state))
+        Some(reader_open::resolve_sync(
+            Opts {
+                vault: Some(root),
+                note,
+                single_file,
+                restore_workspace: true,
+                ..base
+            },
+            state,
+        ))
     });
-    let history = history(directory);
-    let listing = history
-        .as_ref()
-        .map(|(directory, _, _)| Listing::read(directory))
-        .unwrap_or_default();
-    // Why a listed vault cannot be opened (#1368, #3208), each
-    // folder on its own thread with a deadline: a dead network
-    // share must not hold up the start screen.
-    let status: Vec<(PathBuf, Status)> = history
-        .as_ref()
-        .map(|(_, roots, restore)| {
-            let mut checked: Vec<PathBuf> = roots
-                .iter()
-                .take(2 * reader_recent_vaults::LIMIT)
-                .cloned()
-                .collect();
-            // The window that did not reopen is named by its reason
-            // too, even a quick viewer's folder off the list.
-            if let Some((last, Err(_))) = restore {
-                if !checked.contains(last) {
-                    checked.push(last.clone());
-                }
-            }
-            reader_recent_vaults::check_all(
-                &checked,
-                &listing.network,
-                reader_recent_vaults::CHECK_PATIENCE,
-            )
-        })
-        .unwrap_or_default();
-    let unavailable = |root: &PathBuf| {
-        status
-            .iter()
-            .any(|(checked, status)| checked == root && status.unavailable().is_some())
-    };
-    // The start screen lists vaults by their names too (#1364).
-    let names: Vec<(PathBuf, String)> = history
-        .as_ref()
-        .map(|(_, roots, _)| {
-            roots
-                .iter()
-                .filter(|root| !unavailable(root))
-                .filter_map(|root| super::vault_name::read(root).map(|name| (root.clone(), name)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sync_names = history
-        .as_ref()
-        .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
+    // Defer start-screen `check_all` (1.5 s timeout) and draft scans when restoring windows.
+    if restorable.is_empty() {
+        return Preloaded {
+            directory: None,
+            restorable,
+            first_resolved,
+            names: Vec::new(),
+            sync_names: Vec::new(),
+            fallback: Some(load_fallback_data(directory)),
+        };
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let names = restorable
+        .iter()
+        .filter(|((r, _), _)| seen.insert(r.clone()))
+        .filter_map(|((r, _), _)| super::vault_name::read(r).map(|n| (r.clone(), n)))
+        .collect();
+    let sync_names = directory
+        .as_deref()
+        .map(super::vault_name::read_sync_names)
         .unwrap_or_default();
     Preloaded {
+        directory: directory.ok(),
         restorable,
         first_resolved,
-        history,
         names,
-        status,
         sync_names,
-        listing,
+        fallback: None,
     }
 }
 
@@ -258,26 +283,17 @@ pub(crate) fn launch_with_preloaded(
                     .await
             }
         };
-        let Preloaded {
-            restorable,
-            first_resolved,
-            history,
-            names,
-            status,
-            sync_names,
-            listing,
-        } = preloaded;
-        cx.update(|cx| {
-            super::vault_name::remember(names, cx);
-            super::vault_name::remember_sync(sync_names, cx);
-        });
-        if !restorable.is_empty() {
+        if !preloaded.restorable.is_empty() {
+            let (names, sync_names) = (preloaded.names, preloaded.sync_names);
+            let (restorable, first_resolved) = (preloaded.restorable, preloaded.first_resolved);
             let restored = cx.update(|cx| {
+                super::vault_name::remember(names, cx);
+                super::vault_name::remember_sync(sync_names, cx);
                 if cx.global::<Startup>().superseded {
                     return None;
                 }
-                if let Ok((directory, ..)) = &history {
-                    opts.session_directory = Some(directory.clone());
+                if let Some(dir) = &preloaded.directory {
+                    opts.session_directory = Some(dir.clone());
                 }
                 Some(restore_session_windows_with_first(
                     restorable,
@@ -295,7 +311,23 @@ pub(crate) fn launch_with_preloaded(
             // No saved window could be opened: try the default, then the
             // existing last-used fallback when no default is configured.
         }
+        let fb = match preloaded.fallback {
+            Some(data) => data,
+            None => {
+                let dir = preloaded
+                    .directory
+                    .or_else(|| opts.session_directory.clone())
+                    .map(Ok)
+                    .unwrap_or_else(reader_history::state_directory);
+                cx.background_executor()
+                    .spawn(async move { load_fallback_data(dir) })
+                    .await
+            }
+        };
+        let (history, status, listing) = (fb.history, fb.status, fb.listing);
         cx.update(|cx| {
+            super::vault_name::remember(fb.names, cx);
+            super::vault_name::remember_sync(fb.sync_names, cx);
             if cx.global::<Startup>().superseded {
                 return;
             }
@@ -2222,7 +2254,14 @@ mod tests {
         };
         let preloaded = std::thread::spawn({
             let opts = opts.clone();
-            move || preload(opts)
+            move || {
+                let data = preload(opts);
+                assert!(
+                    data.fallback.is_none(),
+                    "start-screen check_all and draft scans are skipped when restoring windows"
+                );
+                data
+            }
         });
         cx.update(|cx| {
             crate::test_init(cx);

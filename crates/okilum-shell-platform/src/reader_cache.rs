@@ -245,8 +245,9 @@ impl Lease {
 const PINS: &str = "generation-pins";
 const RETIRED: &str = "retired-generations";
 /// Persisted hints that can name a generation for the next Reader open.
-const REFERENCES: [&str; 3] = [
+const REFERENCES: [&str; 4] = [
     "reader-startup.json",
+    okilum_core::vault::warm::SNAPSHOT_FILE,
     "reader-snapshot.json",
     "reader-delta.json",
 ];
@@ -386,10 +387,15 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
             let generation = match cached {
                 Some(generation) => generation,
                 None => {
-                    let reader = std::io::BufReader::new(fs::File::open(&path)?);
-                    let hint: Hint = serde_json::from_reader(reader)
-                        .with_context(|| format!("Decode search generation hint {file}"))?;
-                    hint.search_generation
+                    if file == okilum_core::vault::warm::SNAPSHOT_FILE {
+                        okilum_core::vault::warm::Snapshot::read_search_generation_hint(&path)
+                            .with_context(|| format!("Decode search generation hint {file}"))?
+                    } else {
+                        let reader = std::io::BufReader::new(fs::File::open(&path)?);
+                        let hint: Hint = serde_json::from_reader(reader)
+                            .with_context(|| format!("Decode search generation hint {file}"))?;
+                        hint.search_generation
+                    }
                 }
             };
             if hint_revision(&path)? != before {
@@ -1230,5 +1236,36 @@ mod tests {
         #[cfg(unix)]
         assert!(temp.path().exists() && base.join("generations").join(name(8)).exists());
         assert!(base.join("reader-primary.json").exists());
+    }
+
+    #[test]
+    fn binary_source_bank_retains_referenced_generation_and_corrupt_bank_retires_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let base = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("note.md"), "# Note").unwrap();
+        let (vault, mut snapshot, _) =
+            okilum_core::vault::warm::reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        publish_marker(&base, 1);
+        publish_marker(&base, 2);
+        snapshot.search_generation = Some(name(1));
+        okilum_core::vault::warm::save_complete(&snapshot, &vault, &base).unwrap();
+        assert!(base.join(okilum_core::vault::warm::SNAPSHOT_FILE).is_file());
+        assert!(!base.join("reader-startup.json").exists());
+
+        let report = collect_generations(&base).unwrap();
+        assert_eq!(report.retired, [name(2)]);
+        assert_eq!(families(&base), set(&[1]));
+
+        // A corrupt binary source bank must prevent collection from retiring live families.
+        publish_marker(&base, 3);
+        fs::write(
+            base.join(okilum_core::vault::warm::SNAPSHOT_FILE),
+            b"corrupt",
+        )
+        .unwrap();
+        assert!(collect_generations(&base).is_err());
+        assert_eq!(families(&base), set(&[1, 3]));
     }
 }

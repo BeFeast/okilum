@@ -1041,12 +1041,11 @@ pub(crate) fn open_vault_roots_except(except: Option<EntityId>, cx: &App) -> Vec
         .unwrap_or_default()
 }
 
-pub(crate) fn known_vault_roots_except(
-    except: Option<EntityId>,
+/// Resolve historical vault roots and canonicalize off the UI thread.
+pub(crate) fn resolve_known_vault_roots(
+    mut roots: Vec<PathBuf>,
     directory: Option<&Path>,
-    cx: &App,
 ) -> Vec<PathBuf> {
-    let mut roots = open_vault_roots_except(except, cx);
     let state_dir = directory
         .map(Path::to_path_buf)
         .or_else(|| super::reader_history::state_directory().ok());
@@ -1596,7 +1595,7 @@ fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut 
                 return;
             }
             reader.record_ui_state(reader.ui_state.was_active(), cx);
-            super::reader_ui_state::flush(cx);
+            super::reader_ui_state::flush_async(cx);
             reader.start_loading(opts, window, cx);
         });
         window.activate_window();

@@ -590,8 +590,7 @@ impl State {
                 // drops a source (#1933). A full reconcile reads the note
                 // again and leaves it out while it still cannot be read.
                 if let Some(source) = checked.source {
-                    let raw =
-                        String::from_utf8_lossy(&STANDARD.decode(&source.bytes)?).into_owned();
+                    let raw = source.bytes.to_lossy_string();
                     let unchanged = self
                         .snapshot
                         .sources
@@ -691,10 +690,11 @@ impl State {
                 })
                 .map(|(target, _)| target.clone()),
         );
+        let links = Arc::make_mut(&mut self.snapshot.links);
         for target in &targets {
-            self.snapshot.links.remove(target);
+            links.remove(target);
             if let Some(incoming) = self.vault.backlink_map.get(target) {
-                self.snapshot.links.insert(target.clone(), incoming.clone());
+                links.insert(target.clone(), incoming.clone());
             }
         }
         self.snapshot.unreadable = cached_availability(&self.vault);
@@ -818,11 +818,8 @@ impl Delta {
                 "Invalid incremental inventory identity"
             );
         }
-        for (path, source) in &delta.sources {
+        for path in delta.sources.keys() {
             ensure!(relative(path), "Invalid incremental source identity");
-            if let Some(source) = source {
-                STANDARD.decode(&source.bytes)?;
-            }
         }
         ensure!(
             delta.aliases.keys().all(|path| relative(path)),
@@ -885,7 +882,7 @@ impl Delta {
     pub(super) fn apply_snapshot(&self, snapshot: &mut Snapshot) {
         self.apply_inventory(
             &mut snapshot.entries,
-            &mut snapshot.links,
+            Arc::make_mut(&mut snapshot.links),
             &mut snapshot.unreadable,
         );
         for (path, source) in &self.sources {
@@ -959,7 +956,7 @@ mod tests {
         let (temp, mut state) = fixture();
         let cache = temp.path().join("cache");
         save_provisional(&state.snapshot, &state.vault, &cache, Some("A.md")).unwrap();
-        let bank = cache.join("reader-snapshot.json");
+        let bank = cache.join(SNAPSHOT_FILE);
         let original = std::fs::read(&bank).unwrap();
         let revision = SourceRevision::read(&bank).unwrap();
         let changes = crate::Changes {
@@ -1117,8 +1114,8 @@ mod tests {
         assert_eq!(loaded.entries, state.vault.entries);
         assert_eq!(loaded.sources().unwrap(), state.snapshot.sources().unwrap());
         assert_eq!(
-            serde_json::to_value(&loaded.links).unwrap(),
-            serde_json::to_value(&state.snapshot.links).unwrap()
+            serde_json::to_value(loaded.links.as_ref()).unwrap(),
+            serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
         );
     }
 
@@ -1675,7 +1672,7 @@ mod tests {
         save_provisional(&state.snapshot, &state.vault, &cache, Some("A.md")).unwrap();
         // Navigation's small primary cache is older than the latest source delta.
         remember_primary(&cache, &state.vault.root, "A.md").unwrap();
-        let original_bank = std::fs::read(cache.join("reader-snapshot.json")).unwrap();
+        let original_bank = std::fs::read(cache.join(SNAPSHOT_FILE)).unwrap();
         for source in ["# Changed\n[[Target]]", "# Changed again\n[[Missing]]"] {
             std::fs::write(state.vault.root.join("A.md"), source).unwrap();
             state
@@ -1691,7 +1688,7 @@ mod tests {
         }
         assert_eq!(
             original_bank,
-            std::fs::read(cache.join("reader-snapshot.json")).unwrap(),
+            std::fs::read(cache.join(SNAPSHOT_FILE)).unwrap(),
             "full source bank remains untouched"
         );
         let loaded = Snapshot::load_checked(&cache, &state.vault.root).unwrap();
@@ -1703,8 +1700,8 @@ mod tests {
             Some("# Changed again\n[[Missing]]")
         );
         assert_eq!(
-            serde_json::to_value(&loaded.links).unwrap(),
-            serde_json::to_value(&state.snapshot.links).unwrap()
+            serde_json::to_value(loaded.links.as_ref()).unwrap(),
+            serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
         );
         let (vault, new_base, stats) =
             reconcile(&state.vault.root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
@@ -1903,8 +1900,8 @@ mod tests {
             let loaded = Snapshot::load_checked(&cache, &state.vault.root).unwrap();
             assert_eq!(loaded.sources().unwrap(), state.snapshot.sources().unwrap());
             assert_eq!(
-                serde_json::to_value(loaded.links).unwrap(),
-                serde_json::to_value(&state.snapshot.links).unwrap()
+                serde_json::to_value(loaded.links.as_ref()).unwrap(),
+                serde_json::to_value(state.snapshot.links.as_ref()).unwrap()
             );
         }
         compare(&state);
