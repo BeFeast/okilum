@@ -600,6 +600,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
+    #[test]
     fn dangling_and_directory_cycles_do_not_fail_the_scan() {
         let root = vault();
         fs::write(root.path().join("Only.md"), "only note\n").unwrap();
