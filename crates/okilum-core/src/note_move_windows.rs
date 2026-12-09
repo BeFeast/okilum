@@ -49,21 +49,7 @@ fn vacant(directory: &Directory, name: &OsString) -> Result<()> {
 fn open_snapshot(directory: &Directory, name: &OsString) -> Result<(File, Vec<u8>, Identity)> {
     let path = directory.child(name)?;
     if fs::symlink_metadata(&path)?.file_type().is_symlink() {
-        let link = OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        ensure!(
-            link.metadata()?.file_type().is_symlink(),
-            "The link changed during the move"
-        );
-        let bytes = fs::read_link(&path)?
-            .as_os_str()
-            .as_encoded_bytes()
-            .to_vec();
-        let id = identity(&information(&link)?);
-        return Ok((link, bytes, id));
+        anyhow::bail!(crate::note_symlink::LINK_MUTATION_REFUSED);
     }
     let (file, bytes, info) = directory.read(name)?;
     Ok((file, bytes, identity(&info)))
@@ -86,6 +72,7 @@ pub struct MovePlan {
 }
 impl MovePlan {
     pub fn prepare(root: &Path, from: &Path, to: &Path) -> Result<Self> {
+        crate::note_symlink::refuse_link_mutation(root, from)?;
         ensure!(from != to, "Choose a different name or folder");
         let (source, source_name) = parent(root, from, true)?;
         let (target, target_name) = parent(root, to, true)?;
@@ -328,6 +315,25 @@ mod tests {
         .is_none());
         assert_eq!(fs::read(root.join("renamed/moved.md"))?, b"original");
         assert_eq!(fs::read(root.join("retained.md"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn linked_note_move_is_refused_without_touching_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("vault");
+        fs::create_dir_all(&root)?;
+        let target = temp.path().join("target.md");
+        fs::write(&target, b"body")?;
+        std::os::windows::fs::symlink_file(&target, root.join("Linked.md"))?;
+        let error = MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md"))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_MUTATION_REFUSED),
+            "{error:#}"
+        );
+        assert!(fs::symlink_metadata(root.join("Linked.md"))?.file_type().is_symlink());
+        assert_eq!(fs::read(&target)?, b"body");
         Ok(())
     }
 }

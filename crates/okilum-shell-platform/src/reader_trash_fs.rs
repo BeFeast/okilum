@@ -749,6 +749,12 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        trashed.restore().unwrap();
+        assert!(fs::symlink_metadata(root.join("Linked.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-target");
     }
 
     #[test]

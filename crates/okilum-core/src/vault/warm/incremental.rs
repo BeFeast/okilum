@@ -613,7 +613,16 @@ impl State {
                         source.stamp.clone(),
                     );
                 }
-                changed.insert(path);
+                let aliases = crate::note_symlink::link_notes_for_target(
+                    &self.vault.root,
+                    self.vault.notes.iter().map(|note| note.path.as_str()),
+                    &self.vault.root.join(&path),
+                );
+                changed.insert(path.clone());
+                for alias in aliases {
+                    affected.insert(alias.clone());
+                    changed.insert(alias);
+                }
             } else {
                 std::sync::Arc::make_mut(&mut self.candidates).remove(&path);
                 self.snapshot.sources.remove(&path);
