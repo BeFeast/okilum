@@ -49,8 +49,8 @@ generate:
             {"id": "homelab", "name": "HomeLab", "path": "state/homelab"},
             {"id": "life", "name": "Life", "path": "state/life"},
             {"id": "music", "name": "Music", "path": "state/music"},
-            {"id": "sap", "name": "SAP", "path": "state/sap"},
-            {"id": "video", "name": "Video", "path": "state/video"}
+            {"id": "video", "name": "Video", "path": "state/video"},
+            {"id": "work", "name": "Work", "path": "state/work"}
           ],
           "nested_roots": [
             {"path": "sources/files/2026/11/24/legacy/runbooks/sample-unit", "kind": "unit", "tree_sha256": "fce8a85ced92ca85e21c2c05caed1e071db04e2ad7493a4470b6a397d2b79a01", "files": 14},

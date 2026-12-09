@@ -456,7 +456,7 @@ fn opening_project_in_another_vault_from_reader_update_does_not_reenter_reader(
 ) {
     let temp = canonical_tempdir();
     let vault_a = temp.path().join("grove");
-    let vault_b = temp.path().join("sap-vault");
+    let vault_b = temp.path().join("work-vault");
     let state = temp.path().join("state");
     std::fs::create_dir_all(&vault_a).unwrap();
     std::fs::write(vault_a.join("index.md"), "# Vault A\n").unwrap();

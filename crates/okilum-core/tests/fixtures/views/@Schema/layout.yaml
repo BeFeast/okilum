@@ -44,8 +44,8 @@ domains:
   - { area: HomeLab,  dir: homelab }
   - { area: Life,     dir: life }
   - { area: Music,    dir: music }
-  - { area: SAP,      dir: sap }
   - { area: Video,    dir: video }
+  - { area: Work,     dir: work }
 
 # Off-list `area:` values seen in notes -> domain (case-insensitive match).
 area_aliases:
@@ -60,7 +60,7 @@ area_aliases:
   Security: HomeLab
   scribe-service: Dev
   Performance-Management: Life
-  Work: SAP
+  Job: Work
   stock trading: Finance
   Music/Studio: Music
 
