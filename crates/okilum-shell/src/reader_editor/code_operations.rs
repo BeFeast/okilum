@@ -1701,7 +1701,7 @@ mod tests {
         assert!(visual.debug_bounds("source-code-format").is_some());
         // The shipped default (#3696): no edit-mode code chrome at all.
         crate::reader_editor::set_edit_code_chrome_for_test(false);
-        assert!(!crate::reader_editor::EDIT_CODE_CHROME);
+        const { assert!(!crate::reader_editor::EDIT_CODE_CHROME) };
         f.reader.update(visual, |_, cx| cx.notify());
         settle(visual);
         visual.update(|window, cx| window.draw(cx).clear(cx));
