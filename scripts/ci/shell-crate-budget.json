@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241220,
+      "max_lines": 241250,
       "measured": {
         "lines": 239695,
         "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
@@ -82,11 +82,11 @@
           "reason": "Linux cold start (#3563): the GPU pipeline warm-up helper gpu_warmup.rs (+1,057 lines incl. tests) hooks into okilum-shell's run() before GPUI starts and uses Reader diagnostics and the Reader cache base. Main f51552e83 measures 239,992; with #3726 (+1,057) and #3728 (red-main fix, +79) it measures about 241,128. Moving gpu_warmup into okilum-shell-platform is follow-up work for epic #3241."
         },
         {
-          "to": 241220,
+          "to": 241250,
           "from": 241200,
           "pr": "#3732",
           "date": "2026-12-09",
-          "reason": "Vault symlink notes (#3729): Reader rename/move/Inbox refusal before MovePlan in reader_move.rs and reader_move_picker.rs (+14 net over 241200). Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+          "reason": "Vault symlink notes (#3729) rebased on origin/main 1696c79c9 (okilum-shell measures 241,155; budget 241,200): symlink Reader paths, refusal before MovePlan, and tests add +85 net (rebased branch measures 241,240). Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
         }
       ]
     }
