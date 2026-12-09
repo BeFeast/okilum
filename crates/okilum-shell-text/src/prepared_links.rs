@@ -220,7 +220,7 @@ pub struct PreparedDocument {
 impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
     fn from(document: okilum_core::render::ReaderDocument) -> Self {
         Self {
-            title: okilum_core::note_title::from_bytes(document.canonical_source.as_bytes()),
+            title: okilum_core::render::display_title(&document.canonical_source),
             canonical_source: (!document.encoding_damaged).then_some(document.canonical_source),
             encoding_damaged: document.encoding_damaged,
             built_in: false,
@@ -233,7 +233,124 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
     }
 }
 
+/// Snapshot of saved UI state on the UI thread telling the first-load worker
+/// whether a Markdown note will open directly into Source mode.
+#[derive(Default)]
+pub struct SourceOpenHint {
+    edit_default: bool,
+    inherited_source: bool,
+    vault_sources: BTreeMap<std::path::PathBuf, bool>,
+}
+
+impl SourceOpenHint {
+    pub fn capture<'a>(
+        enabled: bool,
+        roots: impl IntoIterator<Item = &'a std::path::Path>,
+        cx: &gpui::App,
+    ) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let mut vault_sources = BTreeMap::new();
+        for root in roots {
+            if let Some((saved, true)) = okilum_shell_kit::reader_ui_state::layout(root, cx) {
+                vault_sources.insert(root.to_path_buf(), saved.source);
+            }
+        }
+        Self {
+            edit_default: okilum_shell_kit::reader_ui_state::note_open_mode(cx)
+                == okilum_shell_kit::reader_ui_state::NoteOpenMode::Edit,
+            inherited_source: okilum_shell_kit::reader_ui_state::layout(
+                std::path::Path::new(""),
+                cx,
+            )
+            .is_some_and(|(saved, _)| saved.source),
+            vault_sources,
+        }
+    }
+
+    pub fn capture_for_open(
+        enabled: bool,
+        ui_notes: &BTreeMap<std::path::PathBuf, String>,
+        vault: Option<&std::path::Path>,
+        open_path: Option<&std::path::Path>,
+        cx: &gpui::App,
+    ) -> Self {
+        Self::capture(
+            enabled,
+            ui_notes
+                .keys()
+                .map(std::path::PathBuf::as_path)
+                .chain(vault)
+                .chain(open_path.and_then(std::path::Path::parent)),
+            cx,
+        )
+    }
+
+    pub fn opens_in_source(&self, root: &std::path::Path, rel: &str) -> bool {
+        !rel.is_empty()
+            && rel.to_ascii_lowercase().ends_with(".md")
+            && (self.edit_default
+                || self
+                    .vault_sources
+                    .get(root)
+                    .copied()
+                    .unwrap_or(self.inherited_source))
+    }
+}
+
 impl PreparedDocument {
+    /// Whether this document skipped the Reader Markdown rewrite because the
+    /// note is opening straight into Source mode.
+    pub fn is_source_first(&self) -> bool {
+        self.canonical_source.is_some() && self.original.is_none() && self.source.is_empty()
+    }
+
+    pub fn source_first(vault: &Vault, rel: &str, raw: &str) -> Self {
+        let mut doc = Self::from(okilum_core::render::source_first_document_from_source(
+            vault, rel, raw,
+        ));
+        doc.original = None;
+        doc.outline = Some(Vec::new());
+        doc
+    }
+
+    /// Build the first-load document for `rel`, skipping the Reader rewrite
+    /// when `hint` says the note opens straight into editable Source mode.
+    pub fn first_markdown(
+        vault: &Vault,
+        rel: &str,
+        saved: Option<String>,
+        use_html: bool,
+        read_only: bool,
+        hint: &SourceOpenHint,
+    ) -> anyhow::Result<Self> {
+        let defer_reader = !read_only && hint.opens_in_source(&vault.root, rel);
+        if rel.is_empty() {
+            return Ok(Self::empty());
+        }
+        let display = match saved {
+            Some(text) => okilum_core::vault::DisplayNote {
+                text,
+                encoding_damaged: vault.note_encoding_damaged(rel),
+            },
+            None => vault.read_note_display(rel)?,
+        };
+        let damaged = display.encoding_damaged;
+        let mut doc = if use_html {
+            Self::html(vault, rel, Some(display.text))?
+        } else if !damaged && defer_reader {
+            Self::source_first(vault, rel, &display.text)
+        } else {
+            okilum_core::render::reader_document_from_source(vault, rel, &display.text).into()
+        };
+        doc.encoding_damaged = damaged;
+        if damaged {
+            doc.canonical_source = None;
+        }
+        Ok(doc)
+    }
+
     pub fn empty() -> Self {
         Self {
             title: None,
@@ -257,7 +374,7 @@ impl PreparedDocument {
             None => vault.read_note_display(rel)?,
         };
         Ok(Self {
-            title: okilum_core::note_title::from_bytes(source.text.as_bytes()),
+            title: okilum_core::render::display_title(&source.text),
             encoding_damaged: source.encoding_damaged,
             built_in: false,
             source: okilum_core::render::render_html_from_source(
@@ -273,6 +390,12 @@ impl PreparedDocument {
             outline: None,
         })
     }
+}
+
+pub fn render_depends_on_inventory(rendered: &str) -> bool {
+    okilum_core::render::has_pending_embeds(rendered)
+        || okilum_core::render::has_unavailable_images(rendered)
+        || (rendered.contains("![") && rendered.contains("file://"))
 }
 
 pub fn managed_states(preview: &serde_json::Value, current: bool) -> States {
@@ -298,4 +421,29 @@ pub fn managed_states(preview: &serde_json::Value, current: bool) -> States {
         }
     }
     Arc::new(states)
+}
+
+/// Whether a warm publication should immediately schedule the delayed toolbar
+/// progress indicator (#3689). When a cached search index is already open,
+/// silent background verification stays invisible unless real search/graph
+/// update work begins.
+pub fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
+    warm && !has_cached_search
+}
+
+/// Background phases that represent real graph or search rebuild work rather
+/// than silent unchanged-vault verification (#3689).
+pub fn warm_phase_needs_progress(phase: &str) -> bool {
+    phase == "Checking search data"
+        || phase == "Preparing search"
+        || phase == "Preparing search in memory"
+        || phase == "Updating changed notes"
+        || phase.starts_with("Preparing backlinks")
+        || phase.starts_with("Preparing aliases")
+        // Changed or full note reads are real rebuild work; the silent
+        // unchanged-vault phases ("Checking notes", "Checking changed folders")
+        // stay hidden.
+        || phase.starts_with("Reading changed notes")
+        || phase.starts_with("Reading notes")
+        || phase.starts_with("Indexing ·")
 }

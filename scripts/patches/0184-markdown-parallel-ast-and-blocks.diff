@@ -1,0 +1,1197 @@
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -1,4 +1,11 @@
+-use std::{ops::Range, sync::Arc};
++use std::{
++    borrow::Cow,
++    ops::Range,
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    },
++};
+ 
+ use gpui::SharedString;
+ use markdown::mdast::{self, Node};
+@@ -317,18 +324,171 @@ fn nested_image_alt(
+ /// Parse Markdown into a tree of nodes.
+ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
+     let options = cx.markdown_extensions.parse_options();
+-    to_mdast(source, &options)
++    let starts = chunk_starts(source, &options);
++    if starts.len() >= 2 {
++        if let Some(doc) = parse_chunked(source, &starts, &options, cx)? {
++            return Ok(doc);
++        }
++    }
++    parse_single(source, &options, cx)
++}
++
++fn parse_single(
++    source: &str,
++    options: &markdown::ParseOptions,
++    cx: &mut NodeContext,
++) -> Result<ParsedDocument, SharedString> {
++    markdown::to_mdast(source, options)
+         .map(|mut n| {
+             normalize_inline_code(&mut n, source);
+             restore_indented_code_columns(&mut n, source);
+-            restore_nested_image_alt(&mut n, source, &options);
++            restore_nested_image_alt(&mut n, source, options);
+             ast_to_document(source, n, cx)
+         })
+         .map_err(|e| e.to_string().into())
+ }
+ 
+ /// Source bytes per independently parsed chunk of a long document.
+-const PARSE_CHUNK_BYTES: usize = 16 * 1024;
++const PARSE_CHUNK_BYTES: usize = 8 * 1024;
++
++fn chunk_descriptors<'a>(source: &'a str, starts: &[usize]) -> Vec<(usize, usize, &'a str)> {
++    let mut chunks = Vec::with_capacity(starts.len());
++    let mut lines = 0;
++    for (ix, &start) in starts.iter().enumerate() {
++        let end = starts.get(ix + 1).copied().unwrap_or(source.len());
++        chunks.push((start, lines, &source[start..end]));
++        lines += line_endings(&source[start..end]);
++    }
++    chunks
++}
++
++fn lpt_order(chunks: &[(usize, usize, &str)]) -> Vec<usize> {
++    let mut order: Vec<usize> = (0..chunks.len()).collect();
++    order.sort_by(|&a, &b| chunks[b].2.len().cmp(&chunks[a].2.len()).then_with(|| a.cmp(&b)));
++    order
++}
++
++/// End-to-end parallel parse: each chunk runs `markdown::to_mdast`, the three
++/// AST normalization passes, and `parse_block_children` on worker threads using
++/// LPT scheduling (largest chunks first, so wide tables start immediately).
++/// Returns `Ok(None)` if any chunk detects HTML state that can cross a chunk
++/// boundary (`<table>` or block-level inline HTML marks), letting the caller
++/// fall back to the exact serial parse.
++fn parse_chunked(
++    source: &str,
++    starts: &[usize],
++    options: &markdown::ParseOptions,
++    cx: &mut NodeContext,
++) -> Result<Option<ParsedDocument>, SharedString> {
++    let chunks = chunk_descriptors(source, starts);
++    let order = lpt_order(&chunks);
++    let count = chunks.len();
++    let threads = std::thread::available_parallelism()
++        .map_or(1, |n| n.get())
++        .clamp(1, 8)
++        .min(count);
++
++    let next = AtomicUsize::new(0);
++    let abort = AtomicBool::new(false);
++    let slots: Vec<Mutex<Option<Vec<BlockNode>>>> = (0..count).map(|_| Mutex::new(None)).collect();
++    let first_error: Mutex<Option<SharedString>> = Mutex::new(None);
++
++    let constructs = &options.constructs;
++    let single_tilde = options.gfm_strikethrough_single_tilde;
++    let single_dollar = options.math_text_single_dollar;
++    let base_offset = cx.offset;
++    let extensions = &cx.markdown_extensions;
++    let chunks_ref = &chunks;
++    let order_ref = &order;
++    let next_ref = &next;
++    let abort_ref = &abort;
++    let slots_ref = &slots;
++    let error_ref = &first_error;
++
++    let run_worker = move || {
++        let local_opts = markdown::ParseOptions {
++            constructs: constructs.clone(),
++            gfm_strikethrough_single_tilde: single_tilde,
++            math_text_single_dollar: single_dollar,
++            mdx_expression_parse: None,
++            mdx_esm_parse: None,
++        };
++        let mut local_cx = NodeContext {
++            offset: base_offset,
++            markdown_extensions: extensions.clone(),
++            ..Default::default()
++        };
++        loop {
++            if abort_ref.load(Ordering::Relaxed) {
++                break;
++            }
++            let slot = next_ref.fetch_add(1, Ordering::Relaxed);
++            if slot >= count {
++                break;
++            }
++            let ix = order_ref[slot];
++            let (start, lines, chunk) = chunks_ref[ix];
++            let mut node = match markdown::to_mdast(chunk, &local_opts) {
++                Ok(node) => node,
++                Err(err) => {
++                    let mut guard = error_ref.lock().unwrap();
++                    if guard.is_none() {
++                        *guard = Some(err.to_string().into());
++                    }
++                    abort_ref.store(true, Ordering::Release);
++                    break;
++                }
++            };
++            shift_positions(&mut node, start, lines);
++            normalize_inline_code(&mut node, source);
++            restore_indented_code_columns(&mut node, source);
++            restore_nested_image_alt(&mut node, source, &local_opts);
++            let Node::Root(root) = node else {
++                unreachable!("to_mdast returns a root");
++            };
++            let (blocks, cross_chunk_html) =
++                parse_block_children_checked(source, root.children, &mut local_cx);
++            if cross_chunk_html || !local_cx.link_refs.is_empty() {
++                abort_ref.store(true, Ordering::Release);
++                break;
++            }
++            *slots_ref[ix].lock().unwrap() = Some(blocks);
++        }
++    };
++
++    std::thread::scope(|scope| {
++        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
++        for _ in 1..threads {
++            handles.push(scope.spawn(run_worker));
++        }
++        run_worker();
++        for handle in handles {
++            handle
++                .join()
++                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
++        }
++    });
++
++    if let Some(err) = first_error.into_inner().unwrap() {
++        return Err(err);
++    }
++    if abort.load(Ordering::Acquire) {
++        return Ok(None);
++    }
++    let chunk_blocks: Vec<Vec<BlockNode>> = slots
++        .into_iter()
++        .map(|slot| slot.into_inner().unwrap().expect("chunk completed"))
++        .collect();
++    let total: usize = chunk_blocks.iter().map(Vec::len).sum();
++    let mut blocks = Vec::with_capacity(total);
++    for chunk in chunk_blocks {
++        blocks.extend(chunk);
++    }
++    Ok(Some(ParsedDocument {
++        source: source.to_string().into(),
++        blocks: Arc::new(blocks),
++    }))
++}
+ 
+ /// `markdown::to_mdast`, in chunks for long documents.
+ ///
+@@ -338,29 +498,32 @@ const PARSE_CHUNK_BYTES: usize = 16 * 1024;
+ /// are joined with their positions shifted back into the whole source. The
+ /// result is the tree a single parse produces: see [`chunk_starts`] for why
+ /// each cut is safe.
++#[cfg_attr(not(test), allow(dead_code))]
+ fn to_mdast(source: &str, options: &markdown::ParseOptions) -> Result<Node, markdown::message::Message> {
+     let starts = chunk_starts(source, options);
+     if starts.len() < 2 {
+         return markdown::to_mdast(source, options);
+     }
+-    let mut chunks = Vec::with_capacity(starts.len());
+-    let mut lines = 0;
+-    for (ix, &start) in starts.iter().enumerate() {
+-        let end = starts.get(ix + 1).copied().unwrap_or(source.len());
+-        chunks.push((start, lines, &source[start..end]));
+-        lines += line_endings(&source[start..end]);
+-    }
++    let chunks = chunk_descriptors(source, &starts);
++    let order = lpt_order(&chunks);
++    let count = chunks.len();
+     let threads = std::thread::available_parallelism()
+         .map_or(1, |n| n.get())
+-        .clamp(1, 4)
+-        .min(chunks.len());
+-    let per_thread = chunks.len().div_ceil(threads);
++        .clamp(1, 8)
++        .min(count);
++    let next = AtomicUsize::new(0);
++    let slots: Vec<Mutex<Option<Result<Node, markdown::message::Message>>>> =
++        (0..count).map(|_| Mutex::new(None)).collect();
+     // MDX parse callbacks are not `Sync`; chunked documents never use MDX
+     // (see `chunk_starts`), so every thread gets the same plain options.
+     let constructs = &options.constructs;
+     let single_tilde = options.gfm_strikethrough_single_tilde;
+     let single_dollar = options.math_text_single_dollar;
+-    let parse = move |group: &[(usize, usize, &str)]| {
++    let chunks_ref = &chunks;
++    let order_ref = &order;
++    let next_ref = &next;
++    let slots_ref = &slots;
++    let run_worker = move || {
+         let options = markdown::ParseOptions {
+             constructs: constructs.clone(),
+             gfm_strikethrough_single_tilde: single_tilde,
+@@ -368,32 +531,38 @@ fn to_mdast(source: &str, options: &markdown::ParseOptions) -> Result<Node, mark
+             mdx_expression_parse: None,
+             mdx_esm_parse: None,
+         };
+-        group
+-            .iter()
+-            .map(|&(start, lines, chunk)| {
+-                let mut node = markdown::to_mdast(chunk, &options)?;
++        loop {
++            let slot = next_ref.fetch_add(1, Ordering::Relaxed);
++            if slot >= count {
++                break;
++            }
++            let ix = order_ref[slot];
++            let (start, lines, chunk) = chunks_ref[ix];
++            let res = markdown::to_mdast(chunk, &options).map(|mut node| {
+                 shift_positions(&mut node, start, lines);
+-                Ok(node)
+-            })
+-            .collect::<Result<Vec<_>, markdown::message::Message>>()
++                node
++            });
++            *slots_ref[ix].lock().unwrap() = Some(res);
++        }
+     };
+-    let groups: Vec<_> = std::thread::scope(|scope| {
+-        let mut groups = chunks.chunks(per_thread);
+-        let first = groups.next().unwrap_or_default();
+-        let handles: Vec<_> = groups.map(|group| scope.spawn(move || parse(group))).collect();
+-        std::iter::once(parse(first))
+-            .chain(handles.into_iter().map(|handle| {
+-                handle
+-                    .join()
+-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+-            }))
+-            .collect()
++    std::thread::scope(|scope| {
++        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
++        for _ in 1..threads {
++            handles.push(scope.spawn(run_worker));
++        }
++        run_worker();
++        for handle in handles {
++            handle
++                .join()
++                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
++        }
+     });
+ 
+     let mut children = Vec::new();
+     let mut first = None;
+     let mut last = None;
+-    for node in groups.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
++    for slot in slots {
++        let node = slot.into_inner().unwrap().expect("chunk completed")?;
+         let Node::Root(root) = node else {
+             unreachable!("to_mdast returns a root");
+         };
+@@ -433,6 +602,27 @@ fn shift_positions(node: &mut Node, offset: usize, lines: usize) {
+     }
+ }
+ 
++fn has_spanning_html_tag(source: &str) -> bool {
++    let bytes = source.as_bytes();
++    let mut at = 0;
++    while let Some(rel) = bytes[at..].iter().position(|&b| b == b'<') {
++        let i = at + rel;
++        let rest = &bytes[i + 1..];
++        if matches!(rest.first(), Some(b'!' | b'?'))
++            || rest.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"script"))
++            || rest.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"pre"))
++            || rest.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"style"))
++            || rest
++                .get(..8)
++                .is_some_and(|s| s.eq_ignore_ascii_case(b"textarea"))
++        {
++            return true;
++        }
++        at = i + 1;
++    }
++    false
++}
++
+ /// Byte offsets where a long document can be parsed independently; the first
+ /// is always 0. Fewer than two offsets means "parse it whole".
+ ///
+@@ -464,14 +654,7 @@ fn chunk_starts(source: &str, options: &markdown::ParseOptions) -> Vec<usize> {
+     {
+         return starts;
+     }
+-    if source.contains("]:") || source.contains("<!") || source.contains("<?") {
+-        return starts;
+-    }
+-    let lower = source.to_ascii_lowercase();
+-    if ["<script", "<pre", "<style", "<textarea"]
+-        .iter()
+-        .any(|tag| lower.contains(tag))
+-    {
++    if source.contains("]:") || has_spanning_html_tag(source) {
+         return starts;
+     }
+ 
+@@ -568,7 +751,9 @@ fn is_atx_heading(line: &str) -> bool {
+ }
+ 
+ fn parse_table_row(table: &mut Table, node: &mdast::TableRow, cx: &mut NodeContext) {
+-    let mut row = TableRow::default();
++    let mut row = TableRow {
++        children: Vec::with_capacity(table.column_aligns.len()),
++    };
+     node.children.iter().for_each(|c| {
+         match c {
+             Node::TableCell(cell) => {
+@@ -586,7 +771,11 @@ fn parse_table_row(table: &mut Table, node: &mdast::TableRow, cx: &mut NodeConte
+ 
+ fn parse_table_cell(row: &mut node::TableRow, node: &mdast::TableCell, cx: &mut NodeContext) {
+     let mut paragraph = Paragraph::default();
+-    parse_inline_children(&mut paragraph, &node.children, cx);
++    parse_inline_children(
++        &mut InlineSink::from_paragraph(&mut paragraph),
++        &node.children,
++        cx,
++    );
+     let table_cell = node::TableCell {
+         children: paragraph,
+         ..Default::default()
+@@ -594,13 +783,90 @@ fn parse_table_cell(row: &mut node::TableRow, node: &mdast::TableCell, cx: &mut
+     row.children.push(table_cell);
+ }
+ 
++/// Lightweight inline collector avoiding `Paragraph::default()` heap state
++/// (`Arc<Mutex<InlineState>>`) when accumulating nested mark children.
++enum InlineSink<'a> {
++    Paragraph(&'a mut Paragraph),
++    Nodes(&'a mut Vec<InlineNode>),
++}
++
++impl<'a> InlineSink<'a> {
++    fn from_paragraph(paragraph: &'a mut Paragraph) -> Self {
++        Self::Paragraph(paragraph)
++    }
++
++    fn set_span(&mut self, span: Span) {
++        if let Self::Paragraph(paragraph) = self {
++            paragraph.set_span(span);
++        }
++    }
++
++    fn push(&mut self, node: InlineNode) {
++        match self {
++            Self::Paragraph(paragraph) => paragraph.push(node),
++            Self::Nodes(children) => children.push(node),
++        }
++    }
++
++    fn push_image(&mut self, image: ImageNode) {
++        match self {
++            Self::Paragraph(paragraph) => paragraph.push_image(image),
++            Self::Nodes(children) => children.push(InlineNode::image(image)),
++        }
++    }
++
++    fn last_child(&self) -> Option<&InlineNode> {
++        match self {
++            Self::Paragraph(paragraph) => paragraph.children.last(),
++            Self::Nodes(children) => children.last(),
++        }
++    }
++
++    fn ends_with_break(&self) -> bool {
++        self.last_child()
++            .is_some_and(|node| node.image.is_none() && node.text.as_ref() == "\n")
++    }
++
++    fn at_tag_boundary(&self) -> bool {
++        self.last_child()
++            .is_none_or(|n| n.text.chars().next_back().is_none_or(char::is_whitespace))
++    }
++}
++
++/// Collapse `\r\n`, `\n`, and `\r` soft breaks into single spaces in one pass.
++fn collapse_soft_breaks(s: &str) -> String {
++    let bytes = s.as_bytes();
++    let mut out = String::with_capacity(s.len());
++    let mut copied = 0;
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'\r' => {
++                out.push_str(&s[copied..i]);
++                out.push(' ');
++                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
++                copied = i;
++            }
++            b'\n' => {
++                out.push_str(&s[copied..i]);
++                out.push(' ');
++                i += 1;
++                copied = i;
++            }
++            _ => i += 1,
++        }
++    }
++    out.push_str(&s[copied..]);
++    out
++}
++
+ /// Push a text run with its existing `marks` plus `new_mark` across the full
+ /// run.
+ ///
+ /// If the last mark already covers the full run, merge into it. Otherwise add a
+ /// new full-run mark. Empty runs are skipped so callers can flush freely.
+ fn push_merged(
+-    paragraph: &mut Paragraph,
++    sink: &mut InlineSink<'_>,
+     text: String,
+     mut marks: Vec<(Range<usize>, TextMark)>,
+     new_mark: TextMark,
+@@ -624,12 +890,15 @@ fn push_merged(
+     } else {
+         node.marks.push((0..len, new_mark));
+     }
+-    paragraph.push(node);
++    sink.push(node);
+ }
+ 
+ /// Byte ranges of inline Obsidian `#tag` tokens (including the leading `#`)
+ /// within a plain prose text slice. Matches `okilum_core::facets::inline_tag_ranges`.
+ fn inline_tag_ranges(text: &str) -> Vec<Range<usize>> {
++    if !text.as_bytes().contains(&b'#') {
++        return Vec::new();
++    }
+     let mut ranges = Vec::new();
+     let mut pos = 0;
+     while pos < text.len() {
+@@ -666,80 +935,71 @@ fn inline_tag_ranges(text: &str) -> Vec<Range<usize>> {
+ /// Nested child marks are kept and shifted to match the combined text for the
+ /// current run, which lets nested emphasis like `**_x_**` render as both bold
+ /// and italic. Inline images split the run and are emitted as sibling image
+-/// nodes. The return value is the plain text from all children, for callers that
+-/// need to pass text back to their parent node.
++/// nodes.
+ fn merge_children_with_mark(
+-    paragraph: &mut Paragraph,
++    sink: &mut InlineSink<'_>,
+     children: &[mdast::Node],
+     mark: TextMark,
+     cx: &mut NodeContext,
+-) -> String {
+-    let mut text = String::new();
++) {
+     let mut merged_text = String::new();
+     let mut merged_marks = Vec::new();
+ 
+     // One pass over all children, so inline raw HTML tags among them
+     // (`**a <u>b</u> c**`) see their partners.
+-    let mut child_paragraph = Paragraph::default();
+-    text.push_str(&parse_inline_children(&mut child_paragraph, children, cx));
+-    {
+-        for node in child_paragraph.children {
+-            let merged_offset = merged_text.len();
+-            merged_text.push_str(&node.text);
+-
+-            for (range, child_mark) in node.marks {
+-                merged_marks.push((
+-                    range.start + merged_offset..range.end + merged_offset,
+-                    child_mark,
+-                ));
+-            }
+-
+-            if let Some(mut image) = node.image {
+-                if let Some(link_mark) = mark.link.clone() {
+-                    image.link = Some(link_mark);
+-                }
++    let mut child_nodes = Vec::with_capacity(children.len());
++    parse_inline_children(&mut InlineSink::Nodes(&mut child_nodes), children, cx);
++    for node in child_nodes {
++        let merged_offset = merged_text.len();
++        merged_text.push_str(&node.text);
++
++        for (range, child_mark) in node.marks {
++            merged_marks.push((
++                range.start + merged_offset..range.end + merged_offset,
++                child_mark,
++            ));
++        }
+ 
+-                // GPUI InteractiveText does not support inline images, so
+-                // flush the accumulated text run and emit the image as its
+-                // own sibling InlineNode.
+-                push_merged(
+-                    paragraph,
+-                    std::mem::take(&mut merged_text),
+-                    std::mem::take(&mut merged_marks),
+-                    mark.clone(),
+-                );
+-                paragraph.push(InlineNode::image(image));
++        if let Some(mut image) = node.image {
++            if let Some(link_mark) = mark.link.clone() {
++                image.link = Some(link_mark);
+             }
++
++            // GPUI InteractiveText does not support inline images, so
++            // flush the accumulated text run and emit the image as its
++            // own sibling InlineNode.
++            push_merged(
++                sink,
++                std::mem::take(&mut merged_text),
++                std::mem::take(&mut merged_marks),
++                mark.clone(),
++            );
++            sink.push_image(image);
+         }
+     }
+ 
+-    push_merged(paragraph, merged_text, merged_marks, mark);
+-    text
++    push_merged(sink, merged_text, merged_marks, mark);
+ }
+ 
+-fn append_inline_html_blocks(paragraph: &mut Paragraph, blocks: Vec<BlockNode>) -> Option<String> {
+-    let mut text = String::new();
+-
++fn append_inline_html_blocks(sink: &mut InlineSink<'_>, blocks: Vec<BlockNode>) -> Option<()> {
+     for block in blocks {
+         match block {
+             BlockNode::Root { children, .. } => {
+-                text.push_str(&append_inline_html_blocks(paragraph, children)?);
++                append_inline_html_blocks(sink, children)?;
+             }
+             BlockNode::Paragraph(html_paragraph) => {
+-                text.push_str(&html_paragraph.text());
+                 for child in html_paragraph.children {
+-                    paragraph.push(child);
++                    sink.push(child);
+                 }
+             }
+             BlockNode::Break { .. } => {
+-                text.push('\n');
+-                paragraph.push(InlineNode::new("\n"));
++                sink.push(InlineNode::new("\n"));
+             }
+             _ => return None,
+         }
+     }
+ 
+-    Some(text)
++    Some(())
+ }
+ 
+ /// One inline raw HTML tag that markdown-rs hands over as its own `Html` node.
+@@ -808,7 +1068,10 @@ fn inline_html_tag(value: &str, cx: &mut NodeContext) -> Option<InlineHtmlTag> {
+     let fragment = format!("{tag}{PROBE}</{name}>");
+     let blocks = super::html::parse(&fragment, cx).ok()?.blocks;
+     let mut probe = Paragraph::default();
+-    append_inline_html_blocks(&mut probe, Arc::unwrap_or_clone(blocks))?;
++    append_inline_html_blocks(
++        &mut InlineSink::from_paragraph(&mut probe),
++        Arc::unwrap_or_clone(blocks),
++    )?;
+     let mut mark = TextMark::default();
+     for node in &probe.children {
+         if let Some(at) = node.text.find(PROBE) {
+@@ -824,22 +1087,21 @@ fn inline_html_tag(value: &str, cx: &mut NodeContext) -> Option<InlineHtmlTag> {
+ }
+ 
+ /// Parse the inline `children` of one container (paragraph, heading, table
+-/// cell, emphasis, link) into `paragraph`, applying inline raw HTML tags
++/// cell, emphasis, link) into `sink`, applying inline raw HTML tags
+ /// among them to the siblings they enclose. A tag left open ends with its
+ /// container, as in HTML; an unmatched close tag is dropped.
+ fn parse_inline_children(
+-    paragraph: &mut Paragraph,
++    sink: &mut InlineSink<'_>,
+     children: &[mdast::Node],
+     cx: &mut NodeContext,
+-) -> String {
+-    let mut text = String::new();
++) {
+     let mut open: Vec<(String, TextMark)> = Vec::new();
+     for child in children {
+         if let Node::Html(html) = child
+             && let Some(tag) = inline_html_tag(&html.value, cx)
+         {
+             if let Some(span) = new_span(html.position.clone(), cx) {
+-                paragraph.set_span(span);
++                sink.set_span(span);
+             }
+             match tag {
+                 InlineHtmlTag::Open { name, mark } => open.push((name, mark)),
+@@ -851,6 +1113,10 @@ fn parse_inline_children(
+             }
+             continue;
+         }
++        if open.is_empty() {
++            parse_paragraph(sink, child, cx);
++            continue;
++        }
+         let mark = open
+             .iter()
+             .fold(TextMark::default(), |mut acc, (_, mark)| {
+@@ -858,17 +1124,11 @@ fn parse_inline_children(
+                 acc
+             });
+         if mark == TextMark::default() {
+-            text.push_str(&parse_paragraph(paragraph, child, cx));
++            parse_paragraph(sink, child, cx);
+         } else {
+-            text.push_str(&merge_children_with_mark(
+-                paragraph,
+-                std::slice::from_ref(child),
+-                mark,
+-                cx,
+-            ));
++            merge_children_with_mark(sink, std::slice::from_ref(child), mark, cx);
+         }
+     }
+-    text
+ }
+ 
+ /// Whether the paragraph's last inline node is a line break (hard break or
+@@ -880,25 +1140,23 @@ fn ends_with_break(paragraph: &Paragraph) -> bool {
+         .is_some_and(|node| node.image.is_none() && node.text.as_ref() == "\n")
+ }
+ 
+-fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeContext) -> String {
++fn parse_paragraph(sink: &mut InlineSink<'_>, node: &mdast::Node, cx: &mut NodeContext) {
+     let span = node.position().map(|pos| Span {
+         start: cx.offset + pos.start.offset,
+         end: cx.offset + pos.end.offset,
+     });
+     if let Some(span) = span {
+-        paragraph.set_span(span);
++        sink.set_span(span);
+     }
+ 
+     if let Some(inline) = cx.markdown_extensions.parse_inline(node) {
+-        paragraph.push(InlineNode::new(&inline.text).marks(inline.marks));
+-        return inline.text;
++        sink.push(InlineNode::new(&inline.text).marks(inline.marks));
++        return;
+     }
+ 
+-    let mut text = String::new();
+-
+     match node {
+         Node::Paragraph(val) => {
+-            text = parse_inline_children(paragraph, &val.children, cx);
++            parse_inline_children(sink, &val.children, cx);
+         }
+         Node::Text(val) => {
+             // A CommonMark *soft* break lives inside this value as a plain
+@@ -912,52 +1170,61 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+             // so a CRLF document still carries its carriage return here. Take
+             // the CR with the newline: dropping only the newline would strand
+             // the CR in the middle of the reflowed line.
+-            text = val.value.replace("\r\n", " ").replace(['\n', '\r'], " ");
++            let collapsed: Cow<'_, str> =
++                if val.value.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
++                    Cow::Owned(collapse_soft_breaks(&val.value))
++                } else {
++                    Cow::Borrowed(&val.value)
++                };
+             // After a break the next visual line starts here. A soft break
+             // that follows an inline `<br>` became a space above; like HTML,
+             // whitespace does not indent the new line.
+-            if ends_with_break(paragraph) {
+-                text = text.trim_start_matches([' ', '\t']).to_string();
+-            }
+-            let at_boundary = paragraph
+-                .children
+-                .last()
+-                .is_none_or(|n| n.text.chars().next_back().is_none_or(char::is_whitespace));
+-            let tag_marks: Vec<(Range<usize>, TextMark)> = inline_tag_ranges(&text)
+-                .into_iter()
+-                .filter(|r| r.start > 0 || at_boundary)
+-                .map(|r| (r, TextMark::default().tag()))
+-                .collect();
++            let text: Cow<'_, str> = if sink.ends_with_break() {
++                match collapsed {
++                    Cow::Borrowed(s) => Cow::Borrowed(s.trim_start_matches([' ', '\t'])),
++                    Cow::Owned(s) => {
++                        let trimmed = s.trim_start_matches([' ', '\t']);
++                        if trimmed.len() == s.len() {
++                            Cow::Owned(s)
++                        } else {
++                            Cow::Owned(trimmed.to_string())
++                        }
++                    }
++                }
++            } else {
++                collapsed
++            };
++            let tag_marks: Vec<(Range<usize>, TextMark)> = if text.as_bytes().contains(&b'#') {
++                let at_boundary = sink.at_tag_boundary();
++                inline_tag_ranges(&text)
++                    .into_iter()
++                    .filter(|r| r.start > 0 || at_boundary)
++                    .map(|r| (r, TextMark::default().tag()))
++                    .collect()
++            } else {
++                Vec::new()
++            };
++            let len = text.len();
++            let owned = text.into_owned();
+             if tag_marks.is_empty() {
+-                paragraph.push_str(&text);
++                sink.push(InlineNode::new(owned).marks(vec![(0..len, TextMark::default())]));
+             } else {
+-                paragraph.push(InlineNode::new(&text).marks(tag_marks));
++                sink.push(InlineNode::new(owned).marks(tag_marks));
+             }
+         }
+         Node::Emphasis(val) => {
+-            text = merge_children_with_mark(
+-                paragraph,
+-                &val.children,
+-                TextMark::default().italic(),
+-                cx,
+-            );
++            merge_children_with_mark(sink, &val.children, TextMark::default().italic(), cx);
+         }
+         Node::Strong(val) => {
+-            text =
+-                merge_children_with_mark(paragraph, &val.children, TextMark::default().bold(), cx);
++            merge_children_with_mark(sink, &val.children, TextMark::default().bold(), cx);
+         }
+         Node::Delete(val) => {
+-            text = merge_children_with_mark(
+-                paragraph,
+-                &val.children,
+-                TextMark::default().strikethrough(),
+-                cx,
+-            );
++            merge_children_with_mark(sink, &val.children, TextMark::default().strikethrough(), cx);
+         }
+         Node::InlineCode(val) => {
+-            text = val.value.clone();
+-            paragraph.push(
+-                InlineNode::new(&text).marks(vec![(0..text.len(), TextMark::default().code())]),
++            let len = val.value.len();
++            sink.push(
++                InlineNode::new(val.value.clone()).marks(vec![(0..len, TextMark::default().code())]),
+             );
+         }
+         Node::Link(val) => {
+@@ -967,8 +1234,8 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+                 ..Default::default()
+             });
+ 
+-            text = merge_children_with_mark(
+-                paragraph,
++            merge_children_with_mark(
++                sink,
+                 &val.children,
+                 TextMark {
+                     link: link_mark,
+@@ -978,7 +1245,7 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+             );
+         }
+         Node::Image(raw) => {
+-            paragraph.push_image(ImageNode {
++            sink.push_image(ImageNode {
+                 url: raw.url.clone().into(),
+                 title: raw.title.clone().map(|t| t.into()),
+                 alt: Some(raw.alt.clone().into()),
+@@ -989,27 +1256,23 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+             // Hard line break (trailing two spaces / backslash). Mirror the
+             // inline-HTML <br> path: emit a newline inline node so the break
+             // renders instead of silently concatenating adjacent lines.
+-            text.push('\n');
+-            paragraph.push(InlineNode::new("\n"));
++            sink.push(InlineNode::new("\n"));
+         }
+         Node::InlineMath(raw) => {
+-            text = raw.value.clone();
+-            paragraph.push(
+-                InlineNode::new(&text).marks(vec![(0..text.len(), TextMark::default().code())]),
++            let len = raw.value.len();
++            sink.push(
++                InlineNode::new(raw.value.clone()).marks(vec![(0..len, TextMark::default().code())]),
+             );
+         }
+         Node::MdxTextExpression(raw) => {
+-            text = raw.value.clone();
+-            paragraph
+-                .push(InlineNode::new(&text).marks(vec![(0..text.len(), TextMark::default())]));
++            let len = raw.value.len();
++            sink.push(
++                InlineNode::new(raw.value.clone()).marks(vec![(0..len, TextMark::default())]),
++            );
+         }
+         Node::Html(val) => match super::html::parse(&val.value, cx) {
+             Ok(el) => {
+-                if let Some(inline_text) =
+-                    append_inline_html_blocks(paragraph, Arc::unwrap_or_clone(el.blocks))
+-                {
+-                    text = inline_text;
+-                } else {
++                if append_inline_html_blocks(sink, Arc::unwrap_or_clone(el.blocks)).is_none() {
+                     if cfg!(debug_assertions) {
+                         tracing::warn!("unsupported inline html tag: {:#?}", val.value);
+                     }
+@@ -1019,14 +1282,13 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+                 if cfg!(debug_assertions) {
+                     tracing::warn!("failed parsing html: {:#?}", err);
+                 }
+-
+-                text.push_str(&val.value);
+             }
+         },
+         Node::FootnoteReference(foot) => {
+             let prefix = format!("[{}]", foot.identifier);
+-            paragraph.push(InlineNode::new(&prefix).marks(vec![(
+-                0..prefix.len(),
++            let len = prefix.len();
++            sink.push(InlineNode::new(prefix).marks(vec![(
++                0..len,
+                 TextMark {
+                     italic: true,
+                     ..Default::default()
+@@ -1041,8 +1303,8 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+                 ..Default::default()
+             };
+ 
+-            text = merge_children_with_mark(
+-                paragraph,
++            merge_children_with_mark(
++                sink,
+                 &link.children,
+                 TextMark {
+                     link: Some(link_mark),
+@@ -1057,8 +1319,6 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+             }
+         }
+     }
+-
+-    text
+ }
+ 
+ fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
+@@ -1075,8 +1335,10 @@ fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> Par
+ }
+ 
+ /// Follow the `<table>` and `</table>` tags of one raw HTML block, keeping
+-/// the number of tables still open in `depth`.
+-fn track_open_tables(html: &str, depth: &mut usize) {
++/// the number of tables still open in `depth` and reporting whether any
++/// `</table>` appeared while `depth` was already zero.
++fn track_open_tables_checked(html: &str, depth: &mut usize) -> bool {
++    let mut underflow = false;
+     let mut at = 0;
+     while let Some(found) = html[at..].find('<') {
+         let tag = at + found;
+@@ -1084,7 +1346,7 @@ fn track_open_tables(html: &str, depth: &mut usize) {
+         if rest.starts_with("!--") {
+             match html[tag..].find("-->") {
+                 Some(end) => at = tag + end + 3,
+-                None => return,
++                None => return underflow,
+             }
+             continue;
+         }
+@@ -1101,13 +1363,22 @@ fn track_open_tables(html: &str, depth: &mut usize) {
+             .is_none_or(|c| c == '>' || c == '/' || c.is_ascii_whitespace());
+         if name[..name_len].eq_ignore_ascii_case("table") && ends_name {
+             if closing {
+-                *depth = depth.saturating_sub(1);
++                if *depth == 0 {
++                    underflow = true;
++                } else {
++                    *depth -= 1;
++                }
+             } else {
+                 *depth += 1;
+             }
+         }
+         at = tag + 1;
+     }
++    underflow
++}
++
++fn track_open_tables(html: &str, depth: &mut usize) {
++    let _ = track_open_tables_checked(html, depth);
+ }
+ 
+ /// Apply an outer block-level inline HTML mark (`<del>`, `<mark>`,
+@@ -1181,25 +1452,51 @@ fn parse_block_children(
+     children: Vec<Node>,
+     cx: &mut NodeContext,
+ ) -> Vec<BlockNode> {
++    parse_block_children_checked(source, children, cx).0
++}
++
++/// Like [`parse_block_children`], also returning `true` if any top-level raw
++/// HTML block left an open `<table>`, closed an unmatched `</table>`, left an
++/// open block-level inline HTML mark, or closed an unmatched inline HTML mark.
++fn parse_block_children_checked(
++    source: &str,
++    children: Vec<Node>,
++    cx: &mut NodeContext,
++) -> (Vec<BlockNode>, bool) {
+     let mut pending: std::collections::VecDeque<Node> = children.into();
+     let mut blocks = Vec::with_capacity(pending.len());
+     let mut open_marks: Vec<(String, TextMark)> = Vec::new();
++    let mut cross_chunk_html = false;
+     while let Some(node) = pending.pop_front() {
+         let mut block = if let Some(joined) = join_open_table(source, &node, &mut pending, cx) {
++            if let Node::Html(html) = &node {
++                let mut depth = 0;
++                if track_open_tables_checked(&html.value, &mut depth) {
++                    cross_chunk_html = true;
++                }
++            }
+             joined
+         } else {
+-            if let Node::Html(html) = &node
+-                && let Some(tag) = inline_html_tag(&html.value, cx)
+-            {
+-                match tag {
+-                    InlineHtmlTag::Open { name, mark } => open_marks.push((name, mark)),
+-                    InlineHtmlTag::Close { name } => {
+-                        if let Some(at) = open_marks.iter().rposition(|(open, _)| *open == name) {
+-                            open_marks.remove(at);
++            if let Node::Html(html) = &node {
++                let mut depth = 0;
++                let underflow = track_open_tables_checked(&html.value, &mut depth);
++                if depth > 0 || underflow {
++                    cross_chunk_html = true;
++                }
++                if let Some(tag) = inline_html_tag(&html.value, cx) {
++                    match tag {
++                        InlineHtmlTag::Open { name, mark } => open_marks.push((name, mark)),
++                        InlineHtmlTag::Close { name } => {
++                            if let Some(at) = open_marks.iter().rposition(|(open, _)| *open == name)
++                            {
++                                open_marks.remove(at);
++                            } else {
++                                cross_chunk_html = true;
++                            }
+                         }
+                     }
++                    continue;
+                 }
+-                continue;
+             }
+             ast_to_node(source, node, cx)
+         };
+@@ -1216,7 +1513,10 @@ fn parse_block_children(
+         }
+         blocks.push(block);
+     }
+-    blocks
++    if !open_marks.is_empty() {
++        cross_chunk_html = true;
++    }
++    (blocks, cross_chunk_html)
+ }
+ 
+ /// The block for `first` (an HTML block opening a table) and the following
+@@ -1292,7 +1592,11 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+         Node::Root(_) => unreachable!("node::Root should be handled separately"),
+         Node::Paragraph(val) => {
+             let mut paragraph = Paragraph::default();
+-            parse_inline_children(&mut paragraph, &val.children, cx);
++            parse_inline_children(
++                &mut InlineSink::from_paragraph(&mut paragraph),
++                &val.children,
++                cx,
++            );
+             // A `<br>` that ends a paragraph does not add an empty last line,
+             // as in HTML; two of them still leave one.
+             if paragraph.children.len() > 1 && ends_with_break(&paragraph) {
+@@ -1361,7 +1665,11 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+         }
+         Node::Heading(val) => {
+             let mut paragraph = Paragraph::default();
+-            parse_inline_children(&mut paragraph, &val.children, cx);
++            parse_inline_children(
++                &mut InlineSink::from_paragraph(&mut paragraph),
++                &val.children,
++                cx,
++            );
+ 
+             BlockNode::Heading {
+                 level: val.depth,
+@@ -1404,16 +1712,18 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+         )),
+         Node::MdxJsxTextElement(val) => {
+             let mut paragraph = Paragraph::default();
++            let mut sink = InlineSink::from_paragraph(&mut paragraph);
+             val.children.iter().for_each(|c| {
+-                parse_paragraph(&mut paragraph, c, cx);
++                parse_paragraph(&mut sink, c, cx);
+             });
+             paragraph.span = new_span(val.position, cx);
+             BlockNode::Paragraph(paragraph)
+         }
+         Node::MdxJsxFlowElement(val) => {
+             let mut paragraph = Paragraph::default();
++            let mut sink = InlineSink::from_paragraph(&mut paragraph);
+             val.children.iter().for_each(|c| {
+-                parse_paragraph(&mut paragraph, c, cx);
++                parse_paragraph(&mut sink, c, cx);
+             });
+             paragraph.span = new_span(val.position, cx);
+             BlockNode::Paragraph(paragraph)
+@@ -1422,13 +1732,16 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+             span: new_span(val.position, cx),
+         },
+         Node::Table(val) => {
+-            let mut table = Table::default();
+-            table.column_aligns = val
+-                .align
+-                .clone()
+-                .into_iter()
+-                .map(|align| align.into())
+-                .collect();
++            let mut table = Table {
++                children: Vec::with_capacity(val.children.len()),
++                column_aligns: val
++                    .align
++                    .clone()
++                    .into_iter()
++                    .map(|align| align.into())
++                    .collect(),
++                ..Default::default()
++            };
+             val.children.iter().for_each(|c| {
+                 if let Node::TableRow(row) = c {
+                     parse_table_row(&mut table, row, cx);
+@@ -1454,7 +1767,11 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+                 },
+             )]));
+ 
+-            parse_inline_children(&mut paragraph, &def.children, cx);
++            parse_inline_children(
++                &mut InlineSink::from_paragraph(&mut paragraph),
++                &def.children,
++                cx,
++            );
+             paragraph.span = new_span(def.position, cx);
+             BlockNode::Paragraph(paragraph)
+         }
+@@ -2285,7 +2602,7 @@ mod tests {
+             .find_map(first_table)
+             .expect("table");
+         let cell = &table.children[0].children[0].children;
+-        assert_eq!(cell.text().as_ref(), "italic and bold");
++        assert_eq!(cell.text(), "italic and bold");
+         assert!(mark_at(cell, "italic").italic);
+         assert!(mark_at(cell, "bold").bold);
+     }
+@@ -2316,4 +2633,109 @@ mod tests {
+         assert!(!mark_at(&paragraph, "foo#bar").tag);
+         assert!(!mark_at(&paragraph, "#inlink").tag);
+     }
++
++    fn sized_markdown(target_bytes: usize) -> String {
++        let mut doc = String::with_capacity(target_bytes + 4096);
++        let mut i = 0usize;
++        while doc.len() < target_bytes {
++            let level = 1 + (i % 4);
++            doc.push_str(&format!(
++                "{} Section {i:05} with *emphasis* and `code`\n\n",
++                "#".repeat(level)
++            ));
++            doc.push_str(&format!(
++                "Paragraph {i} with **bold**, [link {i}](okilum://open/target-{}.md), #tag/{i}, and soft\nwrapped lines.\n\n",
++                i % 32
++            ));
++            match i % 6 {
++                0 => doc.push_str("- item one\n- [x] task done\n\n"),
++                1 => doc.push_str("> quoted line\n>\n> second line\n\n"),
++                2 => doc.push_str("| Col A | Col B |\n| --- | --- |\n| val 1 | val 2 |\n\n"),
++                3 => doc.push_str("```rust\nfn f() -> usize { 42 }\n```\n\n"),
++                4 => doc.push_str("![Figure](file:///vault/fig.png)\n\n"),
++                _ => doc.push_str("A ~~struck~~ and **nested *emph*** span.\n\n"),
++            }
++            i += 1;
++        }
++        doc
++    }
++
++    fn large_md_shape() -> String {
++        let mut doc = String::new();
++        for h in 0..2000usize {
++            let level = 1 + (h % 4);
++            doc.push_str(&format!(
++                "{} Section {h:04} heading with *emphasis*\n\n",
++                "#".repeat(level)
++            ));
++            doc.push_str(&format!(
++                "Paragraph {h} with **bold**, `code`, and Unicode текст. See [target](okilum://open/Target%20{:03}.md).\n\n",
++                h % 100
++            ));
++            if h % 10 == 9 {
++                doc.push_str(&format!("![Figure {h}](file:///vault/fig-{:02}.png)\n\n", h % 20));
++            }
++            if matches!(h, 400 | 800 | 1200 | 1600) {
++                doc.push_str("| C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 |\n|---|---|---|---|---|---|---|---|\n");
++                for r in 0..250 {
++                    doc.push_str(&format!(
++                        "| r{r}c0 value | r{r}c1 value | r{r}c2 value | r{r}c3 value | r{r}c4 value | r{r}c5 value | r{r}c6 value | r{r}c7 value |\n"
++                    ));
++                }
++                doc.push('\n');
++            }
++        }
++        doc
++    }
++
++    #[test]
++    fn parallel_parse_matches_serial_on_large_and_multi_mib_fixtures() {
++        let cases = [
++            ("large_md_shape", large_md_shape()),
++            ("1mib", sized_markdown(1024 * 1024)),
++            ("5mib", sized_markdown(5 * 1024 * 1024)),
++            ("10mib", sized_markdown(10 * 1024 * 1024)),
++        ];
++        for (name, doc) in cases {
++            let mut parallel_cx = NodeContext::default();
++            let options = parallel_cx.markdown_extensions.parse_options();
++            let starts = chunk_starts(&doc, &options);
++            assert!(
++                starts.len() >= 8,
++                "positive control: {name} must be chunked (got {})",
++                starts.len()
++            );
++            let parallel = parse(&doc, &mut parallel_cx).unwrap();
++            let mut serial_cx = NodeContext::default();
++            let serial = parse_single(&doc, &options, &mut serial_cx).unwrap();
++            assert_eq!(parallel.blocks.len(), serial.blocks.len(), "{name}: block count");
++            assert_eq!(parallel, serial, "{name}: ParsedDocument mismatch");
++            assert_eq!(parallel_cx.link_refs, serial_cx.link_refs, "{name}: link_refs");
++        }
++    }
++
++    #[test]
++    fn parallel_parse_falls_back_cleanly_for_cross_chunk_html_and_case_insensitive_tags() {
++        assert!(has_spanning_html_tag("a <SCRIPT>x</SCRIPT>"));
++        assert!(has_spanning_html_tag("a <Pre>x</Pre>"));
++        assert!(has_spanning_html_tag("a <Style>x</Style>"));
++        assert!(has_spanning_html_tag("a <TextArea>x</TextArea>"));
++        assert!(has_spanning_html_tag("a <!-- comment -->"));
++        assert!(has_spanning_html_tag("a <?xml?>"));
++        assert!(!has_spanning_html_tag("a <mark>x</mark> <del>y</del>"));
++
++        let filler = "Filler paragraph with enough prose to cross a chunk boundary.\n\n".repeat(200);
++        for doc in [
++            format!("<del>\n\n{filler}# Heading inside del\n\n{filler}</del>\n"),
++            format!("<table>\n<tr><td>\n\n{filler}# Heading inside table\n\n{filler}</td></tr>\n</table>\n"),
++        ] {
++            let mut parallel_cx = NodeContext::default();
++            let options = parallel_cx.markdown_extensions.parse_options();
++            assert!(chunk_starts(&doc, &options).len() >= 2, "positive control: chunked");
++            let parallel = parse(&doc, &mut parallel_cx).unwrap();
++            let mut serial_cx = NodeContext::default();
++            let serial = parse_single(&doc, &options, &mut serial_cx).unwrap();
++            assert_eq!(parallel, serial);
++        }
++    }
+ }

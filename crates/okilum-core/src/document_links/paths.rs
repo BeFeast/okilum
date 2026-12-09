@@ -76,7 +76,7 @@ pub(crate) fn fallback_links(
     )
 }
 
-fn fallback_after_strict(
+pub(super) fn fallback_after_strict(
     source: &str,
     strict: &[ParsedLink],
     mut resolve_target: impl FnMut(&str) -> ResolvedLink,
@@ -85,13 +85,14 @@ fn fallback_after_strict(
     if !source.contains("](") || !source.contains(' ') {
         return Vec::new();
     }
-    let prose = crate::prose::prose_spans(source);
+    let mut prose: Option<Vec<Range<usize>>> = None;
     let bytes = source.as_bytes();
     let mut candidates = Vec::new();
-    let mut masked = bytes.to_vec();
+    let mut masked: Option<Vec<u8>> = None;
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] != b'[' || (at > 0 && matches!(bytes[at - 1], b'!' | b'[')) {
+    while let Some(rel) = bytes[at..].iter().position(|&b| b == b'[') {
+        at += rel;
+        if at > 0 && matches!(bytes[at - 1], b'!' | b'[') {
             at += 1;
             continue;
         }
@@ -135,20 +136,24 @@ fn fallback_after_strict(
         let end = at + 1;
         let range = target_start..at;
         at = end;
-        if !prose
-            .iter()
-            .any(|span| span.start <= start && end <= span.end)
-        {
-            continue;
-        }
-        if strict
-            .iter()
-            .any(|link| link.range.start < end && link.range.end > start)
-        {
-            continue;
-        }
         let target = &source[range.clone()];
         if !target.contains(' ') || target.trim() != target || target.starts_with('<') {
+            continue;
+        }
+        let prose_ref = prose.get_or_insert_with(|| crate::prose::prose_spans(source));
+        let prose_ix = prose_ref.partition_point(|span| span.end < end);
+        if !prose_ref
+            .get(prose_ix)
+            .is_some_and(|span| span.start <= start && end <= span.end)
+        {
+            continue;
+        }
+        let strict_ix = strict.partition_point(|link| link.range.end <= start);
+        if strict[strict_ix..]
+            .iter()
+            .take_while(|link| link.range.start < end)
+            .any(|link| link.range.end > start)
+        {
             continue;
         }
         let resolved = resolve_target(target);
@@ -159,12 +164,12 @@ fn fallback_after_strict(
         }
         // A second strict parse proves the candidate is a link in this context:
         // fenced/inline code, HTML, escapes and image labels remain excluded.
-        masked[range.clone()].fill(b'x');
+        masked.get_or_insert_with(|| bytes.to_vec())[range.clone()].fill(b'x');
         candidates.push((start..end, range));
     }
-    if candidates.is_empty() {
+    let Some(masked) = masked else {
         return Vec::new();
-    }
+    };
     let masked = String::from_utf8(masked).expect("whole destinations replaced with ASCII");
     parse(&masked)
         .into_iter()
