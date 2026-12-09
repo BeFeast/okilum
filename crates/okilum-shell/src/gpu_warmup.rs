@@ -858,10 +858,10 @@ mod tests {
             .unwrap_or_else(|error| panic!("read {}: {error}", registry.display()))
             .filter_map(|index| {
                 let index = index.ok()?.path();
-                // crates.io only: sparse `index.crates.io-*`, git `github.com-1ecc6299db9ec823`.
+                // crates.io caches: sparse `index.crates.io-*`, git `github.com-<hash>`
+                // (the hash changed across Cargo releases). Every copy is checked.
                 let name = index.file_name()?.to_str()?.to_owned();
-                if !(name.starts_with("index.crates.io-") || name == "github.com-1ecc6299db9ec823")
-                {
+                if !(name.starts_with("index.crates.io-") || name.starts_with("github.com-")) {
                     return None;
                 }
                 let src = index.join(format!("gpui-pre-wgpu-{version}")).join("src");
