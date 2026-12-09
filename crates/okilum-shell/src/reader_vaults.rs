@@ -7,17 +7,19 @@ use std::rc::Rc;
 gpui::actions!(vault_menu, [RevealVault, ShowVaultSettings, ShowAllVaults]);
 
 pub(super) fn bind_keys(cx: &mut App) {
-    let context = Some(reader_actions::READER_CONTEXT);
-    cx.bind_keys([
-        // Reveal vault has no default: ⌥⌘R is Reveal file on macOS (#3110)
-        // and Ctrl+Alt+R is an AltGr chord on Windows and Linux (#2813).
-        KeyBinding::new(
-            reader_actions::VAULT_SETTINGS_KEY,
-            ShowVaultSettings,
-            context,
-        ),
-        KeyBinding::new(reader_actions::SHOW_ALL_VAULTS_KEY, ShowAllVaults, context),
-    ]);
+    // macOS only: ⌘⌥, and ⌘⌥U. On Linux and Windows the vault actions are
+    // menu-only. Ctrl+Alt+letter is AltGr there (#2813), and GPUI reports a
+    // punctuation key with Shift as the shifted symbol without Shift, so
+    // Ctrl+Shift+; or Ctrl+Shift+, could never be typed. Reveal vault has no
+    // default anywhere: ⌥⌘R is Reveal file on macOS (#3110).
+    #[cfg(target_os = "macos")]
+    {
+        let context = Some(reader_actions::READER_CONTEXT);
+        cx.bind_keys([
+            KeyBinding::new("cmd-alt-,", ShowVaultSettings, context),
+            KeyBinding::new("cmd-alt-u", ShowAllVaults, context),
+        ]);
+    }
     vault_switcher::bind_keys(cx);
 }
 

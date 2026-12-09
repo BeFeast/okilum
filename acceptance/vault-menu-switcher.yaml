@@ -60,10 +60,16 @@ steps:
     wait: 0.4
     region: [380, 45, 580, 650]
     text_absent: All vaults
-  - id: open-switcher-by-shortcut
-    keys: [semicolon]
-    mods: [ctrl, shift]
-    wait: 0.5
+  # Linux and Windows have no All vaults shortcut (#2813); reopen it from the menu.
+  - id: reopen-vault-menu
+    click: [90, 22]
+    wait: 1
+    region: *menu
+    text: All vaults
+  - id: reopen-all-vaults
+    click_word: All
+    click_region: *menu
+    wait: 0.6
     region: [425, 85, 505, 60]
     text: All vaults
   - id: filter-after-reopening
