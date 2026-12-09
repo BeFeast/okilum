@@ -172,13 +172,13 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Di
 [target.'cfg(unix)'.dev-dependencies]
 okilum-shell-brain = { path = "../okilum-shell-brain", features = ["test-support"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
-
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Already in the graph through gpui-pre-linux; its `wgpu` builds GPUI's
+# pipelines into Mesa's shader cache before the first window (#3563).
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
 # Frame construction creates many short-lived layout and interaction nodes.
 mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }

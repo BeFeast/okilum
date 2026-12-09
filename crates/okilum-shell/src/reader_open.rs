@@ -1967,6 +1967,9 @@ pub(crate) fn open_reader_window(
         }
     }
     drop(_key_phase);
+    // The first window's renderer then finds its pipelines in Mesa's cache.
+    #[cfg(target_os = "linux")]
+    crate::gpu_warmup::wait(super::reader_diagnostics::trace(cx).as_ref());
     // `open_window` creates the platform window and its renderer, then runs the
     // closure, then draws once. Each step reports its own phase, so the first
     // launch's cost (#1008) is attributed to one of them.

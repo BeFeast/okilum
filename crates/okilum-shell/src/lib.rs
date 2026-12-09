@@ -29,6 +29,8 @@ mod desktop_app_menu;
 mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
+#[cfg(target_os = "linux")]
+mod gpu_warmup;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
 mod linux_sprint;
 mod open_in;
@@ -1187,6 +1189,12 @@ pub fn run() {
     };
     drop(instance_phase);
     let _instance_lock = instance_lock;
+    // Compile GPUI's pipelines into Mesa's shader cache while GPUI starts;
+    // the first window waits for it (#3563).
+    #[cfg(target_os = "linux")]
+    if _instance_lock.is_some() {
+        gpu_warmup::start(&diagnostics);
+    }
     // Only the instance that owns the profile answers paired computers (#2589).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let serves_sync = _instance_lock.is_some();
