@@ -185,6 +185,7 @@ impl Reader {
                 published: true,
                 warm: true,
                 show_progress: false,
+                warm_progress_scheduled: false,
                 opts: Opts {
                     vault: Some(self.vault_root.clone()),
                     index_dir: self.index_dir.clone(),

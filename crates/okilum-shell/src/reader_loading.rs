@@ -51,6 +51,7 @@ pub(crate) struct Loading {
     pub published: bool,
     pub warm: bool,
     pub show_progress: bool,
+    pub warm_progress_scheduled: bool,
     pub opts: Opts,
     pub warnings: Vec<okilum_core::vault::UnreadableEntry>,
     pub network: bool,
@@ -78,6 +79,31 @@ pub(crate) struct FirstReceiver {
 /// The worker usually sends it a few milliseconds after the Reader starts;
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a warm publication should immediately schedule the delayed toolbar
+/// progress indicator (#3689). When a cached search index is already open,
+/// silent background verification stays invisible unless real search/graph
+/// update work begins.
+fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
+    warm && !has_cached_search
+}
+
+/// Background phases that represent real graph or search rebuild work rather
+/// than silent unchanged-vault verification (#3689).
+fn warm_phase_needs_progress(phase: &str) -> bool {
+    phase == "Checking search data"
+        || phase == "Preparing search"
+        || phase == "Preparing search in memory"
+        || phase == "Updating changed notes"
+        || phase.starts_with("Preparing backlinks")
+        || phase.starts_with("Preparing aliases")
+        // Changed or full note reads are real rebuild work; the silent
+        // unchanged-vault phases ("Checking notes", "Checking changed folders")
+        // stay hidden.
+        || phase.starts_with("Reading changed notes")
+        || phase.starts_with("Reading notes")
+        || phase.starts_with("Indexing ·")
+}
 
 enum Event {
     First {
@@ -1012,7 +1038,6 @@ fn prepare_rest_with_io_and_snapshot(
             reconciled: Some(published.clone()),
         })
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
-        progress(send, "Checking search data".into())?;
         // Content-addressed immutable generations need no shared mutable pointer.
         // Concurrent attempts may reuse the same completed bytes, never delete an
         // active index, or publish an older generation over newer data.
@@ -1023,6 +1048,9 @@ fn prepare_rest_with_io_and_snapshot(
             && stats.graph_reused
             && stats.affected.is_empty()
             && snapshot.search_generation.is_some();
+        if !reuse_generation {
+            progress(send, "Checking search data".into())?;
+        }
         let mut fingerprint = (disk_search && !reuse_generation).then(|| {
             let mut fingerprint = Sha256::new();
             fingerprint.update(b"reader-search-v2");
@@ -1968,13 +1996,17 @@ impl Reader {
             ))
         });
         self.searcher = pending.searcher.map(|searcher| Arc::new(*searcher));
+        let has_cached_search = self.searcher.is_some();
         self.loading.as_mut().unwrap().warm = warm;
         self.loading.as_mut().unwrap().show_progress = !warm;
+        self.loading.as_mut().unwrap().warm_progress_scheduled = false;
         if warm {
             // Late Inbox rows must not re-center an already usable warm tree.
             self.inbox_ready_root = Some(self.vault_root.clone());
             self.loading.as_mut().unwrap().phase = "Checking search data".into();
-            self.delay_warm_progress(cx);
+            if warm_publish_needs_progress(warm, has_cached_search) {
+                self.delay_warm_progress(cx);
+            }
         }
         #[cfg(any(unix, windows))]
         {
@@ -2422,8 +2454,15 @@ impl Reader {
         .detach();
     }
 
-    fn delay_warm_progress(&self, cx: &mut Context<Self>) {
-        let generation = self.loading.as_ref().unwrap().generation;
+    fn delay_warm_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(load) = self.loading.as_mut() else {
+            return;
+        };
+        if load.show_progress || load.warm_progress_scheduled {
+            return;
+        }
+        load.warm_progress_scheduled = true;
+        let generation = load.generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -2872,6 +2911,7 @@ impl Reader {
             published: refresh.is_some() && self.document_ready(),
             warm: refresh.is_some() && self.vault.inventory_scanned,
             show_progress: !(refresh.is_some() && self.vault.inventory_scanned),
+            warm_progress_scheduled: false,
             opts: opts.clone(),
             warnings,
             network,
@@ -2884,7 +2924,9 @@ impl Reader {
         self.watch_network_progress(cx);
         if self.loading.as_ref().unwrap().warm {
             self.loading.as_mut().unwrap().phase = "Checking search data".into();
-            self.delay_warm_progress(cx);
+            if warm_publish_needs_progress(true, self.searcher.is_some()) {
+                self.delay_warm_progress(cx);
+            }
         }
         self.pane.navigation.preparation_generation =
             self.pane.navigation.preparation_generation.wrapping_add(1);
@@ -3270,10 +3312,21 @@ impl Reader {
                 self.loading.as_mut().unwrap().limited_external_refresh |= limited;
             }
             Event::Progress(phase) => {
-                let load = self.loading.as_mut().unwrap();
-                load.progress_revision = load.progress_revision.wrapping_add(1);
-                if !load.warm {
-                    load.phase = phase;
+                let schedule_warm = {
+                    let load = self.loading.as_mut().unwrap();
+                    load.progress_revision = load.progress_revision.wrapping_add(1);
+                    if !load.warm {
+                        load.phase = phase;
+                        false
+                    } else if warm_phase_needs_progress(&phase) {
+                        load.phase = phase;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if schedule_warm {
+                    self.delay_warm_progress(cx);
                 }
             }
             Event::PanelPreferences {
@@ -6457,17 +6510,13 @@ mod tests {
         reader.read_with(visual, |v, _| {
             assert_eq!(v.quick_open.rows[0].path, "folder/old.md")
         });
-        visual.executor().advance_clock(Duration::from_millis(499));
-        visual.run_until_parked();
-        reader.read_with(visual, |v, _| {
-            assert!(!v.loading.as_ref().unwrap().show_progress)
-        });
-        visual.executor().advance_clock(Duration::from_millis(1));
+        visual.executor().advance_clock(Duration::from_millis(500));
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let (content, selected, tree_offset) = reader.read_with(visual, |v, cx| {
-            assert!(v.loading.as_ref().unwrap().show_progress);
-            assert_eq!(v.loading.as_ref().unwrap().phase, "Checking search data");
+            // Cached search is already open and no rebuild has started yet, so
+            // silent warm verification must not show "Checking search data" (#3689).
+            assert!(!v.loading.as_ref().unwrap().show_progress);
             let selected = v.pane.content.read(cx).selected_text();
             assert!(
                 !selected.is_empty(),
@@ -6562,6 +6611,218 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    fn warm_progress_policy_suppresses_silent_checks_and_shows_real_search_work() {
+        assert!(!warm_publish_needs_progress(false, false));
+        assert!(!warm_publish_needs_progress(false, true));
+        assert!(!warm_publish_needs_progress(true, true));
+        assert!(warm_publish_needs_progress(true, false));
+
+        for silent in [
+            "Watching for changes",
+            "Discovering notes · 7,989 notes",
+            "Checking notes · 7,989 notes",
+            "Checking changed folders · 40 notes",
+            "Checking changed notes · 40 notes",
+        ] {
+            assert!(
+                !warm_phase_needs_progress(silent),
+                "{silent:?} should remain silent on a warm launch"
+            );
+        }
+        for active in [
+            "Checking search data",
+            "Preparing search",
+            "Preparing search in memory",
+            "Updating changed notes",
+            "Preparing backlinks",
+            "Preparing backlinks · 12 notes",
+            "Indexing · 42 notes",
+            "Reading changed notes · 3,000 notes",
+            "Reading notes · 7,989 notes",
+            "Preparing aliases · 7,989 notes",
+        ] {
+            assert!(
+                warm_phase_needs_progress(active),
+                "{active:?} should schedule warm progress"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn warm_launch_with_missing_search_cache_shows_progress_after_delay(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let fixture =
+            std::env::temp_dir().join(format!("okilum-warm-cold-search-{}", uuid::Uuid::new_v4()));
+        let root = fixture.join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "# Warm note\n\nSearchable body.").unwrap();
+        let cache = fixture.join("cache");
+        let opts = Opts {
+            vault: Some(root.clone()),
+            index_dir: Some(cache.clone()),
+            session_directory: Some(fixture.join("state")),
+            ..Default::default()
+        };
+        let (send, _receive) = async_channel::unbounded();
+        drop(
+            prepare_rest(
+                &root,
+                &Opts {
+                    note: Some("note.md".into()),
+                    ..opts.clone()
+                },
+                &Cancellation::default(),
+                &send,
+            )
+            .unwrap(),
+        );
+        // Remove the persisted search generation so warm launch has no usable searcher.
+        std::fs::remove_dir_all(cache.join("generations")).unwrap();
+
+        let (release, hold) = async_channel::bounded(1);
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        preparation_hold: Some(hold),
+                        ..opts
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            let load = v.loading.as_ref().unwrap();
+            assert!(load.active && load.warm);
+            assert!(
+                v.searcher.is_none(),
+                "missing cache leaves search unavailable"
+            );
+            assert!(!load.show_progress);
+        });
+        visual.executor().advance_clock(Duration::from_millis(499));
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            assert!(!v.loading.as_ref().unwrap().show_progress);
+        });
+        visual.executor().advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            let load = v.loading.as_ref().unwrap();
+            assert!(load.show_progress);
+            assert_eq!(load.phase, "Checking search data");
+        });
+        release.try_send(()).unwrap();
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            assert!(!v.loading.as_ref().unwrap().active);
+            assert!(v.searcher.is_some());
+        });
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[gpui::test]
+    fn warm_launch_with_cached_search_shows_progress_only_on_real_search_rebuild(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let fixture =
+            std::env::temp_dir().join(format!("okilum-warm-rebuild-{}", uuid::Uuid::new_v4()));
+        let root = fixture.join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "# Warm note\n\nSearchable body.").unwrap();
+        let opts = Opts {
+            vault: Some(root.clone()),
+            index_dir: Some(fixture.join("cache")),
+            session_directory: Some(fixture.join("state")),
+            ..Default::default()
+        };
+        let (send, _receive) = async_channel::unbounded();
+        drop(
+            prepare_rest(
+                &root,
+                &Opts {
+                    note: Some("note.md".into()),
+                    ..opts.clone()
+                },
+                &Cancellation::default(),
+                &send,
+            )
+            .unwrap(),
+        );
+
+        let (release, hold) = async_channel::bounded(1);
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        preparation_hold: Some(hold),
+                        ..opts
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            let load = v.loading.as_ref().unwrap();
+            assert!(load.active && load.warm);
+            assert!(v.searcher.is_some());
+            assert!(!load.show_progress);
+        });
+        reader.update_in(visual, |v, window, cx| {
+            let generation = v.loading.as_ref().unwrap().generation;
+            v.apply_preparation_event(
+                generation,
+                Event::Progress("Preparing search".into()),
+                window,
+                cx,
+            );
+        });
+        visual.executor().advance_clock(Duration::from_millis(499));
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            assert!(!v.loading.as_ref().unwrap().show_progress);
+        });
+        visual.executor().advance_clock(Duration::from_millis(1));
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            let load = v.loading.as_ref().unwrap();
+            assert!(load.show_progress);
+            assert_eq!(load.phase, "Preparing search");
+        });
+        release.try_send(()).unwrap();
+        visual.run_until_parked();
+        reader.read_with(visual, |v, _| {
+            assert!(!v.loading.as_ref().unwrap().active);
+        });
         visual.update(|window, _| window.remove_window());
         visual.run_until_parked();
         std::fs::remove_dir_all(fixture).unwrap();
