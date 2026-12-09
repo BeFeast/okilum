@@ -40,7 +40,7 @@
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_wgpu::wgpu;
@@ -427,11 +427,13 @@ fn warm(forced: bool) -> serde_json::Value {
     };
     // Every pipeline compiled and the device is gone. Markers of other
     // drivers or cache directories stay: another instance may use them.
-    if let Some(marker) = marker
-        && let Some(dir) = marker.parent()
-        && std::fs::create_dir_all(dir).is_ok()
-    {
-        let _ = std::fs::write(&marker, b"");
+    if let Some(marker) = marker {
+        if marker
+            .parent()
+            .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+        {
+            let _ = std::fs::write(&marker, b"");
+        }
     }
     serde_json::json!({
         "outcome": "built",
