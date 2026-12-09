@@ -6,7 +6,7 @@ pub mod incremental;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::sync::Arc;
 #[cfg(any(not(windows), test))]
 use std::time::UNIX_EPOCH;
@@ -699,6 +699,7 @@ impl StartupSnapshot {
                 "Invalid Reader startup primary identity"
             );
         }
+        verify_startup_manifest_crc(&bytes)?;
         snapshot.latest = latest_primary(base, &snapshot.root);
         if let Some(delta) = &delta {
             delta.apply_startup(&mut snapshot);
@@ -1153,8 +1154,9 @@ impl Snapshot {
         );
         file.flush()?;
         file.persist(base.join(SNAPSHOT_FILE))?;
-        // Remove the superseded v6 JSON source bank only after atomic persist succeeds.
+        // Remove any superseded v6 JSON source bank or obsolete delta only after atomic persist succeeds.
         let _ = std::fs::remove_file(base.join(LEGACY_SNAPSHOT_FILE));
+        let _ = std::fs::remove_file(base.join("reader-delta.json"));
         Ok(())
     }
 }
@@ -1654,10 +1656,35 @@ fn finish_reconcile(
     Ok((vault, snapshot, stats))
 }
 
-/// Fast prefix verification for `reader-startup.json`: when the source bank is
-/// already persisted unchanged, matching `(schema, source_id, search_generation,
-/// primary_path, root)` at the start of the file proves the manifest already
-/// matches without re-serialising and comparing the whole inventory/graph JSON.
+/// Verify the full-file CRC32 envelope on `reader-startup.json` (`{"crc32":<u32>,...}`).
+/// Returns `Ok(Some(rest))` where `rest` is the JSON object body after `{"crc32":<u32>,`
+/// when present and valid, `Err` when present and corrupt, or `Ok(None)` if absent.
+fn verify_startup_manifest_crc(bytes: &[u8]) -> Result<Option<&[u8]>> {
+    const PREFIX: &[u8] = br#"{"crc32":"#;
+    let Some(after_prefix) = bytes.strip_prefix(PREFIX) else {
+        return Ok(None);
+    };
+    let Some(comma) = after_prefix.iter().position(|&b| b == b',') else {
+        bail!("Truncated Reader startup manifest checksum header");
+    };
+    let expected: u32 = std::str::from_utf8(&after_prefix[..comma])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .context("Invalid Reader startup manifest checksum value")?;
+    let rest = &after_prefix[comma + 1..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(b"{");
+    hasher.update(rest);
+    ensure!(
+        hasher.finalize() == expected,
+        "Corrupt Reader startup manifest checksum"
+    );
+    Ok(Some(rest))
+}
+
+/// Validate `reader-startup.json` integrity and identity before skipping a
+/// rewrite on unchanged warm restarts: checks the full-file CRC32 over the
+/// entire manifest plus exact `(schema, source_id, search_generation, primary_path, root)`.
 fn startup_manifest_matches(base: &Path, snapshot: &Snapshot, primary_path: Option<&str>) -> bool {
     let path = base.join("reader-startup.json");
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -1675,22 +1702,20 @@ fn startup_manifest_matches(base: &Path, snapshot: &Snapshot, primary_path: Opti
     }) else {
         return false;
     };
-    if prefix.pop() != Some(b'}') {
+    if prefix.first() != Some(&b'{') || prefix.pop() != Some(b'}') {
         return false;
     }
     prefix.push(b',');
-    if meta.len() <= prefix.len() as u64 {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Ok(bytes) = std::fs::read(&path) else {
         return false;
     };
-    let mut actual = vec![0u8; prefix.len()];
-    if file.read_exact(&mut actual).is_err() || actual != prefix {
+    if bytes.len() as u64 > MAX_BYTES {
         return false;
     }
-    let mut last = [0u8; 1];
-    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] == b'}'
+    let Ok(Some(rest)) = verify_startup_manifest_crc(&bytes) else {
+        return false;
+    };
+    rest.starts_with(&prefix[1..])
 }
 
 pub fn save_complete(snapshot: &Snapshot, vault: &Vault, base: &Path) -> Result<()> {
@@ -1747,7 +1772,16 @@ pub fn save_provisional(
         previous: None,
         latest: None,
     };
-    let bytes = serde_json::to_vec(&startup)?;
+    let body_bytes = serde_json::to_vec(&startup)?;
+    ensure!(
+        body_bytes.first() == Some(&b'{'),
+        "Unexpected StartupSnapshot JSON envelope"
+    );
+    let crc = crc32fast::hash(&body_bytes);
+    let crc_prefix = format!(r#"{{"crc32":{crc},"#);
+    let mut bytes = Vec::with_capacity(crc_prefix.len() + body_bytes.len() - 1);
+    bytes.extend_from_slice(crc_prefix.as_bytes());
+    bytes.extend_from_slice(&body_bytes[1..]);
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "Startup snapshot exceeds size limit"
@@ -3876,9 +3910,57 @@ mod tests {
         std::fs::write(root.join("a.md"), "# Alpha\n[[b]]").unwrap();
         std::fs::write(root.join("b.md"), "# Beta").unwrap();
 
-        // 1. Legacy v6 JSON source bank without binary file -> clean miss + full rebuild + cleanup.
+        // 1. Valid v6 JSON source bank + corrupt-Base64 v6 delta without binary file ->
+        // clean miss + full rebuild + cleanup of both legacy bank and bad delta, followed
+        // by a clean second launch hitting both startup manifest and binary bank.
+        let canonical = super::canonical_root(&root).unwrap();
         let legacy = cache.join(LEGACY_SNAPSHOT_FILE);
-        std::fs::write(&legacy, r#"{"schema":6,"root":"/old","id":"legacy"}"#).unwrap();
+        let legacy_bank = serde_json::json!({
+            "schema": 6,
+            "root": canonical,
+            "folders": crate::vault_conventions::Folders::default(),
+            "nested_boundaries": super::NestedBoundaries::default(),
+            "id": "legacy-v6-snapshot-id",
+            "entries": [
+                {"path": "a.md", "kind": "Markdown"},
+                {"path": "b.md", "kind": "Markdown"}
+            ],
+            "links": {
+                "b.md": [{
+                    "path": "a.md",
+                    "title": "a",
+                    "context": "[[b]]",
+                    "link": "[[b]]",
+                    "ambiguous": false,
+                    "property": null
+                }]
+            },
+            "aliases": {},
+            "sources": {
+                "a.md": {"stamp": null, "bytes": STANDARD.encode(b"# Alpha\n[[b]]")},
+                "b.md": {"stamp": null, "bytes": STANDARD.encode(b"# Beta")}
+            },
+            "unreadable": [],
+            "search_generation": null
+        });
+        std::fs::write(&legacy, serde_json::to_vec(&legacy_bank).unwrap()).unwrap();
+        let bad_v6_delta = serde_json::json!({
+            "schema": 6,
+            "root": canonical,
+            "source_id": "legacy-v6-snapshot-id",
+            "entries": {},
+            "sources": {
+                "a.md": {"stamp": null, "bytes": "!!!not-valid-base64!!!"}
+            },
+            "aliases": {},
+            "links": {},
+            "graph_sources": [],
+            "unreadable": [],
+            "search_generation": null
+        });
+        let delta_path = cache.join("reader-delta.json");
+        std::fs::write(&delta_path, serde_json::to_vec(&bad_v6_delta).unwrap()).unwrap();
+        assert!(StartupSnapshot::load(&cache, &root).is_err());
         assert!(Snapshot::load(&cache, &root).is_none());
         let (vault, rebuilt, stats) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         assert_eq!((stats.read, stats.reused), (2, 0));
@@ -3888,8 +3970,21 @@ mod tests {
             !legacy.exists(),
             "superseded reader-snapshot.json removed after atomic persist"
         );
+        assert!(
+            !delta_path.exists(),
+            "obsolete reader-delta.json retired after rebuild"
+        );
+        // Even if a bad v6 delta reappears beside a v7 snapshot, Delta::load checks
+        // schema/root/source_id BEFORE decoding Base64 so second launch still hits both caches.
+        std::fs::write(&delta_path, serde_json::to_vec(&bad_v6_delta).unwrap()).unwrap();
+        let startup2 = StartupSnapshot::load(&cache, &root).unwrap();
+        assert_eq!(startup2.source("a.md").as_deref(), Some("# Alpha\n[[b]]"));
         let loaded = Snapshot::load_checked(&cache, &root).unwrap();
         assert_eq!(loaded.display_title("a.md"), Some("Alpha"));
+        let (_, _, warm_stats) =
+            reconcile(&root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((warm_stats.read, warm_stats.reused), (0, 2));
+        let _ = std::fs::remove_file(&delta_path);
 
         // 2. Old binary format version inside reader-snapshot.bin -> clean miss + full rebuild.
         let bin = cache.join(SNAPSHOT_FILE);
@@ -3934,27 +4029,48 @@ mod tests {
         let mut bad_magic = good.clone();
         bad_magic[0] = b'X';
         let mut bogus_header_len = good.clone();
-        bogus_header_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        bogus_header_len[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
         let mut trailing = good.clone();
         trailing.push(0xAA);
         let mut bad_payload: Vec<Vec<u8>> = vec![
             vec![],
             good[..4].to_vec(),
             good[..16].to_vec(),
-            good[..24].to_vec(),
+            good[..32].to_vec(),
             good[..good.len() / 2].to_vec(),
             good[..good.len() - 1].to_vec(),
             bad_magic,
             bogus_header_len,
             trailing,
         ];
-        // Corrupt the final source payload length to trigger bounds rejection without OOM.
+        // Corrupt the entries count to verify header/payload checksum and bounds rejection.
+        let header_len = u32::from_le_bytes(good[28..32].try_into().unwrap()) as usize;
+        let entries_offset = binary::PREFIX_LEN + header_len;
         let mut bad_entries_count = good.clone();
-        let header_len = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
-        let entries_offset = 16 + header_len;
         bad_entries_count[entries_offset..entries_offset + 4]
             .copy_from_slice(&u32::MAX.to_le_bytes());
         bad_payload.push(bad_entries_count);
+
+        // Length-preserving single-byte corruption of the persisted title in payload.
+        let payload_slice = &good[entries_offset..];
+        let title_needle = b"Healthy Note";
+        let title_rel = payload_slice
+            .windows(title_needle.len())
+            .position(|w| w == title_needle)
+            .expect("persisted title bytes in payload");
+        let mut bad_title = good.clone();
+        bad_title[entries_offset + title_rel] = b'X';
+        bad_payload.push(bad_title);
+
+        // Length-preserving single-byte corruption of the cached source body in payload.
+        let body_needle = b"# Healthy Note\n\nbody";
+        let body_rel = payload_slice
+            .windows(body_needle.len())
+            .position(|w| w == body_needle)
+            .expect("persisted body bytes in payload");
+        let mut bad_body = good.clone();
+        bad_body[entries_offset + body_rel + body_needle.len() - 1] = b'x';
+        bad_payload.push(bad_body);
 
         for (case, payload) in bad_payload.iter().enumerate() {
             std::fs::write(&bin, payload).unwrap();
@@ -4040,12 +4156,48 @@ mod tests {
                 .same_metadata(&after_b_rev),
             "edited note rewrites reader-startup.json"
         );
+        // Damaging the middle of reader-startup.json (either invalid JSON or a
+        // same-length Base64 change in `primary`) must fail StartupSnapshot::load
+        // AND be repaired by the next unchanged warm reconcile + save_provisional.
+        let healthy_manifest = std::fs::read(&startup_path).unwrap();
+        let mut damaged_mid = healthy_manifest.clone();
+        let mid = damaged_mid.len() / 2;
+        damaged_mid[mid] = b'!';
+        std::fs::write(&startup_path, &damaged_mid).unwrap();
+        assert!(StartupSnapshot::load(&cache, &root).is_err());
+        let loaded = Snapshot::load_checked(&cache, &root).unwrap();
+        let (repaired_vault, repaired, stats) =
+            reconcile(&root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (0, 2));
+        save_provisional(&repaired, &repaired_vault, &cache, Some("b.md")).unwrap();
         assert_eq!(
             StartupSnapshot::load(&cache, &root)
                 .unwrap()
                 .source("b.md")
                 .as_deref(),
-            Some("# B edited")
+            Some("# B edited"),
+            "unchanged warm reconcile repaired middle-damaged reader-startup.json"
+        );
+
+        // Length-preserving valid-Base64 flip inside `primary` is also caught and repaired.
+        let b64_needle = STANDARD.encode(b"# B edited");
+        let current_manifest = std::fs::read(&startup_path).unwrap();
+        let pos = current_manifest
+            .windows(b64_needle.len())
+            .position(|w| w == b64_needle.as_bytes())
+            .expect("base64 primary bytes in startup manifest");
+        let mut flipped_b64 = current_manifest.clone();
+        flipped_b64[pos] = if flipped_b64[pos] == b'A' { b'B' } else { b'A' };
+        std::fs::write(&startup_path, &flipped_b64).unwrap();
+        assert!(StartupSnapshot::load(&cache, &root).is_err());
+        save_provisional(&repaired, &repaired_vault, &cache, Some("b.md")).unwrap();
+        assert_eq!(
+            StartupSnapshot::load(&cache, &root)
+                .unwrap()
+                .source("b.md")
+                .as_deref(),
+            Some("# B edited"),
+            "unchanged warm reconcile repaired Base64-flipped reader-startup.json"
         );
     }
 }

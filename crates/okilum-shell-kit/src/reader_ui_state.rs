@@ -458,6 +458,8 @@ struct Store {
     serial: Arc<AtomicU64>,
     writer: Arc<std::sync::Mutex<()>>,
     written: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    flush_gate: Arc<async_lock::Mutex<()>>,
     pending: Option<Task<()>>,
 }
 
@@ -612,6 +614,8 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         serial: Arc::default(),
         writer: Arc::new(std::sync::Mutex::new(())),
         written: Arc::default(),
+        #[cfg(any(test, feature = "test-support"))]
+        flush_gate: Arc::new(async_lock::Mutex::new(())),
         pending: None,
     });
     cx.on_app_quit(|cx| {
@@ -1257,31 +1261,60 @@ fn schedule(cx: &mut App) {
 
 /// Immediately dispatch a durable background flush using the exact same atomic
 /// temp-write, `sync_all`, rename, and directory `sync_all` path without
-/// stalling the UI thread. Serialized with debounced writes and drained by
-/// `flush` and `prepare_for_restart`.
-pub fn flush_async(cx: &mut App) {
-    let Some((writer, written)) = cx
+/// stalling the UI thread. Callers that must wait for durability before
+/// replacing state (e.g. vault switch) await the returned `Task`.
+pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
+    let Some((writer, written, blocked)) = cx
         .try_global::<Store>()
-        .map(|store| (store.writer.clone(), store.written.clone()))
+        .map(|store| (store.writer.clone(), store.written.clone(), store.blocked))
     else {
-        return;
+        return Task::ready(Ok(()));
     };
+    if blocked {
+        return Task::ready(Err(anyhow::anyhow!("Reader state storage is unavailable")));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let gate = cx.global::<Store>().flush_gate.clone();
     cx.global_mut::<Store>().pending.take();
     let Some(job) = job(cx).filter(|job| job.generation > 0) else {
-        return;
+        return cx.spawn(async move |cx| {
+            #[cfg(any(test, feature = "test-support"))]
+            let _gate = gate.lock().await;
+            cx.background_executor()
+                .spawn(async move {
+                    drop(writer.lock());
+                })
+                .await;
+            Ok(())
+        });
     };
     let generation = job.generation;
     cx.spawn(async move |cx| {
+        #[cfg(any(test, feature = "test-support"))]
+        let _gate = gate.lock().await;
         let result = cx
             .background_executor()
             .spawn(async move { job.run_serialized(&writer, &written, true) })
             .await;
         match result {
-            Ok(_) => cx.update(|cx| mark_saved(generation, cx)),
-            Err(error) => diagnostic_error!("Cannot flush UI state: {error:#}"),
+            Ok(_) => {
+                cx.update(|cx| mark_saved(generation, cx));
+                Ok(())
+            }
+            Err(error) => {
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+                Err(error)
+            }
         }
     })
-    .detach();
+}
+
+/// Hold the async flush gate in tests to simulate a slow background fsync
+/// without deadlocking GPUI's cooperative test executor.
+#[cfg(any(test, feature = "test-support"))]
+pub fn block_flush_async_for_test(cx: &App) -> Option<async_lock::MutexGuardArc<()>> {
+    cx.try_global::<Store>()
+        .map(|store| store.flush_gate.lock_arc_blocking())
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -3679,7 +3712,7 @@ mod tests {
                 true,
                 cx,
             );
-            flush_async(cx);
+            flush_async(cx).detach();
             // A follow-up mutation (like the newly switched vault recording state)
             // must not cancel the already-dispatched vault-switch durable flush.
             record(
