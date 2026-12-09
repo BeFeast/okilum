@@ -2,7 +2,7 @@
 use super::*;
 use gpui::SharedString;
 use gpui_base::input::HighlightStyleResolver;
-use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
+use gpui_component::highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter};
 use gpui_component::Rope;
 
 type Captures = Vec<(Range<usize>, SharedString)>;
@@ -12,6 +12,8 @@ pub struct CodeSyntax {
     source: Option<SourceSnapshot>,
     spans: Captures,
     ranges: Vec<Range<usize>>,
+    /// Slice of `spans` belonging to each corresponding block in `ranges`.
+    block_spans: Vec<Range<usize>>,
     // Local coordinates, reusable only inside a current retained CodeBlock.
     blocks: HashMap<Arc<str>, Option<Captures>>,
 }
@@ -34,92 +36,99 @@ impl CodeSyntax {
             return Self::default();
         }
 
-        // Parse a same-length copy with lowercase language names. The registry
-        // owns only the fixed aliases installed by the app, never authored keys.
-        // ASCII lowercasing preserves every byte offset and authored source.
-        let mut parsing_text = None;
-        for marker in classified
-            .decorations_for(&snapshot)
-            .unwrap_or_default()
-            .iter()
-            .filter(|marker| {
+        let decorations = classified.decorations_for(&snapshot).unwrap_or_default();
+        let (per_block, total_spans) = if let Some(fast) =
+            try_unregistered_fenced_captures(source, &blocks, decorations)
+        {
+            fast
+        } else {
+            // Parse a same-length copy with lowercase language names. The registry
+            // owns only the fixed aliases installed by the app, never authored keys.
+            // ASCII lowercasing preserves every byte offset and authored source.
+            let mut parsing_text = None;
+            for marker in decorations.iter().filter(|marker| {
                 matches!(
                     marker.kind,
                     source_classifier::decorations::Kind::CodeBlock { fenced: true }
                 )
-            })
-        {
-            let Some(header) = source
-                .text
-                .get(marker.range.clone())
-                .and_then(|s| s.lines().next())
-            else {
-                continue;
-            };
-            let Some(start) = header.find(['`', '~']) else {
-                continue;
-            };
-            let fence = header.as_bytes()[start];
-            let width = header.as_bytes()[start..]
-                .iter()
-                .take_while(|b| **b == fence)
-                .count();
-            if width < 3 {
-                continue;
-            }
-            let info = &header[start + width..];
-            let Some(authored) = info.split_whitespace().next() else {
-                continue;
-            };
-            if authored.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                let language_start =
-                    marker.range.start + start + width + info.len() - info.trim_start().len();
-                parsing_text
-                    .get_or_insert_with(|| source.text.to_string())
-                    .replace_range(
-                        language_start..language_start + authored.len(),
-                        &authored.to_ascii_lowercase(),
-                    );
-            }
-        }
-
-        let text = Rope::from_str(parsing_text.as_deref().unwrap_or(&source.text));
-        let mut highlighter = SyntaxHighlighter::new("markdown");
-        highlighter.update(None, &text, None);
-        let mut spans = Vec::new();
-        'captures: for (range, name) in highlighter.semantic_spans(&(0..source.text.len())) {
-            let first = blocks.partition_point(|block| block.end <= range.start);
-            for block in blocks[first..]
-                .iter()
-                .take_while(|block| block.start < range.end)
-            {
-                let clipped = range.start.max(block.start)..range.end.min(block.end);
-                if clipped.is_empty() {
+            }) {
+                let Some(header) = source
+                    .text
+                    .get(marker.range.clone())
+                    .and_then(|s| s.lines().next())
+                else {
+                    continue;
+                };
+                let Some(start) = header.find(['`', '~']) else {
+                    continue;
+                };
+                let fence = header.as_bytes()[start];
+                let width = header.as_bytes()[start..]
+                    .iter()
+                    .take_while(|b| **b == fence)
+                    .count();
+                if width < 3 {
                     continue;
                 }
-                if spans.len() == source_classifier::MAX_STYLES_AND_REASONS {
-                    break 'captures;
+                let info = &header[start + width..];
+                let Some(authored) = info.split_whitespace().next() else {
+                    continue;
+                };
+                if authored.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let language_start =
+                        marker.range.start + start + width + info.len() - info.trim_start().len();
+                    parsing_text
+                        .get_or_insert_with(|| source.text.to_string())
+                        .replace_range(
+                            language_start..language_start + authored.len(),
+                            &authored.to_ascii_lowercase(),
+                        );
                 }
-                spans.push((clipped, name.clone()));
             }
-        }
+
+            let text = Rope::from_str(parsing_text.as_deref().unwrap_or(&source.text));
+            let mut highlighter = SyntaxHighlighter::new("markdown");
+            highlighter.update(None, &text, None);
+            let mut per_block: Vec<Captures> = vec![Vec::new(); blocks.len()];
+            let mut total_spans = 0usize;
+            'captures: for (range, name) in highlighter.semantic_spans(&(0..source.text.len())) {
+                let first = blocks.partition_point(|block| block.end <= range.start);
+                for (offset, block) in blocks[first..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(_, block)| block.start < range.end)
+                {
+                    let clipped = range.start.max(block.start)..range.end.min(block.end);
+                    if clipped.is_empty() {
+                        continue;
+                    }
+                    if total_spans == source_classifier::MAX_STYLES_AND_REASONS {
+                        break 'captures;
+                    }
+                    total_spans += 1;
+                    per_block[first + offset].push((
+                        clipped.start - block.start..clipped.end - block.start,
+                        name.clone(),
+                    ));
+                }
+            }
+            (per_block, total_spans)
+        };
         let mut local_blocks: HashMap<Arc<str>, Option<Captures>> = HashMap::new();
-        let mut ordered_spans = Vec::with_capacity(spans.len());
-        for block in &blocks {
-            let captures: Captures = spans
-                .iter()
-                .filter(|(r, _)| block.start <= r.start && r.end <= block.end)
-                .map(|(r, name)| (r.start - block.start..r.end - block.start, name.clone()))
-                .collect();
+        let mut ordered_spans = Vec::with_capacity(total_spans);
+        let mut block_spans = Vec::with_capacity(blocks.len());
+        for (block, captures) in blocks.iter().zip(per_block) {
             // Host captures precede all injected-language captures in the
             // parser's output. Normalize both exact and retained publications
             // to block order, preserving precedence within each block, so a
             // prose edit cannot reorder unchanged metric-style inventories.
+            let span_start = ordered_spans.len();
             ordered_spans.extend(
                 captures
                     .iter()
                     .map(|(r, name)| (block.start + r.start..block.start + r.end, name.clone())),
             );
+            block_spans.push(span_start..ordered_spans.len());
             let bytes: Arc<str> = source.text[block.clone()].into();
             match local_blocks.entry(bytes) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -136,6 +145,7 @@ impl CodeSyntax {
             source: Some(source.clone()),
             spans: ordered_spans,
             ranges: blocks,
+            block_spans,
             blocks: local_blocks,
         }
     }
@@ -204,7 +214,8 @@ impl CodeSyntax {
                 let Some(edit) = source.text.edit_since(old.text.id()) else {
                     return;
                 };
-                for block in &self.ranges {
+                let current_styles = current.styles();
+                for (block, span_range) in self.ranges.iter().zip(&self.block_spans) {
                     let mapped = if block.end <= edit.old.start {
                         Some(block.clone())
                     } else if block.start >= edit.old.end {
@@ -213,18 +224,15 @@ impl CodeSyntax {
                         None
                     };
                     let Some(mapped) = mapped.filter(|range| {
-                        current
-                            .styles()
+                        let first = current_styles.partition_point(|s| s.range.start < range.start);
+                        current_styles[first..]
                             .iter()
-                            .any(|s| s.style == Style::CodeBlock && &s.range == range)
+                            .take_while(|s| s.range.start == range.start)
+                            .any(|s| s.style == Style::CodeBlock && s.range == *range)
                     }) else {
                         continue;
                     };
-                    for (range, name) in self
-                        .spans
-                        .iter()
-                        .filter(|(r, _)| block.start <= r.start && r.end <= block.end)
-                    {
+                    for (range, name) in &self.spans[span_range.clone()] {
                         append(
                             mapped.start + range.start - block.start
                                 ..mapped.start + range.end - block.start,
@@ -261,6 +269,115 @@ impl CodeSyntax {
             }
         }
     }
+}
+
+/// Exact host-Markdown captures for documents whose code blocks are all
+/// top-level fenced blocks with unregistered languages (for example plain
+/// `text` or unlabeled fences). Avoids parsing tens of KiB with
+/// `tree-sitter-markdown` when no injected grammar can match.
+fn try_unregistered_fenced_captures(
+    source: &SourceSnapshot,
+    blocks: &[Range<usize>],
+    decorations: &[source_classifier::decorations::Marker],
+) -> Option<(Vec<Captures>, usize)> {
+    let fenced: Vec<&Range<usize>> = decorations
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.kind,
+                source_classifier::decorations::Kind::CodeBlock { fenced: true }
+            )
+        })
+        .map(|m| &m.range)
+        .collect();
+    if fenced.len() != blocks.len() {
+        return None;
+    }
+    let registry = LanguageRegistry::singleton();
+    let literal = SharedString::new_static("text.literal");
+    let delimiter = SharedString::new_static("punctuation.delimiter");
+    let none = SharedString::new_static("none");
+    let mut per_block: Vec<Captures> = Vec::with_capacity(blocks.len());
+    let mut total_spans = 0usize;
+    for (block, marker) in blocks.iter().zip(fenced) {
+        if block.is_empty() || block.start != marker.start || marker.end > block.end {
+            return None;
+        }
+        let raw = source.text.get(block.clone())?;
+        if !raw[marker.end - block.start..]
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return None;
+        }
+        let first_nl = raw.find('\n');
+        let header = first_nl.map_or(raw, |i| &raw[..i]).trim_end_matches('\r');
+        // Restrict to top-level unindented fences so `fenced_code_block` always
+        // starts at byte 0 and cannot emit container `block_continuation` captures.
+        if header.starts_with([' ', '\t']) {
+            return None;
+        }
+        let fence = *header.as_bytes().first()?;
+        if !matches!(fence, b'`' | b'~') {
+            return None;
+        }
+        let width = header.bytes().take_while(|&b| b == fence).count();
+        if width < 3 {
+            return None;
+        }
+        let info = header[width..].trim();
+        if !info.is_empty() {
+            if !info
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+            {
+                return None;
+            }
+            let authored = info.split_whitespace().next()?;
+            if registry
+                .language(&authored.to_ascii_lowercase())
+                .is_some_and(|cfg| cfg.has_grammar())
+            {
+                return None;
+            }
+        }
+        let body_trimmed = raw
+            .strip_suffix('\n')
+            .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+        let closing = first_nl.and_then(|_| {
+            let last_nl = body_trimmed.rfind('\n')?;
+            let close_start = last_nl + 1;
+            let close_line = body_trimmed[close_start..].trim_end_matches([' ', '\t']);
+            let cindent = close_line.len() - close_line.trim_start_matches(' ').len();
+            let crest = &close_line[cindent..];
+            let cwidth = crest.bytes().take_while(|&b| b == fence).count();
+            (cindent < 4 && cwidth >= width && cwidth == crest.len()).then_some((
+                close_start,
+                close_start + cindent..close_start + cindent + cwidth,
+            ))
+        });
+        let mut captures = Vec::with_capacity(4);
+        let mut push = |r: Range<usize>, name: &SharedString| {
+            if total_spans < source_classifier::MAX_STYLES_AND_REASONS {
+                total_spans += 1;
+                captures.push((r, name.clone()));
+            }
+        };
+        push(0..raw.len(), &literal);
+        push(0..width, &delimiter);
+        if let Some(first_nl) = first_nl {
+            let content_start = first_nl + 1;
+            let content_end = closing.as_ref().map_or(raw.len(), |(start, _)| *start);
+            if content_start < content_end {
+                push(content_start..content_end, &none);
+            }
+        }
+        if let Some((_, close_range)) = closing {
+            push(close_range, &delimiter);
+        }
+        per_block.push(captures);
+    }
+    Some((per_block, total_spans))
 }
 
 #[cfg(test)]
@@ -571,5 +688,72 @@ mod tests {
             &mut styles,
         );
         assert!(styles.is_empty(), "pending edits never reuse stale offsets");
+    }
+
+    #[test]
+    fn unregistered_fenced_fast_path_matches_tree_sitter_markdown() {
+        super::super::code_languages::install();
+        let raw_tail = include_str!("../../../../scripts/perf/editor/raw-tail-60k.md");
+        let cases = [
+            (raw_tail.to_owned(), true),
+            (format!("{raw_tail}\n"), true),
+            (
+                "# Closed\n\n```text\nalpha\nbeta\n```\n\nprose\n".to_owned(),
+                true,
+            ),
+            ("# Unlabeled\n\n```\nplain line\n```\n".to_owned(), true),
+            (
+                "# Tilde\n\n~~~plain\nline 1\nline 2\n~~~\n".to_owned(),
+                true,
+            ),
+            (
+                "# Four\n\n````unknownlang\n```\ninside\n````\n".to_owned(),
+                true,
+            ),
+            (
+                "# Indented fence\n\n  ```text\n  body\n  ```\n".to_owned(),
+                false,
+            ),
+            (
+                "# Registered\n\n```rust\nfn x() {}\n```\n".to_owned(),
+                false,
+            ),
+        ];
+        for (text, expect_fast_path) in cases {
+            let note = source(text.clone());
+            let snap = core_snapshot(&note);
+            let classified = okilum_core::source_classifier::classify(&snap);
+            let blocks: Vec<_> = classified
+                .styles_for(&snap)
+                .unwrap()
+                .iter()
+                .filter(|s| s.style == Style::CodeBlock)
+                .map(|s| s.range.clone())
+                .collect();
+            let decorations = classified.decorations_for(&snap).unwrap();
+            assert_eq!(
+                try_unregistered_fenced_captures(&note, &blocks, decorations).is_some(),
+                expect_fast_path,
+                "fast path applicability mismatch for case: {:?}",
+                &text[..text.len().min(48)]
+            );
+            let fast = CodeSyntax::new(&note, &classified);
+            // Reference: run tree-sitter-markdown directly and clip to blocks.
+            let mut highlighter = SyntaxHighlighter::new("markdown");
+            highlighter.update(None, &Rope::from_str(&note.text), None);
+            let mut expected = Vec::new();
+            for (range, name) in highlighter.semantic_spans(&(0..note.text.len())) {
+                for block in &blocks {
+                    let clipped = range.start.max(block.start)..range.end.min(block.end);
+                    if !clipped.is_empty() {
+                        expected.push((clipped, name.clone()));
+                    }
+                }
+            }
+            assert_eq!(
+                fast.spans, expected,
+                "unregistered fenced fast path must match tree-sitter-markdown spans"
+            );
+        }
     }
 }

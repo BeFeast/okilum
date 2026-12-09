@@ -106,6 +106,112 @@ pub fn enter(text: &str, selection: Range<usize>) -> Option<ListEdit> {
     })
 }
 
+/// Zero-flatten [`typed`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+pub fn typed_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+    ch: char,
+) -> Option<TypedEdit> {
+    use crate::reader_editor::rope_text;
+    if !selection.is_empty() || !matches!(ch, '`' | '~') {
+        return None;
+    }
+    let at = selection.start;
+    let run = rope_text::run_before(text, at, ch as u8);
+    if run < 2 {
+        return None;
+    }
+    let lstart = rope_text::line_start(text, at);
+    let end = rope_text::line_end(text, lstart);
+    let after = text.slice(at..end);
+    if !after.trim().is_empty() {
+        return None;
+    }
+    // Prove the proposed opener without flattening content below this line.
+    let mut candidate = String::with_capacity(end + 1);
+    for chunk in text.rope().slice(0..at).chunks() {
+        candidate.push_str(chunk);
+    }
+    candidate.push(ch);
+    candidate.push_str(&after);
+    let opening = source_fences::opening_line(&candidate)?;
+    if opening.character != ch || opening.length != run + 1 {
+        return None;
+    }
+    let marker = ch.to_string().repeat(run + 1);
+    let closing = format!("{}{marker}", opening.continuation);
+    let edit = if run == 2 {
+        if rope_text::next_line(text, end).is_some_and(|r| text.slice(r) == closing) {
+            return None;
+        }
+        (
+            end + 1..end + 1,
+            format!("{}{closing}", rope_text::newline(text)),
+        )
+    } else {
+        let next = rope_text::next_line(text, end)?;
+        if text.slice(next.clone())
+            != format!("{}{}", opening.continuation, ch.to_string().repeat(run))
+        {
+            return None;
+        }
+        let start = next.start + opening.continuation.len() + 1;
+        (start..start + run, marker)
+    };
+    Some(TypedEdit {
+        insert_typed: true,
+        edits: vec![edit],
+        selection: at + 1..at + 1,
+    })
+}
+
+/// Zero-flatten [`enter`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+pub fn enter_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+) -> Option<ListEdit> {
+    use crate::reader_editor::rope_text;
+    if !selection.is_empty() {
+        return None;
+    }
+    let at = selection.start;
+    let lstart = rope_text::line_start(text, at);
+    let end = rope_text::line_end(text, lstart);
+    if at != end {
+        return None;
+    }
+    let line = text.slice(lstart..end);
+    if !line.contains("```") && !line.contains("~~~") {
+        return None;
+    }
+    let next = rope_text::next_line(text, end)?;
+    let next_slice = text.slice(next);
+    if !next_slice.contains("```") && !next_slice.contains("~~~") {
+        return None;
+    }
+    let mut prefix = String::with_capacity(at);
+    for chunk in text.rope().slice(0..at).chunks() {
+        prefix.push_str(chunk);
+    }
+    let opening = source_fences::opening_line(&prefix)?;
+    if next_slice
+        != format!(
+            "{}{}",
+            opening.continuation,
+            opening.character.to_string().repeat(opening.length)
+        )
+    {
+        return None;
+    }
+    let insert = format!("{}{}", rope_text::newline(text), opening.continuation);
+    let caret = at + insert.len();
+    Some(ListEdit {
+        edits: vec![(at..at, insert)],
+        selection: caret..caret,
+        revert: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

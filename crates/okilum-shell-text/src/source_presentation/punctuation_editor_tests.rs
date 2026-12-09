@@ -242,3 +242,379 @@ fn punctuation_editor_rendered_hit_reveals_and_edits_the_same_source_position(
     draw(visual);
     assert_eq!(value(&input, visual), ORIGINAL);
 }
+
+fn synthetic_ru_45k() -> String {
+    let mut out = String::with_capacity(48 * 1024);
+    out.push_str("# Заметки о длинном документе на русском языке\n\n");
+    let block = concat!(
+        "## Раздел о типографике -- \"пример кавычек\" и прочее...\n\n",
+        "В этом абзаце есть **жирный текст**, *курсив*, ~~зачёркнутый~~, `inline code -- ...`, ",
+        "ссылка [описание](https://example.test/doc) и [[Вики-ссылка|метка]]. ",
+        "Также встречаются кавычки \"Привет, мир\" и 'одинарные', тире -- и длинное ---, ",
+        "многоточие..., сущности &nbsp; &mdash; &#38; и формула $x^2 + y^2 = z^2$.\n\n",
+        "- Пункт списка с \"кавычками\" -- проверка isn't и прочих деталей...\n",
+        "- [x] Выполненная задача с **важным** текстом &amp; ссылкой [[Заметка]].\n",
+        "> Цитата с \"русскими кавычками\" -- длинный текст для проверки переносов...\n\n",
+        "```rust\nfn demo(value: usize) -> usize { value + 1 }\n```\n\n",
+    );
+    while out.len() < 45 * 1024 {
+        out.push_str(block);
+    }
+    out
+}
+
+#[test]
+fn differential_ru_45k_and_raw_tail_60k_match_fresh_reference() {
+    use gpui_component::input::projection::{
+        ActiveSource, ConcealBias, ProjectedByte, SourceByte, SourceSnapshot, SourceStamp,
+        SourceText,
+    };
+    use gpui_component::RopeExt as _;
+
+    let theme = gpui_component::highlighter::HighlightTheme::default_light();
+    let colors = ProjectionColors {
+        headings: [gpui::rgb(0x112233).into(); 6],
+        link: gpui::rgb(0x0044cc).into(),
+        accent: gpui::rgb(0xcc4400).into(),
+        muted: gpui::rgb(0x666666).into(),
+        decorations: Default::default(),
+    };
+
+    let parse_links = |snap: &SourceSnapshot| {
+        if snap.text.len() <= okilum_core::source_classifier::MAX_BYTES {
+            okilum_core::document_links::parse(&snap.text)
+                .into_iter()
+                .map(|link| okilum_core::source_classifier::NoteLink {
+                    label: link.range.clone(),
+                    range: link.range,
+                    target: link.target,
+                    wiki: link.wiki,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+
+    let assert_same_projection =
+        |label: &str,
+         inc: &dyn gpui_component::input::projection::SourceProjection,
+         fresh: &dyn gpui_component::input::projection::SourceProjection| {
+            assert_eq!(inc.text(), fresh.text(), "{label}: text mismatch");
+            assert_eq!(inc.styles(), fresh.styles(), "{label}: styles mismatch");
+            assert_eq!(
+                format!("{:?}", inc.markers()),
+                format!("{:?}", fresh.markers()),
+                "{label}: markers mismatch"
+            );
+            assert_eq!(
+                inc.line_scales(),
+                fresh.line_scales(),
+                "{label}: line_scales mismatch"
+            );
+            assert_eq!(
+                inc.line_indents(),
+                fresh.line_indents(),
+                "{label}: line_indents mismatch"
+            );
+            assert_eq!(inc.blocks(), fresh.blocks(), "{label}: blocks mismatch");
+            assert_eq!(
+                inc.decorations(),
+                fresh.decorations(),
+                "{label}: decorations mismatch"
+            );
+            // Verify source <-> projected mappings across boundaries throughout the document.
+            let src_len = inc.source().text.len();
+            let step = (src_len / 200).max(1);
+            for offset in (0..=src_len).step_by(step).chain(std::iter::once(src_len)) {
+                for bias in [ConcealBias::Left, ConcealBias::Right] {
+                    assert_eq!(
+                        inc.to_projected(SourceByte(offset), bias),
+                        fresh.to_projected(SourceByte(offset), bias),
+                        "{label}: to_projected({offset}, {bias:?})"
+                    );
+                }
+            }
+            let proj_len = inc.text().len();
+            let pstep = (proj_len / 200).max(1);
+            for offset in (0..=proj_len)
+                .step_by(pstep)
+                .chain(std::iter::once(proj_len))
+            {
+                for bias in [ConcealBias::Left, ConcealBias::Right] {
+                    assert_eq!(
+                        inc.to_source(ProjectedByte(offset), bias),
+                        fresh.to_source(ProjectedByte(offset), bias),
+                        "{label}: to_source({offset}, {bias:?})"
+                    );
+                }
+            }
+        };
+
+    // 1a. ru-45k sequential plain edits: incremental remap + metadata.advance +
+    //     MathOverlay::new_persistent MUST match fresh CachedProvider::classify on every
+    //     edit and reveal position (revealed caret, EOF unrevealed, BOF unrevealed).
+    let ru_base = synthetic_ru_45k();
+    let mut cur_text = ru_base.clone();
+    let mut cur_rope = gpui_component::Rope::from_str(&cur_text);
+    let mut cur_source_text = SourceText::from_rope(cur_rope.clone());
+    let snap0 = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7001,
+            generation: 1,
+        },
+        text: cur_source_text.clone(),
+    };
+    let inc_provider = CachedProvider::classify(snap0);
+    let edit_pos = cur_text.find("абзаце").unwrap();
+    let plain_edits: Vec<(usize, usize, &str)> = vec![
+        (edit_pos, edit_pos, "а"),
+        (edit_pos + "а".len(), edit_pos + "а".len(), " слово "),
+        (edit_pos, edit_pos + "а".len(), ""),
+        (edit_pos, edit_pos, "проверка "),
+    ];
+    let mut generation = 1u64;
+    for (idx, (from, to, ins)) in plain_edits.into_iter().enumerate() {
+        cur_text.replace_range(from..to, ins);
+        cur_rope.replace(from..to, ins);
+        cur_source_text = cur_source_text.edited(cur_rope.clone(), from..to, ins.len());
+        generation += 1;
+        let snap = SourceSnapshot {
+            stamp: SourceStamp {
+                document: 7001,
+                generation,
+            },
+            text: cur_source_text.clone(),
+        };
+        let fresh_provider = CachedProvider::classify(snap.clone());
+        for caret in [from + ins.len(), cur_text.len(), 0] {
+            let active = ActiveSource {
+                anchor: SourceByte(caret),
+                head: SourceByte(caret),
+                ..Default::default()
+            };
+            let inc_proj = inc_provider
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .expect("incremental ru-45k compose");
+            let fresh_proj = fresh_provider
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .expect("fresh ru-45k compose");
+            assert_same_projection(
+                &format!("ru-45k plain step={idx} caret={caret}"),
+                inc_proj.as_ref(),
+                fresh_proj.as_ref(),
+            );
+        }
+    }
+
+    // 1b. ru-45k punctuation, quotes, and HTML entity edits via reusing worker classification
+    //     (from_links_reusing -> classify_reusing + RetainedPresentation::new_reusing +
+    //     display_metadata::Metadata::reusing) MUST match fresh CachedProvider::classify 100%.
+    let mut prev_provider = inc_provider;
+    let rich_edits: Vec<(usize, usize, &str)> = vec![
+        (edit_pos, edit_pos, " -- "),
+        (
+            edit_pos + " -- ".len(),
+            edit_pos + " -- ".len(),
+            "\"тест\" ",
+        ),
+        (edit_pos, edit_pos, "&mdash; &#x2014; "),
+    ];
+    for (idx, (from, to, ins)) in rich_edits.into_iter().enumerate() {
+        cur_text.replace_range(from..to, ins);
+        cur_rope.replace(from..to, ins);
+        cur_source_text = cur_source_text.edited(cur_rope.clone(), from..to, ins.len());
+        generation += 1;
+        let snap = SourceSnapshot {
+            stamp: SourceStamp {
+                document: 7001,
+                generation,
+            },
+            text: cur_source_text.clone(),
+        };
+        let reused_provider = CachedProvider::from_links_reusing(
+            snap.clone(),
+            parse_links(&snap),
+            Some(&prev_provider),
+        );
+        let fresh_provider = CachedProvider::classify(snap.clone());
+        for caret in [from + ins.len(), cur_text.len(), 0] {
+            let active = ActiveSource {
+                anchor: SourceByte(caret),
+                head: SourceByte(caret),
+                ..Default::default()
+            };
+            let reused_proj = reused_provider
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .expect("reused ru-45k compose");
+            let fresh_proj = fresh_provider
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .expect("fresh ru-45k compose");
+            assert_same_projection(
+                &format!("ru-45k reusing step={idx} caret={caret}"),
+                reused_proj.as_ref(),
+                fresh_proj.as_ref(),
+            );
+        }
+        prev_provider = reused_provider;
+    }
+
+    // 2. raw-tail-60k differential:
+    //    (a) Initial classification & reveal across positions (BOF, inside heading, inside fence, EOF).
+    //    (b) After Return at EOF (remap_raw_tail): compare incremental projection against
+    //        an independent fresh RetainedPresentation::remap_raw_tail reference, AND verify
+    //        reusing worker classification matches fresh CachedProvider::classify.
+    let raw_60k = include_str!("../../../../scripts/perf/editor/raw-tail-60k.md").to_owned();
+    let raw_rope = gpui_component::Rope::from_str(&raw_60k);
+    let raw_st = SourceText::from_rope(raw_rope.clone());
+    let raw_snap0 = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7002,
+            generation: 1,
+        },
+        text: raw_st.clone(),
+    };
+    let raw_inc = CachedProvider::classify(raw_snap0.clone());
+    let raw_fresh = CachedProvider::classify(raw_snap0.clone());
+    let mut init_eof_line_scales = Vec::new();
+    for caret in [0, 10, 105, raw_60k.len()] {
+        let active = ActiveSource {
+            anchor: SourceByte(caret),
+            head: SourceByte(caret),
+            ..Default::default()
+        };
+        let p_inc = raw_inc
+            .compose_with_syntax(&raw_snap0, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        let p_fresh = raw_fresh
+            .compose_with_syntax(&raw_snap0, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        assert_same_projection(
+            &format!("raw-tail-60k init caret={caret}"),
+            p_inc.as_ref(),
+            p_fresh.as_ref(),
+        );
+        if caret == raw_60k.len() {
+            init_eof_line_scales = p_fresh.line_scales().to_vec();
+        }
+    }
+    let mut raw_rope1 = raw_rope.clone();
+    raw_rope1.replace(raw_60k.len()..raw_60k.len(), "\n");
+    let raw_st1 = raw_st.edited(raw_rope1, raw_60k.len()..raw_60k.len(), 1);
+    let raw_snap1 = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7002,
+            generation: 2,
+        },
+        text: raw_st1,
+    };
+    let active_eof = ActiveSource {
+        anchor: SourceByte(raw_60k.len() + 1),
+        head: SourceByte(raw_60k.len() + 1),
+        ..Default::default()
+    };
+    let p_tail_inc = raw_inc
+        .compose_with_syntax(
+            &raw_snap1,
+            &active_eof,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .expect("remap_raw_tail compose");
+    // Build independent reference using raw_tail on a fresh RetainedPresentation.
+    let ref_classified = okilum_core::source_classifier::classify(&core_snapshot(&raw_snap0));
+    let ref_base = okilum_core::source_classifier::RetainedPresentation::new(&ref_classified);
+    let ref_current = core_snapshot(&raw_snap1).with_edit(
+        raw_snap1
+            .text
+            .edit_since(ref_base.snapshot().text().id())
+            .map(|e| okilum_core::source_projection::revision::Edit {
+                previous: e.previous,
+                old: e.old,
+                inserted: e.inserted,
+            }),
+    );
+    let ref_retained = ref_base
+        .remap_raw_tail(&ref_current)
+        .expect("reference remap_raw_tail");
+    let ref_active = okilum_core::source_projection::Active {
+        selection: Some(raw_60k.len() + 1..raw_60k.len() + 1),
+        composition: None,
+    };
+    let ref_proj = ref_retained
+        .project(&ref_active)
+        .expect("reference remap_raw_tail project");
+    assert_eq!(p_tail_inc.text(), ref_proj.display());
+    assert_eq!(p_tail_inc.markers().len(), 0);
+    assert_eq!(p_tail_inc.styles().len(), 1);
+    assert_eq!(p_tail_inc.line_scales(), init_eof_line_scales.as_slice());
+    let raw_reused_eof = CachedProvider::from_links_reusing(
+        raw_snap1.clone(),
+        parse_links(&raw_snap1),
+        Some(&raw_inc),
+    );
+    let raw_fresh_eof = CachedProvider::classify(raw_snap1.clone());
+    for caret in [0, 10, raw_60k.len() + 1] {
+        let active = ActiveSource {
+            anchor: SourceByte(caret),
+            head: SourceByte(caret),
+            ..Default::default()
+        };
+        let p_reused = raw_reused_eof
+            .compose_with_syntax(&raw_snap1, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        let p_fresh = raw_fresh_eof
+            .compose_with_syntax(&raw_snap1, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        assert_same_projection(
+            &format!("raw-tail-60k eof reusing caret={caret}"),
+            p_reused.as_ref(),
+            p_fresh.as_ref(),
+        );
+    }
+
+    // (c) Verify incremental edit in the prose prefix above the unclosed fence
+    //     on raw-tail-60k matches a fresh CachedProvider::classify 100%.
+    let raw_inc2 = CachedProvider::classify(raw_snap0);
+    let mut raw_rope_p = raw_rope;
+    let p_at = raw_60k.find("edit-marker").unwrap();
+    raw_rope_p.replace(p_at..p_at, "quick ");
+    let raw_st_p = raw_st.edited(raw_rope_p, p_at..p_at, "quick ".len());
+    let raw_snap_p = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7002,
+            generation: 2,
+        },
+        text: raw_st_p,
+    };
+    let raw_fresh_p = CachedProvider::classify(raw_snap_p.clone());
+    let active_p = ActiveSource {
+        anchor: SourceByte(p_at + "quick ".len()),
+        head: SourceByte(p_at + "quick ".len()),
+        ..Default::default()
+    };
+    let p_inc_p = raw_inc2
+        .compose_with_syntax(
+            &raw_snap_p,
+            &active_p,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .expect("incremental raw-tail-60k prefix edit");
+    let p_fresh_p = raw_fresh_p
+        .compose_with_syntax(
+            &raw_snap_p,
+            &active_p,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .expect("fresh raw-tail-60k prefix edit");
+    assert_same_projection(
+        "raw-tail-60k prefix edit",
+        p_inc_p.as_ref(),
+        p_fresh_p.as_ref(),
+    );
+}

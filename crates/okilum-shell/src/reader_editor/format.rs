@@ -592,6 +592,7 @@ fn may_format(ch: char, selected: bool, pairing: Pairing) -> bool {
 /// What typing `ch` at `selection` does instead of plain typing, if
 /// anything: wrap the selection, type over the closer a pair put there, or
 /// close a pair.
+#[cfg(test)]
 pub(crate) fn typed(
     text: &str,
     selection: Range<usize>,
@@ -608,11 +609,53 @@ pub(crate) fn typed(
             });
         }
     }
-    if !may_format(ch, !selection.is_empty(), pairing)
-        || lists::in_code(text, lists::line_start(text, selection.start))
-    {
+    let lstart = lists::line_start(text, selection.start);
+    if !may_format(ch, !selection.is_empty(), pairing) || lists::in_code(text, lstart) {
         return None;
     }
+    let at = selection.start;
+    let lend = lists::line_end(text, lstart);
+    typed_on_line(&text[lstart..at], &text[at..lend], selection, ch)
+}
+
+fn typed_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+    ch: char,
+    pairing: Pairing,
+) -> Option<TypedEdit> {
+    use okilum_shell_editor::reader_editor::rope_text;
+    let b = rope_text::bom(text);
+    let selection = selection.start.max(b)..selection.end.max(b);
+    if pairing.fences {
+        if let Some(edit) = fences::typed_text(text, selection.clone(), ch) {
+            return Some(TypedEdit {
+                insert_typed: edit.insert_typed,
+                edits: edit.edits,
+                selection: edit.selection,
+            });
+        }
+    }
+    let lstart = rope_text::line_start(text, selection.start);
+    if !may_format(ch, !selection.is_empty(), pairing) || rope_text::in_code(text, lstart) {
+        return None;
+    }
+    if !selection.is_empty() {
+        return typed_on_line("", "", selection, ch);
+    }
+    let at = selection.start;
+    let lend = rope_text::line_end(text, lstart);
+    let before = text.slice(lstart..at);
+    let after = text.slice(at..lend);
+    typed_on_line(&before, &after, selection, ch)
+}
+
+fn typed_on_line(
+    before: &str,
+    after: &str,
+    selection: Range<usize>,
+    ch: char,
+) -> Option<TypedEdit> {
     let width = ch.len_utf8();
     if !selection.is_empty() {
         let close = if WRAP.contains(&ch) { ch } else { closer(ch)? };
@@ -626,9 +669,8 @@ pub(crate) fn typed(
         });
     }
     let at = selection.start;
-    let before = &text[lists::line_start(text, at)..at];
     let prev = before.chars().next_back();
-    let next = text[at..].chars().next();
+    let next = after.chars().next();
     let over = TypedEdit {
         insert_typed: false,
         edits: Vec::new(),
@@ -648,10 +690,11 @@ pub(crate) fn typed(
     }
     if MARKDOWN_PAIRS.contains(&ch) {
         let mark = ch as u8;
-        let (left, right) = (run_before(text, at, mark), run_after(text, at, mark));
+        let left = run_before(before, before.len(), mark);
+        let right = run_after(after, 0, mark);
         if right > 0 {
             // `*|*` + `*` → `**|**`; `*a|*` + `*` → `*a*|`.
-            let outside = text[..at - left]
+            let outside = before[..before.len() - left]
                 .chars()
                 .next_back()
                 .is_none_or(|c| !c.is_alphanumeric());
@@ -738,12 +781,8 @@ pub(super) fn typed_hook() -> TypedTextHook {
         {
             return None;
         }
-        typed(
-            &input.text.to_string(),
-            input.selection.clone(),
-            ch,
-            pairing,
-        )
+        let text = okilum_core::source_projection::revision::Text::from_rope(input.text.clone());
+        typed_text(&text, input.selection.clone(), ch, pairing)
     })
 }
 

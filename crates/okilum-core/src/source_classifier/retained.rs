@@ -56,7 +56,21 @@ impl RevealSnapshot {
     }
 }
 
-type RevealCache = Option<(Vec<Region>, Arc<crate::source_projection::Projection>)>;
+#[derive(Clone)]
+enum RevealCacheEntry {
+    Base(Arc<crate::source_projection::Projection>),
+    Custom(Vec<Region>, Arc<crate::source_projection::Projection>),
+}
+
+impl RevealCacheEntry {
+    fn projection(&self) -> &Arc<crate::source_projection::Projection> {
+        match self {
+            Self::Base(projection) | Self::Custom(_, projection) => projection,
+        }
+    }
+}
+
+type RevealCache = Option<RevealCacheEntry>;
 
 #[derive(Clone)]
 pub struct RetainedPresentation {
@@ -183,84 +197,97 @@ impl RetainedPresentation {
             projection: self.base.clone()?,
         };
 
-        // Canonical plan bounds already include the closing heading marker.
-        // Reuse that inventory and Rope line coordinates; do not read every
-        // unchanged heading's source suffix on each key.
-        let headings: Vec<_> = self
-            .styles
-            .iter()
-            .filter(|s| matches!(s.style, Style::Heading(_)))
-            .map(|s| s.range.clone())
-            .collect();
-        let heading_scope = |marker: &Range<usize>| {
-            let index = headings
-                .binary_search_by_key(&marker.end, |h| h.start)
-                .or_else(|_| headings.binary_search_by_key(&marker.start, |h| h.end))
-                .ok()?;
-            let h = &headings[index];
+        let plan_regions = self.plan.regions();
+        // Every marker and its reveal scope lie within its region's block, and
+        // `plan_regions` are strictly sorted and disjoint. Inspect only blocks
+        // touched by the active selection or composition.
+        let mut touched_regions = Vec::new();
+        for range in [active.selection.as_ref(), active.composition.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let first = plan_regions.partition_point(|r| r.block().end < range.start);
+            for (offset, region) in plan_regions[first..].iter().enumerate() {
+                if region.block().start > range.end {
+                    break;
+                }
+                if let Region::Conceal { block, markers } = region {
+                    if !markers.is_empty() && reveal.touches(block) {
+                        touched_regions.push(first + offset);
+                    }
+                }
+            }
+        }
+        touched_regions.sort_unstable();
+        touched_regions.dedup();
+
+        let heading_scope = |block: &Range<usize>, marker: &Range<usize>| {
+            let s0 = self.styles.partition_point(|s| s.range.start < block.start);
+            let h = self.styles[s0..]
+                .iter()
+                .take_while(|s| s.range.start <= block.end)
+                .find(|s| {
+                    matches!(s.style, Style::Heading(_))
+                        && (s.range.start == marker.end || s.range.end == marker.start)
+                })?;
             let text = self.snapshot.text();
-            let line = text.line_bounds(h.start);
+            let line = text.line_bounds(h.range.start);
             // Untouched headings need no source-byte reads, including their
             // CRLF terminators. At a caret boundary only adjacent lines qualify.
             if !reveal.touches(&line) {
                 return Some(line);
             }
             let start = line.start;
-            let mut end = text.line_bounds(h.end).end;
+            let mut end = text.line_bounds(h.range.end).end;
             if end > 0 && text.byte(end - 1) == Some(b'\n') {
                 end -= 1;
             }
             if end > 0 && text.byte(end - 1) == Some(b'\r') {
                 end -= 1;
             }
-            let region = self
-                .plan
-                .regions()
-                .iter()
-                .find(|r| r.block().start <= h.start && h.end <= r.block().end)?;
-            Some(start.min(marker.start)..end.min(region.block().end).max(marker.end))
+            Some(start.min(marker.start)..end.min(block.end).max(marker.end))
         };
-        let mut revealed = false;
-        let regions: Vec<_> = self
-            .plan
-            .regions()
-            .iter()
-            .map(|region| match region {
-                Region::Source(r) => Region::Source(r.clone()),
-                Region::Conceal { block, markers } => Region::Conceal {
-                    block: block.clone(),
-                    markers: markers
+        let marker_touched = |block: &Range<usize>, marker: &Range<usize>| {
+            let scope = heading_scope(block, marker).unwrap_or_else(|| {
+                self.marker_scopes
+                    .binary_search_by_key(&marker.start, |(m, _)| m.start)
+                    .ok()
+                    .map_or_else(|| marker.clone(), |i| self.marker_scopes[i].1.clone())
+            });
+            reveal.touches(&scope)
+        };
+
+        let mut updates: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
+        for &idx in &touched_regions {
+            if let Region::Conceal { block, markers } = &plan_regions[idx] {
+                if markers.iter().any(|m| marker_touched(block, m)) {
+                    let kept = markers
                         .iter()
-                        .filter(|marker| {
-                            let scope = heading_scope(marker).unwrap_or_else(|| {
-                                self.marker_scopes
-                                    .binary_search_by_key(&marker.start, |(m, _)| m.start)
-                                    .ok()
-                                    .map_or_else(
-                                        || (*marker).clone(),
-                                        |i| self.marker_scopes[i].1.clone(),
-                                    )
-                            });
-                            let touched = reveal.touches(&scope);
-                            revealed |= touched;
-                            !touched
-                        })
+                        .filter(|m| !marker_touched(block, m))
                         .cloned()
-                        .collect(),
-                },
-            })
-            .collect();
+                        .collect();
+                    updates.push((idx, kept));
+                }
+            }
+        }
+        if updates.is_empty() {
+            if let Ok(mut value) = self.last_reveal.lock() {
+                *value = Some(RevealCacheEntry::Base(reveal.projection.clone()));
+            }
+            return Ok(reveal);
+        }
+        let mut regions = plan_regions.to_vec();
+        for (idx, kept) in updates {
+            if let Region::Conceal { markers, .. } = &mut regions[idx] {
+                *markers = kept;
+            }
+        }
         let preceding = self.last_reveal.lock().ok().and_then(|value| value.clone());
-        if let Some((previous_regions, previous)) = &preceding {
+        if let Some(RevealCacheEntry::Custom(previous_regions, previous)) = &preceding {
             if previous.snapshot() == &self.snapshot && previous_regions == &regions {
                 reveal.projection = previous.clone();
                 return Ok(reveal);
             }
-        } else if !revealed {
-            if let Ok(mut value) = self.last_reveal.lock() {
-                *value = Some((regions, reveal.projection.clone()));
-            }
-            return Ok(reveal);
         }
         reveal.projection = Arc::new(crate::source_projection::project_reusing(
             &self.snapshot,
@@ -269,11 +296,11 @@ impl RetainedPresentation {
             crate::source_projection::MAX_WORK,
             preceding
                 .as_ref()
-                .map(|(_, p)| p.as_ref())
+                .map(|entry| entry.projection().as_ref())
                 .or(self.base.as_deref().ok()),
         )?);
         if let Ok(mut value) = self.last_reveal.lock() {
-            *value = Some((regions, reveal.projection.clone()));
+            *value = Some(RevealCacheEntry::Custom(regions, reveal.projection.clone()));
         }
         Ok(reveal)
     }

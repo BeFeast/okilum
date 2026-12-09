@@ -1370,6 +1370,7 @@ impl Reader {
                 .map(recovery::Pending::ticket);
             let context = editing.block_context.clone();
             let cache = editing.block_cache.clone();
+            let live_preview = editing.live_preview.enabled;
             #[cfg(test)]
             drop(_work); // GPUI scheduling traces are outside snapshot/persistence work.
             let sidebar_source = (!plain_file).then(|| value.clone());
@@ -1379,7 +1380,7 @@ impl Reader {
                     let write = ticket.borrow_mut().take();
                     write
                 });
-                let (result, directions, prepared_context) = cx
+                let (result, directions, prepared_context, initial_context) = cx
                     .background_executor()
                     .spawn(async move {
                         // Persist first: presentation preparation must not delay recovery.
@@ -1388,9 +1389,15 @@ impl Reader {
                         // exemptions. Never classify a multi-MB JSON as a note
                         // after every key or after a repair.
                         if plain_file {
-                            return (result, Vec::new(), None);
+                            return (result, Vec::new(), None, None);
                         }
                         let directions = direction_exempt_lines(&value);
+                        // Source mode renders no Live Preview blocks; skip
+                        // full Live Preview classification and keep lazy
+                        // revision-exact block context ready if toggled later.
+                        if !live_preview {
+                            return (result, directions, None, Some(value));
+                        }
                         let provider =
                             crate::source_presentation::CachedProvider::classify(snapshot.clone());
                         let prepared =
@@ -1404,7 +1411,7 @@ impl Reader {
                         // previous painted cache must stay worker-owned too.
                         cache.retain(|known| Arc::strong_count(known) > 1);
                         cache.push(prepared.2.clone());
-                        (result, directions, Some(prepared))
+                        (result, directions, Some(prepared), None)
                     })
                     .await;
                 let _ = this.update(cx, move |this, cx| {
@@ -1422,15 +1429,12 @@ impl Reader {
                         let updated_context = prepared_context.is_some();
                         if let Some(prepared_context) = prepared_context {
                             *context.borrow_mut() = BlockNote::from_prepared(prepared_context);
+                        } else if let Some(initial_context) = initial_context {
+                            *context.borrow_mut() = BlockNote::initial(initial_context);
                         }
-                        if updated_context || !directions.is_empty() {
+                        if !plain_file {
                             editing.input.update(cx, |input, cx| {
-                                input.set_direction_exempt_lines(directions);
-                                cx.notify();
-                            });
-                        } else if !plain_file {
-                            editing.input.update(cx, |input, cx| {
-                                if input.set_direction_exempt_lines(directions) {
+                                if input.set_direction_exempt_lines(directions) || updated_context {
                                     cx.notify();
                                 }
                             });
