@@ -24,6 +24,7 @@ steps:
   - id: linked-note
     text: linked fox
   - id: read-only-notice
+    region: [720, 620, 620, 140]
     text: read-only
   - id: attempt-edit
     keys: [e]
