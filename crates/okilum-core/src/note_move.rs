@@ -50,6 +50,10 @@ fn parent_any(root: &Path, relative: &Path) -> Result<(File, OsString)> {
 }
 
 fn snapshot(dir: &File, name: &OsString) -> Result<(Vec<u8>, u64, u64)> {
+    let linked = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if rustix::fs::FileType::from_raw_mode(linked.st_mode) == rustix::fs::FileType::Symlink {
+        bail!(crate::note_symlink::LINK_MUTATION_REFUSED);
+    }
     let mut file = File::from(openat(
         dir,
         name,
@@ -133,6 +137,7 @@ pub struct Moved {
 
 impl MovePlan {
     pub fn prepare(root: &Path, from: &Path, to: &Path) -> Result<Self> {
+        crate::note_symlink::refuse_link_mutation(root, from)?;
         if crate::vault::service_path(from) || crate::vault::service_path(to) {
             bail!("Service files are not note move targets");
         }
@@ -237,6 +242,55 @@ mod tests {
             std::fs::read(root.path().join("other.md")).unwrap(),
             b"original"
         );
+    }
+
+    #[test]
+    fn linked_note_move_is_refused_without_touching_link_or_target() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        std::fs::create_dir_all(root.join("subfolder")).unwrap();
+        let target = fixture.path().join("External.md");
+        std::fs::write(&target, "target-body").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("Linked.md")).unwrap();
+        let error = match MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md"))
+        {
+            Err(error) => error,
+            Ok(_) => panic!("linked move should be refused"),
+        };
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_MUTATION_REFUSED),
+            "{error:#}"
+        );
+        assert!(std::fs::symlink_metadata(root.join("Linked.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target-body");
+    }
+
+    #[test]
+    fn move_publish_refuses_when_source_becomes_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Note.md"), b"body").unwrap();
+        let plan =
+            MovePlan::prepare(root.path(), Path::new("Note.md"), Path::new("Moved.md")).unwrap();
+        std::fs::remove_file(root.path().join("Note.md")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("Other.md"), root.path().join("Note.md"))
+            .unwrap();
+        std::fs::write(root.path().join("Other.md"), b"other").unwrap();
+        let error = match plan.commit() {
+            Err(error) => error,
+            Ok(_) => panic!("symlink source must refuse publish"),
+        };
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_MUTATION_REFUSED),
+            "{error:#}"
+        );
+        assert!(!root.path().join("Moved.md").exists());
+        assert!(std::fs::symlink_metadata(root.path().join("Note.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

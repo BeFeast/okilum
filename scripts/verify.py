@@ -462,6 +462,9 @@ def write_fixtures(vault, specs):
         target.parent.mkdir(parents=True, exist_ok=True)
         kind = spec['kind']
         if kind == 'symlink':
+            # `outside: true` is linked after the beside-vault file exists.
+            if spec.get('outside'):
+                continue
             destination = vault / spec['target']
             require(destination.resolve().is_relative_to(vault.resolve()) and destination.is_file(),
                     f'Fixture symlink must point to an existing file inside the vault: {spec}')
@@ -1184,6 +1187,14 @@ def run_app(args, scenario, output, result):
         if 'outside_note' in scenario:
             outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        for spec in scenario.get('generate', ()):
+            if spec.get('kind') == 'symlink' and spec.get('outside'):
+                require('outside_note' in scenario or 'outside_generate' in scenario,
+                        'An outside symlink needs outside_note or outside_generate')
+                link = vault / spec['path']
+                link.parent.mkdir(parents=True, exist_ok=True)
+                require(not link.exists(), f'Outside symlink already exists: {spec["path"]}')
+                link.symlink_to(os.path.relpath(outside_file, link.parent))
         if 'outside_generate' in scenario:
             outside_dir.mkdir(exist_ok=True)
             write_fixtures(outside_dir, scenario['outside_generate'])
@@ -1787,6 +1798,40 @@ def run_app(args, scenario, output, result):
                                 expected = {path: source.replace('{t3_created_manager}', f'created-{request}')
                                             for path, source in expected.items()}
                             check['vault_text'] = check_file_text(vault, expected)
+                        if 'vault_text_contains' in step:
+                            check['vault_text_contains'] = {}
+                            for pattern, needle in step['vault_text_contains'].items():
+                                path = Path(pattern)
+                                require(not path.is_absolute() and '..' not in path.parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = [target for target in vault.glob(pattern) if target.is_file()]
+                                require(len(matches) == 1, f'Expected one vault file matching: {pattern}')
+                                body = matches[0].read_text(encoding='utf-8')
+                                check['vault_text_contains'][pattern] = needle in body
+                                require(needle in body, {**check, 'missing': needle})
+                        if 'vault_text_excludes' in step:
+                            check['vault_text_excludes'] = {}
+                            for pattern, needle in step['vault_text_excludes'].items():
+                                path = Path(pattern)
+                                require(not path.is_absolute() and '..' not in path.parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = [target for target in vault.glob(pattern) if target.is_file()]
+                                require(len(matches) == 1, f'Expected one vault file matching: {pattern}')
+                                body = matches[0].read_text(encoding='utf-8')
+                                check['vault_text_excludes'][pattern] = needle not in body
+                                require(needle not in body, {**check, 'forbidden': needle})
+                        if 'vault_symlink' in step:
+                            check['vault_symlink'] = {}
+                            for rel, expect in step['vault_symlink'].items():
+                                require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
+                                        f'Symlink check must stay inside the vault: {rel}')
+                                path = vault / rel
+                                still = path.is_symlink()
+                                check['vault_symlink'][rel] = still
+                                if expect == 'still':
+                                    require(still, check)
+                                else:
+                                    require(not still, check)
                         if 'state_text' in step:
                             check['state_text'] = check_file_text(state, step['state_text'])
                         if 'data_text' in step:

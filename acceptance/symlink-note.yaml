@@ -1,0 +1,41 @@
+# A vault symlink opens as the link identity, read-only, with target bytes shown.
+appearance: light
+open: Linked.md
+note: |
+  # Starter
+
+  This starter is not the linked note.
+region: [300, 90, 800, 540]
+ready_text: linked fox
+generate:
+  - path: Real.md
+    kind: text
+    text: |
+      # Real target
+
+      The linked fox reads the target sentence.
+  - path: Linked.md
+    kind: symlink
+    target: Real.md
+steps:
+  - id: linked-identity
+    region: [0, 80, 260, 520]
+    text: Linked
+  - id: linked-note
+    text: linked fox
+  - id: read-only-notice
+    region: [720, 620, 620, 140]
+    text: read-only
+  - id: attempt-edit
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.4
+  - id: type-attempt
+    keys: [End, Return, e, d, i, t, e, d]
+    wait: 0.5
+    vault_text_contains:
+      Real.md: target sentence
+    vault_text_excludes:
+      Real.md: edited
+    vault_symlink:
+      Linked.md: still

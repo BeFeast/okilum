@@ -39,7 +39,7 @@ pub(crate) fn resolve_explicit_path(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
     if !missing || !markdown {
         return Ok((
-            okilum_core::vault::canonical_root(path)
+            super::resolve_requested_path(path, explicit_root)
                 .context("The requested path is missing or inaccessible")?,
             false,
         ));

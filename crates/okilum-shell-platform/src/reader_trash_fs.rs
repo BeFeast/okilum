@@ -95,16 +95,20 @@ pub fn stamp(_path: &Path, meta: &fs::Metadata) -> (u64, u64, u64, i64, i64) {
 
 pub fn move_to_trash(root: &Path, relative: &Path) -> Result<Trashed> {
     let root = root.canonicalize()?;
+    if okilum_core::note_symlink::is_vault_symlink_note(&root, relative) {
+        anyhow::bail!(okilum_core::note_symlink::LINK_TRASH_REFUSED);
+    }
     let (source_parent, source_name) = parent(&root, relative)?;
     let source = root.join(relative);
     let metadata = fs::symlink_metadata(&source)?;
     ensure!(
-        metadata.is_file() || metadata.is_dir(),
+        metadata.is_file() || metadata.is_dir() || metadata.file_type().is_symlink(),
         "Choose a regular file or folder, not a symbolic link"
     );
     let _scope = okilum_write_authority::operation(&root)?;
     okilum_core::vault_mutation::check_relocation(&root, relative)?;
-    let directory = if metadata.is_dir() {
+    // A symlink is the link, even when its target is a directory.
+    let directory = if metadata.is_dir() && !metadata.file_type().is_symlink() {
         &source
     } else {
         source.parent().context("Missing source folder")?
@@ -723,6 +727,26 @@ mod tests {
         );
         assert!(!trashed.location.exists());
         assert!(!trashed.info.unwrap().exists());
+    }
+
+    #[test]
+    fn trash_of_a_linked_note_is_refused_without_touching_link_or_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, b"keep-target").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+        let error = move_to_trash(&root, Path::new("Linked.md")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(okilum_core::note_symlink::LINK_TRASH_REFUSED),
+            "{error:#}"
+        );
+        assert!(fs::symlink_metadata(root.join("Linked.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-target");
     }
 
     #[test]

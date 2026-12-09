@@ -62,6 +62,7 @@ pub mod note_move;
 #[cfg(windows)]
 #[path = "note_move_windows.rs"]
 pub mod note_move;
+pub mod note_symlink;
 #[cfg(any(unix, windows))]
 pub mod note_templates;
 pub mod note_title;

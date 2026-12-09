@@ -984,9 +984,9 @@ impl Reader {
             let drafts = state.join("editor-drafts");
             // An automatic Edit (#2817) takes no ownership until the first edit.
             let store = if self.ui_state.opening_by_default {
-                FileEditor::open_deferred(&path, &drafts)?
+                FileEditor::open_deferred_in_vault(&self.vault_root, &path, &drafts)?
             } else {
-                FileEditor::open(&path, &drafts)?
+                FileEditor::open_in_vault(&self.vault_root, &path, &drafts)?
             };
             if self
                 .pane

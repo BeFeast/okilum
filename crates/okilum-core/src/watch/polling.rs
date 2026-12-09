@@ -118,12 +118,22 @@ fn list_dir(dir: &Path) -> std::io::Result<Vec<Listed>> {
             let kind = entry.file_type()?;
             // A symlinked note is followed like the inventory does; a symlinked
             // folder is not descended, so a link cycle cannot loop the walk.
+            if kind.is_dir() && crate::note_symlink::unfollowed_directory(&entry.path()) {
+                return Ok(None);
+            }
             let metadata = if kind.is_symlink() {
                 match std::fs::metadata(entry.path()) {
                     Ok(metadata) if metadata.is_file() => metadata,
-                    // Dangling or folder link: never part of the walk.
+                    // A directory link is not descended, so a cycle cannot loop.
                     Ok(_) => return Ok(None),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    // A dangling link stays visible and is not walked.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Some(Meta {
+                            dir: false,
+                            len: 0,
+                            modified: None,
+                        }));
+                    }
                     Err(error) => return Err(error),
                 }
             } else {
