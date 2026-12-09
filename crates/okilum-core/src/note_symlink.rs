@@ -18,11 +18,9 @@ pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault — read-onl
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
 /// Rename, move, and Inbox Move refuse symlinked notes (#3729).
-pub const LINK_MUTATION_REFUSED: &str =
-    "Linked notes can't be renamed or moved in Okilum yet";
+pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
 /// Automated view/task writes refuse symlink identity (#3729).
-pub const AGENT_LINK_WRITE_REFUSED: &str =
-    "Writes through symlinked notes are not supported yet";
+pub const AGENT_LINK_WRITE_REFUSED: &str = "Writes through symlinked notes are not supported yet";
 /// Shown when a vault link no longer resolves to the same target file.
 pub const LINK_TARGET_CHANGED: &str =
     "This link no longer points to the same note; your edit was not saved.";
@@ -250,9 +248,8 @@ pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8
     }
     let target = match classify(vault_root, path) {
         LinkKind::Inside(target) => target,
-        LinkKind::Outside => resolved_file_target(path).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, UNAVAILABLE)
-        })?,
+        LinkKind::Outside => resolved_file_target(path)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, UNAVAILABLE))?,
         LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -274,12 +271,8 @@ fn resolved_file_target(link: &Path) -> Option<PathBuf> {
 }
 
 fn read_target_identity(target: &Path) -> Result<TargetIdentity> {
-    let file = open_regular_target(target).with_context(|| {
-        format!(
-            "The linked target {}",
-            crate::vault::display_path(target)
-        )
-    })?;
+    let file = open_regular_target(target)
+        .with_context(|| format!("The linked target {}", crate::vault::display_path(target)))?;
     #[cfg(unix)]
     return Ok(target_identity(&file.metadata()?));
     #[cfg(windows)]
@@ -575,8 +568,14 @@ mod tests {
             editor.save(),
             Err(_) | Ok(crate::file_editor::Save::Conflict)
         ));
-        assert_eq!(fs::read_to_string(&first).unwrap(), "# First\n\nsame bytes.\n");
-        assert_eq!(fs::read_to_string(&second).unwrap(), "# Second\n\nsame bytes.\n");
+        assert_eq!(
+            fs::read_to_string(&first).unwrap(),
+            "# First\n\nsame bytes.\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            "# Second\n\nsame bytes.\n"
+        );
     }
 
     #[test]

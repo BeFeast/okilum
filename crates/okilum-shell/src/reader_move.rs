@@ -631,10 +631,7 @@ impl Reader {
             .ok_or_else(|| anyhow::anyhow!("Use a UTF-8 filename"))?;
         let to = okilum_core::vault::note_path(relative);
         if !directory {
-            okilum_core::note_symlink::refuse_link_mutation(
-                &self.vault_root,
-                Path::new(from),
-            )?;
+            okilum_core::note_symlink::refuse_link_mutation(&self.vault_root, Path::new(from))?;
             MovePlan::prepare(&self.vault_root, Path::new(from), Path::new(&to))?;
         }
         let destination_guard =
