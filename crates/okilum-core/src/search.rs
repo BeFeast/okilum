@@ -1,17 +1,23 @@
 use anyhow::{Context as _, Result};
 use serde::Serialize;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::ops::Range;
 use std::path::Path;
-use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{Query, QueryParser};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
+use tantivy::query::{Query, QueryParser, Weight};
 use tantivy::schema::{
     Field, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions, Value,
     FAST, INDEXED, STORED, STRING, TEXT,
 };
-use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::{TextAnalyzer, TokenStream};
 use tantivy::Directory;
 use tantivy::DocSet;
-use tantivy::{doc, Index, TantivyDocument};
+use tantivy::{
+    doc, DocAddress, DocId, Index, Score, SegmentOrdinal, SegmentReader, TantivyDocument,
+};
 
 use crate::analyzer;
 use crate::facets;
@@ -139,13 +145,533 @@ fn hold_session(_dir: &Path) -> Result<Option<std::fs::File>> {
     Ok(None)
 }
 
+struct CommittedSearcher {
+    searcher: tantivy::Searcher,
+    snapshot: Option<Arc<SnapshotCache>>,
+    generation: u64,
+    meta: Vec<u8>,
+}
+
+struct CachedReader {
+    reader: tantivy::IndexReader,
+    loaded_generation: u64,
+    meta_bytes: Vec<u8>,
+    snapshot: Option<Arc<SnapshotCache>>,
+}
+
+struct SegmentMeta {
+    /// Encoded `name_date` per `DocId` (`u32::MAX` for undated, `YYYYMMDD` for dated).
+    name_dates: Vec<u32>,
+    /// True when every document in this segment is undated (`u32::MAX`).
+    all_undated: bool,
+}
+
+/// Per-reader-snapshot metadata derived once from the `path_id` inverted index
+/// (no docstore decompression). Dropped automatically whenever the reader reloads.
+struct SnapshotCache {
+    segments: Vec<SegmentMeta>,
+    seg_max_docs: Vec<u32>,
+    /// All live `(path_id, DocAddress)` entries sorted by `(path_id, DocAddress)`.
+    sorted_paths: Vec<(Box<str>, DocAddress)>,
+    total_live_docs: usize,
+    all_live_docs_have_path: bool,
+    unique_paths: bool,
+}
+
+impl SnapshotCache {
+    fn build(searcher: &tantivy::Searcher, f: Fields) -> Result<Self> {
+        let seg_readers = searcher.segment_readers();
+        let mut segments = Vec::with_capacity(seg_readers.len());
+        let mut seg_max_docs = Vec::with_capacity(seg_readers.len());
+        let mut sorted_paths: Vec<(Box<str>, DocAddress)> =
+            Vec::with_capacity(searcher.num_docs() as usize);
+        let mut total_live_with_path = 0usize;
+
+        for (seg_ord, reader) in seg_readers.iter().enumerate() {
+            let max_doc = reader.max_doc();
+            seg_max_docs.push(max_doc);
+            let mut name_dates = vec![u32::MAX; max_doc as usize];
+            let mut seen = vec![false; max_doc as usize];
+            let mut all_undated = true;
+            let alive = reader.alive_bitset();
+            let inv_idx = reader.inverted_index(f.path_id)?;
+            let mut stream = inv_idx.terms().stream()?;
+            let mut block_postings: Option<tantivy::postings::BlockSegmentPostings> = None;
+
+            while let Some((term_bytes, term_info)) = stream.next() {
+                let Ok(path) = std::str::from_utf8(term_bytes) else {
+                    continue;
+                };
+                let postings = match &mut block_postings {
+                    Some(bp) => {
+                        inv_idx.reset_block_postings_from_terminfo(term_info, bp)?;
+                        bp
+                    }
+                    None => {
+                        block_postings = Some(inv_idx.read_block_postings_from_terminfo(
+                            term_info,
+                            IndexRecordOption::Basic,
+                        )?);
+                        block_postings.as_mut().unwrap()
+                    }
+                };
+                let date_rank = crate::quick_open::name_date_rank(path);
+                let mut boxed_path: Option<Box<str>> = None;
+                let mut remaining = postings.doc_freq() as usize;
+                while remaining > 0 {
+                    let docs = postings.docs();
+                    let count = docs.len().min(remaining);
+                    if count == 0 {
+                        break;
+                    }
+                    for &doc_id in &docs[..count] {
+                        if doc_id == tantivy::TERMINATED {
+                            remaining = 0;
+                            break;
+                        }
+                        if alive.is_some_and(|bits| bits.is_deleted(doc_id)) {
+                            continue;
+                        }
+                        let idx = doc_id as usize;
+                        if idx < max_doc as usize {
+                            if !seen[idx] {
+                                seen[idx] = true;
+                                total_live_with_path += 1;
+                            }
+                            name_dates[idx] = date_rank;
+                            if date_rank != u32::MAX {
+                                all_undated = false;
+                            }
+                        }
+                        let key = boxed_path
+                            .get_or_insert_with(|| Box::<str>::from(path))
+                            .clone();
+                        sorted_paths.push((key, DocAddress::new(seg_ord as u32, doc_id)));
+                    }
+                    remaining = remaining.saturating_sub(count);
+                    if remaining > 0 {
+                        postings.advance();
+                    }
+                }
+            }
+
+            segments.push(SegmentMeta {
+                name_dates,
+                all_undated,
+            });
+        }
+
+        if seg_readers.len() > 1 {
+            sorted_paths.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        let unique_paths = sorted_paths.windows(2).all(|w| w[0].0 != w[1].0);
+        let all_live_docs_have_path = total_live_with_path == searcher.num_docs() as usize;
+        Ok(Self {
+            segments,
+            seg_max_docs,
+            sorted_paths,
+            total_live_docs: total_live_with_path,
+            all_live_docs_have_path,
+            unique_paths,
+        })
+    }
+
+    fn resolve_path_filter(&self, paths: &[String]) -> PathFilter {
+        if self.total_live_docs == 0 || paths.is_empty() {
+            return PathFilter::None;
+        }
+        // Fast path: incoming `paths` is already sorted and matches every live
+        // indexed document 1-for-1 (the common full-vault Search case).
+        if self.unique_paths
+            && self.all_live_docs_have_path
+            && paths.len() == self.sorted_paths.len()
+            && paths
+                .iter()
+                .zip(self.sorted_paths.iter())
+                .all(|(p, (indexed, _))| p.as_str() == indexed.as_ref())
+        {
+            return PathFilter::All;
+        }
+
+        let mut bitsets: Vec<Vec<u64>> = self
+            .seg_max_docs
+            .iter()
+            .map(|&max_doc| vec![0u64; (max_doc as usize).div_ceil(64)])
+            .collect();
+        let mut matched_docs = 0usize;
+        let mut set_addr = |addr: DocAddress| {
+            let word = &mut bitsets[addr.segment_ord as usize][(addr.doc_id as usize) >> 6];
+            let mask = 1u64 << (addr.doc_id & 63);
+            if (*word & mask) == 0 {
+                *word |= mask;
+                matched_docs += 1;
+            }
+        };
+
+        // Small subset (e.g. Agent files or single-path scope): binary search
+        // directly instead of scanning all indexed paths.
+        if paths.len() <= 256 || paths.len().saturating_mul(16) < self.sorted_paths.len() {
+            for path in paths {
+                let target = path.as_str();
+                let mut idx = self
+                    .sorted_paths
+                    .partition_point(|(indexed, _)| indexed.as_ref() < target);
+                while idx < self.sorted_paths.len() && self.sorted_paths[idx].0.as_ref() == target {
+                    set_addr(self.sorted_paths[idx].1);
+                    idx += 1;
+                }
+            }
+        } else if paths.windows(2).all(|w| w[0] <= w[1]) {
+            let mut i = 0usize;
+            let mut p = 0usize;
+            while i < self.sorted_paths.len() && p < paths.len() {
+                match self.sorted_paths[i].0.as_ref().cmp(paths[p].as_str()) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => p += 1,
+                    Ordering::Equal => {
+                        set_addr(self.sorted_paths[i].1);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            let mut sorted: Vec<&str> = paths.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            let mut i = 0usize;
+            let mut p = 0usize;
+            while i < self.sorted_paths.len() && p < sorted.len() {
+                match self.sorted_paths[i].0.as_ref().cmp(sorted[p]) {
+                    Ordering::Less => i += 1,
+                    Ordering::Greater => p += 1,
+                    Ordering::Equal => {
+                        set_addr(self.sorted_paths[i].1);
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        if matched_docs == 0 {
+            PathFilter::None
+        } else if self.all_live_docs_have_path && matched_docs == self.total_live_docs {
+            PathFilter::All
+        } else {
+            PathFilter::Allowed(bitsets)
+        }
+    }
+}
+
+enum PathFilter {
+    All,
+    None,
+    Allowed(Vec<Vec<u64>>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RankedDoc {
+    score: f32,
+    date_rank: u32,
+    addr: DocAddress,
+}
+
+impl RankedDoc {
+    /// Best-first total order: higher score first; on exact score ties, higher
+    /// `date_rank` first (undated `u32::MAX` before dated, newer `YYYYMMDD`
+    /// before older); on equal `(score, date_rank)`, ascending `DocAddress`.
+    #[inline]
+    fn cmp_best_first(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| other.date_rank.cmp(&self.date_rank))
+            .then_with(|| self.addr.cmp(&other.addr))
+    }
+}
+
+impl PartialEq for RankedDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_best_first(other).is_eq()
+    }
+}
+
+impl Eq for RankedDoc {}
+
+impl PartialOrd for RankedDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedDoc {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_best_first(other)
+    }
+}
+
+#[inline]
+fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
+    if !worst.score.is_finite() || worst.score <= 0.0 {
+        return Score::MIN;
+    }
+    if max_boost == 1.0 {
+        if worst.date_rank == u32::MAX {
+            // Within a segment, `doc_id` increases monotonically and `u32::MAX`
+            // is the highest possible `date_rank`, so only a strictly higher
+            // score can displace `worst`.
+            worst.score
+        } else {
+            // Keep exact score ties alive so a later doc with a newer name date
+            // or undated rank can displace `worst`.
+            worst.score.next_down()
+        }
+    } else {
+        let mut t = (worst.score / max_boost).next_down();
+        while t > 0.0 && (t * max_boost).total_cmp(&worst.score).is_ge() {
+            t = t.next_down();
+        }
+        if t.is_finite() && t > 0.0 {
+            t
+        } else {
+            Score::MIN
+        }
+    }
+}
+
+struct RankedCollector {
+    limit: usize,
+    plain_text: bool,
+    now: i64,
+    snapshot: Arc<SnapshotCache>,
+    path_filter: Arc<PathFilter>,
+}
+
+struct RankedSegmentCollector {
+    limit: usize,
+    segment_ord: SegmentOrdinal,
+    now: i64,
+    dates_col: Option<tantivy::columnar::Column<tantivy::DateTime>>,
+    snapshot: Arc<SnapshotCache>,
+    path_filter: Arc<PathFilter>,
+    heap: BinaryHeap<RankedDoc>,
+}
+
+impl SegmentCollector for RankedSegmentCollector {
+    type Fruit = Vec<RankedDoc>;
+
+    fn collect(&mut self, doc: DocId, raw_score: Score) {
+        if self.limit == 0 {
+            return;
+        }
+        let seg_idx = self.segment_ord as usize;
+        if let PathFilter::Allowed(bits) = self.path_filter.as_ref() {
+            let seg_bits = bits.get(seg_idx).map(Vec::as_slice).unwrap_or(&[]);
+            if seg_bits.get((doc as usize) >> 6).copied().unwrap_or(0) & (1u64 << (doc & 63)) == 0 {
+                return;
+            }
+        } else if matches!(self.path_filter.as_ref(), PathFilter::None) {
+            return;
+        }
+        let score = if let Some(col) = &self.dates_col {
+            let age_days = col
+                .first(doc)
+                .map(|date| (self.now - date.into_timestamp_secs()) as f32 / 86_400.0);
+            raw_score * recency_factor(age_days)
+        } else {
+            raw_score
+        };
+        let date_rank = self
+            .snapshot
+            .segments
+            .get(seg_idx)
+            .filter(|m| !m.all_undated)
+            .and_then(|m| m.name_dates.get(doc as usize).copied())
+            .unwrap_or(u32::MAX);
+        let cand = RankedDoc {
+            score,
+            date_rank,
+            addr: DocAddress::new(self.segment_ord, doc),
+        };
+        if self.heap.len() < self.limit {
+            self.heap.push(cand);
+        } else if let Some(mut worst) = self.heap.peek_mut() {
+            if cand.cmp_best_first(&worst).is_lt() {
+                *worst = cand;
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.heap.into_vec()
+    }
+}
+
+impl Collector for RankedCollector {
+    type Fruit = Vec<RankedDoc>;
+    type Child = RankedSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let dates_col = self.segment_dates(segment);
+        let cap = self.limit.min(segment.num_docs() as usize).min(1024);
+        Ok(RankedSegmentCollector {
+            limit: self.limit,
+            segment_ord: segment_local_id,
+            now: self.now,
+            dates_col,
+            snapshot: Arc::clone(&self.snapshot),
+            path_filter: Arc::clone(&self.path_filter),
+            heap: BinaryHeap::with_capacity(cap),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Fruit> {
+        let limit = self.limit;
+        if limit == 0 || matches!(self.path_filter.as_ref(), PathFilter::None) {
+            return Ok(Vec::new());
+        }
+        let seg_idx = segment_ord as usize;
+        let allowed_bits = match self.path_filter.as_ref() {
+            PathFilter::All => None,
+            PathFilter::None => return Ok(Vec::new()),
+            PathFilter::Allowed(bits) => Some(bits.get(seg_idx).map(Vec::as_slice).unwrap_or(&[])),
+        };
+        let dates_col = self.segment_dates(reader);
+        let max_boost = if dates_col.is_some() {
+            1.0 + RECENCY_BOOST
+        } else {
+            1.0
+        };
+        let alive_bitset = reader.alive_bitset();
+        let seg_meta = self.snapshot.segments.get(seg_idx);
+        let name_dates = seg_meta.map(|m| m.name_dates.as_slice()).unwrap_or(&[]);
+        let all_undated = seg_meta.is_none_or(|m| m.all_undated);
+        let cap = limit.min(reader.num_docs() as usize).min(1024);
+        let mut heap: BinaryHeap<RankedDoc> = BinaryHeap::with_capacity(cap);
+        let mut threshold = Score::MIN;
+        let now = self.now;
+
+        weight.for_each_pruning(Score::MIN, reader, &mut |doc, raw_score| {
+            if alive_bitset.is_some_and(|alive| alive.is_deleted(doc)) {
+                return threshold;
+            }
+            if let Some(bits) = allowed_bits {
+                if bits.get((doc as usize) >> 6).copied().unwrap_or(0) & (1u64 << (doc & 63)) == 0 {
+                    return threshold;
+                }
+            }
+            let score = if let Some(col) = &dates_col {
+                let age_days = col
+                    .first(doc)
+                    .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
+                raw_score * recency_factor(age_days)
+            } else {
+                raw_score
+            };
+            let date_rank = if all_undated {
+                u32::MAX
+            } else {
+                name_dates.get(doc as usize).copied().unwrap_or(u32::MAX)
+            };
+            let cand = RankedDoc {
+                score,
+                date_rank,
+                addr: DocAddress::new(segment_ord, doc),
+            };
+            if heap.len() < limit {
+                heap.push(cand);
+                if heap.len() == limit {
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
+                }
+            } else {
+                let mut updated = false;
+                if let Some(mut worst) = heap.peek_mut() {
+                    if cand.cmp_best_first(&worst).is_lt() {
+                        *worst = cand;
+                        updated = true;
+                    }
+                }
+                if updated {
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
+                }
+            }
+            threshold
+        })?;
+
+        Ok(heap.into_vec())
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        if self.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let total: usize = segment_fruits.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        if segment_fruits.len() == 1 {
+            let mut only = segment_fruits.into_iter().next().unwrap();
+            only.sort_unstable_by(RankedDoc::cmp_best_first);
+            only.truncate(self.limit);
+            return Ok(only);
+        }
+        let mut heap: BinaryHeap<RankedDoc> = BinaryHeap::with_capacity(self.limit.min(total));
+        for fruit in segment_fruits {
+            for doc in fruit {
+                if heap.len() < self.limit {
+                    heap.push(doc);
+                } else if let Some(mut worst) = heap.peek_mut() {
+                    if doc.cmp_best_first(&worst).is_lt() {
+                        *worst = doc;
+                    }
+                }
+            }
+        }
+        Ok(heap.into_sorted_vec())
+    }
+}
+
+impl RankedCollector {
+    fn segment_dates(
+        &self,
+        segment: &SegmentReader,
+    ) -> Option<tantivy::columnar::Column<tantivy::DateTime>> {
+        if !self.plain_text {
+            return None;
+        }
+        segment.fast_fields().date("date").ok().filter(|col| {
+            col.values.num_vals() > 0
+                && col.max_value().into_timestamp_secs() > self.now - 31 * 86_400
+                && col.min_value().into_timestamp_secs() < self.now + 2 * 86_400
+        })
+    }
+}
+
 pub struct Searcher {
     index: Index,
     f: Fields,
     /// Lazily opened: a read-only reader never pays for a writer, and a writer
     /// takes an exclusive lock on the index directory.
     writer: std::sync::Mutex<Option<tantivy::IndexWriter>>,
-    /// Drops after index and writer so Windows handles close before cleanup.
+    /// Cached manual-reload reader + derived per-snapshot path/date metadata.
+    /// Drops before `session` and `pin` so Windows file handles close before cleanup.
+    reader: RwLock<Option<CachedReader>>,
+    /// Incremented after every commit through this `Searcher` so the cached
+    /// reader reloads synchronously before the very next query.
+    commit_generation: AtomicU64,
+    /// Drops after index, writer and reader so Windows handles close before cleanup.
     session: Option<SessionDir>,
     /// Caller-owned liveness pin for the directory this index was opened from.
     /// Drops last, after every index handle, so a collector never sees the
@@ -153,34 +679,505 @@ pub struct Searcher {
     pin: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
+/// Fast drop-in equivalent of `tantivy::snippet::SnippetGenerator` for the
+/// `okilum_bilingual` body field. Skips stemming and heap allocations on tokens
+/// whose leading character cannot match any query term's stem, while matching
+/// Tantivy's fragment scoring, tie-breaking, and minimal HTML escaping exactly.
+struct FastSnippetGenerator {
+    terms: HashMap<String, Score>,
+    ascii_first_mask: u128,
+    non_ascii_first: Vec<char>,
+    allow_special_non_ascii: bool,
+    analyzer: TextAnalyzer,
+    max_num_chars: usize,
+    cur_highlights: Vec<Range<usize>>,
+    best_highlights: Vec<Range<usize>>,
+}
+
+impl FastSnippetGenerator {
+    fn create(
+        searcher: &tantivy::Searcher,
+        query: &dyn Query,
+        field: Field,
+        max_num_chars: usize,
+    ) -> tantivy::Result<Self> {
+        let mut unique_terms: BTreeSet<&tantivy::Term> = BTreeSet::new();
+        query.query_terms(&mut |term, _| {
+            if term.field() == field {
+                unique_terms.insert(term);
+            }
+        });
+        let mut terms = HashMap::with_capacity(unique_terms.len());
+        let mut ascii_first_mask = 0u128;
+        let mut non_ascii_first = Vec::new();
+        let mut allow_special_non_ascii = false;
+        for term in unique_terms {
+            let term_value = term.value();
+            let Some(term_str) = term_value.as_str() else {
+                continue;
+            };
+            let doc_freq = searcher.doc_freq(term)?;
+            if doc_freq == 0 {
+                continue;
+            }
+            let score = 1.0 / (1.0 + doc_freq as Score);
+            let lower = if term_str.is_ascii() {
+                term_str.to_ascii_lowercase()
+            } else {
+                term_str.to_lowercase()
+            };
+            if let Some(first) = lower.chars().next() {
+                if first.is_ascii() {
+                    let b = first as u8;
+                    ascii_first_mask |= 1u128 << b;
+                    if b == b'k' || b == b'i' {
+                        allow_special_non_ascii = true;
+                    }
+                } else if !non_ascii_first.contains(&first) {
+                    non_ascii_first.push(first);
+                }
+            }
+            terms.insert(lower, score);
+        }
+        Ok(Self {
+            terms,
+            ascii_first_mask,
+            non_ascii_first,
+            allow_special_non_ascii,
+            analyzer: analyzer::analyzer(),
+            max_num_chars,
+            cur_highlights: Vec::new(),
+            best_highlights: Vec::new(),
+        })
+    }
+
+    #[inline]
+    fn may_match_first_char(&self, tok: &str) -> bool {
+        let b0 = tok.as_bytes()[0];
+        if b0 < 0x80 {
+            (self.ascii_first_mask & (1u128 << b0.to_ascii_lowercase())) != 0
+        } else {
+            if self.allow_special_non_ascii {
+                return true;
+            }
+            if self.non_ascii_first.is_empty() {
+                return false;
+            }
+            let Some(c0) = tok.chars().next() else {
+                return false;
+            };
+            if self.non_ascii_first.contains(&c0) {
+                return true;
+            }
+            c0.to_lowercase()
+                .next()
+                .is_some_and(|lower| self.non_ascii_first.contains(&lower))
+        }
+    }
+
+    fn snippet<'a>(&mut self, text: &'a str) -> (&'a str, String) {
+        if self.terms.is_empty() || text.is_empty() {
+            return ("", String::new());
+        }
+        self.cur_highlights.clear();
+        self.best_highlights.clear();
+
+        let mut best: Option<(Score, usize, usize)> = None;
+        let mut cur_start = 0usize;
+        let mut cur_stop = 0usize;
+        let mut cur_score: Score = 0.0;
+
+        let commit_fragment = |best: &mut Option<(Score, usize, usize)>,
+                               best_hi: &mut Vec<Range<usize>>,
+                               cur_hi: &mut Vec<Range<usize>>,
+                               score: Score,
+                               start: usize,
+                               stop: usize| {
+            if score <= 0.0 {
+                return;
+            }
+            let better = match *best {
+                None => true,
+                Some((b_score, b_start, b_stop)) => match score.partial_cmp(&b_score) {
+                    Some(Ordering::Greater) => true,
+                    Some(Ordering::Equal) => (start, stop) < (b_start, b_stop),
+                    _ => false,
+                },
+            };
+            if better {
+                *best = Some((score, start, stop));
+                std::mem::swap(best_hi, cur_hi);
+            }
+        };
+
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
+            let is_alnum = if b < 0x80 {
+                b.is_ascii_alphanumeric()
+            } else {
+                text[i..].chars().next().is_some_and(char::is_alphanumeric)
+            };
+            if !is_alnum {
+                i += if b < 0x80 {
+                    1
+                } else {
+                    text[i..].chars().next().map_or(1, char::len_utf8)
+                };
+                continue;
+            }
+            let offset_from = i;
+            if b < 0x80 {
+                i += 1;
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            while i < len {
+                let nb = bytes[i];
+                if nb < 0x80 {
+                    if !nb.is_ascii_alphanumeric() {
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    if !ch.is_alphanumeric() {
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
+            }
+            let offset_to = i;
+            // Matches `RemoveLongFilter::limit(40)` in `analyzer::analyzer()`.
+            if offset_to - offset_from >= 40 {
+                continue;
+            }
+            if offset_to - cur_start > self.max_num_chars {
+                commit_fragment(
+                    &mut best,
+                    &mut self.best_highlights,
+                    &mut self.cur_highlights,
+                    cur_score,
+                    cur_start,
+                    cur_stop,
+                );
+                cur_start = offset_from;
+                cur_score = 0.0;
+                self.cur_highlights.clear();
+            }
+            cur_stop = offset_to;
+            let tok = &text[offset_from..offset_to];
+            if !self.may_match_first_char(tok) {
+                continue;
+            }
+            let mut stream = self.analyzer.token_stream(tok);
+            if stream.advance() {
+                if let Some(&term_score) = self.terms.get(stream.token().text.as_str()) {
+                    cur_score += term_score;
+                    self.cur_highlights.push(offset_from..offset_to);
+                }
+            }
+        }
+        commit_fragment(
+            &mut best,
+            &mut self.best_highlights,
+            &mut self.cur_highlights,
+            cur_score,
+            cur_start,
+            cur_stop,
+        );
+
+        let Some((_, best_start, best_stop)) = best else {
+            return ("", String::new());
+        };
+        let fragment = &text[best_start..best_stop];
+        let mut html = String::with_capacity(fragment.len() + self.best_highlights.len() * 7);
+        let mut cursor = best_start;
+        for range in &self.best_highlights {
+            if range.start > cursor {
+                push_html_escaped(&mut html, &text[cursor..range.start]);
+            }
+            html.push_str("<b>");
+            push_html_escaped(&mut html, &text[range.start..range.end]);
+            html.push_str("</b>");
+            cursor = range.end;
+        }
+        if cursor < best_stop {
+            push_html_escaped(&mut html, &text[cursor..best_stop]);
+        }
+        (fragment, html)
+    }
+}
+
+fn push_html_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "&quot;",
+            b'&' => "&amp;",
+            b'\'' => "&#x27;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < s.len() {
+        out.push_str(&s[last..]);
+    }
+}
+
 /// How much of a body the snippet generator sees. Four times the snippet
 /// length on either side of the first match is enough to pick a good fragment
 /// and small enough that thirty of them cost nothing.
 const SNIPPET_WINDOW: usize = 1500;
 
+fn is_caseless_char(c: char) -> bool {
+    (c.is_ascii() && !c.is_ascii_alphabetic())
+        || matches!(
+            c,
+            '\u{0590}'..='\u{05FF}' // Hebrew
+            | '\u{0600}'..='\u{06FF}' // Arabic
+            | '\u{3040}'..='\u{30FF}' // Hiragana / Katakana
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+        )
+}
+
+fn is_simple_unicode_char(c: char) -> bool {
+    c.is_ascii() || is_caseless_char(c) || matches!(c, 'а'..='я' | 'ё')
+}
+
+#[inline]
+fn char_matches_simple_lower(body_ch: char, lower_ch: char) -> bool {
+    body_ch == lower_ch
+        || (body_ch.is_ascii_uppercase() && body_ch.to_ascii_lowercase() == lower_ch)
+        || (('\u{0410}'..='\u{042F}').contains(&body_ch)
+            && char::from_u32(body_ch as u32 + 0x20) == Some(lower_ch))
+        || (body_ch == 'Ё' && lower_ch == 'ё')
+}
+
+enum PreparedNeedle {
+    Ascii {
+        bytes: Vec<u8>,
+        first_lower: u8,
+        first_upper: u8,
+        /// True when `bytes` contains `'k'` or `'i'`, the only ASCII letters
+        /// reachable by `str::to_lowercase()` from non-ASCII code points
+        /// (`\u{212A}` Kelvin sign -> `k`, `\u{0130}` dotted capital I -> `i\u{0307}`).
+        has_unicode_ascii_fold: bool,
+    },
+    Caseless {
+        finder: Box<memchr::memmem::Finder<'static>>,
+    },
+    SimpleUnicode {
+        chars: Vec<char>,
+        lead_bytes: [u8; 2],
+        lead_len: usize,
+        lower: String,
+        has_unicode_ascii_fold: bool,
+    },
+    General(String),
+}
+
+#[inline]
+fn body_has_unicode_to_ascii_lowercase(body: &str) -> bool {
+    !body.is_ascii() && (body.contains('\u{212A}') || body.contains('\u{0130}'))
+}
+
+fn find_via_lower_cache(
+    body: &str,
+    needle_lower: &str,
+    lower_cache: &mut Option<String>,
+) -> Option<usize> {
+    let lower = lower_cache.get_or_insert_with(|| body.to_lowercase());
+    let pos = lower.find(needle_lower)?;
+    // Lowercasing can change byte lengths; translate back to source bytes.
+    let mut lower_offset = 0;
+    for (at, ch) in body.char_indices() {
+        if lower_offset >= pos {
+            return Some(at);
+        }
+        lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    Some(body.len())
+}
+
+impl PreparedNeedle {
+    fn new(lower: String) -> Self {
+        if lower.is_ascii() {
+            let bytes = lower.into_bytes();
+            let first_lower = bytes[0];
+            let first_upper = first_lower.to_ascii_uppercase();
+            let has_unicode_ascii_fold = bytes.iter().any(|&b| b == b'k' || b == b'i');
+            return Self::Ascii {
+                bytes,
+                first_lower,
+                first_upper,
+                has_unicode_ascii_fold,
+            };
+        }
+        if lower.chars().all(is_caseless_char) {
+            let finder = Box::new(memchr::memmem::Finder::new(lower.as_bytes()).into_owned());
+            return Self::Caseless { finder };
+        }
+        if lower.chars().all(is_simple_unicode_char) {
+            let chars: Vec<char> = lower.chars().collect();
+            let first = chars[0];
+            let (lead_bytes, lead_len) = if first.is_ascii() {
+                let b = first as u8;
+                let u = b.to_ascii_uppercase();
+                if b == u {
+                    ([b, b], 1)
+                } else {
+                    ([b, u], 2)
+                }
+            } else if matches!(first, 'а'..='я' | 'ё') {
+                let mut enc = [0u8; 4];
+                let b = first.encode_utf8(&mut enc).as_bytes()[0];
+                if b == 0xD0 {
+                    ([0xD0, 0xD0], 1)
+                } else {
+                    ([0xD0, b], 2)
+                }
+            } else {
+                let mut enc = [0u8; 4];
+                let b = first.encode_utf8(&mut enc).as_bytes()[0];
+                ([b, b], 1)
+            };
+            let has_unicode_ascii_fold = chars.iter().any(|&c| c == 'k' || c == 'i');
+            return Self::SimpleUnicode {
+                chars,
+                lead_bytes,
+                lead_len,
+                lower,
+                has_unicode_ascii_fold,
+            };
+        }
+        Self::General(lower)
+    }
+
+    fn find_in(&self, body: &str, lower_cache: &mut Option<String>) -> Option<usize> {
+        match self {
+            Self::Ascii {
+                bytes,
+                first_lower,
+                first_upper,
+                has_unicode_ascii_fold,
+            } => {
+                if *has_unicode_ascii_fold && body_has_unicode_to_ascii_lowercase(body) {
+                    let needle = std::str::from_utf8(bytes).expect("ASCII needle");
+                    return find_via_lower_cache(body, needle, lower_cache);
+                }
+                let hay = body.as_bytes();
+                let n = bytes.len();
+                if hay.len() < n {
+                    return None;
+                }
+                let last_start = hay.len() - n;
+                let mut pos = 0;
+                while pos <= last_start {
+                    let rel = if first_lower == first_upper {
+                        memchr::memchr(*first_lower, &hay[pos..=last_start])
+                    } else {
+                        memchr::memchr2(*first_lower, *first_upper, &hay[pos..=last_start])
+                    }?;
+                    let at = pos + rel;
+                    if hay[at + 1..at + n].eq_ignore_ascii_case(&bytes[1..]) {
+                        return Some(at);
+                    }
+                    pos = at + 1;
+                }
+                None
+            }
+            Self::Caseless { finder } => finder.find(body.as_bytes()),
+            Self::SimpleUnicode {
+                chars,
+                lead_bytes,
+                lead_len,
+                lower,
+                has_unicode_ascii_fold,
+            } => {
+                if *has_unicode_ascii_fold && body_has_unicode_to_ascii_lowercase(body) {
+                    return find_via_lower_cache(body, lower.as_str(), lower_cache);
+                }
+                let hay = body.as_bytes();
+                let mut pos = 0;
+                while pos < hay.len() {
+                    let rel = if *lead_len == 1 {
+                        memchr::memchr(lead_bytes[0], &hay[pos..])
+                    } else {
+                        memchr::memchr2(lead_bytes[0], lead_bytes[1], &hay[pos..])
+                    }?;
+                    let at = pos + rel;
+                    if body.is_char_boundary(at) {
+                        let mut body_chars = body[at..].chars();
+                        let mut matched = true;
+                        for &ec in chars {
+                            match body_chars.next() {
+                                Some(bc) if char_matches_simple_lower(bc, ec) => {}
+                                _ => {
+                                    matched = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if matched {
+                            return Some(at);
+                        }
+                    }
+                    pos = at + 1;
+                }
+                None
+            }
+            Self::General(needle) => find_via_lower_cache(body, needle.as_str(), lower_cache),
+        }
+    }
+}
+
+struct SnippetQuery {
+    phrase: Option<PreparedNeedle>,
+    terms: Vec<PreparedNeedle>,
+}
+
+impl SnippetQuery {
+    fn from_query(query: &str) -> Self {
+        let terms_lower: Vec<String> = query
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| w.len() >= 2 && !w.contains(':'))
+            .collect();
+        let phrase = (terms_lower.len() >= 2).then(|| PreparedNeedle::new(terms_lower.join(" ")));
+        let terms = terms_lower.into_iter().map(PreparedNeedle::new).collect();
+        Self { phrase, terms }
+    }
+}
+
 /// A `window`-byte slice of `body`, centred on the first occurrence of any of
-/// `terms` (case-insensitive), or the head of the body if none is found.
+/// `query` terms (case-insensitive), or the head of the body if none is found.
 /// Always cut on char boundaries.
-fn snippet_window(body: &str, terms: &[String], window: usize) -> std::ops::Range<usize> {
+fn snippet_window(body: &str, query: &SnippetQuery, window: usize) -> std::ops::Range<usize> {
     if body.len() <= window {
         return 0..body.len();
     }
-    let lower = body.to_lowercase();
+    let mut lower_cache = None;
     // Prefer the adjacent query words over an earlier isolated common term.
     // Keep their paragraph together so Tantivy can highlight the whole match.
-    let phrase = (terms.len() >= 2).then(|| terms.join(" "));
-    let phrase_hit = phrase.as_ref().and_then(|p| lower.find(p));
-    if let Some(pos) = phrase_hit {
-        // Lowercasing can change byte lengths; translate back to source bytes.
-        let mut lower_offset = 0;
-        let mut original = 0;
-        for (at, ch) in body.char_indices() {
-            if lower_offset >= pos {
-                original = at;
-                break;
-            }
-            lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        }
+    let phrase_hit = query
+        .phrase
+        .as_ref()
+        .and_then(|p| p.find_in(body, &mut lower_cache));
+    if let Some(original) = phrase_hit {
         let start = body[..original].rfind('\n').map_or(0, |at| at + 1);
         let end = body[original..]
             .find('\n')
@@ -189,10 +1186,14 @@ fn snippet_window(body: &str, terms: &[String], window: usize) -> std::ops::Rang
             return start..end;
         }
     }
-    let hit = phrase_hit.or_else(|| terms.iter().filter_map(|t| lower.find(t.as_str())).min());
+    let hit = phrase_hit.or_else(|| {
+        query
+            .terms
+            .iter()
+            .filter_map(|t| t.find_in(body, &mut lower_cache))
+            .min()
+    });
     let start = match hit {
-        // The lowercase copy may differ in byte length from the original for
-        // non-ASCII text, so the offset is a hint, clamped and boundary-fixed.
         Some(pos) => pos.saturating_sub(window / 2).min(body.len()),
         None => 0,
     };
@@ -214,10 +1215,26 @@ fn path_terms(rel: &str) -> String {
 }
 
 impl Searcher {
+    fn from_parts(index: Index, f: Fields, writer: Option<tantivy::IndexWriter>) -> Self {
+        Self {
+            index,
+            f,
+            writer: std::sync::Mutex::new(writer),
+            reader: RwLock::new(None),
+            commit_generation: AtomicU64::new(0),
+            session: None,
+            pin: None,
+        }
+    }
+
     /// Finish all indexing and merge work before publishing an immutable build.
     /// Dropping an IndexWriter only joins indexing workers; merging can retain
     /// directory/file handles after drop, which prevents Windows directory moves.
     pub fn finish_build(mut self) -> Result<()> {
+        *self
+            .reader
+            .get_mut()
+            .map_err(|_| anyhow::anyhow!("index reader poisoned"))? = None;
         if let Some(writer) = self
             .writer
             .get_mut()
@@ -429,13 +1446,7 @@ impl Searcher {
             .commit()
             .with_context(|| format!("Commit search segments and meta.json in {location}"))?;
         checkpoint(count)?;
-        Ok(Searcher {
-            index,
-            f,
-            writer: std::sync::Mutex::new(Some(writer)),
-            session: None,
-            pin: None,
-        })
+        Ok(Self::from_parts(index, f, Some(writer)))
     }
 
     /// The index document for one note — the single place that knows how a
@@ -724,6 +1735,8 @@ impl Searcher {
         })();
         if result.is_err() {
             writer.rollback()?;
+        } else {
+            self.commit_generation.fetch_add(1, AtomicOrdering::Release);
         }
         result
     }
@@ -770,20 +1783,105 @@ impl Searcher {
         })();
         if result.is_err() {
             writer.rollback()?;
+        } else {
+            self.commit_generation.fetch_add(1, AtomicOrdering::Release);
         }
         result
     }
 
-    /// Each query opens the current commit synchronously. A delayed reload is
-    /// both redundant and unsafe here: Tantivy can retain an already-dispatched
-    /// callback after this short-lived reader drops. That callback opens a meta
-    /// lock file even after finish_build has joined every indexing/merge worker.
-    fn committed_reader(&self) -> Result<tantivy::IndexReader> {
-        Ok(self
-            .index
-            .reader_builder()
-            .reload_policy(tantivy::ReloadPolicy::Manual)
-            .try_into()?)
+    fn read_meta_bytes(&self) -> Vec<u8> {
+        self.index
+            .directory()
+            .atomic_read(Path::new("meta.json"))
+            .unwrap_or_default()
+    }
+
+    /// Returns a searcher viewing the latest committed generation, reusing the
+    /// cached manual-reload `IndexReader` when neither `commit_generation` nor
+    /// `meta.json` changed. Manual reload avoids background watch callbacks
+    /// that can recreate `.tantivy-meta.lock` after `finish_build`.
+    fn committed_searcher(&self) -> Result<CommittedSearcher> {
+        let generation = self.commit_generation.load(AtomicOrdering::Acquire);
+        let meta = self.read_meta_bytes();
+        {
+            let guard = self
+                .reader
+                .read()
+                .map_err(|_| anyhow::anyhow!("index reader poisoned"))?;
+            if let Some(cached) = guard.as_ref() {
+                if cached.loaded_generation == generation && cached.meta_bytes == meta {
+                    return Ok(CommittedSearcher {
+                        searcher: cached.reader.searcher(),
+                        snapshot: cached.snapshot.clone(),
+                        generation,
+                        meta,
+                    });
+                }
+            }
+        }
+        let mut guard = self
+            .reader
+            .write()
+            .map_err(|_| anyhow::anyhow!("index reader poisoned"))?;
+        let target_gen = self.commit_generation.load(AtomicOrdering::Acquire);
+        let target_meta = self.read_meta_bytes();
+        match guard.as_mut() {
+            Some(cached) => {
+                if cached.loaded_generation != target_gen || cached.meta_bytes != target_meta {
+                    cached.reader.reload()?;
+                    cached.loaded_generation = target_gen;
+                    cached.meta_bytes = target_meta.clone();
+                    cached.snapshot = None;
+                }
+                Ok(CommittedSearcher {
+                    searcher: cached.reader.searcher(),
+                    snapshot: cached.snapshot.clone(),
+                    generation: target_gen,
+                    meta: target_meta,
+                })
+            }
+            None => {
+                let reader: tantivy::IndexReader = self
+                    .index
+                    .reader_builder()
+                    .reload_policy(tantivy::ReloadPolicy::Manual)
+                    .try_into()?;
+                let searcher = reader.searcher();
+                *guard = Some(CachedReader {
+                    reader,
+                    loaded_generation: target_gen,
+                    meta_bytes: target_meta.clone(),
+                    snapshot: None,
+                });
+                Ok(CommittedSearcher {
+                    searcher,
+                    snapshot: None,
+                    generation: target_gen,
+                    meta: target_meta,
+                })
+            }
+        }
+    }
+
+    fn snapshot_cache(
+        &self,
+        searcher: &tantivy::Searcher,
+        cached: Option<Arc<SnapshotCache>>,
+        generation: u64,
+        meta: &[u8],
+    ) -> Result<Arc<SnapshotCache>> {
+        if let Some(snapshot) = cached {
+            return Ok(snapshot);
+        }
+        let built = Arc::new(SnapshotCache::build(searcher, self.f)?);
+        if let Ok(mut guard) = self.reader.write() {
+            if let Some(entry) = guard.as_mut() {
+                if entry.loaded_generation == generation && entry.meta_bytes == meta {
+                    entry.snapshot = Some(Arc::clone(&built));
+                }
+            }
+        }
+        Ok(built)
     }
 
     /// Why `rel` matched `query`: the engine's own scoring explanation, as text.
@@ -798,8 +1896,7 @@ impl Searcher {
             .parser()
             .parse_query(&widened)
             .map_err(|e| anyhow::anyhow!("could not parse the query: {e}"))?;
-        let reader = self.committed_reader()?;
-        let searcher = reader.searcher();
+        let searcher = self.committed_searcher()?.searcher;
         // Find the document address for this note by its exact path term.
         let by_path = tantivy::query::TermQuery::new(
             tantivy::Term::from_field_text(self.f.path_id, rel),
@@ -871,6 +1968,7 @@ impl Searcher {
         let writer = guard.as_mut().unwrap();
         writer.delete_term(tantivy::Term::from_field_text(self.f.path_id, rel));
         writer.commit()?;
+        self.commit_generation.fetch_add(1, AtomicOrdering::Release);
         Ok(())
     }
 
@@ -883,13 +1981,7 @@ impl Searcher {
             .tokenizers()
             .register(analyzer::TOKENIZER, analyzer::analyzer());
         let f = Fields::from_schema(&index.schema())?;
-        Ok(Searcher {
-            index,
-            f,
-            writer: std::sync::Mutex::new(None),
-            session: None,
-            pin: None,
-        })
+        Ok(Self::from_parts(index, f, None))
     }
 
     /// Open if present, else build.
@@ -1258,128 +2350,121 @@ impl Searcher {
             }
         };
 
-        // A fresh reader per search sees the latest commit, which is what an
-        // update_note() followed by a search must guarantee. Readers are cheap;
-        // a cached one would need reload plumbing for no measured gain yet.
-        let reader = self.committed_reader()?;
-        let searcher = reader.searcher();
+        let CommittedSearcher {
+            searcher,
+            snapshot: cached_snapshot,
+            generation,
+            meta,
+        } = self.committed_searcher()?;
+        if limit == 0 || searcher.num_docs() == 0 {
+            return Ok(Vec::new());
+        }
         // Recency applies to plain text queries only (#3350): their score is
         // lexical alone. Syntax (`*`, field scopes, date ranges, a bare date
         // widened into a range) keeps the engine's scoring unchanged.
         let plain_text = !query_syntax(query) && widened == query;
-        let scoped = |query: Box<dyn Query>| -> Box<dyn Query> {
-            if let Some(paths) = paths {
+        let ranked = self.with_phrase_preference(parsed.box_clone(), query);
+        let scoped_syntax = paths.filter(|_| !plain_text);
+        let top: Vec<(Score, DocAddress)> = if let Some(allowed_paths) = scoped_syntax {
+            // Path-scoped syntax queries keep the exact original `TermSetQuery` +
+            // `BooleanQuery` construction and `TopDocs` / `Count` collectors so
+            // Tantivy's `*` handling and disjunction f32 accumulation order remain
+            // bit-for-bit identical while still reusing the cached reader & snippets.
+            let scope = |q: Box<dyn Query>| -> Box<dyn Query> {
                 let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
-                    paths
+                    allowed_paths
                         .iter()
                         .map(|p| tantivy::Term::from_field_text(self.f.path_id, p)),
                 ));
-                // For plain text the path filter is membership only, so the
-                // recency factor scales relevance and never a constant.
-                let filter = if plain_text {
-                    Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
-                } else {
-                    filter
-                };
                 Box::new(tantivy::query::BooleanQuery::new(vec![
-                    (tantivy::query::Occur::Must, query),
+                    (tantivy::query::Occur::Must, q),
                     (tantivy::query::Occur::Must, filter),
                 ]))
-            } else {
-                query
+            };
+            let ranked_hits = |q: &dyn Query| -> tantivy::Result<Vec<(Score, DocAddress)>> {
+                let lookahead = limit
+                    .saturating_add(1)
+                    .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+                let (top, count) = searcher
+                    .search(q, &(TopDocs::with_limit(lookahead).order_by_score(), Count))?;
+                if top.len() > limit
+                    && top.len() < count
+                    && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+                {
+                    return searcher.search(q, &TopDocs::with_limit(count).order_by_score());
+                }
+                Ok(top)
+            };
+            let mut top = ranked_hits(&*scope(ranked))?;
+            if top.is_empty() {
+                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                    top = ranked_hits(&*scope(fuzzy))?;
+                }
             }
-        };
-        let ranked = self.with_phrase_preference(parsed.box_clone(), query);
-        let filtered = scoped(ranked);
-        // Recency is part of the score before the top-N cut, read from the
-        // `date` fast field (frontmatter date/created/updated): no document
-        // reads, and undated notes keep their engine score (#3350).
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let collector = |candidate_limit| {
-            TopDocs::with_limit(candidate_limit).tweak_score(
-                move |segment: &tantivy::SegmentReader| {
-                    let dates = segment.fast_fields().date("date").ok();
-                    move |doc: tantivy::DocId, score: tantivy::Score| {
-                        let age_days = dates
-                            .as_ref()
-                            .and_then(|column| column.first(doc))
-                            .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
-                        if plain_text {
-                            score * recency_factor(age_days)
-                        } else {
-                            score
-                        }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
                     }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(self.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            top
+        } else {
+            let snapshot = self.snapshot_cache(&searcher, cached_snapshot, generation, &meta)?;
+            let path_filter = match paths {
+                Some(paths) => match snapshot.resolve_path_filter(paths) {
+                    PathFilter::None => return Ok(Vec::new()),
+                    other => Arc::new(other),
                 },
-            )
+                None => Arc::new(PathFilter::All),
+            };
+            // Recency and name-date tie-breaking run inside a single Block-Max WAND
+            // pass without `Count`, without a second search, and without stored-doc
+            // reads for non-top-N documents (#3350).
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let collector = RankedCollector {
+                limit,
+                plain_text,
+                now,
+                snapshot,
+                path_filter,
+            };
+            let mut top = searcher.search(&*ranked, &collector)?;
+            if top.is_empty() {
+                // Nothing exact: allow one typo. The exact query is still what the
+                // snippet generator highlights against, so a fuzzy hit shows the
+                // word as written in the note rather than nothing at all.
+                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                    top = searcher.search(&*fuzzy, &collector)?;
+                }
+            }
+            top.into_iter().map(|d| (d.score, d.addr)).collect()
         };
-        if limit == 0 || searcher.num_docs() == 0 {
+        if top.is_empty() {
             return Ok(Vec::new());
         }
-        // Read one hit past the cutoff, while counting matches. When the
-        // boundary ties, a second pass can fetch every possible contender
-        // on the same snapshot without repeatedly rescoring the query.
-        let ranked_hits = |query: &dyn Query| -> tantivy::Result<_> {
-            let lookahead = limit
-                .saturating_add(1)
-                .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
-            let (top, count) = searcher.search(query, &(collector(lookahead), Count))?;
-            if top.len() > limit
-                && top.len() < count
-                && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
-            {
-                return searcher.search(query, &collector(count));
-            }
-            Ok(top)
-        };
-        let mut top = ranked_hits(&*filtered)?;
-        if top.is_empty() {
-            // Nothing exact: allow one typo. The exact query is still what the
-            // snippet generator highlights against, so a fuzzy hit shows the
-            // word as written in the note rather than nothing at all.
-            if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = ranked_hits(&*scoped(fuzzy))?;
-            }
-        }
-        if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
-            let cutoff = top[limit - 1].0;
-            let first_tied = top.partition_point(|(score, _)| score.total_cmp(&cutoff).is_gt());
-            let mut tied = Vec::new();
-            for &(score, addr) in &top[first_tied..] {
-                if !score.total_cmp(&cutoff).is_eq() {
-                    break;
-                }
-                let retrieved: TantivyDocument = searcher.doc(addr)?;
-                let date: Option<Reverse<[u8; 10]>> = retrieved
-                    .get_first(self.f.path_id)
-                    .and_then(|value| value.as_str())
-                    .and_then(crate::quick_open::name_date)
-                    .and_then(|date| date.as_bytes().try_into().ok())
-                    .map(Reverse);
-                tied.push((date, addr));
-            }
-            // Keep the engine's address order when name dates agree. These
-            // are the only extra stored reads; snippets are built after the cut.
-            tied.sort_by_key(|&(date, _)| date);
-            for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
-                hit.1 = addr;
-            }
-        }
-        top.truncate(limit);
-        let mut snippets = SnippetGenerator::create(&searcher, &*parsed, self.f.body)?;
-        snippets.set_max_num_chars(180);
+        let mut snippets = FastSnippetGenerator::create(&searcher, &*parsed, self.f.body, 180)?;
         // Lowercased query words, for locating the snippet window. Stemming
         // is deliberately not applied here: the window only needs to land
         // near a match, and the generator does the precise highlighting.
-        let terms_lower: Vec<String> = query
-            .split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .filter(|w| w.len() >= 2 && !w.contains(':'))
-            .collect();
-        let mut hits = Vec::new();
+        let snippet_query = SnippetQuery::from_query(query);
+        let mut hits = Vec::with_capacity(top.len());
         for (score, addr) in top {
             let retrieved: TantivyDocument = searcher.doc(addr)?;
             let path = retrieved
@@ -1402,11 +2487,11 @@ impl Searcher {
                 .get_first(self.f.body)
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
-            let window_range = snippet_window(body, &terms_lower, SNIPPET_WINDOW);
+            let window_range = snippet_window(body, &snippet_query, SNIPPET_WINDOW);
             let window = &body[window_range.clone()];
-            let snippet = snippets.snippet(window);
-            let html = source_confirmed_snippet_html(snippet.to_html(), snippet.fragment(), window);
-            let mut occurrences = window.match_indices(snippet.fragment());
+            let (fragment, raw_html) = snippets.snippet(window);
+            let html = source_confirmed_snippet_html(raw_html, fragment, window);
+            let mut occurrences = window.match_indices(fragment);
             let start = occurrences.next().and_then(|(at, _)| {
                 (occurrences.next().is_none()).then_some(window_range.start + at)
             });
@@ -1419,16 +2504,17 @@ impl Searcher {
                 display_snippet,
             });
         }
-        // Exact score ties only: undated notes keep their place, dated ones
-        // list newest first (#3350). Stable, so everything else keeps the
-        // engine order.
-        hits.sort_by(|a, b| {
-            b.score.total_cmp(&a.score).then_with(|| {
-                crate::quick_open::name_date(&a.path)
-                    .map(Reverse)
-                    .cmp(&crate::quick_open::name_date(&b.path).map(Reverse))
-            })
-        });
+        if scoped_syntax.is_some() {
+            // Exact score ties only: undated notes keep their place, dated ones
+            // list newest first (#3350). Stable, so everything else keeps engine order.
+            hits.sort_by(|a, b| {
+                b.score.total_cmp(&a.score).then_with(|| {
+                    crate::quick_open::name_date(&a.path)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.path).map(Reverse))
+                })
+            });
+        }
         Ok(hits)
     }
 }
@@ -1982,5 +3068,737 @@ mod recency_tests {
             .collect();
         assert_eq!(order, [best, older, fresh]);
         Ok(())
+    }
+
+    #[test]
+    fn cached_reader_reloads_on_every_commit_and_removal() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let vault_root = work.path().join("vault");
+        let index_dir = work.path().join("index");
+        std::fs::create_dir_all(&vault_root)?;
+        std::fs::write(vault_root.join("alpha.md"), "# Alpha\n\ninitialtoken\n")?;
+        std::fs::write(vault_root.join("beta.md"), "# Beta\n\nkeepme\n")?;
+
+        let vault = Vault::scan(&vault_root)?;
+        let searcher = Searcher::build(&vault, &index_dir)?;
+
+        // First search populates the cached manual-reload IndexReader and snapshot.
+        let initial = searcher.search("initialtoken", 10)?;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].path, "alpha.md");
+        assert!(searcher.search("freshword", 10)?.is_empty());
+
+        // 1. Update an existing note and add a new note via `update_note`.
+        std::fs::write(vault_root.join("alpha.md"), "# Alpha\n\nfreshword\n")?;
+        std::fs::write(vault_root.join("gamma.md"), "# Gamma\n\ngammaunique\n")?;
+        let vault = Vault::scan(&vault_root)?;
+        searcher.update_note(&vault, "alpha.md")?;
+        searcher.update_note(&vault, "gamma.md")?;
+
+        // Very next search must see both updates and drop the replaced term.
+        assert!(searcher.search("initialtoken", 10)?.is_empty());
+        let updated = searcher.search("freshword", 10)?;
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].path, "alpha.md");
+        let added = searcher.search_in_paths(
+            "gammaunique",
+            10,
+            &["alpha.md".into(), "beta.md".into(), "gamma.md".into()],
+        )?;
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].path, "gamma.md");
+
+        // 2. Remove a note via `remove_note` -> disappears on very next search.
+        searcher.remove_note("gamma.md")?;
+        assert!(searcher.search("gammaunique", 10)?.is_empty());
+        assert!(searcher
+            .search_in_paths("gammaunique", 10, &["gamma.md".into()])?
+            .is_empty());
+
+        // 3. Batch update adds a note and removes another -> reflected immediately.
+        searcher.update_snapshot_batch(
+            &vault,
+            &[SearchDocument {
+                path: "delta.md".into(),
+                title: "Delta".into(),
+                text: "# Delta\n\nbatchtoken\n".into(),
+            }],
+            &["beta.md".into()],
+        )?;
+        assert!(searcher.search("keepme", 10)?.is_empty());
+        let batch_hits =
+            searcher.search_in_paths("batchtoken", 10, &["alpha.md".into(), "delta.md".into()])?;
+        assert_eq!(batch_hits.len(), 1);
+        assert_eq!(batch_hits[0].path, "delta.md");
+
+        // 4. External commit on the same directory reloads on the next search.
+        searcher.finish_build()?;
+        let opened = Searcher::open(&index_dir)?;
+        assert_eq!(opened.search("batchtoken", 10)?.len(), 1);
+        assert!(opened.search("externalcommitword", 10)?.is_empty());
+        let mut ext_writer = opened.index.writer_with_num_threads(1, 32_000_000)?;
+        ext_writer.add_document(Searcher::document_from_text(
+            opened.f,
+            "epsilon.md",
+            "Epsilon",
+            "externalcommitword",
+        ))?;
+        ext_writer.commit()?;
+        ext_writer.wait_merging_threads()?;
+        let ext_hits = opened.search("externalcommitword", 10)?;
+        assert_eq!(ext_hits.len(), 1);
+        assert_eq!(ext_hits[0].path, "epsilon.md");
+        Ok(())
+    }
+
+    #[test]
+    fn tied_scores_preserve_exact_name_date_and_doc_address_order_across_segments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        Searcher::build_documents(&[], dir.path())?.finish_build()?;
+        let engine = Searcher::open(dir.path())?;
+        let mut writer = engine.index.writer_with_num_threads(1, 32_000_000)?;
+        let add_doc = |writer: &mut tantivy::IndexWriter, path: &str| -> Result<()> {
+            writer.add_document(Searcher::document_from_text(
+                engine.f,
+                path,
+                "Tie",
+                "uniformtiebody exactmatch",
+            ))?;
+            Ok(())
+        };
+
+        // Segment 0: older dated notes plus one undated note late in the segment.
+        for i in 0..120 {
+            add_doc(&mut writer, &format!("reports/2026-01-01-old-{i:03}.md"))?;
+        }
+        add_doc(&mut writer, "reports/2026-06-15-mid-a.md")?;
+        add_doc(&mut writer, "reports/0000-00-00-zero.md")?;
+        add_doc(&mut writer, "reports/undated-seg0-a.md")?;
+        add_doc(&mut writer, "reports/undated-seg0-b.md")?;
+        writer.commit()?;
+
+        // Segment 1: newer dated notes plus another undated note.
+        for i in 0..120 {
+            add_doc(&mut writer, &format!("reports/2026-02-02-old-{i:03}.md"))?;
+        }
+        add_doc(&mut writer, "reports/2026-06-15-mid-b.md")?;
+        add_doc(&mut writer, "reports/2026-12-01-newest.md")?;
+        add_doc(&mut writer, "reports/undated-seg1.md")?;
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+
+        let expected_top = [
+            "reports/undated-seg0-a.md",
+            "reports/undated-seg0-b.md",
+            "reports/undated-seg1.md",
+            "reports/2026-12-01-newest.md",
+            "reports/2026-06-15-mid-a.md",
+            "reports/2026-06-15-mid-b.md",
+        ];
+
+        // Unscoped search with a tight cutoff well below total tied docs.
+        let hits = engine.search("uniformtiebody", expected_top.len())?;
+        assert!(hits.windows(2).all(|w| w[0].score == w[1].score));
+        let got: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(got, expected_top);
+
+        // Unsorted + duplicate + extra non-indexed paths in `search_in_paths`.
+        let mut subset = vec![
+            "reports/2026-06-15-mid-b.md".to_string(),
+            "reports/2026-12-01-newest.md".to_string(),
+            "reports/0000-00-00-zero.md".to_string(),
+            "reports/2026-06-15-mid-a.md".to_string(),
+            "reports/nonexistent.md".to_string(),
+            "reports/2026-12-01-newest.md".to_string(),
+        ];
+        let scoped = engine.search_in_paths("uniformtiebody", 4, &subset)?;
+        let scoped_paths: Vec<&str> = scoped.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            scoped_paths,
+            [
+                "reports/2026-12-01-newest.md",
+                "reports/2026-06-15-mid-a.md",
+                "reports/2026-06-15-mid-b.md",
+                "reports/0000-00-00-zero.md",
+            ]
+        );
+
+        // Excluded undated notes must not displace admitted dated notes at limit=2.
+        subset.sort();
+        let top2 = engine.search_in_paths("uniformtiebody", 2, &subset)?;
+        assert_eq!(
+            top2.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            [
+                "reports/2026-12-01-newest.md",
+                "reports/2026-06-15-mid-a.md",
+            ]
+        );
+
+        // Fuzzy fallback also respects path scope and exact tie-breaking.
+        let fuzzy = engine.search_in_paths("uniformtiebodx", 2, &subset)?;
+        assert_eq!(
+            fuzzy.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            [
+                "reports/2026-12-01-newest.md",
+                "reports/2026-06-15-mid-a.md",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snippet_window_matches_ascii_hebrew_cyrillic_and_general_unicode() {
+        let pad = "Ordinary prose without the target word. ".repeat(60);
+        for (query, target) in [
+            ("commonmarker", "CommonMarker"),
+            ("adjacent phrase", "Adjacent PHRASE"),
+            ("שלום", "שלום"),
+            ("проверка", "Проверка"),
+            ("ёжик", "Ёжик"),
+            ("café", "CAFÉ"),
+        ] {
+            let body = format!("{pad}\nTarget line with {target} inside.\n{pad}");
+            let sq = SnippetQuery::from_query(query);
+            let range = snippet_window(&body, &sq, SNIPPET_WINDOW);
+            let slice = &body[range];
+            assert!(
+                slice.contains(target),
+                "query={query:?} window missed {target:?}: {slice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_snippet_generator_matches_tantivy_snippet_generator_exactly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let long_word = "a".repeat(45);
+        let texts = [
+            format!(
+                "Intro prose & <tags> \"quoted\" 'apostrophe'. {long_word} Running runners run! Проверка перезапуска и שלום в одном тексте. {}",
+                "More ordinary filler words here. ".repeat(12)
+            ),
+            "No matching words at all in this note.".to_string(),
+            format!(
+                "{} commonmarker adjacent phrase שלום {}",
+                "Ordinary synthetic prose with unrelated tokens. ".repeat(20),
+                "More ordinary source text. ".repeat(20)
+            ),
+            "Kelvin \u{212A}elvin and dotted \u{0130}stanbul test.".to_string(),
+        ];
+        let docs: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| SearchDocument {
+                path: format!("doc-{i}.md"),
+                title: format!("Doc {i}"),
+                text: text.clone(),
+            })
+            .collect();
+        let engine = Searcher::build_documents(&docs, dir.path())?;
+        let searcher = engine.committed_searcher()?.searcher;
+        for query in [
+            "running",
+            "commonmarker",
+            "adjacent phrase",
+            "שלום",
+            "перезапуск",
+            "kelvin",
+            "istanbul",
+            "running שלום",
+        ] {
+            let parsed = engine.parser().parse_query(query)?;
+            let mut tantivy_gen =
+                tantivy::snippet::SnippetGenerator::create(&searcher, &*parsed, engine.f.body)?;
+            tantivy_gen.set_max_num_chars(180);
+            let mut fast_gen =
+                FastSnippetGenerator::create(&searcher, &*parsed, engine.f.body, 180)?;
+            for text in &texts {
+                let expected = tantivy_gen.snippet(text);
+                let (got_frag, got_html) = fast_gen.snippet(text);
+                assert_eq!(got_frag, expected.fragment(), "query={query:?}");
+                assert_eq!(got_html, expected.to_html(), "query={query:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_syntax_queries_match_reference_scores_and_order_at_tie_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let docs = vec![
+            // Older dated note has higher lexical BM25 for `marker` (repeated 5x),
+            // newer dated note has lower lexical BM25 (1x). Under tiny boost
+            // `body:marker^0.00000001`, both scores + 1.0 round in f32 to 1.0, so
+            // the newer filename must win at limit 1 just as with `TermSetQuery`.
+            SearchDocument {
+                path: "archive/2025-01-01-older-strong.md".into(),
+                title: "Older Strong".into(),
+                text: "marker marker marker marker marker".into(),
+            },
+            SearchDocument {
+                path: "archive/2026-12-01-newer-weak.md".into(),
+                title: "Newer Weak".into(),
+                text: "marker filler prose to keep length longer than older note".into(),
+            },
+            SearchDocument {
+                path: "archive/2026-06-15-mid.md".into(),
+                title: "Mid".into(),
+                text: "marker marker ordinary prose".into(),
+            },
+            SearchDocument {
+                path: "archive/undated.md".into(),
+                title: "Undated".into(),
+                text: "marker alpha beta".into(),
+            },
+            SearchDocument {
+                path: "other/2026-12-31-excluded.md".into(),
+                title: "Excluded".into(),
+                text: "marker marker marker marker marker marker".into(),
+            },
+        ];
+        let engine = Searcher::build_documents(&docs, dir.path())?;
+        // Add a second segment via incremental batch commit to exercise multi-segment merge.
+        let vault = Vault::from_note_paths(["archive/2026-11-20-seg2.md".to_string()]);
+        engine.update_snapshot_batch(
+            &vault,
+            &[SearchDocument {
+                path: "archive/2026-11-20-seg2.md".into(),
+                title: "Seg2".into(),
+                text: "marker secondary segment prose".into(),
+            }],
+            &[],
+        )?;
+
+        let allowed = vec![
+            "archive/2025-01-01-older-strong.md".to_string(),
+            "archive/2026-12-01-newer-weak.md".to_string(),
+            "archive/2026-06-15-mid.md".to_string(),
+            "archive/2026-11-20-seg2.md".to_string(),
+        ];
+
+        // Reference implementation matching the exact pre-optimization `TermSetQuery`
+        // + `BooleanQuery` + `TopDocs` + cutoff `name_date` tie-break path.
+        let reference_scoped_syntax = |query: &str, limit: usize| -> Result<Vec<(String, f32)>> {
+            let widened = Searcher::widen_bare_dates(query);
+            let parsed = engine.parser().parse_query(&widened)?;
+            let searcher = engine.committed_searcher()?.searcher;
+            let ranked = engine.with_phrase_preference(parsed.box_clone(), query);
+            let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                allowed
+                    .iter()
+                    .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+            ));
+            let scoped = Box::new(tantivy::query::BooleanQuery::new(vec![
+                (tantivy::query::Occur::Must, ranked),
+                (tantivy::query::Occur::Must, filter),
+            ]));
+            let run = |q: &dyn Query| -> tantivy::Result<Vec<(f32, DocAddress)>> {
+                let lookahead = limit
+                    .saturating_add(1)
+                    .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+                let (top, count) = searcher
+                    .search(q, &(TopDocs::with_limit(lookahead).order_by_score(), Count))?;
+                if top.len() > limit
+                    && top.len() < count
+                    && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+                {
+                    return searcher.search(q, &TopDocs::with_limit(count).order_by_score());
+                }
+                Ok(top)
+            };
+            let mut top = run(&*scoped)?;
+            if top.is_empty() {
+                if let Ok(fuzzy) = engine.fuzzy_parser().parse_query(&widened) {
+                    let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                        allowed
+                            .iter()
+                            .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+                    ));
+                    let scoped_fuzzy = Box::new(tantivy::query::BooleanQuery::new(vec![
+                        (tantivy::query::Occur::Must, fuzzy),
+                        (tantivy::query::Occur::Must, filter),
+                    ]));
+                    top = run(&*scoped_fuzzy)?;
+                }
+            }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
+                    }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(engine.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            let mut out = Vec::with_capacity(top.len());
+            for (score, addr) in top {
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                let path = retrieved
+                    .get_first(engine.f.path_id)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                out.push((path, score));
+            }
+            out.sort_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| {
+                    crate::quick_open::name_date(&a.0)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.0).map(Reverse))
+                })
+            });
+            Ok(out)
+        };
+
+        for query in [
+            "*",
+            "body:marker^0.00000001",
+            "body:marker^0.0000001",
+            "body:marker",
+            "path:archive marker",
+            "path:archive",
+            "body:markez^0.00000001",
+        ] {
+            for limit in [1, 2, 3, 4, 10] {
+                let expected = reference_scoped_syntax(query, limit)?;
+                let actual: Vec<(String, f32)> = engine
+                    .search_in_paths(query, limit, &allowed)?
+                    .into_iter()
+                    .map(|h| (h.path, h.score))
+                    .collect();
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "len mismatch for query={query:?} limit={limit}"
+                );
+                for (i, ((ap, ascore), (ep, escore))) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        ap, ep,
+                        "path mismatch at idx {i} for query={query:?} limit={limit}: actual={actual:?} expected={expected:?}"
+                    );
+                    assert_eq!(
+                        ascore.to_bits(),
+                        escore.to_bits(),
+                        "score bits mismatch at idx {i} for query={query:?} limit={limit}: actual={ascore} expected={escore}"
+                    );
+                }
+            }
+        }
+        // Confirm the exact counterexample picks the newer dated note at limit 1.
+        let top1 = engine.search_in_paths("body:marker^0.00000001", 1, &allowed)?;
+        assert_eq!(top1[0].path, "archive/2026-12-01-newer-weak.md");
+        assert_eq!(top1[0].score.to_bits(), 1.0_f32.to_bits());
+        // Confirm scoped `*` scores exactly 1.0, never 2.0.
+        let star1 = engine.search_in_paths("*", 1, &allowed)?;
+        assert_eq!(star1[0].score.to_bits(), 1.0_f32.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_disjunction_wand_case_and_plain_text_scoped_match_reference() -> Result<()> {
+        // Single-segment index with DocIds 0..=2 matching the exact WAND
+        // accumulation-order counterexample:
+        // - DocId 0: `delta beta gamma`
+        // - DocId 1: `alpha beta gamma` (older filename date)
+        // - DocId 2: `alpha delta theta` (newer filename date)
+        let dir = tempfile::tempdir()?;
+        let docs = vec![
+            SearchDocument {
+                path: "notes/2024-01-01-zero.md".into(),
+                title: "Zero".into(),
+                text: "delta beta gamma".into(),
+            },
+            SearchDocument {
+                path: "notes/2025-01-01-older.md".into(),
+                title: "Older".into(),
+                text: "alpha beta gamma".into(),
+            },
+            SearchDocument {
+                path: "notes/2026-12-01-newer.md".into(),
+                title: "Newer".into(),
+                text: "alpha delta theta".into(),
+            },
+        ];
+        let allowed: Vec<String> = docs.iter().map(|d| d.path.clone()).collect();
+        Searcher::build_documents(&[], dir.path())?.finish_build()?;
+        let engine = Searcher::open(dir.path())?;
+        let vault = Vault::from_note_paths(allowed.clone());
+        engine.update_snapshot_batch(&vault, &docs, &[])?;
+        assert_eq!(
+            engine
+                .committed_searcher()?
+                .searcher
+                .segment_readers()
+                .len(),
+            1,
+            "single-threaded batch must place DocIds 0..=2 in one segment"
+        );
+
+        let reference_scoped = |query: &str, limit: usize| -> Result<Vec<(String, f32)>> {
+            let widened = Searcher::widen_bare_dates(query);
+            let parsed = engine.parser().parse_query(&widened)?;
+            let plain_text = !query_syntax(query) && widened == query;
+            let searcher = engine.committed_searcher()?.searcher;
+            let ranked = engine.with_phrase_preference(parsed.box_clone(), query);
+            let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                allowed
+                    .iter()
+                    .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+            ));
+            let filter: Box<dyn Query> = if plain_text {
+                Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
+            } else {
+                filter
+            };
+            let scoped = Box::new(tantivy::query::BooleanQuery::new(vec![
+                (tantivy::query::Occur::Must, ranked),
+                (tantivy::query::Occur::Must, filter),
+            ]));
+            let lookahead = limit
+                .saturating_add(1)
+                .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+            let (mut top, count) = searcher.search(
+                &*scoped,
+                &(TopDocs::with_limit(lookahead).order_by_score(), Count),
+            )?;
+            if top.len() > limit
+                && top.len() < count
+                && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+            {
+                top = searcher.search(&*scoped, &TopDocs::with_limit(count).order_by_score())?;
+            }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
+                    }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(engine.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            let mut out = Vec::with_capacity(top.len());
+            for (score, addr) in top {
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                let path = retrieved
+                    .get_first(engine.f.path_id)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                out.push((path, score));
+            }
+            out.sort_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| {
+                    crate::quick_open::name_date(&a.0)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.0).map(Reverse))
+                })
+            });
+            Ok(out)
+        };
+
+        let wand_query = "body:alpha^1073741824 OR body:beta^32 OR body:gamma^32";
+        for query in [wand_query, "*", "alpha", "beta gamma", "delta"] {
+            for limit in [1, 2, 3, 10] {
+                let expected = reference_scoped(query, limit)?;
+                let actual: Vec<(String, f32)> = engine
+                    .search_in_paths(query, limit, &allowed)?
+                    .into_iter()
+                    .map(|h| (h.path, h.score))
+                    .collect();
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "len mismatch for query={query:?} limit={limit}"
+                );
+                for (i, ((ap, ascore), (ep, escore))) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        ap, ep,
+                        "path mismatch at idx {i} for query={query:?} limit={limit}: actual={actual:?} expected={expected:?}"
+                    );
+                    assert_eq!(
+                        ascore.to_bits(),
+                        escore.to_bits(),
+                        "score bits mismatch at idx {i} for query={query:?} limit={limit}: actual={ascore} expected={escore}"
+                    );
+                }
+            }
+        }
+        // Explicitly assert the WAND counterexample picks the newer DocId 2 at limit 1.
+        let wand_top1 = engine.search_in_paths(wand_query, 1, &allowed)?;
+        assert_eq!(wand_top1[0].path, "notes/2026-12-01-newer.md");
+        Ok(())
+    }
+
+    #[test]
+    fn far_offset_unicode_lowercase_matches_keep_snippet_and_match_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pad = "Ordinary filler prose without the target word. ".repeat(70); // > 3 KB
+        let kelvin_body = format!("{pad}\nMeasurement line: 300 \u{212A}elvin recorded.\n{pad}");
+        let istanbul_body = format!("{pad}\nCity line: \u{0130}stanbul harbor.\n{pad}");
+        let mixed_body = format!("{pad}\nFirst \u{212A}elvin early.\n{pad}\nLater kelvin word.\n");
+        let engine = Searcher::build_documents(
+            &[
+                SearchDocument {
+                    path: "kelvin.md".into(),
+                    title: "Temperature".into(),
+                    text: kelvin_body.clone(),
+                },
+                SearchDocument {
+                    path: "istanbul.md".into(),
+                    title: "Travel".into(),
+                    text: istanbul_body.clone(),
+                },
+                SearchDocument {
+                    path: "mixed.md".into(),
+                    title: "Mixed".into(),
+                    text: mixed_body.clone(),
+                },
+            ],
+            dir.path(),
+        )?;
+
+        // Full search must find the far-offset Kelvin sign match in its snippet and highlight.
+        let hits = engine.search("kelvin", 10)?;
+        let kelvin_hit = hits
+            .iter()
+            .find(|h| h.path == "kelvin.md")
+            .expect("kelvin hit");
+        assert!(
+            kelvin_hit.snippet_html.contains("<b>\u{212A}elvin</b>"),
+            "snippet lost far-offset Kelvin highlight: {:?}",
+            kelvin_hit.snippet_html
+        );
+        assert_eq!(
+            crate::quick_open::matched_text(&kelvin_hit.snippet_html).as_deref(),
+            Some("\u{212A}elvin")
+        );
+
+        // When Kelvin sign precedes a later ASCII `kelvin`, the window must still land on
+        // the earlier Unicode match, matching `body.to_lowercase().find("kelvin")`.
+        let mixed_hit = hits
+            .iter()
+            .find(|h| h.path == "mixed.md")
+            .expect("mixed hit");
+        assert!(
+            mixed_hit.snippet_html.contains("<b>\u{212A}elvin</b>"),
+            "window skipped earlier Kelvin match: {:?}",
+            mixed_hit.snippet_html
+        );
+
+        // Dotted capital I (`\u{0130}` -> `"i\u{0307}"`): a query ending in ASCII `i`
+        // (e.g. `mi` matching `M\u{0130}`) matches `body.to_lowercase().find(...)`,
+        // while `istanbul` matches neither old nor new (combining dot sits after `i`).
+        let dotted_i_body = format!("{pad}\nCode word: M\u{0130} marker.\n{pad}");
+        let dotted_window = &dotted_i_body[snippet_window(
+            &dotted_i_body,
+            &SnippetQuery::from_query("mi"),
+            SNIPPET_WINDOW,
+        )];
+        assert!(
+            dotted_window.contains("M\u{0130}"),
+            "window missed far-offset dotted I match `mi`: {dotted_window:?}"
+        );
+        // Differential check against the old `body.to_lowercase().find(...)` window.
+        for (query, body) in [
+            ("kelvin", kelvin_body.as_str()),
+            ("kelvin", mixed_body.as_str()),
+            ("mi", dotted_i_body.as_str()),
+            ("istanbul", istanbul_body.as_str()),
+        ] {
+            let expected = {
+                let lower = body.to_lowercase();
+                let pos = lower.find(query).map(|lp| {
+                    let mut off = 0;
+                    for (at, ch) in body.char_indices() {
+                        if off >= lp {
+                            return at;
+                        }
+                        off += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    }
+                    body.len()
+                });
+                let start = match pos {
+                    Some(p) => p.saturating_sub(SNIPPET_WINDOW / 2).min(body.len()),
+                    None => 0,
+                };
+                let mut s = start;
+                while s > 0 && !body.is_char_boundary(s) {
+                    s -= 1;
+                }
+                let mut e = (s + SNIPPET_WINDOW).min(body.len());
+                while e < body.len() && !body.is_char_boundary(e) {
+                    e += 1;
+                }
+                s..e
+            };
+            let actual = snippet_window(body, &SnippetQuery::from_query(query), SNIPPET_WINDOW);
+            assert_eq!(
+                actual, expected,
+                "snippet_window diverged for query={query:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_unicode_lowercase_assumptions_hold_for_snippet_fast_paths() {
+        for ch in '\u{80}'..=char::MAX {
+            let lower: String = ch.to_lowercase().collect();
+            for lc in lower.chars() {
+                if lc.is_ascii() {
+                    assert!(
+                        matches!(ch, '\u{0130}' | '\u{212A}'),
+                        "unexpected non-ASCII char U+{:04X} lowercases to ASCII {:?}",
+                        ch as u32,
+                        lc
+                    );
+                    assert!(matches!(lc, 'i' | 'k'));
+                }
+                if lower != ch.to_string() {
+                    assert!(
+                        !is_caseless_char(lc),
+                        "char U+{:04X} lowercases into caseless range ({:?})",
+                        ch as u32,
+                        lc
+                    );
+                    if matches!(lc, 'а'..='я' | 'ё') {
+                        assert!(
+                            ('\u{0410}'..='\u{042F}').contains(&ch) || ch == 'Ё',
+                            "unexpected char U+{:04X} lowercases to Cyrillic {:?}",
+                            ch as u32,
+                            lc
+                        );
+                    }
+                }
+            }
+        }
     }
 }
