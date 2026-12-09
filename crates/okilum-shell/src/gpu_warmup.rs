@@ -40,7 +40,7 @@
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui_wgpu::wgpu;
@@ -61,6 +61,8 @@ const SUBPIXEL_SHADERS: &str = concat!(
 
 /// The hidden first argument that makes this binary the warm-up helper.
 pub(crate) const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
+/// Set by the parent to its pid; the helper refuses to run without a match.
+const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
 
 /// Longest the first window waits, counted from the helper's start. A cold
 /// warm-up measured 67–127 ms on Iris Xe (helper start included).
@@ -85,8 +87,19 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// In the helper process: compile, report one JSON line on stdout, exit.
 pub(crate) fn child_entry() -> Option<i32> {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
         return None;
+    }
+    // Internal only: exactly one argument, started by a still-living Okilum
+    // that announced its pid (also closes the fork→prctl parent-death race).
+    // SAFETY: `getppid` has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    let announced = std::env::var(PARENT_ENV)
+        .ok()
+        .and_then(|pid| pid.parse::<i32>().ok());
+    if args.next().is_some() || announced != Some(parent) {
+        return Some(2);
     }
     // No core dump: writing one for this binary keeps a crashed helper (and
     // the waiting window) alive until the limit. `execve` resets this flag,
@@ -130,11 +143,12 @@ pub(crate) fn start(trace: &Trace) {
         trace.event("gpu_pipeline_warmup", skipped("already warm"));
         return;
     }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let mut command = Command::new(executable);
-    command.arg(CHILD_FLAG);
+    // `/proc/self/exe` pins this process's own image: a package update that
+    // replaces the installed file cannot make the helper a different build.
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(CHILD_FLAG)
+        .env(PARENT_ENV, std::process::id().to_string());
     match supervise(command, trace.clone()) {
         Ok(pending) => {
             *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
@@ -167,7 +181,8 @@ fn supervise(mut command: Command, trace: Trace) -> std::io::Result<Pending> {
     let child = Arc::new(Mutex::new(child));
     let (send, done) = mpsc::channel();
     let reaped = Arc::clone(&child);
-    std::thread::Builder::new()
+    let killer = Arc::clone(&child);
+    let spawned = std::thread::Builder::new()
         .name("gpu-warmup".into())
         .spawn(move || {
             let mut line = String::new();
@@ -196,7 +211,14 @@ fn supervise(mut command: Command, trace: Trace) -> std::io::Result<Pending> {
                 .unwrap_or_else(|error| error.to_string())
                 .into();
             trace.event("gpu_pipeline_warmup", details);
-        })?;
+        });
+    if let Err(error) = spawned {
+        // No supervisor: kill and reap here so no helper or zombie outlives this.
+        let mut child = killer.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     Ok(Pending {
         done,
         child,
@@ -257,6 +279,12 @@ fn disabled_reason(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&
     } else if set("MESA_SHADER_CACHE_DISABLE") {
         // Nothing would survive the helper.
         Some("MESA_SHADER_CACHE_DISABLE")
+    } else if ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES"]
+        .iter()
+        .any(|name| env(name).is_some())
+    {
+        // A user-selected driver cannot be fingerprinted reliably (#3726 review).
+        Some("explicit Vulkan driver files")
     } else if env("ZED_DEVICE_ID").is_some() {
         // GPUI picks a user-chosen adapter; leave that path untouched.
         Some("ZED_DEVICE_ID")
@@ -907,6 +935,10 @@ mod tests {
         assert_eq!(
             disabled_reason(env(&[("MESA_SHADER_CACHE_DISABLE", "false")])),
             None
+        );
+        assert_eq!(
+            disabled_reason(env(&[("VK_DRIVER_FILES", "/opt/intel_icd.json")])),
+            Some("explicit Vulkan driver files")
         );
         assert_eq!(
             disabled_reason(env(&[("ZED_DEVICE_ID", "0x9a49")])),
