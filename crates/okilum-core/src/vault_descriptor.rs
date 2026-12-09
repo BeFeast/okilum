@@ -81,6 +81,8 @@ pub struct Layout {
     pub generated_at: String,
     /// Optional explicit placement for pasted attachments.
     pub attachments: Option<String>,
+    /// Optional explicit folder for daily notes.
+    pub daily_notes: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nested_roots")]
     pub nested_roots: Vec<NestedRoot>,
 }

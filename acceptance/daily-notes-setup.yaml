@@ -1,0 +1,62 @@
+# Issue #3700: in a plain vault without daily-notes config, «Today's note»
+# opens «Set up daily notes» with Folder pre-filled to «Daily», a folder picker
+# button beside Folder, and a live full-path preview «→ <vault> / Daily/<date>.md»
+# that updates as Folder is edited, then creates Daily/<date>.md on confirm.
+note: '# Morning start'
+generate:
+  - path: Templates/Daily Note.md
+    kind: text
+    text: |
+      # Daily reflection
+      {{title}}
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+state_files:
+  - path: config/okilum/keymap.json
+    text: |
+      {"version":1,"bindings":[{"context":"Global","key":"f9","action":"okilum::OpenDailyNote"}]}
+region: [280, 80, 800, 600]
+ready_text: Morning start
+steps:
+  - id: open-setup-dialog
+    keys: [F9]
+    wait: 1.5
+    region: [450, 72, 470, 240]
+    text_order: [Set up daily notes, Template, Templates/Daily Note, vault / Daily/, .md]
+    vault_files:
+      'Daily/*.md': 0
+  - id: folder-field-prefilled-and-picker
+    region: [566, 167, 31, 18]
+    text: Daily
+    pixels:
+      region: [876, 166, 22, 20]
+      expression: "r<0.7 && g<0.7 && b<0.7 ? 1 : 0"
+      min: 30
+      max: 200
+  - id: live-preview-updates
+    keys: [a]
+    mods: [ctrl]
+    type: Daily/Notes
+    wait: 0.8
+    region: [450, 72, 470, 240]
+    text: vault / Daily/Notes/
+    vault_files:
+      'Daily/*.md': 0
+  - id: confirm-default-daily-note
+    keys: [a]
+    mods: [ctrl]
+    type: Daily
+    wait: 0.5
+    region: [450, 72, 470, 240]
+    text: vault / Daily/
+  - id: create-daily-note
+    keys: [Return]
+    wait: 1.5
+    text_absent: Set up daily notes
+    text: Daily reflection
+    vault_files:
+      'Daily/*.md': 1

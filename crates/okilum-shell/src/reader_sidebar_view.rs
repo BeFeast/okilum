@@ -479,11 +479,7 @@ impl Reader {
         self.tree.clear_selection();
         self.resizing_panel = None;
         self.panels.open(reader_layout::Panel::Notes);
-        let focus = match self.left_sidebar_mode() {
-            reader_sidebar::LeftMode::Areas => &self.focus_handle,
-            _ => &self.sidebar_search_focus,
-        };
-        focus.focus(window, cx);
+        self.sidebar_search_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -557,7 +553,6 @@ impl Reader {
             }
         }
         self.clear_open_vault_notes();
-        state.left_mode = state.saved_tab().unwrap_or(reader_sidebar::LeftMode::Areas);
         self.sidebar = state;
         self.sidebar_path = path;
         self.workbench_scroll = ScrollHandle::new();
@@ -601,6 +596,7 @@ impl Reader {
         }
         self.load_sidebar_state();
         self.refresh_agents_offer(cx);
+        self.refresh_logs_offer(cx);
         self.refresh_tree_rules(cx);
         if self.tree.show_hidden() != self.sidebar.show_hidden {
             self.tree.set_show_hidden(self.sidebar.show_hidden);
@@ -1187,13 +1183,10 @@ impl Reader {
             0.
         };
         let modes_visible = !self.single_file && project.is_none();
-        let modes_inline = modes_visible && !self.has_sidebar_layout() && width >= 260.;
-        let mode = self.left_sidebar_mode();
+        let modes_inline = modes_visible && width >= 260.;
         let actions = if self.read_only {
             &SidebarAction::ALL[3..]
-        } else if mode == reader_sidebar::LeftMode::Areas {
-            &SidebarAction::ALL[..0]
-        } else if mode == reader_sidebar::LeftMode::Tree && project.is_none() {
+        } else if project.is_none() {
             // Every tree action, Show hidden included, lives in the Vault Index row.
             &SidebarAction::ALL[..0]
         } else {
@@ -1210,7 +1203,8 @@ impl Reader {
         } else {
             sidebar_visible_actions(room, name, actions)
         };
-        let overflow = visible < actions.len();
+        // With inline tabs, Vault Index already provides the file actions.
+        let overflow = !modes_inline && visible < actions.len();
         let name_max =
             (room - lead - (visible + usize::from(overflow)) as f32 * SIDEBAR_ACTION_SLOT).max(0.);
         let show_hidden = self.sidebar.show_hidden;
@@ -1357,7 +1351,7 @@ impl Reader {
             // note on it still moves the note to the vault root.
             .map(|row| {
                 #[cfg(any(unix, windows))]
-                let row = if in_vault && mode != reader_sidebar::LeftMode::Areas {
+                let row = if in_vault {
                     reader_move_picker::drop_target(row, reader.clone(), drop_root, String::new())
                 } else {
                     row
@@ -1418,17 +1412,14 @@ impl Reader {
         if self.project_navigation.active.is_some() {
             return div().into_any_element();
         }
-        let content = match self.left_sidebar_mode() {
-            reader_sidebar::LeftMode::Areas => self.render_areas_navigation(cx),
-            _ => self.render_tree(window, cx),
-        };
+        let content = self.render_tree(window, cx);
         div()
             .relative()
             .size_full()
             .child(
                 v_flex()
                     .size_full()
-                    .pb(if self.agents_offer_slot(cx) {
+                    .pb(if self.contextual_offer_slot(cx) {
                         px(32.)
                     } else {
                         px(0.)
@@ -1439,15 +1430,8 @@ impl Reader {
                         sidebar.child(offer)
                     }),
             )
-            .when(self.show_agents_offer(cx), |view| {
-                view.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .child(self.render_agents_offer(cx)),
-                )
+            .when_some(self.render_contextual_offer(cx), |view, offer| {
+                view.child(div().absolute().bottom_0().left_0().right_0().child(offer))
             })
             .into_any_element()
     }

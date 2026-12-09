@@ -299,12 +299,7 @@ impl Reader {
             self.set_now_enabled(true, window, cx);
         } else {
             self.sidebar.select_left_mode(mode);
-            if mode == LeftMode::Areas && self.tree_focus.contains_focused(window, cx) {
-                self.focus_handle.focus(window, cx);
-            }
-            if !self.has_sidebar_layout() {
-                self.ui_state.now_page = false;
-            }
+            self.ui_state.now_page = false;
             self.save_sidebar(cx);
             cx.notify();
         }
@@ -335,54 +330,39 @@ impl Reader {
     }
 
     pub(super) fn toggle_left_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = match (self.has_sidebar_layout(), self.left_sidebar_mode()) {
-            (_, LeftMode::Areas) => LeftMode::Tree,
-            (true, _) => LeftMode::Areas,
-            (false, _) if self.showing_now_feed() => LeftMode::Tree,
-            (false, _) => LeftMode::Now,
+        let mode = if self.showing_now_feed() {
+            LeftMode::Tree
+        } else {
+            LeftMode::Now
         };
         self.set_left_mode(mode, window, cx);
     }
 
     pub(super) fn render_left_modes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let layout = self.has_sidebar_layout();
-        let tabs = if layout {
-            [LeftMode::Areas, LeftMode::Tree]
-        } else {
-            [LeftMode::Tree, LeftMode::Now]
-        };
-        let views: Vec<_> = tabs
+        let views: Vec<_> = [LeftMode::Tree, LeftMode::Now]
             .into_iter()
             .map(|mode| {
                 let id = match mode {
                     LeftMode::Now => "left-mode-now",
                     LeftMode::Tree => "left-mode-tree",
-                    LeftMode::Areas => "left-mode-areas",
                 };
                 let reader = cx.entity().downgrade();
                 let icon = match mode {
                     LeftMode::Now => Icon::default().path(brand::READER_CLOCK_ICON),
                     LeftMode::Tree => Icon::default().path("icons/list.svg"),
-                    LeftMode::Areas => Icon::default().path("icons/view-tree.svg"),
                 };
                 let mut action = reader_viewer_chrome::ViewerAction::new(
                     id,
                     icon,
-                    mode.label(layout),
+                    mode.label(),
                     std::rc::Rc::new(move |window, cx| {
                         let _ = reader.update(cx, |this, cx| this.set_left_mode(mode, window, cx));
                     }),
                 );
-                if !layout {
-                    action.tooltip = reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx);
-                }
+                action.tooltip = reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx);
                 reader_viewer_chrome::ViewerView {
                     action,
-                    active: match mode {
-                        LeftMode::Now => self.showing_now_feed(),
-                        LeftMode::Tree if !layout => !self.showing_now_feed(),
-                        _ => self.left_sidebar_mode() == mode,
-                    },
+                    active: (mode == LeftMode::Now) == self.showing_now_feed(),
                 }
             })
             .collect();

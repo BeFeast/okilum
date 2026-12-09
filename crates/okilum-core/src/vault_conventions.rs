@@ -68,10 +68,6 @@ impl Folders {
         }
     }
 
-    pub fn inbox_root(&self) -> &str {
-        self.layout().map_or("inbox", |layout| &layout.roots.inbox)
-    }
-
     pub fn is_legacy(&self) -> bool {
         matches!(self.state, LayoutState::Legacy)
     }

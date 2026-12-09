@@ -1,0 +1,63 @@
+# An upgraded profile with a saved Kibana source can decline the Logs offer.
+appearance: light
+preferences:
+  vault_open: current
+rig:
+  persistent_pointer: true
+features: {agents: true}
+state_files:
+  - path: remote-log-sources/{vault_scope}.json
+    text: |
+      [{
+        "id": "e25b24c6-e508-4af4-a1cf-d73afe098916",
+        "name": "Saved Kibana",
+        "endpoint": "https://kibana.example.invalid",
+        "index_pattern": "events-*",
+        "discover": {
+          "data_view": "events-*",
+          "query": {"language": "kuery", "query": ""},
+          "filters": [],
+          "columns": [],
+          "sort": [{"field": "@timestamp", "order": "asc"}],
+          "time": {"from": "now-15m", "to": "now"},
+          "refresh_paused": true
+        }
+      }]
+note: |
+  # Harbour schedule
+
+  Ferries leave at nine.
+companion_vault:
+  generate:
+    - path: local.md
+      kind: text
+      text: |
+        # Island notebook
+
+        No sources are stored here.
+ready_text: Ferries leave at nine
+region: [300, 90, 800, 540]
+steps:
+  - id: saved-source-offer
+    wait: 2
+    region: [0, 700, 300, 68]
+    text: Turn on Logs
+  - id: dismiss
+    click: [241, 752]
+    hover: [700, 400]
+    wait: 1
+    region: [0, 700, 300, 68]
+    text_absent: Turn on Logs
+  - id: stays-dismissed
+    restart: true
+    wait: 2
+    region: [0, 80, 1366, 688]
+    text: Ferries leave at nine
+    text_absent: Turn on Logs
+  - id: open-vault-without-sources
+    open_args: [--vault, '{companion}', --note, local.md]
+    wait: 2
+    text: Island notebook
+  - id: no-offer-without-sources
+    region: [0, 700, 300, 68]
+    text_absent: Turn on Logs

@@ -4,6 +4,8 @@ use crate::prelude::*;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod playback;
 mod timing;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use playback::ExitVideoFullscreen;
 pub use timing::duration_seconds;
 
 pub fn bind_keys(_cx: &mut App) {

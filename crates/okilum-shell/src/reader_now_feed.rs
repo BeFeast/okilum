@@ -213,7 +213,7 @@ impl Reader {
     }
 
     fn start_now_feed(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.showing_now_feed() && self.left_sidebar_mode() != reader_sidebar::LeftMode::Areas {
+        if !self.showing_now_feed() {
             self.now_feed.freshness_timer = None;
             return;
         }
@@ -252,13 +252,6 @@ impl Reader {
             });
         })
         .detach();
-    }
-
-    pub(super) fn now_urgent_count(&self) -> usize {
-        match &self.now_feed.phase {
-            Phase::Ready(feed) if self.now_feed_ready() => feed.urgent_count(),
-            _ => 0,
-        }
     }
 
     pub(super) fn now_feed_ready(&self) -> bool {
@@ -398,9 +391,7 @@ impl Reader {
             .text_size(px(brand::READER_CHROME_FONT_SIZE))
             .child(toolbar)
             .child(body)
-            .when(!self.has_sidebar_layout(), |feed| {
-                feed.child(self.now_tree_footer(reader_sidebar::LeftMode::Tree.label(false), cx))
-            })
+            .child(self.now_tree_footer(reader_sidebar::LeftMode::Tree.label(), cx))
             .into_any_element()
     }
 

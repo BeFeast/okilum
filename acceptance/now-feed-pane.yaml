@@ -1,5 +1,6 @@
-# A fresh layout vault starts on Now with Areas visible. Restart restores
-# the feed, then restores a note opened from it. Explicit note opens win.
+# A fresh layout vault starts on Now with the file tree beside it (#3723: no
+# Areas tab). Restart restores the feed, then restores a note opened from it.
+# Explicit note opens win.
 open: null
 note: |
   # Feed fixture
@@ -90,23 +91,19 @@ region: [280, 40, 800, 705]
 ready_text: Ship patch
 wait_for_vault: 20
 steps:
-  - id: files-tab
+  - id: tree-and-now-controls
     hover: [400, 39]
-    region: [99, 98, 40, 27]
-    text: Files
-  - id: areas-at-start
-    region: [0, 125, 270, 550]
-    text_order: [Now 1, Inbox 1, Health]
-    text_absent: Ship patch
+    region: [150, 52, 119, 34]
+    text_order: [Tree, Now]
+    text_absent: Areas
+  - id: tree-at-start
+    region: [0, 90, 270, 550]
+    text_order: [inbox, state]
+    text_absent: [Ship patch, Inbox 1]
   - id: restore-feed
     restart: session
     text: Ship patch
     text_absent: Feed fixture
-  - id: open-inbox-folder
-    click_word: Inbox
-    click_region: [0, 149, 275, 23]
-    region: [0, 130, 275, 560]
-    text: Capture
   - id: open-feed-note
     click_word: Ship
     click_region: [280, 45, 800, 700]
@@ -117,8 +114,9 @@ steps:
     text: A note the urgent row can open
     text_absent: Reply draft
   - id: return-to-now
-    click_word: Now
-    click_region: [0, 127, 275, 23]
+    # The Now half of the inline Tree | Now control in the sidebar header.
+    click: [237, 68]
+    wait: 1
     text: Ship patch
   - id: explicit-note-wins
     reopen: scenario.md

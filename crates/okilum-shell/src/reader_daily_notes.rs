@@ -10,9 +10,9 @@
 use super::*;
 use anyhow::Context as _;
 use gpui_component::{
-    input::Input,
+    input::{Input, InputEvent},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    WindowExt as _,
+    RopeExt as _, WindowExt as _,
 };
 use okilum_core::daily_notes::{Settings as DailySettings, Today};
 
@@ -22,6 +22,8 @@ pub(super) enum Origin {
     Okilum,
     /// Read from `.obsidian/daily-notes.json`.
     Obsidian,
+    /// Taken from the vault layout (`@Schema/layout.yaml` / `.okilum/vault.json`).
+    Layout,
     /// Nothing set anywhere yet: the first press asks.
     Default,
 }
@@ -41,15 +43,17 @@ pub(super) struct Templates {
     pub suggested: Option<String>,
 }
 
-/// The first-press dialog's choices (#3182). An entity of its own: the
+/// The first-press dialog's choices (#3182, #3700). An entity of its own: the
 /// dialog layer is drawn inside the Reader's render, so its builder reads this,
 /// never the Reader.
 pub(super) struct Setup {
     root: PathBuf,
+    vault_name: Option<String>,
     folder: Entity<InputState>,
     template: Option<String>,
     candidates: Vec<String>,
     error: Option<String>,
+    _subscription: Subscription,
 }
 
 /// The name formats Settings offers. A format read from Obsidian that is not
@@ -67,28 +71,53 @@ fn path(state: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.json", reader_reminder_notify::key(root)))
 }
 
-pub(super) fn load(state: &Path, root: &Path) -> anyhow::Result<Prefs> {
+#[cfg(all(test, unix))]
+fn load(state: &Path, root: &Path) -> anyhow::Result<Prefs> {
+    let folders = okilum_core::vault_conventions::Folders::load(root);
+    load_with_folders(state, root, &folders)
+}
+
+fn load_with_folders(
+    state: &Path,
+    root: &Path,
+    folders: &okilum_core::vault_conventions::Folders,
+) -> anyhow::Result<Prefs> {
+    let fill_layout_default = |mut settings: DailySettings| {
+        if folders.layout().is_some() && settings.folder.trim().trim_matches('/').is_empty() {
+            settings.folder = okilum_core::daily_notes::default_folder(root, folders);
+        }
+        settings
+    };
     match std::fs::read(path(state, root)) {
         Ok(bytes) => {
-            let settings =
+            let settings: DailySettings =
                 serde_json::from_slice(&bytes).context("Invalid daily notes preference")?;
             return Ok(Prefs {
-                settings,
+                settings: fill_layout_default(settings),
                 origin: Origin::Okilum,
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("Cannot read the daily notes preference"),
     }
-    Ok(match DailySettings::from_obsidian(root)? {
-        Some(settings) => Prefs {
-            settings,
+    if let Some(settings) = DailySettings::from_obsidian(root)? {
+        return Ok(Prefs {
+            settings: fill_layout_default(settings),
             origin: Origin::Obsidian,
-        },
-        None => Prefs {
-            settings: DailySettings::default(),
-            origin: Origin::Default,
-        },
+        });
+    }
+    if let Some(folder) = okilum_core::daily_notes::layout_folder(root, folders) {
+        return Ok(Prefs {
+            settings: DailySettings {
+                folder,
+                ..DailySettings::default()
+            },
+            origin: Origin::Layout,
+        });
+    }
+    Ok(Prefs {
+        settings: fill_layout_default(DailySettings::default()),
+        origin: Origin::Default,
     })
 }
 
@@ -148,6 +177,22 @@ fn template_label(template: &str) -> String {
     template.to_owned()
 }
 
+/// Live preview line in «Set up daily notes»: `→ <vault> / <folder>/<date>.md`,
+/// or the validation message when the folder field is empty or outside the vault.
+fn setup_preview(vault_name: &str, typed: &str, now: time::OffsetDateTime) -> String {
+    match typed_folder(typed).and_then(|folder| {
+        DailySettings {
+            folder,
+            ..Default::default()
+        }
+        .relative_path(now)
+        .map_err(|error| format!("{error:#}"))
+    }) {
+        Ok(path) => format!("→ {vault_name} / {}", okilum_core::vault::note_path(&path)),
+        Err(error) => error,
+    }
+}
+
 /// The values «Today's note» uses, as one line for Settings.
 pub(super) fn effective_summary(
     prefs: &Prefs,
@@ -165,16 +210,22 @@ pub(super) fn effective_summary(
         Origin::Obsidian => format!(
             "Today's note: {path} · template: {template} · from Obsidian's Daily notes settings"
         ),
+        Origin::Layout => {
+            format!("Today's note: {path} · template: {template} · from the vault layout")
+        }
         Origin::Default => format!(
             "Not set up yet. The first Today's note asks, proposing {path} · template: {template}"
         ),
     }
 }
 
-/// The settings in effect; while nothing is set up, what the dialog proposes.
+/// The settings in effect; while nothing is set up (or when configured by the
+/// vault layout alone), the vault's suggested daily template is used.
 fn effective_settings(prefs: &Prefs, templates: &Templates) -> DailySettings {
     let mut settings = prefs.settings.clone();
-    if prefs.origin == Origin::Default && settings.template.trim().is_empty() {
+    if matches!(prefs.origin, Origin::Default | Origin::Layout)
+        && settings.template.trim().is_empty()
+    {
         settings.template = templates.suggested.clone().unwrap_or_default();
     }
     settings
@@ -245,8 +296,10 @@ impl Reader {
     }
 
     fn reload_daily_prefs(&mut self) -> Result<Prefs, String> {
+        let folders = self.vault.folders();
         let loaded = match &self.session_directory {
-            Some(state) => load(state, &self.vault_root).map_err(|error| format!("{error:#}")),
+            Some(state) => load_with_folders(state, &self.vault_root, folders)
+                .map_err(|error| format!("{error:#}")),
             None => Err("No preference storage is available.".into()),
         };
         self.daily_templates = self
@@ -415,32 +468,106 @@ impl Reader {
         }
     }
 
-    /// Nothing set up yet: ask where, prefilled, instead of writing anything.
+    fn choose_setup_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.vault_root.clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the daily notes folder in this vault".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let folder = folder_in_vault(&root, &chosen);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.vault_root != root {
+                    return;
+                }
+                let Some(setup) = this.daily_setup.clone() else {
+                    return;
+                };
+                match folder {
+                    Some(folder) => {
+                        let input = setup.read(cx).folder.clone();
+                        input.update(cx, |input, cx| {
+                            input.set_value(folder, window, cx);
+                            input.focus(window, cx);
+                        });
+                        setup.update(cx, |setup, cx| {
+                            setup.error = None;
+                            cx.notify();
+                        });
+                    }
+                    None => {
+                        setup.update(cx, |setup, cx| {
+                            setup.error = Some(
+                                "Choose a folder inside this vault, not the vault itself.".into(),
+                            );
+                            cx.notify();
+                        });
+                    }
+                }
+                cx.notify();
+                window.refresh();
+            });
+        })
+        .detach();
+    }
+
+    /// Nothing set up yet: ask where, prefilled with a real folder, instead of
+    /// writing anything.
     fn begin_daily_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (initial, placeholder) = self.vault.folders().layout().map_or_else(
-            || {
-                let legacy = okilum_core::daily_notes::DEFAULT_FOLDER.to_owned();
-                (legacy.clone(), legacy)
-            },
-            |layout| (String::new(), format!("{}/…", layout.roots.log)),
-        );
+        let folders = self.vault.folders();
+        let initial = okilum_core::daily_notes::default_folder(&self.vault_root, folders);
         let folder = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(placeholder)
+                .placeholder(initial.clone())
                 .default_value(initial)
         });
-        folder.update(cx, |input, cx| input.focus(window, cx));
-        let setup = cx.new(|_| Setup {
-            root: self.vault_root.clone(),
-            folder,
-            template: self.daily_templates.suggested.clone(),
-            candidates: self.daily_templates.candidates.clone(),
-            error: None,
+        let opened = folder.clone();
+        let vault_name = vault_name::read(&self.vault_root);
+        let template = self.daily_templates.suggested.clone();
+        let candidates = self.daily_templates.candidates.clone();
+        let root = self.vault_root.clone();
+        let setup = cx.new(|cx| {
+            let subscription = cx.subscribe_in(
+                &folder,
+                window,
+                |setup: &mut Setup, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        setup.error = None;
+                        cx.notify();
+                        window.refresh();
+                    }
+                },
+            );
+            Setup {
+                root,
+                vault_name,
+                folder,
+                template,
+                candidates,
+                error: None,
+                _subscription: subscription,
+            }
         });
         self.daily_setup = Some(setup.clone());
         let reader = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             setup_dialog(dialog, &setup, reader.clone(), cx)
+        });
+        // The dialog claims focus as it opens; give focus back to the folder
+        // field right after so typing or Enter works immediately.
+        window.defer(cx, move |window, cx| {
+            opened.update(cx, |input, cx| {
+                let end = input.text().offset_to_position(input.text().len());
+                input.set_cursor_position(end, window, cx);
+            });
         });
         cx.notify();
     }
@@ -560,6 +687,11 @@ impl Reader {
             );
             return;
         }
+        let folders = self.vault.folders();
+        if folders.layout_unavailable() {
+            reader_toast::error("Vault layout is unavailable".to_owned(), window, cx);
+            return;
+        }
         let prefs = match self.reload_daily_prefs() {
             Ok(prefs) => prefs,
             Err(error) => {
@@ -567,19 +699,12 @@ impl Reader {
                 return;
             }
         };
-        let folders = self.vault.folders();
-        if folders.layout_unavailable() {
-            reader_toast::error("Vault layout is unavailable".to_owned(), window, cx);
-            return;
-        }
-        if prefs.origin == Origin::Default
-            || (folders.layout().is_some()
-                && prefs.settings.folder.trim().trim_matches('/').is_empty())
-        {
+        if prefs.origin == Origin::Default {
             self.trace_file_operation("daily_note", "setup", "", None, cx);
             self.begin_daily_setup(window, cx);
             return;
         }
+        let settings = effective_settings(&prefs, &self.daily_templates);
         let root = self.vault_root.clone();
         let result = (|| -> anyhow::Result<Today> {
             let state = self
@@ -593,7 +718,7 @@ impl Reader {
             );
             okilum_core::daily_notes::open_or_create(
                 &root,
-                &prefs.settings,
+                &settings,
                 &templates,
                 now(),
                 &state.join("editor-drafts"),
@@ -603,7 +728,7 @@ impl Reader {
             self.prepare_daily_show(window, cx);
         }
         match result {
-            Ok(Today::Existing(rel)) => self.append_daily_entry(rel, &prefs.settings, window, cx),
+            Ok(Today::Existing(rel)) => self.append_daily_entry(rel, &settings, window, cx),
             Ok(Today::Created { rel, source }) => {
                 self.trace_file_operation("daily_note", "created", &rel, None, cx);
                 self.show_created_note(rel, source, window, cx);
@@ -930,20 +1055,14 @@ fn setup_dialog(
     let danger = brand::palette(cx).danger;
     let folder = setup.folder.clone();
     let typed = folder.read(cx).value().to_string();
-    let preview = match typed_folder(&typed).and_then(|folder| {
-        DailySettings {
-            folder,
-            ..Default::default()
-        }
-        .relative_path(now())
-        .map_err(|error| format!("{error:#}"))
-    }) {
-        Ok(path) => format!("Today: {}", okilum_core::vault::note_path(&path)),
-        Err(error) => error,
-    };
+    let vault_label = vault_name::stored(&setup.root, cx)
+        .or_else(|| setup.vault_name.clone())
+        .unwrap_or_else(|| vault_name::folder_name(&setup.root));
+    let preview = setup_preview(&vault_label, &typed, now());
     let template = setup.template.clone().unwrap_or_default();
     let candidates = setup.candidates.clone();
     let error = setup.error.clone();
+    let choose_folder = reader.clone();
     let pick_reader = reader.clone();
     let pick: PickTemplate = Rc::new(move |template, window, cx| {
         let _ = pick_reader.update(cx, |this, cx| this.set_setup_template(template, cx));
@@ -977,9 +1096,30 @@ fn setup_dialog(
                 ))
                 .child(row(
                     "Folder",
-                    div()
-                        .debug_selector(|| "daily-setup-folder".into())
-                        .child(Input::new(&folder).small())
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "daily-setup-folder".into())
+                                .child(Input::new(&folder).small()),
+                        )
+                        .child(
+                            Button::new("daily-setup-folder-choose")
+                                .debug_selector(|| "daily-setup-folder-choose".into())
+                                .outline()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .accessibility_label("Choose daily notes folder")
+                                .tooltip("Choose folder in this vault")
+                                .on_click(move |_, window, cx| {
+                                    let _ = choose_folder.update(cx, |this, cx| {
+                                        this.choose_setup_folder(window, cx)
+                                    });
+                                }),
+                        )
                         .into_any_element(),
                 ))
                 .child(row(
@@ -1076,6 +1216,9 @@ pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
     let from_obsidian = prefs
         .as_ref()
         .is_some_and(|prefs| prefs.origin == Origin::Obsidian);
+    let from_layout = prefs
+        .as_ref()
+        .is_some_and(|prefs| prefs.origin == Origin::Layout);
     let folder = settings
         .folder()
         .map(str::to_owned)
@@ -1136,6 +1279,8 @@ pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
             "Daily notes folder",
             if from_obsidian {
                 "Where Today's note goes. Taken from Obsidian's Daily notes settings."
+            } else if from_layout {
+                "Where Today's note goes. Taken from the vault layout."
             } else {
                 "Where Today's note goes; created on first use."
             },
@@ -1346,6 +1491,26 @@ mod tests {
         assert_eq!(
             effective_summary(&prefs(Origin::Okilum, "", ""), &templates, now),
             "Today's note: Daily/2026-11-20.md · template: None"
+        );
+        assert_eq!(
+            effective_summary(
+                &prefs(Origin::Layout, "log/life/journal/daily", ""),
+                &templates,
+                now
+            ),
+            "Today's note: log/life/journal/daily/2026-11-20.md · template: Templates/Daily · from the vault layout"
+        );
+        assert_eq!(
+            setup_preview("Grove", "log/life/journal/daily", now),
+            "→ Grove / log/life/journal/daily/2026-11-20.md"
+        );
+        assert_eq!(
+            setup_preview("vault", "Daily", now),
+            "→ vault / Daily/2026-11-20.md"
+        );
+        assert_eq!(
+            setup_preview("vault", "", now),
+            "Enter a folder for daily notes; they never go into the vault root."
         );
     }
 
@@ -1759,5 +1924,110 @@ mod tests {
         assert!(source.starts_with(&format!("# {date}\n")), "{source}");
         assert!(source.ends_with("## Plan\n"), "{source}");
         reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, rel));
+    }
+
+    /// #3700: a layout vault whose layout already places daily notes skips the
+    /// setup dialog and opens today's note directly in that folder.
+    #[gpui::test]
+    fn layout_vault_opens_todays_note_without_setup_dialog(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir_all(root.join(".okilum")).unwrap();
+        std::fs::create_dir_all(root.join("@Schema/Templates")).unwrap();
+        std::fs::write(root.join("Start.md"), "# Start\n").unwrap();
+        std::fs::write(
+            root.join("@Schema/Templates/Daily Note.md"),
+            "# {{title}}\n\n## Log\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("@Schema/layout.yaml"),
+            r#"
+version: 1
+layers:
+  state: "state/{domain}/{context}/{rest}"
+  log: "log/{domain}/{context}/{kind}/{date}-{slug}.md"
+domains:
+  - { area: Life, dir: life }
+default_context: common
+types:
+  daily: { layer: log, kind: daily }
+legacy:
+  - { match: "Daily/**", layer: log, domain: Life, context: journal, kind: daily }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".okilum/vault.json"),
+            r#"{
+              "name": "Grove",
+              "layout": {
+                "schema_version": 1,
+                "managed_by": "gardener",
+                "contract": "@Schema/layout.yaml",
+                "roots": {"inbox":"inbox","sources":"sources","knowledge":"knowledge","state":"state","log":"log","views":"@views"},
+                "domains": [{"id":"life","name":"Life","path":"state/life"}],
+                "generated_at": "2026-12-06T00:00:00Z"
+              }
+            }"#,
+        )
+        .unwrap();
+        let (reader, visual) = open_vault(cx, &temp);
+        reader.update_in(visual, |r, window, cx| r.open_daily_note(window, cx));
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("daily-setup").is_none(),
+            "no setup dialog when the layout already defines the daily folder"
+        );
+        let date = DailySettings::default().name(now()).unwrap();
+        let rel = format!("log/life/journal/daily/{date}.md");
+        assert_eq!(
+            std::fs::read_to_string(root.join(&rel)).unwrap(),
+            format!("# {date}\n\n## Log\n")
+        );
+        reader.read_with(visual, |r, _| assert_eq!(r.pane.current_rel, rel));
+    }
+
+    /// #3700: the folder picker button next to Folder updates the field and
+    /// rejects folders outside the vault or the vault root itself.
+    #[gpui::test]
+    fn setup_folder_picker_updates_folder_and_rejects_vault_root(cx: &mut TestAppContext) {
+        let temp = vault_with_daily_template();
+        let root = temp.path().join("vault");
+        std::fs::create_dir_all(root.join("Journal/Days")).unwrap();
+        let (reader, visual) = open_vault(cx, &temp);
+        reader.update_in(visual, |r, window, cx| r.open_daily_note(window, cx));
+        visual.run_until_parked();
+        let choose = visual
+            .debug_bounds("daily-setup-folder-choose")
+            .expect("folder picker button beside Folder");
+        visual.simulate_click(choose.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.did_prompt_for_paths(), "native folder picker opened");
+        visual.simulate_path_prompt_response(|options| {
+            assert!(options.directories && !options.files && !options.multiple);
+            Some(vec![root.join("Journal/Days")])
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |r, cx| {
+            let setup = r.daily_setup.as_ref().unwrap().read(cx);
+            assert_eq!(setup.folder.read(cx).value().to_string(), "Journal/Days");
+            assert!(setup.error.is_none());
+        });
+
+        let choose = visual.debug_bounds("daily-setup-folder-choose").unwrap();
+        visual.simulate_click(choose.center(), Modifiers::default());
+        visual.run_until_parked();
+        visual.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+        visual.run_until_parked();
+        reader.read_with(visual, |r, cx| {
+            let setup = r.daily_setup.as_ref().unwrap().read(cx);
+            assert_eq!(setup.folder.read(cx).value().to_string(), "Journal/Days");
+            assert!(setup
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("not the vault itself"));
+        });
     }
 }

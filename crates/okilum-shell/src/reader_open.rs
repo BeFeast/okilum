@@ -4862,13 +4862,15 @@ mod entry_tests {
                     assert!(r.creation.is_none(), "new_folder must refuse");
                     r.delete_note(window, cx);
                     assert!(!r.trash_pending);
-                    assert!(
+                    // #3634 rejects read-only moves before checking recovery storage.
+                    assert_eq!(
                         r.move_to_folder(&repo, "AGENTS.md", "docs", None, window, cx)
                             .unwrap_err()
-                            .to_string()
-                            .contains("recovery storage"),
+                            .to_string(),
+                        "This vault is read-only.",
                         "tree drops must stop at write admission"
                     );
+                    assert!(!r.note_move_pending);
                     r.source_history(false, window, cx);
                     assert!(r.active_timeline().is_none(), "Note history must refuse");
                     assert!(

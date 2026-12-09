@@ -6,16 +6,12 @@ destinations. With Agents enabled, a configured `start.dashboard` takes
 precedence over the default Now page. Single-file windows keep their existing
 document-only experience.
 
-Layout vaults default to **Areas** and offer **Files** as their second tab.
-The first two rows in Areas open **Now** and **Inbox**. The sidebar preserves
-the last tab explicitly selected. Search leaves that tab in place. Files and
-Reveal temporarily show the tree without changing the saved preference.
-Switching tabs preserves the tree's expanded folders, cursor and scroll.
-Vaults without a layout or a custom Areas view have **Tree | Now** controls
-and keep the tree visible alongside the feed.
+Every vault's sidebar is the file tree, with **Tree | Now** controls in its
+header; the tree stays visible alongside the feed. Switching preserves the
+tree's expanded folders, cursor and scroll. The Areas tab (with its Now and
+Inbox rows) was removed in #3723: a saved `areas` tab reopens as the tree.
 
-A saved `left_mode: now` opens the feed in the pane. Its sidebar uses Areas
-on a layout vault and Tree elsewhere. Older window layouts without
+A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
 `sidebar_tab` fall back to the per-vault preference and then the default.
 Vaults may still show the remembered contextual offer after opening a note
 directly. The Vault settings switch opens or closes Now without clearing its

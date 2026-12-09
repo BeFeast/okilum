@@ -99,7 +99,7 @@ companion_vault:
 steps:
   - id: archive-badge
     wait: 1
-    region: [1120, 0, 160, 46]
+    region: [990, 0, 160, 46]
     text: Read-only archive
   - id: locate-button-visible
     region: [700, 46, 260, 48]
@@ -120,7 +120,7 @@ steps:
     open_args: ["{companion}/state/dev/quick.md"]
     hover: [680, 400]
     wait: 2
-    region: [455, 0, 455, 54]
+    region: [600, 0, 190, 46]
     text: Open in vault "Main Brain"
   - id: quick-viewer-click-open-in-vault
     click: [730, 23]

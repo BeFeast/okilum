@@ -1,6 +1,6 @@
 //! Vault sidebar state: the folder tree's collapse and hidden-file settings,
 //! plus the Recent and Pinned stores the title bar reads (#1508). The sidebar
-//! offers Tree, Now and an optional Areas view. The application section
+//! offers Tree and Now. The application section
 //! consumes the Inbox inventory projection.
 use anyhow::{Context, Result};
 use okilum_core::Vault;
@@ -44,17 +44,16 @@ pub const LEFT_SECTIONS: [Section; 1] = [Section::Folders];
 #[serde(rename_all = "lowercase")]
 pub enum LeftMode {
     Now,
-    Areas,
+    /// The retired Areas tab (#3723) reopens as the tree.
     #[default]
+    #[serde(alias = "areas")]
     Tree,
 }
 
 impl LeftMode {
-    pub fn label(self, layout: bool) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Now => "Now",
-            Self::Areas => "Areas",
-            Self::Tree if layout => "Files",
             Self::Tree => "Tree",
         }
     }
@@ -95,6 +94,9 @@ pub struct State {
     /// The contextual Agents offer was answered for this vault folder.
     #[serde(default)]
     pub agents_offer_answered: bool,
+    /// The contextual Logs offer was answered for this vault folder.
+    #[serde(default)]
+    pub logs_offer_answered: bool,
     /// The contextual Sync offer was answered for this vault folder.
     #[serde(default)]
     pub sync_offer_answered: bool,
@@ -102,8 +104,6 @@ pub struct State {
     pub now_collapsed: BTreeSet<String>,
     #[serde(default)]
     pub now_expanded: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub areas_expanded: BTreeSet<String>,
     /// Most recent first: (root-relative note, unix seconds).
     #[serde(default)]
     pub recent: Vec<(String, u64)>,
@@ -214,12 +214,9 @@ impl State {
         self.saved_left_mode.and_then(LeftMode::sidebar_tab)
     }
 
-    pub fn tab_to_save(&self, layout: bool) -> Option<LeftMode> {
-        self.saved_tab().or(match (layout, self.legacy_now()) {
-            (true, _) => Some(LeftMode::Areas),
-            (false, true) => Some(LeftMode::Tree),
-            (false, false) => None,
-        })
+    pub fn tab_to_save(&self) -> Option<LeftMode> {
+        self.saved_tab()
+            .or(self.legacy_now().then_some(LeftMode::Tree))
     }
 
     pub fn legacy_now(&self) -> bool {
@@ -279,6 +276,7 @@ impl State {
         let mut next = self.clone();
         let previous = Self::load(path);
         next.agents_offer_answered |= previous.agents_offer_answered;
+        next.logs_offer_answered |= previous.logs_offer_answered;
         next.sync_offer_answered |= previous.sync_offer_answered;
         std::fs::write(&temporary, serde_json::to_vec(&next)?)?;
         std::fs::rename(&temporary, path).inspect_err(|_| {
@@ -449,22 +447,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn areas_expansion_is_saved_for_the_vault() {
+    fn a_saved_areas_tab_reopens_as_the_tree_and_keeps_the_profile() {
         let directory = tempfile::tempdir().unwrap();
-        let vault = directory.path().join("vault");
-        let state_path = State::path(directory.path(), &vault);
-        let mut state = State::default();
-        state.choose_now(true);
-        state.select_left_mode(LeftMode::Areas);
-        assert_eq!(state.left_mode, LeftMode::Areas);
-        state.areas_expanded.insert("health".into());
-        state.save(&state_path).unwrap();
-
-        let reopened = State::load(&state_path);
-        assert_eq!(reopened.left_mode, LeftMode::Areas);
-        assert_eq!(reopened.areas_expanded, state.areas_expanded);
-        let other = State::path(directory.path(), &vault.with_file_name("other"));
-        assert!(State::load(&other).areas_expanded.is_empty());
+        let path = directory.path().join("areas.json");
+        std::fs::write(
+            &path,
+            r#"{"left_mode":"areas","now_enabled":false,"areas_expanded":["health"],"pinned":["a.md"]}"#,
+        )
+        .unwrap();
+        let state = State::load(&path);
+        assert_eq!(state.left_mode, LeftMode::Tree);
+        assert_eq!(state.saved_tab(), Some(LeftMode::Tree));
+        assert_eq!(state.pinned, ["a.md"], "the rest of the profile survives");
+        state.save(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(r#""left_mode":"tree""#), "{written}");
+        assert!(!written.contains("areas"), "{written}");
     }
 
     #[test]
@@ -474,14 +472,17 @@ mod tests {
         let stale = State::default();
         let mut declined = stale.clone();
         declined.agents_offer_answered = true;
+        declined.logs_offer_answered = true;
         declined.sync_offer_answered = true;
         declined.save(&path).unwrap();
         stale.save(&path).unwrap();
         let saved = State::load(&path);
         assert!(saved.agents_offer_answered);
+        assert!(saved.logs_offer_answered);
         assert!(saved.sync_offer_answered);
         let other = State::load(&State::path(directory.path(), Path::new("/notes")));
         assert!(!other.agents_offer_answered);
+        assert!(!other.logs_offer_answered);
         assert!(!other.sync_offer_answered);
     }
 
@@ -563,7 +564,7 @@ mod tests {
         for (mode, expected) in [
             ("tree", LeftMode::Tree),
             ("now", LeftMode::Now),
-            ("areas", LeftMode::Areas),
+            ("areas", LeftMode::Tree),
         ] {
             std::fs::write(&path, format!("{{\"left_mode\":\"{mode}\"}}")).unwrap();
             let mut state = State::load(&path);
@@ -571,22 +572,7 @@ mod tests {
             assert!(state.now_enabled());
             assert_eq!(state.left_mode, expected);
             assert_eq!(state.legacy_now(), mode == "now");
-            assert_eq!(
-                state.tab_to_save(true),
-                Some(if mode == "tree" {
-                    LeftMode::Tree
-                } else {
-                    LeftMode::Areas
-                })
-            );
-            assert_eq!(
-                state.tab_to_save(false),
-                Some(if mode == "areas" {
-                    LeftMode::Areas
-                } else {
-                    LeftMode::Tree
-                })
-            );
+            assert_eq!(state.tab_to_save(), Some(LeftMode::Tree));
         }
     }
 

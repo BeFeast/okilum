@@ -1916,11 +1916,11 @@ impl Settings {
                             reader_settings_vaults::Vaults::current_actions(vaults, &color_root, cx)
                         }))
                         .child(setting_row(
-                            reader_sidebar::LeftMode::Now.label(false),
+                            reader_sidebar::LeftMode::Now.label(),
                             "Show the Now feed in the main pane.",
                             div().debug_selector(|| "settings-now-sidebar".into()).child(
                                 Switch::new("settings-now-sidebar-switch")
-                                    .accessibility_label(reader_sidebar::LeftMode::Now.label(false))
+                                    .accessibility_label(reader_sidebar::LeftMode::Now.label())
                                     .checked(now_enabled)
                                     .on_click(move |_, window, cx| {
                                         let _ = now_reader.update(cx, |reader, cx| {
@@ -2663,8 +2663,7 @@ pub(crate) fn render_update_status(
     let progress = updater::status::progress(&status);
     let p = brand::palette(cx);
     let available = matches!(status, updater::status::CheckStatus::Available(_));
-    let retry =
-        cfg!(target_os = "linux") && matches!(status, updater::status::CheckStatus::Failed(_));
+    let retry = updater::status::can_retry(&status);
     Some(
         h_flex()
             .w_full()
@@ -3012,8 +3011,8 @@ mod tests {
                     );
                     assert_eq!(reader.pane.current_rel, "a.md");
                     assert_eq!(
-                        reader.pane.current_title,
-                        if *folder { "a" } else { "Zebra heading" }
+                        reader.pane.current_title, "Zebra heading",
+                        "the document title comes from the opened source in both modes (#3660)"
                     );
                     assert_eq!(
                         reader.pane.outline[0].text, "Zebra heading",

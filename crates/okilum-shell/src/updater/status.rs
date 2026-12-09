@@ -4,7 +4,19 @@
 // none outside the settings harness on Linux.
 #![allow(dead_code)]
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Extraction is not cancellable on every backend. Bound it here so every UI
+/// reaches a final state; the separate 15-second freshness watch fits the
+/// remaining acceptance budget. A slow download cannot extend preparation past
+/// 60 seconds from the check that started it.
+pub(crate) const PREPARING_TIMEOUT: Duration = Duration::from_secs(45);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const PREPARING_TIMEOUT_MESSAGE: &str =
+    "Preparing the update is taking too long. Nothing was installed.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Attempt(u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CheckStatus {
@@ -29,6 +41,11 @@ pub(crate) enum CheckStatus {
 #[derive(Debug)]
 pub(crate) struct UpdateState {
     generation: u64,
+    attempt: u64,
+    active_attempt: Option<u64>,
+    attempt_started: Option<Instant>,
+    preparing_since: Option<Instant>,
+    preparing_timed_out: bool,
     pub status: CheckStatus,
     fallback_dns: bool,
 }
@@ -36,17 +53,118 @@ impl UpdateState {
     pub const fn new() -> Self {
         Self {
             generation: 0,
+            attempt: 0,
+            active_attempt: None,
+            attempt_started: None,
+            preparing_since: None,
+            preparing_timed_out: false,
             status: CheckStatus::Idle,
             fallback_dns: false,
         }
     }
-    pub fn set(&mut self, status: CheckStatus) {
+
+    fn publish_at(&mut self, status: CheckStatus, now: Instant) {
         self.generation += 1;
         if matches!(status, CheckStatus::Idle | CheckStatus::Checking) {
             self.fallback_dns = false;
         }
+        if matches!(status, CheckStatus::Preparing) {
+            if !matches!(self.status, CheckStatus::Preparing) {
+                self.preparing_since = Some(now);
+            }
+        } else {
+            self.preparing_since = None;
+        }
+        if matches!(status, CheckStatus::Downloading(_)) && self.attempt_started.is_none() {
+            self.attempt_started = Some(now);
+        }
+        if matches!(
+            status,
+            CheckStatus::Idle
+                | CheckStatus::UpToDate(_)
+                | CheckStatus::Available(_)
+                | CheckStatus::Ready
+                | CheckStatus::Note(_)
+                | CheckStatus::Failed(_)
+                | CheckStatus::Restarting
+                | CheckStatus::RestartRetry(_)
+                | CheckStatus::Relaunched
+        ) {
+            self.attempt_started = None;
+        }
         self.status = status;
     }
+
+    fn begin_attempt_at(&mut self, now: Instant) -> Attempt {
+        self.attempt = self.attempt.wrapping_add(1);
+        self.active_attempt = Some(self.attempt);
+        self.attempt_started = Some(now);
+        self.preparing_timed_out = false;
+        self.publish_at(CheckStatus::Checking, now);
+        Attempt(self.attempt)
+    }
+
+    pub fn set(&mut self, status: CheckStatus) {
+        self.set_at(status, Instant::now());
+    }
+
+    fn set_at(&mut self, status: CheckStatus, now: Instant) {
+        match status {
+            CheckStatus::Checking
+                if self.preparing_timed_out
+                    || self.attempt_started.is_none()
+                    || !matches!(
+                        self.status,
+                        CheckStatus::Checking
+                            | CheckStatus::Downloading(_)
+                            | CheckStatus::Preparing
+                    ) =>
+            {
+                self.begin_attempt_at(now);
+            }
+            CheckStatus::Idle => {
+                self.preparing_timed_out = false;
+                self.active_attempt = None;
+                self.publish_at(CheckStatus::Idle, now);
+            }
+            _ if self.preparing_timed_out => {}
+            _ => self.publish_at(status, now),
+        }
+    }
+
+    fn set_for_attempt_at(&mut self, attempt: Attempt, status: CheckStatus, now: Instant) -> bool {
+        if self.active_attempt != Some(attempt.0) || self.preparing_timed_out {
+            return false;
+        }
+        self.publish_at(status, now);
+        true
+    }
+
+    fn is_current(&self, attempt: Attempt) -> bool {
+        self.active_attempt == Some(attempt.0) && !self.preparing_timed_out
+    }
+
+    fn expire_preparing_at(&mut self, now: Instant) -> bool {
+        if !matches!(self.status, CheckStatus::Preparing) {
+            return false;
+        }
+        let preparing_expired = self
+            .preparing_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= PREPARING_TIMEOUT);
+        let check_expired = self
+            .attempt_started
+            .is_some_and(|since| now.saturating_duration_since(since) >= CHECK_TIMEOUT);
+        if !preparing_expired && !check_expired {
+            return false;
+        }
+        // Invalidate the attempt before publishing Failure. A worker or native
+        // callback holding the old id cannot resurrect Preparing or Ready.
+        self.active_attempt = None;
+        self.preparing_timed_out = true;
+        self.publish_at(CheckStatus::Failed(PREPARING_TIMEOUT_MESSAGE.into()), now);
+        true
+    }
+
     #[cfg(target_os = "linux")]
     fn set_fallback_dns(&mut self, used: bool) {
         if self.fallback_dns != used {
@@ -76,6 +194,25 @@ static STATUS: Mutex<UpdateState> = Mutex::new(UpdateState::new());
 
 pub(crate) fn set(status: CheckStatus) {
     STATUS.lock().unwrap().set(status);
+}
+pub(crate) fn begin_attempt() -> Attempt {
+    STATUS.lock().unwrap().begin_attempt_at(Instant::now())
+}
+pub(crate) fn set_for_attempt(attempt: Attempt, status: CheckStatus) -> bool {
+    STATUS
+        .lock()
+        .unwrap()
+        .set_for_attempt_at(attempt, status, Instant::now())
+}
+pub(crate) fn is_current(attempt: Attempt) -> bool {
+    STATUS.lock().unwrap().is_current(attempt)
+}
+pub(crate) fn expire_preparing() -> bool {
+    STATUS.lock().unwrap().expire_preparing_at(Instant::now())
+}
+#[cfg(windows)]
+pub(crate) fn preparing_timed_out() -> bool {
+    STATUS.lock().unwrap().preparing_timed_out
 }
 pub(crate) fn get() -> CheckStatus {
     STATUS.lock().unwrap().status.clone()
@@ -157,6 +294,10 @@ pub(crate) fn in_flight() -> bool {
             | CheckStatus::Preparing
             | CheckStatus::Restarting
     )
+}
+
+pub(crate) fn can_retry(status: &CheckStatus) -> bool {
+    matches!(status, CheckStatus::Failed(_))
 }
 
 /// Visible progress and actions share this projection on every platform.
@@ -244,6 +385,95 @@ mod tests {
         assert_eq!(generation(), before + 2);
         assert_eq!(get(), CheckStatus::Checking);
         set(CheckStatus::Idle);
+    }
+
+    #[test]
+    fn preparing_deadline_fails_with_retry_and_rejects_a_stale_ready() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(attempt, CheckStatus::Downloading(Some(100)), start));
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Preparing,
+            start + Duration::from_secs(5),
+        ));
+        assert!(!state.expire_preparing_at(start + PREPARING_TIMEOUT));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(5) + PREPARING_TIMEOUT));
+        assert_eq!(
+            state.status,
+            CheckStatus::Failed(PREPARING_TIMEOUT_MESSAGE.into())
+        );
+        assert!(can_retry(&state.status));
+        assert_eq!(progress(&state.status), None);
+        assert!(!state.begin_restart());
+
+        assert!(!state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Ready,
+            start + Duration::from_secs(55),
+        ));
+        let retry = state.begin_attempt_at(start + Duration::from_secs(56));
+        assert!(!state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Ready,
+            start + Duration::from_secs(57),
+        ));
+        assert_eq!(state.status, CheckStatus::Checking);
+        assert!(
+            state.set_for_attempt_at(retry, CheckStatus::Ready, start + Duration::from_secs(58),),
+            "positive control: a fresh attempt can still become Ready"
+        );
+    }
+
+    #[test]
+    fn slow_download_cannot_extend_preparing_past_the_check_deadline() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Preparing,
+            start + Duration::from_secs(30),
+        ));
+        assert!(!state.expire_preparing_at(start + Duration::from_secs(59)));
+        assert!(state.expire_preparing_at(start + CHECK_TIMEOUT));
+        assert_eq!(
+            state.status,
+            CheckStatus::Failed(PREPARING_TIMEOUT_MESSAGE.into())
+        );
+    }
+
+    #[test]
+    fn ask_mode_download_gets_a_fresh_deadline_after_available() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Available("0.1.9999".into()),
+            start + Duration::from_secs(1),
+        ));
+        // A later user action can continue in the native driver without a new
+        // Checking callback. Its download clock starts here, not at discovery.
+        state.set_at(
+            CheckStatus::Downloading(Some(0)),
+            start + Duration::from_secs(120),
+        );
+        state.set_at(CheckStatus::Preparing, start + Duration::from_secs(121));
+        assert!(!state.expire_preparing_at(start + Duration::from_secs(121)));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(166)));
+    }
+
+    #[test]
+    fn restarting_does_not_inherit_the_old_check_deadline() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        state.set_at(CheckStatus::Checking, start);
+        state.set_at(CheckStatus::Restarting, start + Duration::from_secs(90));
+        state.set_at(CheckStatus::Preparing, start + Duration::from_secs(91));
+        assert!(!state.expire_preparing_at(start + Duration::from_secs(91)));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(136)));
     }
 
     #[test]

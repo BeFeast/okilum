@@ -272,7 +272,8 @@ impl Reader {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title_nav = self.render_title_nav(available, cx).into_any_element();
-        self.render_header_row(available, title_nav, window, cx)
+        let everywhere = self.render_title_everywhere(available, cx);
+        self.render_header_row(available, title_nav, everywhere, window, cx)
     }
 
     #[inline(never)]
@@ -280,6 +281,7 @@ impl Reader {
         &self,
         available: f32,
         title_nav: AnyElement,
+        everywhere: AnyElement,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -328,9 +330,10 @@ impl Reader {
                         ))
                     })
                     .child(title_nav)
-                    .when(self.single_file, |controls| {
-                        controls.child(self.render_toolbar_search(true, cx))
-                    }),
+                    .child(self.render_toolbar_search(
+                        self.single_file || available < reader_title_nav::COMPACT_BELOW,
+                        cx,
+                    )),
             )
             .child(div().flex_1().min_w_0())
             .child(
@@ -389,14 +392,7 @@ impl Reader {
                         },
                     )
                     .child(self.render_loading(cx))
-                    .when(!self.single_file, |controls| {
-                        controls.child(
-                            self.render_toolbar_search(
-                                available < reader_title_nav::COMPACT_BELOW,
-                                cx,
-                            ),
-                        )
-                    })
+                    .child(everywhere)
                     .child(reader_feedback::button(cx))
                     .child(reader_more_menu(
                         self.vault_root.clone(),
@@ -1176,7 +1172,6 @@ impl Render for Reader {
         self.restore_ui_split(window, cx);
         if restore_tree_focus
             && self.project_navigation.active.is_none()
-            && self.left_sidebar_mode() == reader_sidebar::LeftMode::Tree
             && self.panels.visible(
                 reader_layout::Panel::Notes,
                 window.viewport_size().width.into(),
@@ -1817,6 +1812,23 @@ impl Reader {
                 #[cfg(not(any(unix, windows)))]
                 let _ = (this, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::RevealVault, window, cx| {
+                    reader_files::reveal(&this.vault_root, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::ShowVaultSettings, _, cx| {
+                    if !this.single_file {
+                        reader_settings::show_vault(Some(cx.entity().downgrade()), cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &reader_vaults::ShowAllVaults, window, cx| {
+                    reader_vaults::show_all(this, window, cx);
+                }),
+            )
             .on_action(cx.listener(|_, _: &reader_settings::OpenSettings, _, cx| {
                 reader_settings::show(Some(cx.entity().downgrade()), cx);
                 cx.stop_propagation();

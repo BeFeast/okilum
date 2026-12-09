@@ -549,7 +549,7 @@ impl Reader {
         } else {
             Some(WorkspaceView::reader(
                 self.ui_state.now_page,
-                self.sidebar.tab_to_save(self.has_sidebar_layout()),
+                self.sidebar.tab_to_save(),
             ))
         };
         let saved = Layout {

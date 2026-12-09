@@ -90,7 +90,7 @@ class R2:
         self.key = os.environ['R2_ACCESS_KEY_ID']
         self.secret = os.environ['R2_SECRET_ACCESS_KEY']
 
-    def call(self, method, key, data=b'', content_type=None, cache=None):
+    def call(self, method, key, data=b'', content_type=None, cache=None, *, create_only=False):
         url = f'{self.endpoint}/{BUCKET}/{urllib.parse.quote(key)}'
         host = urllib.parse.urlparse(url).netloc
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -101,6 +101,8 @@ class R2:
             headers['content-type'] = content_type
         if cache:
             headers['cache-control'] = cache
+        if create_only:
+            headers['if-none-match'] = '*'
         names = ';'.join(sorted(headers))
         canonical = '\n'.join([method, urllib.parse.urlparse(url).path, '',
                                *(f'{k}:{headers[k]}' for k in sorted(headers)), '', names,
@@ -121,6 +123,8 @@ class R2:
                 return response.read()
         except urllib.error.HTTPError as error:
             if method == 'GET' and error.code == 404:
+                return None
+            if create_only and error.code == 412:
                 return None
             sys.exit(f'R2 {method} {key}: {error.code} {error.read()[:500]!r}')
 

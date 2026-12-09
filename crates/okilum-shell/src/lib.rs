@@ -225,7 +225,6 @@ mod reader_update_restart;
 mod reader_view_query;
 mod reader_welcome;
 mod search_label;
-mod sidebar_view_tree;
 mod text_ranges;
 mod theme_picker;
 mod ui_zoom;
@@ -778,14 +777,13 @@ struct Reader {
     tree_focus: FocusHandle,
     now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
-    areas_scroll: UniformListScrollHandle,
-    areas_unfiled_reveal: Option<String>,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
     sidebar: reader_sidebar::State,
     open_drafts: reader_open_drafts::OpenDrafts,
     sidebar_path: Option<PathBuf>,
     agents_offer: reader_agents_offer::Offer,
+    logs_offer: reader_agents_offer::LogsOffer,
     agent_document: Option<AgentDocument>,
     agent_language: Option<reader_agent_language::Controller>,
     _agent_language_events: Option<Task<()>>,
@@ -802,8 +800,6 @@ struct Reader {
     inbox: Vec<reader_sidebar::InboxItem>,
     projects: Arc<okilum_core::projects::Index>,
     view_query_index: Option<reader_view_query::Index>,
-    areas_preview: sidebar_view_tree::Published,
-    areas_cache_write: Option<async_channel::Receiver<()>>,
     view_query_generation: u64,
     workbench: Arc<okilum_core::workbench::Index>,
     workbench_ready: Option<Arc<okilum_core::workbench::Index>>,

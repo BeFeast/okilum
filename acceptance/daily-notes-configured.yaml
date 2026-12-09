@@ -1,0 +1,75 @@
+# Issue #3700: when daily notes are already configured — via the vault layout
+# (@Schema/layout.yaml / .okilum/vault.json) or Obsidian's
+# .obsidian/daily-notes.json — «Today's note» skips the setup dialog and opens
+# today's note directly in the configured folder.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/Bedside checklist.md
+generate:
+  - path: '@Schema/layout.yaml'
+    kind: text
+    text: |
+      version: 1
+      rollout:
+        cli_writes: true
+      layers:
+        inbox: "inbox/{rest}"
+        sources: "sources/{channel}/{yyyy}/{mm}/{dd}/{rest}"
+        knowledge: "knowledge/{practice}.md"
+        state: "state/{domain}/{context}/{rest}"
+        log: "log/{domain}/{context}/{kind}/{date}-{slug}.md"
+        views: "@views/{rest}"
+        schema: "@Schema/{rest}"
+      channels: [video, web, files]
+      kinds: [decisions, reports, handovers, daily, final]
+      domains:
+        - { area: Dev, dir: dev }
+        - { area: Health, dir: health }
+      default_context: common
+      default_kind: reports
+      types:
+        note: state
+        daily: { layer: log, kind: daily }
+      legacy:
+        - { match: "Daily/**", layer: log, domain: Health, context: sleep, kind: daily }
+  - path: '@Schema/Templates/Daily Note.md'
+    kind: text
+    text: |
+      # Layout daily check-in
+      {{title}}
+  - path: '@Schema/Templates/Obsidian Note.md'
+    kind: text
+    text: |
+      # Obsidian daily entry
+      {{title}}
+appearance: light
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+state_files:
+  - path: config/okilum/keymap.json
+    text: |
+      {"version":1,"bindings":[{"context":"Global","key":"f9","action":"okilum::OpenDailyNote"}]}
+region: [0, 0, 1366, 768]
+ready_text: Prepare the room
+steps:
+  - id: layout-vault-skips-dialog
+    keys: [F9]
+    wait: 1.5
+    text_absent: Set up daily notes
+    text: Layout daily check-in
+    vault_files:
+      'log/health/sleep/daily/*.md': 1
+      'Daily/*.md': 0
+  - id: write-obsidian-config
+    vault_create:
+      path: .obsidian/daily-notes.json
+      source: '{"folder":"Journal","template":"@Schema/Templates/Obsidian Note"}'
+  - id: obsidian-config-skips-dialog
+    keys: [F9]
+    wait: 1.5
+    text_absent: Set up daily notes
+    text: Obsidian daily entry
+    vault_files:
+      'Journal/*.md': 1

@@ -1,0 +1,45 @@
+# An HTTPS file source alone makes Logs relevant. Turning on Logs from the
+# footer keeps the note open and persists the menu entry across restart.
+appearance: light
+rig:
+  persistent_pointer: true
+state_files:
+  - path: http-log-sources/{vault_scope}.json
+    text: |
+      [{"name":"Saved HTTPS file","url":"https://logs.example.invalid/server.log"}]
+note: |
+  # Harbour schedule
+
+  Ferries leave at nine.
+ready_text: Ferries leave at nine
+region: [0, 0, 1366, 768]
+steps:
+  - id: saved-https-source-offer
+    wait: 2
+    region: [0, 700, 300, 68]
+    text: Turn on Logs
+  - id: turn-on-logs
+    click: [176, 752]
+    hover: [700, 400]
+    wait: 1
+    text: Ferries leave at nine
+    text_absent: Turn on Logs
+  - id: logs-entry
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text_order: [Inbox, Logs]
+  - id: close-menu
+    keys: [Escape]
+  - id: restart
+    restart: true
+    wait: 2
+    text: Ferries leave at nine
+    text_absent: Turn on Logs
+  - id: logs-entry-persists
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 0.8
+    region: [900, 30, 466, 600]
+    text_order: [Inbox, Logs]

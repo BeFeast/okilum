@@ -793,6 +793,43 @@ def grab(rig, path):
     return start, time.monotonic(), path
 
 
+def stable_key_frames(rig, step, output, scratch, check):
+    """Compare every captured frame during a key sequence, at full RGB precision."""
+    rule = step['stable_frames']
+    x, y, width, height = rule['region']
+    before = output / f"{rule['from']}.png"
+    expected = command('convert', before, '-crop', f'{width}x{height}+{x}+{y}',
+                       '+repage', '-depth', '8', 'rgb:-', capture_output=True).stdout
+    frame = scratch / 'key-sequence.ppm'
+    started = time.monotonic()
+    check['stable_frames'] = 0
+    check['max_changed_pixels'] = 0
+    process = rig.start_key_sequence(step['key_sequence'], step.get('mods', ()))
+    while True:
+        grab(rig, frame)
+        with frame.open('rb') as stream:
+            require(stream.readline() == b'P6\n', 'Expected a raw RGB frame')
+            frame_width, frame_height = map(int, stream.readline().split())
+            require(stream.readline() == b'255\n', 'Expected eight-bit RGB channels')
+            require(x + width <= frame_width and y + height <= frame_height,
+                    'Stable frame region exceeds the screenshot')
+            rgb = stream.read()
+        stride = frame_width * 3
+        actual = b''.join(rgb[row * stride + x * 3:row * stride + (x + width) * 3]
+                          for row in range(y, y + height))
+        check['stable_frames'] += 1
+        if actual != expected:
+            check['max_changed_pixels'] = sum(
+                actual[i:i + 3] != expected[i:i + 3] for i in range(0, len(actual), 3))
+            command('convert', frame, check['screenshot'])
+            raise AssertionError(check)
+        if process.poll() is not None:
+            require(process.returncode == 0, 'Key sequence failed')
+            break
+        require(time.monotonic() - started < 15, 'Key sequence timed out')
+    require(check['stable_frames'] >= rule.get('min_frames', 2), check)
+
+
 def wait_first_frame(root, proc, previous_launches=()):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -1033,6 +1070,8 @@ def run_app(args, scenario, output, result):
             require(app == 'okilum' and type(version) is int and 0 < version < 2**64,
                     'build_version requires a positive Okilum build number')
             build_env['OKILUM_BUILD_VERSION'] = str(version)
+        if 'build_change_history' in scenario:
+            build_env['OKILUM_CHANGE_HISTORY'] = scenario['build_change_history']
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)
@@ -1156,6 +1195,25 @@ def run_app(args, scenario, output, result):
             write_fixtures(companion, spec.get('generate', ()))
         state = root / 'home/state/okilum'
         state.mkdir(parents=True)
+        if 'known_vaults' in scenario:
+            # Ordered most recently opened first. An entry without a note
+            # represents a vault whose recorded folder is now unavailable.
+            documents = {}
+            for spec in scenario['known_vaults']:
+                folder = (root / spec['path']).resolve()
+                require(folder.is_relative_to(root) and folder != root,
+                        f'Known vault must stay inside the rig: {folder}')
+                documents[str(folder)] = 'index.md'
+                if 'note' in spec:
+                    folder.mkdir(parents=True)
+                    (folder / 'index.md').write_text(spec['note'], encoding='utf-8')
+                    if 'name' in spec:
+                        (folder / '.okilum').mkdir()
+                        (folder / '.okilum/vault.json').write_text(
+                            json.dumps({'version': 1, 'name': spec['name']}))
+            (state / 'update-session.json').write_text(json.dumps({
+                'schema': 1, 'last_documents': documents, 'recent_roots': list(documents),
+            }))
         if 'sidebar_state' in scenario:
             key = hashlib.sha256(os.fsencode(vault)).hexdigest()[:24]
             sidebar = state / 'sidebar'
@@ -1169,6 +1227,8 @@ def run_app(args, scenario, output, result):
             (state / 'features.json').write_text(json.dumps(scenario['features']))
         for spec in scenario.get('state_files', ()):
             rel = spec['path']
+            if '{vault_scope}' in rel:
+                rel = rel.replace('{vault_scope}', hashlib.sha256(os.fsencode(vault.resolve())).hexdigest())
             require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
                     f'State fixture path must stay inside state: {rel}')
             target = state / rel
@@ -1399,8 +1459,11 @@ def run_app(args, scenario, output, result):
                                 t3.reconnect()
                             if 'key_sequence' in step:
                                 require(key_sequence is None, 'Finish the previous key sequence first')
-                                key_sequence = rig.start_key_sequence(
-                                    step['key_sequence'], step.get('mods', ()))
+                                if 'stable_frames' in step:
+                                    stable_key_frames(rig, step, output, frames_dir, check)
+                                else:
+                                    key_sequence = rig.start_key_sequence(
+                                        step['key_sequence'], step.get('mods', ()))
                             if step.get('finish_key_sequence'):
                                 require(key_sequence is not None, 'No key sequence to finish')
                                 require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
@@ -1772,7 +1835,9 @@ def run_app(args, scenario, output, result):
                                             'png:-', capture_output=True).stdout
                             diff = output / f'{name}-diff.png'
                             diff.write_bytes(delta)
-                            check['changed_pixels'] = pixels(diff, scenario['region'], 'max(r,max(g,b))>0.08?1:0')
+                            regions = step.get('diff_regions', [scenario['region']])
+                            check['changed_pixels'] = sum(
+                                pixels(diff, region, 'max(r,max(g,b))>0.08?1:0') for region in regions)
                             require(check['changed_pixels'] >= step.get('min_changed_pixels', 100), check)
                             require(check['changed_pixels'] <= step.get('max_changed_pixels', float('inf')), check)
                         if 'window_title' in step:

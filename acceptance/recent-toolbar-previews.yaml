@@ -1,5 +1,6 @@
 # Issue #3434:
-# 1. Everywhere comes first, followed by the one vault menu (#3588, #3669).
+# 1. The one vault menu comes first; Everywhere sits at the right edge
+#    (#3588, #3669, #3720).
 # 2. The open vault's menu opens the same gallery scoped to that vault.
 # 3. Recent shows files across vaults with scaled-down readable previews (OCR
 #    finds multiple words of a fixture note's body) and a persisted toggle to
@@ -49,15 +50,16 @@ steps:
   - id: toolbar-order
     wait: 1
     hover: [700, 400]
-    text_order: [Everywhere, AlphaVault, Pinned]
-    region: [0, 0, 900, 44]
+    text_order: [AlphaVault, Pinned, Search AlphaVault, Everywhere]
+    region: [0, 0, 1366, 44]
   - id: open-vault-menu
-    click: [240, 22]
+    click: [90, 22]
     wait: 0.5
-    region: [204, 43, 300, 140]
-    text_order: [Recent in AlphaVault, Autumn Orchard Notes, Cedar Cabin, Known vaults]
+    region: [44, 43, 435, 205]
+    text_order: [Recent in AlphaVault, Autumn Orchard Notes, Cedar Cabin, Current vault actions]
   - id: vault-menu-opens-scoped-gallery
-    click: [240, 134]
+    click_word: View
+    click_region: [44, 95, 435, 100]
     wait: 1
     region: [260, 60, 840, 640]
     text_order: [Opened files in AlphaVault, Autumn Orchard Notes, Cedar Cabin]
@@ -69,7 +71,7 @@ steps:
     wait: 2
     text: Distant foghorn over calm silver water
   - id: recent-all-vaults-readable-preview
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1.5
     region: [260, 60, 840, 640]
     text_order: [Autumn Orchard Notes, Harbor Beacon]
@@ -89,7 +91,7 @@ steps:
     region: [265, 50, 1100, 700]
     text: Distant foghorn over calm silver water
   - id: recent-still-compact-after-restart
-    click: [86, 23]
+    click: [1197, 22]
     wait: 1.5
     region: [260, 60, 840, 640]
     text: Autumn Orchard Notes

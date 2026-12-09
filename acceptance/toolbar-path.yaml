@@ -1,4 +1,5 @@
-# #3669: the toolbar reads from all vaults to the open vault to its project.
+# #3669/#3720: the toolbar reads vault, project, Pinned, then the vault search;
+# Everywhere sits at the right edge, just before Feedback.
 vault: tests/fixtures/project-record-views
 note: '# Workspace entry'
 appearance: light
@@ -34,15 +35,19 @@ t3_projects:
       workspaceRoot: '{vault}/Cedar Studio'
 steps:
   - id: general-to-specific
-    region: [0, 0, 950, 44]
-    text_order: [Everywhere, OrchardVault, Projects, Pinned]
+    region: [0, 0, 1366, 44]
+    text_order: [OrchardVault, Projects, Pinned, Search OrchardVault, Everywhere]
+  - id: everywhere-beside-feedback
+    region: [1120, 0, 160, 44]
+    text: Everywhere
   - id: vault-menu-starts-with-recent
-    click: [235, 22]
+    click: [90, 22]
     wait: 1
-    region: [204, 43, 300, 140]
-    text_order: [Recent in OrchardVault, Workspace entry, Ivy Terrace, Known vaults]
+    region: [44, 43, 435, 205]
+    text_order: [Recent in OrchardVault, Workspace entry, Ivy Terrace, Current vault actions]
   - id: open-recent-note-from-vault-menu
-    click: [235, 105]
+    click_word: Ivy
+    click_region: [44, 70, 435, 60]
     wait: 1
     text: Moonlight reaches the garden gate
   - id: sidebar-header-has-no-vault-menu
@@ -52,16 +57,16 @@ steps:
     keys: [p]
     mods: [ctrl, alt]
     wait: 1
-    region: [120, 43, 750, 300]
+    region: [200, 43, 470, 170]
     text: Cedar Studio
   - id: active-project-path
-    region: [0, 0, 950, 44]
+    region: [0, 0, 1366, 44]
     keys: [Return]
     wait: 1
-    text_order: [Everywhere, OrchardVault, Cedar, Studio, Pinned]
+    text_order: [OrchardVault, Cedar, Studio, Pinned, Search OrchardVault, Everywhere]
     text_absent: Files
   - id: search-stays-scoped-to-vault-in-project
-    click: [1135, 22]
+    click: [500, 22]
     type: moonlight
     wait: 5
     text: Ivy Terrace
@@ -69,11 +74,11 @@ steps:
   - id: dismiss-search
     keys: [Escape, Escape]
   - id: vault-segment-returns-to-files
-    region: [0, 0, 950, 44]
-    click: [235, 22]
+    region: [0, 0, 1366, 44]
+    click: [90, 22]
     hover: [800, 400]
     wait: 1
-    text_order: [Everywhere, OrchardVault, Projects, Pinned]
+    text_order: [OrchardVault, Projects, Pinned, Search OrchardVault, Everywhere]
     text_absent: Cedar
   - id: project-folder-visible-in-files
     region: [0, 44, 255, 440]

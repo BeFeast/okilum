@@ -44,6 +44,7 @@ pub mod reader_tree;
 pub mod reader_ui_state;
 pub mod reading_density;
 pub mod ui_zoom;
+pub mod vault_switcher;
 pub mod window_state;
 
 #[cfg(any(test, feature = "test-support"))]

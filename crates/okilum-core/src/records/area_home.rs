@@ -1,6 +1,6 @@
 //! Read-only presentation of lifecycle area and context homes.
 
-use super::{areas, FieldSchema, Fields, NoteRecord, Projection, Value};
+use super::{FieldSchema, Fields, NoteRecord, Projection, Value};
 use crate::{
     document_links::{self, IndexedResolver},
     render,
@@ -340,7 +340,7 @@ pub fn document(
     let fallback = if missing {
         projection.ok().map(|projection| {
             let authored_knowledge = if scope.context.is_some() && block.finding.is_none() {
-                areas::key_knowledge_links(body, home, scope.layout, &IndexedResolver::new(vault))
+                key_knowledge_links(body, home, scope.layout, &IndexedResolver::new(vault))
             } else {
                 Vec::new()
             };
@@ -403,6 +403,51 @@ pub struct Presentation {
     pub original_body: String,
     pub identities: Vec<document_links::prepared::LinkIdentity>,
     pub heading_labels: BTreeMap<String, String>,
+}
+
+fn key_knowledge_links(
+    block: &str,
+    home: &str,
+    layout: &Layout,
+    links: &IndexedResolver<'_>,
+) -> Vec<String> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, block, &crate::render::comrak_options());
+    let mut headings = root.children().filter_map(|node| {
+        let data = node.data.borrow();
+        match &data.value {
+            NodeValue::Heading(heading) if heading.level <= 2 => Some((
+                heading.level,
+                data.sourcepos.start.line,
+                document_links::heading_text(node),
+            )),
+            _ => None,
+        }
+    });
+    let Some((_, start, _)) =
+        headings.find(|(level, _, label)| *level == 2 && label == "Ключевые знания")
+    else {
+        return Vec::new();
+    };
+    let end = headings.next().map_or(usize::MAX, |(_, line, _)| line - 1);
+    let section = block
+        .lines()
+        .take(end)
+        .skip(start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    links
+        .parse(&section, home)
+        .into_iter()
+        .filter_map(|link| {
+            let resolved = links.resolve(&link.target, link.wiki, home);
+            let [path] = resolved.candidates.as_slice() else {
+                return None;
+            };
+            (resolved.status == "resolved" && suffix(path, &layout.roots.knowledge).is_some())
+                .then(|| path.clone())
+        })
+        .collect()
 }
 
 #[cfg(test)]
