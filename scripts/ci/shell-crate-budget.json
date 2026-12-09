@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241200,
+      "max_lines": 241350,
       "measured": {
         "lines": 239695,
         "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
@@ -80,6 +80,13 @@
           "pr": "#3726",
           "date": "2026-12-09",
           "reason": "Linux cold start (#3563): the GPU pipeline warm-up helper gpu_warmup.rs (+1,057 lines incl. tests) hooks into okilum-shell's run() before GPUI starts and uses Reader diagnostics and the Reader cache base. Main f51552e83 measures 239,992; with #3726 (+1,057) and #3728 (red-main fix, +79) it measures about 241,128. Moving gpu_warmup into okilum-shell-platform is follow-up work for epic #3241."
+        },
+        {
+          "to": 241350,
+          "from": 241200,
+          "pr": "#3736",
+          "date": "2026-12-09",
+          "reason": "Warm restart and vault-switch durability (#3736): binary source bank, CRC32 envelopes, persisted titles, flush_async, and resolve_known_vault_roots live in okilum-core, okilum-shell-platform, and okilum-shell-kit, while awaiting durable UI-state flush in replace_vault (with blocked-writer and failure tests) and deferring start-screen fallback in reader_startup.rs stay in okilum-shell because they own Reader and window handles. Main 494dd724f measures 241,155 (45 lines headroom); #3736 measures 241,300 (+145 net). Splitting startup/open orchestration into an okilum-shell-<area> crate is tracked by epic #3241."
         }
       ]
     }

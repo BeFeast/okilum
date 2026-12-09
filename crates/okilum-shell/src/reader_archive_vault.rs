@@ -378,7 +378,7 @@ impl Reader {
                 .spawn(async move {
                     let (state, explicit_active) = ArchiveState::load_refresh(&probe_root);
                     let resolved = state.successor().map(|successor| {
-                        let known_roots = reader_open::resolve_known_vault_roots(
+                        let known_roots = reader_history::resolve_known_vault_roots(
                             open_roots.clone(),
                             session_directory.as_deref(),
                         );
@@ -446,7 +446,7 @@ impl Reader {
             let discovered = cx
                 .background_executor()
                 .spawn(async move {
-                    let known_roots = reader_open::resolve_known_vault_roots(
+                    let known_roots = reader_history::resolve_known_vault_roots(
                         open_roots,
                         session_directory.as_deref(),
                     );

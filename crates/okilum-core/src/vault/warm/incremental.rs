@@ -761,10 +761,20 @@ impl Delta {
             bytes.len() as u64 <= MAX_BYTES,
             "Incremental snapshot exceeds size limit"
         );
-        let delta: Self = serde_json::from_slice(&bytes)?;
-        if delta.schema != SCHEMA || delta.root != root || delta.source_id != id {
+        // Verify delta identity BEFORE deserializing `Source`/`SharedBytes` so an
+        // obsolete (e.g. v6) or foreign delta with damaged Base64 is rejected as
+        // a miss rather than failing cache load.
+        #[derive(Deserialize)]
+        struct DeltaIdentity {
+            schema: u32,
+            root: PathBuf,
+            source_id: String,
+        }
+        let identity: DeltaIdentity = serde_json::from_slice(&bytes)?;
+        if identity.schema != SCHEMA || identity.root != root || identity.source_id != id {
             return Ok(None);
         }
+        let delta: Self = serde_json::from_slice(&bytes)?;
         for (path, entry) in &delta.entries {
             ensure!(
                 relative(path)
