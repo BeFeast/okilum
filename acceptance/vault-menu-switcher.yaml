@@ -80,6 +80,7 @@ steps:
   - id: select-second-vault
     keys: [Down, Return]
     wait: 1.5
-    region: [0, 0, 900, 44]
-    text_order: [Everywhere, Beacon, South, Pinned]
+    # #3720: the toolbar reads vault, Pinned, search, then Everywhere at the right edge.
+    region: [0, 0, 1366, 44]
+    text_order: [Beacon, South, Pinned, Everywhere]
     text_absent: [OrchardVault, North]
