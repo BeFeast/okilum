@@ -462,6 +462,9 @@ def write_fixtures(vault, specs):
         target.parent.mkdir(parents=True, exist_ok=True)
         kind = spec['kind']
         if kind == 'symlink':
+            # `outside: true` is linked after the beside-vault file exists.
+            if spec.get('outside'):
+                continue
             destination = vault / spec['target']
             require(destination.resolve().is_relative_to(vault.resolve()) and destination.is_file(),
                     f'Fixture symlink must point to an existing file inside the vault: {spec}')
@@ -1184,6 +1187,14 @@ def run_app(args, scenario, output, result):
         if 'outside_note' in scenario:
             outside_dir.mkdir(exist_ok=True)
             outside_file.write_text(scenario['outside_note'])
+        for spec in scenario.get('generate', ()):
+            if spec.get('kind') == 'symlink' and spec.get('outside'):
+                require('outside_note' in scenario or 'outside_generate' in scenario,
+                        'An outside symlink needs outside_note or outside_generate')
+                link = vault / spec['path']
+                link.parent.mkdir(parents=True, exist_ok=True)
+                require(not link.exists(), f'Outside symlink already exists: {spec["path"]}')
+                link.symlink_to(os.path.relpath(outside_file, link.parent))
         if 'outside_generate' in scenario:
             outside_dir.mkdir(exist_ok=True)
             write_fixtures(outside_dir, scenario['outside_generate'])

@@ -7,6 +7,15 @@ use sha2::{Digest, Sha256};
 mod missing_note;
 pub(crate) use missing_note::resolve_explicit_path;
 
+/// Resolve the requested path while preserving the name of a vault file link.
+pub(super) fn resolve_requested_path(path: &Path, root: Option<&Path>) -> std::io::Result<PathBuf> {
+    if let Some(link) = root.and_then(|root| okilum_core::note_symlink::vault_link_path(root, path))
+    {
+        return Ok(link);
+    }
+    okilum_core::vault::canonical_root(path)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenIntent {
     pub root: PathBuf,
@@ -41,7 +50,7 @@ impl OpenIntent {
         reusable_root: Option<&Path>,
         read_primary: bool,
     ) -> Result<Self> {
-        let path = okilum_core::vault::canonical_root(path)
+        let path = resolve_requested_path(path, explicit_root.or(reusable_root))
             .context("The requested path is missing or inaccessible")?;
         let explicit_root = explicit_root
             .map(|root| {
@@ -1418,7 +1427,7 @@ pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Res
         opts.created_note |= created;
         path
     } else {
-        okilum_core::vault::canonical_root(&path)
+        resolve_requested_path(&path, opts.vault.as_deref())
             .context("This file or folder couldn’t be opened.")?
     };
     let explicit_single_file = opts.single_file;

@@ -136,7 +136,20 @@ impl Reader {
                     cx.notify();
                     return;
                 }
-                self.link_notice = Some("This note couldn’t be opened. Check that it is available and you have permission to read it.".into());
+                let linked = okilum_core::note_symlink::classify(
+                    &self.vault_root,
+                    &self.vault_root.join(&request.rel),
+                );
+                let notice = if matches!(
+                    linked,
+                    okilum_core::note_symlink::LinkKind::Unavailable
+                        | okilum_core::note_symlink::LinkKind::Directory
+                ) {
+                    okilum_core::note_symlink::UNAVAILABLE
+                } else {
+                    "This note couldn’t be opened. Check that it is available and you have permission to read it."
+                };
+                self.link_notice = Some(notice.into());
                 cx.notify();
                 return;
             }
@@ -161,7 +174,11 @@ impl Reader {
         } else {
             None
         };
-        self.link_notice = None;
+        self.link_notice = matches!(
+            okilum_core::note_symlink::classify(&self.vault_root, &self.vault_root.join(rel)),
+            okilum_core::note_symlink::LinkKind::Outside
+        )
+        .then(|| okilum_core::note_symlink::OUTSIDE_READ_ONLY.into());
         self.pane.link_choices.clear();
         // A root publication clears history before replacing its old document;
         // do not attribute that old viewport to the newly published root.

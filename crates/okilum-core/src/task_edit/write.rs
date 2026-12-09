@@ -3,8 +3,8 @@
 use super::{Change, Plan, Target};
 use crate::file_editor::{FileEditor, Save};
 use crate::tasks::{Index, Task};
-use anyhow::{bail, ensure, Context, Result};
-use std::path::{Component, Path, PathBuf};
+use anyhow::{bail, ensure, Result};
+use std::path::{Path, PathBuf};
 
 /// An in-process Undo capability issued only after a successful save. The
 /// editor also archives durable preimages outside the disposable index.
@@ -112,26 +112,12 @@ fn save(editor: &mut FileEditor) -> Result<()> {
 }
 fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
     okilum_write_authority::Authority::for_root(root)?;
-    let rel = Path::new(relative);
-    ensure!(
-        !relative.is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
-        "Invalid task source path"
-    );
-    let mut path = root.to_owned();
-    for component in rel.components() {
-        path.push(component);
-        let metadata =
-            std::fs::symlink_metadata(&path).context("The task source is unavailable")?;
-        ensure!(
-            !metadata.file_type().is_symlink(),
-            "Task sources cannot traverse symlinks"
-        );
-    }
-    ensure!(
-        path.canonicalize()? == path,
-        "The task source location changed"
-    );
-    Ok(path)
+    crate::note_symlink::editable_leaf(
+        root,
+        relative,
+        "The task source is unavailable",
+        "Task sources cannot traverse symlinks",
+    )
 }
 
 #[cfg(test)]

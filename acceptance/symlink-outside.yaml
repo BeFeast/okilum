@@ -1,0 +1,17 @@
+# A file symlink to a note outside the vault opens read-only and says why.
+appearance: light
+open: Outside.md
+outside_note: |
+  # External
+
+  The outside fox stays outside the vault.
+region: [300, 90, 800, 540]
+ready_text: outside fox
+generate:
+  - path: Outside.md
+    kind: symlink
+    outside: true
+steps:
+  - id: read-only-reason
+    region: [720, 620, 620, 140]
+    text: read-only

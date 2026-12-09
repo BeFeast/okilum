@@ -871,6 +871,11 @@ impl Vault {
                 let item = walk.next()?;
                 let Ok(entry) = &item else { return Some(item) };
                 if entry.depth() > 0 {
+                    if entry.file_type().is_dir()
+                        && crate::note_symlink::unfollowed_directory(entry.path())
+                    {
+                        walk.skip_current_dir();
+                    }
                     let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
                     if service_path(relative) {
                         if entry.file_type().is_dir() {
@@ -958,13 +963,22 @@ impl Vault {
                 continue;
             }
             if entry.file_type().is_dir() && !rel.is_empty() {
+                if crate::note_symlink::unfollowed_directory(path) {
+                    symlink_paths.insert(rel.link_key());
+                    continue;
+                }
                 entries.push(VaultEntry {
                     path: rel,
                     kind: EntryKind::Directory,
                 });
                 continue;
             }
-            if !entry.file_type().is_file() {
+            // A file symlink is a note. A directory symlink stays out of the
+            // tree and is not descended. Drop the file link from `symlink_paths`
+            // so its identity stays the link path.
+            if entry.file_type().is_symlink() && crate::note_symlink::lists_as_file(root, path) {
+                symlink_paths.remove(&rel.link_key());
+            } else if !entry.file_type().is_file() {
                 continue;
             }
             let ext = path
@@ -1356,6 +1370,12 @@ impl Vault {
         let mut cloud_pending = false;
         let boundaries = vault_descriptor::declared_boundaries(root);
         for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+            if e.depth() > 0
+                && e.file_type().is_dir()
+                && crate::note_symlink::unfollowed_directory(e.path())
+            {
+                return false;
+            }
             let relative = e.path().strip_prefix(root).unwrap_or(e.path());
             e.depth() == 0
                 || (!service_path(relative)
@@ -1377,7 +1397,10 @@ impl Vault {
                 cloud_pending = true;
                 continue;
             }
-            if entry.file_type().is_file()
+            let note_file = entry.file_type().is_file()
+                || (entry.file_type().is_symlink()
+                    && crate::note_symlink::lists_as_file(root, entry.path()));
+            if note_file
                 && entry
                     .path()
                     .extension()
