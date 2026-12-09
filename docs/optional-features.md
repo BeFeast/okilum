@@ -87,6 +87,16 @@ remains available after declining.
 current note open. T3 setup is available when the user first opens Projects.
 If the profile save fails, Agents stays off and a settings error appears.
 
+## Contextual Logs offer (#3602)
+
+With Logs off, a vault with saved Kibana or HTTPS file sources offers
+“Turn on Logs?” in the same fixed sidebar footer as the Agents offer. If both
+apply, the Agents offer appears first. Detection reads the vault's saved lists
+on a worker without making network requests.
+
+“Turn on” saves the feature choice and reveals ⋯ → Logs. “Not now” is remembered
+in sidebar state for that vault. Vaults without saved sources have no Logs offer.
+
 ## Contextual Sync offer (#3550)
 
 When Sync is off, a desktop Reader for a network or remote FUSE vault shows

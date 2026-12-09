@@ -276,6 +276,7 @@ impl Reader {
             open_drafts: Default::default(),
             sidebar_path: None,
             agents_offer: reader_agents_offer::Offer::default(),
+            logs_offer: reader_agents_offer::LogsOffer::default(),
             agent_document: None,
             agent_language: None,
             _agent_language_events: None,

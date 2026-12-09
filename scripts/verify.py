@@ -1225,6 +1225,8 @@ def run_app(args, scenario, output, result):
             (state / 'features.json').write_text(json.dumps(scenario['features']))
         for spec in scenario.get('state_files', ()):
             rel = spec['path']
+            if '{vault_scope}' in rel:
+                rel = rel.replace('{vault_scope}', hashlib.sha256(os.fsencode(vault.resolve())).hexdigest())
             require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
                     f'State fixture path must stay inside state: {rel}')
             target = state / rel
