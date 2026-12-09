@@ -61,8 +61,8 @@ steps:
     region: [380, 45, 580, 650]
     text_absent: All vaults
   - id: open-switcher-by-shortcut
-    keys: [u]
-    mods: [ctrl, alt]
+    keys: [semicolon]
+    mods: [ctrl, shift]
     wait: 0.5
     region: [425, 85, 505, 60]
     text: All vaults

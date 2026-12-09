@@ -896,7 +896,7 @@ impl Reader {
     /// main stack for the whole nested Reader render (#2825).
     pub(super) fn render_code_operations(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Hotfix #3695: no code chrome in edit mode; it changed line heights while typing.
-        if !super::EDIT_CODE_CHROME {
+        if !super::edit_code_chrome() {
             return None;
         }
         if self
@@ -1203,6 +1203,10 @@ mod tests {
         source: &str,
         relative: &str,
     ) -> (Fixture, &'a mut VisualTestContext) {
+        // These tests cover the code toolbar that hotfix #3695 hides in the
+        // product; `hotfix3695_edit_mode_hides_code_chrome_by_default` pins
+        // the shipped default.
+        super::super::set_edit_code_chrome_for_test(true);
         cx.update(|cx| {
             crate::test_init(cx);
             crate::bind_keys(cx);
@@ -1686,6 +1690,29 @@ mod tests {
         f.reader.read_with(visual, |_, cx| {
             assert_eq!(value(&f, cx), "```json\n{\n  \"a\": 1\n}\n```\n");
         });
+    }
+
+    #[gpui::test]
+    fn hotfix3695_edit_mode_hides_code_chrome_by_default(cx: &mut TestAppContext) {
+        let (f, visual) = open(cx, "Before\n```json\n{\"a\":1}\n```\nAfter\n");
+        // Positive control: with the dormant toolbar enabled, the caret in
+        // the fence mounts it.
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("source-code-format").is_some());
+        // The shipped default (#3696): no edit-mode code chrome at all.
+        crate::reader_editor::set_edit_code_chrome_for_test(false);
+        assert!(!crate::reader_editor::EDIT_CODE_CHROME);
+        f.reader.update(visual, |_, cx| cx.notify());
+        settle(visual);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for control in [
+            "source-code-format",
+            "source-code-validate",
+            "source-code-repair",
+            "source-code-language-label",
+        ] {
+            assert!(visual.debug_bounds(control).is_none(), "{control}");
+        }
     }
 
     #[gpui::test]

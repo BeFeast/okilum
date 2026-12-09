@@ -157,6 +157,8 @@ fn catalog() -> Vec<Entry> {
         entry::<RevealFile>(Os::CURRENT.reveal(), Notes),
         entry::<project_terminal::OpenInTerminal>(reader_files::TERMINAL_LABEL, Notes),
         entry::<CopyVaultPath>("Copy vault path", Notes),
+        entry::<reader_vaults::ShowAllVaults>("All vaults", Navigation),
+        entry::<reader_vaults::ShowVaultSettings>("Vault settings", Notes),
         menu_entry::<CanvasFit>("Fit Canvas to content", View),
         menu_entry::<CanvasZoomIn>("Zoom Canvas in", View),
         menu_entry::<CanvasZoomOut>("Zoom Canvas out", View),

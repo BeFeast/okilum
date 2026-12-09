@@ -127,6 +127,8 @@ fn settle_startup(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> (u
 #[gpui::test]
 fn file2811_note_host_has_a_positive_control_and_file_keeps_one_header(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
+    // The note host's code toolbar is hidden in the product by hotfix #3695.
+    crate::reader_editor::set_edit_code_chrome_for_test(true);
     let note = "```json\n{\"needle\":1}\n```\n";
     let (reader, visual, _temp) =
         crate::reader_viewer_chrome::tests::fixture_with_files(cx, "note.md", &[("note.md", note)]);

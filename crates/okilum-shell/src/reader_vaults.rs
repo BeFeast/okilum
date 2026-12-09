@@ -9,9 +9,14 @@ gpui::actions!(vault_menu, [RevealVault, ShowVaultSettings, ShowAllVaults]);
 pub(super) fn bind_keys(cx: &mut App) {
     let context = Some(reader_actions::READER_CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("secondary-alt-r", RevealVault, context),
-        KeyBinding::new("secondary-alt-,", ShowVaultSettings, context),
-        KeyBinding::new("secondary-alt-u", ShowAllVaults, context),
+        // Reveal vault has no default: ⌥⌘R is Reveal file on macOS (#3110)
+        // and Ctrl+Alt+R is an AltGr chord on Windows and Linux (#2813).
+        KeyBinding::new(
+            reader_actions::VAULT_SETTINGS_KEY,
+            ShowVaultSettings,
+            context,
+        ),
+        KeyBinding::new(reader_actions::SHOW_ALL_VAULTS_KEY, ShowAllVaults, context),
     ]);
     vault_switcher::bind_keys(cx);
 }

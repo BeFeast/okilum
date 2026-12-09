@@ -159,6 +159,21 @@ pub(crate) const REPAIR_CODE_KEY: &str = windows_key("alt-shift-r", "ctrl-shift-
 pub(crate) const REVEAL_FILE_KEY_WINDOWS: &str = "ctrl-shift-u";
 pub(crate) const REVEAL_FILE_KEY: &str = windows_key("alt-cmd-r", REVEAL_FILE_KEY_WINDOWS);
 
+/// All vaults… (#3694): ⌥⌘U on macOS. Elsewhere Ctrl+Shift+;, because
+/// Ctrl+Alt+letter is AltGr on Windows and no new Ctrl+Alt+letter defaults
+/// may be added on Linux (#2813); Ctrl+Shift+U is Reveal file on Windows.
+pub(crate) const SHOW_ALL_VAULTS_KEY: &str = macos_key("cmd-alt-u", "ctrl-shift-;");
+/// Vault settings (#3694): ⌥⌘, on macOS, Ctrl+Shift+, elsewhere (no AltGr).
+pub(crate) const VAULT_SETTINGS_KEY: &str = macos_key("cmd-alt-,", "ctrl-shift-,");
+
+const fn macos_key(macos: &'static str, elsewhere: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        elsewhere
+    }
+}
+
 /// ⌥⌘W / Ctrl+Alt+W (Ctrl+Shift+W on Windows): normal (reading width) or
 /// full note width. Free in every Reader context; W for width.
 pub(super) const NOTE_WIDTH_KEY: &str = windows_key("secondary-alt-w", "ctrl-shift-w");

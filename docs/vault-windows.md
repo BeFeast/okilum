@@ -54,10 +54,12 @@ with the full path and any availability error on hover.
 All vaults… appears when the list has more than six entries. It opens a
 searchable modal with the same rows and matches display names or full paths.
 Arrow keys move between available rows, Enter opens the selection, and Escape
-closes the modal. The Reader shortcuts are Cmd+Option+U for All vaults,
-Cmd+Option+R for Reveal vault, and Cmd+Option+, for Vault settings. Linux and
-Windows use Ctrl+Alt for these chords. Opening a row uses the same destination
-policy and save/conflict guard as Open folder.
+closes the modal. The Reader shortcuts are Cmd+Option+U for All vaults and
+Cmd+Option+, for Vault settings on macOS. Linux and Windows use Ctrl+Shift+;
+and Ctrl+Shift+, because Ctrl+Alt is AltGr on Windows and #2813 allows no new
+Ctrl+Alt+letter defaults. Reveal vault has no default shortcut: Cmd+Option+R is
+already Reveal file (#3110). Opening a row uses the same destination policy and
+save/conflict guard as Open folder.
 
 The list uses the existing application-state `update-session.json` reading
 history, outside the vault and disposable caches. Quick-viewer folders do not
