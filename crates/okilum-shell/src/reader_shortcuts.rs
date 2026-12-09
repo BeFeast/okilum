@@ -158,6 +158,19 @@ fn catalog() -> Vec<Entry> {
         entry::<project_terminal::OpenInTerminal>(reader_files::TERMINAL_LABEL, Notes),
         entry::<CopyVaultPath>("Copy vault path", Notes),
         entry::<reader_vaults::ShowAllVaults>("All vaults", Navigation),
+        entry::<okilum_shell_kit::vault_switcher::NextVault>(
+            "Next vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::PreviousVault>(
+            "Previous vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::AcceptVault>(
+            "Open selected vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::DismissVaults>("Close All vaults", Navigation),
         entry::<reader_vaults::ShowVaultSettings>("Vault settings", Notes),
         menu_entry::<CanvasFit>("Fit Canvas to content", View),
         menu_entry::<CanvasZoomIn>("Zoom Canvas in", View),
