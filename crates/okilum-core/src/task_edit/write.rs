@@ -26,8 +26,7 @@ impl Receipt {
             root.canonicalize()? == self.root,
             "Undo belongs to a different vault"
         );
-        let path = bound_path(&self.root, &self.plan.path)?;
-        let mut editor = open_clean(&path, drafts)?;
+        let mut editor = open_for_task(&self.root, &self.plan.path, drafts)?;
         let before = self
             .plan
             .undo_source(editor.text())
@@ -48,8 +47,7 @@ pub fn apply(
 ) -> Result<Option<Receipt>> {
     let root = root.canonicalize()?;
     okilum_write_authority::Authority::for_root(&root)?;
-    let path = bound_path(&root, target.path())?;
-    let mut editor = open_clean(&path, drafts)?;
+    let mut editor = open_for_task(&root, target.path(), drafts)?;
     let plan = target
         .plan(editor.text(), change)
         .map_err(anyhow::Error::msg)?;
@@ -68,8 +66,7 @@ pub fn apply_indexed(
 ) -> Result<Option<Receipt>> {
     let root = root.canonicalize()?;
     okilum_write_authority::Authority::for_root(&root)?;
-    let path = bound_path(&root, &task.path)?;
-    let mut editor = open_clean(&path, drafts)?;
+    let mut editor = open_for_task(&root, &task.path, drafts)?;
     let target = displayed
         .edit_target(task, editor.text())
         .map_err(anyhow::Error::msg)?;
@@ -88,6 +85,24 @@ fn commit_plan(root: PathBuf, editor: &mut FileEditor, plan: Plan) -> Result<Opt
     save(editor)?;
     Ok(Some(Receipt { root, plan }))
 }
+fn open_for_task(root: &Path, relative: &str, drafts: &Path) -> Result<FileEditor> {
+    bound_path(root, relative)?;
+    let link = root.join(relative);
+    let editor = if std::fs::symlink_metadata(&link)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        FileEditor::open_in_vault(root, &link, drafts)?
+    } else {
+        let path = bound_path(root, relative)?;
+        open_clean(&path, drafts)?
+    };
+    ensure!(
+        !editor.dirty(),
+        "This note has unsaved edits. Open its source before changing tasks."
+    );
+    Ok(editor)
+}
 fn open_clean(path: &Path, drafts: &Path) -> Result<FileEditor> {
     // Opening owns the editor lock before inspecting any retained draft. Never
     // adopt another editor's dirty recovery text as the dashboard's source.
@@ -95,10 +110,6 @@ fn open_clean(path: &Path, drafts: &Path) -> Result<FileEditor> {
     ensure!(
         editor.path() == path,
         "The task source location changed while opening it"
-    );
-    ensure!(
-        !editor.dirty(),
-        "This note has unsaved edits. Open its source before changing tasks."
     );
     Ok(editor)
 }
@@ -112,6 +123,13 @@ fn save(editor: &mut FileEditor) -> Result<()> {
 }
 fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
     okilum_write_authority::Authority::for_root(root)?;
+    let link = root.join(relative);
+    if std::fs::symlink_metadata(&link)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return Ok(link);
+    }
     crate::note_symlink::editable_leaf(
         root,
         relative,

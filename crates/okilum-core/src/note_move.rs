@@ -51,15 +51,8 @@ fn parent_any(root: &Path, relative: &Path) -> Result<(File, OsString)> {
 
 fn snapshot(dir: &File, name: &OsString) -> Result<(Vec<u8>, u64, u64)> {
     let linked = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
-    // Snapshot the directory entry without opening, or even resolving, its target.
     if rustix::fs::FileType::from_raw_mode(linked.st_mode) == rustix::fs::FileType::Symlink {
-        let target = rustix::fs::readlinkat(dir, name, Vec::new())?;
-        #[allow(clippy::unnecessary_cast)]
-        return Ok((
-            target.into_bytes(),
-            linked.st_dev as u64,
-            linked.st_ino as u64,
-        ));
+        bail!(crate::note_symlink::LINK_MUTATION_REFUSED);
     }
     let mut file = File::from(openat(
         dir,
@@ -144,6 +137,7 @@ pub struct Moved {
 
 impl MovePlan {
     pub fn prepare(root: &Path, from: &Path, to: &Path) -> Result<Self> {
+        crate::note_symlink::refuse_link_mutation(root, from)?;
         if crate::vault::service_path(from) || crate::vault::service_path(to) {
             bail!("Service files are not note move targets");
         }
@@ -251,25 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn symlink_note_rename_and_move_keep_the_outside_target() {
+    fn linked_note_move_is_refused_without_touching_link_or_target() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("vault");
         std::fs::create_dir_all(root.join("subfolder")).unwrap();
         let target = fixture.path().join("External.md");
         std::fs::write(&target, "target-body").unwrap();
         std::os::unix::fs::symlink(&target, root.join("Linked.md")).unwrap();
-        for (from, to) in [
-            ("Linked.md", "Renamed.md"),
-            ("Renamed.md", "subfolder/Renamed.md"),
-        ] {
-            MovePlan::prepare(&root, Path::new(from), Path::new(to))
-                .unwrap()
-                .commit()
-                .unwrap();
-            assert!(std::fs::symlink_metadata(root.join(from)).is_err());
-            assert_eq!(std::fs::read_link(root.join(to)).unwrap(), target);
-            assert_eq!(std::fs::read(&target).unwrap(), b"target-body");
-        }
+        let error = MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md"))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_MUTATION_REFUSED),
+            "{error:#}"
+        );
+        assert!(std::fs::symlink_metadata(root.join("Linked.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"target-body");
     }
 
     #[test]

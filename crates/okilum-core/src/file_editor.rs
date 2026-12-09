@@ -234,6 +234,9 @@ pub struct FileEditor {
     writes: Arc<JournalWrites>,
     generation: u64,
     base_generation: u64,
+    /// When the user edits through a vault file symlink, save and Undo must
+    /// still target the same resolved regular file.
+    vault_link: Option<crate::note_symlink::EditBinding>,
 }
 
 #[derive(Default)]
@@ -719,13 +722,16 @@ impl FileEditor {
         state: &Path,
         owned: bool,
     ) -> Result<Self> {
-        let path = crate::note_symlink::edit_path(vault_root, path)?;
-        Self::open_with(
-            &path,
+        let vault_link = crate::note_symlink::capture_edit_binding(vault_root, path)?;
+        let edit_target = crate::note_symlink::edit_path(vault_root, path)?;
+        let mut editor = Self::open_with(
+            &edit_target,
             state,
             owned,
             Some(&crate::vault::canonical_root(vault_root)?),
-        )
+        )?;
+        editor.vault_link = vault_link;
+        Ok(editor)
     }
 
     /// Open a note for an automatic Edit (Settings → Open notes in → Edit,
@@ -861,6 +867,7 @@ impl FileEditor {
             generation: 0,
             base_generation: 0,
             raw_transaction: None,
+            vault_link: None,
         })
     }
     /// Canonical identity held by this editor, for root-bound mutation callers.
@@ -1213,6 +1220,7 @@ impl FileEditor {
             generation: self.generation,
             base_generation: self.base_generation,
             raw_transaction: self.raw_transaction.clone(),
+            vault_link: self.vault_link.clone(),
         })
     }
     /// A copy saved `text`: that is the file now, so it becomes the base.
@@ -1306,6 +1314,9 @@ impl FileEditor {
     #[cfg(unix)]
     fn save_before_exchange_locked(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
         self.refuse_unresolved_link_recovery()?;
+        if let Some(binding) = &self.vault_link {
+            crate::note_symlink::verify_edit_binding(binding)?;
+        }
         if !self.dirty() && !self.draft.pending_input {
             self.directory.validate(self.draft.path.parent().unwrap())?;
             // Undo or a clean explicit Save can have equal bytes in distinct
@@ -1752,6 +1763,9 @@ impl FileEditor {
     }
     #[cfg(windows)]
     fn save_before_exchange_locked(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
+        if let Some(binding) = &self.vault_link {
+            crate::note_symlink::verify_edit_binding(binding)?;
+        }
         if !self.dirty() && !self.draft.pending_input {
             self.directory.validate(self.draft.path.parent().unwrap())?;
             // Undo or a clean explicit Save can have equal bytes in distinct

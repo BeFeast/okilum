@@ -18,5 +18,24 @@ generate:
     kind: symlink
     target: Real.md
 steps:
+  - id: linked-identity
+    region: [0, 80, 260, 520]
+    text: Linked
   - id: linked-note
     text: linked fox
+  - id: edit-linked
+    keys: [e]
+    mods: [ctrl]
+    wait: 0.4
+  - id: type-edit
+    keys: [End, Return, e, d, i, t, e, d, space, l, i, n, k]
+    text: edited
+  - id: save-linked
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    text: edited
+    vault_symlink:
+      Linked.md: still
+    vault_text_contains:
+      Real.md: edited

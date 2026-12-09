@@ -17,8 +17,62 @@ use std::{
 pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault — read-only";
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
+/// Rename, move, and Inbox Move refuse symlinked notes (#3729).
+pub const LINK_MUTATION_REFUSED: &str =
+    "Linked notes can't be renamed or moved in Okilum yet";
+/// Automated view/task writes refuse symlink identity (#3729).
+pub const AGENT_LINK_WRITE_REFUSED: &str =
+    "Writes through symlinked notes are not supported yet";
+/// Shown when a vault link no longer resolves to the same target file.
+pub const LINK_TARGET_CHANGED: &str =
+    "This link no longer points to the same note; your edit was not saved.";
 
 const MAX_HOPS: usize = 40;
+
+/// Stable identity of the regular file a vault link resolves to at open time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    id: crate::windows_files::Identity,
+}
+
+/// Authored link path plus the resolved target a save or Undo must still match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditBinding {
+    vault_root: PathBuf,
+    pub link_relative: String,
+    target: PathBuf,
+    identity: TargetIdentity,
+}
+
+impl EditBinding {
+    pub fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+    pub fn link_relative(&self) -> &str {
+        &self.link_relative
+    }
+}
+
+#[cfg(unix)]
+fn target_identity(meta: &fs::Metadata) -> TargetIdentity {
+    use std::os::unix::fs::MetadataExt;
+    TargetIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(windows)]
+fn target_identity(file: &fs::File) -> Result<TargetIdentity> {
+    Ok(TargetIdentity {
+        id: crate::windows_files::file_identity(file)?,
+    })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinkKind {
@@ -99,6 +153,184 @@ pub fn classify(vault_root: &Path, path: &Path) -> LinkKind {
     } else {
         LinkKind::Outside
     }
+}
+
+/// Vault-relative notes whose symlink resolves to `target` (canonical path).
+pub fn link_notes_for_target(
+    vault_root: &Path,
+    notes: impl IntoIterator<Item = impl AsRef<str>>,
+    target: &Path,
+) -> Vec<String> {
+    let Ok(target) = target.canonicalize() else {
+        return Vec::new();
+    };
+    notes
+        .into_iter()
+        .filter_map(|note| {
+            let rel = note.as_ref();
+            let link = vault_root.join(rel);
+            match classify(vault_root, &link) {
+                LinkKind::Inside(resolved) if resolved == target => Some(rel.to_owned()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub fn refuse_link_mutation(vault_root: &Path, relative: &Path) -> Result<()> {
+    let path = vault_root.join(relative);
+    if fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        bail!(LINK_MUTATION_REFUSED);
+    }
+    Ok(())
+}
+
+pub fn refuse_automated_write(vault_root: &Path, relative: &str) -> Result<()> {
+    let path = vault_root.join(relative);
+    if fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        bail!(AGENT_LINK_WRITE_REFUSED);
+    }
+    Ok(())
+}
+
+/// Capture binding when opening a vault note through a file symlink.
+pub fn capture_edit_binding(vault_root: &Path, link_path: &Path) -> Result<Option<EditBinding>> {
+    let root = crate::vault::canonical_root(vault_root)?;
+    let link_path = if link_path.is_absolute() {
+        link_path.to_path_buf()
+    } else {
+        root.join(link_path)
+    };
+    let meta = match fs::symlink_metadata(&link_path) {
+        Ok(meta) if meta.file_type().is_symlink() => meta,
+        Ok(_) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let _ = meta;
+    let relative = link_path
+        .strip_prefix(&root)
+        .context("The link is outside the vault")?
+        .to_str()
+        .context("The link path is not valid UTF-8")?;
+    let target = edit_path(&root, &link_path)?;
+    let identity = read_target_identity(&target)?;
+    Ok(Some(EditBinding {
+        vault_root: root,
+        link_relative: crate::vault::note_path(Path::new(relative)),
+        target,
+        identity,
+    }))
+}
+
+pub fn verify_edit_binding(binding: &EditBinding) -> Result<()> {
+    let link = binding.vault_root.join(&binding.link_relative);
+    let current = capture_edit_binding(&binding.vault_root, &link)?;
+    let Some(current) = current else {
+        bail!(LINK_TARGET_CHANGED);
+    };
+    ensure!(
+        current.target == binding.target && current.identity == binding.identity,
+        "{}",
+        LINK_TARGET_CHANGED
+    );
+    Ok(())
+}
+
+/// Read a note path, following an inside or outside file symlink safely.
+pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_symlink() {
+        return crate::vault::read_source_bytes(path);
+    }
+    let target = match classify(vault_root, path) {
+        LinkKind::Inside(target) => target,
+        LinkKind::Outside => resolved_file_target(path).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, UNAVAILABLE)
+        })?,
+        LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                UNAVAILABLE,
+            ));
+        }
+    };
+    let mut file = open_regular_target(&target)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn resolved_file_target(link: &Path) -> Option<PathBuf> {
+    match resolve_chain(link) {
+        Chain::File(path) => Some(path),
+        _ => None,
+    }
+}
+
+fn read_target_identity(target: &Path) -> Result<TargetIdentity> {
+    let file = open_regular_target(target).with_context(|| {
+        format!(
+            "The linked target {}",
+            crate::vault::display_path(target)
+        )
+    })?;
+    #[cfg(unix)]
+    return Ok(target_identity(&file.metadata()?));
+    #[cfg(windows)]
+    target_identity(&file)
+}
+
+#[cfg(unix)]
+fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                UNAVAILABLE,
+            ));
+        }
+    }
+    #[cfg(windows)]
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            UNAVAILABLE,
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            UNAVAILABLE,
+        ));
+    }
+    Ok(file)
 }
 
 /// Path `FileEditor` may open. A symlink whose target is a regular file
@@ -271,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn automated_write_through_a_symlink_is_refused() {
+        let root = vault();
+        let real = root.path().join("Real.md");
+        fs::write(&real, "body\n").unwrap();
+        symlink(&real, root.path().join("Linked.md")).unwrap();
+        let err = refuse_automated_write(root.path(), "Linked.md").unwrap_err();
+        assert!(
+            format!("{err:#}").contains(AGENT_LINK_WRITE_REFUSED),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn outside_symlink_is_readable_and_not_writable() {
         let root = vault();
         let outside_dir = tempfile::tempdir().unwrap();
@@ -307,6 +552,55 @@ mod tests {
     }
 
     #[test]
+    fn save_refuses_when_a_link_is_retargeted() {
+        let root = vault();
+        let first = root.path().join("First.md");
+        let second = root.path().join("Second.md");
+        fs::write(&first, "# First\n\nsame bytes.\n").unwrap();
+        fs::write(&second, "# Second\n\nsame bytes.\n").unwrap();
+        symlink(&first, root.path().join("Linked.md")).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut editor = crate::file_editor::FileEditor::open_in_vault(
+            root.path(),
+            &root.path().join("Linked.md"),
+            state.path(),
+        )
+        .unwrap();
+        editor
+            .set_text("# First\n\nedited through the link.\n".into())
+            .unwrap();
+        fs::remove_file(root.path().join("Linked.md")).unwrap();
+        symlink(&second, root.path().join("Linked.md")).unwrap();
+        assert!(matches!(
+            editor.save(),
+            Err(_) | Ok(crate::file_editor::Save::Conflict)
+        ));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "# First\n\nsame bytes.\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "# Second\n\nsame bytes.\n");
+    }
+
+    #[test]
+    fn fifo_symlink_stays_unavailable_without_blocking_reads() {
+        let root = vault();
+        let fifo = root.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo failed"
+        );
+        symlink(&fifo, root.path().join("Linked.md")).unwrap();
+        assert!(matches!(
+            classify(root.path(), &root.path().join("Linked.md")),
+            LinkKind::Unavailable
+        ));
+        let started = std::time::Instant::now();
+        assert!(read_note_bytes(root.path(), &root.path().join("Linked.md")).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     fn dangling_and_directory_cycles_do_not_fail_the_scan() {
         let root = vault();
         fs::write(root.path().join("Only.md"), "only note\n").unwrap();

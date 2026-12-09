@@ -1320,6 +1320,7 @@ pub mod write {
 
     fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
         okilum_write_authority::Authority::for_root(root)?;
+        crate::note_symlink::refuse_automated_write(root, relative)?;
         crate::note_symlink::editable_leaf(
             root,
             relative,

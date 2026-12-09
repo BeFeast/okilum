@@ -459,10 +459,18 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
     let bytes = read_source_bytes(path)?;
+    display_note_from_bytes(bytes)
+}
+
+fn display_note_from_bytes(bytes: Vec<u8>) -> std::io::Result<DisplayNote> {
     Ok(DisplayNote {
         encoding_damaged: std::str::from_utf8(&bytes).is_err(),
         text: String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+fn read_display_in_vault(root: &Path, path: &Path) -> std::io::Result<DisplayNote> {
+    display_note_from_bytes(crate::note_symlink::read_note_bytes(root, path)?)
 }
 
 /// Scan-admitted browser metadata. Identity is the complete root-relative path.
@@ -731,7 +739,7 @@ impl Vault {
         let mut cloud_placeholders = Vec::new();
         vault.build_backlinks_from(checkpoint, |path| {
             let path = root.join(path);
-            match read_display_source(&path) {
+            match read_display_in_vault(root, &path) {
                 Ok(source) => {
                     if source.encoding_damaged {
                         unreadable.push(UnreadableEntry {
@@ -1406,7 +1414,7 @@ impl Vault {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                if read_display_source(entry.path()).is_ok() {
+                if read_display_in_vault(root, entry.path()).is_ok() {
                     return Ok(Discovery::Found(note_path(
                         entry.path().strip_prefix(root)?,
                     )));
@@ -1495,8 +1503,11 @@ impl Vault {
 
     pub fn read_note_display(&self, rel: &str) -> Result<DisplayNote> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        crate::open_diagnostics::fs(|| read_display_source(&self.root.join(rel)))
-            .with_context(|| format!("read {rel}"))
+        let path = self.root.join(rel);
+        crate::open_diagnostics::fs(|| {
+            display_note_from_bytes(crate::note_symlink::read_note_bytes(&self.root, &path)?)
+        })
+        .with_context(|| format!("read {rel}"))
     }
 
     /// Encoding information captured with a cached display source.
