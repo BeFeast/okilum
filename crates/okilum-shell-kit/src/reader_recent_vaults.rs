@@ -676,7 +676,7 @@ mod tests {
                 "Documents",
                 "Notes",
             ]),
-            path(&["Users", "o", "Developer", "SAP", "vault"]),
+            path(&["Users", "o", "Developer", "Work", "vault"]),
             // Only the whole component counts.
             path(&["Users", "o", "qa-evidence-notes"]),
             path(&["Users", "o", "Library Notes", "Application Support"]),

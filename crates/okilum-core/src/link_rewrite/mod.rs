@@ -1114,11 +1114,11 @@ mod tests {
     fn sidecars_stay_excluded_and_invalid_utf8_remains_searchable_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir(root.join("SAP")).unwrap();
+        fs::create_dir(root.join("Work")).unwrap();
         assert!(crate::note_files::create(root, Path::new("._new.md")).is_err());
         fs::write(root.join("from.md"), "# Source").unwrap();
         fs::write(root.join("ref.md"), "[[from]] ordinaryneedle").unwrap();
-        fs::write(root.join("SAP/.__index.md"), [0xff, 0xfe]).unwrap();
+        fs::write(root.join("Work/.__index.md"), [0xff, 0xfe]).unwrap();
         use std::os::unix::ffi::OsStringExt;
         let invalid_name = std::ffi::OsString::from_vec(b"._bad\xff.md".to_vec());
         assert!(crate::vault::service_path(Path::new(&invalid_name)));
@@ -1172,7 +1172,7 @@ mod tests {
             b"badneedle [[from]]\xff"
         );
         assert_eq!(
-            fs::read(root.join("SAP/.__index.md")).unwrap(),
+            fs::read(root.join("Work/.__index.md")).unwrap(),
             [0xff, 0xfe]
         );
     }

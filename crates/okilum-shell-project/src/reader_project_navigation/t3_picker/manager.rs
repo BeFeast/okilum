@@ -253,7 +253,7 @@ pub(super) fn find_named_manager<'a>(entry: &T3Entry, threads: &[&'a Thread]) ->
             }
         }
     }
-    // T3 can name a project "SAP Work" and its manager "SAP Manager".
+    // T3 can name a project "Office Work" and its manager "Office Manager".
     // Prefer a longer matching prefix and preserve ambiguity at each rank.
     let mut prefix = entry.project.name.as_str();
     while let Some((shorter, _)) = prefix.rsplit_once(' ') {

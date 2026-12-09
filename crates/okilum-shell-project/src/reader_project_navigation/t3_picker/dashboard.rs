@@ -2404,7 +2404,7 @@ mod tests {
 
     #[test]
     fn failed_and_idle_open_threads_reach_the_dashboard() {
-        // SAP Engineering on 02.12: 2 failed + idle/completed/interrupted.
+        // A work project on 02.12: 2 failed + idle/completed/interrupted.
         let threads = [
             with_status("f1", "failed", "2026-12-01T10:00:00Z"),
             with_status("f2", "failed", "2026-12-02T10:00:00Z"),

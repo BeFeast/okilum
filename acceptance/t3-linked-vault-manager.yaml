@@ -43,12 +43,12 @@ t3_projects:
   projects:
     - {id: grove, title: Grove, workspaceRoot: '{vault}'}
     - {id: launch, title: Launch, workspaceRoot: '{vault}/state/dev/launch'}
-    - {id: sap, title: SAP Work, workspaceRoot: /fixture/sap}
+    - {id: work, title: Office Work, workspaceRoot: /fixture/work}
   threads:
     - {id: assistant, projectId: grove, title: 'Ассистент', status: idle, pinnedAt: '2026-01-01T00:00:00Z'}
     - {id: grove-named, projectId: grove, title: Grove Manager, status: idle}
     - {id: launch-named, projectId: launch, title: Launch Manager, status: idle}
-    - {id: sap-named, projectId: sap, title: SAP Manager, status: idle}
+    - {id: work-named, projectId: work, title: Office Manager, status: idle}
   conversations:
     assistant:
       thread: {id: assistant, projectId: grove, title: 'Ассистент'}
@@ -64,8 +64,8 @@ t3_projects:
       attempts: []
       turnItems: []
       visibleTurnItems: []
-    sap-named:
-      thread: {id: sap-named, projectId: sap, title: SAP Manager}
+    work-named:
+      thread: {id: work-named, projectId: work, title: Office Manager}
       runs: []
       attempts: []
       turnItems: []
@@ -98,7 +98,7 @@ steps:
     keys: [p]
     mods: [ctrl, alt]
     wait: 3
-    text_order: [Grove, Launch, SAP Work, MAESTRO, Karaoke]
+    text_order: [Grove, Launch, Office Work, MAESTRO, Karaoke]
   - id: search-karaoke
     type: Karaoke
     wait: 1
@@ -163,20 +163,20 @@ steps:
     mods: [ctrl, alt]
     wait: 1
     text: Workspace entry
-  - id: open-picker-for-sap
+  - id: open-picker-for-work
     keys: [p]
     mods: [ctrl, alt]
     wait: 1
-  - id: search-sap
+  - id: search-work
     keys: [a]
     mods: [ctrl]
-    type: SAP Work
+    type: Office Work
     wait: 1
   - id: shortened-manager-name
     keys: [Return]
     wait: 2
-    text: SAP Manager
-  - id: leave-sap
+    text: Office Manager
+  - id: leave-work
     keys: [p]
     mods: [ctrl, alt]
     wait: 1
