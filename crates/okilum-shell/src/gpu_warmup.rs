@@ -825,11 +825,12 @@ fn create_pipeline(
 mod tests {
     use super::*;
 
-    /// The registry source of the locked gpui-pre-wgpu. Read from Cargo.lock
+    /// Every crates.io registry copy of the locked gpui-pre-wgpu (sparse and
+    /// git index caches can both hold it; all are checked). Read from Cargo.lock
     /// and the Cargo home rather than `cargo metadata`: an offline metadata
     /// call resolves every platform's packages, and the Linux suite only
     /// fetches Linux ones (accesskit_macos is missing there).
-    fn gpui_wgpu_source() -> std::path::PathBuf {
+    fn gpui_wgpu_sources() -> Vec<std::path::PathBuf> {
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
         let entries: Vec<_> = lock
             .split("[[package]]")
@@ -856,11 +857,14 @@ mod tests {
         let found: Vec<_> = std::fs::read_dir(&registry)
             .unwrap_or_else(|error| panic!("read {}: {error}", registry.display()))
             .filter_map(|index| {
-                let src = index
-                    .ok()?
-                    .path()
-                    .join(format!("gpui-pre-wgpu-{version}"))
-                    .join("src");
+                let index = index.ok()?.path();
+                // crates.io only: sparse `index.crates.io-*`, git `github.com-1ecc6299db9ec823`.
+                let name = index.file_name()?.to_str()?.to_owned();
+                if !(name.starts_with("index.crates.io-") || name == "github.com-1ecc6299db9ec823")
+                {
+                    return None;
+                }
+                let src = index.join(format!("gpui-pre-wgpu-{version}")).join("src");
                 src.join("shaders.wgsl").is_file().then_some(src)
             })
             .collect();
@@ -869,14 +873,19 @@ mod tests {
             "gpui-pre-wgpu {version} source not under {}",
             registry.display()
         );
-        found.into_iter().next().unwrap()
+        found
     }
 
     /// The copies must equal the shaders of the gpui-pre-wgpu in the build
     /// graph, or the warm-up compiles pipelines no window will ask for.
     #[test]
     fn shaders_match_gpui() {
-        let source = gpui_wgpu_source();
+        for source in gpui_wgpu_sources() {
+            check_shaders(&source);
+        }
+    }
+
+    fn check_shaders(source: &std::path::Path) {
         for (name, copy) in [
             ("shaders.wgsl", include_str!("gpu_warmup/shaders.wgsl")),
             (
