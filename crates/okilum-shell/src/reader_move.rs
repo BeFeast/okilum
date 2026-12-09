@@ -391,18 +391,17 @@ impl Reader {
         }
         let directory =
             std::fs::symlink_metadata(self.vault_root.join(&path)).is_ok_and(|m| m.is_dir());
-        if !directory {
-            if okilum_core::note_symlink::refuse_link_mutation(&self.vault_root, Path::new(&path))
+        if !directory
+            && okilum_core::note_symlink::refuse_link_mutation(&self.vault_root, Path::new(&path))
                 .is_err()
-            {
-                self.file_operation_blocked(
-                    "rename",
-                    &path,
-                    okilum_core::note_symlink::LINK_MUTATION_REFUSED,
-                    cx,
-                );
-                return;
-            }
+        {
+            self.file_operation_blocked(
+                "rename",
+                &path,
+                okilum_core::note_symlink::LINK_MUTATION_REFUSED,
+                cx,
+            );
+            return;
         }
         if (!directory
             && !Path::new(&path)
