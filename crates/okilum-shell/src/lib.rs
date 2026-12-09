@@ -986,6 +986,11 @@ fn install_windows_registrations() {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // The GPU pipeline warm-up helper (#3563): compile, report, exit.
+    #[cfg(target_os = "linux")]
+    if let Some(code) = gpu_warmup::child_entry() {
+        std::process::exit(code);
+    }
     // OpenSSH runs this binary as SSH_ASKPASS for a remote Markdown link
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
@@ -1189,8 +1194,8 @@ pub fn run() {
     };
     drop(instance_phase);
     let _instance_lock = instance_lock;
-    // Compile GPUI's pipelines into Mesa's shader cache while GPUI starts;
-    // the first window waits for it (#3563).
+    // A helper process compiles GPUI's pipelines into Mesa's shader cache
+    // while GPUI starts; the launch callback waits for it (#3563).
     #[cfg(target_os = "linux")]
     if _instance_lock.is_some() {
         gpu_warmup::start(&diagnostics);
@@ -1305,6 +1310,9 @@ pub fn run() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
+        // Before any window (Reader, entry, draft) creates a renderer.
+        #[cfg(target_os = "linux")]
+        gpu_warmup::wait(Some(&diagnostics));
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
         folder_service::install(service_open_tx);

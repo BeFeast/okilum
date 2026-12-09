@@ -8,25 +8,39 @@
 //! ~190 ms of the 256 ms `window_platform_create` on idunn. With the cache
 //! warm the same pipelines take ~11 ms.
 //!
-//! Here a throwaway Vulkan device compiles the same pipelines, one thread
-//! each, while GPUI connects to the display. Dropping the device leaves the
-//! results in Mesa's cache; the first window waits for that (bounded by
-//! [`WAIT_LIMIT`]) and then finds every pipeline there. A marker in the cache
-//! directory, keyed by the shaders and the driver, skips the work on later
-//! launches.
+//! A short-lived helper process (this binary, [`CHILD_FLAG`]) compiles the
+//! same pipelines on its own Vulkan device, one thread each, while GPUI
+//! connects to the display. When it exits, the results are in Mesa's cache.
+//! The app never loads Vulkan for the warm-up, so a driver that stalls or
+//! crashes in the helper cannot hold the loader lock GPUI needs or take the
+//! app down. The first window of any kind waits for the helper at the start
+//! of the GPUI launch callback, at most [`WAIT_LIMIT`] after it started. On
+//! timeout the helper is killed and the window compiles what is still
+//! missing, as before; it never compiles alongside a running helper.
 //!
-//! Scope: one non-software Vulkan adapter on a Mesa driver. Software
-//! rasterizers (lavapipe), other drivers and multi-GPU machines keep the
-//! previous path. `OKILUM_GPU_WARMUP=0` turns it off. The blend state is
-//! not part of ANV's key (measured), so the Wayland renderer's later switch
-//! from premultiplied to straight alpha also hits.
+//! The helper writes a marker into the app's cache directory only after
+//! every pipeline compiled without a device error. The marker is keyed by
+//! the shaders, the driver build, the device and `MESA_SHADER_CACHE_DIR`;
+//! with it, later launches skip the compile (the helper still starts, to
+//! read the driver build, and exits in ~15 ms).
+//!
+//! Scope: on by default only where the cache reuse was measured, a single
+//! Intel GPU on Mesa's ANV driver (idunn, Iris Xe, Wayland): GPUI picks that
+//! Vulkan adapter and a BGRA surface there, and `window_platform_create`
+//! drops to the warm time, which shows that its pipelines hit. ANV's key
+//! does not include the blend state (measured), so the Wayland renderer's
+//! premultiplied pipelines and its later straight-alpha rebuild both hit.
+//! `OKILUM_GPU_WARMUP=1` enables any single hardware Vulkan adapter,
+//! `OKILUM_GPU_WARMUP=0` disables it.
 //!
 //! `gpu_warmup/*.wgsl` are byte-identical copies of gpui-pre-wgpu 0.3.3's
 //! shaders (Apache-2.0, Zed Industries). The cache key covers the compiled
 //! SPIR-V, so a copy that drifts on a GPUI upgrade only loses the gain;
 //! `shaders_match_gpui` fails when it does.
 
-use std::sync::{Mutex, mpsc};
+use std::io::BufRead;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui_wgpu::wgpu;
@@ -45,47 +59,141 @@ const SUBPIXEL_SHADERS: &str = concat!(
     include_str!("gpu_warmup/shaders_subpixel.wgsl"),
 );
 
-/// Longest the first window waits, counted from the warm-up's start. A cold
-/// warm-up measured 62–80 ms on Iris Xe; past the limit the window compiles
-/// what is still missing itself, as before.
+/// The hidden first argument that makes this binary the warm-up helper.
+pub(crate) const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
+
+/// Longest the first window waits, counted from the helper's start. A cold
+/// warm-up measured 67–127 ms on Iris Xe (helper start included).
 const WAIT_LIMIT: Duration = Duration::from_millis(150);
+
+/// The helper gives up on its own after this, should the app not reap it.
+const CHILD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The surface format GPUI prefers and Mesa's Vulkan drivers offer.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+const INTEL: u32 = 0x8086;
+const ANV: &str = "Intel open-source Mesa driver";
+
 struct Pending {
     done: mpsc::Receiver<()>,
+    child: Arc<Mutex<Child>>,
     started: Instant,
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
-/// Start the warm-up on its own thread. Call once, before GPUI initializes.
+/// In the helper process: compile, report one JSON line on stdout, exit.
+pub(crate) fn child_entry() -> Option<i32> {
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
+        return None;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(CHILD_DEADLINE);
+        // SAFETY: `_exit` ends the process without running any handlers.
+        unsafe { libc::_exit(3) }
+    });
+    match std::env::var("OKILUM_GPU_WARMUP_FAULT").as_deref() {
+        // Validation hooks: a helper that hangs or dies natively.
+        Ok("stall") => std::thread::sleep(CHILD_DEADLINE * 2),
+        Ok("crash") => std::process::abort(),
+        _ => {}
+    }
+    let forced = std::env::var_os("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
+    println!("{}", warm(forced));
+    Some(0)
+}
+
+/// Start the helper. Call once, before GPUI initializes.
 pub(crate) fn start(trace: &Trace) {
-    if let Some(reason) = disabled_reason(|name| std::env::var_os(name)) {
+    let env = |name: &str| std::env::var_os(name);
+    let reason = disabled_reason(env).or_else(|| {
+        let forced = env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
+        (!forced && !only_intel_gpus(drm_vendors())).then_some("not a single Intel GPU")
+    });
+    if let Some(reason) = reason {
         trace.event(
             "gpu_pipeline_warmup",
             serde_json::json!({ "outcome": "off", "reason": reason }),
         );
         return;
     }
-    let (send, done) = mpsc::channel();
-    let thread_trace = trace.clone();
-    let started = Instant::now();
-    let spawned = std::thread::Builder::new()
-        .name("gpu-warmup".into())
-        .spawn(move || {
-            let mut details = warm(send);
-            details["duration_ms"] = (started.elapsed().as_secs_f64() * 1000.).into();
-            thread_trace.event("gpu_pipeline_warmup", details);
-        });
-    if spawned.is_ok() {
-        *PENDING.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some(Pending { done, started });
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(executable);
+    command.arg(CHILD_FLAG);
+    match supervise(command, trace.clone()) {
+        Ok(pending) => {
+            *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
+        }
+        Err(error) => trace.event(
+            "gpu_pipeline_warmup",
+            serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
+        ),
     }
 }
 
-/// Before the first window's renderer exists: let a running warm-up finish.
+/// Run `command` as the helper: its one stdout line (or its end) releases
+/// the waiter; a supervisor thread reaps it and logs the result.
+fn supervise(mut command: Command, trace: Trace) -> std::io::Result<Pending> {
+    use std::os::unix::process::CommandExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `prctl` is async-signal-safe; the helper dies with the app.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take();
+    let child = Arc::new(Mutex::new(child));
+    let (send, done) = mpsc::channel();
+    let reaped = Arc::clone(&child);
+    std::thread::Builder::new()
+        .name("gpu-warmup".into())
+        .spawn(move || {
+            let mut line = String::new();
+            if let Some(stdout) = stdout {
+                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+            }
+            let _ = send.send(());
+            // Poll, so a kill from `finish` never waits on this lock.
+            let status = loop {
+                let polled = reaped
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .try_wait();
+                match polled {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => break Err(error),
+                }
+            };
+            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
+                |_| serde_json::json!({ "outcome": "failed", "error": "no helper report" }),
+            );
+            details["duration_ms"] = (started.elapsed().as_secs_f64() * 1000.).into();
+            details["exit"] = status
+                .map(|status| format!("{status}"))
+                .unwrap_or_else(|error| error.to_string())
+                .into();
+            trace.event("gpu_pipeline_warmup", details);
+        })?;
+    Ok(Pending {
+        done,
+        child,
+        started,
+    })
+}
+
+/// Before the first window's renderer exists: let a running helper finish,
+/// or kill it at the limit.
 pub(crate) fn wait(trace: Option<&Trace>) {
     let Some(pending) = PENDING
         .lock()
@@ -95,11 +203,7 @@ pub(crate) fn wait(trace: Option<&Trace>) {
         return;
     };
     let waiting = Instant::now();
-    let limit = WAIT_LIMIT.saturating_sub(pending.started.elapsed());
-    let outcome = match pending.done.recv_timeout(limit) {
-        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => "ready",
-        Err(mpsc::RecvTimeoutError::Timeout) => "timeout",
-    };
+    let outcome = finish(pending, WAIT_LIMIT);
     if let Some(trace) = trace {
         trace.event(
             "gpu_pipeline_warmup_wait",
@@ -108,6 +212,22 @@ pub(crate) fn wait(trace: Option<&Trace>) {
                 "waited_ms": waiting.elapsed().as_secs_f64() * 1000.,
             }),
         );
+    }
+}
+
+fn finish(pending: Pending, limit: Duration) -> &'static str {
+    let limit = limit.saturating_sub(pending.started.elapsed());
+    match pending.done.recv_timeout(limit) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => "ready",
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Reaped only under this lock, so the pid is still ours.
+            let _ = pending
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .kill();
+            "timeout"
+        }
     }
 }
 
@@ -123,7 +243,7 @@ fn disabled_reason(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&
     if env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "0") {
         Some("OKILUM_GPU_WARMUP=0")
     } else if set("MESA_SHADER_CACHE_DISABLE") {
-        // Nothing would survive the throwaway device.
+        // Nothing would survive the helper.
         Some("MESA_SHADER_CACHE_DISABLE")
     } else if env("ZED_DEVICE_ID").is_some() {
         // GPUI picks a user-chosen adapter; leave that path untouched.
@@ -131,6 +251,31 @@ fn disabled_reason(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&
     } else {
         None
     }
+}
+
+/// PCI vendor ids of the DRM cards (`/sys/class/drm/cardN/device/vendor`).
+fn drm_vendors() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.strip_prefix("card")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("device/vendor")).ok())
+        .collect()
+}
+
+/// The default scope, checked without loading Vulkan: Intel GPUs only.
+fn only_intel_gpus(vendors: Vec<String>) -> bool {
+    !vendors.is_empty()
+        && vendors.iter().all(|vendor| {
+            u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16) == Ok(INTEL)
+        })
 }
 
 fn skipped(reason: &str) -> serde_json::Value {
@@ -161,7 +306,8 @@ fn marker_dir() -> Option<std::path::PathBuf> {
         .map(|base| base.join("okilum").join("gpu-pipelines"))
 }
 
-fn warm(done: mpsc::Sender<()>) -> serde_json::Value {
+/// In the helper.
+fn warm(forced: bool) -> serde_json::Value {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         flags: wgpu::InstanceFlags::default(),
@@ -182,8 +328,8 @@ fn warm(done: mpsc::Sender<()>) -> serde_json::Value {
         });
     };
     let info = adapter.get_info();
-    if !format!("{} {}", info.driver, info.driver_info).contains("Mesa") {
-        return skipped("not a Mesa driver");
+    if !forced && (info.vendor != INTEL || info.driver != ANV) {
+        return skipped("not Intel ANV");
     }
     let dir = marker_dir();
     let marker = dir.as_ref().map(|dir| {
@@ -199,16 +345,10 @@ fn warm(done: mpsc::Sender<()>) -> serde_json::Value {
         Ok(built) => built,
         Err(error) => return serde_json::json!({ "outcome": "failed", "error": error }),
     };
-    // The device is gone: Mesa has written the pipelines to its cache.
-    let _ = done.send(());
+    // Every pipeline compiled and the device is gone. Markers of other
+    // drivers or cache directories stay: another instance may use them.
     if let (Some(dir), Some(marker)) = (dir, marker) {
         if std::fs::create_dir_all(&dir).is_ok() {
-            // Markers of earlier shaders or drivers are stale.
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
             let _ = std::fs::write(&marker, b"");
         }
     }
@@ -230,7 +370,8 @@ struct Built {
 
 /// The device, bind group layouts and pipelines of gpui-pre-wgpu 0.3.3
 /// (`WgpuContext::create_device`, `WgpuRenderer::create_bind_group_layouts`,
-/// `WgpuRenderer::create_pipelines`) for the storage-buffer path.
+/// `WgpuRenderer::create_pipelines`) for the storage-buffer path. `Ok` only
+/// when every pipeline was created without a device error.
 fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
     let started = Instant::now();
     let dual_source_blending = adapter
@@ -253,6 +394,14 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
         }),
     )
     .map_err(|error| error.to_string())?;
+    let device_error: Arc<Mutex<Option<String>>> = Arc::default();
+    let recorded = Arc::clone(&device_error);
+    device.on_uncaptured_error(Arc::new(move |error| {
+        recorded
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(|| error.to_string());
+    }));
     let device_ms = started.elapsed().as_secs_f64() * 1000.;
     let path_sample_count = [4, 2, 1]
         .into_iter()
@@ -275,20 +424,39 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
         })
     });
     let specs = pipeline_specs(path_sample_count, dual_source_blending);
-    std::thread::scope(|scope| {
-        for spec in &specs {
-            let (device, layouts) = (&device, &layouts);
-            let module = match (spec.subpixel, &subpixel_module) {
-                (true, Some(subpixel)) => subpixel,
-                _ => &module,
-            };
-            let _ = std::thread::Builder::new()
-                .name("gpu-warmup-pipeline".into())
-                .spawn_scoped(scope, move || {
-                    create_pipeline(device, layouts, module, spec);
-                });
-        }
+    let created = std::thread::scope(|scope| {
+        let threads: Vec<_> = specs
+            .iter()
+            .map(|spec| {
+                let (device, layouts) = (&device, &layouts);
+                let module = match (spec.subpixel, &subpixel_module) {
+                    (true, Some(subpixel)) => subpixel,
+                    _ => &module,
+                };
+                std::thread::Builder::new()
+                    .name("gpu-warmup-pipeline".into())
+                    .spawn_scoped(scope, move || {
+                        drop(create_pipeline(device, layouts, module, spec));
+                    })
+            })
+            .collect();
+        // A thread that could not start or panicked counts as not compiled.
+        threads
+            .into_iter()
+            .map(|thread| thread.is_ok_and(|thread| thread.join().is_ok()))
+            .filter(|compiled| *compiled)
+            .count()
     });
+    if created != specs.len() {
+        return Err(format!("{created} of {} pipelines compiled", specs.len()));
+    }
+    if let Some(error) = device_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+    {
+        return Err(error);
+    }
     Ok(Built {
         pipelines: specs.len(),
         device_ms,
@@ -661,6 +829,65 @@ mod tests {
             disabled_reason(env(&[("ZED_DEVICE_ID", "0x9a49")])),
             Some("ZED_DEVICE_ID")
         );
+    }
+
+    #[test]
+    fn default_scope_is_intel_only() {
+        let v = |ids: &[&str]| ids.iter().map(|id| format!("{id}\n")).collect::<Vec<_>>();
+        assert!(only_intel_gpus(v(&["0x8086"])));
+        assert!(only_intel_gpus(v(&["0x8086", "0x8086"])));
+        assert!(!only_intel_gpus(v(&["0x8086", "0x10de"])));
+        assert!(!only_intel_gpus(v(&["0x1002"])));
+        assert!(!only_intel_gpus(v(&[])));
+    }
+
+    /// The helper plus the directory its diagnostics go to.
+    fn pending(script: &str) -> (Pending, tempfile::TempDir) {
+        let state = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let trace = Trace::new(Some(state.path().to_owned()), None);
+        (supervise(command, trace).expect("spawn helper"), state)
+    }
+
+    /// A helper that hangs is killed at the limit; the window goes on.
+    #[test]
+    fn stalled_helper_is_killed_at_the_limit() {
+        let started = Instant::now();
+        let (pending, _state) = pending("sleep 30");
+        let child = Arc::clone(&pending.child);
+        assert_eq!(finish(pending, Duration::from_millis(150)), "timeout");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let reaped = child.lock().unwrap().try_wait().ok().flatten().is_some();
+            if reaped || Instant::now() > deadline {
+                // Killed: either reaped here or by the supervisor thread.
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "helper still running after kill"
+        );
+    }
+
+    /// A helper that dies natively releases the window at once.
+    #[test]
+    fn crashed_helper_releases_the_window() {
+        let started = Instant::now();
+        assert_eq!(
+            finish(pending("kill -SEGV $$").0, Duration::from_secs(5)),
+            "ready"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn finished_helper_releases_the_window() {
+        let (pending, _state) = pending("echo '{\"outcome\":\"built\"}'; sleep 30");
+        assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
     }
 
     #[test]
