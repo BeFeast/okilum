@@ -5,9 +5,13 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
+    fs::{self, File, OpenOptions},
+    os::windows::fs::OpenOptionsExt,
     path::{Component, Path},
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+};
 
 type Identity = crate::windows_files::Identity;
 fn parent(root: &Path, relative: &Path, markdown: bool) -> Result<(Directory, OsString)> {
@@ -42,9 +46,32 @@ fn vacant(directory: &Directory, name: &OsString) -> Result<()> {
         Ok(_) => anyhow::bail!("The destination already exists; it will not be replaced"),
     }
 }
+fn open_snapshot(directory: &Directory, name: &OsString) -> Result<(File, Vec<u8>, Identity)> {
+    let path = directory.child(name)?;
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        let link = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        ensure!(
+            link.metadata()?.file_type().is_symlink(),
+            "The link changed during the move"
+        );
+        let bytes = fs::read_link(&path)?
+            .as_os_str()
+            .as_encoded_bytes()
+            .to_vec();
+        let id = identity(&information(&link)?);
+        return Ok((link, bytes, id));
+    }
+    let (file, bytes, info) = directory.read(name)?;
+    Ok((file, bytes, identity(&info)))
+}
+
 fn snapshot(directory: &Directory, name: &OsString) -> Result<(Vec<u8>, Identity)> {
-    let (_, bytes, info) = directory.read(name)?;
-    Ok((bytes, identity(&info)))
+    let (_, bytes, id) = open_snapshot(directory, name)?;
+    Ok((bytes, id))
 }
 pub struct Moved {
     pub warning: Option<String>,
@@ -86,9 +113,9 @@ impl MovePlan {
         let _admission = self.scope.admit()?;
         // Retain the read handle through publication to exclude in-place writes.
         // DELETE sharing permits publication; replacement races are checked below.
-        let (_guard, bytes, info) = self.source.read(&self.source_name)?;
+        let (_guard, bytes, id) = open_snapshot(&self.source, &self.source_name)?;
         ensure!(
-            (bytes, identity(&info)) == self.expected,
+            (bytes, id) == self.expected,
             "The note changed after preview; nothing was moved"
         );
         move_no_replace(

@@ -143,12 +143,12 @@ mod windows {
         )?;
         let metadata = fs::symlink_metadata(&source)?;
         ensure!(
-            (metadata.is_file() || metadata.is_dir()) && !metadata.file_type().is_symlink(),
+            metadata.is_file() || metadata.is_dir() || metadata.file_type().is_symlink(),
             "Choose a regular file or folder, not a link"
         );
         let _scope = okilum_write_authority::operation(&root)?;
         crate::vault_mutation::check_relocation(&root, relative)?;
-        let directory = if metadata.is_dir() {
+        let directory = if metadata.is_dir() && !metadata.file_type().is_symlink() {
             &source
         } else {
             source.parent().context("Missing source folder")?

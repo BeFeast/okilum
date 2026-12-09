@@ -1,0 +1,22 @@
+# A file symlink whose target is another note in the vault opens as that note.
+appearance: light
+open: Linked.md
+note: |
+  # Starter
+
+  This starter is not the linked note.
+region: [300, 90, 800, 540]
+ready_text: linked fox
+generate:
+  - path: Real.md
+    kind: text
+    text: |
+      # Real target
+
+      The linked fox reads the target sentence.
+  - path: Linked.md
+    kind: symlink
+    target: Real.md
+steps:
+  - id: linked-note
+    text: linked fox

@@ -316,10 +316,10 @@ impl Panes<crate::prepared_links::PreparedDocument, okilum_core::file_editor::Fi
         drafts: &std::path::Path,
     ) -> Result<(), EditError<anyhow::Error>> {
         self.claim_editor(id, |identity| {
-            // Validate containment without erasing the authored path: FileEditor
-            // must still see and refuse a symlink/hard-link source itself.
-            crate::reader_files::checked_path(identity.root(), identity.relative())?;
-            okilum_core::file_editor::FileEditor::open(
+            // An inside-vault file symlink is edited at its target. An outside
+            // target stays read-only. Hard links are still refused.
+            okilum_core::file_editor::FileEditor::open_in_vault(
+                identity.root(),
                 &identity.root().join(identity.relative()),
                 drafts,
             )

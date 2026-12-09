@@ -186,7 +186,14 @@ impl State {
                     .is_none_or(|kind| *kind != EntryKind::Directory)
             {
                 match std::fs::symlink_metadata(&absolute) {
-                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    Ok(meta)
+                        if (meta.is_file() && !meta.file_type().is_symlink())
+                            || (meta.file_type().is_symlink()
+                                && crate::note_symlink::lists_as_file(
+                                    &self.vault.root,
+                                    &absolute,
+                                )) =>
+                    {
                         if !known.contains_key(&path) {
                             pending.insert(note_path(
                                 Path::new(&path).parent().unwrap_or(Path::new("")),
@@ -206,7 +213,7 @@ impl State {
             while let Some(p) = ancestor.filter(|p| !p.as_os_str().is_empty()) {
                 match std::fs::symlink_metadata(self.vault.root.join(p)) {
                     Ok(meta) => ensure!(
-                        meta.is_dir() && !meta.file_type().is_symlink(),
+                        crate::note_symlink::is_real_dir(&self.vault.root.join(p), &meta),
                         "Unsafe directory hint requires reconciliation"
                     ),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -262,10 +269,26 @@ impl State {
                 }
                 found.insert(child.clone());
                 let kind = entry.file_type()?;
-                ensure!(
-                    !kind.is_symlink(),
-                    "Symlink topology requires reconciliation"
-                );
+                // A file symlink is the note. A directory symlink or junction
+                // is not walked. A dangling link is reconciled in full so the
+                // inventory can show it as unavailable.
+                let mut as_file = kind.is_file();
+                if kind.is_symlink() {
+                    match std::fs::metadata(entry.path()) {
+                        Ok(meta) if meta.is_file() => as_file = true,
+                        Ok(meta) if meta.is_dir() => {
+                            bail!("Directory symlink requires reconciliation");
+                        }
+                        Ok(_) => bail!("Symlink topology requires reconciliation"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            bail!("Dangling symlink requires reconciliation");
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else if kind.is_dir() && crate::note_symlink::unfollowed_directory(&entry.path())
+                {
+                    bail!("Directory symlink requires reconciliation");
+                }
                 // Scanned placeholders have no inventory identity or cached bytes.
                 // Preserve their warning without turning every parent event into
                 // another full reconcile or admitting a dataless note.
@@ -296,7 +319,7 @@ impl State {
                     if !known.contains_key(&child) {
                         pending.insert(child);
                     }
-                } else if kind.is_file()
+                } else if as_file
                     && entry
                         .path()
                         .extension()
@@ -315,7 +338,7 @@ impl State {
                         );
                         changes.changed.insert(child);
                     }
-                } else if kind.is_file() {
+                } else if as_file {
                     match known.get(&child) {
                         Some(EntryKind::Attachment) => {}
                         None => {

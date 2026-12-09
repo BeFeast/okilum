@@ -99,12 +99,13 @@ pub fn move_to_trash(root: &Path, relative: &Path) -> Result<Trashed> {
     let source = root.join(relative);
     let metadata = fs::symlink_metadata(&source)?;
     ensure!(
-        metadata.is_file() || metadata.is_dir(),
+        metadata.is_file() || metadata.is_dir() || metadata.file_type().is_symlink(),
         "Choose a regular file or folder, not a symbolic link"
     );
     let _scope = okilum_write_authority::operation(&root)?;
     okilum_core::vault_mutation::check_relocation(&root, relative)?;
-    let directory = if metadata.is_dir() {
+    // A symlink is the link, even when its target is a directory.
+    let directory = if metadata.is_dir() && !metadata.file_type().is_symlink() {
         &source
     } else {
         source.parent().context("Missing source folder")?
@@ -723,6 +724,31 @@ mod tests {
         );
         assert!(!trashed.location.exists());
         assert!(!trashed.info.unwrap().exists());
+    }
+
+    #[test]
+    fn trash_of_a_file_symlink_removes_the_link_and_keeps_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let outside = temp.path().join("outside.md");
+        fs::write(&outside, b"keep-target").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+        INJECT_NO_VOLUME_TRASH.with(|value| value.set(true));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INJECT_NO_VOLUME_TRASH.with(|value| value.set(false));
+            }
+        }
+        let _reset = Reset;
+        let trashed = move_to_trash(&root, Path::new("Linked.md")).unwrap();
+        assert!(fs::symlink_metadata(root.join("Linked.md")).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-target");
+        assert!(fs::symlink_metadata(&trashed.location)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

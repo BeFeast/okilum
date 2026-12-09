@@ -698,7 +698,34 @@ impl FileEditor {
     }
 
     pub fn open(path: &Path, state: &Path) -> Result<Self> {
-        Self::open_with(path, state, true)
+        Self::open_with(path, state, true, None)
+    }
+
+    /// Open a vault note. A file symlink whose target is a regular file inside
+    /// the vault is edited at that target, so the link is not replaced. A
+    /// target outside the vault is refused.
+    pub fn open_in_vault(vault_root: &Path, path: &Path, state: &Path) -> Result<Self> {
+        Self::open_in_vault_with(vault_root, path, state, true)
+    }
+
+    /// [`open_deferred`] for a vault note, including an inside-vault file symlink.
+    pub fn open_deferred_in_vault(vault_root: &Path, path: &Path, state: &Path) -> Result<Self> {
+        Self::open_in_vault_with(vault_root, path, state, false)
+    }
+
+    fn open_in_vault_with(
+        vault_root: &Path,
+        path: &Path,
+        state: &Path,
+        owned: bool,
+    ) -> Result<Self> {
+        let path = crate::note_symlink::edit_path(vault_root, path)?;
+        Self::open_with(
+            &path,
+            state,
+            owned,
+            Some(&crate::vault::canonical_root(vault_root)?),
+        )
     }
 
     /// Open a note for an automatic Edit (Settings → Open notes in → Edit,
@@ -709,7 +736,7 @@ impl FileEditor {
     /// user cannot save in place (read-only file, folder or filesystem) and
     /// one with an unsaved recovery draft, which only an explicit Edit adopts.
     pub fn open_deferred(path: &Path, state: &Path) -> Result<Self> {
-        Self::open_with(path, state, false)
+        Self::open_with(path, state, false, None)
     }
 
     /// Whether this editor holds the note's editor lock.
@@ -735,7 +762,7 @@ impl FileEditor {
         Ok(())
     }
 
-    fn open_with(path: &Path, state: &Path, owned: bool) -> Result<Self> {
+    fn open_with(path: &Path, state: &Path, owned: bool, root: Option<&Path>) -> Result<Self> {
         #[cfg(unix)]
         let meta = fs::symlink_metadata(path)?;
         #[cfg(unix)]
@@ -749,6 +776,10 @@ impl FileEditor {
         #[cfg(windows)]
         let (_, original) = directory.read(path.file_name().context("Missing source filename")?)?;
         let path = path.canonicalize()?;
+        anyhow::ensure!(
+            root.is_none_or(|root| path.starts_with(root)),
+            "The note is outside the vault"
+        );
         let authority = okilum_write_authority::Authority::for_path(&path)?;
         #[cfg(unix)]
         let directory = Directory::open(path.parent().context("Missing source folder")?)?;
