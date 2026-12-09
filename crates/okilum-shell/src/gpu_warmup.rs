@@ -825,40 +825,58 @@ fn create_pipeline(
 mod tests {
     use super::*;
 
+    /// The registry source of the locked gpui-pre-wgpu. Read from Cargo.lock
+    /// and the Cargo home rather than `cargo metadata`: an offline metadata
+    /// call resolves every platform's packages, and the Linux suite only
+    /// fetches Linux ones (accesskit_macos is missing there).
+    fn gpui_wgpu_source() -> std::path::PathBuf {
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        let entries: Vec<_> = lock
+            .split("[[package]]")
+            .filter(|entry| entry.contains("\nname = \"gpui-pre-wgpu\"\n"))
+            .collect();
+        assert_eq!(entries.len(), 1, "one gpui-pre-wgpu in Cargo.lock");
+        assert!(
+            entries[0]
+                .contains("\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
+            "gpui-pre-wgpu no longer comes from crates.io; locate its source here"
+        );
+        let version = entries[0]
+            .lines()
+            .find_map(|line| line.strip_prefix("version = \""))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("gpui-pre-wgpu version in Cargo.lock");
+        let home = std::env::var_os("CARGO_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cargo"))
+            })
+            .expect("CARGO_HOME or HOME");
+        let registry = home.join("registry").join("src");
+        let found: Vec<_> = std::fs::read_dir(&registry)
+            .unwrap_or_else(|error| panic!("read {}: {error}", registry.display()))
+            .filter_map(|index| {
+                let src = index
+                    .ok()?
+                    .path()
+                    .join(format!("gpui-pre-wgpu-{version}"))
+                    .join("src");
+                src.join("shaders.wgsl").is_file().then_some(src)
+            })
+            .collect();
+        assert!(
+            !found.is_empty(),
+            "gpui-pre-wgpu {version} source not under {}",
+            registry.display()
+        );
+        found.into_iter().next().unwrap()
+    }
+
     /// The copies must equal the shaders of the gpui-pre-wgpu in the build
     /// graph, or the warm-up compiles pipelines no window will ask for.
     #[test]
     fn shaders_match_gpui() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let output = std::process::Command::new(cargo)
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--offline",
-                "--manifest-path",
-            ])
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-            .output()
-            .expect("run cargo metadata");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let manifests: Vec<_> = metadata["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|package| package["name"] == "gpui-pre-wgpu")
-            .map(|package| package["manifest_path"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(manifests.len(), 1, "one gpui-pre-wgpu: {manifests:?}");
-        let source = std::path::Path::new(&manifests[0])
-            .parent()
-            .unwrap()
-            .join("src");
+        let source = gpui_wgpu_source();
         for (name, copy) in [
             ("shaders.wgsl", include_str!("gpu_warmup/shaders.wgsl")),
             (
