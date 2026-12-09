@@ -65,7 +65,7 @@ fn menu_entry<A: Action>(label: &'static str, group: Group) -> Entry {
 /// A binding whose action is missing here fails `every_bound_reader_action_is_listed`.
 fn catalog() -> Vec<Entry> {
     use Group::*;
-    vec![
+    let mut entries = vec![
         entry::<HistoryBack>("Back", Navigation),
         entry::<HistoryForward>("Forward", Navigation),
         entry::<reader_log::SelectPreviousRecord>("Previous log record", Navigation),
@@ -157,6 +157,19 @@ fn catalog() -> Vec<Entry> {
         entry::<RevealFile>(Os::CURRENT.reveal(), Notes),
         entry::<project_terminal::OpenInTerminal>(reader_files::TERMINAL_LABEL, Notes),
         entry::<CopyVaultPath>("Copy vault path", Notes),
+        entry::<okilum_shell_kit::vault_switcher::NextVault>(
+            "Next vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::PreviousVault>(
+            "Previous vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::AcceptVault>(
+            "Open selected vault in All vaults",
+            Navigation,
+        ),
+        entry::<okilum_shell_kit::vault_switcher::DismissVaults>("Close All vaults", Navigation),
         menu_entry::<CanvasFit>("Fit Canvas to content", View),
         menu_entry::<CanvasZoomIn>("Zoom Canvas in", View),
         menu_entry::<CanvasZoomOut>("Zoom Canvas out", View),
@@ -277,7 +290,16 @@ fn catalog() -> Vec<Entry> {
         entry::<reader_welcome::EntryFocusNext>("Next start screen control", StartScreen),
         entry::<reader_welcome::EntryFocusPrevious>("Previous start screen control", StartScreen),
         entry::<reader_welcome::EntryNewFile>("New file", StartScreen),
-    ]
+    ];
+    // The vault actions have defaults only on macOS; elsewhere they are
+    // menu-only (see `reader_vaults::bind_keys`).
+    if cfg!(target_os = "macos") {
+        entries.extend([
+            entry::<reader_vaults::ShowAllVaults>("All vaults", Navigation),
+            entry::<reader_vaults::ShowVaultSettings>("Vault settings", Notes),
+        ]);
+    }
+    entries
 }
 
 pub(crate) fn action_label(action: &str) -> String {

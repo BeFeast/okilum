@@ -31,6 +31,27 @@ mod writing_modes;
 /// hints stay off until fenced-code editing keeps a constant height.
 pub(crate) const EDIT_CODE_CHROME: bool = false;
 
+#[cfg(test)]
+thread_local! {
+    static EDIT_CODE_CHROME_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The shipped switch is [`EDIT_CODE_CHROME`]. Tests of the dormant code
+/// toolbar turn it on for their own thread so its behaviour stays covered
+/// while the hotfix keeps it hidden in the product (#3695).
+pub(crate) fn edit_code_chrome() -> bool {
+    #[cfg(test)]
+    if EDIT_CODE_CHROME_IN_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    EDIT_CODE_CHROME
+}
+
+#[cfg(test)]
+pub(crate) fn set_edit_code_chrome_for_test(on: bool) {
+    EDIT_CODE_CHROME_IN_TEST.with(|cell| cell.set(on));
+}
+
 use super::*;
 use crate::platform::labels::Os;
 use block_context::BlockNote;
@@ -1108,7 +1129,7 @@ impl Reader {
             input.set_value(store.text().to_owned(), window, cx);
             if !plain_file {
                 input.lsp_mut().hover_provider = Some(embed_hover);
-                if EDIT_CODE_CHROME {
+                if edit_code_chrome() {
                     okilum_shell_text::extra_blank_line_hints::install(cx);
                 }
             }
