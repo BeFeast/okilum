@@ -295,6 +295,8 @@ fn issue2957_maximize_and_right_panel_chords_twice_with_no_note_selected(cx: &mu
     };
     fixture.reader.update_in(visual, |r, window, cx| {
         assert!(r.selected_file().is_empty(), "no note is selected");
+        assert!(r.showing_now_feed(), "fresh vaults start on Now (#3671)");
+        r.set_now_enabled(false, window, cx);
         r.panels.open(Panel::Notes);
         r.panels.open(Panel::Backlinks);
         // Where a click on the empty page puts focus: the Reader's own handle.

@@ -1202,7 +1202,8 @@ impl Reader {
         } else {
             sidebar_visible_actions(room, name, actions)
         };
-        let overflow = visible < actions.len();
+        // With inline tabs, Vault Index already provides the file actions.
+        let overflow = !modes_inline && visible < actions.len();
         let name_max =
             (room - lead - (visible + usize::from(overflow)) as f32 * SIDEBAR_ACTION_SLOT).max(0.);
         let show_hidden = self.sidebar.show_hidden;
