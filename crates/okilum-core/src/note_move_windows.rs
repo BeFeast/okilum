@@ -326,7 +326,8 @@ mod tests {
         let target = temp.path().join("target.md");
         fs::write(&target, b"body")?;
         std::os::windows::fs::symlink_file(&target, root.join("Linked.md"))?;
-        let error = match MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md")) {
+        let error = match MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md"))
+        {
             Err(error) => error,
             Ok(_) => panic!("linked move should be refused"),
         };

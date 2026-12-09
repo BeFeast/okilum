@@ -252,7 +252,8 @@ mod tests {
         let target = fixture.path().join("External.md");
         std::fs::write(&target, "target-body").unwrap();
         std::os::unix::fs::symlink(&target, root.join("Linked.md")).unwrap();
-        let error = match MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md")) {
+        let error = match MovePlan::prepare(&root, Path::new("Linked.md"), Path::new("Renamed.md"))
+        {
             Err(error) => error,
             Ok(_) => panic!("linked move should be refused"),
         };
