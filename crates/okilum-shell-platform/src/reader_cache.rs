@@ -1258,13 +1258,68 @@ mod tests {
         assert_eq!(report.retired, [name(2)]);
         assert_eq!(families(&base), set(&[1]));
 
-        // A corrupt binary source bank must prevent collection from retiring live families.
+        let bank_path = base.join(okilum_core::vault::warm::SNAPSHOT_FILE);
+        let good_bank = fs::read(&bank_path).unwrap();
+        let header_len = u32::from_le_bytes(good_bank[28..32].try_into().unwrap()) as usize;
+
+        // 1. Replacing one hex character in the header's generation with a non-hex character
+        // must fail (both by header checksum AND even if the header CRC is recomputed) and retire nothing.
         publish_marker(&base, 3);
-        fs::write(
-            base.join(okilum_core::vault::warm::SNAPSHOT_FILE),
-            b"corrupt",
-        )
-        .unwrap();
+        let gen_needle = name(1);
+        let gen_pos = good_bank
+            .windows(gen_needle.len())
+            .position(|w| w == gen_needle.as_bytes())
+            .expect("generation string in binary header");
+        let mut bad_hex = good_bank.clone();
+        bad_hex[gen_pos] = b'z';
+        fs::write(&bank_path, &bad_hex).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "raw non-hex edit in header generation must be rejected"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // Even with a recomputed header CRC32, a non-hex generation hint must be rejected.
+        fn ieee_crc32(chunks: &[&[u8]]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for chunk in chunks {
+                for &byte in *chunk {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+            }
+            !crc
+        }
+        let forged_crc = ieee_crc32(&[
+            &bad_hex[0..20],
+            &bad_hex[28..32],
+            &bad_hex[32..32 + header_len],
+        ]);
+        bad_hex[20..24].copy_from_slice(&forged_crc.to_le_bytes());
+        fs::write(&bank_path, &bad_hex).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "non-hex generation must be rejected even with matching header CRC"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // 2. Cutting the binary bank immediately after a valid header must be rejected
+        // (declared file size mismatch) and retire nothing.
+        fs::write(&bank_path, &good_bank[..32 + header_len]).unwrap();
+        assert!(
+            collect_generations(&base).is_err(),
+            "file truncated right after valid header must be rejected"
+        );
+        assert_eq!(families(&base), set(&[1, 3]));
+
+        // 3. Short/corrupt bank file also retires nothing.
+        fs::write(&bank_path, b"corrupt").unwrap();
         assert!(collect_generations(&base).is_err());
         assert_eq!(families(&base), set(&[1, 3]));
     }

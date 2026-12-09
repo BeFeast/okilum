@@ -2,9 +2,12 @@
 //!
 //! Layout (all integers little-endian):
 //! - `[0..8]`   ASCII magic `OKSNAP01`
-//! - `[8..12]`  binary format version (`u32`)
-//! - `[12..16]` JSON header byte length (`u32`)
-//! - `[16..]`   UTF-8 JSON `SnapshotHeader` (root, id, schema, search_generation,
+//! - `[8..12]`  binary format version (`u32`, v2)
+//! - `[12..20]` declared total file size in bytes (`u64`)
+//! - `[20..24]` header CRC32 (`u32`, covers `[0..20]`, `[28..32]`, and `header_bytes`)
+//! - `[24..28]` payload CRC32 (`u32`, covers `[32 + header_len .. declared_size]`)
+//! - `[28..32]` JSON header byte length (`u32`)
+//! - `[32..]`   UTF-8 JSON `SnapshotHeader` (root, id, schema, search_generation,
 //!   folders, nested_boundaries, aliases, unreadable)
 //! - `entries`  `u32` count + `(str path, u8 kind)`
 //! - `links`    `u32` target count + `(str target, u32 incoming_count, Backlink...)`
@@ -13,12 +16,59 @@
 //! Source bytes are sliced zero-copy out of the single loaded `Arc<Vec<u8>>`
 //! buffer, eliminating Base64 bloat, JSON escaping, and per-note copies.
 use super::*;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 pub(super) const SNAPSHOT_MAGIC: &[u8; 8] = b"OKSNAP01";
-pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+pub(super) const PREFIX_LEN: usize = 32;
 const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
+struct CrcWriter<W> {
+    inner: W,
+    hasher: crc32fast::Hasher,
+    written: u64,
+}
+
+impl<W: Write> CrcWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<(u32, u64)> {
+        self.inner.flush()?;
+        Ok((self.hasher.finalize(), self.written))
+    }
+}
+
+impl<W: Write> Write for CrcWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn compute_header_crc(prefix_0_20: &[u8], header_len_bytes: &[u8], header_bytes: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(prefix_0_20);
+    hasher.update(header_len_bytes);
+    hasher.update(header_bytes);
+    hasher.finalize()
+}
+
+fn valid_search_generation_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 #[derive(Serialize, Deserialize)]
 struct SnapshotHeader {
@@ -59,11 +109,15 @@ pub(super) fn encode_snapshot(file: &mut std::fs::File, snapshot: &Snapshot) -> 
         "Snapshot header exceeds size limit"
     );
 
-    let mut out = BufWriter::with_capacity(256 * 1024, file);
-    out.write_all(SNAPSHOT_MAGIC)?;
-    write_u32(&mut out, SNAPSHOT_FORMAT_VERSION)?;
-    write_u32(&mut out, u32::try_from(header_bytes.len())?)?;
-    out.write_all(&header_bytes)?;
+    let header_len = u32::try_from(header_bytes.len())?;
+    {
+        let mut head = BufWriter::with_capacity(64 * 1024, &mut *file);
+        head.write_all(&[0u8; PREFIX_LEN])?;
+        head.write_all(&header_bytes)?;
+        head.flush()?;
+    }
+
+    let mut out = CrcWriter::new(BufWriter::with_capacity(256 * 1024, &mut *file));
 
     write_u32(&mut out, u32::try_from(snapshot.entries.len())?)?;
     for entry in &snapshot.entries {
@@ -131,25 +185,61 @@ pub(super) fn encode_snapshot(file: &mut std::fs::File, snapshot: &Snapshot) -> 
         out.write_all(raw)?;
     }
 
-    out.flush()?;
+    let (payload_crc32, payload_len) = out.finish()?;
+    let declared_size = (PREFIX_LEN as u64)
+        .checked_add(header_bytes.len() as u64)
+        .and_then(|v| v.checked_add(payload_len))
+        .context("Snapshot size overflow")?;
+    let mut prefix = [0u8; PREFIX_LEN];
+    prefix[0..8].copy_from_slice(SNAPSHOT_MAGIC);
+    prefix[8..12].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    prefix[12..20].copy_from_slice(&declared_size.to_le_bytes());
+    prefix[28..32].copy_from_slice(&header_len.to_le_bytes());
+    let header_crc32 = compute_header_crc(&prefix[0..20], &prefix[28..32], &header_bytes);
+    prefix[20..24].copy_from_slice(&header_crc32.to_le_bytes());
+    prefix[24..28].copy_from_slice(&payload_crc32.to_le_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&prefix)?;
+    file.seek(SeekFrom::End(0))?;
     Ok(())
 }
 
 pub(super) fn decode_snapshot(backing: Arc<Vec<u8>>) -> Result<Snapshot> {
     let mut cursor = Cursor::new(&backing);
-    let magic = cursor.read_exact(8)?;
-    ensure!(magic == SNAPSHOT_MAGIC, "Invalid Reader source bank magic");
-    let format_version = cursor.read_u32()?;
+    let prefix = cursor.read_exact(PREFIX_LEN)?;
+    ensure!(
+        &prefix[0..8] == SNAPSHOT_MAGIC,
+        "Invalid Reader source bank magic"
+    );
+    let format_version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
     ensure!(
         format_version == SNAPSHOT_FORMAT_VERSION,
         "Unsupported Reader source bank format version {format_version}"
     );
-    let header_len = cursor.read_u32()? as usize;
+    let declared_size = u64::from_le_bytes(prefix[12..20].try_into().unwrap());
+    ensure!(
+        declared_size == backing.len() as u64,
+        "Reader source bank size mismatch (declared {declared_size}, actual {})",
+        backing.len()
+    );
+    let expected_header_crc = u32::from_le_bytes(prefix[20..24].try_into().unwrap());
+    let expected_payload_crc = u32::from_le_bytes(prefix[24..28].try_into().unwrap());
+    let header_len = u32::from_le_bytes(prefix[28..32].try_into().unwrap()) as usize;
     ensure!(
         header_len <= MAX_HEADER_BYTES,
         "Invalid Reader source bank header size"
     );
     let header_bytes = cursor.read_exact(header_len)?;
+    let actual_header_crc = compute_header_crc(&prefix[0..20], &prefix[28..32], header_bytes);
+    ensure!(
+        actual_header_crc == expected_header_crc,
+        "Corrupt Reader source bank header checksum"
+    );
+    let actual_payload_crc = crc32fast::hash(&backing[PREFIX_LEN + header_len..]);
+    ensure!(
+        actual_payload_crc == expected_payload_crc,
+        "Corrupt Reader source bank payload checksum"
+    );
     let header: SnapshotHeader =
         serde_json::from_slice(header_bytes).context("Decode Reader source bank header")?;
 
@@ -272,15 +362,15 @@ pub(super) fn decode_snapshot(backing: Arc<Vec<u8>>) -> Result<Snapshot> {
 fn read_header_hint(path: &Path) -> Result<HeaderHint> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && meta.len() <= MAX_BYTES,
+        meta.is_file() && meta.len() >= PREFIX_LEN as u64 && meta.len() <= MAX_BYTES,
         "Invalid Reader source bank size/type"
     );
     let mut file = std::fs::File::open(path)?;
-    let mut prefix = [0u8; 16];
+    let mut prefix = [0u8; PREFIX_LEN];
     file.read_exact(&mut prefix)
         .context("Read Reader source bank header prefix")?;
     ensure!(
-        &prefix[..8] == SNAPSHOT_MAGIC,
+        &prefix[0..8] == SNAPSHOT_MAGIC,
         "Invalid Reader source bank magic"
     );
     let format_version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
@@ -288,15 +378,36 @@ fn read_header_hint(path: &Path) -> Result<HeaderHint> {
         format_version == SNAPSHOT_FORMAT_VERSION,
         "Unsupported Reader source bank format version {format_version}"
     );
-    let header_len = u32::from_le_bytes(prefix[12..16].try_into().unwrap()) as usize;
+    let declared_size = u64::from_le_bytes(prefix[12..20].try_into().unwrap());
     ensure!(
-        header_len <= MAX_HEADER_BYTES && (header_len as u64) + 16 <= meta.len(),
+        declared_size == meta.len(),
+        "Reader source bank size mismatch (declared {declared_size}, actual {})",
+        meta.len()
+    );
+    let expected_header_crc = u32::from_le_bytes(prefix[20..24].try_into().unwrap());
+    let header_len = u32::from_le_bytes(prefix[28..32].try_into().unwrap()) as usize;
+    ensure!(
+        header_len <= MAX_HEADER_BYTES
+            && (header_len as u64).saturating_add(PREFIX_LEN as u64) <= meta.len(),
         "Invalid Reader source bank header length"
     );
     let mut header_bytes = vec![0u8; header_len];
     file.read_exact(&mut header_bytes)
         .context("Read Reader source bank header")?;
-    serde_json::from_slice(&header_bytes).context("Decode Reader source bank header hint")
+    let actual_header_crc = compute_header_crc(&prefix[0..20], &prefix[28..32], &header_bytes);
+    ensure!(
+        actual_header_crc == expected_header_crc,
+        "Corrupt Reader source bank header checksum"
+    );
+    let hint: HeaderHint =
+        serde_json::from_slice(&header_bytes).context("Decode Reader source bank header hint")?;
+    ensure!(
+        hint.search_generation
+            .as_deref()
+            .is_none_or(valid_search_generation_name),
+        "Invalid search generation hint in Reader source bank"
+    );
+    Ok(hint)
 }
 
 /// Read only the small header to recover `search_generation` without touching
