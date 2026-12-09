@@ -120,7 +120,7 @@ pub(crate) fn child_entry() -> Option<i32> {
         _ => {}
     }
     let forced = std::env::var_os("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
-    println!("{}", warm(forced));
+    diagnostic_println!("{}", warm(forced));
     Some(0)
 }
 
