@@ -1,12 +1,12 @@
 use anyhow::{Context as _, Result};
 use serde::Serialize;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
-use tantivy::collector::{Collector, SegmentCollector, TopDocs};
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::query::{Query, QueryParser, Weight};
 use tantivy::schema::{
     Field, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions, Value,
@@ -410,11 +410,11 @@ impl Ord for RankedDoc {
 }
 
 #[inline]
-fn pruning_threshold(worst: &RankedDoc, max_boost: f32, score_bias: f32) -> Score {
+fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
     if !worst.score.is_finite() || worst.score <= 0.0 {
         return Score::MIN;
     }
-    if max_boost == 1.0 && score_bias == 0.0 {
+    if max_boost == 1.0 {
         if worst.date_rank == u32::MAX {
             // Within a segment, `doc_id` increases monotonically and `u32::MAX`
             // is the highest possible `date_rank`, so only a strictly higher
@@ -425,30 +425,9 @@ fn pruning_threshold(worst: &RankedDoc, max_boost: f32, score_bias: f32) -> Scor
             // or undated rank can displace `worst`.
             worst.score.next_down()
         }
-    } else if max_boost == 1.0 {
-        // Keep every `raw_score` whose biased score `(raw_score + score_bias)` can
-        // displace `worst` (strictly greater if `date_rank == u32::MAX`, or `>=`
-        // otherwise, i.e. strictly greater than `worst.score.next_down()`).
-        let target = if worst.date_rank == u32::MAX {
-            worst.score
-        } else {
-            worst.score.next_down()
-        };
-        if !target.is_finite() || target < score_bias {
-            return Score::MIN;
-        }
-        let mut t = target - score_bias;
-        while t > 0.0 && (t + score_bias).total_cmp(&target).is_gt() {
-            t = t.next_down();
-        }
-        if (t + score_bias).total_cmp(&target).is_gt() {
-            Score::MIN
-        } else {
-            t
-        }
     } else {
-        let mut t = ((worst.score - score_bias) / max_boost).next_down();
-        while t > 0.0 && (t * max_boost + score_bias).total_cmp(&worst.score).is_ge() {
+        let mut t = (worst.score / max_boost).next_down();
+        while t > 0.0 && (t * max_boost).total_cmp(&worst.score).is_ge() {
             t = t.next_down();
         }
         if t.is_finite() && t > 0.0 {
@@ -462,7 +441,6 @@ fn pruning_threshold(worst: &RankedDoc, max_boost: f32, score_bias: f32) -> Scor
 struct RankedCollector {
     limit: usize,
     plain_text: bool,
-    score_bias: f32,
     now: i64,
     snapshot: Arc<SnapshotCache>,
     path_filter: Arc<PathFilter>,
@@ -471,7 +449,6 @@ struct RankedCollector {
 struct RankedSegmentCollector {
     limit: usize,
     segment_ord: SegmentOrdinal,
-    score_bias: f32,
     now: i64,
     dates_col: Option<tantivy::columnar::Column<tantivy::DateTime>>,
     snapshot: Arc<SnapshotCache>,
@@ -500,8 +477,6 @@ impl SegmentCollector for RankedSegmentCollector {
                 .first(doc)
                 .map(|date| (self.now - date.into_timestamp_secs()) as f32 / 86_400.0);
             raw_score * recency_factor(age_days)
-        } else if self.score_bias != 0.0 {
-            raw_score + self.score_bias
         } else {
             raw_score
         };
@@ -545,7 +520,6 @@ impl Collector for RankedCollector {
         Ok(RankedSegmentCollector {
             limit: self.limit,
             segment_ord: segment_local_id,
-            score_bias: self.score_bias,
             now: self.now,
             dates_col,
             snapshot: Arc::clone(&self.snapshot),
@@ -587,7 +561,6 @@ impl Collector for RankedCollector {
         let cap = limit.min(reader.num_docs() as usize).min(1024);
         let mut heap: BinaryHeap<RankedDoc> = BinaryHeap::with_capacity(cap);
         let mut threshold = Score::MIN;
-        let score_bias = self.score_bias;
         let now = self.now;
 
         weight.for_each_pruning(Score::MIN, reader, &mut |doc, raw_score| {
@@ -604,8 +577,6 @@ impl Collector for RankedCollector {
                     .first(doc)
                     .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
                 raw_score * recency_factor(age_days)
-            } else if score_bias != 0.0 {
-                raw_score + score_bias
             } else {
                 raw_score
             };
@@ -622,7 +593,7 @@ impl Collector for RankedCollector {
             if heap.len() < limit {
                 heap.push(cand);
                 if heap.len() == limit {
-                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost, score_bias);
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
                 }
             } else {
                 let mut updated = false;
@@ -633,7 +604,7 @@ impl Collector for RankedCollector {
                     }
                 }
                 if updated {
-                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost, score_bias);
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
                 }
             }
             threshold
@@ -2388,48 +2359,103 @@ impl Searcher {
         if limit == 0 || searcher.num_docs() == 0 {
             return Ok(Vec::new());
         }
-        let snapshot = self.snapshot_cache(&searcher, cached_snapshot, generation, &meta)?;
-        let path_filter = match paths {
-            Some(paths) => match snapshot.resolve_path_filter(paths) {
-                PathFilter::None => return Ok(Vec::new()),
-                other => Arc::new(other),
-            },
-            None => Arc::new(PathFilter::All),
-        };
         // Recency applies to plain text queries only (#3350): their score is
         // lexical alone. Syntax (`*`, field scopes, date ranges, a bare date
         // widened into a range) keeps the engine's scoring unchanged.
         let plain_text = !query_syntax(query) && widened == query;
         let ranked = self.with_phrase_preference(parsed.box_clone(), query);
-        // Recency and name-date tie-breaking run inside a single Block-Max WAND
-        // pass without `Count`, without a second search, and without stored-doc
-        // reads for non-top-N documents (#3350).
-        // Preserve the exact `TermSetQuery` membership score (+1.0) that scoped
-        // syntax queries receive in `BooleanQuery::intersection`, while keeping
-        // plain-text membership zero-scored so recency scales lexical relevance.
-        let score_bias = if paths.is_some() && !plain_text {
-            1.0
-        } else {
-            0.0
-        };
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        let collector = RankedCollector {
-            limit,
-            plain_text,
-            score_bias,
-            now,
-            snapshot,
-            path_filter,
-        };
-        let mut top = searcher.search(&*ranked, &collector)?;
-        if top.is_empty() {
-            // Nothing exact: allow one typo. The exact query is still what the
-            // snippet generator highlights against, so a fuzzy hit shows the
-            // word as written in the note rather than nothing at all.
-            if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
-                top = searcher.search(&*fuzzy, &collector)?;
+        let scoped_syntax = paths.filter(|_| !plain_text);
+        let top: Vec<(Score, DocAddress)> = if let Some(allowed_paths) = scoped_syntax {
+            // Path-scoped syntax queries keep the exact original `TermSetQuery` +
+            // `BooleanQuery` construction and `TopDocs` / `Count` collectors so
+            // Tantivy's `*` handling and disjunction f32 accumulation order remain
+            // bit-for-bit identical while still reusing the cached reader & snippets.
+            let scope = |q: Box<dyn Query>| -> Box<dyn Query> {
+                let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                    allowed_paths
+                        .iter()
+                        .map(|p| tantivy::Term::from_field_text(self.f.path_id, p)),
+                ));
+                Box::new(tantivy::query::BooleanQuery::new(vec![
+                    (tantivy::query::Occur::Must, q),
+                    (tantivy::query::Occur::Must, filter),
+                ]))
+            };
+            let ranked_hits = |q: &dyn Query| -> tantivy::Result<Vec<(Score, DocAddress)>> {
+                let lookahead = limit
+                    .saturating_add(1)
+                    .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+                let (top, count) = searcher
+                    .search(q, &(TopDocs::with_limit(lookahead).order_by_score(), Count))?;
+                if top.len() > limit
+                    && top.len() < count
+                    && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+                {
+                    return searcher.search(q, &TopDocs::with_limit(count).order_by_score());
+                }
+                Ok(top)
+            };
+            let mut top = ranked_hits(&*scope(ranked))?;
+            if top.is_empty() {
+                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                    top = ranked_hits(&*scope(fuzzy))?;
+                }
             }
-        }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
+                    }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(self.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            top
+        } else {
+            let snapshot = self.snapshot_cache(&searcher, cached_snapshot, generation, &meta)?;
+            let path_filter = match paths {
+                Some(paths) => match snapshot.resolve_path_filter(paths) {
+                    PathFilter::None => return Ok(Vec::new()),
+                    other => Arc::new(other),
+                },
+                None => Arc::new(PathFilter::All),
+            };
+            // Recency and name-date tie-breaking run inside a single Block-Max WAND
+            // pass without `Count`, without a second search, and without stored-doc
+            // reads for non-top-N documents (#3350).
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let collector = RankedCollector {
+                limit,
+                plain_text,
+                now,
+                snapshot,
+                path_filter,
+            };
+            let mut top = searcher.search(&*ranked, &collector)?;
+            if top.is_empty() {
+                // Nothing exact: allow one typo. The exact query is still what the
+                // snippet generator highlights against, so a fuzzy hit shows the
+                // word as written in the note rather than nothing at all.
+                if let Ok(fuzzy) = self.fuzzy_parser().parse_query(&widened) {
+                    top = searcher.search(&*fuzzy, &collector)?;
+                }
+            }
+            top.into_iter().map(|d| (d.score, d.addr)).collect()
+        };
         if top.is_empty() {
             return Ok(Vec::new());
         }
@@ -2439,7 +2465,7 @@ impl Searcher {
         // near a match, and the generator does the precise highlighting.
         let snippet_query = SnippetQuery::from_query(query);
         let mut hits = Vec::with_capacity(top.len());
-        for RankedDoc { score, addr, .. } in top {
+        for (score, addr) in top {
             let retrieved: TantivyDocument = searcher.doc(addr)?;
             let path = retrieved
                 .get_first(self.f.path_id)
@@ -2476,6 +2502,17 @@ impl Searcher {
                 score,
                 snippet_html: html,
                 display_snippet,
+            });
+        }
+        if scoped_syntax.is_some() {
+            // Exact score ties only: undated notes keep their place, dated ones
+            // list newest first (#3350). Stable, so everything else keeps engine order.
+            hits.sort_by(|a, b| {
+                b.score.total_cmp(&a.score).then_with(|| {
+                    crate::quick_open::name_date(&a.path)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.path).map(Reverse))
+                })
             });
         }
         Ok(hits)
@@ -3287,9 +3324,6 @@ mod recency_tests {
 
     #[test]
     fn scoped_syntax_queries_match_reference_scores_and_order_at_tie_boundaries() -> Result<()> {
-        use std::cmp::Reverse;
-        use tantivy::collector::Count;
-
         let dir = tempfile::tempdir()?;
         let docs = vec![
             // Older dated note has higher lexical BM25 for `marker` (repeated 5x),
@@ -3431,6 +3465,7 @@ mod recency_tests {
         };
 
         for query in [
+            "*",
             "body:marker^0.00000001",
             "body:marker^0.0000001",
             "body:marker",
@@ -3467,6 +3502,158 @@ mod recency_tests {
         let top1 = engine.search_in_paths("body:marker^0.00000001", 1, &allowed)?;
         assert_eq!(top1[0].path, "archive/2026-12-01-newer-weak.md");
         assert_eq!(top1[0].score.to_bits(), 1.0_f32.to_bits());
+        // Confirm scoped `*` scores exactly 1.0, never 2.0.
+        let star1 = engine.search_in_paths("*", 1, &allowed)?;
+        assert_eq!(star1[0].score.to_bits(), 1.0_f32.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_disjunction_wand_case_and_plain_text_scoped_match_reference() -> Result<()> {
+        // Single-segment index with DocIds 0..=2 matching the exact WAND
+        // accumulation-order counterexample:
+        // - DocId 0: `delta beta gamma`
+        // - DocId 1: `alpha beta gamma` (older filename date)
+        // - DocId 2: `alpha delta theta` (newer filename date)
+        let dir = tempfile::tempdir()?;
+        let docs = vec![
+            SearchDocument {
+                path: "notes/2024-01-01-zero.md".into(),
+                title: "Zero".into(),
+                text: "delta beta gamma".into(),
+            },
+            SearchDocument {
+                path: "notes/2025-01-01-older.md".into(),
+                title: "Older".into(),
+                text: "alpha beta gamma".into(),
+            },
+            SearchDocument {
+                path: "notes/2026-12-01-newer.md".into(),
+                title: "Newer".into(),
+                text: "alpha delta theta".into(),
+            },
+        ];
+        let allowed: Vec<String> = docs.iter().map(|d| d.path.clone()).collect();
+        Searcher::build_documents(&[], dir.path())?.finish_build()?;
+        let engine = Searcher::open(dir.path())?;
+        let vault = Vault::from_note_paths(allowed.clone());
+        engine.update_snapshot_batch(&vault, &docs, &[])?;
+        assert_eq!(
+            engine
+                .committed_searcher()?
+                .searcher
+                .segment_readers()
+                .len(),
+            1,
+            "single-threaded batch must place DocIds 0..=2 in one segment"
+        );
+
+        let reference_scoped = |query: &str, limit: usize| -> Result<Vec<(String, f32)>> {
+            let widened = Searcher::widen_bare_dates(query);
+            let parsed = engine.parser().parse_query(&widened)?;
+            let plain_text = !query_syntax(query) && widened == query;
+            let searcher = engine.committed_searcher()?.searcher;
+            let ranked = engine.with_phrase_preference(parsed.box_clone(), query);
+            let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                allowed
+                    .iter()
+                    .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+            ));
+            let filter: Box<dyn Query> = if plain_text {
+                Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
+            } else {
+                filter
+            };
+            let scoped = Box::new(tantivy::query::BooleanQuery::new(vec![
+                (tantivy::query::Occur::Must, ranked),
+                (tantivy::query::Occur::Must, filter),
+            ]));
+            let lookahead = limit
+                .saturating_add(1)
+                .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+            let (mut top, count) = searcher.search(
+                &*scoped,
+                &(TopDocs::with_limit(lookahead).order_by_score(), Count),
+            )?;
+            if top.len() > limit
+                && top.len() < count
+                && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+            {
+                top = searcher.search(&*scoped, &TopDocs::with_limit(count).order_by_score())?;
+            }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
+                    }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(engine.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            let mut out = Vec::with_capacity(top.len());
+            for (score, addr) in top {
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                let path = retrieved
+                    .get_first(engine.f.path_id)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                out.push((path, score));
+            }
+            out.sort_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| {
+                    crate::quick_open::name_date(&a.0)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.0).map(Reverse))
+                })
+            });
+            Ok(out)
+        };
+
+        let wand_query = "body:alpha^1073741824 OR body:beta^32 OR body:gamma^32";
+        for query in [wand_query, "*", "alpha", "beta gamma", "delta"] {
+            for limit in [1, 2, 3, 10] {
+                let expected = reference_scoped(query, limit)?;
+                let actual: Vec<(String, f32)> = engine
+                    .search_in_paths(query, limit, &allowed)?
+                    .into_iter()
+                    .map(|h| (h.path, h.score))
+                    .collect();
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "len mismatch for query={query:?} limit={limit}"
+                );
+                for (i, ((ap, ascore), (ep, escore))) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        ap, ep,
+                        "path mismatch at idx {i} for query={query:?} limit={limit}: actual={actual:?} expected={expected:?}"
+                    );
+                    assert_eq!(
+                        ascore.to_bits(),
+                        escore.to_bits(),
+                        "score bits mismatch at idx {i} for query={query:?} limit={limit}: actual={ascore} expected={escore}"
+                    );
+                }
+            }
+        }
+        // Explicitly assert the WAND counterexample picks the newer DocId 2 at limit 1.
+        let wand_top1 = engine.search_in_paths(wand_query, 1, &allowed)?;
+        assert_eq!(wand_top1[0].path, "notes/2026-12-01-newer.md");
         Ok(())
     }
 
