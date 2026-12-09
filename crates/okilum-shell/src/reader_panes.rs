@@ -316,8 +316,7 @@ impl Panes<crate::prepared_links::PreparedDocument, okilum_core::file_editor::Fi
         drafts: &std::path::Path,
     ) -> Result<(), EditError<anyhow::Error>> {
         self.claim_editor(id, |identity| {
-            // An inside-vault file symlink is edited at its target. An outside
-            // target stays read-only. Hard links are still refused.
+            // Vault symlink notes open read-only (#3732). Hard links are still refused.
             okilum_core::file_editor::FileEditor::open_in_vault(
                 identity.root(),
                 &identity.root().join(identity.relative()),

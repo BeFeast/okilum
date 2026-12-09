@@ -1809,6 +1809,17 @@ def run_app(args, scenario, output, result):
                                 body = matches[0].read_text(encoding='utf-8')
                                 check['vault_text_contains'][pattern] = needle in body
                                 require(needle in body, {**check, 'missing': needle})
+                        if 'vault_text_excludes' in step:
+                            check['vault_text_excludes'] = {}
+                            for pattern, needle in step['vault_text_excludes'].items():
+                                path = Path(pattern)
+                                require(not path.is_absolute() and '..' not in path.parts,
+                                        f'File pattern must stay inside the vault: {pattern}')
+                                matches = [target for target in vault.glob(pattern) if target.is_file()]
+                                require(len(matches) == 1, f'Expected one vault file matching: {pattern}')
+                                body = matches[0].read_text(encoding='utf-8')
+                                check['vault_text_excludes'][pattern] = needle not in body
+                                require(needle not in body, {**check, 'forbidden': needle})
                         if 'vault_symlink' in step:
                             check['vault_symlink'] = {}
                             for rel, expect in step['vault_symlink'].items():

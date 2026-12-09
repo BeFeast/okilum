@@ -174,11 +174,23 @@ impl Reader {
         } else {
             None
         };
-        self.link_notice = matches!(
-            okilum_core::note_symlink::classify(&self.vault_root, &self.vault_root.join(rel)),
-            okilum_core::note_symlink::LinkKind::Outside
-        )
-        .then(|| okilum_core::note_symlink::OUTSIDE_READ_ONLY.into());
+        let link_path = self.vault_root.join(rel);
+        self.link_notice = if std::fs::symlink_metadata(&link_path)
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_symlink())
+        {
+            match okilum_core::note_symlink::classify(&self.vault_root, &link_path) {
+                okilum_core::note_symlink::LinkKind::Outside => {
+                    Some(okilum_core::note_symlink::OUTSIDE_READ_ONLY.into())
+                }
+                okilum_core::note_symlink::LinkKind::Inside(_) => {
+                    Some(okilum_core::note_symlink::INSIDE_READ_ONLY.into())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.pane.link_choices.clear();
         // A root publication clears history before replacing its old document;
         // do not attribute that old viewport to the newly published root.

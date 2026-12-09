@@ -950,13 +950,10 @@ pub fn reconcile(
     force_read: bool,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
-    reconcile_with_reader(
-        root,
-        previous,
-        force_read,
-        checkpoint,
-        &mut super::read_source_bytes,
-    )
+    let vault_root = super::canonical_root(root)?;
+    reconcile_with_reader(root, previous, force_read, checkpoint, &mut |path| {
+        super::read_note_source_bytes(&vault_root, path)
+    })
 }
 
 /// Reconcile with a caller-owned source reader, retaining per-entry I/O failures.
@@ -1006,8 +1003,9 @@ pub fn reconcile_parallel(
     force_read: bool,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
+    let vault_root = super::canonical_root(root)?;
     reconcile_parallel_with_reader(root, previous, force_read, checkpoint, &|path| {
-        std::fs::read(path)
+        super::read_note_source_bytes(&vault_root, path)
     })
 }
 

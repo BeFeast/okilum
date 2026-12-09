@@ -269,6 +269,31 @@ mod tests {
     }
 
     #[test]
+    fn move_publish_refuses_when_source_becomes_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Note.md"), b"body").unwrap();
+        let plan =
+            MovePlan::prepare(root.path(), Path::new("Note.md"), Path::new("Moved.md")).unwrap();
+        std::fs::remove_file(root.path().join("Note.md")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("Other.md"), root.path().join("Note.md"))
+            .unwrap();
+        std::fs::write(root.path().join("Other.md"), b"other").unwrap();
+        let error = match plan.commit() {
+            Err(error) => error,
+            Ok(_) => panic!("symlink source must refuse publish"),
+        };
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_MUTATION_REFUSED),
+            "{error:#}"
+        );
+        assert!(!root.path().join("Moved.md").exists());
+        assert!(std::fs::symlink_metadata(root.path().join("Note.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
     fn case_only_preview_keeps_resolvable_wiki_text_and_undo_restores_bytes() {
         use crate::link_rewrite::{Operation, Preview};
         use std::{collections::BTreeMap, fs};

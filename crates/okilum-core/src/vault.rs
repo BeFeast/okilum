@@ -457,6 +457,16 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    if cloud_placeholder(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            CloudPlaceholder,
+        ));
+    }
+    crate::note_symlink::read_note_bytes(vault_root, path)
+}
+
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
     let bytes = read_source_bytes(path)?;
     display_note_from_bytes(bytes)
@@ -776,7 +786,9 @@ impl Vault {
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
-        Self::scan_snapshot_read_with(root, checkpoint, &mut read_source_bytes)
+        Self::scan_snapshot_read_with(root, checkpoint, &mut |path| {
+            read_note_source_bytes(root, path)
+        })
     }
 
     fn scan_snapshot_read_with(

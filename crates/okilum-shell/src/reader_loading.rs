@@ -769,12 +769,13 @@ fn prepare_rest_with_snapshot(
         network || okilum_core::watch::is_remote_fuse_root(root),
     ))
     .map_err(|_| anyhow::anyhow!("Reader closed"))?;
+    let vault_root = root.to_path_buf();
     prepare_rest_with_io_and_snapshot(
         root,
         opts,
         cancel,
         send,
-        &mut |path| std::fs::read(path),
+        &mut |path| okilum_core::vault::read_note_source_bytes(&vault_root, path),
         |root| {
             // Native events miss other clients' writes on a share (#516):
             // walk metadata periodically instead, shown in the header.

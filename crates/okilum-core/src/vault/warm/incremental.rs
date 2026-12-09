@@ -571,6 +571,11 @@ impl State {
                 self.vault.set_note_identity(&path, present);
             }
             if present {
+                let aliases = crate::note_symlink::link_notes_for_target(
+                    &self.vault.root,
+                    self.vault.notes.iter().map(|note| note.path.as_str()),
+                    &self.vault.root.join(&path),
+                );
                 // An explicit filesystem/save event is stronger than equal stamps.
                 let checked = check_source(&self.vault.root, &path, None, true, read);
                 reads += checked.stats.read;
@@ -598,6 +603,9 @@ impl State {
                         .get(&path)
                         .is_none_or(|previous| previous.stamp != source.stamp);
                     self.snapshot.sources.insert(path.clone(), source.clone());
+                    for alias in &aliases {
+                        self.snapshot.sources.insert(alias.clone(), source.clone());
+                    }
                     if unchanged && !topology_changed && available_before {
                         // Read and verify the bytes, never trust watcher timing or
                         // a timestamp. Own-save echoes need no search/graph work.
@@ -612,12 +620,14 @@ impl State {
                         &raw,
                         source.stamp.clone(),
                     );
+                    for alias in &aliases {
+                        std::sync::Arc::make_mut(&mut self.candidates).update(
+                            alias,
+                            &raw,
+                            source.stamp.clone(),
+                        );
+                    }
                 }
-                let aliases = crate::note_symlink::link_notes_for_target(
-                    &self.vault.root,
-                    self.vault.notes.iter().map(|note| note.path.as_str()),
-                    &self.vault.root.join(&path),
-                );
                 changed.insert(path.clone());
                 for alias in aliases {
                     affected.insert(alias.clone());
@@ -1110,6 +1120,32 @@ mod tests {
             serde_json::to_value(&loaded.links).unwrap(),
             serde_json::to_value(&state.snapshot.links).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_only_change_refreshes_symlink_alias_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let real = root.join("Real.md");
+        std::fs::write(&real, "version one\n").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Linked.md")).unwrap();
+        let (vault, snapshot, _) = reconcile(&root, None, true, &mut |_, _| Ok(())).unwrap();
+        let mut state = State::new(vault, snapshot);
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version one\n");
+        std::fs::write(&real, "version two\n").unwrap();
+        let batch = state
+            .apply(
+                &crate::Changes {
+                    changed: BTreeSet::from(["Real.md".into()]),
+                    ..Default::default()
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(batch.changed.contains("Linked.md"));
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version two\n");
     }
 
     #[cfg(unix)]

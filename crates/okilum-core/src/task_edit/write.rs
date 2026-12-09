@@ -86,17 +86,9 @@ fn commit_plan(root: PathBuf, editor: &mut FileEditor, plan: Plan) -> Result<Opt
     Ok(Some(Receipt { root, plan }))
 }
 fn open_for_task(root: &Path, relative: &str, drafts: &Path) -> Result<FileEditor> {
-    bound_path(root, relative)?;
-    let link = root.join(relative);
-    let editor = if std::fs::symlink_metadata(&link)
-        .ok()
-        .is_some_and(|meta| meta.file_type().is_symlink())
-    {
-        FileEditor::open_in_vault(root, &link, drafts)?
-    } else {
-        let path = bound_path(root, relative)?;
-        open_clean(&path, drafts)?
-    };
+    crate::note_symlink::refuse_vault_symlink_write(root, Path::new(relative))?;
+    let path = bound_path(root, relative)?;
+    let editor = open_clean(&path, drafts)?;
     ensure!(
         !editor.dirty(),
         "This note has unsaved edits. Open its source before changing tasks."
@@ -123,13 +115,7 @@ fn save(editor: &mut FileEditor) -> Result<()> {
 }
 fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
     okilum_write_authority::Authority::for_root(root)?;
-    let link = root.join(relative);
-    if std::fs::symlink_metadata(&link)
-        .ok()
-        .is_some_and(|meta| meta.file_type().is_symlink())
-    {
-        return Ok(link);
-    }
+    crate::note_symlink::refuse_vault_symlink_write(root, Path::new(relative))?;
     crate::note_symlink::editable_leaf(
         root,
         relative,
