@@ -20,9 +20,9 @@
 //!
 //! The helper writes a marker into the app's cache directory only after
 //! every pipeline compiled without a device error. The marker is keyed by
-//! the shaders, the driver build, the device and `MESA_SHADER_CACHE_DIR`;
-//! with it, later launches skip the compile (the helper still starts, to
-//! read the driver build, and exits in ~15 ms).
+//! the shaders, the installed Vulkan drivers (ICD manifests and the size and
+//! mtime of their libraries) and `MESA_SHADER_CACHE_DIR`, all read without
+//! loading Vulkan. With it, later launches start no helper and do not wait.
 //!
 //! Scope: on by default only where the cache reuse was measured, a single
 //! Intel GPU on Mesa's ANV driver (idunn, Iris Xe, Wayland): GPUI picks that
@@ -123,6 +123,11 @@ pub(crate) fn start(trace: &Trace) {
             "gpu_pipeline_warmup",
             serde_json::json!({ "outcome": "off", "reason": reason }),
         );
+        return;
+    }
+    // Warm already: no helper, no Vulkan, no wait.
+    if marker_path().is_some_and(|marker| marker.exists()) {
+        trace.event("gpu_pipeline_warmup", skipped("already warm"));
         return;
     }
     let Ok(executable) = std::env::current_exe() else {
@@ -290,21 +295,95 @@ fn skipped(reason: &str) -> serde_json::Value {
 }
 
 /// Everything that decides whether Mesa's cache already holds the result.
-fn marker_name(adapter: &wgpu::AdapterInfo, mesa_cache: Option<&std::ffi::OsStr>) -> String {
+fn marker_name(drivers: &str, mesa_cache: Option<&std::ffi::OsStr>) -> String {
     let mut hash = Sha256::new();
     for part in [
         SHADERS.as_bytes(),
         SUBPIXEL_SHADERS.as_bytes(),
-        adapter.driver.as_bytes(),
-        adapter.driver_info.as_bytes(),
-        &adapter.vendor.to_le_bytes(),
-        &adapter.device.to_le_bytes(),
+        drivers.as_bytes(),
         mesa_cache.map_or(&[][..], |dir| dir.as_encoded_bytes()),
     ] {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     }
     format!("{:x}", hash.finalize())[..32].to_owned()
+}
+
+/// The installed Vulkan drivers, read without loading them: each ICD
+/// manifest and the size and mtime of its library. A Mesa upgrade replaces
+/// `libvulkan_intel.so`, so its marker no longer matches.
+fn vulkan_drivers() -> String {
+    let mut parts: Vec<String> = ["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES"]
+        .iter()
+        .map(|name| format!("{name}={:?}", std::env::var_os(name)))
+        .collect();
+    for dir in [
+        "/usr/share/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut manifests: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        manifests.sort();
+        for manifest in manifests {
+            let Ok(text) = std::fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let library = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| json["ICD"]["library_path"].as_str().map(str::to_owned))
+                .and_then(|library| locate_library(&manifest, &library));
+            let library = library
+                .and_then(|path| Some((std::fs::metadata(&path).ok()?, path)))
+                .map(|(meta, path)| {
+                    format!(
+                        "{} {} {:?}",
+                        path.display(),
+                        meta.len(),
+                        meta.modified().ok()
+                    )
+                });
+            parts.push(format!("{}\n{text}\n{library:?}", manifest.display()));
+        }
+    }
+    parts.join("\n")
+}
+
+fn locate_library(manifest: &std::path::Path, library: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(library);
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    if library.contains('/') {
+        return manifest.parent().map(|dir| dir.join(path));
+    }
+    [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib64",
+        "/usr/local/lib",
+    ]
+    .iter()
+    .map(|dir| std::path::Path::new(dir).join(path))
+    .find(|path| path.exists())
+}
+
+/// Where this driver set's marker lives, or would.
+fn marker_path() -> Option<std::path::PathBuf> {
+    marker_dir().map(|dir| {
+        dir.join(marker_name(
+            &vulkan_drivers(),
+            std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
+        ))
+    })
 }
 
 fn marker_dir() -> Option<std::path::PathBuf> {
@@ -338,13 +417,7 @@ fn warm(forced: bool) -> serde_json::Value {
     if !forced && (info.vendor != INTEL || info.driver != ANV) {
         return skipped("not Intel ANV");
     }
-    let dir = marker_dir();
-    let marker = dir.as_ref().map(|dir| {
-        dir.join(marker_name(
-            &info,
-            std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
-        ))
-    });
+    let marker = marker_path();
     if marker.as_ref().is_some_and(|marker| marker.exists()) {
         return skipped("already warm");
     }
@@ -354,10 +427,11 @@ fn warm(forced: bool) -> serde_json::Value {
     };
     // Every pipeline compiled and the device is gone. Markers of other
     // drivers or cache directories stay: another instance may use them.
-    if let (Some(dir), Some(marker)) = (dir, marker) {
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::write(&marker, b"");
-        }
+    if let Some(marker) = marker
+        && let Some(dir) = marker.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let _ = std::fs::write(&marker, b"");
     }
     serde_json::json!({
         "outcome": "built",
@@ -898,26 +972,36 @@ mod tests {
     }
 
     #[test]
-    fn marker_follows_driver_and_cache_dir() {
-        let info = |driver_info: &str| wgpu::AdapterInfo {
-            name: "Intel(R) Iris(R) Xe Graphics (TGL GT2)".into(),
-            vendor: 0x8086,
-            device: 0x9a49,
-            device_type: wgpu::DeviceType::IntegratedGpu,
-            device_pci_bus_id: String::new(),
-            driver: "Intel open-source Mesa driver".into(),
-            driver_info: driver_info.into(),
-            backend: wgpu::Backend::Vulkan,
-            subgroup_min_size: 8,
-            subgroup_max_size: 32,
-            transient_saves_memory: false,
-        };
-        let base = marker_name(&info("Mesa 26.2.5"), None);
-        assert_eq!(base, marker_name(&info("Mesa 26.2.5"), None));
-        assert_ne!(base, marker_name(&info("Mesa 26.3.0"), None));
+    fn marker_follows_drivers_and_cache_dir() {
+        let base = marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None);
+        assert_eq!(
+            base,
+            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None)
+        );
         assert_ne!(
             base,
-            marker_name(&info("Mesa 26.2.5"), Some(std::ffi::OsStr::new("/x")))
+            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 2", None)
         );
+        assert_ne!(
+            base,
+            marker_name(
+                "intel_icd.json 1.4.354 libvulkan_intel.so 1",
+                Some(std::ffi::OsStr::new("/x"))
+            )
+        );
+    }
+
+    #[test]
+    fn libraries_resolve_like_the_loader() {
+        let manifest = std::path::Path::new("/usr/share/vulkan/icd.d/x.json");
+        assert_eq!(
+            locate_library(manifest, "/opt/lib/x.so"),
+            Some("/opt/lib/x.so".into())
+        );
+        assert_eq!(
+            locate_library(manifest, "../../lib/x.so"),
+            Some("/usr/share/vulkan/icd.d/../../lib/x.so".into())
+        );
+        assert_eq!(locate_library(manifest, "no-such-driver-3563.so"), None);
     }
 }
