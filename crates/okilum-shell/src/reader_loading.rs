@@ -140,7 +140,6 @@ enum Event {
         watcher: Option<VaultWatcher>,
         warnings: Vec<okilum_core::vault::UnreadableEntry>,
         index: Option<PathBuf>,
-        sources: std::collections::HashMap<String, String>,
         titles: std::collections::HashMap<String, String>,
         path_moves: reader_path_moves::Plan,
     },
@@ -492,7 +491,7 @@ fn prepare_first_existing_document(
         let _phase = opts.diagnostics.as_ref().map(|trace| trace.phase("startup_snapshot_load"));
         let result = okilum_core::vault::warm::StartupSnapshot::load(&base, root);
         if let Some(trace) = &opts.diagnostics {
-            trace.event("warm_cache", serde_json::json!({ "found": result.is_ok(), "reason": result.as_ref().err().map(|error| format!("{error:#}")), "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|m| m.len()), "source_bank_bytes": std::fs::metadata(base.join("reader-snapshot.json")).ok().map(|m| m.len()) }));
+            trace.event("warm_cache", serde_json::json!({ "found": result.is_ok(), "reason": result.as_ref().err().map(|error| format!("{error:#}")), "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|m| m.len()), "source_bank_bytes": std::fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE)).ok().map(|m| m.len()) }));
         }
         result.ok()
     });
@@ -1011,23 +1010,20 @@ fn prepare_rest_with_io_and_snapshot(
             .diagnostics
             .as_ref()
             .map(|trace| trace.phase("background_search_prepare"));
-        let mut source_snapshot = snapshot
-            .sources()
-            .context("Decode Reader source snapshot")?;
-        let readable = vault
-            .notes
-            .iter()
-            .filter(|note| source_snapshot.contains_key(&note.path))
-            .cloned();
-        let published = if let Some(previous) = opts
+        let published = match opts
             .publication_vault
             .as_ref()
             .filter(|previous| previous.publish_semantics(&vault))
         {
-            previous.clone()
-        } else {
-            Arc::new(vault.clone())
+            Some(previous) => previous.clone(),
+            None => Arc::new(vault),
         };
+        let vault = &*published;
+        let readable = vault
+            .notes
+            .iter()
+            .filter(|note| snapshot.has_source(&note.path))
+            .cloned();
         // The Ready inventory and its incremental baseline share this index, so
         // note opens and Live Preview blocks never build it on the UI (#2803).
         published.warm_attachment_index();
@@ -1038,12 +1034,15 @@ fn prepare_rest_with_io_and_snapshot(
             reconciled: Some(published.clone()),
         })
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
+        #[cfg(test)]
+        if let Some(hook) = &opts.rest_snapshot_hook {
+            hook();
+        }
         // Content-addressed immutable generations need no shared mutable pointer.
         // Concurrent attempts may reuse the same completed bytes, never delete an
         // active index, or publish an older generation over newer data.
-        use sha2::{Digest, Sha256};
-        // An unchanged graph keeps its completed generation; hashing every
-        // source byte would only produce a name that is then discarded.
+        // An unchanged graph keeps its completed generation; skip materialising
+        // SearchDocuments and hashing every source byte on cache hits.
         let reuse_generation = disk_search
             && stats.graph_reused
             && stats.affected.is_empty()
@@ -1051,46 +1050,8 @@ fn prepare_rest_with_io_and_snapshot(
         if !reuse_generation {
             progress(send, "Checking search data".into())?;
         }
-        let mut fingerprint = (disk_search && !reuse_generation).then(|| {
-            let mut fingerprint = Sha256::new();
-            fingerprint.update(b"reader-search-v2");
-            fingerprint
-        });
-        let mut documents = Vec::with_capacity(vault.notes.len());
-        for note in &vault.notes {
-            cancel.check()?;
-            // Unreadable identities still affect link resolution in the index.
-            if let Some(fingerprint) = &mut fingerprint {
-                fingerprint.update(note.path.len().to_le_bytes());
-                fingerprint.update(note.path.as_bytes());
-            }
-            let Some(source) = source_snapshot.remove(&note.path) else {
-                if let Some(fingerprint) = &mut fingerprint {
-                    fingerprint.update([0]);
-                }
-                continue;
-            };
-            if let Some(fingerprint) = &mut fingerprint {
-                fingerprint.update([1]);
-                fingerprint.update(source.len().to_le_bytes());
-                fingerprint.update(&source);
-            }
-            documents.push(okilum_core::search::SearchDocument {
-                path: note.path.clone(),
-                title: note.title.clone(),
-                // Retain valid UTF-8 without a copy; damaged bytes are display-only.
-                text: String::from_utf8(source)
-                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
-            });
-        }
-        #[cfg(test)]
-        if let Some(hook) = &opts.rest_snapshot_hook {
-            hook();
-        }
-        // Without a disk cache the generation name is never used or persisted.
-        let mut generation = fingerprint
-            .map(|fingerprint| format!("{:x}", fingerprint.finalize()))
-            .unwrap_or_default();
+        let mut documents: Option<Vec<okilum_core::search::SearchDocument>> = None;
+        let mut generation = String::new();
         let mut searcher = None;
         if disk_search && stats.graph_reused {
             if let Some(old_generation) = &snapshot.search_generation {
@@ -1098,24 +1059,25 @@ fn prepare_rest_with_io_and_snapshot(
                 if stats.affected.is_empty() {
                     generation = old_generation.clone();
                 } else {
-                    let updated: Vec<_> = documents
+                    let updated: Vec<_> = vault
+                        .notes
                         .iter()
-                        .filter(|document| stats.affected.contains(&document.path))
-                        .map(|document| okilum_core::search::SearchDocument {
-                            path: document.path.clone(),
-                            title: document.title.clone(),
-                            text: document.text.clone(),
+                        .filter(|note| stats.affected.contains(&note.path))
+                        .filter_map(|note| {
+                            Some(okilum_core::search::SearchDocument {
+                                path: note.path.clone(),
+                                title: note.title.clone(),
+                                text: snapshot.source(&note.path)?,
+                            })
                         })
                         .collect();
-                    let source_paths: std::collections::HashSet<_> =
-                        snapshot.source_paths().collect();
                     let removed: Vec<_> = stats
                         .affected
                         .iter()
-                        .filter(|path| !source_paths.contains(path.as_str()))
+                        .filter(|path| !snapshot.is_note_source(path))
                         .cloned()
                         .collect();
-                    match prepare_search_batch(&vault, &updated, &removed, &base, &prior, cancel) {
+                    match prepare_search_batch(vault, &updated, &removed, &base, &prior, cancel) {
                         Ok(Some((prepared, published, pin))) => {
                             searcher = Some(prepared);
                             generation = published;
@@ -1138,11 +1100,18 @@ fn prepare_rest_with_io_and_snapshot(
                 }
             }
         }
-        let destination = base.join("generations").join(&generation);
         if disk_search && searcher.is_none() {
+            if generation.is_empty() {
+                let (built, computed) =
+                    snapshot.search_documents(&vault.notes, true, &mut || cancel.check())?;
+                documents = Some(built);
+                generation = computed.unwrap_or_default();
+            }
+            let destination = base.join("generations").join(&generation);
             match prepare_search_generation(
-                &vault,
-                &documents,
+                vault,
+                Some(&snapshot),
+                &mut documents,
                 &base,
                 &destination,
                 opts,
@@ -1158,16 +1127,22 @@ fn prepare_rest_with_io_and_snapshot(
             }
         }
         if searcher.is_none() {
-            let source_bytes = documents.iter().fold(0usize, |total, document| {
+            let docs = match &mut documents {
+                Some(docs) => docs.as_slice(),
+                None => {
+                    let (built, _) =
+                        snapshot.search_documents(&vault.notes, false, &mut || cancel.check())?;
+                    documents.insert(built).as_slice()
+                }
+            };
+            let source_bytes = docs.iter().fold(0usize, |total, document| {
                 total.saturating_add(document.text.len())
             });
             if source_bytes <= memory_search_budget {
                 progress(send, "Preparing search in memory".into())?;
                 searcher = Some(
-                    Searcher::build_snapshot_in_memory(&vault, &documents, &mut |_, _| {
-                        cancel.check()
-                    })
-                    .context("Build in-memory Reader search fallback")?,
+                    Searcher::build_snapshot_in_memory(vault, docs, &mut |_, _| cancel.check())
+                        .context("Build in-memory Reader search fallback")?,
                 );
             } else {
                 warnings.push(preparation_warning(&base, "prepare search (unavailable)",
@@ -1197,7 +1172,7 @@ fn prepare_rest_with_io_and_snapshot(
                 .diagnostics
                 .as_ref()
                 .map(|trace| trace.phase("snapshot_persist"));
-            match warm::save_provisional(&snapshot, &vault, &base, opts.note.as_deref()) {
+            match warm::save_provisional(&snapshot, vault, &base, opts.note.as_deref()) {
                 Ok(()) => {
                     if let Err(error) = replay.save(&snapshot.id) {
                         diagnostic_error!("Cannot save replay cursor: {error}");
@@ -1215,7 +1190,7 @@ fn prepare_rest_with_io_and_snapshot(
             }
         }
         super::reader_diagnostics::record_scan_with_warnings(
-            &vault,
+            vault,
             &warnings,
             opts.session_directory.as_deref(),
         );
@@ -1223,21 +1198,7 @@ fn prepare_rest_with_io_and_snapshot(
             .diagnostics
             .as_ref()
             .map(|trace| trace.phase("cached_backlink_titles"));
-        let sources: std::collections::HashMap<String, String> = documents
-            .into_iter()
-            .map(|document| (document.path, document.text))
-            .collect();
-        let titles = vault
-            .notes
-            .iter()
-            .map(|note| {
-                let title = sources
-                    .get(&note.path)
-                    .and_then(|raw| display_title_source(raw))
-                    .unwrap_or_else(|| note.title.clone());
-                (note.path.clone(), title)
-            })
-            .collect();
+        let titles = snapshot.display_titles(&vault.notes);
         drop(title_phase);
         drop(publication_pins);
         return Ok(Event::Ready {
@@ -1247,7 +1208,6 @@ fn prepare_rest_with_io_and_snapshot(
             watcher,
             warnings,
             index: Some(base),
-            sources,
             titles,
             path_moves: Default::default(),
         });
@@ -1321,9 +1281,11 @@ fn prepare_search_batch(
 
 /// The pin is taken before lookup and staging and travels with the returned
 /// searcher, which reads the published directory for its whole lifetime.
+#[allow(clippy::too_many_arguments)]
 fn prepare_search_generation(
     vault: &Vault,
-    documents: &[okilum_core::search::SearchDocument],
+    snapshot: Option<&okilum_core::vault::warm::Snapshot>,
+    documents: &mut Option<Vec<okilum_core::search::SearchDocument>>,
     base: &Path,
     destination: &Path,
     opts: &Opts,
@@ -1336,13 +1298,24 @@ fn prepare_search_generation(
             okilum_core::vault::display_path(destination)
         )
     })?;
-    prepare_search_generation_pinned(vault, documents, base, destination, opts, cancel, send)
-        .map(|searcher| searcher.pinned(pin))
+    prepare_search_generation_pinned(
+        vault,
+        snapshot,
+        documents,
+        base,
+        destination,
+        opts,
+        cancel,
+        send,
+    )
+    .map(|searcher| searcher.pinned(pin))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_search_generation_pinned(
     vault: &Vault,
-    documents: &[okilum_core::search::SearchDocument],
+    snapshot: Option<&okilum_core::vault::warm::Snapshot>,
+    documents: &mut Option<Vec<okilum_core::search::SearchDocument>>,
     base: &Path,
     destination: &Path,
     _opts: &Opts,
@@ -1366,6 +1339,15 @@ fn prepare_search_generation_pinned(
     if let Some(searcher) = cached {
         return Ok(searcher);
     }
+    let documents = match documents {
+        Some(docs) => docs.as_slice(),
+        None => {
+            let snapshot = snapshot.context("Missing source snapshot for search build")?;
+            let (built, _) =
+                snapshot.search_documents(&vault.notes, false, &mut || cancel.check())?;
+            documents.insert(built).as_slice()
+        }
+    };
     // Windows does not permit moving directories with open descendant handles.
     // Build an immutable UUID sibling in the existing repairs namespace instead.
     // The completion marker publishes it; unfinished builds remain invisible.
@@ -3360,7 +3342,6 @@ impl Reader {
                 watcher,
                 warnings,
                 index,
-                sources,
                 titles,
                 path_moves,
             } => {
@@ -3377,6 +3358,9 @@ impl Reader {
                     return;
                 }
                 self.incremental_initializing = true;
+                let current_source = (!self.pane.current_rel.is_empty())
+                    .then(|| move_snapshot.source(&self.pane.current_rel))
+                    .flatten();
                 let index_root = self.vault_root.clone();
                 let generation = self.loading.as_ref().map(|load| load.generation);
                 let epoch = self.incremental_epoch;
@@ -3457,6 +3441,10 @@ impl Reader {
                 self.sync_tree();
                 self.backlink_titles = Arc::new(titles);
                 if !self.apply_live_moves(&path_moves, window, cx) {
+                    let sources: std::collections::HashMap<String, String> = current_source
+                        .map(|raw| (self.pane.current_rel.clone(), raw))
+                        .into_iter()
+                        .collect();
                     self.reconcile_inventory_document(&sources, window, cx);
                 }
                 if self.loading.as_ref().unwrap().network_waiting {
@@ -4756,9 +4744,11 @@ mod tests {
         };
         let cancel = Cancellation::default();
         let (send, _receive) = async_channel::unbounded();
+        let mut docs = Some(documents);
         let active = prepare_search_generation(
             &vault,
-            &documents,
+            None,
+            &mut docs,
             &base,
             &destination,
             &opts,
@@ -4784,7 +4774,8 @@ mod tests {
         let count = attempts.load(Ordering::SeqCst);
         let reused = prepare_search_generation(
             &vault,
-            &documents,
+            None,
+            &mut docs,
             &base,
             &destination,
             &opts,
@@ -4830,8 +4821,8 @@ mod tests {
         drop(searcher);
         opts.force_source_read = true;
         let Event::Ready {
+            move_snapshot,
             searcher: Some(searcher),
-            sources,
             ..
         } = prepare_rest_with_reader(&root, &opts, &Cancellation::default(), &send, &mut |_| {
             reads += 1;
@@ -4842,7 +4833,7 @@ mod tests {
             panic!("manual Rescan Ready")
         };
         assert_eq!(reads, 1, "manual refresh reads despite unchanged metadata");
-        assert!(sources["note.md"].contains("newword"));
+        assert!(move_snapshot.source("note.md").unwrap().contains("newword"));
         assert_eq!(searcher.search("oldword", 10).unwrap().len(), 0);
         assert_eq!(searcher.search("newword", 10).unwrap().len(), 1);
         assert_eq!(
@@ -4870,9 +4861,9 @@ mod tests {
         let mut watch_attempted = false;
         let (send, _receive) = async_channel::unbounded();
         let Event::Ready {
+            move_snapshot,
             vault,
             searcher: Some(searcher),
-            sources,
             warnings,
             titles,
             watcher,
@@ -4923,8 +4914,8 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].operation.starts_with("watch vault"));
         assert!(warnings[0].error.contains("test watcher disabled"));
-        assert!(sources.contains_key("readable.md"));
-        assert!(!sources.contains_key("locked.md"));
+        assert!(move_snapshot.has_source("readable.md"));
+        assert!(!move_snapshot.has_source("locked.md"));
         assert_eq!(titles["readable.md"], "Readable");
         assert_eq!(
             titles["locked.md"], "locked",
@@ -5008,9 +4999,9 @@ mod tests {
             ..Default::default()
         };
         let Event::Ready {
+            move_snapshot,
             vault,
             searcher: Some(searcher),
-            sources,
             warnings,
             ..
         } = prepare_rest(&root, &opts, &Cancellation::default(), &send).unwrap()
@@ -5019,7 +5010,7 @@ mod tests {
         };
         assert!(vault.inventory_scanned && vault.inventory_complete);
         assert!(vault.unreadable.is_empty());
-        assert_eq!(sources.len(), 2);
+        assert_eq!(move_snapshot.source_paths().count(), 2);
         assert_eq!(vault.backlinks("target.md").len(), 1);
         assert_eq!(searcher.search("positivecontrol", 10).unwrap().len(), 1);
         assert_eq!(warnings.len(), 1);
@@ -5048,7 +5039,9 @@ mod tests {
             panic!("Ready after recovery")
         };
         assert!(warnings.is_empty());
-        assert!(cache.join("reader-snapshot.json").is_file());
+        assert!(cache
+            .join(okilum_core::vault::warm::SNAPSHOT_FILE)
+            .is_file());
         assert_eq!(source_manifest(&root), before);
     }
 
@@ -5144,8 +5137,8 @@ mod tests {
         let before = source_manifest(&root);
         let (send, _receive) = async_channel::unbounded();
         let Event::Ready {
+            move_snapshot,
             vault,
-            sources,
             searcher,
             warnings,
             ..
@@ -5166,7 +5159,7 @@ mod tests {
             panic!("Ready without content search")
         };
         assert!(vault.inventory_scanned && vault.inventory_complete);
-        assert_eq!(sources.len(), 2);
+        assert_eq!(move_snapshot.source_paths().count(), 2);
         assert_eq!(vault.backlinks("target.md").len(), 1);
         assert!(searcher.is_none());
         assert!(
@@ -8198,7 +8191,7 @@ mod tests {
         let rest_ms = started.elapsed().as_secs_f64() * 1000.;
         let Event::Ready {
             move_snapshot,
-            sources,
+            vault,
             titles,
             searcher: Some(searcher),
             ..
@@ -8207,6 +8200,7 @@ mod tests {
             panic!("ready with search")
         };
         assert_eq!(searcher.search("warmtailcanary", 5).unwrap().len(), 1);
+        let sources = move_snapshot.note_sources(&vault.notes);
         let mut titles: Vec<_> = titles.into_iter().collect();
         titles.sort();
         WarmLaunch {
@@ -8238,7 +8232,7 @@ mod tests {
         warm_tail_fixture(&root, 60);
         let root = root.canonicalize().unwrap();
         let cold = warm_tail_launch(&root, &cache, fixture.path().join("trace-cold"));
-        let bank = cache.join("reader-snapshot.json");
+        let bank = cache.join(okilum_core::vault::warm::SNAPSHOT_FILE);
         let startup = cache.join("reader-startup.json");
         let (bank_before, startup_before) = (file_identity(&bank), file_identity(&startup));
         // Coarse filesystem timestamps must not hide a rewrite.
@@ -8347,7 +8341,7 @@ mod tests {
         warm_tail_fixture(&root, 5000);
         let root = root.canonicalize().unwrap();
         let cold = warm_tail_launch(&root, &cache, fixture.path().join("trace-cold"));
-        let bytes = std::fs::metadata(cache.join("reader-snapshot.json"))
+        let bytes = std::fs::metadata(cache.join(okilum_core::vault::warm::SNAPSHOT_FILE))
             .unwrap()
             .len();
         diagnostic_error!(

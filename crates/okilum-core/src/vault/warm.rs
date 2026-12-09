@@ -1,16 +1,24 @@
 //! Disposable Reader snapshots. Canonical notes remain the only source of truth.
 use super::*;
 use anyhow::{bail, ensure};
+mod binary;
 pub mod incremental;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 #[cfg(any(not(windows), test))]
 use std::time::UNIX_EPOCH;
 
+/// Versioned binary source bank filename inside a vault's derived cache.
+pub const SNAPSHOT_FILE: &str = "reader-snapshot.bin";
+const LEGACY_SNAPSHOT_FILE: &str = "reader-snapshot.json";
+
 // v3 adds alias identities and removes alias declarations from relationship edges.
 // v5 resolves links to non-Markdown files (#2905); old derived graphs must be rebuilt.
-const SCHEMA: u32 = 6;
+// v7 adds persisted display titles and moves the source bank to reader-snapshot.bin.
+const SCHEMA: u32 = 7;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,18 +57,22 @@ impl SourceRevision {
         cfg!(any(unix, windows)) && self.changed.rem_euclid(1_000_000_000) != 0
     }
 
-    pub fn read(path: &Path) -> std::io::Result<Self> {
-        let mut revision = Self::metadata(path)?;
-        let changed = u64::try_from(revision.changed / 1_000_000_000)
+    fn needs_content_check(&self, path: &Path) -> bool {
+        let changed = u64::try_from(self.changed / 1_000_000_000)
             .ok()
             .and_then(|seconds| {
                 std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(
                     seconds,
-                    revision.changed.rem_euclid(1_000_000_000) as u32,
+                    self.changed.rem_euclid(1_000_000_000) as u32,
                 ))
             })
             .unwrap_or(std::time::SystemTime::now());
-        if crate::change_detection::needs_content_check(path, changed) {
+        crate::change_detection::needs_content_check(path, changed)
+    }
+
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let mut revision = Self::metadata(path)?;
+        if revision.needs_content_check(path) {
             let hash = crate::change_detection::hash_file(path, revision.size)?;
             if Self::metadata(path)? != revision {
                 return Err(std::io::Error::new(
@@ -201,32 +213,126 @@ impl SourceRevision {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Source {
-    stamp: Option<SourceRevision>,
-    // JSON arrays of bytes inflate a large vault; base64 also preserves invalid UTF-8.
-    bytes: String,
+/// Shared slice into a backing byte buffer: O(1) clone and O(1) `Arc::ptr_eq`
+/// comparison for unchanged reused sources, zero Base64 overhead in memory.
+#[derive(Clone)]
+struct SharedBytes {
+    backing: Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl SharedBytes {
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        Self {
+            backing: Arc::new(bytes),
+            range: 0..len,
+        }
+    }
+
+    fn from_slice(backing: Arc<Vec<u8>>, range: std::ops::Range<usize>) -> Self {
+        debug_assert!(range.start <= range.end && range.end <= backing.len());
+        Self { backing, range }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.backing[self.range.clone()]
+    }
+
+    fn to_cow_str(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(self.as_slice())
+    }
+
+    fn to_lossy_string(&self) -> String {
+        self.to_cow_str().into_owned()
+    }
+}
+
+impl PartialEq for SharedBytes {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.backing, &other.backing) && self.range == other.range)
+            || self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SharedBytes {}
+
+impl Serialize for SharedBytes {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // Small JSON manifests/deltas keep base64 so invalid UTF-8 round-trips cleanly.
+        serializer.serialize_str(&STANDARD.encode(self.as_slice()))
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
+        Ok(Self::from_vec(bytes))
+    }
+}
+
+mod opt_arc_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Arc<str>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(text) => serializer.serialize_some(text.as_ref()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<str>>, D::Error> {
+        Ok(Option::<String>::deserialize(deserializer)?.map(Arc::from))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct Source {
+    stamp: Option<SourceRevision>,
+    bytes: SharedBytes,
+    #[serde(default, with = "opt_arc_str", skip_serializing_if = "Option::is_none")]
+    title: Option<Arc<str>>,
+}
+
+impl Source {
+    fn from_bytes(stamp: Option<SourceRevision>, bytes: Vec<u8>) -> Self {
+        let title = crate::note_title::from_bytes(&bytes).map(Arc::from);
+        Self {
+            stamp,
+            bytes: SharedBytes::from_vec(bytes),
+            title,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Snapshot {
     schema: u32,
     root: PathBuf,
-    #[serde(default)]
     folders: crate::vault_conventions::Folders,
     nested_boundaries: super::NestedBoundaries,
     pub id: String,
     entries: Vec<VaultEntry>,
-    links: HashMap<String, Vec<Backlink>>,
+    links: Arc<HashMap<String, Vec<Backlink>>>,
     aliases: BTreeMap<String, Vec<String>>,
     sources: BTreeMap<String, Source>,
-    #[serde(default)]
     unreadable: Vec<CachedUnreadable>,
     /// Basename of an immutable, completed Tantivy generation, never a path.
     pub search_generation: Option<String>,
     /// Set while every field except `search_generation` equals a source bank
     /// file on disk. Derived bookkeeping only; never serialised.
-    #[serde(skip)]
     persisted: Option<Persisted>,
 }
 
@@ -274,7 +380,14 @@ fn cached_availability(vault: &Vault) -> Vec<CachedUnreadable> {
 /// The full source bank is loaded after publication for reconciliation.
 #[derive(Serialize, Deserialize)]
 pub struct StartupSnapshot {
+    // Keep the small scalar identity prefix first so unchanged warm restarts can
+    // verify `reader-startup.json` in one short read without re-serialising it.
     schema: u32,
+    #[serde(default)]
+    source_id: Option<String>,
+    pub search_generation: Option<String>,
+    #[serde(default)]
+    primary_path: Option<String>,
     root: PathBuf,
     #[serde(default)]
     folders: crate::vault_conventions::Folders,
@@ -286,13 +399,20 @@ pub struct StartupSnapshot {
     aliases: BTreeMap<String, Vec<String>>,
     unreadable: Vec<CachedUnreadable>,
     primary: Option<(String, Source)>,
-    #[serde(default)]
-    source_id: Option<String>,
-    pub search_generation: Option<String>,
     #[serde(skip)]
     previous: Option<Box<Snapshot>>,
     #[serde(skip)]
     latest: Option<(String, Source)>,
+}
+
+/// Exact serialized prefix of `StartupSnapshot` up to the first non-identity field.
+#[derive(Serialize)]
+struct StartupIdentityPrefix<'a> {
+    schema: u32,
+    source_id: Option<&'a str>,
+    search_generation: Option<&'a str>,
+    primary_path: Option<&'a str>,
+    root: &'a Path,
 }
 
 fn sorted_links<S: serde::Serializer>(
@@ -339,7 +459,8 @@ pub fn remember_primary(base: &Path, root: &Path, path: &str) -> Result<()> {
             path.to_owned(),
             Source {
                 stamp: Some(stamp),
-                bytes: STANDARD.encode(bytes),
+                bytes: SharedBytes::from_vec(bytes),
+                title: None,
             },
         ),
     };
@@ -374,11 +495,13 @@ fn latest_primary(base: &Path, root: &Path) -> Option<(String, Source)> {
     if snapshot.schema != SCHEMA || snapshot.root != root || !relative(&snapshot.primary.0) {
         return None;
     }
-    STANDARD.decode(&snapshot.primary.1.bytes).ok()?;
     Some(snapshot.primary)
 }
 
 fn validate_aliases(entries: &[VaultEntry], aliases: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
     let notes: std::collections::HashSet<_> = entries
         .iter()
         .filter(|entry| entry.markdown_document())
@@ -519,16 +642,17 @@ impl StartupSnapshot {
                 .context("No usable persisted Reader snapshot")?;
             return Ok(Self {
                 schema: SCHEMA,
+                source_id: Some(snapshot.id.clone()),
+                search_generation: snapshot.search_generation.clone(),
+                primary_path: None,
                 root: snapshot.root.clone(),
                 folders: snapshot.folders.clone(),
                 nested_boundaries: snapshot.nested_boundaries.clone(),
                 entries: snapshot.entries.clone(),
-                links: snapshot.links.clone(),
+                links: (*snapshot.links).clone(),
                 aliases: snapshot.aliases.clone(),
                 unreadable: snapshot.unreadable.clone(),
                 primary: None,
-                source_id: Some(snapshot.id.clone()),
-                search_generation: snapshot.search_generation.clone(),
                 latest: latest_primary(base, &snapshot.root),
                 previous: Some(Box::new(snapshot)),
             });
@@ -564,7 +688,7 @@ impl StartupSnapshot {
         )
         .context("Invalid Reader startup inventory")?;
         validate_aliases(&snapshot.entries, &snapshot.aliases)?;
-        if let Some((path, source)) = &snapshot.primary {
+        if let Some((path, _)) = &snapshot.primary {
             ensure!(
                 relative(path)
                     && snapshot
@@ -573,7 +697,6 @@ impl StartupSnapshot {
                         .any(|e| e.markdown_document() && &e.path == path),
                 "Invalid Reader startup primary identity"
             );
-            STANDARD.decode(&source.bytes)?;
         }
         snapshot.latest = latest_primary(base, &snapshot.root);
         if let Some(delta) = &delta {
@@ -597,10 +720,7 @@ impl StartupSnapshot {
             vault
                 .unreadable
                 .retain(|item| item.path != absolute || item.operation != super::DECODE_NOTE);
-            if STANDARD
-                .decode(&source.bytes)
-                .is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err())
-            {
+            if std::str::from_utf8(source.bytes.as_slice()).is_err() {
                 vault.unreadable.push(UnreadableEntry {
                     path: absolute,
                     operation: super::DECODE_NOTE,
@@ -616,9 +736,7 @@ impl StartupSnapshot {
             .as_ref()
             .filter(|(p, _)| p == path)
             .or_else(|| self.primary.as_ref().filter(|(p, _)| p == path))
-            .and_then(|(_, source)| {
-                Some(String::from_utf8_lossy(&STANDARD.decode(&source.bytes).ok()?).into_owned())
-            })
+            .map(|(_, source)| source.bytes.to_lossy_string())
             .or_else(|| self.previous.as_ref()?.source(path))
     }
 
@@ -756,30 +874,38 @@ impl Snapshot {
         Self::load_checked(base, root).ok()
     }
 
+    /// Read only the small header of a binary source bank to recover
+    /// `search_generation` without touching the source payload.
+    pub fn read_search_generation_hint(path: &Path) -> Result<Option<String>> {
+        binary::read_search_generation_hint(path)
+    }
+
     pub fn load_checked(base: &Path, root: &Path) -> Result<Self> {
-        let path = base.join("reader-snapshot.json");
+        let path = base.join(SNAPSHOT_FILE);
         let meta = std::fs::symlink_metadata(&path).context("Inspect Reader source bank")?;
         ensure!(
             meta.is_file() && meta.len() <= MAX_BYTES,
             "Invalid source bank size/type"
         );
-        let before = SourceRevision::read(&path).ok();
-        let mut bytes = Vec::new();
+        let before_meta = SourceRevision::metadata(&path).ok();
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
         std::fs::File::open(&path)?
             .take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        // A file replaced during the read is decoded but never trusted as persisted.
-        let file = before.and_then(|before| {
-            SourceRevision::read(&path)
-                .ok()?
-                .verified_after_read(&before, &bytes)
-        });
         ensure!(
             bytes.len() as u64 <= MAX_BYTES,
             "Reader source bank exceeds size limit"
         );
-        let mut snapshot: Self =
-            serde_json::from_slice(&bytes).context("Decode Reader source bank")?;
+        // A file replaced during the read is decoded but never trusted as persisted.
+        // Derived source banks are written only via atomic temp-file persist with
+        // a fresh UUID header, so metadata + header identity avoids hashing 36+ MiB
+        // of cache bytes on every warm launch inside the ctime window or on macOS.
+        let after_meta = SourceRevision::metadata(&path).ok();
+        let file = before_meta.zip(after_meta).and_then(|(before, after)| {
+            (after.same_metadata(&before) && bytes.len() as u64 == after.size).then_some(after)
+        });
+        let mut snapshot =
+            binary::decode_snapshot(Arc::new(bytes)).context("Decode Reader source bank")?;
         ensure!(
             snapshot.schema == SCHEMA,
             "Reader source bank schema mismatch"
@@ -823,14 +949,11 @@ impl Snapshot {
                 "Missing cached source or unreadable entry for {path:?}"
             );
         }
-        for (path, source) in &snapshot.sources {
+        for path in snapshot.sources.keys() {
             ensure!(
                 relative(path) && notes.contains(path),
                 "Invalid cached source identity {path:?}"
             );
-            STANDARD
-                .decode(&source.bytes)
-                .with_context(|| format!("Decode cached source {path:?}"))?;
         }
         Ok(snapshot)
     }
@@ -869,14 +992,104 @@ impl Snapshot {
         self.persisted.as_ref().is_some_and(|persisted| {
             persisted.snapshot_id == self.id
                 && persisted.search_generation == self.search_generation
-                && persisted.path == base.join("reader-snapshot.json")
-                && SourceRevision::read(&persisted.path)
-                    .is_ok_and(|now| now.matches_saved(&persisted.file))
+                && persisted.path == base.join(SNAPSHOT_FILE)
+                && SourceRevision::metadata(&persisted.path)
+                    .is_ok_and(|now| now.same_metadata(&persisted.file))
+                && binary::matches_persisted_header(
+                    &persisted.path,
+                    SCHEMA,
+                    &self.id,
+                    self.search_generation.as_deref(),
+                )
         })
     }
 
     pub fn source_revision(&self, path: &str) -> Option<&SourceRevision> {
         self.sources.get(path)?.stamp.as_ref()
+    }
+
+    pub fn has_source(&self, path: &str) -> bool {
+        self.sources.contains_key(path)
+    }
+
+    pub fn source_slice(&self, path: &str) -> Option<&[u8]> {
+        Some(self.sources.get(path)?.bytes.as_slice())
+    }
+
+    pub fn source_cow(&self, path: &str) -> Option<Cow<'_, str>> {
+        Some(self.sources.get(path)?.bytes.to_cow_str())
+    }
+
+    /// Cached display title extracted from the note's H1 or frontmatter `title:`.
+    pub fn display_title(&self, path: &str) -> Option<&str> {
+        self.sources.get(path)?.title.as_deref()
+    }
+
+    /// Resolve display titles for all notes using persisted titles with filename fallback.
+    pub fn display_titles(&self, notes: &[Note]) -> HashMap<String, String> {
+        let mut titles = HashMap::with_capacity(notes.len());
+        for note in notes {
+            let title = self
+                .display_title(&note.path)
+                .map(str::to_owned)
+                .unwrap_or_else(|| note.title.clone());
+            titles.insert(note.path.clone(), title);
+        }
+        titles
+    }
+
+    /// Build Tantivy search documents (and optional content-addressed generation
+    /// fingerprint) directly from cached bytes without Base64 decoding.
+    pub fn search_documents(
+        &self,
+        notes: &[Note],
+        compute_fingerprint: bool,
+        cancel: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<crate::search::SearchDocument>, Option<String>)> {
+        use sha2::{Digest, Sha256};
+        let mut fingerprint = compute_fingerprint.then(|| {
+            let mut fingerprint = Sha256::new();
+            fingerprint.update(b"reader-search-v2");
+            fingerprint
+        });
+        let mut documents = Vec::with_capacity(notes.len());
+        for note in notes {
+            cancel()?;
+            // Unreadable identities still affect link resolution in the index.
+            if let Some(fingerprint) = &mut fingerprint {
+                fingerprint.update(note.path.len().to_le_bytes());
+                fingerprint.update(note.path.as_bytes());
+            }
+            let Some(source) = self.source_slice(&note.path) else {
+                if let Some(fingerprint) = &mut fingerprint {
+                    fingerprint.update([0]);
+                }
+                continue;
+            };
+            if let Some(fingerprint) = &mut fingerprint {
+                fingerprint.update([1]);
+                fingerprint.update(source.len().to_le_bytes());
+                fingerprint.update(source);
+            }
+            documents.push(crate::search::SearchDocument {
+                path: note.path.clone(),
+                title: note.title.clone(),
+                text: String::from_utf8_lossy(source).into_owned(),
+            });
+        }
+        let generation = fingerprint.map(|fingerprint| format!("{:x}", fingerprint.finalize()));
+        Ok((documents, generation))
+    }
+
+    /// Collect lossy UTF-8 text for every note in `notes` that has cached bytes.
+    pub fn note_sources(&self, notes: &[Note]) -> HashMap<String, String> {
+        let mut out = HashMap::with_capacity(notes.len());
+        for note in notes {
+            if let Some(text) = self.source(&note.path) {
+                out.insert(note.path.clone(), text);
+            }
+        }
+        out
     }
 
     /// Every prepared Markdown document, including asset content used by embeds
@@ -902,20 +1115,21 @@ impl Snapshot {
     }
 
     pub fn sources(&self) -> Result<HashMap<String, Vec<u8>>> {
-        self.sources
+        Ok(self
+            .sources
             .iter()
-            .map(|(path, source)| Ok((path.clone(), STANDARD.decode(&source.bytes)?)))
-            .collect()
+            .map(|(path, source)| (path.clone(), source.bytes.as_slice().to_vec()))
+            .collect())
     }
 
-    /// Decode one canonical source, preserving its bytes for revision-aware projections.
+    /// Return one canonical source's exact raw bytes for revision-aware projections.
     pub fn source_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        STANDARD.decode(&self.sources.get(path)?.bytes).ok()
+        Some(self.sources.get(path)?.bytes.as_slice().to_vec())
     }
 
-    /// Decode only the selected primary note for the first usable Reader frame.
+    /// Return one note's lossy UTF-8 display text without Base64 decoding.
     pub fn source(&self, path: &str) -> Option<String> {
-        Some(String::from_utf8_lossy(&self.source_bytes(path)?).into_owned())
+        Some(self.sources.get(path)?.bytes.to_lossy_string())
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {
@@ -931,13 +1145,15 @@ impl Snapshot {
         );
         std::fs::create_dir_all(base)?;
         let mut file = tempfile::NamedTempFile::new_in(base)?;
-        write_json(file.as_file_mut(), self)?;
+        binary::encode_snapshot(file.as_file_mut(), self)?;
         ensure!(
             file.as_file().metadata()?.len() <= MAX_BYTES,
             "Snapshot exceeds size limit"
         );
         file.flush()?;
-        file.persist(base.join("reader-snapshot.json"))?;
+        file.persist(base.join(SNAPSHOT_FILE))?;
+        // Remove the superseded v6 JSON source bank only after atomic persist succeeds.
+        let _ = std::fs::remove_file(base.join(LEGACY_SNAPSHOT_FILE));
         Ok(())
     }
 }
@@ -980,7 +1196,7 @@ pub fn reconcile_with_reader(
     {
         checkpoint("Checking notes", count)?;
         bank.insert(
-            &note.path,
+            note.path.clone(),
             check_source(&canonical, &note.path, previous, force_read, read),
         );
     }
@@ -1060,16 +1276,18 @@ fn reconcile_parallel_prioritized_with_reader(
             entry.path.to_ascii_lowercase().ends_with(".md") && entry.kind != EntryKind::Directory
         })
         .collect();
-    work.sort_by_key(|note| {
-        priority
-            .iter()
-            .position(|path| {
-                path == &note.path
-                    || (path == "/" && !note.path.contains('/'))
-                    || (path.ends_with('/') && note.path.starts_with(path))
-            })
-            .unwrap_or(priority.len())
-    });
+    if !priority.is_empty() {
+        work.sort_by_key(|note| {
+            priority
+                .iter()
+                .position(|path| {
+                    path == &note.path
+                        || (path == "/" && !note.path.contains('/'))
+                        || (path.ends_with('/') && note.path.starts_with(path))
+                })
+                .unwrap_or(priority.len())
+        });
+    }
     let notes = &work;
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
@@ -1101,7 +1319,7 @@ fn reconcile_parallel_prioritized_with_reader(
                 checkpoint("Checking notes", completed)?;
                 match receive.recv_timeout(std::time::Duration::from_millis(20)) {
                     Ok((path, result)) => {
-                        bank.insert(&path, result);
+                        bank.insert(path, result);
                         completed += 1;
                         if completed.is_multiple_of(64) {
                             std::thread::yield_now();
@@ -1202,10 +1420,7 @@ fn check_source(
             let stamp = before
                 .zip(after)
                 .and_then(|(before, after)| after.verified_after_read(&before, &bytes));
-            result.source = Some(Source {
-                stamp,
-                bytes: STANDARD.encode(bytes),
-            });
+            result.source = Some(Source::from_bytes(stamp, bytes));
         }
         Err(error) if super::cloud_read_error(&error) => {
             result.cloud_placeholder = Some(path);
@@ -1229,9 +1444,9 @@ struct CheckedSources {
     stats: ReconcileStats,
 }
 impl CheckedSources {
-    fn insert(&mut self, path: &str, checked: CheckedSource) {
+    fn insert(&mut self, path: String, checked: CheckedSource) {
         if let Some(source) = checked.source {
-            self.sources.insert(path.into(), source);
+            self.sources.insert(path, source);
         }
         self.unreadable.extend(checked.unreadable);
         self.cloud_placeholders.extend(checked.cloud_placeholder);
@@ -1268,44 +1483,74 @@ fn finish_reconcile(
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
     vault.finish_scan_report();
     // A reread is not necessarily a content change (replay/metadata may have
-    // invalidated a stamp). Compare cached bytes, including readable membership.
+    // invalidated a stamp). Compare cached bytes in lockstep with O(1) Arc::ptr_eq
+    // for unchanged reused sources, including readable membership.
     let mut affected = std::collections::BTreeSet::new();
     if let Some(old) = previous {
-        for path in old.sources.keys().chain(sources.keys()) {
-            if old.sources.get(path).map(|s| &s.bytes) != sources.get(path).map(|s| &s.bytes) {
-                affected.insert(path.clone());
+        let mut old_iter = old.sources.iter().peekable();
+        let mut new_iter = sources.iter().peekable();
+        loop {
+            match (old_iter.peek(), new_iter.peek()) {
+                (Some(&(old_path, old_src)), Some(&(new_path, new_src))) => {
+                    match old_path.cmp(new_path) {
+                        std::cmp::Ordering::Equal => {
+                            if old_src.bytes != new_src.bytes {
+                                affected.insert(new_path.clone());
+                            }
+                            old_iter.next();
+                            new_iter.next();
+                        }
+                        std::cmp::Ordering::Less => {
+                            affected.insert(old_path.clone());
+                            old_iter.next();
+                        }
+                        std::cmp::Ordering::Greater => {
+                            affected.insert(new_path.clone());
+                            new_iter.next();
+                        }
+                    }
+                }
+                (Some(&(old_path, _)), None) => {
+                    affected.insert(old_path.clone());
+                    old_iter.next();
+                }
+                (None, Some(&(new_path, _))) => {
+                    affected.insert(new_path.clone());
+                    new_iter.next();
+                }
+                (None, None) => break,
             }
         }
     }
     // Inventory changes can alter unresolved/ambiguous destinations in otherwise
     // unchanged sources. Include conservative syntax candidates only for those
     // identities; ordinary content edits never build a second all-source index.
-    let topology: std::collections::BTreeSet<_> = previous.map_or_else(Default::default, |old| {
-        let old_entries: std::collections::BTreeSet<_> = old
-            .entries
-            .iter()
-            .map(|entry| (&entry.path, entry.kind as u8))
-            .collect();
-        let new_entries: std::collections::BTreeSet<_> = vault
-            .entries
-            .iter()
-            .map(|entry| (&entry.path, entry.kind as u8))
-            .collect();
-        old_entries
-            .symmetric_difference(&new_entries)
-            .map(|(path, _)| (*path).clone())
-            .collect()
-    });
+    let topology: std::collections::BTreeSet<_> = match previous {
+        Some(old) if old.entries != vault.entries => {
+            let old_entries: std::collections::BTreeSet<_> = old
+                .entries
+                .iter()
+                .map(|entry| (&entry.path, entry.kind as u8))
+                .collect();
+            let new_entries: std::collections::BTreeSet<_> = vault
+                .entries
+                .iter()
+                .map(|entry| (&entry.path, entry.kind as u8))
+                .collect();
+            old_entries
+                .symmetric_difference(&new_entries)
+                .map(|(path, _)| (*path).clone())
+                .collect()
+        }
+        _ => Default::default(),
+    };
     let content_unchanged = affected.is_empty();
     if let Some(old) = previous {
         vault.aliases = old.aliases.clone();
         let mut names = std::collections::BTreeSet::new();
         for path in &affected {
             let before = vault.aliases.get(path).cloned().unwrap_or_default();
-            let raw = sources
-                .get(path)
-                .and_then(|s| STANDARD.decode(&s.bytes).ok())
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            let raw = sources.get(path).map(|s| s.bytes.to_lossy_string());
             if vault.update_aliases(path, raw.as_deref()) {
                 names.extend(before);
                 names.extend(vault.aliases.get(path).into_iter().flatten().cloned());
@@ -1350,22 +1595,24 @@ fn finish_reconcile(
             .or_else(|| (affected.len() >= limit).then_some("referrer_limit")),
     };
     stats.graph_reused = stats.graph_refresh.rebuild_reason.is_none();
-    if stats.graph_reused {
-        vault.backlink_map = previous.unwrap().links.clone();
-        if !affected.is_empty() {
+    let reused_links = if stats.graph_reused {
+        let old_links = &previous.unwrap().links;
+        vault.backlink_map = (**old_links).clone();
+        let kept = affected.is_empty();
+        if !kept {
             checkpoint("Preparing backlinks", 0)?;
             vault.refresh_backlinks_from(&affected, checkpoint, |path| {
-                let bytes = STANDARD.decode(&sources.get(path)?.bytes).ok()?;
-                Some(String::from_utf8_lossy(&bytes).into_owned())
+                Some(sources.get(path)?.bytes.to_lossy_string())
             })?;
         }
         stats.affected = affected;
+        kept.then(|| old_links.clone())
     } else {
         vault.build_backlinks_from(checkpoint, |path| {
-            let bytes = STANDARD.decode(&sources.get(path)?.bytes).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+            Some(sources.get(path)?.bytes.to_lossy_string())
         })?;
-    }
+        None
+    };
     let unreadable = cached_availability(&vault);
     // An unchanged vault keeps the persisted snapshot's identity, so the source
     // bank need not be re-serialised. Identical bytes alone are not enough:
@@ -1378,6 +1625,7 @@ fn finish_reconcile(
             && old.folders == **vault.folders()
             && old.entries == vault.entries
             && old.unreadable == unreadable
+            && old.sources.len() == sources.len()
             && old
                 .sources
                 .iter()
@@ -1391,7 +1639,7 @@ fn finish_reconcile(
         nested_boundaries: vault.nested_boundaries().clone(),
         id: unchanged.map_or_else(|| uuid::Uuid::new_v4().to_string(), |old| old.id.clone()),
         entries: vault.entries.clone(),
-        links: vault.backlink_map.clone(),
+        links: reused_links.unwrap_or_else(|| Arc::new(vault.backlink_map.clone())),
         aliases: vault.aliases.clone(),
         sources,
         unreadable,
@@ -1403,6 +1651,45 @@ fn finish_reconcile(
         persisted: unchanged.and_then(|old| old.persisted.clone()),
     };
     Ok((vault, snapshot, stats))
+}
+
+/// Fast prefix verification for `reader-startup.json`: when the source bank is
+/// already persisted unchanged, matching `(schema, source_id, search_generation,
+/// primary_path, root)` at the start of the file proves the manifest already
+/// matches without re-serialising and comparing the whole inventory/graph JSON.
+fn startup_manifest_matches(base: &Path, snapshot: &Snapshot, primary_path: Option<&str>) -> bool {
+    let path = base.join("reader-startup.json");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return false;
+    }
+    let Ok(mut prefix) = serde_json::to_vec(&StartupIdentityPrefix {
+        schema: SCHEMA,
+        source_id: Some(&snapshot.id),
+        search_generation: snapshot.search_generation.as_deref(),
+        primary_path,
+        root: &snapshot.root,
+    }) else {
+        return false;
+    };
+    if prefix.pop() != Some(b'}') {
+        return false;
+    }
+    prefix.push(b',');
+    if meta.len() <= prefix.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let mut actual = vec![0u8; prefix.len()];
+    if file.read_exact(&mut actual).is_err() || actual != prefix {
+        return false;
+    }
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] == b'}'
 }
 
 pub fn save_complete(snapshot: &Snapshot, vault: &Vault, base: &Path) -> Result<()> {
@@ -1424,27 +1711,38 @@ pub fn save_provisional(
         vault.inventory_scanned && super::canonical_root(&vault.root)? == snapshot.root,
         "Cannot cache unfinished/foreign inventory"
     );
-    if !snapshot.is_persisted_in(base) {
+    let bank_unchanged = snapshot.is_persisted_in(base);
+    if !bank_unchanged {
         snapshot.save(base)?;
+    }
+    let primary_path = primary.filter(|path| snapshot.sources.contains_key(*path));
+    if bank_unchanged && startup_manifest_matches(base, snapshot, primary_path) {
+        return Ok(());
     }
     let startup = StartupSnapshot {
         schema: SCHEMA,
+        source_id: Some(snapshot.id.clone()),
+        search_generation: snapshot.search_generation.clone(),
+        primary_path: primary_path.map(str::to_owned),
         root: snapshot.root.clone(),
         folders: snapshot.folders.clone(),
         nested_boundaries: snapshot.nested_boundaries.clone(),
         entries: snapshot.entries.clone(),
-        links: snapshot.links.clone(),
+        links: (*snapshot.links).clone(),
         aliases: snapshot.aliases.clone(),
         unreadable: snapshot.unreadable.clone(),
-        primary: primary.and_then(|path| {
-            snapshot
-                .sources
-                .get(path)
-                .cloned()
-                .map(|source| (path.to_owned(), source))
+        primary: primary_path.and_then(|path| {
+            snapshot.sources.get(path).map(|source| {
+                (
+                    path.to_owned(),
+                    Source {
+                        stamp: source.stamp.clone(),
+                        bytes: source.bytes.clone(),
+                        title: None,
+                    },
+                )
+            })
         }),
-        source_id: Some(snapshot.id.clone()),
-        search_generation: snapshot.search_generation.clone(),
         previous: None,
         latest: None,
     };
@@ -2268,14 +2566,15 @@ mod tests {
         std::fs::write(root.join("last.md"), &primary).unwrap();
         let (vault, snapshot, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         save_provisional(&snapshot, &vault, &cache, Some("last.md")).unwrap();
+        let startup_control = StartupSnapshot::load(&cache, &root).unwrap();
         let mut control = tempfile::NamedTempFile::new_in(&cache).unwrap();
         let start = std::time::Instant::now();
-        serde_json::to_writer(&mut control, &snapshot).unwrap();
+        serde_json::to_writer(&mut control, &startup_control).unwrap();
         control.flush().unwrap();
         let unbuffered_ms = start.elapsed().as_secs_f64() * 1000.;
         let mut buffered = tempfile::NamedTempFile::new_in(&cache).unwrap();
         let start = std::time::Instant::now();
-        write_json(buffered.as_file_mut(), &snapshot).unwrap();
+        write_json(buffered.as_file_mut(), &startup_control).unwrap();
         let buffered_ms = start.elapsed().as_secs_f64() * 1000.;
         assert_eq!(
             std::fs::read(control.path()).unwrap(),
@@ -2458,7 +2757,7 @@ mod tests {
         );
         assert!(loaded.source_revision("Denied.md").is_none());
         // A corrupt/unavailable large source bank must not gate the startup frame.
-        std::fs::write(cache.join("reader-snapshot.json"), "unavailable bank").unwrap();
+        std::fs::write(cache.join(SNAPSHOT_FILE), "unavailable bank").unwrap();
         let startup = StartupSnapshot::load(&cache, &root).unwrap();
         assert_eq!(
             startup.source("Last.md").as_deref(),
@@ -2659,7 +2958,8 @@ mod tests {
         };
         let source = Source {
             stamp: Some(coarse.clone()),
-            bytes: STANDARD.encode("old!"),
+            bytes: SharedBytes::from_vec(b"old!".to_vec()),
+            title: None,
         };
         let mut diagnostics = ReuseDiagnostics::default();
         assert!(
@@ -2700,7 +3000,8 @@ mod tests {
         };
         let source = Source {
             stamp: Some(saved.clone()),
-            bytes: STANDARD.encode("old!"),
+            bytes: SharedBytes::from_vec(b"old!".to_vec()),
+            title: None,
         };
         // Deterministically model the same file aging out of the content-check
         // window: metadata is identical; the current native observation omits
@@ -2815,19 +3116,13 @@ mod tests {
 
         let (vault, cold, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         save_complete(&cold, &vault, &cache).unwrap();
-        crossing_window(&cache.join("reader-snapshot.json"), || {
+        crossing_window(&cache.join(SNAPSHOT_FILE), || {
             let loaded = Snapshot::load_checked(&cache, &root).unwrap();
             assert!(
                 loaded.is_persisted_in(&cache),
                 "stable bank retains its persisted identity"
             );
-            assert!(loaded
-                .persisted
-                .as_ref()
-                .unwrap()
-                .file
-                .content_hash
-                .is_some());
+            assert!(loaded.persisted.is_some());
         });
     }
 
@@ -2959,7 +3254,7 @@ mod tests {
         assert!(Snapshot::load(&cache, temp.path()).is_none());
         vault.inventory_complete = false;
         assert!(save_complete(&snapshot, &vault, &cache).is_err());
-        std::fs::write(cache.join("reader-snapshot.json"), b"broken").unwrap();
+        std::fs::write(cache.join(SNAPSHOT_FILE), b"broken").unwrap();
         assert!(Snapshot::load(&cache, &root).is_none());
         let mut bad = snapshot;
         bad.entries[0].path = "../outside.md".into();
@@ -3473,6 +3768,272 @@ mod tests {
         assert_ne!(
             after_delta.id, changed.id,
             "delta-applied bank is rewritten"
+        );
+    }
+
+    #[test]
+    fn persisted_titles_invalidate_on_h1_and_frontmatter_title_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("h1.md"), "# Initial H1\n\nbody").unwrap();
+        std::fs::write(
+            root.join("fm.md"),
+            "---\ntitle: Initial Frontmatter\n---\n\nbody without heading",
+        )
+        .unwrap();
+        std::fs::write(root.join("plain.md"), "just body").unwrap();
+        std::fs::write(root.join("stable.md"), "# Unchanged Title\n\nbody").unwrap();
+
+        let (vault, cold, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(cold.display_title("h1.md"), Some("Initial H1"));
+        assert_eq!(cold.display_title("fm.md"), Some("Initial Frontmatter"));
+        assert_eq!(cold.display_title("plain.md"), None);
+        assert_eq!(cold.display_title("stable.md"), Some("Unchanged Title"));
+        let titles = cold.display_titles(&vault.notes);
+        assert_eq!(titles["h1.md"], "Initial H1");
+        assert_eq!(titles["fm.md"], "Initial Frontmatter");
+        assert_eq!(titles["plain.md"], "plain");
+        assert_eq!(titles["stable.md"], "Unchanged Title");
+        save_provisional(&cold, &vault, &cache, Some("h1.md")).unwrap();
+
+        // Unchanged reload preserves persisted titles without rereading sources.
+        let reloaded = Snapshot::load_checked(&cache, &root).unwrap();
+        assert_eq!(reloaded.display_title("h1.md"), Some("Initial H1"));
+        assert_eq!(reloaded.display_title("fm.md"), Some("Initial Frontmatter"));
+        assert_eq!(reloaded.display_title("plain.md"), None);
+        assert_eq!(reloaded.display_title("stable.md"), Some("Unchanged Title"));
+
+        // Edit H1 and frontmatter `title:`; leave `stable.md` untouched.
+        std::fs::write(root.join("h1.md"), "# Updated H1\n\nbody").unwrap();
+        std::fs::write(
+            root.join("fm.md"),
+            "---\ntitle: Updated Frontmatter\n---\n\nbody without heading",
+        )
+        .unwrap();
+        let (vault, updated, stats) =
+            reconcile(&root, Some(&reloaded), false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (2, 2));
+        assert_eq!(updated.display_title("h1.md"), Some("Updated H1"));
+        assert_eq!(updated.display_title("fm.md"), Some("Updated Frontmatter"));
+        assert_eq!(updated.display_title("stable.md"), Some("Unchanged Title"));
+        save_provisional(&updated, &vault, &cache, Some("h1.md")).unwrap();
+
+        let saved = Snapshot::load_checked(&cache, &root).unwrap();
+        assert_eq!(saved.display_title("h1.md"), Some("Updated H1"));
+        assert_eq!(saved.display_title("fm.md"), Some("Updated Frontmatter"));
+
+        // H1 added over frontmatter wins; removing H1 falls back to frontmatter;
+        // removing both falls back to None (filename stem). Verify via incremental + delta reload!
+        let mut state = incremental::State::new(vault, saved);
+        std::fs::write(
+            root.join("fm.md"),
+            "---\ntitle: Updated Frontmatter\n---\n# Body H1 Wins\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("h1.md"), "No heading anymore\n").unwrap();
+        state
+            .apply(
+                &crate::Changes {
+                    changed: std::collections::BTreeSet::from(["fm.md".into(), "h1.md".into()]),
+                    ..Default::default()
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(state.snapshot.display_title("fm.md"), Some("Body H1 Wins"));
+        assert_eq!(state.snapshot.display_title("h1.md"), None);
+        state.persist_delta(&cache).unwrap();
+        let with_delta = Snapshot::load_checked(&cache, &root).unwrap();
+        assert_eq!(with_delta.display_title("fm.md"), Some("Body H1 Wins"));
+        assert_eq!(with_delta.display_title("h1.md"), None);
+        assert_eq!(
+            with_delta.display_title("stable.md"),
+            Some("Unchanged Title")
+        );
+    }
+
+    #[test]
+    fn old_version_cache_is_clean_miss_rebuilds_and_cleans_up_legacy_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(root.join("a.md"), "# Alpha\n[[b]]").unwrap();
+        std::fs::write(root.join("b.md"), "# Beta").unwrap();
+
+        // 1. Legacy v6 JSON source bank without binary file -> clean miss + full rebuild + cleanup.
+        let legacy = cache.join(LEGACY_SNAPSHOT_FILE);
+        std::fs::write(&legacy, r#"{"schema":6,"root":"/old","id":"legacy"}"#).unwrap();
+        assert!(Snapshot::load(&cache, &root).is_none());
+        let (vault, rebuilt, stats) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (2, 0));
+        save_provisional(&rebuilt, &vault, &cache, Some("a.md")).unwrap();
+        assert!(cache.join(SNAPSHOT_FILE).is_file());
+        assert!(
+            !legacy.exists(),
+            "superseded reader-snapshot.json removed after atomic persist"
+        );
+        let loaded = Snapshot::load_checked(&cache, &root).unwrap();
+        assert_eq!(loaded.display_title("a.md"), Some("Alpha"));
+
+        // 2. Old binary format version inside reader-snapshot.bin -> clean miss + full rebuild.
+        let bin = cache.join(SNAPSHOT_FILE);
+        let mut old_fmt = std::fs::read(&bin).unwrap();
+        old_fmt[8..12].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&bin, &old_fmt).unwrap();
+        assert!(Snapshot::load(&cache, &root).is_none());
+        let (vault, rebuilt2, stats) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (2, 0));
+        save_provisional(&rebuilt2, &vault, &cache, Some("a.md")).unwrap();
+        assert_eq!(
+            Snapshot::load_checked(&cache, &root)
+                .unwrap()
+                .display_title("b.md"),
+            Some("Beta")
+        );
+
+        // 3. Old schema version in valid binary envelope -> clean miss + full rebuild.
+        let mut old_schema = rebuilt2.clone();
+        old_schema.schema = SCHEMA - 1;
+        old_schema.save(&cache).unwrap();
+        assert!(Snapshot::load(&cache, &root).is_none());
+        let (vault, rebuilt3, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        save_provisional(&rebuilt3, &vault, &cache, Some("a.md")).unwrap();
+        assert!(Snapshot::load(&cache, &root).is_some());
+    }
+
+    #[test]
+    fn corrupt_and_truncated_binary_caches_are_clean_misses_and_rebuild_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.md"), "# Healthy Note\n\nbody").unwrap();
+
+        let (vault, cold, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        save_provisional(&cold, &vault, &cache, Some("note.md")).unwrap();
+        let bin = cache.join(SNAPSHOT_FILE);
+        let good = std::fs::read(&bin).unwrap();
+        assert!(good.len() > 32, "positive control: valid binary bank");
+
+        let mut bad_magic = good.clone();
+        bad_magic[0] = b'X';
+        let mut bogus_header_len = good.clone();
+        bogus_header_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut trailing = good.clone();
+        trailing.push(0xAA);
+        let mut bad_payload: Vec<Vec<u8>> = vec![
+            vec![],
+            good[..4].to_vec(),
+            good[..16].to_vec(),
+            good[..24].to_vec(),
+            good[..good.len() / 2].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            bad_magic,
+            bogus_header_len,
+            trailing,
+        ];
+        // Corrupt the final source payload length to trigger bounds rejection without OOM.
+        let mut bad_entries_count = good.clone();
+        let header_len = u32::from_le_bytes(good[12..16].try_into().unwrap()) as usize;
+        let entries_offset = 16 + header_len;
+        bad_entries_count[entries_offset..entries_offset + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        bad_payload.push(bad_entries_count);
+
+        for (case, payload) in bad_payload.iter().enumerate() {
+            std::fs::write(&bin, payload).unwrap();
+            assert!(
+                Snapshot::load(&cache, &root).is_none(),
+                "corrupt case {case} must be a clean miss"
+            );
+            assert!(
+                Snapshot::load_checked(&cache, &root).is_err(),
+                "corrupt case {case} must fail load_checked"
+            );
+        }
+
+        // Full rebuild succeeds and leaves no stray temp files in cache dir.
+        let (rebuilt_vault, rebuilt, stats) =
+            reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        assert_eq!((stats.read, stats.reused), (1, 0));
+        save_provisional(&rebuilt, &rebuilt_vault, &cache, Some("note.md")).unwrap();
+        let recovered = Snapshot::load_checked(&cache, &root).unwrap();
+        assert_eq!(recovered.display_title("note.md"), Some("Healthy Note"));
+        assert_eq!(
+            recovered.source("note.md").as_deref(),
+            Some("# Healthy Note\n\nbody")
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no stray temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn startup_manifest_skips_rewrite_only_when_snapshot_and_primary_are_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let cache = temp.path().join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.md"), "# A").unwrap();
+        std::fs::write(root.join("b.md"), "# B").unwrap();
+
+        let (vault, cold, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        save_provisional(&cold, &vault, &cache, Some("a.md")).unwrap();
+        let startup_path = cache.join("reader-startup.json");
+        let initial_rev = SourceRevision::metadata(&startup_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Same persisted snapshot + same primary -> manifest is NOT rewritten.
+        let loaded = Snapshot::load_checked(&cache, &root).unwrap();
+        let (warm_vault, warm, _) =
+            reconcile(&root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
+        save_provisional(&warm, &warm_vault, &cache, Some("a.md")).unwrap();
+        assert!(
+            SourceRevision::metadata(&startup_path)
+                .unwrap()
+                .same_metadata(&initial_rev),
+            "unchanged primary skips reader-startup.json rewrite"
+        );
+
+        // Changing primary note -> manifest IS rewritten.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        save_provisional(&warm, &warm_vault, &cache, Some("b.md")).unwrap();
+        assert!(
+            !SourceRevision::metadata(&startup_path)
+                .unwrap()
+                .same_metadata(&initial_rev),
+            "changed primary rewrites reader-startup.json"
+        );
+        let manifest = StartupSnapshot::load(&cache, &root).unwrap();
+        assert_eq!(manifest.source("b.md").as_deref(), Some("# B"));
+
+        // Editing a note -> manifest IS rewritten even with same primary.
+        let after_b_rev = SourceRevision::metadata(&startup_path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("b.md"), "# B edited").unwrap();
+        let loaded = Snapshot::load_checked(&cache, &root).unwrap();
+        let (edited_vault, edited, _) =
+            reconcile(&root, Some(&loaded), false, &mut |_, _| Ok(())).unwrap();
+        save_provisional(&edited, &edited_vault, &cache, Some("b.md")).unwrap();
+        assert!(
+            !SourceRevision::metadata(&startup_path)
+                .unwrap()
+                .same_metadata(&after_b_rev),
+            "edited note rewrites reader-startup.json"
+        );
+        assert_eq!(
+            StartupSnapshot::load(&cache, &root)
+                .unwrap()
+                .source("b.md")
+                .as_deref(),
+            Some("# B edited")
         );
     }
 }
