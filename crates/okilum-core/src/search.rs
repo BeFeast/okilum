@@ -410,11 +410,11 @@ impl Ord for RankedDoc {
 }
 
 #[inline]
-fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
+fn pruning_threshold(worst: &RankedDoc, max_boost: f32, score_bias: f32) -> Score {
     if !worst.score.is_finite() || worst.score <= 0.0 {
         return Score::MIN;
     }
-    if max_boost == 1.0 {
+    if max_boost == 1.0 && score_bias == 0.0 {
         if worst.date_rank == u32::MAX {
             // Within a segment, `doc_id` increases monotonically and `u32::MAX`
             // is the highest possible `date_rank`, so only a strictly higher
@@ -425,9 +425,30 @@ fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
             // or undated rank can displace `worst`.
             worst.score.next_down()
         }
+    } else if max_boost == 1.0 {
+        // Keep every `raw_score` whose biased score `(raw_score + score_bias)` can
+        // displace `worst` (strictly greater if `date_rank == u32::MAX`, or `>=`
+        // otherwise, i.e. strictly greater than `worst.score.next_down()`).
+        let target = if worst.date_rank == u32::MAX {
+            worst.score
+        } else {
+            worst.score.next_down()
+        };
+        if !target.is_finite() || target < score_bias {
+            return Score::MIN;
+        }
+        let mut t = target - score_bias;
+        while t > 0.0 && (t + score_bias).total_cmp(&target).is_gt() {
+            t = t.next_down();
+        }
+        if (t + score_bias).total_cmp(&target).is_gt() {
+            Score::MIN
+        } else {
+            t
+        }
     } else {
-        let mut t = (worst.score / max_boost).next_down();
-        while t > 0.0 && (t * max_boost).total_cmp(&worst.score).is_ge() {
+        let mut t = ((worst.score - score_bias) / max_boost).next_down();
+        while t > 0.0 && (t * max_boost + score_bias).total_cmp(&worst.score).is_ge() {
             t = t.next_down();
         }
         if t.is_finite() && t > 0.0 {
@@ -441,6 +462,7 @@ fn pruning_threshold(worst: &RankedDoc, max_boost: f32) -> Score {
 struct RankedCollector {
     limit: usize,
     plain_text: bool,
+    score_bias: f32,
     now: i64,
     snapshot: Arc<SnapshotCache>,
     path_filter: Arc<PathFilter>,
@@ -449,6 +471,7 @@ struct RankedCollector {
 struct RankedSegmentCollector {
     limit: usize,
     segment_ord: SegmentOrdinal,
+    score_bias: f32,
     now: i64,
     dates_col: Option<tantivy::columnar::Column<tantivy::DateTime>>,
     snapshot: Arc<SnapshotCache>,
@@ -477,6 +500,8 @@ impl SegmentCollector for RankedSegmentCollector {
                 .first(doc)
                 .map(|date| (self.now - date.into_timestamp_secs()) as f32 / 86_400.0);
             raw_score * recency_factor(age_days)
+        } else if self.score_bias != 0.0 {
+            raw_score + self.score_bias
         } else {
             raw_score
         };
@@ -520,6 +545,7 @@ impl Collector for RankedCollector {
         Ok(RankedSegmentCollector {
             limit: self.limit,
             segment_ord: segment_local_id,
+            score_bias: self.score_bias,
             now: self.now,
             dates_col,
             snapshot: Arc::clone(&self.snapshot),
@@ -561,6 +587,7 @@ impl Collector for RankedCollector {
         let cap = limit.min(reader.num_docs() as usize).min(1024);
         let mut heap: BinaryHeap<RankedDoc> = BinaryHeap::with_capacity(cap);
         let mut threshold = Score::MIN;
+        let score_bias = self.score_bias;
         let now = self.now;
 
         weight.for_each_pruning(Score::MIN, reader, &mut |doc, raw_score| {
@@ -577,6 +604,8 @@ impl Collector for RankedCollector {
                     .first(doc)
                     .map(|date| (now - date.into_timestamp_secs()) as f32 / 86_400.0);
                 raw_score * recency_factor(age_days)
+            } else if score_bias != 0.0 {
+                raw_score + score_bias
             } else {
                 raw_score
             };
@@ -593,7 +622,7 @@ impl Collector for RankedCollector {
             if heap.len() < limit {
                 heap.push(cand);
                 if heap.len() == limit {
-                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost, score_bias);
                 }
             } else {
                 let mut updated = false;
@@ -604,7 +633,7 @@ impl Collector for RankedCollector {
                     }
                 }
                 if updated {
-                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost);
+                    threshold = pruning_threshold(heap.peek().unwrap(), max_boost, score_bias);
                 }
             }
             threshold
@@ -969,6 +998,10 @@ enum PreparedNeedle {
         bytes: Vec<u8>,
         first_lower: u8,
         first_upper: u8,
+        /// True when `bytes` contains `'k'` or `'i'`, the only ASCII letters
+        /// reachable by `str::to_lowercase()` from non-ASCII code points
+        /// (`\u{212A}` Kelvin sign -> `k`, `\u{0130}` dotted capital I -> `i\u{0307}`).
+        has_unicode_ascii_fold: bool,
     },
     Caseless {
         finder: Box<memchr::memmem::Finder<'static>>,
@@ -977,8 +1010,33 @@ enum PreparedNeedle {
         chars: Vec<char>,
         lead_bytes: [u8; 2],
         lead_len: usize,
+        lower: String,
+        has_unicode_ascii_fold: bool,
     },
     General(String),
+}
+
+#[inline]
+fn body_has_unicode_to_ascii_lowercase(body: &str) -> bool {
+    !body.is_ascii() && (body.contains('\u{212A}') || body.contains('\u{0130}'))
+}
+
+fn find_via_lower_cache(
+    body: &str,
+    needle_lower: &str,
+    lower_cache: &mut Option<String>,
+) -> Option<usize> {
+    let lower = lower_cache.get_or_insert_with(|| body.to_lowercase());
+    let pos = lower.find(needle_lower)?;
+    // Lowercasing can change byte lengths; translate back to source bytes.
+    let mut lower_offset = 0;
+    for (at, ch) in body.char_indices() {
+        if lower_offset >= pos {
+            return Some(at);
+        }
+        lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    Some(body.len())
 }
 
 impl PreparedNeedle {
@@ -987,10 +1045,12 @@ impl PreparedNeedle {
             let bytes = lower.into_bytes();
             let first_lower = bytes[0];
             let first_upper = first_lower.to_ascii_uppercase();
+            let has_unicode_ascii_fold = bytes.iter().any(|&b| b == b'k' || b == b'i');
             return Self::Ascii {
                 bytes,
                 first_lower,
                 first_upper,
+                has_unicode_ascii_fold,
             };
         }
         if lower.chars().all(is_caseless_char) {
@@ -1021,10 +1081,13 @@ impl PreparedNeedle {
                 let b = first.encode_utf8(&mut enc).as_bytes()[0];
                 ([b, b], 1)
             };
+            let has_unicode_ascii_fold = chars.iter().any(|&c| c == 'k' || c == 'i');
             return Self::SimpleUnicode {
                 chars,
                 lead_bytes,
                 lead_len,
+                lower,
+                has_unicode_ascii_fold,
             };
         }
         Self::General(lower)
@@ -1036,7 +1099,12 @@ impl PreparedNeedle {
                 bytes,
                 first_lower,
                 first_upper,
+                has_unicode_ascii_fold,
             } => {
+                if *has_unicode_ascii_fold && body_has_unicode_to_ascii_lowercase(body) {
+                    let needle = std::str::from_utf8(bytes).expect("ASCII needle");
+                    return find_via_lower_cache(body, needle, lower_cache);
+                }
                 let hay = body.as_bytes();
                 let n = bytes.len();
                 if hay.len() < n {
@@ -1063,7 +1131,12 @@ impl PreparedNeedle {
                 chars,
                 lead_bytes,
                 lead_len,
+                lower,
+                has_unicode_ascii_fold,
             } => {
+                if *has_unicode_ascii_fold && body_has_unicode_to_ascii_lowercase(body) {
+                    return find_via_lower_cache(body, lower.as_str(), lower_cache);
+                }
                 let hay = body.as_bytes();
                 let mut pos = 0;
                 while pos < hay.len() {
@@ -1093,19 +1166,7 @@ impl PreparedNeedle {
                 }
                 None
             }
-            Self::General(needle) => {
-                let lower = lower_cache.get_or_insert_with(|| body.to_lowercase());
-                let pos = lower.find(needle.as_str())?;
-                // Lowercasing can change byte lengths; translate back to source bytes.
-                let mut lower_offset = 0;
-                for (at, ch) in body.char_indices() {
-                    if lower_offset >= pos {
-                        return Some(at);
-                    }
-                    lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-                }
-                Some(body.len())
-            }
+            Self::General(needle) => find_via_lower_cache(body, needle.as_str(), lower_cache),
         }
     }
 }
@@ -2343,10 +2404,19 @@ impl Searcher {
         // Recency and name-date tie-breaking run inside a single Block-Max WAND
         // pass without `Count`, without a second search, and without stored-doc
         // reads for non-top-N documents (#3350).
+        // Preserve the exact `TermSetQuery` membership score (+1.0) that scoped
+        // syntax queries receive in `BooleanQuery::intersection`, while keeping
+        // plain-text membership zero-scored so recency scales lexical relevance.
+        let score_bias = if paths.is_some() && !plain_text {
+            1.0
+        } else {
+            0.0
+        };
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let collector = RankedCollector {
             limit,
             plain_text,
+            score_bias,
             now,
             snapshot,
             path_filter,
@@ -3213,5 +3283,335 @@ mod recency_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn scoped_syntax_queries_match_reference_scores_and_order_at_tie_boundaries() -> Result<()> {
+        use std::cmp::Reverse;
+        use tantivy::collector::Count;
+
+        let dir = tempfile::tempdir()?;
+        let docs = vec![
+            // Older dated note has higher lexical BM25 for `marker` (repeated 5x),
+            // newer dated note has lower lexical BM25 (1x). Under tiny boost
+            // `body:marker^0.00000001`, both scores + 1.0 round in f32 to 1.0, so
+            // the newer filename must win at limit 1 just as with `TermSetQuery`.
+            SearchDocument {
+                path: "archive/2025-01-01-older-strong.md".into(),
+                title: "Older Strong".into(),
+                text: "marker marker marker marker marker".into(),
+            },
+            SearchDocument {
+                path: "archive/2026-12-01-newer-weak.md".into(),
+                title: "Newer Weak".into(),
+                text: "marker filler prose to keep length longer than older note".into(),
+            },
+            SearchDocument {
+                path: "archive/2026-06-15-mid.md".into(),
+                title: "Mid".into(),
+                text: "marker marker ordinary prose".into(),
+            },
+            SearchDocument {
+                path: "archive/undated.md".into(),
+                title: "Undated".into(),
+                text: "marker alpha beta".into(),
+            },
+            SearchDocument {
+                path: "other/2026-12-31-excluded.md".into(),
+                title: "Excluded".into(),
+                text: "marker marker marker marker marker marker".into(),
+            },
+        ];
+        let engine = Searcher::build_documents(&docs, dir.path())?;
+        // Add a second segment via incremental batch commit to exercise multi-segment merge.
+        let vault = Vault::from_note_paths(["archive/2026-11-20-seg2.md".to_string()]);
+        engine.update_snapshot_batch(
+            &vault,
+            &[SearchDocument {
+                path: "archive/2026-11-20-seg2.md".into(),
+                title: "Seg2".into(),
+                text: "marker secondary segment prose".into(),
+            }],
+            &[],
+        )?;
+
+        let allowed = vec![
+            "archive/2025-01-01-older-strong.md".to_string(),
+            "archive/2026-12-01-newer-weak.md".to_string(),
+            "archive/2026-06-15-mid.md".to_string(),
+            "archive/2026-11-20-seg2.md".to_string(),
+        ];
+
+        // Reference implementation matching the exact pre-optimization `TermSetQuery`
+        // + `BooleanQuery` + `TopDocs` + cutoff `name_date` tie-break path.
+        let reference_scoped_syntax = |query: &str, limit: usize| -> Result<Vec<(String, f32)>> {
+            let widened = Searcher::widen_bare_dates(query);
+            let parsed = engine.parser().parse_query(&widened)?;
+            let searcher = engine.committed_searcher()?.searcher;
+            let ranked = engine.with_phrase_preference(parsed.box_clone(), query);
+            let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                allowed
+                    .iter()
+                    .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+            ));
+            let scoped = Box::new(tantivy::query::BooleanQuery::new(vec![
+                (tantivy::query::Occur::Must, ranked),
+                (tantivy::query::Occur::Must, filter),
+            ]));
+            let run = |q: &dyn Query| -> tantivy::Result<Vec<(f32, DocAddress)>> {
+                let lookahead = limit
+                    .saturating_add(1)
+                    .min(usize::try_from(searcher.num_docs()).unwrap_or(usize::MAX));
+                let (top, count) = searcher
+                    .search(q, &(TopDocs::with_limit(lookahead).order_by_score(), Count))?;
+                if top.len() > limit
+                    && top.len() < count
+                    && top[limit - 1].0.total_cmp(&top[limit].0).is_eq()
+                {
+                    return searcher.search(q, &TopDocs::with_limit(count).order_by_score());
+                }
+                Ok(top)
+            };
+            let mut top = run(&*scoped)?;
+            if top.is_empty() {
+                if let Ok(fuzzy) = engine.fuzzy_parser().parse_query(&widened) {
+                    let filter: Box<dyn Query> = Box::new(tantivy::query::TermSetQuery::new(
+                        allowed
+                            .iter()
+                            .map(|p| tantivy::Term::from_field_text(engine.f.path_id, p)),
+                    ));
+                    let scoped_fuzzy = Box::new(tantivy::query::BooleanQuery::new(vec![
+                        (tantivy::query::Occur::Must, fuzzy),
+                        (tantivy::query::Occur::Must, filter),
+                    ]));
+                    top = run(&*scoped_fuzzy)?;
+                }
+            }
+            if top.len() > limit && top[limit - 1].0.total_cmp(&top[limit].0).is_eq() {
+                let cutoff = top[limit - 1].0;
+                let first_tied = top.partition_point(|(s, _)| s.total_cmp(&cutoff).is_gt());
+                let mut tied = Vec::new();
+                for &(score, addr) in &top[first_tied..] {
+                    if !score.total_cmp(&cutoff).is_eq() {
+                        break;
+                    }
+                    let retrieved: TantivyDocument = searcher.doc(addr)?;
+                    let date: Option<Reverse<[u8; 10]>> = retrieved
+                        .get_first(engine.f.path_id)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::quick_open::name_date)
+                        .and_then(|d| d.as_bytes().try_into().ok())
+                        .map(Reverse);
+                    tied.push((date, addr));
+                }
+                tied.sort_by_key(|&(date, _)| date);
+                for (hit, (_, addr)) in top[first_tied..limit].iter_mut().zip(tied) {
+                    hit.1 = addr;
+                }
+            }
+            top.truncate(limit);
+            let mut out = Vec::with_capacity(top.len());
+            for (score, addr) in top {
+                let retrieved: TantivyDocument = searcher.doc(addr)?;
+                let path = retrieved
+                    .get_first(engine.f.path_id)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                out.push((path, score));
+            }
+            out.sort_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| {
+                    crate::quick_open::name_date(&a.0)
+                        .map(Reverse)
+                        .cmp(&crate::quick_open::name_date(&b.0).map(Reverse))
+                })
+            });
+            Ok(out)
+        };
+
+        for query in [
+            "body:marker^0.00000001",
+            "body:marker^0.0000001",
+            "body:marker",
+            "path:archive marker",
+            "path:archive",
+            "body:markez^0.00000001",
+        ] {
+            for limit in [1, 2, 3, 4, 10] {
+                let expected = reference_scoped_syntax(query, limit)?;
+                let actual: Vec<(String, f32)> = engine
+                    .search_in_paths(query, limit, &allowed)?
+                    .into_iter()
+                    .map(|h| (h.path, h.score))
+                    .collect();
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "len mismatch for query={query:?} limit={limit}"
+                );
+                for (i, ((ap, ascore), (ep, escore))) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        ap, ep,
+                        "path mismatch at idx {i} for query={query:?} limit={limit}: actual={actual:?} expected={expected:?}"
+                    );
+                    assert_eq!(
+                        ascore.to_bits(),
+                        escore.to_bits(),
+                        "score bits mismatch at idx {i} for query={query:?} limit={limit}: actual={ascore} expected={escore}"
+                    );
+                }
+            }
+        }
+        // Confirm the exact counterexample picks the newer dated note at limit 1.
+        let top1 = engine.search_in_paths("body:marker^0.00000001", 1, &allowed)?;
+        assert_eq!(top1[0].path, "archive/2026-12-01-newer-weak.md");
+        assert_eq!(top1[0].score.to_bits(), 1.0_f32.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn far_offset_unicode_lowercase_matches_keep_snippet_and_match_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pad = "Ordinary filler prose without the target word. ".repeat(70); // > 3 KB
+        let kelvin_body = format!("{pad}\nMeasurement line: 300 \u{212A}elvin recorded.\n{pad}");
+        let istanbul_body = format!("{pad}\nCity line: \u{0130}stanbul harbor.\n{pad}");
+        let mixed_body = format!("{pad}\nFirst \u{212A}elvin early.\n{pad}\nLater kelvin word.\n");
+        let engine = Searcher::build_documents(
+            &[
+                SearchDocument {
+                    path: "kelvin.md".into(),
+                    title: "Temperature".into(),
+                    text: kelvin_body.clone(),
+                },
+                SearchDocument {
+                    path: "istanbul.md".into(),
+                    title: "Travel".into(),
+                    text: istanbul_body.clone(),
+                },
+                SearchDocument {
+                    path: "mixed.md".into(),
+                    title: "Mixed".into(),
+                    text: mixed_body.clone(),
+                },
+            ],
+            dir.path(),
+        )?;
+
+        // Full search must find the far-offset Kelvin sign match in its snippet and highlight.
+        let hits = engine.search("kelvin", 10)?;
+        let kelvin_hit = hits
+            .iter()
+            .find(|h| h.path == "kelvin.md")
+            .expect("kelvin hit");
+        assert!(
+            kelvin_hit.snippet_html.contains("<b>\u{212A}elvin</b>"),
+            "snippet lost far-offset Kelvin highlight: {:?}",
+            kelvin_hit.snippet_html
+        );
+        assert_eq!(
+            crate::quick_open::matched_text(&kelvin_hit.snippet_html).as_deref(),
+            Some("\u{212A}elvin")
+        );
+
+        // When Kelvin sign precedes a later ASCII `kelvin`, the window must still land on
+        // the earlier Unicode match, matching `body.to_lowercase().find("kelvin")`.
+        let mixed_hit = hits
+            .iter()
+            .find(|h| h.path == "mixed.md")
+            .expect("mixed hit");
+        assert!(
+            mixed_hit.snippet_html.contains("<b>\u{212A}elvin</b>"),
+            "window skipped earlier Kelvin match: {:?}",
+            mixed_hit.snippet_html
+        );
+
+        // Dotted capital I (`\u{0130}` -> `"i\u{0307}"`): a query ending in ASCII `i`
+        // (e.g. `mi` matching `M\u{0130}`) matches `body.to_lowercase().find(...)`,
+        // while `istanbul` matches neither old nor new (combining dot sits after `i`).
+        let dotted_i_body = format!("{pad}\nCode word: M\u{0130} marker.\n{pad}");
+        let dotted_window = &dotted_i_body[snippet_window(
+            &dotted_i_body,
+            &SnippetQuery::from_query("mi"),
+            SNIPPET_WINDOW,
+        )];
+        assert!(
+            dotted_window.contains("M\u{0130}"),
+            "window missed far-offset dotted I match `mi`: {dotted_window:?}"
+        );
+        // Differential check against the old `body.to_lowercase().find(...)` window.
+        for (query, body) in [
+            ("kelvin", kelvin_body.as_str()),
+            ("kelvin", mixed_body.as_str()),
+            ("mi", dotted_i_body.as_str()),
+            ("istanbul", istanbul_body.as_str()),
+        ] {
+            let expected = {
+                let lower = body.to_lowercase();
+                let pos = lower.find(query).map(|lp| {
+                    let mut off = 0;
+                    for (at, ch) in body.char_indices() {
+                        if off >= lp {
+                            return at;
+                        }
+                        off += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    }
+                    body.len()
+                });
+                let start = match pos {
+                    Some(p) => p.saturating_sub(SNIPPET_WINDOW / 2).min(body.len()),
+                    None => 0,
+                };
+                let mut s = start;
+                while s > 0 && !body.is_char_boundary(s) {
+                    s -= 1;
+                }
+                let mut e = (s + SNIPPET_WINDOW).min(body.len());
+                while e < body.len() && !body.is_char_boundary(e) {
+                    e += 1;
+                }
+                s..e
+            };
+            let actual = snippet_window(body, &SnippetQuery::from_query(query), SNIPPET_WINDOW);
+            assert_eq!(
+                actual, expected,
+                "snippet_window diverged for query={query:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_unicode_lowercase_assumptions_hold_for_snippet_fast_paths() {
+        for ch in '\u{80}'..=char::MAX {
+            let lower: String = ch.to_lowercase().collect();
+            for lc in lower.chars() {
+                if lc.is_ascii() {
+                    assert!(
+                        matches!(ch, '\u{0130}' | '\u{212A}'),
+                        "unexpected non-ASCII char U+{:04X} lowercases to ASCII {:?}",
+                        ch as u32,
+                        lc
+                    );
+                    assert!(matches!(lc, 'i' | 'k'));
+                }
+                if lower != ch.to_string() {
+                    assert!(
+                        !is_caseless_char(lc),
+                        "char U+{:04X} lowercases into caseless range ({:?})",
+                        ch as u32,
+                        lc
+                    );
+                    if matches!(lc, 'а'..='я' | 'ё') {
+                        assert!(
+                            ('\u{0410}'..='\u{042F}').contains(&ch) || ch == 'Ё',
+                            "unexpected char U+{:04X} lowercases to Cyrillic {:?}",
+                            ch as u32,
+                            lc
+                        );
+                    }
+                }
+            }
+        }
     }
 }

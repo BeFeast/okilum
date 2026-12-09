@@ -390,9 +390,10 @@ struct PreparedQuery {
     first_upper: u8,
     nonws_chars: Vec<char>,
     nonws_ascii: Option<Vec<u8>>,
-    /// True when `nonws_ascii` contains `'k'` or `'i'`, the only ASCII letters
-    /// reachable by lowercasing non-ASCII Unicode code points (U+212A, U+0130).
-    has_k_or_i: bool,
+    /// True when `nonws_ascii` contains an ASCII byte reachable via NFC +
+    /// lowercase from a non-ASCII Unicode code point (`i` from U+0130, `k` from
+    /// U+212A, `;` from U+037E, `` ` `` from U+1FEF).
+    has_special_ascii: bool,
 }
 
 impl PreparedQuery {
@@ -408,9 +409,11 @@ impl PreparedQuery {
             .iter()
             .all(char::is_ascii)
             .then(|| nonws_chars.iter().map(|&c| c as u8).collect());
-        let has_k_or_i = nonws_ascii
-            .as_deref()
-            .is_some_and(|bytes| bytes.contains(&b'k') || bytes.contains(&b'i'));
+        let has_special_ascii = nonws_ascii.as_deref().is_some_and(|bytes| {
+            bytes
+                .iter()
+                .any(|&b| matches!(b, b'k' | b'i' | b';' | b'`'))
+        });
         Self {
             lower,
             is_ascii,
@@ -418,7 +421,7 @@ impl PreparedQuery {
             first_upper,
             nonws_chars,
             nonws_ascii,
-            has_k_or_i,
+            has_special_ascii,
         }
     }
 }
@@ -506,7 +509,7 @@ fn fuzzy_ascii_after_first(hay_tail: &[u8], wanted_tail: &[u8], mut gaps: i64) -
 /// `wanted` as a subsequence, avoiding Unicode lowercasing and NFC checks on
 /// non-matching Cyrillic/Hebrew/CJK paths.
 #[inline]
-fn non_ascii_may_match_ascii_subseq(hay: &[u8], wanted: &[u8], has_k_or_i: bool) -> bool {
+fn non_ascii_may_match_ascii_subseq(hay: &[u8], wanted: &[u8], has_special_ascii: bool) -> bool {
     if wanted.is_empty() {
         return false;
     }
@@ -514,7 +517,10 @@ fn non_ascii_may_match_ascii_subseq(hay: &[u8], wanted: &[u8], has_k_or_i: bool)
     let mut next = wanted[0];
     let mut next_upper = next.to_ascii_uppercase();
     for &b in hay {
-        if has_k_or_i && (b == 0xC4 || b == 0xE2) {
+        // Non-ASCII code points whose `link_key()` (lowercase + NFC) contains an
+        // ASCII byte (`\u{0130}` -> `i`, `\u{037E}` -> `;`, `\u{1FEF}` -> `` ` ``,
+        // `\u{212A}` -> `k`) have UTF-8 lead bytes 0xC4, 0xCD, 0xE1, 0xE2.
+        if has_special_ascii && matches!(b, 0xC4 | 0xCD | 0xE1 | 0xE2) {
             return true;
         }
         if b == next || b == next_upper {
@@ -617,7 +623,7 @@ fn score_raw(raw_text: &str, pq: &PreparedQuery, name: bool, scratch: &mut Strin
     }
 
     if let Some(wanted) = pq.nonws_ascii.as_deref() {
-        if !non_ascii_may_match_ascii_subseq(raw_text.as_bytes(), wanted, pq.has_k_or_i) {
+        if !non_ascii_may_match_ascii_subseq(raw_text.as_bytes(), wanted, pq.has_special_ascii) {
             return None;
         }
     }
@@ -1297,6 +1303,14 @@ mod tests {
                 title: "\u{0130}stanbul".into(),
             },
             Note {
+                path: "plan.md".into(),
+                title: "Plan".into(),
+            },
+            Note {
+                path: "grave.md".into(),
+                title: "Code\u{1FEF}block".into(),
+            },
+            Note {
                 path: "Space/ab.md".into(),
                 title: "ab".into(),
             },
@@ -1316,6 +1330,7 @@ mod tests {
                 "Executive Alpha Summary".to_string(),
             ),
             ("Hebrew/שלום.md".to_string(), "Shalom Greeting".to_string()),
+            ("plan.md".to_string(), "Plan\u{037E}draft".to_string()),
         ]);
         let aliases = std::collections::BTreeMap::from([
             (
@@ -1351,6 +1366,9 @@ mod tests {
             "shalom",
             "kelvin",
             "istanbul",
+            "plan;draft",
+            "plan\u{037E}draft",
+            "code`block",
             "a b",
             "same",
             "absent-xyz",
@@ -1381,6 +1399,61 @@ mod tests {
                             "mismatch for query={query:?} filter={filter:?} first={first:?} limit={limit}"
                         );
                     }
+                }
+            }
+        }
+        // Confirm canonically equivalent Greek question mark (U+037E -> ';') and
+        // Greek varia (U+1FEF -> '`') match their ASCII queries.
+        let semi_hits = search_named_first_where(
+            &notes,
+            &titles,
+            &aliases,
+            "plan;draft",
+            &recent,
+            |_| true,
+            |_| false,
+            10,
+        );
+        assert!(
+            semi_hits.iter().any(|n| n.path == "plan.md"),
+            "expected Plan\\u{{037E}}draft to match ASCII `plan;draft`: {semi_hits:?}"
+        );
+        let grave_hits = search_named_first_where(
+            &notes,
+            &titles,
+            &aliases,
+            "code`block",
+            &recent,
+            |_| true,
+            |_| false,
+            10,
+        );
+        assert!(
+            grave_hits.iter().any(|n| n.path == "grave.md"),
+            "expected Code\\u{{1FEF}}block to match ASCII `code`block`: {grave_hits:?}"
+        );
+    }
+
+    #[test]
+    fn exhaustive_unicode_link_key_ascii_preimages_covered_by_prefilter() {
+        let mut buf = [0u8; 4];
+        for ch in '\u{80}'..=char::MAX {
+            let s = ch.encode_utf8(&mut buf);
+            let lead = s.as_bytes()[0];
+            let key = s.link_key();
+            for b in key.bytes() {
+                if b.is_ascii() {
+                    assert!(
+                        matches!(b, b'k' | b'i' | b';' | b'`'),
+                        "unexpected non-ASCII char U+{:04X} link_key produces ASCII byte {:?} ({key:?})",
+                        ch as u32,
+                        b as char
+                    );
+                    assert!(
+                        matches!(lead, 0xC4 | 0xCD | 0xE1 | 0xE2),
+                        "unexpected UTF-8 lead byte 0x{lead:02X} for U+{:04X}",
+                        ch as u32
+                    );
                 }
             }
         }
