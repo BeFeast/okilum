@@ -536,12 +536,6 @@ impl Reader {
                         &fallback
                     }
                 };
-                // Filter before ranking and the cap (#1589).
-                let files: Vec<_> = files
-                    .iter()
-                    .filter(|note| filter.admits(&note.path))
-                    .cloned()
-                    .collect();
                 let exact_fragment = vault
                     .folders()
                     .layout()
@@ -549,16 +543,22 @@ impl Reader {
                 let found = if let Some((path, _)) = exact_fragment {
                     let exact = files
                         .iter()
-                        .find(|note| note.path == query)
-                        .or_else(|| files.iter().find(|note| note.path == path));
+                        .find(|note| filter.admits(&note.path) && note.path == query)
+                        .or_else(|| {
+                            files
+                                .iter()
+                                .find(|note| filter.admits(&note.path) && note.path == path)
+                        });
                     exact.cloned().into_iter().collect()
                 } else {
-                    okilum_core::quick_open::search_named_first_by(
-                        &files,
+                    // Filter before ranking and the cap (#1589), without cloning the inventory.
+                    okilum_core::quick_open::search_named_first_where(
+                        files,
                         &titles,
                         &vault.aliases(),
                         &query,
                         &recent,
+                        |path| filter.admits(path),
                         |path| vault.folders().project_contains(&first, path),
                         QUERY_LIMIT,
                     )

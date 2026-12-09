@@ -254,3 +254,95 @@ fn synthetic_10k_query_latency() {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
 }
+
+/// Quick Open latency on a synthetic 10,000-note inventory with titles,
+/// aliases, 100 recent paths, dated names, Cyrillic notes, and agent filtering.
+///
+/// ```sh
+/// cargo test --release -p okilum-core --test search_bench synthetic_10k_quick_open \
+///   -- --ignored --nocapture --test-threads=1
+/// ```
+#[test]
+#[ignore = "speed probe for 10,000-note Quick Open ranking latency"]
+fn synthetic_10k_quick_open_latency() {
+    use okilum_core::quick_open::{search_named_first_where, FileFilter};
+    use okilum_core::vault::Note;
+    use std::collections::{BTreeMap, HashMap};
+
+    const NOTES: usize = 10_000;
+    const LIMIT: usize = 100;
+    const RUNS: usize = 30;
+
+    let mut notes = Vec::with_capacity(NOTES);
+    let mut titles = HashMap::with_capacity(2_000);
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for i in 0..NOTES {
+        let folder = match i % 4 {
+            0 => "projects/alpha",
+            1 => "archive/reports",
+            2 => "notes/daily",
+            _ => "работа/заметки",
+        };
+        let (file, title) = if i % 500 == 0 {
+            (format!("{folder}/AGENTS.md"), "AGENTS".to_string())
+        } else if i % 4 == 3 {
+            (
+                format!("{folder}/2026-11-{:02}-Заметка-{i:05}.md", (i % 28) + 1),
+                format!("2026-11-{:02}-Заметка-{i:05}", (i % 28) + 1),
+            )
+        } else if i % 10 == 0 {
+            (
+                format!("{folder}/2026-10-{:02}-report-{i:05}.md", (i % 28) + 1),
+                format!("2026-10-{:02}-report-{i:05}", (i % 28) + 1),
+            )
+        } else {
+            (format!("{folder}/note-{i:05}.md"), format!("note-{i:05}"))
+        };
+        if i % 5 == 0 {
+            titles.insert(file.clone(), format!("Display Title {i:05}"));
+        }
+        if i % 20 == 0 {
+            aliases.insert(file.clone(), vec![format!("alias-{i:05}")]);
+        }
+        notes.push(Note { path: file, title });
+    }
+    let recent: Vec<String> = (0..100).map(|i| notes[i * 97].path.clone()).collect();
+
+    for (query, min_hits) in [
+        ("", LIMIT),
+        ("note", LIMIT),
+        ("report", LIMIT),
+        ("p/a/n09996", 1),
+        ("note-09997", 1),
+        ("заметка", LIMIT),
+        ("absent-needle", 0),
+    ] {
+        let mut times = Vec::with_capacity(RUNS + 1);
+        for _ in 0..=RUNS {
+            let t = Instant::now();
+            let hits = search_named_first_where(
+                &notes,
+                &titles,
+                &aliases,
+                query,
+                &recent,
+                |path| FileFilter::Default.admits(path),
+                |path| path.starts_with("projects/alpha/"),
+                LIMIT,
+            );
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert!(
+                hits.len() >= min_hits,
+                "{query:?}: expected at least {min_hits} hits, got {}",
+                hits.len()
+            );
+            assert!(hits.iter().all(|n| FileFilter::Default.admits(&n.path)));
+        }
+        let first_ms = times.remove(0);
+        println!(
+            "SPEED_QUICK_OPEN query={query:?} first_ms={first_ms:.3} p50_ms={:.3} max_ms={:.3}",
+            percentile(times.clone(), 0.5),
+            percentile(times.clone(), 1.0)
+        );
+    }
+}
