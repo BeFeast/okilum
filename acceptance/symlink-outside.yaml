@@ -27,8 +27,7 @@ steps:
     wait: 1
     text_order: [Linked from outside this vault, External document, outsidequartz]
   - id: return-to-start
-    click_word: scenario
-    click_region: [0, 120, 260, 80]
+    click: [58, 166]
     wait: 1
     text: Open linked document
   - id: follow-document-link
@@ -64,11 +63,15 @@ steps:
     region: [350, 50, 666, 470]
     text: insidequartz
   - id: replace-query
-    keys: [a]
-    mods: [ctrl]
+    keys: [Escape]
+    region: [350, 50, 666, 470]
+    text: Type to search note contents
   - id: search-for-outside-content
     type: outsidequartz
     wait: 1
     region: [350, 50, 666, 470]
     text: No matches
     text_absent: [External document, Outside.md]
+  - id: outside-query
+    region: [374, 92, 612, 27]
+    text: outsidequartz

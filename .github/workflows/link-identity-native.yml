@@ -95,9 +95,11 @@ jobs:
           grep -q 'symlink_read_requires_the_classified_file_identity: test$' "$RUNNER_TEMP/tests.txt"
           # The platform-specific controls must have run on this OS.
           if [[ "$RUNNER_OS" = Windows ]]; then
-            cargo test --locked -p okilum-core --lib deep_link:: -- --list | grep -q 'plain_and_verbatim_file_links_match_the_same_windows_vault: test$'
+            cargo test --locked -p okilum-core --lib deep_link:: -- --list > "$RUNNER_TEMP/platform-tests.txt"
+            grep -q 'plain_and_verbatim_file_links_match_the_same_windows_vault: test$' "$RUNNER_TEMP/platform-tests.txt"
           else
-            cargo test --locked -p okilum-core --lib vault_link_identity:: -- --list | grep -q 'a_failed_write_leaves_no_metadata_folder: test$'
+            cargo test --locked -p okilum-core --lib vault_link_identity:: -- --list > "$RUNNER_TEMP/platform-tests.txt"
+            grep -q 'a_failed_write_leaves_no_metadata_folder: test$' "$RUNNER_TEMP/platform-tests.txt"
           fi
       - name: Run native Copy, reopen and refusal regressions in the Reader
         if: ${{ !startsWith(github.ref, 'refs/heads/link-identity-native/note-source-') }}
