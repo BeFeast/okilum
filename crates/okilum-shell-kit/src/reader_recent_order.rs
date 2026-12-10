@@ -1,6 +1,7 @@
 //! Order of the Recent (all vaults) gallery (#3752).
 
 use crate::quick_open::NavEntry;
+use crate::reader_history::RecentDocument;
 use crate::reader_sidebar::{age_label, now};
 use std::cmp::Reverse;
 use std::collections::hash_map::{Entry, HashMap};
@@ -73,6 +74,58 @@ pub fn outside_row(
         folder: false,
         unsaved,
     }
+}
+
+/// Recent rows for files recorded outside the current inventory (#3434, #3752).
+///
+/// Records of one file (by `root/path`) collapse before anything is read: a
+/// vault record owns the file over standalone ones and the newest time
+/// wins. Only then is the title read, once, under the owner's root, so a
+/// standalone record never reads through a parent directory that the owning
+/// vault refuses (#3748). A file owned by `current_vault` (listed from its
+/// inventory instead) or rejected by `skip` (drafts) gets no row and no read.
+pub fn outside_history_rows(
+    records: impl IntoIterator<Item = RecentDocument>,
+    current_vault: Option<&Path>,
+    skip: impl Fn(&Path) -> bool,
+    location: impl Fn(&Path, &str) -> String,
+) -> Vec<NavEntry> {
+    let mut owners: Vec<RecentDocument> = Vec::new();
+    let mut index = HashMap::new();
+    for record in records {
+        match index.entry(record.root.join(&record.path)) {
+            Entry::Vacant(slot) => {
+                slot.insert(owners.len());
+                owners.push(record);
+            }
+            Entry::Occupied(slot) => {
+                let owner = &mut owners[*slot.get()];
+                let at = owner.at.max(record.at);
+                if owner.single_file && !record.single_file {
+                    *owner = record;
+                }
+                owner.at = at;
+            }
+        }
+    }
+    owners
+        .into_iter()
+        .filter_map(|doc| {
+            let file = doc.root.join(&doc.path);
+            let vault = !doc.single_file;
+            if skip(&file) || (vault && current_vault == Some(doc.root.as_path())) {
+                return None;
+            }
+            Some(outside_row(
+                &file.to_string_lossy(),
+                Some(doc.at),
+                false,
+                note_title(&doc.root, &doc.path),
+                vault.then(|| location(&doc.root, &doc.path)),
+                vault.then_some(doc.root),
+            ))
+        })
+        .collect()
 }
 
 /// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
@@ -257,5 +310,57 @@ mod tests {
         );
         let outside = outside_row("/x/a.md", Some(0), false, None, None, None);
         assert_eq!((outside.at, outside.age), (None, None));
+    }
+
+    fn record(root: &Path, path: &str, at: u64, single_file: bool) -> RecentDocument {
+        let (root, path) = (root.to_owned(), path.into());
+        RecentDocument {
+            root,
+            path,
+            at,
+            single_file,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_standalone_duplicate_never_reads_through_a_parent_its_vault_refuses() {
+        let fixture = tempfile::tempdir().unwrap();
+        let (vault, outside) = (fixture.path().join("vault"), fixture.path().join("outside"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(outside.join("note.md"), "# Outside secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("sub")).unwrap();
+        // Control: opened standalone, the redirected parent is readable.
+        let standalone_root = vault.join("sub");
+        assert_eq!(
+            note_title(&standalone_root, "note.md").as_deref(),
+            Some("Outside secret")
+        );
+        // History has the newer standalone record before the vault record.
+        let records = [
+            record(&standalone_root, "note.md", NOW, true),
+            record(&vault, "sub/note.md", NOW - DAY, false),
+        ];
+        let read = std::cell::Cell::new(0);
+        let location = |_: &Path, _: &str| {
+            read.set(read.get() + 1);
+            "Vault".to_owned()
+        };
+        let rows = outside_history_rows(records, None, |_| false, location);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].vault_root.as_deref(), Some(vault.as_path()));
+        assert_eq!((rows[0].label.as_str(), rows[0].at), ("note", Some(NOW)));
+        assert_eq!(read.get(), 1);
+        // A current-vault owner or a draft gets no row, so nothing is read.
+        let records = [
+            record(&standalone_root, "note.md", NOW, true),
+            record(&vault, "sub/note.md", NOW - DAY, false),
+        ];
+        assert!(
+            outside_history_rows(records.clone(), Some(&vault), |_| false, location).is_empty()
+        );
+        assert!(outside_history_rows(records, None, |_| true, location).is_empty());
+        assert_eq!(read.get(), 1);
     }
 }

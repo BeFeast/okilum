@@ -5,7 +5,7 @@ pub(super) mod gallery;
 mod thumb_code;
 mod thumb_markdown;
 
-use okilum_shell_kit::reader_recent_order::{merge, note_title as external_note_title};
+use okilum_shell_kit::reader_recent_order::{merge, outside_history_rows};
 use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
@@ -538,54 +538,29 @@ impl Reader {
                     );
                 }
             }
-            let docs =
+            let mut opened =
                 reader_history::ReadingHistory::recent_documents(&session).unwrap_or_default();
-            for doc in docs {
-                if !single_file && !doc.single_file && doc.root == current_vault_root {
-                    continue;
-                }
-                let file = doc.root.join(&doc.path);
-                if reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file)).is_some()
-                {
-                    continue;
-                }
-                // A file recorded twice keeps its newest time in `merge` below.
-                let path = file.to_string_lossy().into_owned();
-                let label = external_note_title(&doc.root, &doc.path);
-                let location =
-                    (!doc.single_file).then(|| external_vault_location(&doc.root, &doc.path));
-                entries.push(external_entry(
-                    &path,
-                    (doc.at > 0).then_some(doc.at),
-                    false,
-                    label,
-                    location,
-                    (!doc.single_file).then_some(doc.root),
-                ));
-            }
             if single_file {
                 let files =
                     reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
-                for (file, at) in files {
-                    // Drafts are listed above, saved or not.
-                    if !file.is_file()
-                        || reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file))
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    entries.push(external_entry(
-                        &file.to_string_lossy(),
-                        Some(at),
-                        false,
-                        file.parent()
-                            .zip(file.file_name())
-                            .and_then(|(root, name)| external_note_title(root, name.to_str()?)),
-                        None,
-                        None,
-                    ));
-                }
+                opened.extend(files.into_iter().filter_map(|(file, at)| {
+                    Some(reader_history::RecentDocument {
+                        root: file.parent()?.to_owned(),
+                        path: file.file_name()?.to_string_lossy().into_owned(),
+                        at,
+                        single_file: true,
+                    })
+                    .filter(|_| file.is_file())
+                }));
             }
+            // Records of one file collapse onto their owning vault before any
+            // title is read (#3752); drafts are listed above, saved or not.
+            let draft = |file: &Path| {
+                reader_untitled::draft_folder(&session, file.parent().unwrap_or(file)).is_some()
+            };
+            let current = (!single_file).then_some(current_vault_root.as_path());
+            let outside = outside_history_rows(opened, current, draft, external_vault_location);
+            entries.extend(outside);
             // Drafts first, then newest first; the gallery caps after its own merge.
             let entries = merge(&current_vault_root, entries, usize::MAX);
             (entries, reader_untitled::archive::list_archived(&session))
