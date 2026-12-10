@@ -71,16 +71,8 @@ pub fn format_chord(keystroke: &Keystroke, os: Os) -> String {
 
 /// Display name for `action`, reusing the keyboard shortcut catalog lookup.
 pub fn display_label(action: &dyn Action, lookup: fn(&str) -> String) -> String {
-    if let Some(enter) = action
-        .as_any()
-        .downcast_ref::<gpui_component::input::Enter>()
-    {
-        return match (enter.secondary, enter.shift) {
-            (false, false) => "Confirm input",
-            (false, true) => "Confirm input with Shift",
-            (true, _) => "Confirm input with Ctrl/Cmd",
-        }
-        .into();
+    if action.as_any().is::<gpui_component::input::Enter>() {
+        return "Confirm input with Ctrl/Cmd".into();
     }
     lookup(action.name())
 }
@@ -101,37 +93,33 @@ fn is_plain_editing_action(action: &dyn Action) -> bool {
     {
         return !enter.secondary;
     }
-    matches!(
-        action.name(),
-        "input::Backspace"
-            | "input::Delete"
-            | "input::MoveLeft"
-            | "input::MoveRight"
-            | "input::MoveUp"
-            | "input::MoveDown"
-            | "input::MoveHome"
-            | "input::MoveEnd"
-            | "input::MovePageUp"
-            | "input::MovePageDown"
-            | "input::SelectLeft"
-            | "input::SelectRight"
-            | "input::SelectUp"
-            | "input::SelectDown"
-            | "input::SelectToStartOfLine"
-            | "input::SelectToEndOfLine"
-            | "input::IndentInline"
-            | "input::OutdentInline"
-    )
+    let name = action.name();
+    if name == "input::SelectAll" {
+        return false;
+    }
+    name.starts_with("input::Move")
+        || name.starts_with("input::Select")
+        || name.starts_with("input::Delete")
+        || matches!(
+            name,
+            "input::Backspace"
+                | "input::Indent"
+                | "input::Outdent"
+                | "input::IndentInline"
+                | "input::OutdentInline"
+                | "input::Escape"
+        )
 }
 
 /// Whether a resolved keystroke should show a shortcut toast.
 ///
-/// Typing text, arrow keys and plain editing keys inside an editor/input never
-/// count as shortcuts; only bound key chords do.
+/// Typing text, unmodified navigation/confirmation keys (both inside and
+/// outside text inputs), and editor caret/word-selection/deletion editing
+/// actions do not count as shortcuts.
 pub fn should_toast_keystroke(
     keystroke: &Keystroke,
     action: Option<&dyn Action>,
-    context_stack: &[KeyContext],
+    _context_stack: &[KeyContext],
 ) -> bool {
     let Some(action) = action else {
         return false;
@@ -142,11 +130,7 @@ pub fn should_toast_keystroke(
     if is_plain_editing_action(action) {
         return false;
     }
-    let in_input = context_stack.iter().any(|ctx| ctx.contains("Input"));
-    if in_input && !has_chord_modifier(keystroke) && !is_function_key(&keystroke.key) {
-        return false;
-    }
-    true
+    has_chord_modifier(keystroke) || is_function_key(&keystroke.key)
 }
 
 fn handle_keystroke(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
@@ -201,7 +185,7 @@ fn show_toast(chord: String, label: String, window: &mut Window, cx: &mut App) {
     };
 
     // Single content element (no separate title/message) and InApp-only delivery
-    // so screen readers announce the toast once per press, never twice.
+    // avoid duplicate text nodes or OS notification-center announcements.
     window.push_notification(
         Notification::new()
             .id::<ShortcutToast>()
@@ -298,12 +282,13 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    actions!(shortcut_toast_test, [FirstAction, SecondAction]);
+    actions!(shortcut_toast_test, [FirstAction, SecondAction, NavAction]);
 
     fn test_action_label(action: &str) -> String {
         match action {
             "shortcut_toast_test::FirstAction" => "First test action".into(),
             "shortcut_toast_test::SecondAction" => "Second test action".into(),
+            "shortcut_toast_test::NavAction" => "Navigate row".into(),
             other => other.rsplit("::").next().unwrap_or(other).into(),
         }
     }
@@ -313,6 +298,7 @@ mod tests {
         input: Entity<InputState>,
         first_runs: Rc<Cell<usize>>,
         second_runs: Rc<Cell<usize>>,
+        nav_runs: Rc<Cell<usize>>,
     }
 
     impl Focusable for TestView {
@@ -325,6 +311,7 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let first_runs = self.first_runs.clone();
             let second_runs = self.second_runs.clone();
+            let nav_runs = self.nav_runs.clone();
             div()
                 .key_context("ShortcutToastTest")
                 .track_focus(&self.focus)
@@ -334,22 +321,26 @@ mod tests {
                 .on_action(move |_: &SecondAction, _, _| {
                     second_runs.set(second_runs.get() + 1);
                 })
+                .on_action(move |_: &NavAction, _, _| {
+                    nav_runs.set(nav_runs.get() + 1);
+                })
                 .child(Input::new(&self.input))
         }
     }
 
-    fn setup_window(
-        cx: &mut TestAppContext,
-    ) -> (
-        VisualTestContext,
-        gpui::WindowHandle<Root>,
-        Entity<TestView>,
-        Rc<Cell<usize>>,
-        Rc<Cell<usize>>,
-    ) {
+    struct TestHarness {
+        _state_dir: tempfile::TempDir,
+        visual: VisualTestContext,
+        window: gpui::WindowHandle<Root>,
+        view: Entity<TestView>,
+        first_runs: Rc<Cell<usize>>,
+        second_runs: Rc<Cell<usize>>,
+        nav_runs: Rc<Cell<usize>>,
+    }
+
+    fn setup_window(cx: &mut TestAppContext) -> TestHarness {
         let dir = tempfile::tempdir().unwrap();
         let state_dir = dir.path().to_path_buf();
-        std::mem::forget(dir);
         cx.update(|cx| {
             gpui_component::init(cx);
             reader_ui_state::install(&state_dir, cx);
@@ -357,12 +348,18 @@ mod tests {
             cx.bind_keys([
                 KeyBinding::new("ctrl-shift-l", FirstAction, None),
                 KeyBinding::new("ctrl-shift-k", SecondAction, None),
+                KeyBinding::new("f2", SecondAction, None),
+                KeyBinding::new("down", NavAction, Some("ShortcutToastTest")),
+                KeyBinding::new("j", NavAction, Some("ShortcutToastTest")),
+                KeyBinding::new("enter", NavAction, Some("ShortcutToastTest")),
             ]);
         });
         let first_runs = Rc::new(Cell::new(0));
         let second_runs = Rc::new(Cell::new(0));
+        let nav_runs = Rc::new(Cell::new(0));
         let f_runs = first_runs.clone();
         let s_runs = second_runs.clone();
+        let n_runs = nav_runs.clone();
         let mut view_entity = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| TestView {
@@ -370,6 +367,7 @@ mod tests {
                 input: cx.new(|cx| InputState::new(window, cx)),
                 first_runs: f_runs,
                 second_runs: s_runs,
+                nav_runs: n_runs,
             });
             view_entity = Some(view.clone());
             Root::new(view, window, cx)
@@ -381,7 +379,15 @@ mod tests {
             window.focus(&focus, cx);
         });
         visual.run_until_parked();
-        (visual, window, view, first_runs, second_runs)
+        TestHarness {
+            _state_dir: dir,
+            visual,
+            window,
+            view,
+            first_runs,
+            second_runs,
+            nav_runs,
+        }
     }
 
     #[gpui::test]
@@ -395,40 +401,42 @@ mod tests {
 
     #[gpui::test]
     fn chord_shows_toast_only_when_preference_is_on(cx: &mut TestAppContext) {
-        let (mut visual, window, view, first_runs, _) = setup_window(cx);
-        let window_id = window.window_id();
+        let mut h = setup_window(cx);
+        let window_id = h.window.window_id();
 
         // Off by default: action runs, no toast appears.
-        visual.simulate_keystrokes("ctrl-shift-l");
-        assert_eq!(first_runs.get(), 1);
-        visual.update(|window, cx| {
+        h.visual.simulate_keystrokes("ctrl-shift-l");
+        assert_eq!(h.first_runs.get(), 1);
+        h.visual.update(|window, cx| {
             assert!(window.notifications(cx).is_empty());
             assert!(last_shown(window_id, cx).is_none());
         });
 
         // Turn preference on: chord shows toast with formatted chord and action name.
-        visual.update(|_, cx| reader_ui_state::set_shortcut_toast(true, cx));
-        visual.simulate_keystrokes("ctrl-shift-l");
-        assert_eq!(first_runs.get(), 2);
-        visual.update(|window, cx| {
+        h.visual
+            .update(|_, cx| reader_ui_state::set_shortcut_toast(true, cx));
+        h.visual.simulate_keystrokes("ctrl-shift-l");
+        assert_eq!(h.first_runs.get(), 2);
+        h.visual.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1);
             let shown = last_shown(window_id, cx).expect("shortcut toast recorded");
             assert_eq!(shown.chord, Os::CURRENT.shortcut("ctrl-shift-l"));
             assert_eq!(shown.label, "First test action");
             // Toast must not steal focus.
-            assert!(view.read(cx).focus.is_focused(window));
+            assert!(h.view.read(cx).focus.is_focused(window));
         });
     }
 
     #[gpui::test]
     fn repeat_press_replaces_toast_and_auto_hides(cx: &mut TestAppContext) {
-        let (mut visual, window, _, first_runs, second_runs) = setup_window(cx);
-        let window_id = window.window_id();
-        visual.update(|_, cx| reader_ui_state::set_shortcut_toast(true, cx));
+        let mut h = setup_window(cx);
+        let window_id = h.window.window_id();
+        h.visual
+            .update(|_, cx| reader_ui_state::set_shortcut_toast(true, cx));
 
-        visual.simulate_keystrokes("ctrl-shift-l");
-        assert_eq!(first_runs.get(), 1);
-        visual.update(|window, cx| {
+        h.visual.simulate_keystrokes("ctrl-shift-l");
+        assert_eq!(h.first_runs.get(), 1);
+        h.visual.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1);
             assert_eq!(
                 last_shown(window_id, cx).unwrap().label,
@@ -438,12 +446,12 @@ mod tests {
 
         // Advance partway, then press another shortcut: replaces instead of stacking
         // and resets the 1.5 s auto-hide timer.
-        visual
+        h.visual
             .background_executor
             .advance_clock(Duration::from_millis(900));
-        visual.simulate_keystrokes("ctrl-shift-k");
-        assert_eq!(second_runs.get(), 1);
-        visual.update(|window, cx| {
+        h.visual.simulate_keystrokes("ctrl-shift-k");
+        assert_eq!(h.second_runs.get(), 1);
+        h.visual.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1);
             assert_eq!(
                 last_shown(window_id, cx).unwrap().label,
@@ -452,39 +460,49 @@ mod tests {
         });
 
         // Old timer (at 1500ms from first press) must NOT dismiss the replacement.
-        visual
+        h.visual
             .background_executor
             .advance_clock(Duration::from_millis(800));
-        visual.run_until_parked();
-        visual.update(|window, cx| {
+        h.visual.run_until_parked();
+        h.visual.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1);
         });
 
         // After 1.5s from the second press (plus exit transition), toast disappears.
-        visual
+        h.visual
             .background_executor
             .advance_clock(Duration::from_millis(1200));
-        visual.run_until_parked();
-        visual.update(|window, cx| {
+        h.visual.run_until_parked();
+        h.visual.update(|window, cx| {
             assert!(window.notifications(cx).is_empty());
         });
     }
 
     #[gpui::test]
     fn plain_typing_and_editing_keys_never_toast(cx: &mut TestAppContext) {
-        let (mut visual, window, view, first_runs, _) = setup_window(cx);
-        let window_id = window.window_id();
-        visual.update(|window, cx| {
+        let mut h = setup_window(cx);
+        let window_id = h.window.window_id();
+        h.visual.update(|window, cx| {
             reader_ui_state::set_shortcut_toast(true, cx);
-            let input_focus = view.read(cx).input.read(cx).focus_handle(cx);
+            let input_focus = h.view.read(cx).input.read(cx).focus_handle(cx);
             window.focus(&input_focus, cx);
         });
-        visual.run_until_parked();
+        h.visual.run_until_parked();
 
         // Plain typing, arrows, and editing keys inside Input must never toast.
-        visual.simulate_keystrokes("h e l l o");
-        visual.simulate_keystrokes("left right up down backspace enter");
-        visual.update(|window, cx| {
+        h.visual.simulate_keystrokes("h e l l o space w o r l d");
+        h.visual
+            .simulate_keystrokes("left right up down backspace enter");
+
+        // Modified word-navigation, word-selection, and word-deletion editing
+        // chords inside Input must also never toast (exercises `is_plain_editing_action`).
+        #[cfg(target_os = "macos")]
+        let editing_chords = "alt-left alt-shift-right alt-backspace";
+        #[cfg(not(target_os = "macos"))]
+        let editing_chords = "ctrl-left ctrl-shift-right ctrl-backspace";
+        h.visual.simulate_keystrokes(editing_chords);
+
+        h.visual.update(|window, cx| {
             assert!(
                 window.notifications(cx).is_empty(),
                 "plain typing or editing keys must not show a shortcut toast"
@@ -492,14 +510,42 @@ mod tests {
             assert!(last_shown(window_id, cx).is_none());
         });
 
-        // Positive control: a bound chord while focused in Input DOES toast.
-        visual.simulate_keystrokes("ctrl-shift-l");
-        assert_eq!(first_runs.get(), 1);
-        visual.update(|window, cx| {
+        // Positive control: a bound shortcut chord while focused in Input DOES toast.
+        h.visual.simulate_keystrokes("ctrl-shift-l");
+        assert_eq!(h.first_runs.get(), 1);
+        h.visual.update(|window, cx| {
             assert_eq!(window.notifications(cx).len(), 1);
             assert_eq!(
                 last_shown(window_id, cx).unwrap().label,
                 "First test action"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn unmodified_navigation_keys_outside_input_never_toast(cx: &mut TestAppContext) {
+        let mut h = setup_window(cx);
+        let window_id = h.window.window_id();
+        h.visual
+            .update(|_, cx| reader_ui_state::set_shortcut_toast(true, cx));
+
+        // Unmodified navigation/confirmation keys outside Input run their actions
+        // without spamming shortcut toasts.
+        h.visual.simulate_keystrokes("down j enter");
+        assert_eq!(h.nav_runs.get(), 3);
+        h.visual.update(|window, cx| {
+            assert!(window.notifications(cx).is_empty());
+            assert!(last_shown(window_id, cx).is_none());
+        });
+
+        // Positive control: function keys still toast.
+        h.visual.simulate_keystrokes("f2");
+        assert_eq!(h.second_runs.get(), 1);
+        h.visual.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert_eq!(
+                last_shown(window_id, cx).unwrap().label,
+                "Second test action"
             );
         });
     }
