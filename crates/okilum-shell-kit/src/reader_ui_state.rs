@@ -1259,22 +1259,26 @@ fn schedule(cx: &mut App) {
     cx.global_mut::<Store>().pending = Some(task);
 }
 
+/// Whether the latest recorded state has been committed by a writer.
+pub fn flush_is_current(cx: &App) -> bool {
+    cx.try_global::<Store>().is_some_and(|store| {
+        !store.blocked
+            && store.written.load(Ordering::SeqCst) == store.serial.load(Ordering::SeqCst)
+    })
+}
+
 /// Immediately dispatch a durable background flush using the exact same atomic
 /// temp-write, `sync_all`, rename, and directory `sync_all` path without
 /// stalling the UI thread. Callers that must wait for durability before
 /// replacing state (e.g. vault switch) await the returned `Task`.
 pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
-    let Some((writer, written, blocked)) = cx
-        .try_global::<Store>()
-        .map(|store| (store.writer.clone(), store.written.clone(), store.blocked))
-    else {
-        return Task::ready(Ok(()));
-    };
-    if blocked {
+    let Some(store) = cx.try_global::<Store>().filter(|store| !store.blocked) else {
         return Task::ready(Err(anyhow::anyhow!("Reader state storage is unavailable")));
-    }
+    };
+    let writer = store.writer.clone();
+    let written = store.written.clone();
     #[cfg(any(test, feature = "test-support"))]
-    let gate = cx.global::<Store>().flush_gate.clone();
+    let gate = store.flush_gate.clone();
     cx.global_mut::<Store>().pending.take();
     let Some(job) = job(cx).filter(|job| job.generation > 0) else {
         return cx.spawn(async move |cx| {
