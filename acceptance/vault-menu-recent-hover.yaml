@@ -1,0 +1,66 @@
+# #3763: hovering a Recent row in the vault menu shows a card beside the menu
+# with the full, untruncated title and a native preview of the note. An
+# outside-vault link shows only its row and the refusal, never its content.
+# Leaving the row hides the card; clicking the row still opens the note.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+rig:
+  persistent_pointer: true
+region: [270, 50, 900, 500]
+note: |
+  # Orchard Entrance
+
+  Apples ripen beside the quiet meadow.
+ready_text: Apples ripen beside the quiet meadow
+wait_for_vault: 20
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: reference/harvest.md
+    kind: text
+    text: |
+      # Quarterly harvest planning overview with orchard maintenance schedule and irrigation notes
+
+      Prune the pear rows before frost settles over the lower terraces.
+  - path: Outside.md
+    kind: symlink
+    outside: true
+outside_note: |
+  # External Document
+
+  The secret word is outsidequartz.
+sidebar_state:
+  recent:
+    - [reference/harvest.md, 1795000300]
+    - [Outside.md, 1795000200]
+steps:
+  - id: open-vault-menu
+    click: [90, 22]
+    wait: 1
+    region: [44, 43, 399, 160]
+    text_order: [Recent in OrchardVault, Quarterly, Outside]
+  - id: hover-long-row
+    hover: [200, 111]
+    wait: 1.5
+    region: [452, 60, 420, 360]
+    text_order: [Quarterly harvest, irrigation notes, reference, Prune, pear, rows]
+  - id: hover-outside-link
+    hover: [200, 139]
+    wait: 1
+    region: [452, 60, 420, 360]
+    text: Linked from outside
+    text_absent: [External Document, outsidequartz, irrigation notes]
+  - id: leave-menu
+    hover: [900, 600]
+    wait: 0.6
+    region: [452, 60, 420, 360]
+    text_absent: [irrigation notes, Linked from outside, Prune]
+  - id: click-long-row
+    click: [200, 111]
+    wait: 1.5
+    region: [40, 40, 1040, 400]
+    text: Prune the pear rows
+    text_absent: [Recent in OrchardVault]

@@ -1,8 +1,13 @@
 //! The Reader's toolbar menu and the normal vault opener.
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use okilum_shell_kit::recent_hover::{self, Hovered, Preview, BODY_SIZE};
 use okilum_shell_kit::vault_switcher::{self, OpenVault, Vaults, MENU_LIMIT};
-use std::rc::Rc;
+use reader_recent::gallery;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
+
+/// Recent previews for the menu's hover cards, read once per opening (#3763).
+type Previews = Entity<HashMap<String, (u64, Arc<gallery::Preview>)>>;
 
 gpui::actions!(vault_menu, [RevealVault, ShowVaultSettings, ShowAllVaults]);
 
@@ -53,17 +58,47 @@ pub(super) fn menu(
     };
     let (directory, current) = source(view.read(cx), cx);
     let model = Vaults::load(directory, current, vault_name::stored, vault_name::read, cx);
-    let observed = reader.clone();
+    let previews = load_previews(&view, cx);
+    let (observed, shown) = (reader.clone(), previews.clone());
     let observation = cx.observe_in(&model, window, move |menu, model, window, cx| {
         menu.rebuild(window, cx, |menu, window, cx| {
-            populate(menu, &observed, &model, window, cx)
+            populate(menu, &observed, &model, &shown, window, cx)
         });
     });
     // The loading menu has no rows to own the model yet.
     let session = model.clone();
     cx.on_release(move |_, _| drop((observation, session)))
         .detach();
-    populate(menu, &reader, &model, window, cx)
+    populate(menu, &reader, &model, &previews, window, cx)
+}
+
+/// Off the UI thread, through the Recent gallery's bounded reader, which
+/// refuses unreadable and outside-vault symlink targets (#3751).
+fn load_previews(view: &Entity<Reader>, cx: &mut Context<PopupMenu>) -> Previews {
+    let (root, recent) = (
+        view.read(cx).vault_root.clone(),
+        view.read(cx).recent_vault_entries(true),
+    );
+    let paths: Vec<_> = recent.into_iter().take(5).map(|entry| entry.path).collect();
+    let previews = cx.new(|_| HashMap::new());
+    let target = previews.downgrade();
+    let read = cx.background_spawn(async move {
+        let read = |path: &String| {
+            let reason =
+                |error| gallery::Preview::Unavailable(format!("Preview unavailable: {error}"));
+            gallery::load(&root, path).unwrap_or_else(reason)
+        };
+        let paths = paths.into_iter().zip(0..);
+        paths
+            .map(|(path, key)| (path.clone(), (key, Arc::new(read(&path)))))
+            .collect()
+    });
+    cx.spawn(async move |_, cx| {
+        let read = read.await;
+        target.update(cx, |previews, cx| (*previews = read, cx.notify()))
+    })
+    .detach();
+    previews
 }
 
 fn heading(label: impl Into<SharedString>, icon: impl Into<Icon>) -> PopupMenuItem {
@@ -82,12 +117,14 @@ fn populate(
     menu: PopupMenu,
     reader: &WeakEntity<Reader>,
     model: &Entity<Vaults>,
+    previews: &Previews,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(view) = reader.upgrade() else {
         return menu;
     };
+    let hovered = cx.new(|_| Hovered::default());
     let view = view.read(cx);
     let state = model.read(cx);
     let reveal = view.vault_root.clone();
@@ -105,36 +142,30 @@ fn populate(
             format!("Recent in {vault_label}"),
             Icon::default().path(brand::READER_CLOCK_ICON),
         ));
+        let previews = previews.clone();
+        let body: recent_hover::Body = Rc::new(move |path, _, cx| {
+            let Some((key, preview)) = previews.read(cx).get(path).cloned() else {
+                return Preview::Loading;
+            };
+            match *preview {
+                gallery::Preview::Loading => Preview::Loading,
+                gallery::Preview::Unavailable(ref reason) => {
+                    Preview::Unavailable(reason.clone().into())
+                }
+                ref ready => Preview::Ready(gallery::thumbnail(ready, key, BODY_SIZE, cx)),
+            }
+        });
         for entry in view.recent_vault_entries(true).into_iter().take(5) {
-            let reader = reader.clone();
-            let path = entry.path.clone();
-            menu = menu.item(
-                PopupMenuItem::element(move |_, cx| {
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(entry.label.clone()),
-                        )
-                        .children(entry.location.as_ref().map(|location| {
-                            div()
-                                .max_w(px(146.))
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(location.clone())
-                        }))
-                })
-                .icon(IconName::FileText)
-                .on_click(move |_, window, cx| {
-                    let _ = reader.update(cx, |this, cx| this.open_note(&path, None, window, cx));
-                }),
+            let (reader, path) = (reader.clone(), entry.path.clone());
+            let row = recent_hover::item(
+                entry,
+                vault_label.clone().into(),
+                hovered.clone(),
+                body.clone(),
             );
+            menu = menu.item(row.on_click(move |_, window, cx| {
+                let _ = reader.update(cx, |this, cx| this.open_note(&path, None, window, cx));
+            }));
         }
         let recent = reader.clone();
         menu = menu
@@ -307,6 +338,71 @@ mod tests {
         );
         assert!(!missing.exists());
         assert_eq!(std::fs::read(current.join("note.md")).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn recent_hover_previews_inside_notes_only_and_click_opens(cx: &mut gpui::TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let (root, state) = (fixture.path().join("vault"), fixture.path().join("state"));
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("note.md"), "# Start\n").unwrap();
+        std::fs::write(root.join("notes/long.md"), "# Long\n\nApples ripen.\n").unwrap();
+        std::fs::write(fixture.path().join("secret.md"), "# outsidequartz\n").unwrap();
+        std::os::unix::fs::symlink(fixture.path().join("secret.md"), root.join("Outside.md"))
+            .unwrap();
+        cx.update(|cx| gpui_component::init(cx));
+        cx.update(|cx| reader_ui_state::install(&state, cx));
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let opts = Opts {
+                vault: Some(root.clone()),
+                note: Some("note.md".into()),
+                session_directory: Some(state.clone()),
+                cache_base_override: Some(state.join("cache")),
+                ..Default::default()
+            };
+            let view = cx.new(|cx| Reader::new(opts, window, cx));
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        reader.update(visual, |reader, cx| {
+            let now = reader_sidebar::now();
+            reader.sidebar.recent = vec![
+                ("notes/long.md".into(), now),
+                ("Outside.md".into(), now - 60),
+            ];
+            reader.panels.open(reader_layout::Panel::Notes);
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let title = visual.debug_bounds("title-vault").unwrap();
+        visual.simulate_click(title.center(), Modifiers::default());
+        visual.run_until_parked();
+        let mut hover = |row: &'static str, shown: &str| {
+            let row = visual.debug_bounds(row).expect("Recent row listed");
+            visual.simulate_mouse_move(row.center(), None, Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("recent-hover-card").is_some());
+            let states = ["recent-hover-loading", "recent-hover-unavailable"];
+            let found = states.map(|state| visual.debug_bounds(state).is_some());
+            assert_eq!(found, states.map(|state| state == shown), "{shown}");
+            row
+        };
+        let long = hover("recent-row-notes/long.md", "ready");
+        hover("recent-row-Outside.md", "recent-hover-unavailable");
+        visual.simulate_mouse_move(long.center(), None, Modifiers::default());
+        visual.simulate_click(long.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            visual.debug_bounds("recent-hover-card").is_none(),
+            "menu closed"
+        );
+        reader.read_with(visual, |reader, _| {
+            assert_eq!(reader.pane.current_rel, "notes/long.md")
+        });
     }
 
     #[gpui::test]
