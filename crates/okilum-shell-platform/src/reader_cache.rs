@@ -337,15 +337,18 @@ pub struct GenerationReport {
     pub cleanup_errors: Vec<String>,
 }
 
-/// Identity of one persisted hint file. Hints are replaced atomically, so an
-/// unchanged identity means unchanged contents.
-type HintRevision = Option<okilum_core::vault::warm::SourceRevision>;
+/// Identity of one persisted hint file. Hints are replaced atomically and keep
+/// their generation (or a checksum over it) at either end, so an unchanged
+/// identity means unchanged references without reading the whole bank (#3761).
+type HintRevision = Option<okilum_core::vault::warm::CacheFileRevision>;
 
 fn hint_revision(path: &Path) -> Result<HintRevision> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
-        Ok(_) => Ok(Some(okilum_core::vault::warm::SourceRevision::read(path)?)),
+        Ok(_) => Ok(Some(okilum_core::vault::warm::CacheFileRevision::read(
+            path,
+        )?)),
     }
 }
 
@@ -373,7 +376,7 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
             // the whole source bank after every small save.
             type Cached = std::collections::HashMap<
                 PathBuf,
-                (okilum_core::vault::warm::SourceRevision, Option<String>),
+                (okilum_core::vault::warm::CacheFileRevision, Option<String>),
             >;
             static HINT_CACHE: std::sync::OnceLock<std::sync::Mutex<Cached>> =
                 std::sync::OnceLock::new();
@@ -517,7 +520,7 @@ fn collect_generations_with(
         retire,
     );
     match result {
-        // SourceRevision's fingerprint read can race an atomic checkpoint
+        // The bounded hint fingerprint read can race an atomic checkpoint
         // replacement too. As with the explicit before/after hint comparison,
         // defer collection; never infer that a raced hint references nothing.
         Err(error)
@@ -1236,6 +1239,81 @@ mod tests {
         #[cfg(unix)]
         assert!(temp.path().exists() && base.join("generations").join(name(8)).exists());
         assert!(base.join("reader-primary.json").exists());
+    }
+
+    #[test]
+    fn large_hint_generation_at_its_end_is_read_and_its_replacement_defers_collection() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        // Larger than both fingerprinted edges: the generation is only at the end.
+        let large = |generation: usize| {
+            let mut temp = tempfile::NamedTempFile::new_in(&base).unwrap();
+            let entries: Vec<_> = (0..20_000).map(|n| format!("notes/{n:08}.md")).collect();
+            let hint =
+                serde_json::json!({"entries": entries, "search_generation": name(generation)});
+            std::io::Write::write_all(&mut temp, &serde_json::to_vec(&hint).unwrap()).unwrap();
+            temp.persist(base.join("reader-delta.json")).unwrap();
+        };
+        publish_marker(&base, 1);
+        large(1);
+        assert!(fs::metadata(base.join("reader-delta.json")).unwrap().len() > 256 * 1024);
+        publish_marker(&base, 2);
+        let report = collect_generations_with(
+            &base,
+            &mut || large(2),
+            &mut |from, to| fs::rename(from, to),
+            &mut |path| fs::remove_dir_all(path),
+        )
+        .unwrap();
+        assert_eq!(report.skipped, Some("persisted search hints changed"));
+        assert_eq!(families(&base), set(&[1, 2]));
+        assert_eq!(collect_generations(&base).unwrap().retired, [name(1)]);
+        assert_eq!(families(&base), set(&[2]));
+    }
+
+    /// #3761 paired A/B: retention right after a fresh checkpoint of an 8,000-note
+    /// (~128 MiB) source bank, as after every save. Run on baseline and fixed code
+    /// in one build-host session:
+    /// `cargo test -p okilum-shell-platform --lib retention_after_checkpoint_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "profile"]
+    fn retention_after_checkpoint_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let base = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        let body = "ordinary source text with [[links]] and words ".repeat(340);
+        for n in 0..8_000 {
+            let folder = root.join(format!("area-{}", n % 40));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join(format!("note-{n}.md")),
+                format!("# Note {n}\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let (_, mut snapshot, _) =
+            okilum_core::vault::warm::reconcile_parallel(&root, None, false, &mut |_, _| Ok(()))
+                .unwrap();
+        snapshot.search_generation = Some(name(0));
+        publish_marker(&base, 0);
+        for sample in 0..7 {
+            // An unreferenced superseded family, then the checkpoint that replaced it.
+            publish_marker(&base, sample + 1);
+            snapshot.save(&base).unwrap();
+            let bytes = fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE))
+                .unwrap()
+                .len();
+            let started = std::time::Instant::now();
+            let report = collect_generations(&base).unwrap();
+            eprintln!(
+                "RETENTION_PROFILE sample={sample} notes=8000 bank_bytes={bytes} elapsed_ms={:.3} retired={}",
+                started.elapsed().as_secs_f64() * 1000.,
+                report.retired.len()
+            );
+            assert_eq!(report.retired, [name(sample + 1)]);
+        }
+        assert_eq!(families(&base), set(&[0]));
     }
 
     #[test]

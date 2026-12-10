@@ -232,6 +232,32 @@ impl SourceRevision {
     }
 }
 
+/// Identity of a derived cache file that Okilum replaces only atomically
+/// (temp file + rename) and whose search-generation hint, or a checksum covering
+/// it, lies within its first or last 64 KiB. Unlike [`SourceRevision::read`], a
+/// fresh file is not hashed in full: generation retention after each save read
+/// a 100+ MiB source bank two or three times (#3761). Equal native metadata alone
+/// never proves equality; the bounded edge fingerprint must match too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheFileRevision {
+    metadata: SourceRevision,
+    edges: [u8; 32],
+}
+
+impl CacheFileRevision {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = SourceRevision::metadata(path)?;
+        let edges = crate::change_detection::hash_edges(path, metadata.size)?;
+        if SourceRevision::metadata(path)? != metadata {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "File changed during revision check",
+            ));
+        }
+        Ok(Self { metadata, edges })
+    }
+}
+
 /// Shared slice into a backing byte buffer: O(1) clone and O(1) `Arc::ptr_eq`
 /// comparison for unchanged reused sources, zero Base64 overhead in memory.
 #[derive(Clone)]
@@ -3365,6 +3391,56 @@ mod tests {
             after.verified_after_read(&before, b"old!").is_none(),
             "unchanged bytes do not hide a metadata race"
         );
+    }
+
+    /// #3761 paired A/B of the warm "Checking notes" policy on one 8,000-note
+    /// (~125 MiB) vault: content verification of every note, as on macOS before
+    /// local APFS joined the known filesystems, against the known-local stat-only
+    /// policy. Thread-scoped hooks need the sequential checker:
+    /// `cargo test -p okilum-core --lib warm_check_policy_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "profile"]
+    fn warm_check_policy_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = "ordinary source text with [[links]] and words ".repeat(340);
+        for n in 0..8_000 {
+            let folder = temp.path().join(format!("area-{}", n % 40));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join(format!("note-{n}.md")),
+                format!("# Note {n}\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let aged = || std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let warm = |previous: Option<&Snapshot>| {
+            reconcile(temp.path(), previous, false, &mut |_, _| Ok(())).unwrap()
+        };
+        let verified = crate::change_detection::with_content_checks(|| warm(None).1);
+        let native = crate::change_detection::with_native_ctime_clock(aged, || warm(None).1);
+        for sample in 0..5 {
+            for (policy, snapshot) in [("verify_all", &verified), ("known_local", &native)] {
+                let started = std::time::Instant::now();
+                let stats = if policy == "verify_all" {
+                    crate::change_detection::with_content_checks(|| warm(Some(snapshot)).2)
+                } else {
+                    crate::change_detection::with_native_ctime_clock(aged, || {
+                        warm(Some(snapshot)).2
+                    })
+                };
+                eprintln!(
+                    "CHECK_POLICY_PROFILE sample={sample} policy={policy} notes=8000 elapsed_ms={:.3} read={} reused={} fingerprinted={} fingerprint_bytes={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    stats.read,
+                    stats.reused,
+                    stats.reuse.fingerprinted,
+                    stats.reuse.fingerprint_bytes
+                );
+                assert_eq!((stats.read, stats.reused), (0, 8_000));
+                let expected = if policy == "verify_all" { 8_000 } else { 0 };
+                assert_eq!(stats.reuse.fingerprinted, expected);
+            }
+        }
     }
 
     #[cfg(unix)]

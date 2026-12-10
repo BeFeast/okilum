@@ -11,10 +11,13 @@ these paths; deterministic unit tests emulate colliding metadata on every host.
 
 `SourceRevision::read` includes a SHA-256 fingerprint on ZFS, network, FUSE,
 overlay and unknown filesystems, and whenever ctime is less than two seconds old
-(or in the future). Only Linux ext4, XFS, Btrfs and tmpfs can use old native
-revisions without reading content. A new local write advances ctime into the
-verification window even when its timestamp is rounded. Other platforms verify
-content conservatively. Filesystem-probe failures also require verification.
+(or in the future). Only Linux ext4, XFS, Btrfs and tmpfs, and a local
+(`MNT_LOCAL`) APFS volume on macOS, can use old native revisions without reading
+content. A new local write advances ctime into the verification window even when
+its timestamp is rounded. Other platforms and macOS volumes (HFS+, ExFAT, SMB,
+NFS, macFUSE) verify content conservatively. Filesystem-probe failures also
+require verification. Before #3761 every macOS warm start fingerprinted the whole
+vault: 8,362 notes and 132 MB in 4.4 s of "Checking notes" on an M4.
 This does not infer granularity from the presence of fractional timestamp digits.
 
 Fingerprinting uses a 64 KiB buffer, reads at most the observed size plus one
@@ -60,6 +63,17 @@ Link preview `files_read` also counts decoded sources, not fingerprint IO.
 Filesystem reads still observe the OS client's view. This does not bypass NFS/SMB
 server/client caching, and an unavailable watcher cannot announce a remote write;
 reconciliation verifies the content available when it runs.
+
+## Search generation retention
+
+Retention compares the persisted search hints (`reader-startup.json`, the source
+bank, `reader-delta.json`) before and after its unlocked scan. Okilum replaces
+these files only atomically, and each keeps its generation name, or a header
+checksum covering it, within its first or last 64 KiB. Their identity is native
+metadata plus SHA-256 of the size and both 64 KiB ends (`CacheFileRevision`),
+never a whole-file hash: a checkpoint is always inside the two-second window, so
+before #3761 every save hashed a 145 MB source bank two or three times
+(0.85–3.4 s on the M4). A changed generation always changes the identity.
 
 ## Save and conflict safety
 

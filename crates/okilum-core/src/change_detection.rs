@@ -14,6 +14,10 @@ pub(crate) fn hash_file(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
             "Cloud placeholder has no local revision",
         ));
     }
+    hash_reader(open_regular(path)?, size)
+}
+
+fn open_regular(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     let file = File::from(rustix::fs::open(
         path,
@@ -28,7 +32,50 @@ pub(crate) fn hash_file(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("Not a regular source file"));
     }
-    hash_reader(file, size)
+    Ok(file)
+}
+
+/// Bytes hashed at each end of an atomically replaced derived cache file.
+pub(crate) const EDGE_BYTES: u64 = 64 * 1024;
+
+/// SHA-256 over the observed size and the first and last [`EDGE_BYTES`] (the
+/// whole file when it is at most twice that). Bounded IO for Okilum's own
+/// atomically replaced cache files; never a canonical note revision (#3761).
+pub(crate) fn hash_edges(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = open_regular(path)?;
+    let mut hash = Sha256::new();
+    hash.update(size.to_le_bytes());
+    if size <= 2 * EDGE_BYTES {
+        let mut bytes = Vec::with_capacity(size as usize);
+        (&mut file).take(size + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size {
+            return Err(changed_during_check());
+        }
+        hash.update(&bytes);
+        return Ok(hash.finalize().into());
+    }
+    let mut edge = vec![0; EDGE_BYTES as usize];
+    for start in [0, size - EDGE_BYTES] {
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut edge)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::UnexpectedEof => changed_during_check(),
+                _ => error,
+            })?;
+        hash.update(&edge);
+    }
+    if file.read(&mut [0])? != 0 {
+        return Err(changed_during_check());
+    }
+    Ok(hash.finalize().into())
+}
+
+fn changed_during_check() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "File changed during revision check",
+    )
 }
 
 pub(crate) fn hash_reader(file: impl Read, size: u64) -> std::io::Result<[u8; 32]> {
@@ -45,10 +92,7 @@ pub(crate) fn hash_reader(file: impl Read, size: u64) -> std::io::Result<[u8; 32
         hash.update(&buffer[..n]);
     }
     if count != size {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "File changed during revision check",
-        ));
+        return Err(changed_during_check());
     }
     Ok(hash.finalize().into())
 }
@@ -85,11 +129,27 @@ fn known_local_filesystem(path: &Path) -> bool {
             )
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Same rule for a local APFS volume (#3761): HFS+, ExFAT, SMB, NFS,
+        // macFUSE and failed probes keep verifying bytes.
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        rustix::fs::statfs(path).is_ok_and(|stat| {
+            let name = stat.f_fstypename.map(|byte| byte as u8);
+            local_apfs(stat.f_flags & MNT_LOCAL != 0, &name)
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
         false
     }
+}
+
+/// `statfs` classification of a macOS volume, testable on every host.
+#[cfg(any(target_os = "macos", test))]
+fn local_apfs(local: bool, fstypename: &[u8; 16]) -> bool {
+    local && fstypename.split(|&byte| byte == 0).next() == Some(b"apfs".as_slice())
 }
 
 #[cfg(test)]
@@ -180,5 +240,79 @@ pub(crate) fn native_ctime_changes(root: &Path) -> bool {
     {
         let _ = root;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> [u8; 16] {
+        let mut name = [0; 16];
+        name[..text.len()].copy_from_slice(text.as_bytes());
+        name
+    }
+
+    #[test]
+    fn only_a_local_apfs_volume_is_a_known_macos_filesystem() {
+        assert!(local_apfs(true, &name("apfs")));
+        for (local, kind) in [
+            (false, "apfs"),
+            (true, "hfs"),
+            (true, "apfsx"),
+            (true, "smbfs"),
+            (false, "nfs"),
+            (true, "macfuse"),
+            (true, ""),
+        ] {
+            assert!(!local_apfs(local, &name(kind)), "{local} {kind}");
+        }
+    }
+
+    #[test]
+    fn edge_fingerprint_reads_both_ends_and_rejects_size_races() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.bin");
+        let small = b"{\"search_generation\":\"a\"}";
+        std::fs::write(&path, small).unwrap();
+        let mut whole = (small.len() as u64).to_le_bytes().to_vec();
+        whole.extend_from_slice(small);
+        assert_eq!(
+            hash_edges(&path, small.len() as u64).unwrap(),
+            digest(&whole)
+        );
+        let size = 3 * EDGE_BYTES as usize;
+        let mut bytes = vec![b'x'; size];
+        std::fs::write(&path, &bytes).unwrap();
+        let base = hash_edges(&path, size as u64).unwrap();
+        // Bounded by design: the middle of a large file is never read.
+        bytes[size / 2] = b'y';
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(hash_edges(&path, size as u64).unwrap(), base);
+        for at in [
+            0,
+            EDGE_BYTES as usize - 1,
+            size - EDGE_BYTES as usize,
+            size - 1,
+        ] {
+            let mut changed = bytes.clone();
+            changed[at] = b'z';
+            std::fs::write(&path, &changed).unwrap();
+            assert_ne!(hash_edges(&path, size as u64).unwrap(), base, "byte {at}");
+        }
+        for (actual, expected) in [
+            (size, size as u64 + 1),
+            (size, size as u64 - 1),
+            (10, 11),
+            (12, 11),
+        ] {
+            std::fs::write(&path, &bytes[..actual]).unwrap();
+            let error = hash_edges(&path, expected).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{actual}/{expected}"
+            );
+        }
     }
 }
