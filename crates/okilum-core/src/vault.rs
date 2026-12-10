@@ -421,11 +421,19 @@ pub(crate) fn cloud_read_error(error: &std::io::Error) -> bool {
 /// [`DECODE_NOTE`], so a cold scan and an incremental one describe the same file the same way
 /// (and the Reader can say "text encoding", not "could not be read").
 fn read_failure_operation(error: &std::io::Error) -> &'static str {
-    if error.kind() == std::io::ErrorKind::InvalidData {
+    if unavailable_link_read_error(error) {
+        UNAVAILABLE_NOTE_LINK
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
         DECODE_NOTE
     } else {
         "read note"
     }
+}
+
+fn unavailable_link_read_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<crate::note_symlink::UnavailableNoteLink>())
 }
 
 pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
@@ -510,6 +518,7 @@ impl VaultEntry {
 /// The `operation` of an [`UnreadableEntry`] for a note that exists under its real name
 /// but whose bytes are not valid UTF-8.
 pub const DECODE_NOTE: &str = "decode note";
+const UNAVAILABLE_NOTE_LINK: &str = "read unavailable linked note";
 
 /// Cache tag for an unavailable cloud source, not an I/O failure.
 pub const CLOUD_PLACEHOLDER: &str = "cloud placeholder";
@@ -1098,11 +1107,9 @@ impl Vault {
     /// Every note path in the vault is known, so a link can be resolved, and a missing target
     /// reported as missing, even though the inventory is not [`complete`](Self::inventory_complete).
     ///
-    /// A note that exists but is not valid UTF-8 is listed under its real name; only its
-    /// content is unusable, and it takes part in resolution and ambiguity like any other. That
-    /// is the only skipped entry that leaves the paths intact: a failed directory listing, a
-    /// cloud placeholder or an inventory still being scanned may hide paths, and an
-    /// incomplete inventory with no recorded reason is never trusted.
+    /// A note with invalid UTF-8 or an unavailable symlink target still has a known
+    /// identity. A failed directory listing, a cloud placeholder or an inventory still
+    /// being scanned may hide paths.
     pub fn paths_complete(&self) -> bool {
         self.inventory_complete
             || (self.inventory_scanned
@@ -1111,7 +1118,7 @@ impl Vault {
                 && self
                     .unreadable
                     .iter()
-                    .all(|entry| entry.operation == DECODE_NOTE))
+                    .all(|entry| matches!(entry.operation, DECODE_NOTE | UNAVAILABLE_NOTE_LINK)))
     }
 
     fn finish_scan_report(&mut self) {

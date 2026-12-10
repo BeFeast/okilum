@@ -10,7 +10,8 @@ use std::time::UNIX_EPOCH;
 
 // v3 adds alias identities and removes alias declarations from relationship edges.
 // v5 resolves links to non-Markdown files (#2905); old derived graphs must be rebuilt.
-const SCHEMA: u32 = 6;
+// v7 rebuilds graphs whose fallback edges were suppressed by unavailable symlinks.
+const SCHEMA: u32 = 7;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1003,10 +1004,7 @@ pub fn reconcile_parallel(
     force_read: bool,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
-    let vault_root = super::canonical_root(root)?;
-    reconcile_parallel_with_reader(root, previous, force_read, checkpoint, &|path| {
-        super::read_note_source_bytes(&vault_root, path)
-    })
+    reconcile_parallel_prioritized(root, previous, force_read, &[], checkpoint)
 }
 
 /// The coordinator alone calls progress/cancellation; at most eight files are
@@ -1028,13 +1026,14 @@ pub fn reconcile_parallel_prioritized(
     priority: &[String],
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
+    let vault_root = super::canonical_root(root)?;
     reconcile_parallel_prioritized_with_reader(
         root,
         previous,
         force_read,
         priority,
         checkpoint,
-        &|path| std::fs::read(path),
+        &|path| super::read_note_source_bytes(&vault_root, path),
     )
 }
 
@@ -1212,7 +1211,11 @@ fn check_source(
             result.unreadable = Some(UnreadableEntry {
                 error: super::read_error(&path, &error),
                 path,
-                operation: "read note",
+                operation: if super::unavailable_link_read_error(&error) {
+                    super::UNAVAILABLE_NOTE_LINK
+                } else {
+                    "read note"
+                },
             })
         }
     }
@@ -1960,7 +1963,17 @@ mod tests {
         assert_eq!(vault.backlinks("other/suffix.md").len(), 1);
         assert!(vault.backlinks("blocked.md").is_empty());
         #[cfg(unix)]
-        assert!(vault.backlinks("dangling.md").is_empty());
+        {
+            assert!(vault.backlinks("dangling.md").is_empty());
+            assert!(vault
+                .notes
+                .iter()
+                .any(|note| note.path == "notes/dangling.md"));
+            assert!(vault.unreadable.iter().any(|item| {
+                item.path.ends_with("notes/dangling.md")
+                    && item.operation == super::super::UNAVAILABLE_NOTE_LINK
+            }));
+        }
     }
 
     #[cfg(unix)]
@@ -1984,7 +1997,8 @@ mod tests {
         );
         std::fs::write(root.join("start.md"), text).unwrap();
         let (vault, _, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
-        assert_eq!(vault.backlinks("target.md").len(), 1);
+        assert_eq!(vault.backlinks("alias.md").len(), 1);
+        assert!(vault.backlinks("target.md").is_empty());
         assert!(
             vault.backlinks(&note_path(twin)).is_empty(),
             "outside file cannot redirect to vault-root namesake"

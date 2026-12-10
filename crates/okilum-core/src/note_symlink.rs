@@ -18,6 +18,15 @@ pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault — read-onl
 pub const INSIDE_READ_ONLY: &str = "Linked note — read-only in this version";
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
+
+#[derive(Debug)]
+pub(crate) struct UnavailableNoteLink;
+impl std::fmt::Display for UnavailableNoteLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNAVAILABLE)
+    }
+}
+impl std::error::Error for UnavailableNoteLink {}
 /// Rename, move, and Inbox Move refuse symlinked notes (#3729).
 pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
 /// Trash refuses symlinked note paths until move semantics are defined (#3732).
@@ -187,7 +196,7 @@ pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8
         LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                UNAVAILABLE,
+                UnavailableNoteLink,
             ));
         }
     };
@@ -219,7 +228,7 @@ fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                UNAVAILABLE,
+                UnavailableNoteLink,
             ));
         }
     }
@@ -227,7 +236,7 @@ fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            UNAVAILABLE,
+            UnavailableNoteLink,
         ));
     }
     Ok(file)
@@ -245,7 +254,7 @@ fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            UNAVAILABLE,
+            UnavailableNoteLink,
         ));
     }
     Ok(file)
