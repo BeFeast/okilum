@@ -179,7 +179,8 @@ fn prepare_at(
     log: Option<&Path>,
 ) -> std::io::Result<Pending> {
     std::fs::create_dir_all(state)?;
-    sweep(state, armed_at);
+    // File ages are real times, whatever `armed_at` says.
+    sweep(state, now());
     let length = log
         .and_then(|log| std::fs::metadata(log).ok())
         .map_or(0, |metadata| metadata.len());
@@ -232,7 +233,6 @@ fn sweep(state: &Path, now: u64) {
     let Ok(entries) = std::fs::read_dir(state) else {
         return;
     };
-    let prefix = RECORD;
     for entry in entries.flatten() {
         let old = entry
             .metadata()
@@ -240,7 +240,7 @@ fn sweep(state: &Path, now: u64) {
             .ok()
             .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
             .is_some_and(|modified| now.saturating_sub(modified.as_secs()) > LIFETIME.as_secs());
-        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if old && entry.file_name().to_string_lossy().starts_with(RECORD) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -321,7 +321,7 @@ fn claim(state: &Path, path: &Path) -> Option<Record> {
     let claimed = sibling(state, "claimed");
     std::fs::rename(path, &claimed).ok()?;
     let text = std::fs::read_to_string(&claimed);
-    let _ = std::fs::remove_file(&claimed);
+    let _ = std::fs::remove_file(claimed);
     parse(&text.ok()?)
 }
 
