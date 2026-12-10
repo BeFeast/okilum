@@ -233,28 +233,38 @@ impl SourceRevision {
 }
 
 /// Identity of a derived cache file that Okilum replaces only atomically
-/// (temp file + rename) and whose search-generation hint, or a checksum covering
-/// it, lies within its first or last 64 KiB. Unlike [`SourceRevision::read`], a
-/// fresh file is not hashed in full: generation retention after each save read
-/// a 100+ MiB source bank two or three times (#3761). Equal native metadata alone
-/// never proves equality; the bounded edge fingerprint must match too.
+/// (temp file + rename). Unlike [`SourceRevision::read`], a fresh file is not
+/// hashed in full: generation retention after each save read a 100+ MiB source
+/// bank two or three times (#3761). The fingerprint covers the first and last
+/// 64 KiB, where JSON hints keep their search generation, plus the complete
+/// header of a binary source bank, whose generation may lie past the first
+/// 64 KiB; never the source payload. Equal native metadata alone never proves
+/// equality, and a header CRC32 is not relied on to distinguish generations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheFileRevision {
     metadata: SourceRevision,
-    edges: [u8; 32],
+    content: [u8; 32],
 }
 
 impl CacheFileRevision {
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let metadata = SourceRevision::metadata(path)?;
-        let edges = crate::change_detection::hash_edges(path, metadata.size)?;
+        let content = Self::fingerprint(path, metadata.size)?;
         if SourceRevision::metadata(path)? != metadata {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "File changed during revision check",
             ));
         }
-        Ok(Self { metadata, edges })
+        Ok(Self { metadata, content })
+    }
+
+    fn fingerprint(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+        let edges = crate::change_detection::hash_edges(path, size)?;
+        Ok(match binary::header_region(path, size)? {
+            Some(header) => crate::change_detection::digest(&[&edges[..], &header].concat()),
+            None => edges,
+        })
     }
 }
 
@@ -3390,6 +3400,64 @@ mod tests {
         assert!(
             after.verified_after_read(&before, b"old!").is_none(),
             "unchanged bytes do not hide a metadata race"
+        );
+    }
+
+    /// #3761 review: a source bank header can extend past the first 64 KiB, so a
+    /// changed generation between the sampled edges must still change the
+    /// identity when native metadata and both edges (including a stale or
+    /// colliding header CRC) are identical.
+    #[test]
+    fn cache_revision_covers_a_bank_generation_between_the_sampled_edges() {
+        let temp = tempfile::tempdir().unwrap();
+        let bank = |generation: char| {
+            let aliases: BTreeMap<String, Vec<String>> = (0..6_000)
+                .map(|n| (format!("notes/{n:08}.md"), vec![format!("Alias {n}")]))
+                .collect();
+            let header = serde_json::to_vec(&serde_json::json!({
+                "aliases": aliases,
+                "search_generation": generation.to_string().repeat(64),
+            }))
+            .unwrap();
+            // Fixed prefix: the header CRC is not recomputed, as if it collided.
+            let mut bytes = binary::SNAPSHOT_MAGIC.to_vec();
+            bytes.extend_from_slice(&[0; 20]);
+            bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&header);
+            bytes.extend(std::iter::repeat_n(b'p', 200 * 1024));
+            bytes
+        };
+        let (old, new) = (bank('a'), bank('b'));
+        assert_eq!(old.len(), new.len());
+        let edge = crate::change_detection::EDGE_BYTES as usize;
+        let at = old.windows(64).position(|w| w == [b'a'; 64]).unwrap();
+        assert!(
+            at > edge && at < old.len() - edge,
+            "generation between the edges"
+        );
+        let (old_path, new_path) = (temp.path().join("old.bin"), temp.path().join("new.bin"));
+        std::fs::write(&old_path, &old).unwrap();
+        std::fs::write(&new_path, &new).unwrap();
+        let size = old.len() as u64;
+        assert_eq!(
+            crate::change_detection::hash_edges(&old_path, size).unwrap(),
+            crate::change_detection::hash_edges(&new_path, size).unwrap(),
+            "positive control: the sampled edges alone collide"
+        );
+        // Identical native metadata, as on a cache volume without reliable identity.
+        let metadata = SourceRevision::metadata(&old_path).unwrap();
+        let revision = |path: &Path| CacheFileRevision {
+            metadata: metadata.clone(),
+            content: CacheFileRevision::fingerprint(path, size).unwrap(),
+        };
+        assert_ne!(revision(&old_path), revision(&new_path));
+        assert_eq!(revision(&old_path), revision(&old_path));
+        // Any other file keeps the edge fingerprint alone.
+        let json = temp.path().join("hint.json");
+        std::fs::write(&json, &old[8..]).unwrap();
+        assert_eq!(
+            CacheFileRevision::fingerprint(&json, size - 8).unwrap(),
+            crate::change_detection::hash_edges(&json, size - 8).unwrap()
         );
     }
 

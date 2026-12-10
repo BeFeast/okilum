@@ -68,12 +68,14 @@ reconciliation verifies the content available when it runs.
 
 Retention compares the persisted search hints (`reader-startup.json`, the source
 bank, `reader-delta.json`) before and after its unlocked scan. Okilum replaces
-these files only atomically, and each keeps its generation name, or a header
-checksum covering it, within its first or last 64 KiB. Their identity is native
-metadata plus SHA-256 of the size and both 64 KiB ends (`CacheFileRevision`),
-never a whole-file hash: a checkpoint is always inside the two-second window, so
-before #3761 every save hashed a 145 MB source bank two or three times
-(0.85–3.4 s on the M4). A changed generation always changes the identity.
+these files only atomically. JSON hints keep their generation name within their
+first or last 64 KiB; a binary source bank keeps it in its JSON header, which can
+extend past the first 64 KiB. Their identity (`CacheFileRevision`) is native
+metadata plus SHA-256 of the size, both 64 KiB ends and, for a source bank, the
+complete header, never the source payload: a checkpoint is always inside the
+two-second window, so before #3761 every save hashed a 145 MB source bank two or
+three times (0.85–3.4 s on the M4). A changed generation always changes the
+identity, even when native metadata and the header CRC32 collide.
 
 ## Save and conflict safety
 

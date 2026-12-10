@@ -359,6 +359,31 @@ pub(super) fn decode_snapshot(backing: Arc<Vec<u8>>) -> Result<Snapshot> {
     })
 }
 
+/// The prefix and complete JSON header of a source bank, without its payload,
+/// or `None` for any other file. Revision evidence only: validation stays with
+/// [`read_header_hint`]. An impossible header length is an error, never `None`.
+pub(super) fn header_region(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+    if size < PREFIX_LEN as u64 {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut region = vec![0u8; PREFIX_LEN];
+    file.read_exact(&mut region)?;
+    if &region[0..8] != SNAPSHOT_MAGIC {
+        return Ok(None);
+    }
+    let header_len = u32::from_le_bytes(region[28..32].try_into().unwrap()) as usize;
+    if header_len > MAX_HEADER_BYTES || (PREFIX_LEN + header_len) as u64 > size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid Reader source bank header length",
+        ));
+    }
+    region.resize(PREFIX_LEN + header_len, 0);
+    file.read_exact(&mut region[PREFIX_LEN..])?;
+    Ok(Some(region))
+}
+
 fn read_header_hint(path: &Path) -> Result<HeaderHint> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
