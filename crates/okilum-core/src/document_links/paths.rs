@@ -185,7 +185,20 @@ pub(super) fn parse_with(
     resolve_target: impl FnMut(&str) -> ResolvedLink,
     allow_verified_outside: bool,
 ) -> Vec<ParsedLink> {
-    let mut links = parse(source);
+    finish_parse(
+        source,
+        parse(source),
+        resolve_target,
+        allow_verified_outside,
+    )
+}
+
+pub(super) fn finish_parse(
+    source: &str,
+    mut links: Vec<ParsedLink>,
+    resolve_target: impl FnMut(&str) -> ResolvedLink,
+    allow_verified_outside: bool,
+) -> Vec<ParsedLink> {
     let fallback = fallback_after_strict(source, &links, resolve_target, allow_verified_outside);
     links.extend(fallback.into_iter().map(|(link, _)| link));
     crate::open_diagnostics::count("parsed_links", links.len());

@@ -7062,6 +7062,8 @@ mod tests {
                 reader.pane.editing.is_none(),
                 "failed canonical save can exit with durable recovery"
             );
+            assert!(reader.pane.note_source.contains("Second"));
+            assert!(!reader.pane.note_source.contains("recover me"));
         });
         assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
             .unwrap()

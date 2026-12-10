@@ -172,6 +172,32 @@ mod tests {
     }
 
     #[test]
+    fn large_note_titles_match_the_comrak_reference() {
+        let padding = "## Section\n\nOrdinary prose.\n\n".repeat(900);
+        for (raw, expected) in [
+            (padding.clone(), None),
+            (
+                format!("---\ntitle: Metadata\n---\n{padding}"),
+                Some("Metadata"),
+            ),
+            (
+                format!("\u{feff}# BOM heading\n\n{padding}"),
+                Some("BOM heading"),
+            ),
+            (format!("{padding}\r# CR heading\r"), Some("CR heading")),
+            (
+                format!("{padding}Setext heading\n===\n"),
+                Some("Setext heading"),
+            ),
+            (format!("{padding}# Late heading\n"), Some("Late heading")),
+        ] {
+            let original = reference_from_bytes(raw.as_bytes());
+            assert_eq!(original.as_deref(), expected);
+            assert_eq!(from_bytes(raw.as_bytes()), original);
+        }
+    }
+
+    #[test]
     fn fast_paths_match_comrak_reference_across_markdown_edge_cases() {
         let cases: &[&[u8]] = &[
             b"",
