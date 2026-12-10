@@ -7240,6 +7240,9 @@ mod tests {
         let outside = fixture.path().join("outside.md");
         std::fs::write(&outside, "# Original outside note").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+        let other = fixture.path().join("other.md");
+        std::fs::write(&other, "# Original outside note").unwrap();
+        std::os::unix::fs::symlink(&other, root.join("Other.md")).unwrap();
         cx.update(|cx| {
             crate::test_init(cx);
             bind_keys(cx);
@@ -7264,8 +7267,8 @@ mod tests {
             Root::new(reader, window, cx)
         });
         let reader = entity.unwrap();
-        let assert_refused = |r: &Reader| {
-            assert_eq!(r.pane.current_rel, "Linked.md");
+        let assert_refused = |r: &Reader, rel| {
+            assert_eq!(r.pane.current_rel, rel);
             assert!(r.pane.note_source.is_empty());
             assert!(!r.pane.outside_link);
             assert_eq!(
@@ -7276,7 +7279,7 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |r, window, cx| {
             assert!(r.document_ready());
-            assert_refused(r);
+            assert_refused(r, "Linked.md");
             r.open_selected_note("Linked.md", None, None, window, cx);
         });
         visual.run_until_parked();
@@ -7304,7 +7307,21 @@ mod tests {
             refresh(r, window, cx);
         });
         visual.run_until_parked();
-        reader.read_with(visual, |r, _| assert_refused(r));
+        reader.update_in(visual, |r, window, cx| {
+            assert_refused(r, "Linked.md");
+            r.open_selected_note("Other.md", None, None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
+            assert_original(r);
+            std::fs::remove_file(root.join("Other.md")).unwrap();
+            refresh(r, window, cx);
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |r, _| {
+            assert_refused(r, "Other.md");
+            assert!(r.pane.deleted_note.is_none());
+        });
     }
 
     #[test]
