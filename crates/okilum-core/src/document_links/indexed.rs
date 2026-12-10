@@ -32,6 +32,20 @@ impl<'a> IndexedResolver<'a> {
         super::paths::parse_with(source, |target| self.resolve(target, false, from), false)
     }
 
+    pub(crate) fn finish_parse(
+        &self,
+        source: &str,
+        from: &str,
+        strict: Vec<ParsedLink>,
+    ) -> Vec<ParsedLink> {
+        super::paths::finish_parse(
+            source,
+            strict,
+            |target| self.resolve(target, false, from),
+            false,
+        )
+    }
+
     /// Translate only known, lexical in-vault OS paths. Unknown absolute paths
     /// remain candidates for lazy outside-file verification. No canonicalize.
     fn path<'p>(&self, path: &'p str) -> Cow<'p, str> {

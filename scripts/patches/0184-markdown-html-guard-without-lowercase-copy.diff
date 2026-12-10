@@ -1,0 +1,46 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -467,11 +467,13 @@
+     if source.contains("]:") || source.contains("<!") || source.contains("<?") {
+         return starts;
+     }
+-    let lower = source.to_ascii_lowercase();
+-    if ["<script", "<pre", "<style", "<textarea"]
+-        .iter()
+-        .any(|tag| lower.contains(tag))
+-    {
++    if source.match_indices('<').any(|(at, _)| {
++        let tail = &source.as_bytes()[at..];
++        ["<script", "<pre", "<style", "<textarea"].iter().any(|tag| {
++            tail.get(..tag.len())
++                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag.as_bytes()))
++        })
++    }) {
+         return starts;
+     }
+
+@@ -1557,6 +1559,23 @@
+     }
+
+     #[test]
++    fn html_guard_matches_the_original_ascii_lowercase_scan() {
++        let body = long_document("\n");
++        let options = markdown::ParseOptions::gfm();
++        let starts = chunk_starts(&body, &options);
++        assert!(starts.len() > 3);
++        for suffix in ["<SCRIPT", "<pRe", "<StyLE", "<TeXtArEa", "<prelude>", "<sCr", "<ſcript"] {
++            let text = format!("{body}{suffix}");
++            let lower = text.to_ascii_lowercase();
++            let blocked = ["<script", "<pre", "<style", "<textarea"]
++                .iter()
++                .any(|tag| lower.contains(tag));
++            let expected = if blocked { &[0][..] } else { &starts };
++            assert_eq!(chunk_starts(&text, &options), expected, "{suffix:?}");
++        }
++    }
++
++    #[test]
+     fn chunked_parse_declines_documents_it_cannot_cut_safely() {
+         let options = markdown::ParseOptions::gfm();
+         let text = long_document("\n");

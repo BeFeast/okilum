@@ -13,7 +13,7 @@ use comrak::{
     nodes::{AstNode, NodeValue},
     parse_document, Arena,
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLink {
@@ -160,7 +160,14 @@ pub(crate) fn wiki_parts(inner: &str) -> (&str, Option<&str>) {
 /// to canonical source, including Unicode and escaped delimiters. The original
 /// target/label are recovered from the authored span below, never from the mask.
 pub(crate) fn wiki_parse_source(source: &str) -> String {
-    let mut bytes = source.as_bytes().to_vec();
+    wiki_parse_source_cow(source).into_owned()
+}
+
+pub(crate) fn wiki_parse_source_cow(source: &str) -> Cow<'_, str> {
+    if !source.contains("[[") || !source.contains('|') {
+        return Cow::Borrowed(source);
+    }
+    let mut masked = None;
     static WIKI: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\[\[([^\[\]\r\n]+)\]\]").unwrap());
     for prose in crate::prose::prose_spans(source) {
@@ -168,7 +175,8 @@ pub(crate) fn wiki_parse_source(source: &str) -> String {
             let start = prose.start + found.start();
             let end = prose.start + found.end();
             for at in start..end {
-                if bytes[at] == b'|' {
+                if source.as_bytes()[at] == b'|' {
+                    let bytes = masked.get_or_insert_with(|| source.as_bytes().to_vec());
                     bytes[at] = b'_';
                     if at > start && bytes[at - 1] == b'\\' {
                         bytes[at - 1] = b'_';
@@ -177,18 +185,32 @@ pub(crate) fn wiki_parse_source(source: &str) -> String {
             }
         }
     }
-    String::from_utf8(bytes).expect("only ASCII separators replaced")
+    match masked {
+        Some(bytes) => {
+            Cow::Owned(String::from_utf8(bytes).expect("only ASCII separators replaced"))
+        }
+        None => Cow::Borrowed(source),
+    }
 }
 
 pub fn parse(source: &str) -> Vec<ParsedLink> {
     crate::open_diagnostics::count("link_parse_bytes", source.len());
     let arena = Arena::new();
-    let parse_source = wiki_parse_source(source);
+    let parse_source = wiki_parse_source_cow(source);
     let root = {
         let _phase = crate::open_diagnostics::phase("parse");
         parse_document(&arena, &parse_source, &render::comrak_options())
     };
     let lines = render::markdown_line_offsets(source);
+    links_from_ast(root, source, &parse_source, &lines)
+}
+
+pub(crate) fn links_from_ast<'a>(
+    root: &'a AstNode<'a>,
+    source: &str,
+    parse_source: &str,
+    lines: &[usize],
+) -> Vec<ParsedLink> {
     root.descendants()
         .filter_map(|node| {
             let data = node.data.borrow();
@@ -211,15 +233,8 @@ pub fn parse(source: &str) -> Vec<ParsedLink> {
             let end = lines
                 .get(pos.end.line.checked_sub(1)?)?
                 .checked_add(pos.end.column)?;
-            let checked = checked_link_end(
-                node,
-                &parse_source,
-                &lines,
-                start..end,
-                wiki,
-                &target,
-                &title,
-            );
+            let checked =
+                checked_link_end(node, parse_source, lines, start..end, wiki, &target, &title);
             let exact_range = checked.is_some();
             let end = checked.unwrap_or(end);
             let authored = source.get(start..end)?;
@@ -826,3 +841,6 @@ mod attachment_tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod main_oracle;

@@ -25,7 +25,9 @@
 use crate::prose::{prose_spans, replace_in_prose};
 use comrak::nodes::{AstNode, NodeValue};
 use regex::Regex;
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Info-string tag of the fence a display formula is wrapped in.
 pub const MATH_LANG: &str = "math";
@@ -48,12 +50,56 @@ pub const FOOTNOTE_BACK_SCHEME: &str = "okilum://footnote-back/";
 /// IDs last (their bodies must be rewritten first, and their output must not
 /// be).
 pub fn before_links(text: &str) -> String {
-    rewrite_math(&strip_comments(text))
+    before_links_cow(text).into_owned()
+}
+
+pub(crate) fn before_links_cow(text: &str) -> Cow<'_, str> {
+    chain_cow(strip_comments_cow(text), rewrite_math_cow)
 }
 
 /// The second half of [`before_links`]'s pipeline.
 pub fn after_links(text: &str) -> String {
-    rewrite_block_ids(&rewrite_footnotes(text))
+    after_links_cow(text).into_owned()
+}
+
+pub(crate) fn after_links_cow(text: &str) -> Cow<'_, str> {
+    chain_cow(rewrite_footnotes_cow(text), rewrite_block_ids_cow)
+}
+
+/// Apply a rewrite that borrows its input on a no-op.
+pub(crate) fn chain_cow<'a>(
+    current: Cow<'a, str>,
+    next: impl FnOnce(&str) -> Cow<'_, str>,
+) -> Cow<'a, str> {
+    match next(&current) {
+        Cow::Borrowed(_) => current,
+        Cow::Owned(output) => Cow::Owned(output),
+    }
+}
+
+/// Apply prose edits, preserving the original buffer until the first edit.
+/// A borrowed result from `f` means the span was left untouched.
+pub(crate) fn replace_in_prose_cow<'a>(
+    text: &'a str,
+    mut f: impl FnMut(&'a str) -> Cow<'a, str>,
+) -> Cow<'a, str> {
+    let mut output = None;
+    let mut copied = 0;
+    for span in prose_spans(text) {
+        if let Cow::Owned(replacement) = f(&text[span.clone()]) {
+            let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
+            buffer.push_str(&text[copied..span.start]);
+            buffer.push_str(&replacement);
+            copied = span.end;
+        }
+    }
+    match output {
+        Some(mut buffer) => {
+            buffer.push_str(&text[copied..]);
+            Cow::Owned(buffer)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn is_prose(prose: &[Range<usize>], at: usize) -> bool {
@@ -90,9 +136,13 @@ pub(crate) fn comment_spans(text: &str) -> Vec<Range<usize>> {
 /// Remove `%%…%%` comments outside code. Markers pair in order; a trailing
 /// unpaired marker is left as text.
 pub fn strip_comments(text: &str) -> String {
+    strip_comments_cow(text).into_owned()
+}
+
+pub(crate) fn strip_comments_cow(text: &str) -> Cow<'_, str> {
     let spans = comment_spans(text);
     if spans.is_empty() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
@@ -111,7 +161,7 @@ pub fn strip_comments(text: &str) -> String {
         pos = end.max(pos);
     }
     out.push_str(&text[pos..]);
-    out
+    Cow::Owned(out)
 }
 
 /// Container prefix of a line: blockquote markers and up to three spaces of
@@ -168,90 +218,118 @@ fn fence_for(body: &str) -> String {
 /// Conservatively, the closing `$` is the next one, and a bare number such
 /// as `$2$` stays text (#1645, shared with Live Preview).
 pub fn rewrite_math(text: &str) -> String {
+    rewrite_math_cow(text).into_owned()
+}
+
+pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
     if !text.contains('$') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    let prose = prose_spans(text);
-    let lines: Vec<(usize, &str)> = text
-        .split_inclusive('\n')
-        .scan(0, |off, line| {
-            let at = *off;
-            *off += line.len();
-            Some((at, line))
-        })
-        .collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let (at, line) = lines[i];
-        let content = line.trim_end_matches(['\n', '\r']);
-        let prefix_len = container_prefix(content);
-        let rest = &content[prefix_len..];
-        if prefix_len == 0
-            && rest.starts_with(r"$\begin{")
-            && (i == 0 || lines[i - 1].1.trim().is_empty())
-            && is_prose(&prose, at)
-        {
-            let end = lines
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .find(|(_, (_, line))| line.trim().is_empty())
-                .map_or(lines.len(), |(j, _)| j);
-            let end_at = lines.get(end).map_or(text.len(), |(at, _)| *at);
-            if let Some(source) = crate::tex::single_dollar_environment(&text[at..end_at]) {
-                write_math_fence(&mut out, source, "");
-                i = end;
+    let after_display = if text.contains("$$") || text.contains(r"$\begin{") {
+        let prose = prose_spans(text);
+        let lines: Vec<(usize, &str)> = text
+            .split_inclusive('\n')
+            .scan(0, |off, line| {
+                let at = *off;
+                *off += line.len();
+                Some((at, line))
+            })
+            .collect();
+        let mut out: Option<String> = None;
+        let mut i = 0;
+        while i < lines.len() {
+            let (at, line) = lines[i];
+            let content = line.trim_end_matches(['\n', '\r']);
+            let prefix_len = container_prefix(content);
+            let rest = &content[prefix_len..];
+            if prefix_len == 0
+                && rest.starts_with(r"$\begin{")
+                && (i == 0 || lines[i - 1].1.trim().is_empty())
+                && is_prose(&prose, at)
+            {
+                let end = lines
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .find(|(_, (_, line))| line.trim().is_empty())
+                    .map_or(lines.len(), |(j, _)| j);
+                let end_at = lines.get(end).map_or(text.len(), |(at, _)| *at);
+                if let Some(source) = crate::tex::single_dollar_environment(&text[at..end_at]) {
+                    let buf = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(text.len());
+                        s.push_str(&text[..at]);
+                        s
+                    });
+                    write_math_fence(buf, source, "");
+                    i = end;
+                    continue;
+                }
+            }
+            if !rest.starts_with("$$") || !is_prose(&prose, at + prefix_len) {
+                if let Some(buf) = &mut out {
+                    buf.push_str(line);
+                }
+                i += 1;
                 continue;
             }
-        }
-        if !rest.starts_with("$$") || !is_prose(&prose, at + prefix_len) {
-            out.push_str(line);
-            i += 1;
-            continue;
-        }
-        let prefix = &content[..prefix_len];
-        let after = &rest[2..];
-        let mut body: Vec<&str> = Vec::new();
-        let mut close = None;
-        if let Some(end) = after.find("$$") {
-            if after[end + 2..].trim().is_empty() {
-                body.push(after[..end].trim());
-                close = Some(i);
-            }
-        } else {
-            if !after.trim().is_empty() {
-                body.push(after.trim());
-            }
-            for (j, (_, next)) in lines.iter().enumerate().skip(i + 1) {
-                let next = next.trim_end_matches(['\n', '\r']);
-                let inner = next.strip_prefix(prefix).unwrap_or_else(|| {
-                    let p = container_prefix(next);
-                    &next[p..]
-                });
-                if let Some(end) = inner.find("$$") {
-                    if !inner[end + 2..].trim().is_empty() {
+            let prefix = &content[..prefix_len];
+            let after = &rest[2..];
+            let mut body: Vec<&str> = Vec::new();
+            let mut close = None;
+            if let Some(end) = after.find("$$") {
+                if after[end + 2..].trim().is_empty() {
+                    body.push(after[..end].trim());
+                    close = Some(i);
+                }
+            } else {
+                if !after.trim().is_empty() {
+                    body.push(after.trim());
+                }
+                for (j, (_, next)) in lines.iter().enumerate().skip(i + 1) {
+                    let next = next.trim_end_matches(['\n', '\r']);
+                    let inner = next.strip_prefix(prefix).unwrap_or_else(|| {
+                        let p = container_prefix(next);
+                        &next[p..]
+                    });
+                    if let Some(end) = inner.find("$$") {
+                        if !inner[end + 2..].trim().is_empty() {
+                            break;
+                        }
+                        if !inner[..end].trim().is_empty() {
+                            body.push(inner[..end].trim_end());
+                        }
+                        close = Some(j);
                         break;
                     }
-                    if !inner[..end].trim().is_empty() {
-                        body.push(inner[..end].trim_end());
-                    }
-                    close = Some(j);
-                    break;
+                    body.push(inner);
                 }
-                body.push(inner);
             }
+            let Some(close) = close.filter(|_| body.iter().any(|l| !l.trim().is_empty())) else {
+                if let Some(buf) = &mut out {
+                    buf.push_str(line);
+                }
+                i += 1;
+                continue;
+            };
+            let source = body.join("\n");
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..at]);
+                s
+            });
+            write_math_fence(buf, &source, prefix);
+            i = close + 1;
         }
-        let Some(close) = close.filter(|_| body.iter().any(|l| !l.trim().is_empty())) else {
-            out.push_str(line);
-            i += 1;
-            continue;
-        };
-        let source = body.join("\n");
-        write_math_fence(&mut out, &source, prefix);
-        i = close + 1;
-    }
-    replace_in_prose(&out, inline_math)
+        match out {
+            Some(buf) => Cow::Owned(buf),
+            None => Cow::Borrowed(text),
+        }
+    } else {
+        Cow::Borrowed(text)
+    };
+    chain_cow(after_display, |text| {
+        replace_in_prose_cow(text, inline_math_cow)
+    })
 }
 
 fn write_math_fence(out: &mut String, source: &str, prefix: &str) {
@@ -273,9 +351,12 @@ fn escaped(s: &str, at: usize) -> bool {
     s[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
-fn inline_math(seg: &str) -> String {
+fn inline_math_cow(seg: &str) -> Cow<'_, str> {
+    if !seg.contains('$') {
+        return Cow::Borrowed(seg);
+    }
     let b = seg.as_bytes();
-    let mut out = String::with_capacity(seg.len());
+    let mut out: Option<String> = None;
     let mut pos = 0;
     let mut i = 0;
     while i < b.len() {
@@ -312,8 +393,9 @@ fn inline_math(seg: &str) -> String {
         };
         match found {
             Some((start, end, next)) => {
-                out.push_str(&seg[pos..i]);
-                out.push_str(&format!(
+                let buf = out.get_or_insert_with(|| String::with_capacity(seg.len()));
+                buf.push_str(&seg[pos..i]);
+                buf.push_str(&format!(
                     "![{}]({MATH_SCHEME}{})",
                     code_span(&seg[i..next]),
                     crate::document_links::encode(seg[start..end].trim()),
@@ -324,8 +406,13 @@ fn inline_math(seg: &str) -> String {
             None => i += 1,
         }
     }
-    out.push_str(&seg[pos..]);
-    out
+    match out {
+        None => Cow::Borrowed(seg),
+        Some(mut buf) => {
+            buf.push_str(&seg[pos..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 const SUPERSCRIPT: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
@@ -456,10 +543,15 @@ impl Footnotes {
 /// definition nothing references is not shown, as in Obsidian; a reference
 /// to a label nothing defines stays as written.
 pub fn rewrite_footnotes(text: &str) -> String {
+    rewrite_footnotes_cow(text).into_owned()
+}
+
+pub(crate) fn rewrite_footnotes_cow(text: &str) -> Cow<'_, str> {
     if !text.contains("[^") && !text.contains("^[") {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    let def_re = Regex::new(r"^ {0,3}\[\^([^\]\s]+)\]:[ \t]?(.*)$").unwrap();
+    static DEF_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}\[\^([^\]\s]+)\]:[ \t]?(.*)$").unwrap());
     let prose = prose_spans(text);
     let lines: Vec<(usize, &str)> = text
         .split_inclusive('\n')
@@ -479,7 +571,7 @@ pub fn rewrite_footnotes(text: &str) -> String {
     while i < lines.len() {
         let (at, line) = lines[i];
         let content = line.trim_end_matches(['\n', '\r']);
-        let Some(cap) = def_re.captures(content).filter(|_| is_prose(&prose, at)) else {
+        let Some(cap) = DEF_RE.captures(content).filter(|_| is_prose(&prose, at)) else {
             body_text.push_str(line);
             i += 1;
             continue;
@@ -524,7 +616,7 @@ pub fn rewrite_footnotes(text: &str) -> String {
         k += 1;
     }
     if notes.used.is_empty() {
-        return out;
+        return Cow::Owned(out);
     }
     let trimmed = out.trim_end_matches(['\n', '\r', ' ', '\t']).len();
     out.truncate(trimmed);
@@ -537,7 +629,7 @@ pub fn rewrite_footnotes(text: &str) -> String {
             crate::document_links::encode(id)
         ));
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The Markdown of `block` (a byte range of `note`) with its footnote
@@ -593,20 +685,35 @@ pub fn marker_id(html: &str) -> Option<&str> {
 
 /// Replace Obsidian block IDs with [`block_marker`]s.
 pub fn rewrite_block_ids(text: &str) -> String {
+    rewrite_block_ids_cow(text).into_owned()
+}
+
+pub(crate) fn rewrite_block_ids_cow(text: &str) -> Cow<'_, str> {
     if !text.contains('^') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
-    let standalone = Regex::new(r"(?m)^([ \t>]*)\^([A-Za-z0-9-]+)[ \t]*(\r?)$").unwrap();
-    let trailing = Regex::new(r"(?m)[ \t]+\^([A-Za-z0-9-]+)[ \t]*(\r?)$").unwrap();
-    replace_in_prose(text, |seg| {
-        let seg = standalone.replace_all(seg, |c: &regex::Captures| {
+    static STANDALONE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^([ \t>]*)\^([A-Za-z0-9-]+)[ \t]*(\r?)$").unwrap());
+    static TRAILING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)[ \t]+\^([A-Za-z0-9-]+)[ \t]*(\r?)$").unwrap());
+    replace_in_prose_cow(text, |seg| {
+        if !seg.contains('^') {
+            return Cow::Borrowed(seg);
+        }
+        let first = STANDALONE.replace_all(seg, |c: &regex::Captures| {
             format!("{}{}{}", &c[1], block_marker(&c[2]), &c[3])
         });
-        trailing
-            .replace_all(&seg, |c: &regex::Captures| {
+        match first {
+            Cow::Borrowed(s) => TRAILING.replace_all(s, |c: &regex::Captures| {
                 format!("{}{}", block_marker(&c[1]), &c[2])
-            })
-            .into_owned()
+            }),
+            Cow::Owned(s) => match TRAILING.replace_all(&s, |c: &regex::Captures| {
+                format!("{}{}", block_marker(&c[1]), &c[2])
+            }) {
+                Cow::Borrowed(_) => Cow::Owned(s),
+                Cow::Owned(out) => Cow::Owned(out),
+            },
+        }
     })
 }
 
@@ -950,3 +1057,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod main_oracle;
