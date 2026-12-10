@@ -770,3 +770,42 @@ fn issue2847_underscore_notes_remain_in_recent_pinned_and_inbox(cx: &mut TestApp
         assert!(!view.tree.folders().contains(&"@Private".into()));
     });
 }
+
+#[gpui::test]
+fn forty_older_vault_rows_do_not_hide_a_newer_archive_shortcut(cx: &mut TestAppContext) {
+    // #3752: the Recent gallery caps its rows only after merging every source.
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(vault.join("note.md"), "# Note\n").unwrap();
+    for n in 0..40 {
+        std::fs::write(vault.join(format!("{n}.md")), "# Old\n").unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    let (now, archive) = (reader_sidebar::now(), fixture.path().join("archive"));
+    reader.update(visual, |view, _| {
+        view.sidebar.recent = (0..40)
+            .map(|n| (format!("{n}.md"), now - 3_600 - n))
+            .collect();
+        view.sidebar.recent.push(("note.md".into(), 0));
+        view.sidebar.archive_shortcuts = Some(reader_sidebar::cutover::ArchiveShortcuts {
+            root: archive.clone(),
+            vault_id: "archive".into(),
+            recent: vec![("moved.md".into(), now - 60)],
+            pinned: Vec::new(),
+        });
+    });
+    reader.read_with(visual, |view, _| {
+        let entries = view.recent_gallery_entries();
+        assert_eq!(entries.len(), 40, "{entries:?}");
+        assert_eq!(entries[0].path, archive.join("moved.md").to_string_lossy());
+        assert_eq!(
+            (entries[1].path.as_str(), entries[39].path.as_str()),
+            ("0.md", "38.md")
+        );
+        // A placeholder time 0 is unknown, as in outside rows.
+        let rows = view.nav_entries(Menu::Recent, now);
+        let note = rows.iter().find(|row| row.path == "note.md").unwrap();
+        assert_eq!((note.at, note.age.as_deref()), (None, None));
+    });
+}

@@ -5,6 +5,8 @@ pub(super) mod gallery;
 mod thumb_code;
 mod thumb_markdown;
 
+use okilum_shell_kit::reader_recent_order::{merge, note_title as external_note_title};
+use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
@@ -223,53 +225,6 @@ mod lifecycle {
     }
 }
 
-/// A Recent card for a file outside the vault inventory, by absolute path.
-fn external_entry(
-    path: &str,
-    at: Option<u64>,
-    unsaved: bool,
-    label: Option<String>,
-    location: Option<String>,
-    vault_root: Option<PathBuf>,
-) -> reader_title_nav::Entry {
-    let file = Path::new(path);
-    let name = |path: Option<&Path>| {
-        path.and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-    };
-    reader_title_nav::Entry {
-        path: path.to_owned(),
-        vault_root,
-        label: label
-            .or_else(|| name(Some(file)))
-            .unwrap_or_else(|| path.to_owned()),
-        location: location.or_else(|| (!unsaved).then(|| name(file.parent())).flatten()),
-        age: at.map(|at| reader_sidebar::age_label(at, reader_sidebar::now())),
-        at,
-        folder: false,
-        unsaved,
-    }
-}
-
-/// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
-fn external_note_title(root: &Path, relative: &str) -> Option<String> {
-    let file = Path::new(relative);
-    if !file.extension()?.eq_ignore_ascii_case("md") {
-        return None;
-    }
-    okilum_core::vault::read_note_source_prefix(root, &root.join(file), 4096)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| {
-            text.lines()
-                .filter_map(|line| line.trim().strip_prefix('#'))
-                .map(|heading| heading.trim_start_matches('#').trim())
-                .find(|heading| !heading.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()))
-}
-
 fn external_vault_location(root: &Path, relative: &str) -> String {
     let vault = okilum_core::vault_descriptor::read(root)
         .and_then(|value| {
@@ -486,12 +441,13 @@ impl Reader {
                     external_entry(&current, now, false, None, None, None),
                 );
             }
-            entries.truncate(40);
+            entries.truncate(RECENT_GALLERY_LIMIT);
             return entries;
         }
-        // Newest first across vaults; the current vault leads equal times (#3752).
-        let vault = self.recent_vault_entries(vault_only).into_iter().take(40);
-        okilum_shell_kit::reader_recent_order::merge(&self.vault_root, vault.chain(entries), 40)
+        // Newest first across vaults, capped only after the merge; the current
+        // vault leads equal times (#3752).
+        let vault = self.recent_vault_entries(vault_only).into_iter();
+        merge(&self.vault_root, vault.chain(entries), RECENT_GALLERY_LIMIT)
     }
 
     pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
@@ -593,10 +549,8 @@ impl Reader {
                 {
                     continue;
                 }
+                // A file recorded twice keeps its newest time in `merge` below.
                 let path = file.to_string_lossy().into_owned();
-                if entries.iter().any(|entry| entry.path == path) {
-                    continue;
-                }
                 let label = external_note_title(&doc.root, &doc.path);
                 let location =
                     (!doc.single_file).then(|| external_vault_location(&doc.root, &doc.path));
@@ -620,22 +574,20 @@ impl Reader {
                     {
                         continue;
                     }
-                    let path = file.to_string_lossy().into_owned();
-                    if !entries.iter().any(|entry| entry.path == path) {
-                        entries.push(external_entry(
-                            &path,
-                            Some(at),
-                            false,
-                            file.parent()
-                                .zip(file.file_name())
-                                .and_then(|(root, name)| external_note_title(root, name.to_str()?)),
-                            None,
-                            None,
-                        ));
-                    }
+                    entries.push(external_entry(
+                        &file.to_string_lossy(),
+                        Some(at),
+                        false,
+                        file.parent()
+                            .zip(file.file_name())
+                            .and_then(|(root, name)| external_note_title(root, name.to_str()?)),
+                        None,
+                        None,
+                    ));
                 }
             }
-            entries.truncate(40);
+            // Drafts first, then newest first; the gallery caps after its own merge.
+            let entries = merge(&current_vault_root, entries, usize::MAX);
             (entries, reader_untitled::archive::list_archived(&session))
         });
         cx.spawn(async move |this, cx| {

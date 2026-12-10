@@ -306,7 +306,7 @@ impl Reader {
                 .recent
                 .iter()
                 .filter(|(path, _)| shown(path))
-                .map(|(path, at)| entry(path, Some(*at)))
+                .map(|(path, at)| entry(path, (*at > 0).then_some(*at)))
                 .collect(),
             // A pin gone from the inventory stays listed only in the pinned
             // row, which says it is missing (#2789).
@@ -340,7 +340,7 @@ impl Reader {
                         archive
                             .recent
                             .iter()
-                            .map(|(path, at)| archived(path, Some(*at))),
+                            .map(|(path, at)| archived(path, (*at > 0).then_some(*at))),
                     ),
                     Menu::Pinned => {
                         entries.extend(archive.pinned.iter().map(|path| archived(path, None)))
