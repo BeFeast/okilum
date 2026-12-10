@@ -59,6 +59,8 @@ memmap2 = "0.9"
 
 # Exact source snapshots and durable operation receipts (AI Brain POC).
 sha2 = "0.10"
+# Fast CRC32 integrity checksums for derived warm-cache snapshots; already locked.
+crc32fast = "1"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
@@ -90,8 +92,6 @@ okilum-write-authority = { path = "../okilum-write-authority", features = ["test
 # (vendored). The spec harness (#650) measures that parse too. Keep the
 # requirement identical to the vendor's so both resolve to one locked build.
 markdown = "1.0.0"
-# Hand-written ZIP fixtures in archive.rs; already in Cargo.lock.
-crc32fast = "1"
 # An independent CSV parser for the log CSV export (#1387): the test reads the
 # file back with code that did not write it.
 csv = "1"

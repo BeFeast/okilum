@@ -366,8 +366,7 @@ impl Reader {
         let root = self.vault_root.clone();
         let self_id = Some(cx.entity_id());
         let open_roots = reader_open::open_vault_roots_except(self_id, cx);
-        let known_roots =
-            reader_open::known_vault_roots_except(self_id, self.session_directory.as_deref(), cx);
+        let session_directory = self.session_directory.clone();
         let located = cx
             .try_global::<LocatedSuccessors>()
             .map(|cache| cache.0.clone())
@@ -379,6 +378,10 @@ impl Reader {
                 .spawn(async move {
                     let (state, explicit_active) = ArchiveState::load_refresh(&probe_root);
                     let resolved = state.successor().map(|successor| {
+                        let known_roots = reader_history::resolve_known_vault_roots(
+                            open_roots.clone(),
+                            session_directory.as_deref(),
+                        );
                         let located_root = located.get(&successor.vault_id).map(PathBuf::as_path);
                         let matched = resolve_successor_root(
                             &probe_root,
@@ -435,17 +438,18 @@ impl Reader {
         } else {
             self.vault_root.join(self.selected_file())
         };
-        let known_roots = reader_open::known_vault_roots_except(
-            Some(cx.entity_id()),
-            self.session_directory.as_deref(),
-            cx,
-        );
+        let open_roots = reader_open::open_vault_roots_except(Some(cx.entity_id()), cx);
+        let session_directory = self.session_directory.clone();
         let root_snapshot = self.vault_root.clone();
         let file_snapshot = self.selected_file().to_owned();
         cx.spawn(async move |this, cx| {
             let discovered = cx
                 .background_executor()
                 .spawn(async move {
+                    let known_roots = reader_history::resolve_known_vault_roots(
+                        open_roots,
+                        session_directory.as_deref(),
+                    );
                     let root = okilum_core::vault_descriptor::find_enclosing_marked_vault(
                         &target_path,
                         &known_roots,

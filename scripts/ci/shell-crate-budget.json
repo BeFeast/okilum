@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241276,
+      "max_lines": 241517,
       "measured": {
         "lines": 239695,
         "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
@@ -96,10 +96,24 @@
           "reason": "Read-only symlink notes (#3732) on main 1696c79c9 (241,155): inside/outside read-only notices, trash refusal, and non-blocking reconcile hooks add +102 net (branch 241,257); write-through binding removed in core. Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
         },
         {
-          "to": 241276,
+          "to": 241420,
           "from": 241270,
+          "pr": "#3736",
+          "date": "2026-12-10",
+          "reason": "Warm restart and vault-switch durability (#3736) rebased on origin/main a27ca4233 (okilum-shell measures 241,257; budget 241,270): binary source bank, CRC32 envelopes, persisted titles, flush_async, and resolve_known_vault_roots live in okilum-core, okilum-shell-platform, and okilum-shell-kit, while awaiting durable UI-state flush in replace_vault (with blocked-writer and failure tests) and deferring start-screen fallback in reader_startup.rs stay in okilum-shell (+145 net; rebased branch measures 241,402, headroom 18). Splitting startup/open orchestration into an okilum-shell-<area> crate is tracked by epic #3241."
+        },
+        {
+          "to": 241498,
+          "from": 241420,
+          "pr": "#3736",
+          "date": "2026-12-10",
+          "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. After rebasing on main a3200ccf1 (#3742 and #3741), the shell measures 241,498 lines, 78 above the previous budget, with zero headroom."
+        },
+        {
+          "to": 241517,
+          "from": 241498,
           "pr": "#3739",
-          "reason": "Main a3200ccf1 measures 241,257 lines. The merged tree measures 241,266 after skipping the redundant restored Source frame at the origin and asserting that parking a deleted note retains its canonical Reader body. Ten lines cover headroom."
+          "reason": "Main 6c09c3e80 measures 241,498 lines. The merged tree measures 241,507 after skipping the redundant restored Source frame at the origin and asserting that parking a deleted note retains its canonical Reader body. Ten lines cover headroom."
         }
       ]
     }

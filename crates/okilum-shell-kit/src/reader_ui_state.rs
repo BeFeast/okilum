@@ -456,6 +456,10 @@ struct Store {
     last_frame_changed: bool,
     blocked: bool,
     serial: Arc<AtomicU64>,
+    writer: Arc<std::sync::Mutex<()>>,
+    written: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    flush_gate: Arc<async_lock::Mutex<()>>,
     pending: Option<Task<()>>,
 }
 
@@ -608,6 +612,10 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         last_frame_changed: false,
         blocked: false,
         serial: Arc::default(),
+        writer: Arc::new(std::sync::Mutex::new(())),
+        written: Arc::default(),
+        #[cfg(any(test, feature = "test-support"))]
+        flush_gate: Arc::new(async_lock::Mutex::new(())),
         pending: None,
     });
     cx.on_app_quit(|cx| {
@@ -857,7 +865,29 @@ struct WriteJob {
     generation: u64,
 }
 impl WriteJob {
+    #[cfg(test)]
     fn run(&self) -> anyhow::Result<()> {
+        self.run_with_stale_policy(false).map(|_| ())
+    }
+
+    fn run_serialized(
+        &self,
+        writer: &std::sync::Mutex<()>,
+        written: &AtomicU64,
+        allow_stale: bool,
+    ) -> anyhow::Result<bool> {
+        let _guard = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+        if written.load(Ordering::SeqCst) >= self.generation {
+            return Ok(false);
+        }
+        let wrote = self.run_with_stale_policy(allow_stale)?;
+        if wrote {
+            written.store(self.generation, Ordering::SeqCst);
+        }
+        Ok(wrote)
+    }
+
+    fn run_with_stale_policy(&self, allow_stale: bool) -> anyhow::Result<bool> {
         let directory = self.path.parent().context("Missing UI state directory")?;
         // Match the existing outside-vault guard, including symlink ancestors.
         for root in self
@@ -881,8 +911,8 @@ impl WriteJob {
             .write(true)
             .open(directory.join("reader-ui.lock"))?;
         lock.lock()?;
-        if self.serial.load(Ordering::SeqCst) != self.generation {
-            return Ok(());
+        if !allow_stale && self.serial.load(Ordering::SeqCst) != self.generation {
+            return Ok(false);
         }
         // Merge only this process's changed vaults; another process may have
         // recorded a different vault since this window was opened.
@@ -1100,7 +1130,7 @@ impl WriteJob {
         temporary.persist(&self.path)?;
         #[cfg(unix)]
         std::fs::File::open(directory)?.sync_all()?;
-        Ok(())
+        Ok(true)
     }
 }
 fn job(cx: &App) -> Option<WriteJob> {
@@ -1206,6 +1236,8 @@ fn schedule(cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.serial.fetch_add(1, Ordering::SeqCst);
     state.pending.take();
+    let writer = state.writer.clone();
+    let written = state.written.clone();
     let task = cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(250))
@@ -1215,16 +1247,80 @@ fn schedule(cx: &mut App) {
             let generation = job.generation;
             let result = cx
                 .background_executor()
-                .spawn(async move { job.run() })
+                .spawn(async move { job.run_serialized(&writer, &written, false) })
                 .await;
             match result {
-                Ok(()) => cx.update(|cx| mark_saved(generation, cx)),
+                Ok(true) => cx.update(|cx| mark_saved(generation, cx)),
+                Ok(false) => {}
                 Err(error) => diagnostic_error!("Cannot save UI state: {error:#}"),
             }
         }
     });
     cx.global_mut::<Store>().pending = Some(task);
 }
+
+/// Whether the latest recorded state has been committed by a writer.
+pub fn flush_is_current(cx: &App) -> bool {
+    cx.try_global::<Store>().is_some_and(|store| {
+        !store.blocked
+            && store.written.load(Ordering::SeqCst) == store.serial.load(Ordering::SeqCst)
+    })
+}
+
+/// Immediately dispatch a durable background flush using the exact same atomic
+/// temp-write, `sync_all`, rename, and directory `sync_all` path without
+/// stalling the UI thread. Callers that must wait for durability before
+/// replacing state (e.g. vault switch) await the returned `Task`.
+pub fn flush_async(cx: &mut App) -> Task<anyhow::Result<()>> {
+    let Some(store) = cx.try_global::<Store>().filter(|store| !store.blocked) else {
+        return Task::ready(Err(anyhow::anyhow!("Reader state storage is unavailable")));
+    };
+    let writer = store.writer.clone();
+    let written = store.written.clone();
+    #[cfg(any(test, feature = "test-support"))]
+    let gate = store.flush_gate.clone();
+    cx.global_mut::<Store>().pending.take();
+    let Some(job) = job(cx).filter(|job| job.generation > 0) else {
+        return cx.spawn(async move |cx| {
+            #[cfg(any(test, feature = "test-support"))]
+            let _gate = gate.lock().await;
+            cx.background_executor()
+                .spawn(async move {
+                    drop(writer.lock());
+                })
+                .await;
+            Ok(())
+        });
+    };
+    let generation = job.generation;
+    cx.spawn(async move |cx| {
+        #[cfg(any(test, feature = "test-support"))]
+        let _gate = gate.lock().await;
+        let result = cx
+            .background_executor()
+            .spawn(async move { job.run_serialized(&writer, &written, true) })
+            .await;
+        match result {
+            Ok(_) => {
+                cx.update(|cx| mark_saved(generation, cx));
+                Ok(())
+            }
+            Err(error) => {
+                diagnostic_error!("Cannot flush UI state: {error:#}");
+                Err(error)
+            }
+        }
+    })
+}
+
+/// Hold the async flush gate in tests to simulate a slow background fsync
+/// without deadlocking GPUI's cooperative test executor.
+#[cfg(any(test, feature = "test-support"))]
+pub fn block_flush_async_for_test(cx: &App) -> Option<async_lock::MutexGuardArc<()>> {
+    cx.try_global::<Store>()
+        .map(|store| store.flush_gate.lock_arc_blocking())
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub fn prepare_for_restart(cx: &mut App) -> anyhow::Result<()> {
     let Some(store) = cx.try_global::<Store>() else {
@@ -1232,23 +1328,35 @@ pub fn prepare_for_restart(cx: &mut App) -> anyhow::Result<()> {
     };
     anyhow::ensure!(!store.blocked, "Reader state storage is unavailable");
     record_open_windows(cx);
-    cx.global_mut::<Store>().pending.take();
+    let (writer, written) = {
+        let store = cx.global_mut::<Store>();
+        store.pending.take();
+        (store.writer.clone(), store.written.clone())
+    };
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
-        job.run()?;
+        job.run_serialized(&writer, &written, true)?;
         mark_saved(job.generation, cx);
+    } else {
+        drop(writer.lock());
     }
     Ok(())
 }
 
 pub fn flush(cx: &mut App) {
-    if cx.try_global::<Store>().is_some() {
-        cx.global_mut::<Store>().pending.take();
-    }
+    let Some((writer, written)) = cx
+        .try_global::<Store>()
+        .map(|store| (store.writer.clone(), store.written.clone()))
+    else {
+        return;
+    };
+    cx.global_mut::<Store>().pending.take();
     if let Some(job) = job(cx).filter(|job| job.generation > 0) {
-        match job.run() {
-            Ok(()) => mark_saved(job.generation, cx),
+        match job.run_serialized(&writer, &written, true) {
+            Ok(_) => mark_saved(job.generation, cx),
             Err(error) => diagnostic_error!("Cannot flush UI state: {error:#}"),
         }
+    } else {
+        drop(writer.lock());
     }
 }
 
@@ -3586,6 +3694,139 @@ mod tests {
             flush(cx);
         });
         assert!(!directory.exists());
+    }
+
+    #[gpui::test]
+    fn flush_async_persists_durably_off_ui_and_preserves_generation_order(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let root_a = fixture.path().join("vault-a");
+        let root_b = fixture.path().join("vault-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        cx.update(|cx| {
+            install(&state, cx);
+            record(
+                &root_a,
+                Layout {
+                    note: "Alpha.md".into(),
+                    ..Default::default()
+                },
+                true,
+                cx,
+            );
+            flush_async(cx).detach();
+            // A follow-up mutation (like the newly switched vault recording state)
+            // must not cancel the already-dispatched vault-switch durable flush.
+            record(
+                &root_b,
+                Layout {
+                    note: "Beta.md".into(),
+                    ..Default::default()
+                },
+                true,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // Without advancing the 250 ms debounce timer, the vault-a flush already landed on disk.
+        let saved = read(&state.join("reader-ui.json")).unwrap();
+        assert_eq!(
+            saved.vaults.get(&root_a).map(|l| l.note.as_str()),
+            Some("Alpha.md"),
+            "flush_async persisted prior vault state off the UI thread before debounce elapsed"
+        );
+        // Synchronous flush on shutdown/restart drains and commits the newer generation cleanly.
+        cx.update(flush);
+        let final_saved = read(&state.join("reader-ui.json")).unwrap();
+        assert_eq!(
+            final_saved.vaults.get(&root_a).map(|l| l.note.as_str()),
+            Some("Alpha.md")
+        );
+        assert_eq!(
+            final_saved.vaults.get(&root_b).map(|l| l.note.as_str()),
+            Some("Beta.md")
+        );
+        // An older stale job cannot overwrite a newer already-written generation.
+        cx.update(|cx| {
+            let store = cx.global::<Store>();
+            let stale = WriteJob {
+                generation: 1,
+                ..WriteJob {
+                    frames_changed: Default::default(),
+                    last_changed: false,
+                    last_frame_changed: false,
+                    path: store.path.clone(),
+                    saved: Saved {
+                        vaults: BTreeMap::from([(
+                            root_b.clone(),
+                            Layout {
+                                note: "Stale.md".into(),
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                    changed: BTreeSet::from([root_b.clone()]),
+                    appearance_changed: false,
+                    theme_changed: false,
+                    font_changed: false,
+                    reading_density_changed: false,
+                    font_families_changed: [false; 2],
+                    zoom_changed: false,
+                    ui_zoom_changed: false,
+                    ui_zoom_step_changed: false,
+                    width_changed: false,
+                    find_changed: false,
+                    typed_views_changed: false,
+                    toolbar_labels_changed: false,
+                    tree_note_titles_changed: false,
+                    tree_auto_reveal_changed: false,
+                    recent_previews_changed: false,
+                    draft_archive_days_changed: false,
+                    note_open_mode_changed: false,
+                    code_soft_wrap_changed: false,
+                    open_in_editor_changed: false,
+                    writing_modes_changed: false,
+                    vault_open_changed: false,
+                    settings_section_changed: false,
+                    auto_pair_changed: false,
+                    close_code_fences_changed: false,
+                    emoji_completion_changed: false,
+                    paste_ask_changed: false,
+                    upload_pasted_changed: false,
+                    image_import_changed: false,
+                    code_views_changed: Default::default(),
+                    log_editor_changed: false,
+                    source_maps_changed: Default::default(),
+                    splits_changed: Default::default(),
+                    log_queries_changed: Default::default(),
+                    log_columns_changed: Default::default(),
+                    log_saved_changed: Default::default(),
+                    log_regex_changed: Default::default(),
+                    colors_changed: Default::default(),
+                    trust_changed: Default::default(),
+                    delimited_changed: Default::default(),
+                    serial: store.serial.clone(),
+                    generation: 1,
+                }
+            };
+            assert!(
+                !stale
+                    .run_serialized(&store.writer, &store.written, true)
+                    .unwrap(),
+                "older generation must not overwrite a newer committed generation"
+            );
+        });
+        assert_eq!(
+            read(&state.join("reader-ui.json"))
+                .unwrap()
+                .vaults
+                .get(&root_b)
+                .map(|l| l.note.as_str()),
+            Some("Beta.md")
+        );
     }
 }
 

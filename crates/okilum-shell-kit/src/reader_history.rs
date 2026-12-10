@@ -784,6 +784,29 @@ impl ReadingHistory {
     }
 }
 
+/// Resolve historical vault roots and canonicalize off the UI thread.
+pub fn resolve_known_vault_roots(
+    mut roots: Vec<PathBuf>,
+    directory: Option<&Path>,
+) -> Vec<PathBuf> {
+    let state_dir = directory
+        .map(Path::to_path_buf)
+        .or_else(|| state_directory().ok());
+    if let Some(directory) = state_dir.as_deref() {
+        if let Ok(history) = ReadingHistory::known_vault_roots(directory) {
+            for root in history {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    roots
+        .into_iter()
+        .map(|root| root.canonicalize().unwrap_or(root))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
