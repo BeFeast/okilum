@@ -231,10 +231,14 @@ impl Controller {
         }
         Ok(())
     }
-    pub(super) fn reconcile_peer_addresses(&self) -> Result<()> {
+    /// A vault whose lifecycle refuses the runtime-wide address change keeps
+    /// the daemon's addresses as they are; the refusal comes back as that
+    /// vault's warning (#3764).
+    pub(super) fn reconcile_peer_addresses(&self) -> Result<Option<PolicyWarning>> {
         if managed(&self.configuration_paths()?)?.is_none() {
-            return Ok(());
+            return Ok(None);
         }
+        let mut refused = None;
         let (served, peers) = {
             let db = self.shared.db.lock().unwrap();
             (served(&db), db.peers.values().cloned().collect::<Vec<_>>())
@@ -245,7 +249,13 @@ impl Controller {
                 continue;
             }
             // Reapply durable hints at startup; an offline computer cannot erase them.
-            self.apply_addresses(&peer, &peer.addresses)?;
+            if let Err(error) = self.apply_addresses(&peer, &peer.addresses) {
+                let warning = super::lifecycle_warning(
+                    error,
+                    "Paired computer addresses were not updated: ",
+                )?;
+                refused.get_or_insert(warning);
+            }
             // A computer that joined this one reaches it at one of this
             // computer's own endpoints; calling that would call this computer.
             if !served.contains(&peer.endpoint) {
@@ -273,7 +283,7 @@ impl Controller {
                 }
             }
         }
-        Ok(())
+        Ok(refused)
     }
     /// The status line for paired computers this computer's Syncthing does not
     /// reach. A computer whose vaults keep syncing through another connected

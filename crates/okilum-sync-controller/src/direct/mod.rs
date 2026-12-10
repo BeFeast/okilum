@@ -997,10 +997,15 @@ impl Controller {
             return self.snapshot();
         }
         self.retire_readmitted_copies()?;
-        self.reconcile_peer_addresses()?;
+        let address_warning = self.reconcile_peer_addresses()?;
         #[cfg(target_os = "macos")]
         self.reconcile_macos_transfer_identities(false)?;
         self.reconcile_create_ignores()?;
+        self.shared
+            .policy_warnings
+            .lock()
+            .unwrap()
+            .extend(address_warning);
         self.reconcile_history()?;
         self.reconcile_transfers()?;
         self.refresh_connection_status()?;
@@ -1880,6 +1885,18 @@ impl Controller {
     }
 }
 
+/// #3764: a vault whose lifecycle refuses a Sync change becomes that vault's
+/// warning, so Refresh still reconciles and reports every other vault. Any
+/// other error stays an error.
+fn lifecycle_warning(error: anyhow::Error, prefix: &str) -> Result<PolicyWarning> {
+    match error.downcast_ref::<crate::admission::LifecycleRefusal>() {
+        Some(refusal) => Ok(PolicyWarning {
+            path: refusal.vault.clone(),
+            message: format!("{prefix}{refusal}"),
+        }),
+        None => Err(error),
+    }
+}
 fn history_settings(db: &Database) -> Vec<RetentionSetting> {
     let mut settings = transfer::history_settings(db);
     settings.extend(source::history_settings(db));

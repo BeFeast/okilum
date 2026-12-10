@@ -425,11 +425,14 @@ fn issue3764_archive_symlink_does_not_mask_an_unverifiable_lifecycle() -> Result
     Ok(())
 }
 
-/// Review of #3770: a received vault whose own descriptor is malformed, inside
-/// a read-only archive, has an unverifiable lifecycle, not an archive one.
-/// Background ignore and history reconciliation, an explicit retention choice
-/// and Save shared ignores all refuse it before any file write, rescan or
-/// versioning PATCH, and say why.
+/// Review of #3770: received vaults whose own descriptors are malformed,
+/// inside a read-only archive, have an unverifiable lifecycle, not an archive
+/// one. A full Refresh with a pending address hint for the paired computer
+/// keeps the runtime-wide refusal (no address PATCH) and still reconciles and
+/// reports every vault: one whose recorded retention differs from its
+/// versioning, and one in steady state that transfer reconciliation reaches.
+/// An explicit retention choice and Save shared ignores refuse it too. No file
+/// write, rescan or PATCH happens, and each warning says why.
 #[test]
 fn issue3764_unverifiable_lifecycle_blocks_sync_mutations() -> Result<()> {
     use okilum_write_authority::vault_descriptor::ARCHIVE_MARKER;
@@ -440,54 +443,78 @@ fn issue3764_unverifiable_lifecycle_blocks_sync_mutations() -> Result<()> {
     let shelf = runtime.base.join("shelf");
     std::fs::create_dir(&shelf)?;
     let (vault, mut transfer, folder) = runtime.receive_at("nested", shelf.join("nested"), peer)?;
+    let (steady, steady_transfer, steady_folder) =
+        runtime.receive_at("steady", shelf.join("steady"), peer)?;
     // The recorded retention differs from the folder's versioning: a
     // reconciliation would PATCH it.
     transfer.history.days = history::RetentionDays::try_from(90)?;
-    let controller = runtime.controller(peer, vec![transfer])?;
+    let controller = runtime.controller(peer, vec![transfer, steady_transfer])?;
     std::fs::write(shelf.join(ARCHIVE_MARKER), b"")?;
-    std::fs::write(vault.join(".okilum/vault.json"), b"{not json")?;
-    assert!(!crate::admission::read_only_archive(&vault));
-    let refused = okilum_write_authority::operation(&vault).err().unwrap();
-    assert!(
-        format!("{refused:#}").contains("lifecycle cannot be verified"),
-        "control: write admission refuses it: {refused:#}"
-    );
-    let files = || -> Result<(Vec<u8>, Vec<u8>)> {
-        Ok((
-            std::fs::read(vault.join(shared_ignores::POLICY_PATH))?,
-            std::fs::read(vault.join(".stignore"))?,
-        ))
+    for root in [&vault, &steady] {
+        std::fs::write(root.join(".okilum/vault.json"), b"{not json")?;
+        assert!(!crate::admission::read_only_archive(root));
+        let refused = okilum_write_authority::operation(root).err().unwrap();
+        assert!(
+            format!("{refused:#}").contains("lifecycle cannot be verified"),
+            "control: write admission refuses it: {refused:#}"
+        );
+    }
+    // Control: the paired computer's saved hint is not yet on the daemon.
+    let addresses = || runtime.rest.lock().unwrap()["devices"]["sender"]["addresses"].clone();
+    assert_eq!(addresses(), json!(["dynamic"]));
+    let files = || -> Result<Vec<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        for root in [&vault, &steady] {
+            bytes.push(std::fs::read(root.join(shared_ignores::POLICY_PATH))?);
+            bytes.push(std::fs::read(root.join(".stignore"))?);
+        }
+        Ok(bytes)
     };
     let before = files()?;
     let unverifiable = |message: &str| message.contains("lifecycle cannot be verified");
+    let messages = |warnings: &[PolicyWarning]| {
+        warnings
+            .iter()
+            .map(|w| format!("{}: {}", w.path.display(), w.message))
+            .collect::<Vec<_>>()
+    };
 
-    controller.reconcile_create_ignores()?;
-    controller.reconcile_history()?;
-    let snapshot = controller.snapshot()?;
-    assert!(
-        snapshot
-            .policy_warnings
-            .iter()
-            .any(|w| w.path == vault && unverifiable(&w.message)),
-        "{:?}",
-        snapshot
-            .policy_warnings
-            .iter()
-            .map(|w| &w.message)
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        snapshot
-            .history_warnings
-            .iter()
-            .any(|w| w.path == vault && unverifiable(&w.message)),
-        "{:?}",
-        snapshot
-            .history_warnings
-            .iter()
-            .map(|w| &w.message)
-            .collect::<Vec<_>>()
-    );
+    for _ in 0..2 {
+        let snapshot = controller.refresh()?;
+        let policy = &snapshot.policy_warnings;
+        assert!(
+            policy.iter().any(|w| (w.path == vault || w.path == steady)
+                && w.message
+                    .starts_with("Paired computer addresses were not updated: ")
+                && unverifiable(&w.message)),
+            "{:?}",
+            messages(policy)
+        );
+        for root in [&vault, &steady] {
+            assert!(
+                policy
+                    .iter()
+                    .any(|w| &w.path == root && unverifiable(&w.message)),
+                "{}: {:?}",
+                root.display(),
+                messages(policy)
+            );
+        }
+        assert!(
+            snapshot
+                .history_warnings
+                .iter()
+                .any(|w| w.path == vault && unverifiable(&w.message)),
+            "{:?}",
+            snapshot
+                .history_warnings
+                .iter()
+                .map(|w| &w.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(addresses(), json!(["dynamic"]), "no address PATCH");
+        assert_eq!(runtime.mutations(), json!([]), "no rescan or PATCH");
+    }
     let error = controller
         .set_history_retention(&vault, history::RetentionDays::try_from(30)?)
         .expect_err("an explicit retention choice refuses it");
@@ -501,6 +528,10 @@ fn issue3764_unverifiable_lifecycle_blocks_sync_mutations() -> Result<()> {
     assert_eq!(files()?, before, "no file write");
     assert_eq!(runtime.mutations(), json!([]), "no rescan or PATCH");
     assert_eq!(runtime.rest.lock().unwrap()["folders"]["nested"], folder);
+    assert_eq!(
+        runtime.rest.lock().unwrap()["folders"]["steady"],
+        steady_folder
+    );
     controller.shutdown();
     Ok(())
 }

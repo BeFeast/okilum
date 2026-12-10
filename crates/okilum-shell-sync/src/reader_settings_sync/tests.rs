@@ -2895,6 +2895,24 @@ fn issue3764_reused_controller_adopts_discovered_connections() -> anyhow::Result
 }
 
 #[test]
+fn issue3764_unverifiable_lifecycle_error_names_the_lifecycle() {
+    let message = user_error(
+        &anyhow::anyhow!(
+            "Vault writes are blocked because the lifecycle cannot be verified: /synthetic/shelf"
+        )
+        .context("refresh Sync"),
+    );
+    assert_eq!(
+        message,
+        "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh."
+    );
+    assert!(
+        !message.contains("/synthetic"),
+        "no local path in the banner"
+    );
+}
+
+#[test]
 fn issue3764_read_only_archive_error_names_the_archive() {
     let message = user_error(
         &anyhow::anyhow!("This vault is a read-only archive: /synthetic/archive-vault")

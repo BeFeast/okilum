@@ -53,12 +53,34 @@ fn canonical(root: &Path) -> PathBuf {
 /// messages are those of write admission.
 pub(crate) fn ensure_writable_lifecycle(root: &Path) -> Result<()> {
     let canonical = canonical(root);
-    Lifecycle::check_ancestors(&canonical)?;
-    if canonical != root {
-        Lifecycle::check_ancestors(root)?;
-    }
-    Ok(())
+    Lifecycle::check_ancestors(&canonical)
+        .and_then(|()| {
+            if canonical != root {
+                Lifecycle::check_ancestors(root)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            LifecycleRefusal {
+                vault: root.to_owned(),
+                reason: format!("{error:#}"),
+            }
+            .into()
+        })
 }
+/// One vault's lifecycle refused a Sync change. Refresh reports it as that
+/// vault's warning instead of failing every other vault (#3764).
+#[derive(Debug)]
+pub(crate) struct LifecycleRefusal {
+    pub vault: PathBuf,
+    reason: String,
+}
+impl std::fmt::Display for LifecycleRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for LifecycleRefusal {}
 pub(crate) fn configuration(
     daemon: &DaemonIdentity,
     folder: &str,

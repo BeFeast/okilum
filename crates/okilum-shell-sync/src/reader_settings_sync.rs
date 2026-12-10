@@ -1707,6 +1707,9 @@ fn user_error(error: &anyhow::Error) -> String {
     } else if text.contains("read-only archive") {
         // #3764: the vault's own lifecycle refuses the change, not the connection.
         "This vault is a read-only archive and cannot be modified by Sync.".into()
+    } else if text.contains("lifecycle cannot be verified") {
+        // #3764: a malformed lifecycle descriptor, not the connection.
+        "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")

@@ -1308,7 +1308,17 @@ impl Controller {
             {
                 Ok(()) => {}
                 Err(error) if offline(&error) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // #3764: an unverifiable lifecycle refuses this vault only.
+                    let warning = super::lifecycle_warning(error, "")?;
+                    let mut warnings = self.shared.policy_warnings.lock().unwrap();
+                    if !warnings
+                        .iter()
+                        .any(|w| w.path == warning.path && w.message.contains(&warning.message))
+                    {
+                        warnings.push(warning);
+                    }
+                }
             }
         }
         Ok(())
