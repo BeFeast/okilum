@@ -351,7 +351,7 @@ mod tests {
         std::fs::write(fixture.path().join("secret.md"), "# outsidequartz\n").unwrap();
         std::os::unix::fs::symlink(fixture.path().join("secret.md"), root.join("Outside.md"))
             .unwrap();
-        cx.update(|cx| gpui_component::init(cx));
+        cx.update(gpui_component::init);
         cx.update(|cx| reader_ui_state::install(&state, cx));
         let mut reader = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
