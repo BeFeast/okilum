@@ -51,9 +51,6 @@ pub(super) struct Switcher {
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
     archived_drafts: Vec<reader_untitled::Listed>,
-    /// Maps an external vault note's absolute path to its `(vault_root, relative_path)`
-    /// so clicking it opens in its owning vault (#3434).
-    external_vault_targets: std::collections::HashMap<String, (PathBuf, String)>,
     external_generation: u64,
 }
 impl Switcher {
@@ -233,6 +230,7 @@ fn external_entry(
     unsaved: bool,
     label: Option<String>,
     location: Option<String>,
+    vault_root: Option<PathBuf>,
 ) -> reader_title_nav::Entry {
     let file = Path::new(path);
     let name = |path: Option<&Path>| {
@@ -241,6 +239,7 @@ fn external_entry(
     };
     reader_title_nav::Entry {
         path: path.to_owned(),
+        vault_root,
         label: label
             .or_else(|| name(Some(file)))
             .unwrap_or_else(|| path.to_owned()),
@@ -252,30 +251,22 @@ fn external_entry(
 }
 
 /// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
-fn external_note_title(file: &Path) -> Option<String> {
-    let ext = file.extension().and_then(|e| e.to_str())?;
-    if !ext.eq_ignore_ascii_case("md") {
+fn external_note_title(root: &Path, relative: &str) -> Option<String> {
+    let file = Path::new(relative);
+    if !file.extension()?.eq_ignore_ascii_case("md") {
         return None;
     }
-    if let Ok(mut fh) = std::fs::File::open(file) {
-        use std::io::Read as _;
-        let mut buf = [0u8; 4096];
-        if let Ok(n) = fh.read(&mut buf) {
-            if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix('#') {
-                        let heading = rest.trim_start_matches('#').trim();
-                        if !heading.is_empty() {
-                            return Some(heading.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    file.file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+    okilum_core::vault::read_note_source_prefix(root, &root.join(file), 4096)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().strip_prefix('#'))
+                .map(|heading| heading.trim_start_matches('#').trim())
+                .find(|heading| !heading.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()))
 }
 
 fn external_vault_location(root: &Path, relative: &str) -> String {
@@ -363,21 +354,16 @@ impl Reader {
                     }
                     // A draft, a note from another vault, or a file opened on its own (#1528, #3434).
                     if Path::new(&target.relative).is_absolute() {
-                        let listed = this
-                            .recent_gallery_entries()
-                            .iter()
-                            .any(|entry| entry.path == target.relative);
-                        let vault_target = this
-                            .recent_switcher
-                            .external_vault_targets
-                            .get(&target.relative)
-                            .cloned();
+                        let entries = this.recent_gallery_entries();
+                        let listed = entries.iter().find(|entry| entry.path == target.relative);
                         this.close_recent_gallery(window, cx);
-                        if listed && !this.open_archive_shortcut(&target.relative, cx) {
-                            if let Some((other_root, other_rel)) = vault_target {
+                        if let Some(entry) =
+                            listed.filter(|entry| !this.open_archive_shortcut(&entry.path, cx))
+                        {
+                            if let Some((root, relative)) = entry.external_vault_target() {
                                 let opts = Opts {
-                                    vault: Some(other_root),
-                                    note: Some(other_rel),
+                                    vault: Some(root.to_owned()),
+                                    note: Some(relative.to_owned()),
                                     session_directory: this.session_directory.clone(),
                                     ..Default::default()
                                 };
@@ -387,7 +373,7 @@ impl Reader {
                                         reader_open::show_error(error, cx);
                                     }
                                 });
-                            } else {
+                            } else if entry.vault_root.is_none() {
                                 this.open_recent_file(PathBuf::from(&target.relative), window, cx);
                             }
                         }
@@ -495,7 +481,7 @@ impl Reader {
                 let position = entries.iter().take_while(|entry| entry.unsaved).count();
                 entries.insert(
                     position,
-                    external_entry(&current, Some("now".into()), false, None, None),
+                    external_entry(&current, Some("now".into()), false, None, None, None),
                 );
             }
             entries.truncate(40);
@@ -571,10 +557,10 @@ impl Reader {
                         true,
                         Some(draft.label.clone()),
                         None,
+                        None,
                     )
                 })
                 .collect();
-            let mut vault_targets = std::collections::HashMap::new();
             // Keep the current draft accessible even when the bounded listing omits it.
             if let Some((root, file)) = current.and_then(|root| {
                 let folder = reader_untitled::draft_folder(&session, &root)?;
@@ -589,6 +575,7 @@ impl Reader {
                             Some("now".into()),
                             true,
                             Some(reader_untitled::default_label(&root)),
+                            None,
                             None,
                         ),
                     );
@@ -605,26 +592,20 @@ impl Reader {
                 {
                     continue;
                 }
-                if !file.is_file() {
-                    continue;
-                }
                 let path = file.to_string_lossy().into_owned();
                 if entries.iter().any(|entry| entry.path == path) {
                     continue;
                 }
-                let label = external_note_title(&file);
-                let location = if doc.single_file {
-                    None
-                } else {
-                    vault_targets.insert(path.clone(), (doc.root.clone(), doc.path.clone()));
-                    Some(external_vault_location(&doc.root, &doc.path))
-                };
+                let label = external_note_title(&doc.root, &doc.path);
+                let location =
+                    (!doc.single_file).then(|| external_vault_location(&doc.root, &doc.path));
                 entries.push(external_entry(
                     &path,
                     (doc.at > 0).then(|| reader_sidebar::age_label(doc.at, now)),
                     false,
                     label,
                     location,
+                    (!doc.single_file).then_some(doc.root),
                 ));
             }
             if single_file {
@@ -644,30 +625,27 @@ impl Reader {
                             &path,
                             Some(reader_sidebar::age_label(at, now)),
                             false,
-                            external_note_title(&file),
+                            file.parent()
+                                .zip(file.file_name())
+                                .and_then(|(root, name)| external_note_title(root, name.to_str()?)),
+                            None,
                             None,
                         ));
                     }
                 }
             }
             entries.truncate(40);
-            (
-                entries,
-                vault_targets,
-                reader_untitled::archive::list_archived(&session),
-            )
+            (entries, reader_untitled::archive::list_archived(&session))
         });
         cx.spawn(async move |this, cx| {
-            let (entries, vault_targets, archived_drafts) = read.await;
+            let (entries, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
-                        || this.recent_switcher.external_vault_targets != vault_targets
                         || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
                     this.recent_switcher.archived_drafts = archived_drafts;
-                    this.recent_switcher.external_vault_targets = vault_targets;
                     cx.notify();
                 }
             });
@@ -712,15 +690,9 @@ impl Reader {
         let entries = self.recent_gallery_entries();
         let inventory = self.quick_open.inventory.clone();
         let appearance = self.recent_gallery_appearance(cx);
-        let show_previews = reader_ui_state::recent_previews(cx);
         let Some(session) = self.recent_switcher.gallery.as_mut() else {
             return;
         };
-        if session.view.read(cx).shows_previews() != show_previews {
-            session
-                .view
-                .update(cx, |view, cx| view.set_show_previews(show_previews, cx));
-        }
         if session.appearance != appearance {
             session.appearance = appearance;
             session
@@ -737,6 +709,7 @@ impl Reader {
         }
         if !lifecycle::same_inventory(session.inventory.as_ref(), inventory.as_ref())
             || session.entries != entries
+            || session.view.read(cx).needs_preview_refresh(cx)
         {
             session.inventory = inventory;
             session.entries = entries.clone();
@@ -853,7 +826,7 @@ impl Reader {
                         else {
                             return;
                         };
-                        let columns = if view.read(cx).shows_previews() {
+                        let columns = if reader_ui_state::recent_previews(cx) {
                             lifecycle::columns(f32::from(window.viewport_size().width))
                         } else {
                             1
@@ -962,10 +935,9 @@ impl Reader {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         reader_ui_state::set_recent_previews(choice, cx);
                         if let Some(session) = &this.recent_switcher.gallery {
-                            let view = session.view.clone();
-                            let input = session.input.clone();
-                            view.update(cx, |view, cx| view.set_show_previews(choice, cx));
-                            input.update(cx, |input, cx| input.focus(window, cx));
+                            session
+                                .input
+                                .update(cx, |input, cx| input.focus(window, cx));
                         }
                         cx.notify();
                     }))

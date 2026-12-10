@@ -293,6 +293,7 @@ impl Reader {
         };
         let entry = |path: &str, age: Option<String>| Entry {
             path: path.to_owned(),
+            vault_root: None,
             label: self.shortcut_label(path),
             location: location(path, &folder),
             age,
@@ -327,6 +328,7 @@ impl Reader {
             if let Some(archive) = &self.sidebar.archive_shortcuts {
                 let archived = |path: &str, age| Entry {
                     path: archive.root.join(path).to_string_lossy().into_owned(),
+                    vault_root: Some(archive.root.clone()),
                     label: format!("(moved?) {}", self.note_label(path)),
                     location: Some(vault_name::folder_name(&archive.root)),
                     age,

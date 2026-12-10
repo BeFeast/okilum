@@ -125,7 +125,7 @@ enum PresentationKey {
 
 struct Work {
     generation: u64,
-    jobs: Vec<(String, Option<Cached>)>,
+    jobs: Vec<(String, (PathBuf, String), Option<Cached>)>,
 }
 
 /// GPUI dispatches a bound Input action before low-level key capture. Capture
@@ -135,7 +135,7 @@ pub(super) fn capture_arrow<A: gpui::Action>(
     key: &'static str,
 ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
-        let columns = if gallery.read(cx).show_previews {
+        let columns = if reader_ui_state::recent_previews(cx) {
             super::lifecycle::columns(f32::from(window.viewport_size().width))
         } else {
             1
@@ -162,7 +162,7 @@ pub(crate) struct Gallery {
     scroll: ScrollHandle,
     generation: u64,
     theme_revision: u64,
-    show_previews: bool,
+    previews_requested: bool,
     suspended: bool,
     requests: async_channel::Sender<Work>,
     pending: async_channel::Receiver<Work>,
@@ -180,7 +180,6 @@ impl Gallery {
     ) -> Self {
         let (requests, pending) = async_channel::bounded(1);
         let task = Self::worker(root.clone(), pending.clone(), cx);
-        let show_previews = reader_ui_state::recent_previews(cx);
         let mut this = Self {
             root,
             selected: None,
@@ -193,7 +192,7 @@ impl Gallery {
             query: String::new(),
             generation: 0,
             theme_revision: 0,
-            show_previews,
+            previews_requested: false,
             suspended: false,
             requests,
             pending,
@@ -205,22 +204,8 @@ impl Gallery {
         this
     }
 
-    pub(crate) fn set_show_previews(&mut self, show: bool, cx: &mut Context<Self>) {
-        if self.show_previews == show {
-            return;
-        }
-        self.show_previews = show;
-        if show && !self.suspended {
-            self.refresh(self.entries.clone(), &[], cx);
-        } else {
-            self.generation = self.generation.wrapping_add(1);
-            while self.pending.try_recv().is_ok() {}
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn shows_previews(&self) -> bool {
-        self.show_previews
+    pub(super) fn needs_preview_refresh(&self, cx: &App) -> bool {
+        self.previews_requested != reader_ui_state::recent_previews(cx)
     }
 
     /// Call after watcher/inventory changes and whenever the overlay is reopened.
@@ -261,11 +246,18 @@ impl Gallery {
         // No stale image is presented as current while background revision checks run.
         self.previews = self.entries.iter().map(|_| Preview::Loading).collect();
         while self.pending.try_recv().is_ok() {}
-        if self.show_previews {
+        self.previews_requested = reader_ui_state::recent_previews(cx);
+        if self.previews_requested {
             let jobs: Vec<_> = self
                 .entries
                 .iter()
-                .map(|entry| (entry.path.clone(), self.cache.get(&entry.path).cloned()))
+                .map(|entry| {
+                    (
+                        entry.path.clone(),
+                        locate(&self.root, entry),
+                        self.cache.get(&entry.path).cloned(),
+                    )
+                })
                 .collect();
             // A single long-lived worker and a one-request mailbox coalesce refreshes.
             // Replacing an active CPU decode would allow overlapping cancelled workers.
@@ -293,26 +285,25 @@ impl Gallery {
     }
 
     fn worker(
-        root: PathBuf,
+        _root: PathBuf,
         pending: async_channel::Receiver<Work>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             while let Ok(Work { generation, jobs }) = pending.recv().await {
-                for (relative, cached) in jobs {
+                for (relative, (source_root, source_relative), cached) in jobs {
                     if !this
                         .update(cx, |this, _| this.generation == generation)
                         .unwrap_or(false)
                     {
                         break;
                     }
-                    let (source_root, source_relative) = locate(&root, &relative);
                     let result = cx
                         .background_executor()
                         .spawn(async move { load_cached(&source_root, &source_relative, cached) })
                         .await;
                     #[cfg(test)]
-                    hold_preview_publication(&root, &relative).await;
+                    hold_preview_publication(&_root, &relative).await;
                     let applied = this.update(cx, |this, cx| {
                         if this.generation != generation {
                             return false;
@@ -435,7 +426,8 @@ impl Render for Gallery {
         let max_height = (f32::from(window.viewport_size().height) - 224.).clamp(80., 640.);
         let palette = brand::palette(cx);
         let visible = self.visible();
-        if self.show_previews {
+        let show_previews = reader_ui_state::recent_previews(cx);
+        if show_previews {
             for &index in &visible {
                 let key =
                     match &self.previews[index] {
@@ -475,7 +467,7 @@ impl Render for Gallery {
                 .text_color(palette.text_muted)
                 .child(label)
         };
-        let body: AnyElement = if !self.show_previews {
+        let body: AnyElement = if !show_previews {
             let render_row = |index: usize| {
                 let entry = &self.entries[index];
                 let relative = entry.path.clone();
@@ -715,16 +707,19 @@ impl Render for Gallery {
     }
 }
 
-/// Where a card's file is read from. Drafts and files opened on their own
-/// (#1528) are listed by absolute path: their folder is the root, so the same
-/// contained reads apply. Vault cards stay relative to the vault root.
-fn locate(root: &Path, path: &str) -> (PathBuf, String) {
-    let file = Path::new(path);
+/// Check vault cards against their owning vault even when listed by absolute path.
+/// The enclosing folder is the root for drafts and standalone files (#1528).
+fn locate(root: &Path, entry: &reader_title_nav::Entry) -> (PathBuf, String) {
+    let file = Path::new(&entry.path);
+    if let Some(root) = &entry.vault_root {
+        let relative = file.strip_prefix(root).unwrap_or(file);
+        return (root.clone(), relative.to_string_lossy().into_owned());
+    }
     match (file.is_absolute(), file.parent(), file.file_name()) {
         (true, Some(parent), Some(name)) => {
             (parent.to_path_buf(), name.to_string_lossy().into_owned())
         }
-        _ => (root.to_path_buf(), path.to_owned()),
+        _ => (root.to_path_buf(), entry.path.clone()),
     }
 }
 
@@ -1340,6 +1335,7 @@ mod tests {
         let path = fixture.path().join("broken.png");
         std::fs::write(&path, b"invalid image").unwrap();
         let entries = vec![reader_title_nav::Entry {
+            vault_root: None,
             path: "broken.png".into(),
             label: "broken".into(),
             location: None,
@@ -1447,5 +1443,31 @@ mod tests {
         assert_ne!(root.revision, nested.revision);
         assert!(load(fixture.path(), "missing.md").is_err());
         assert!(load(fixture.path(), "../outside.md").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_vault_preview_cannot_follow_an_outside_parent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(fixture.path().join("note.md"), "# Outside").unwrap();
+        std::os::unix::fs::symlink(fixture.path(), vault.join("linked")).unwrap();
+        let entry = external_entry(
+            vault.join("linked/note.md").to_str().unwrap(),
+            None,
+            false,
+            None,
+            None,
+            Some(vault),
+        );
+        let (root, relative) = locate(fixture.path(), &entry);
+        assert!(matches!(
+            load(fixture.path(), "note.md"),
+            Ok(Preview::Markdown(_))
+        ));
+        assert!(
+            matches!(load(&root, &relative), Err(error) if error.to_string() == okilum_core::note_symlink::OUTSIDE_UNAVAILABLE)
+        );
     }
 }

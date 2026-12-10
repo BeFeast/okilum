@@ -16,7 +16,7 @@ use okilum_core::vault::Vault;
 use okilum_core::SearchHit;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pins and projects past these counts stay in the title bar and the switcher.
 pub const PINNED_SHOWN: usize = 9;
@@ -28,6 +28,8 @@ pub const QUERY_LIMIT: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavEntry {
     pub path: String,
+    /// Owning vault for entries that carry an absolute path.
+    pub vault_root: Option<PathBuf>,
     pub label: String,
     /// The parent folder's name; none at the scope's root.
     pub location: Option<String>,
@@ -35,6 +37,16 @@ pub struct NavEntry {
     pub folder: bool,
     /// An untitled draft that was never saved (#1528).
     pub unsaved: bool,
+}
+
+impl NavEntry {
+    pub fn external_vault_target(&self) -> Option<(&Path, &str)> {
+        let root = self.vault_root.as_deref()?;
+        Some((
+            root,
+            Path::new(&self.path).strip_prefix(root).ok()?.to_str()?,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -953,6 +965,7 @@ mod tests {
             PaletteSection::Recent,
             PaletteItem::Note(NavEntry {
                 path: "recent.md".into(),
+                vault_root: None,
                 label: "Recent".into(),
                 location: None,
                 age: None,
@@ -1227,6 +1240,7 @@ mod tests {
         // matches keep the list's own order (most recent first).
         let entry = |path: &str, label: &str| NavEntry {
             path: path.into(),
+            vault_root: None,
             label: label.into(),
             location: None,
             age: None,
