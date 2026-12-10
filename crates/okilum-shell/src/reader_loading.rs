@@ -80,6 +80,31 @@ pub(crate) struct FirstReceiver {
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Whether a warm publication should immediately schedule the delayed toolbar
+/// progress indicator (#3689). When a cached search index is already open,
+/// silent background verification stays invisible unless real search/graph
+/// update work begins.
+fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
+    warm && !has_cached_search
+}
+
+/// Background phases that represent real graph or search rebuild work rather
+/// than silent unchanged-vault verification (#3689).
+fn warm_phase_needs_progress(phase: &str) -> bool {
+    phase == "Checking search data"
+        || phase == "Preparing search"
+        || phase == "Preparing search in memory"
+        || phase == "Updating changed notes"
+        || phase.starts_with("Preparing backlinks")
+        || phase.starts_with("Preparing aliases")
+        // Changed or full note reads are real rebuild work; the silent
+        // unchanged-vault phases ("Checking notes", "Checking changed folders")
+        // stay hidden.
+        || phase.starts_with("Reading changed notes")
+        || phase.starts_with("Reading notes")
+        || phase.starts_with("Indexing ·")
+}
+
 enum Event {
     First {
         intent: reader_open::OpenIntent,
@@ -122,20 +147,9 @@ enum Event {
     Failed(String, Option<PathBuf>),
 }
 
-use okilum_shell_text::prepared_links::{
-    render_depends_on_inventory, warm_phase_needs_progress, warm_publish_needs_progress,
-    SourceOpenHint,
-};
-
 #[cfg(test)]
 fn prepare_first(opts: &Opts, cancel: &Cancellation) -> Result<Event> {
-    prepare_first_with_ui_notes(
-        opts,
-        cancel,
-        &Default::default(),
-        &Default::default(),
-        &SourceOpenHint::default(),
-    )
+    prepare_first_with_ui_notes(opts, cancel, &Default::default(), &Default::default())
 }
 
 fn prepare_first_with_ui_notes(
@@ -143,7 +157,6 @@ fn prepare_first_with_ui_notes(
     cancel: &Cancellation,
     notes: &std::collections::BTreeMap<PathBuf, String>,
     navigation_paths: &std::collections::BTreeMap<PathBuf, Vec<String>>,
-    source_hint: &SourceOpenHint,
 ) -> Result<Event> {
     let mut recovery_notice = None;
     let mut moves = None;
@@ -176,7 +189,7 @@ fn prepare_first_with_ui_notes(
         }
         paths
     };
-    let mut event = prepare_first_with_hint(opts, cancel, source_hint, |root| {
+    let mut event = prepare_first_with_last_document(opts, cancel, |root| {
         let saved = match notes.get(root) {
             Some(note) => Some(note.clone()),
             None => match directory {
@@ -323,19 +336,9 @@ fn prepare_plain_file(path: &Path, root: Option<&Path>, cancel: &Cancellation) -
     })
 }
 
-#[cfg(test)]
 fn prepare_first_with_last_document(
     opts: &Opts,
     cancel: &Cancellation,
-    f: impl FnOnce(&Path) -> Result<Option<String>>,
-) -> Result<Event> {
-    prepare_first_with_hint(opts, cancel, &SourceOpenHint::default(), f)
-}
-
-fn prepare_first_with_hint(
-    opts: &Opts,
-    cancel: &Cancellation,
-    source_hint: &SourceOpenHint,
     last_document: impl FnOnce(&Path) -> Result<Option<String>>,
 ) -> Result<Event> {
     cancel.check()?;
@@ -357,7 +360,7 @@ fn prepare_first_with_hint(
         opts.open_path = Some(path);
         opts.created_note |= created;
     }
-    let mut event = prepare_first_existing_document(&opts, cancel, source_hint, last_document)?;
+    let mut event = prepare_first_existing_document(&opts, cancel, last_document)?;
     if let Event::First { intent, .. } = &mut event {
         intent.created_note = opts.created_note;
     }
@@ -375,7 +378,6 @@ pub(super) fn now_start_note(directory: &Path, root: &Path) -> Option<String> {
 fn prepare_first_existing_document(
     opts: &Opts,
     cancel: &Cancellation,
-    source_hint: &SourceOpenHint,
     last_document: impl FnOnce(&Path) -> Result<Option<String>>,
 ) -> Result<Event> {
     cancel.check()?;
@@ -446,14 +448,12 @@ fn prepare_first_existing_document(
         let mut vault = Vault::from_note_paths([rel.clone()]);
         vault.root = intent.root.clone();
         vault.single_file = true;
-        let document = prepared_links::PreparedDocument::first_markdown(
-            &vault,
-            &rel,
-            None,
-            opts.use_html,
-            opts.read_only,
-            source_hint,
-        )?;
+        let document = if opts.use_html {
+            prepared_links::PreparedDocument::html(&vault, &rel, None)?
+        } else {
+            let document = okilum_core::render::reader_document(&vault, &rel)?;
+            document.into()
+        };
         return Ok(Event::First {
             intent,
             vault,
@@ -621,14 +621,38 @@ fn prepare_first_existing_document(
         .map(|rel| {
             cancel.check()?;
             let saved = snapshot.as_ref().and_then(|snapshot| snapshot.source(&rel));
-            let document = prepared_links::PreparedDocument::first_markdown(
-                &vault,
-                &rel,
-                saved,
-                opts.use_html,
-                opts.read_only,
-                source_hint,
-            )?;
+            let display = if rel.is_empty() {
+                None
+            } else {
+                Some(match saved {
+                    Some(text) => okilum_core::vault::DisplayNote {
+                        text,
+                        encoding_damaged: vault.note_encoding_damaged(&rel),
+                    },
+                    None => vault.read_note_display(&rel)?,
+                })
+            };
+            let damaged = display
+                .as_ref()
+                .is_some_and(|source| source.encoding_damaged);
+            let saved = display.map(|source| source.text);
+            let mut document = if rel.is_empty() {
+                prepared_links::PreparedDocument::empty()
+            } else if opts.use_html {
+                prepared_links::PreparedDocument::html(&vault, &rel, saved.clone())?
+            } else {
+                let document = match &saved {
+                    Some(raw) => {
+                        okilum_core::render::reader_document_from_source(&vault, &rel, raw)
+                    }
+                    None => okilum_core::render::reader_document(&vault, &rel)?,
+                };
+                document.into()
+            };
+            document.encoding_damaged = damaged;
+            if damaged {
+                document.canonical_source = None;
+            }
             cancel.check()?;
             Ok::<_, anyhow::Error>((rel, document))
         })
@@ -1244,6 +1268,12 @@ fn preparation_warning(
 
 /// An image resolved from the previous inventory may still have a file URL
 /// after its asset moved. Re-render it when publishing the reconciled graph.
+pub(super) fn render_depends_on_inventory(rendered: &str) -> bool {
+    okilum_core::render::has_pending_embeds(rendered)
+        || okilum_core::render::has_unavailable_images(rendered)
+        || (rendered.contains("![") && rendered.contains("file://"))
+}
+
 /// Fork a completed immutable baseline; never mutate an index used by First or
 /// another Reader. Publication uses the same complete-marker scheme as save.
 fn prepare_search_batch(
@@ -1627,7 +1657,6 @@ impl Reader {
             cx.notify();
             return;
         };
-        let reader_deferred = document.is_source_first();
         let configured = reader_plugins(
             self.vault_root.clone(),
             TextView::markdown("prepared-reader-configuration", ""),
@@ -1656,13 +1685,11 @@ impl Reader {
             .selection_format(self.sel_format)
             .retain_selection_on_layout(true);
             configured.prepare_state(&mut state, cx);
-            if !reader_deferred {
-                state.set_text_with_source(
-                    &document.source,
-                    document.original.clone().map(SharedString::from),
-                    cx,
-                );
-            }
+            state.set_text_with_source(
+                &document.source,
+                document.original.clone().map(SharedString::from),
+                cx,
+            );
             state
         });
         // The pending document belongs to this pane. While another pane is
@@ -1676,7 +1703,7 @@ impl Reader {
         });
         // The outline scan is linear but slow on a long note; run it beside
         // the parse rather than on the UI thread at publication (#3073).
-        let outline_task = (!self.pane.use_html && !reader_deferred).then(|| {
+        let outline_task = (!self.pane.use_html).then(|| {
             let source = document.source.clone();
             cx.background_executor().spawn(async move {
                 let started = std::time::Instant::now();
@@ -1755,7 +1782,6 @@ impl Reader {
         // the first-draw budget, so that draw shows the note (#3563).
         if let Some(deadline) = self.first_draw_deadline.filter(|_| {
             status.is_none()
-                && !pending.document.is_source_first()
                 && !(!self.pane.use_html
                     && note_opens_in_source(&pending.intent.root, &pending.rel, cx))
         }) {
@@ -1771,14 +1797,13 @@ impl Reader {
         let Some(pending) = self.pane.pending_open_document.as_ref() else {
             return;
         };
-        let reader_deferred = pending.document.is_source_first();
         // Source does not need the hidden Reader preview. A 10 MiB note's
         // parse is about a second and was the rest of the open after the UI
         // freeze was fixed (#3073). Publish the editor while that parse runs.
-        let source_first = (reader_deferred || status.is_none())
+        let source_first = status.is_none()
             && !self.pane.use_html
             && note_opens_in_source(&pending.intent.root, &pending.rel, cx);
-        if !reader_deferred && status.is_none() && !source_first {
+        if status.is_none() && !source_first {
             #[cfg(test)]
             source_open_probe::hold();
             return;
@@ -1786,7 +1811,7 @@ impl Reader {
         if source_first {
             self.defer_preview_outline(cx);
         }
-        if !reader_deferred && status.as_ref().is_some_and(|status| status.is_ok()) {
+        if status.as_ref().is_some_and(|status| status.is_ok()) {
             let pane = self.pane.id();
             let trace = self
                 .loading
@@ -2040,8 +2065,7 @@ impl Reader {
             #[cfg(test)]
             source_open_probe::shown(
                 self.pane.editing.is_some()
-                    && (reader_deferred
-                        || self.pane.content.read(cx).preparation_status().is_none()),
+                    && self.pane.content.read(cx).preparation_status().is_none(),
                 ui_ms,
             );
             if let Some(trace) = self
@@ -2053,7 +2077,7 @@ impl Reader {
                     "source_before_preview",
                     serde_json::json!({
                         "ui_ms": ui_ms,
-                        "bytes": self.pane.note_canonical_source.as_deref().map_or(self.pane.note_source.len(), str::len),
+                        "bytes": self.pane.note_source.len(),
                         "editing": self.pane.editing.is_some(),
                     }),
                 );
@@ -2095,16 +2119,6 @@ impl Reader {
             self.open_first_link(position, window, cx);
         } else if created_note && self.pane.editing.is_none() {
             self.toggle_source(window, cx);
-        }
-        if reader_deferred
-            && !preserve_document
-            && self.pane.editing.is_none()
-            && !self.pane.current_rel.is_empty()
-            && self.pane.file_preview.is_none()
-        {
-            self.pane.reader_deferred = false;
-            self.pane.link_rendered_source = None;
-            self.reconcile_document_source(None, window, cx);
         }
         self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
@@ -2183,8 +2197,7 @@ impl Reader {
             .navigation
             .reconciliation_generation
             .wrapping_add(1);
-        if self.pane.link_rendered_source.is_some()
-            && !render_depends_on_inventory(&self.pane.note_source)
+        if !render_depends_on_inventory(&self.pane.note_source)
             && self.pane.note_canonical_source.as_deref() == Some(raw.as_ref())
             && self.note_encoding_damaged
                 == self.vault.note_encoding_damaged(&self.pane.current_rel)
@@ -2285,7 +2298,6 @@ impl Reader {
         let reconciliation = self.pane.navigation.reconciliation_generation;
         let previous_canonical = self.pane.note_canonical_source.clone();
         let previous_rendered = self.pane.link_rendered_source.clone();
-        let deferred_recovery = previous_rendered.is_none();
         let previous_original = self.pane.link_original_source.clone();
         let previous_damaged = self.note_encoding_damaged;
         cx.spawn_in(window, async move |this, cx| {
@@ -2384,12 +2396,8 @@ impl Reader {
                     };
                     // A watcher refresh updates the retained document, not the
                     // user's project surface. Explicit note navigation still leaves the dashboard.
-                    let preserved_notice = deferred_recovery
-                        .then(|| this.link_notice.clone())
-                        .flatten();
                     let dashboard_visible = this.project_navigation.dashboard_visible;
                     this.accept_prepared_document(request, result, window, cx);
-                    this.link_notice = this.link_notice.take().or(preserved_notice);
                     this.project_navigation.dashboard_visible = dashboard_visible;
                     if dashboard_visible {
                         // Its TextView is unmounted behind the dashboard. Keep the reading
@@ -2932,18 +2940,6 @@ impl Reader {
         let panel_revision = self.panel_widths_revision;
         let recovery_startup = self.pane.recovery_startup;
         let ui_notes = reader_ui_state::notes(cx);
-        let allow = !(self.read_only
-            || opts.read_only
-            || self.pane.use_html
-            || opts.use_html
-            || opts.landing.is_some());
-        let source_hint = SourceOpenHint::capture_for_open(
-            allow,
-            &ui_notes,
-            opts.vault.as_deref(),
-            opts.open_path.as_deref(),
-            cx,
-        );
         let saved_navigation = ui_notes
             .keys()
             .filter_map(|root| {
@@ -2991,7 +2987,7 @@ impl Reader {
                                 }),
                             )?;
                         }
-                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation, &source_hint)?;
+                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)?;
                         if let Event::First { document, intent, .. } = &first {
                             opts.note = document.as_ref().map(|(path, _)| path.clone())
                                 .filter(|path| !path.is_empty()).or_else(|| intent.note.clone());
@@ -10202,9 +10198,8 @@ mod quick_view_tests {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("vault");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("target.md"), "# Target\n\nEmbedded body.\n").unwrap();
         let body = format!(
-            "# Note\n\nSOURCE3073 sentinel ==bright== [[target]]\n\n## Section\n\n> [!note] Callout title\n> Callout body\n\n![[target]]\n\n{}",
+            "# Note\n\nSOURCE3073 sentinel\n\n{}",
             "A paragraph long enough that the hidden preview parses off the UI thread.\n"
                 .repeat(80)
         );
@@ -10239,7 +10234,7 @@ mod quick_view_tests {
             crate::reader_ui_state::flush(cx);
             crate::reader_ui_state::install(&directory, cx);
         });
-        let (release, hold) = async_channel::bounded(1);
+        let (_release, hold) = async_channel::bounded(1);
         let mut reader = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
@@ -10286,7 +10281,6 @@ mod quick_view_tests {
                     super::source_open_probe::shown_before_preview(),
                     "Source is showing while the preview is still parsing"
                 );
-                assert!(reader.pane.note_source.is_empty() && !reader.restoring_source());
                 let editing = reader.pane.editing.as_ref().expect("Source is usable");
                 assert!(
                     editing
@@ -10307,27 +10301,5 @@ mod quick_view_tests {
                 );
             }
         });
-        if matches!(
-            surface,
-            Issue3073Surface::SavedSource | Issue3073Surface::DefaultEdit
-        ) {
-            release.try_send(()).unwrap();
-            visual.run_until_parked();
-            reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
-            visual.run_until_parked();
-            reader.read_with(visual, |r, cx| {
-                assert!(r.pane.editing.is_none());
-                assert_eq!(r.pane.content.read(cx).preparation_status(), Some(Ok(())));
-                for needle in [
-                    "<mark>bright</mark>",
-                    "okilum://open/target.md",
-                    "Embedded body.",
-                    "> [!note] Callout title",
-                ] {
-                    assert!(r.pane.note_source.contains(needle), "missing {needle}");
-                }
-                assert!(r.pane.outline.iter().any(|h| h.text == "Section"));
-            });
-        }
     }
 }

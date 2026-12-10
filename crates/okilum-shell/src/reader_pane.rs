@@ -77,8 +77,6 @@ pub(super) struct Surface {
     pub link_original_source: Option<Arc<str>>,
     pub link_rendered_source: Option<Arc<str>>,
     pub link_identities: Arc<Vec<okilum_core::document_links::prepared::LinkIdentity>>,
-    pub reader_deferred: bool,
-    pub deferred_read_exit: Option<(String, Option<Entity<gpui_component::input::EditorState>>)>,
 
     // Rendered document: what the right panel and the document chrome show
     // for this note.
@@ -177,8 +175,6 @@ impl Surface {
             link_original_source: None,
             link_rendered_source: None,
             link_identities: Arc::default(),
-            reader_deferred: false,
-            deferred_read_exit: None,
             use_html,
             outline: Vec::new(),
             properties: Ok(Vec::new()),

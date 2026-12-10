@@ -290,7 +290,7 @@ impl Reader {
                             if !live_moved
                                 && (sources.contains_key(&this.pane.current_rel)
                                     || batch.removed.contains(&this.pane.current_rel)
-                                    || (graph_changed && okilum_shell_text::prepared_links::render_depends_on_inventory(&this.pane.note_source)))
+                                    || (graph_changed && reader_loading::render_depends_on_inventory(&this.pane.note_source)))
                             {
                                 this.reconcile_source_publication(sources.get(&this.pane.current_rel).cloned().as_ref(), graph_changed, window, cx);
                             }

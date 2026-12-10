@@ -913,20 +913,6 @@ pub fn display_title(raw: &str) -> Option<String> {
     crate::note_title::from_bytes(raw.as_bytes())
 }
 
-/// Source-first primary snapshot that skips the Reader Markdown rewrite pipeline
-/// when a note opens straight into the Source editor. When the user later toggles
-/// to Read (or editing is refused), the Reader document is rendered on demand.
-pub fn source_first_document_from_source(vault: &Vault, from: &str, raw: &str) -> ReaderDocument {
-    ReaderDocument {
-        canonical_source: raw.into(),
-        encoding_damaged: vault.note_encoding_damaged(from),
-        rendered: String::new(),
-        original_body: String::new(),
-        links: Vec::new(),
-        frontmatter: crate::properties::frontmatter_block(raw).map(str::to_owned),
-    }
-}
-
 /// Derive Reader input from a captured source. A provisional vault keeps embeds
 /// pending until reconciliation, so a warm first publication need not hydrate them.
 pub fn reader_document_from_source(vault: &Vault, from: &str, raw: &str) -> ReaderDocument {
@@ -2254,8 +2240,165 @@ mod perf_differential_tests {
         }
     }
 
+    /// Main (`1696c79c9`) reference fallback scanner copied verbatim as an independent oracle.
+    fn main_oracle_fallback_links(
+        source: &str,
+        strict: &[crate::document_links::ParsedLink],
+        mut resolve_target: impl FnMut(&str) -> crate::document_links::ResolvedLink,
+        allow_verified_outside: bool,
+    ) -> Vec<(crate::document_links::ParsedLink, std::ops::Range<usize>)> {
+        if !source.contains("](") || !source.contains(' ') {
+            return Vec::new();
+        }
+        let prose = crate::prose::prose_spans(source);
+        let bytes = source.as_bytes();
+        let mut candidates = Vec::new();
+        let mut masked = bytes.to_vec();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'[' || (at > 0 && matches!(bytes[at - 1], b'!' | b'[')) {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            at += 1;
+            let mut depth = 1usize;
+            while at < bytes.len() && depth > 0 && !matches!(bytes[at], b'\n' | b'\r') {
+                match bytes[at] {
+                    b'\\' => {
+                        at = (at + 2).min(bytes.len());
+                        continue;
+                    }
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                at += 1;
+            }
+            if depth != 0 || bytes.get(at) != Some(&b'(') {
+                continue;
+            }
+            at += 1;
+            let target_start = at;
+            let mut parens = 0usize;
+            while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
+                match bytes[at] {
+                    b'\\' => {
+                        at = (at + 2).min(bytes.len());
+                        continue;
+                    }
+                    b'(' => parens += 1,
+                    b')' if parens == 0 => break,
+                    b')' => parens -= 1,
+                    _ => {}
+                }
+                at += 1;
+            }
+            if bytes.get(at) != Some(&b')') {
+                continue;
+            }
+            let end = at + 1;
+            let range = target_start..at;
+            at = end;
+            if !prose
+                .iter()
+                .any(|span| span.start <= start && end <= span.end)
+            {
+                continue;
+            }
+            if strict
+                .iter()
+                .any(|link| link.range.start < end && link.range.end > start)
+            {
+                continue;
+            }
+            let target = &source[range.clone()];
+            if !target.contains(' ') || target.trim() != target || target.starts_with('<') {
+                continue;
+            }
+            let resolved = resolve_target(target);
+            if !matches!(resolved.status, "resolved" | "attachment")
+                && !(allow_verified_outside && resolved.status == "outside_file")
+            {
+                continue;
+            }
+            masked[range.clone()].fill(b'x');
+            candidates.push((start..end, range));
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let masked = String::from_utf8(masked).expect("whole destinations replaced with ASCII");
+        crate::document_links::parse(&masked)
+            .into_iter()
+            .filter_map(|mut link| {
+                let (_, range) = candidates.iter().find(|(whole, _)| *whole == link.range)?;
+                link.target = source[range.clone()].into();
+                Some((link, range.clone()))
+            })
+            .collect()
+    }
+
+    /// Main (`1696c79c9`) reference two-pass `rewrite_source_images` + `rewrite_source_links`
+    /// using separate unmasked image Comrak parse and original non-lazy fallback scanner.
+    fn main_oracle_images_then_links(
+        text: &str,
+        vault: &Vault,
+        from: &str,
+    ) -> (String, Vec<crate::document_links::prepared::LinkIdentity>) {
+        let resolver = crate::document_links::IndexedResolver::new(vault);
+        let after_images = rewrite_source_images_indexed(text, vault, &resolver, from);
+        let strict = crate::document_links::parse(&after_images);
+        let fallback = main_oracle_fallback_links(
+            &after_images,
+            &strict,
+            |t| resolver.resolve(t, false, from),
+            true,
+        );
+        let mut all: Vec<crate::document_links::ParsedLink> = strict;
+        all.extend(fallback.into_iter().map(|(l, _)| l));
+        all.sort_by_key(|l| l.range.start);
+        let mut ids = Vec::new();
+        let mut edits = Vec::new();
+        let mut resolutions = std::collections::BTreeMap::new();
+        let mut known = std::collections::HashSet::new();
+        for link in all.into_iter().rev() {
+            let resolved = resolutions
+                .entry((link.wiki, link.target.clone()))
+                .or_insert_with(|| resolver.resolve(&link.target, link.wiki, from));
+            let identity = crate::document_links::prepared::LinkIdentity {
+                from: from.into(),
+                target: link.target.clone(),
+                wiki: link.wiki,
+                url: resolved.url.clone(),
+            };
+            if known.insert(identity.clone()) {
+                ids.push(identity);
+            }
+            if resolved.status == "external" || !link.exact_range {
+                continue;
+            }
+            let label = if link.wiki {
+                link.label.replace("\\|", "|").replace('|', "\\|")
+            } else {
+                link.label
+            };
+            let title = if link.title.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " \"{}\"",
+                    link.title.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            };
+            edits.push((link.range, format!("[{label}]({}{title})", resolved.url)));
+        }
+        edits.reverse();
+        (splice(&after_images, edits), ids)
+    }
+
     #[test]
-    fn chunk_parallel_fused_and_headings_match_serial_on_large_note_shape() {
+    fn narrowed_fused_pipeline_matches_main_oracle_across_large_and_reviewer_inputs() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir_all(root.join("attachments")).unwrap();
@@ -2279,7 +2422,8 @@ mod perf_differential_tests {
                 "#".repeat(level)
             ));
             doc.push_str(&format!(
-                "Paragraph {h} with **bold**, `code`, and Unicode текст. See [[Target {:03}#Part]] and [t](Targets/Target%20{:03}.md).\n\n",
+                "Paragraph {h} with **bold**, `code`, and Unicode текст. See [[Target {:03}#Part]], [t](Targets/Target%20{:03}.md), and [u](Targets/Target {:03}.md).\n\n",
+                h % 5,
                 h % 5,
                 h % 5
             ));
@@ -2294,92 +2438,58 @@ mod perf_differential_tests {
                 doc.push('\n');
             }
         }
-        let starts = crate::document_links::comrak_chunk_starts(&doc);
         assert!(
-            starts.len() >= 4,
-            "positive control: large note is chunked ({} starts)",
-            starts.len()
-        );
-        let (expected_out, expected_ids) = sequential_images_then_links(&doc, &vault, "Large.md");
-        let (actual_out, actual_ids) = fused_images_and_links(&doc, &vault, "Large.md");
-        assert_eq!(actual_out, expected_out);
-        assert_eq!(actual_ids, expected_ids);
-
-        // True whole-document unchunked Comrak oracle parity on Large.md shape,
-        // false closing fences with trailing NBSP, and BOM-prefixed YAML frontmatter.
-        let resolver = crate::document_links::IndexedResolver::new(&vault);
-        let oracle_parse = |src: &str| {
-            crate::document_links::parse_images_and_links_whole_serial(
-                src,
-                true,
-                |t| resolver.resolve(t, false, "Large.md"),
-                true,
-            )
-        };
-        let pr_parse = |src: &str| {
-            crate::document_links::parse_images_and_links_with(
-                src,
-                true,
-                |t| resolver.resolve(t, false, "Large.md"),
-                true,
-            )
-        };
-        assert_eq!(pr_parse(&doc), oracle_parse(&doc));
-
-        let pad = "Code line inside unclosed tilde fence.\n".repeat(900);
-        let nbsp_false_close =
-            format!("~~~\n{pad}~~~\u{00a0}\n\n# Still code\n\n[target](Targets/Target%20000.md)\n");
-        assert_eq!(
-            crate::document_links::comrak_chunk_starts(&nbsp_false_close),
-            vec![0],
-            "NBSP after closing tilde fence must not close the fence"
-        );
-        assert_eq!(pr_parse(&nbsp_false_close), oracle_parse(&nbsp_false_close));
-        assert!(
-            crate::document_links::HeadingInventory::new(&nbsp_false_close)
-                .entries
-                .is_empty(),
-            "heading inside NBSP-unclosed fence must not be indexed"
+            doc.len() > 200 * 1024,
+            "large fixture exceeds all thresholds"
         );
 
+        let pad_before = "Code line inside unclosed tilde fence.\n".repeat(1200);
+        let pad_after = "More fenced code lines after candidate.\n".repeat(1000);
+        let html_then_fence = format!(
+            "<div>\n~~~\n\n~~~\n{pad_before}\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
+        );
+        let bom_then_fence = format!(
+            "\u{feff}~~~\n{pad_before}\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
+        );
+        let nbsp_false_close = format!(
+            "~~~\n{pad_before}~~~\u{00a0}\n\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
+        );
         let bom_frontmatter = format!(
-            "\u{feff}---\ntitle: BOM\n---\n\n{}# Heading After BOM\n\n[[Target 000]]\n",
-            "Filler paragraph line.\n\n".repeat(1200)
+            "\u{feff}---\ntitle: BOM\n---\n\n{pad_before}\n# Heading After BOM\n\n[[Target 000]]\n\n{pad_after}"
         );
-        assert_eq!(
-            crate::document_links::comrak_chunk_starts(&bom_frontmatter),
-            vec![0],
-            "BOM-prefixed YAML frontmatter must disable chunking"
-        );
-        assert_eq!(pr_parse(&bom_frontmatter), oracle_parse(&bom_frontmatter));
+        let table_wiki_image =
+            "| ![p](attachments/fig-0.png \"[[Target 000|Alias]]\") | [[Target 001|B]] |\n| --- | --- |\n| [space](Targets/Target 000.md) | ok |\n";
+        let eof_escapes = ["[label\\", "[label](dest\\", "[label](a b\\", "[unclosed\\"];
 
-        // Verify HeadingInventory chunk-parallel matches single-pass serial.
-        let parallel_inv = crate::document_links::HeadingInventory::new(&actual_out);
-        // Disable chunking by prepending a reference definition comment-free guard check:
-        // Compare against direct serial Comrak walk of actual_out.
-        let arena = Arena::new();
-        let root_node = parse_document(&arena, &actual_out, &comrak_options());
-        let offsets = markdown_line_offsets(&actual_out);
-        let mut expected_entries = Vec::new();
-        for (block, top) in root_node.children().enumerate() {
-            for node in top.descendants() {
-                let data = node.data.borrow();
-                if let NodeValue::Heading(h) = &data.value {
-                    let offset = offsets[data.sourcepos.start.line - 1];
-                    expected_entries.push(crate::document_links::HeadingEntry {
-                        text: crate::document_links::heading_text(node),
-                        level: h.level,
-                        target: crate::document_links::HeadingTarget {
-                            block,
-                            offset,
-                            setext: h.setext,
-                        },
-                        supported_container: std::ptr::eq(node, top),
-                    });
-                }
+        for (name, input) in [
+            ("large_md_shape", doc.as_str()),
+            ("html_then_fence", html_then_fence.as_str()),
+            ("bom_then_fence", bom_then_fence.as_str()),
+            ("nbsp_false_close", nbsp_false_close.as_str()),
+            ("bom_frontmatter", bom_frontmatter.as_str()),
+            ("table_wiki_image", table_wiki_image),
+        ]
+        .into_iter()
+        .chain(eof_escapes.into_iter().map(|s| ("eof_escape", s)))
+        {
+            let (expected_out, expected_ids) =
+                main_oracle_images_then_links(input, &vault, "Large.md");
+            let (actual_out, actual_ids) = fused_images_and_links(input, &vault, "Large.md");
+            assert_eq!(actual_out, expected_out, "{name}: rendered mismatch");
+            assert_eq!(actual_ids, expected_ids, "{name}: identities mismatch");
+            // Also verify HeadingInventory keeps fenced headings excluded.
+            if matches!(
+                name,
+                "html_then_fence" | "bom_then_fence" | "nbsp_false_close"
+            ) {
+                assert!(
+                    crate::document_links::HeadingInventory::new(input)
+                        .entries
+                        .is_empty(),
+                    "{name}: heading inside fenced code must not be indexed"
+                );
             }
         }
-        assert_eq!(parallel_inv.entries, expected_entries);
     }
 
     #[test]

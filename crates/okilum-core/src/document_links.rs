@@ -15,7 +15,6 @@ use comrak::{
 };
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLink {
@@ -164,196 +163,6 @@ pub(crate) struct ParsedImage {
     pub url: String,
     pub label: String,
     pub title: String,
-}
-
-/// Minimum source size per chunk for parallel Comrak passes.
-const COMRAK_CHUNK_BYTES: usize = 32 * 1024;
-
-fn has_spanning_html_tag(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut at = 0;
-    while let Some(rel) = bytes[at..].iter().position(|&b| b == b'<') {
-        let i = at + rel;
-        let rest = &bytes[i + 1..];
-        if matches!(rest.first(), Some(b'!' | b'?'))
-            || rest
-                .get(..6)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"script"))
-            || rest
-                .get(..3)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"pre"))
-            || rest
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"style"))
-            || rest
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"textarea"))
-        {
-            return true;
-        }
-        at = i + 1;
-    }
-    false
-}
-
-fn fence_marker_col0(line: &str) -> Option<(u8, usize, &str)> {
-    let ch = *line.as_bytes().first()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let len = line.bytes().take_while(|&b| b == ch).count();
-    (len >= 3).then(|| (ch, len, &line[len..]))
-}
-
-fn strip_container_prefix(line: &str) -> &str {
-    let mut rest = line;
-    loop {
-        let trimmed = rest.trim_start_matches([' ', '\t']);
-        let after_marker = trimmed
-            .strip_prefix('>')
-            .or_else(|| trimmed.strip_prefix(['-', '*', '+']))
-            .or_else(|| {
-                let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-                (digits > 0)
-                    .then(|| trimmed[digits..].strip_prefix(['.', ')']))
-                    .flatten()
-            });
-        match after_marker {
-            Some(after) => rest = after,
-            None => return trimmed,
-        }
-    }
-}
-
-fn is_atx_heading_col0(line: &str) -> bool {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    (1..=6).contains(&hashes)
-        && matches!(line.as_bytes().get(hashes), None | Some(b' ') | Some(b'\t'))
-}
-
-/// Safe byte offsets where a long document can be parsed independently by Comrak.
-/// Cuts only before column-0 ATX headings after blank lines, outside fences, and
-/// declines documents with link/footnote reference definitions (`]:`), leading `---`
-/// frontmatter ambiguity, indented/container fences, or spanning HTML blocks.
-pub(crate) fn comrak_chunk_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    if source.len() < 2 * COMRAK_CHUNK_BYTES {
-        return starts;
-    }
-    let trimmed_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
-    if trimmed_bom.starts_with("---") || source.contains("]:") || has_spanning_html_tag(source) {
-        return starts;
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    let mut previous_blank = true;
-    let mut line_start = 0;
-    let bytes = source.as_bytes();
-    while line_start < bytes.len() {
-        let mut line_end = line_start;
-        while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
-            line_end += 1;
-        }
-        let line = &source[line_start..line_end];
-        let blank = line.bytes().all(|b| b == b' ' || b == b'\t');
-        let marker = fence_marker_col0(line);
-        if marker.is_none() && fence_marker_col0(strip_container_prefix(line)).is_some() {
-            return vec![0];
-        }
-        match (fence, marker) {
-            (Some((ch, len)), Some((mch, mlen, info)))
-                if mch == ch && mlen >= len && info.bytes().all(|b| b == b' ' || b == b'\t') =>
-            {
-                fence = None;
-            }
-            (None, Some((mch, mlen, info))) if mch == b'~' || !info.contains('`') => {
-                fence = Some((mch, mlen));
-            }
-            _ => {}
-        }
-        if fence.is_none()
-            && previous_blank
-            && is_atx_heading_col0(line)
-            && line_start - starts.last().copied().unwrap_or(0) >= COMRAK_CHUNK_BYTES
-            && source.len() - line_start >= COMRAK_CHUNK_BYTES / 2
-        {
-            starts.push(line_start);
-        }
-        previous_blank = blank;
-        line_start = line_end;
-        if bytes.get(line_start) == Some(&b'\r') {
-            line_start += 1;
-        }
-        if bytes.get(line_start) == Some(&b'\n') {
-            line_start += 1;
-        }
-    }
-    starts
-}
-
-/// Run `work` over chunks defined by `starts` in parallel using LPT scheduling
-/// (largest chunks dispatched first to prevent tail stragglers on large tables),
-/// returning results in document order.
-fn map_chunks_parallel<T: Send>(
-    total_len: usize,
-    starts: &[usize],
-    work: impl Fn(usize, Range<usize>) -> T + Sync,
-) -> Vec<T> {
-    let count = starts.len();
-    let ranges: Vec<Range<usize>> = (0..count)
-        .map(|ix| {
-            let start = starts[ix];
-            let end = starts.get(ix + 1).copied().unwrap_or(total_len);
-            start..end
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| {
-        ranges[b]
-            .len()
-            .cmp(&ranges[a].len())
-            .then_with(|| a.cmp(&b))
-    });
-
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(count);
-    let next = AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<T>>> =
-        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
-    let work_ref = &work;
-    let ranges_ref = &ranges;
-    let order_ref = &order;
-    let next_ref = &next;
-    let results_ref = &results;
-
-    let run_worker = move || loop {
-        let slot = next_ref.fetch_add(1, Ordering::Relaxed);
-        if slot >= count {
-            break;
-        }
-        let ix = order_ref[slot];
-        let value = work_ref(ix, ranges_ref[ix].clone());
-        *results_ref[ix].lock().unwrap() = Some(value);
-    };
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
-        for _ in 1..threads {
-            handles.push(scope.spawn(run_worker));
-        }
-        run_worker();
-        for handle in handles {
-            handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        }
-    });
-
-    results
-        .into_iter()
-        .map(|slot| slot.into_inner().unwrap().expect("chunk completed"))
-        .collect()
 }
 
 fn has_wiki_pipe_candidate(source: &str) -> bool {
@@ -644,7 +453,6 @@ pub(crate) fn parse_images_and_links_with(
     crate::open_diagnostics::count("link_parse_bytes", source.len());
     let parse_source = wiki_parse_source_cow(source);
     let wiki_masked = matches!(parse_source, Cow::Owned(_));
-    let starts = comrak_chunk_starts(source);
     // When wiki pipe masking modified the parse source, table cell boundaries
     // can differ from unmasked CommonMark/GFM (e.g. `| ![p](pic.png "[[A|B]]") |`).
     // Parse images against the untouched source in that case so image discovery
@@ -653,47 +461,11 @@ pub(crate) fn parse_images_and_links_with(
     let fused_images = include_images && !separate_unmasked_images;
     let (mut images, mut links) = {
         let _phase = crate::open_diagnostics::phase("parse");
-        if starts.len() < 2 {
-            parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, fused_images)
-        } else {
-            let parse_ref: &str = &parse_source;
-            let chunk_results = map_chunks_parallel(source.len(), &starts, |_, range| {
-                parse_chunk_images_and_links(
-                    &source[range.clone()],
-                    &parse_ref[range.clone()],
-                    wiki_masked,
-                    range.start,
-                    fused_images,
-                )
-            });
-            let mut all_images = Vec::new();
-            let mut all_links = Vec::new();
-            for (chunk_images, chunk_links) in chunk_results {
-                all_images.extend(chunk_images);
-                all_links.extend(chunk_links);
-            }
-            (all_images, all_links)
-        }
+        parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, fused_images)
     };
     if separate_unmasked_images {
         let _phase = crate::open_diagnostics::phase("parse");
-        if starts.len() < 2 {
-            images = parse_chunk_images_and_links(source, source, false, 0, true).0;
-        } else {
-            let chunk_images = map_chunks_parallel(source.len(), &starts, |_, range| {
-                parse_chunk_images_and_links(
-                    &source[range.clone()],
-                    &source[range.clone()],
-                    false,
-                    range.start,
-                    true,
-                )
-                .0
-            });
-            for chunk in chunk_images {
-                images.extend(chunk);
-            }
-        }
+        images = parse_chunk_images_and_links(source, source, false, 0, true).0;
     }
     let strict_links: Vec<ParsedLink> = links.iter().map(|(l, _)| l.clone()).collect();
     let fallback = paths::fallback_after_strict(
@@ -718,73 +490,16 @@ pub(crate) fn parse_images_and_links_with(
     (images, links)
 }
 
-/// Whole-document unchunked single-Comrak-parse oracle for differential tests.
-#[cfg(test)]
-pub(crate) fn parse_images_and_links_whole_serial(
-    source: &str,
-    include_images: bool,
-    resolve_target: impl FnMut(&str) -> ResolvedLink,
-    allow_verified_outside: bool,
-) -> ParsedImagesAndLinks {
-    let parse_source = wiki_parse_source_cow(source);
-    let wiki_masked = matches!(parse_source, Cow::Owned(_));
-    let images = if include_images {
-        parse_chunk_images_and_links(source, source, false, 0, true).0
-    } else {
-        Vec::new()
-    };
-    let (_, mut links) = parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, false);
-    let strict_links: Vec<ParsedLink> = links.iter().map(|(l, _)| l.clone()).collect();
-    let fallback = paths::fallback_after_strict(
-        source,
-        &strict_links,
-        resolve_target,
-        allow_verified_outside,
-    );
-    if !fallback.is_empty() {
-        for (link, dest_range) in fallback {
-            let label_start = link.range.start + 1;
-            let label_end = dest_range.start.saturating_sub(2);
-            let label_range = (label_start <= label_end
-                && source.get(label_start..label_end).is_some())
-            .then_some(label_start..label_end);
-            links.push((link, label_range));
-        }
-        links.sort_by_key(|(link, _)| link.range.start);
-    }
-    (images, links)
-}
-
 pub fn parse(source: &str) -> Vec<ParsedLink> {
     crate::open_diagnostics::count("link_parse_bytes", source.len());
     let parse_source = wiki_parse_source_cow(source);
     let wiki_masked = matches!(parse_source, Cow::Owned(_));
-    let starts = comrak_chunk_starts(source);
     let _phase = crate::open_diagnostics::phase("parse");
-    if starts.len() < 2 {
-        parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, false)
-            .1
-            .into_iter()
-            .map(|(link, _)| link)
-            .collect()
-    } else {
-        let parse_ref: &str = &parse_source;
-        let chunk_results = map_chunks_parallel(source.len(), &starts, |_, range| {
-            parse_chunk_images_and_links(
-                &source[range.clone()],
-                &parse_ref[range.clone()],
-                wiki_masked,
-                range.start,
-                false,
-            )
-            .1
-        });
-        chunk_results
-            .into_iter()
-            .flatten()
-            .map(|(link, _)| link)
-            .collect()
-    }
+    parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, false)
+        .1
+        .into_iter()
+        .map(|(link, _)| link)
+        .collect()
 }
 
 /// Comrak's inline source positions are wrong in two places (seen in 0.47 and
@@ -1217,29 +932,8 @@ impl HeadingInventory {
 
     /// Parse once per target revision, then reuse for links and the TOC.
     pub fn new(source: &str) -> Self {
-        let starts = comrak_chunk_starts(source);
         let _phase = crate::open_diagnostics::phase("parse");
-        if starts.len() < 2 {
-            let (_, entries, blocks) = Self::from_chunk(source, 0);
-            return Self { entries, blocks };
-        }
-        let chunks = map_chunks_parallel(source.len(), &starts, |_, range| {
-            Self::from_chunk(&source[range.clone()], range.start)
-        });
-        let mut entries = Vec::new();
-        let mut blocks = Vec::new();
-        let mut block_base = 0usize;
-        for (block_count, mut chunk_entries, mut chunk_blocks) in chunks {
-            for entry in &mut chunk_entries {
-                entry.target.block += block_base;
-            }
-            for block in &mut chunk_blocks {
-                block.target.block += block_base;
-            }
-            entries.extend(chunk_entries);
-            blocks.extend(chunk_blocks);
-            block_base += block_count;
-        }
+        let (_, entries, blocks) = Self::from_chunk(source, 0);
         Self { entries, blocks }
     }
 
