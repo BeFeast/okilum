@@ -229,6 +229,12 @@ impl Reader {
                             }
                         }
                         #[cfg(target_os = "macos")]
+                        if okilum_core::note_symlink::classify(&vault.root, &vault.root.join(&rel))
+                            == okilum_core::note_symlink::LinkKind::Outside
+                        {
+                            return Ok((PreparedDocument::unavailable(okilum_core::note_symlink::UnavailableNoteLink::OutsideVault), None));
+                        }
+                        #[cfg(target_os = "macos")]
                         reader_icloud::materialize(&vault.root.join(&rel), || {
                             cloud_send.send_blocking(()).map_err(|_| anyhow::anyhow!("Opening cancelled"))
                         })?;

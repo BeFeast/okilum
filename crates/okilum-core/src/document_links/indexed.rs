@@ -22,6 +22,12 @@ impl<'a> IndexedResolver<'a> {
         self.assets.get_or_init(|| self.vault.attachment_index())
     }
 
+    fn asset_paths<'s>(&'s self, key: &str) -> impl Iterator<Item = &'s String> + 's {
+        self.assets()
+            .paths(self.vault, key)
+            .filter(|path| self.vault.link_target_available(path))
+    }
+
     pub(crate) fn vault_root(&self) -> &Path {
         &self.vault.root
     }
@@ -84,8 +90,7 @@ impl<'a> IndexedResolver<'a> {
         };
         let exact = |key: &str| {
             let matches: Vec<_> = self
-                .assets()
-                .paths(self.vault, key)
+                .asset_paths(key)
                 .filter(|path| path.link_key() == key)
                 .cloned()
                 .collect();
@@ -115,7 +120,7 @@ impl<'a> IndexedResolver<'a> {
         if self.vault.indexed_occupied(&key) {
             return Resolution::Unresolved;
         }
-        let paths: Vec<_> = self.assets().paths(self.vault, &key).cloned().collect();
+        let paths: Vec<_> = self.asset_paths(&key).cloned().collect();
         match paths.as_slice() {
             [path] => Resolution::Resolved { path: path.clone() },
             [] => Resolution::Unresolved,
@@ -280,6 +285,42 @@ fn outside_file(path: &str, heading: Option<String>) -> ResolvedLink {
 #[cfg(test)]
 mod edit2803_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn file_symlink_targets_resolve_only_when_available() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("notes")).unwrap();
+        for path in [
+            "notes/start.md",
+            "available.md",
+            "unavailable.md",
+            "real.md",
+        ] {
+            fs::write(root.path().join(path), "# Note").unwrap();
+        }
+        symlink("../real.md", root.path().join("notes/available.md")).unwrap();
+        symlink("missing.md", root.path().join("notes/unavailable.md")).unwrap();
+        let vault = Vault::scan_metadata(root.path()).unwrap();
+        let resolver = IndexedResolver::new(&vault);
+        let (_, report) = crate::open_diagnostics::capture(|| {
+            let available = resolver.resolve("available.md", false, "notes/start.md");
+            assert_eq!(available.status, "resolved");
+            assert_eq!(available.candidates, ["notes/available.md"]);
+            for (target, wiki) in [
+                ("unavailable.md", false),
+                ("./unavailable.md", false),
+                ("notes/unavailable", true),
+            ] {
+                let unavailable = resolver.resolve(target, wiki, "notes/start.md");
+                assert_eq!(unavailable.status, "unresolved", "{target}");
+                assert!(unavailable.candidates.is_empty(), "{target}");
+            }
+        });
+        assert_eq!(report.phases.get("filesystem").map_or(0, |p| p.calls), 0);
+    }
 
     #[test]
     fn ordinary_note_links_never_build_a_project_attachment_index() {

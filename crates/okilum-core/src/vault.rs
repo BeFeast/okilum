@@ -466,12 +466,6 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    if cloud_placeholder(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            CloudPlaceholder,
-        ));
-    }
     crate::note_symlink::read_note_bytes(vault_root, path)
 }
 
@@ -707,6 +701,7 @@ pub struct Vault {
     occupied_paths: HashSet<String>,
     non_directory_paths: HashSet<String>,
     symlink_paths: HashSet<String>,
+    unavailable_links: std::collections::BTreeSet<String>,
     pub(crate) graph_root: Option<PathBuf>,
     pub(crate) graph_os_paths: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Attachment suffix lookup for this exact inventory (#2803).
@@ -741,6 +736,7 @@ impl Vault {
             && self.occupied_paths == other.occupied_paths
             && self.non_directory_paths == other.non_directory_paths
             && self.symlink_paths == other.symlink_paths
+            && self.unavailable_links == other.unavailable_links
             && self.graph_root == other.graph_root
     }
 
@@ -956,6 +952,7 @@ impl Vault {
         let mut occupied_paths = HashSet::new();
         let mut non_directory_paths = HashSet::new();
         let mut symlink_paths = HashSet::new();
+        let mut unavailable_links = std::collections::BTreeSet::new();
 
         for entry in walker {
             checkpoint("Discovering notes", notes.len())?;
@@ -1002,10 +999,16 @@ impl Vault {
                 });
                 continue;
             }
-            // A file symlink is a note. A directory symlink stays out of the
-            // tree and is not descended. Drop the file link from `symlink_paths`
-            // so its identity stays the link path.
-            if entry.file_type().is_symlink() && crate::note_symlink::lists_as_file(root, path) {
+            if entry.file_type().is_symlink() {
+                use crate::note_symlink::LinkKind;
+                match crate::note_symlink::classify(root, path) {
+                    LinkKind::Outside | LinkKind::Unavailable => {
+                        unavailable_links.insert(rel.clone());
+                    }
+                    LinkKind::Inside(_) => {}
+                    LinkKind::Plain | LinkKind::Directory => continue,
+                }
+                // Keep file links under their own path, including unavailable rows.
                 symlink_paths.remove(&rel.link_key());
             } else if !entry.file_type().is_file() {
                 continue;
@@ -1098,6 +1101,7 @@ impl Vault {
             occupied_paths,
             non_directory_paths,
             symlink_paths,
+            unavailable_links,
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
@@ -1124,6 +1128,13 @@ impl Vault {
     fn finish_scan_report(&mut self) {
         self.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
         self.unreadable.dedup_by(|a, b| a.path == b.path);
+        self.unavailable_links.extend(
+            self.unreadable
+                .iter()
+                .filter(|item| item.operation == UNAVAILABLE_NOTE_LINK)
+                .filter_map(|item| item.path.strip_prefix(&self.root).ok())
+                .map(note_path),
+        );
         self.cloud_placeholders.sort();
         self.cloud_placeholders.dedup();
         self.inventory_complete &= self.unreadable.is_empty() && self.cloud_placeholders.is_empty();
@@ -1142,6 +1153,7 @@ impl Vault {
         self.occupied_paths.remove(&path.link_key());
         self.non_directory_paths.remove(&path.link_key());
         self.symlink_paths.remove(&path.link_key());
+        self.unavailable_links.remove(path);
         if present {
             self.occupied_paths.insert(path.link_key());
             self.non_directory_paths.insert(path.link_key());
@@ -1192,6 +1204,7 @@ impl Vault {
         self.occupied_paths.remove(&lower);
         self.non_directory_paths.remove(&lower);
         self.symlink_paths.remove(&lower);
+        self.unavailable_links.remove(path);
         if present {
             self.occupied_paths.insert(lower);
             self.non_directory_paths.insert(path.link_key());
@@ -1307,6 +1320,7 @@ impl Vault {
             occupied_paths: HashSet::new(),
             non_directory_paths: HashSet::new(),
             symlink_paths: HashSet::new(),
+            unavailable_links: Default::default(),
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
@@ -1580,9 +1594,8 @@ impl Vault {
                 .cloned()
                 .collect();
             match candidates.as_slice() {
-                [path] => return Resolution::Resolved { path: path.clone() },
                 [] => {}
-                _ => return Resolution::Ambiguous { candidates },
+                _ => return self.available_link_candidates(candidates),
             }
         }
         if let Some(graph) = self.published_graph() {
@@ -1596,9 +1609,9 @@ impl Vault {
             ResolutionRef::Resolved(path) => self.distinct_identity(Resolution::Resolved {
                 path: path.to_owned(),
             }),
-            ResolutionRef::Ambiguous(candidates) => Resolution::Ambiguous {
-                candidates: candidates.to_vec(),
-            },
+            ResolutionRef::Ambiguous(candidates) => {
+                self.available_link_candidates(candidates.to_vec())
+            }
             ResolutionRef::Unresolved => Resolution::Unresolved,
         }
     }
@@ -1607,8 +1620,12 @@ impl Vault {
     /// filesystem that stores both an NFC and an NFD spelling (or two cases) of
     /// one name, the key cannot tell them apart and neither may win silently.
     fn distinct_identity(&self, resolution: Resolution) -> Resolution {
-        let Resolution::Resolved { path } = &resolution else {
-            return resolution;
+        let path = match resolution {
+            Resolution::Resolved { path } => path,
+            Resolution::Ambiguous { candidates } => {
+                return self.available_link_candidates(candidates);
+            }
+            Resolution::Unresolved => return Resolution::Unresolved,
         };
         let key = path.link_key();
         let key = key.trim_end_matches(".md");
@@ -1620,10 +1637,25 @@ impl Vault {
             .filter(|candidate| candidate.link_key().trim_end_matches(".md") == key)
             .cloned()
             .collect();
-        if same.len() > 1 {
-            Resolution::Ambiguous { candidates: same }
+        if same.is_empty() {
+            self.available_link_candidates(vec![path])
         } else {
-            resolution
+            self.available_link_candidates(same)
+        }
+    }
+
+    pub(crate) fn link_target_available(&self, path: &str) -> bool {
+        !self.unavailable_links.contains(path)
+    }
+
+    fn available_link_candidates(&self, mut candidates: Vec<String>) -> Resolution {
+        candidates.retain(|path| self.link_target_available(path));
+        match candidates.len() {
+            0 => Resolution::Unresolved,
+            1 => Resolution::Resolved {
+                path: candidates.remove(0),
+            },
+            _ => Resolution::Ambiguous { candidates },
         }
     }
 
@@ -1731,13 +1763,7 @@ impl Vault {
                 .cloned()
                 .collect();
             candidates.sort();
-            match candidates.len() {
-                0 => Resolution::Unresolved,
-                1 => Resolution::Resolved {
-                    path: candidates.remove(0),
-                },
-                _ => Resolution::Ambiguous { candidates },
-            }
+            self.available_link_candidates(candidates)
         };
         if self.single_file && !indexed {
             let candidate = if path.starts_with('/') {
@@ -1828,13 +1854,7 @@ impl Vault {
             })
             .cloned()
             .collect();
-        match candidates.len() {
-            0 => Resolution::Unresolved,
-            1 => Resolution::Resolved {
-                path: candidates[0].clone(),
-            },
-            _ => Resolution::Ambiguous { candidates },
-        }
+        self.available_link_candidates(candidates)
     }
 
     pub(crate) fn graph_alias_path(&self, path: &Path) -> bool {
@@ -2027,6 +2047,7 @@ impl Vault {
             sorted(&self.occupied_paths),
             sorted(&self.non_directory_paths),
             sorted(&self.symlink_paths),
+            &self.unavailable_links,
         ))
         .expect("serializable link inventory");
         format!("{:x}", Sha256::digest(bytes))

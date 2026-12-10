@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::query::{Query, QueryParser, Weight};
 use tantivy::schema::{
-    Field, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions, Value,
-    FAST, INDEXED, STORED, STRING, TEXT,
+    Field, FieldType, IndexRecordOption, JsonObjectOptions, Schema, TextFieldIndexing, TextOptions,
+    Value, FAST, INDEXED, STORED, STRING, TEXT,
 };
 use tantivy::tokenizer::{TextAnalyzer, TokenStream};
 use tantivy::Directory;
@@ -1468,9 +1468,11 @@ impl Searcher {
         match vault.read_note(rel) {
             Ok(raw) => Ok(Some(Self::document_for_text(f, vault, rel, title, &raw))),
             Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                if crate::note_symlink::unavailable_reason(&error)
+                    == Some(crate::note_symlink::UnavailableNoteLink::OutsideVault)
+                    || error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
                 Ok(None)
             }
@@ -1975,12 +1977,18 @@ impl Searcher {
     /// Open an existing index (fast startup path).
     pub fn open(index_dir: &Path) -> Result<Searcher> {
         let index = Index::open_in_dir(index_dir)?;
+        let schema = index.schema();
+        let f = Fields::from_schema(&schema)?;
+        anyhow::ensure!(
+            matches!(schema.get_field_entry(f.body).field_type(), FieldType::Str(options)
+                if options.get_indexing_options().is_some_and(|indexing| indexing.tokenizer() == analyzer::TOKENIZER)),
+            "Search index predates the vault-contained source policy"
+        );
         // The schema names the analyzer; the code has to supply it every time
         // the index is opened, or every stemmed query silently finds nothing.
         index
             .tokenizers()
             .register(analyzer::TOKENIZER, analyzer::analyzer());
-        let f = Fields::from_schema(&index.schema())?;
         Ok(Self::from_parts(index, f, None))
     }
 

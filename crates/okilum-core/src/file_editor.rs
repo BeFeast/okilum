@@ -731,7 +731,7 @@ impl FileEditor {
             if owned {
                 match crate::note_symlink::classify(&root, &note) {
                     crate::note_symlink::LinkKind::Outside => {
-                        bail!(crate::note_symlink::OUTSIDE_READ_ONLY)
+                        bail!(crate::note_symlink::OUTSIDE_UNAVAILABLE)
                     }
                     _ => bail!(crate::note_symlink::INSIDE_READ_ONLY),
                 }

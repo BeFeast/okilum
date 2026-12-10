@@ -1,7 +1,8 @@
 //! File symlinks inside a vault.
 //!
 //! A file symlink is a note. Its identity is the link path. Symlinked notes
-//! are read-only in v0 (#3738 will add write-through). Directory symlinks and
+//! are read-only when the target is inside the vault. Outside targets are
+//! unavailable. Directory symlinks and
 //! Windows junctions are not followed. A `.lnk` file is an ordinary file, not a
 //! symlink, and is not opened as its target.
 
@@ -13,20 +14,48 @@ use std::{
 };
 
 /// Shown when a note is a link to a file outside the vault.
-pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault — read-only";
+pub const OUTSIDE_UNAVAILABLE: &str = "Linked from outside this vault — not shown in this version";
 /// Shown when an inside-vault link is opened for reading (#3732).
 pub const INSIDE_READ_ONLY: &str = "Linked note — read-only in this version";
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
 
-#[derive(Debug)]
-pub(crate) struct UnavailableNoteLink;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnavailableNoteLink {
+    OutsideVault,
+    Unavailable,
+}
+
+impl UnavailableNoteLink {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::OutsideVault => OUTSIDE_UNAVAILABLE,
+            Self::Unavailable => UNAVAILABLE,
+        }
+    }
+}
+
 impl std::fmt::Display for UnavailableNoteLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(UNAVAILABLE)
+        f.write_str(self.message())
     }
 }
 impl std::error::Error for UnavailableNoteLink {}
+
+fn unavailable(reason: UnavailableNoteLink) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+}
+
+/// The Reader can open the path's identity with an empty pane and this notice.
+pub fn unavailable_reason(error: &anyhow::Error) -> Option<UnavailableNoteLink> {
+    error.chain().find_map(|cause| {
+        let error = cause.downcast_ref::<std::io::Error>()?;
+        error
+            .get_ref()?
+            .downcast_ref::<UnavailableNoteLink>()
+            .copied()
+    })
+}
 /// Rename, move, and Inbox Move refuse symlinked notes (#3729).
 pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
 /// Trash refuses symlinked note paths until move semantics are defined (#3732).
@@ -85,7 +114,7 @@ pub fn lists_as_file(root: &Path, path: &Path) -> bool {
 /// canonical; the final name is not followed, so an outside target does not
 /// replace the note's identity.
 pub fn vault_link_path(vault_root: &Path, path: &Path) -> Option<PathBuf> {
-    if !lists_as_file(vault_root, path) {
+    if !is_vault_symlink_note_path(path) || !lists_as_file(vault_root, path) {
         return None;
     }
     let parent = path.parent()?;
@@ -183,81 +212,184 @@ pub fn refuse_automated_write(vault_root: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read a note path, following an inside or outside file symlink safely.
+/// Read only from the handle admitted by the vault-relative open.
 pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_symlink() {
-        return crate::vault::read_source_bytes(path);
-    }
-    let target = match classify(vault_root, path) {
-        LinkKind::Inside(target) => target,
-        LinkKind::Outside => resolved_file_target(path)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, UNAVAILABLE))?,
-        LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                UnavailableNoteLink,
-            ));
-        }
-    };
-    let mut file = open_regular_target(&target)?;
+    let mut file = open_note(vault_root, path)?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
     Ok(bytes)
 }
 
-fn resolved_file_target(link: &Path) -> Option<PathBuf> {
-    match resolve_chain(link) {
-        Chain::File(path) => Some(path),
-        _ => None,
+pub(crate) fn open_note(vault_root: &Path, path: &Path) -> std::io::Result<fs::File> {
+    let relative = note_relative(vault_root, path)?;
+    if !fs::symlink_metadata(path)?.file_type().is_symlink() {
+        check_local_source(path)?;
+        return open_leaf(vault_root, relative, false);
     }
+
+    let root = crate::vault::canonical_root(vault_root)?;
+    let target = match classify(&root, path) {
+        LinkKind::Inside(target) => target,
+        LinkKind::Outside => return Err(unavailable(UnavailableNoteLink::OutsideVault)),
+        _ => return Err(unavailable(UnavailableNoteLink::Unavailable)),
+    };
+    check_local_source(&target)?;
+    // Open the classified target without following any redirects. Keep its
+    // handle alive so the filesystem cannot recycle its identity before the
+    // link is checked.
+    let expected = open_leaf(&root, note_relative(&root, &target)?, false)?;
+    let opened = open_leaf(vault_root, relative, true)?;
+    verify_link_identity(&expected, &opened)?;
+    Ok(opened)
+}
+
+fn note_relative<'a>(root: &Path, path: &'a Path) -> std::io::Result<&'a Path> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| unavailable(UnavailableNoteLink::OutsideVault))?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|p| matches!(p, Component::Normal(_)))
+    {
+        return Err(unavailable(UnavailableNoteLink::OutsideVault));
+    }
+    Ok(relative)
+}
+
+fn check_local_source(path: &Path) -> std::io::Result<()> {
+    if crate::vault::cloud_placeholder(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            crate::vault::CloudPlaceholder,
+        ));
+    }
+    Ok(())
+}
+
+fn require_regular(file: &fs::File) -> std::io::Result<()> {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unavailable(UnavailableNoteLink::Unavailable));
+        }
+    }
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("Not a regular note file"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
-    use rustix::fs::OFlags;
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32)
-        .open(path)?;
-    let meta = file.metadata()?;
-    #[cfg(unix)]
+fn open_leaf(root: &Path, relative: &Path, follow_leaf: bool) -> std::io::Result<fs::File> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, root, directory_flags, Mode::empty())?;
+    for component in relative
+        .parent()
+        .expect("validated note filename")
+        .components()
     {
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                UnavailableNoteLink,
-            ));
-        }
+        dir = openat(
+            &dir,
+            component.as_os_str(),
+            directory_flags | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
     }
-    #[cfg(windows)]
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            UnavailableNoteLink,
-        ));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags = if follow_leaf {
+        flags
+    } else {
+        flags | OFlags::NOFOLLOW
+    };
+    let file = fs::File::from(openat(
+        &dir,
+        relative.file_name().expect("validated note filename"),
+        flags,
+        Mode::empty(),
+    )?);
+    require_regular(&file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn verify_link_identity(expected: &fs::File, opened: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let expected = expected.metadata()?;
+    let opened = opened.metadata()?;
+    if opened.nlink() != 1 || (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_leaf(root: &Path, relative: &Path, follow_leaf: bool) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut path = root.to_path_buf();
+    // A Windows path open needs pinned ancestors. Hold directory handles
+    // without DELETE sharing until the leaf is open, and reject redirects
+    // below the explicitly selected root.
+    let mut ancestors = Vec::new();
+    let mut folder = fs::File::options();
+    folder
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    ancestors.push(folder.open(root)?);
+    for component in relative
+        .parent()
+        .expect("validated note filename")
+        .components()
+    {
+        path.push(component.as_os_str());
+        let dir = folder.open(&path)?;
+        let information = crate::windows_files::legacy_information(&dir)?;
+        crate::windows_files::plain(&information, true, &dir)
+            .map_err(|_| unavailable(UnavailableNoteLink::Unavailable))?;
+        ancestors.push(dir);
+    }
+
+    let mut options = fs::File::options();
+    options.read(true);
+    if follow_leaf {
+        options.share_mode(FILE_SHARE_READ);
+    } else {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(root.join(relative))?;
+    require_regular(&file)?;
     Ok(file)
 }
 
 #[cfg(windows)]
-fn open_regular_target(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            UnavailableNoteLink,
-        ));
+fn verify_link_identity(expected: &fs::File, opened: &fs::File) -> std::io::Result<()> {
+    let expected = crate::windows_files::legacy_information(expected)?;
+    let opened = crate::windows_files::legacy_information(opened)?;
+    let identity = |info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION| {
+        (
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        )
+    };
+    // Some servers provide no usable file index. An empty index cannot
+    // establish equality between two different handles.
+    if opened.nNumberOfLinks != 1
+        || (opened.nFileIndexHigh == 0 && opened.nFileIndexLow == 0)
+        || identity(&opened) != identity(&expected)
+    {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Path `FileEditor` may open for writing. Symlinked note paths are refused.
@@ -269,7 +401,7 @@ pub fn edit_path(vault_root: &Path, path: &Path) -> Result<PathBuf> {
     let meta = fs::symlink_metadata(&path)?;
     if meta.file_type().is_symlink() {
         match classify(&root, &path) {
-            LinkKind::Outside => bail!(OUTSIDE_READ_ONLY),
+            LinkKind::Outside => bail!(OUTSIDE_UNAVAILABLE),
             LinkKind::Inside(_) => bail!(INSIDE_READ_ONLY),
             LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => bail!(UNAVAILABLE),
         }
@@ -352,14 +484,66 @@ fn resolve_chain(start: &Path) -> Chain {
     Chain::Unavailable
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vault::Vault;
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, symlink as symlink_dir};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file as symlink};
 
     fn vault() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn regular_note_read_uses_a_vault_relative_leaf() {
+        let root = vault();
+        let outside = vault();
+        let private = outside.path().join("Private.md");
+        fs::write(&private, "outside text").unwrap();
+        fs::create_dir(root.path().join("Notes")).unwrap();
+        let note = root.path().join("Notes/Regular.md");
+        fs::write(&note, "inside text").unwrap();
+        let scanned = Vault::scan(root.path()).unwrap();
+        assert_eq!(
+            scanned.read_note("Notes/Regular.md").unwrap(),
+            "inside text"
+        );
+        assert!(scanned.read_note(private.to_str().unwrap()).is_err());
+        let alias = outside.path().join("Vault alias");
+        symlink_dir(root.path(), &alias).unwrap();
+        assert_eq!(
+            read_note_bytes(&alias, &alias.join("Notes/Regular.md")).unwrap(),
+            b"inside text"
+        );
+        symlink_dir(outside.path(), root.path().join("Redirect")).unwrap();
+        assert!(scanned.read_note("Redirect/Private.md").is_err());
+        fs::remove_file(&note).unwrap();
+        symlink(&private, &note).unwrap();
+        // Force the regular open path as though metadata was observed before
+        // the symlink arrived.
+        assert!(open_leaf(root.path(), Path::new("Notes/Regular.md"), false).is_err());
+    }
+
+    #[test]
+    fn symlink_read_requires_the_classified_file_identity() {
+        let root = vault();
+        let expected = root.path().join("Expected.md");
+        let other = root.path().join("Other.md");
+        fs::write(&expected, "same size").unwrap();
+        fs::write(&other, "same size").unwrap();
+        let expected = open_leaf(root.path(), Path::new("Expected.md"), false).unwrap();
+        let link = root.path().join("Linked.md");
+        symlink(&other, &link).unwrap();
+        let opened = open_leaf(root.path(), Path::new("Linked.md"), true).unwrap();
+        assert!(verify_link_identity(&expected, &opened).is_err());
+        drop(opened);
+        fs::remove_file(&link).unwrap();
+        symlink("Expected.md", &link).unwrap();
+        let opened = open_leaf(root.path(), Path::new("Linked.md"), true).unwrap();
+        verify_link_identity(&expected, &opened).unwrap();
     }
 
     #[test]
@@ -420,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn outside_symlink_is_readable_and_not_writable() {
+    fn outside_symlink_is_listed_without_source_or_resolution() {
         let root = vault();
         let outside_dir = tempfile::tempdir().unwrap();
         let outside = outside_dir.path().join("External.md");
@@ -428,9 +612,36 @@ mod tests {
         symlink(&outside, root.path().join("Outside.md")).unwrap();
         let scanned = Vault::scan(root.path()).unwrap();
         assert!(scanned.notes.iter().any(|note| note.path == "Outside.md"));
+        let error = scanned.read_note("Outside.md").unwrap_err();
         assert_eq!(
-            scanned.read_note("Outside.md").unwrap(),
-            "outside-sentence stays put.\n"
+            unavailable_reason(&error),
+            Some(UnavailableNoteLink::OutsideVault)
+        );
+        assert_eq!(scanned.resolve("Outside").path(), None);
+        let absolute = root.path().join("Outside.md");
+        for path in ["Outside.md", absolute.to_str().unwrap()] {
+            let error = crate::render::note_source(&scanned, path).unwrap_err();
+            assert_eq!(
+                unavailable_reason(&error),
+                Some(UnavailableNoteLink::OutsideVault)
+            );
+        }
+        assert!(crate::html_profile::render_note(&scanned, "Outside.md").is_err());
+        let index = tempfile::tempdir().unwrap();
+        let searcher = crate::search::Searcher::build(&scanned, index.path()).unwrap();
+        assert!(searcher.search("outside-sentence", 10).unwrap().is_empty());
+        let state = tempfile::tempdir().unwrap();
+        let link = root.path().join("Outside.md");
+        let Err(error) = crate::file_editor::FileEditor::open_deferred_in_vault(
+            root.path(),
+            &link,
+            state.path(),
+        ) else {
+            panic!("a deferred editor must not load an outside target");
+        };
+        assert_eq!(
+            unavailable_reason(&error),
+            Some(UnavailableNoteLink::OutsideVault)
         );
         let Err(error) = crate::file_editor::FileEditor::open_in_vault(
             root.path(),
@@ -440,7 +651,7 @@ mod tests {
             panic!("an outside link must not open for editing");
         };
         let message = format!("{error:#}");
-        assert!(message.contains(OUTSIDE_READ_ONLY), "{message}");
+        assert!(message.contains(OUTSIDE_UNAVAILABLE), "{message}");
         assert_eq!(
             fs::read(&outside).unwrap(),
             b"outside-sentence stays put.\n"
@@ -455,6 +666,41 @@ mod tests {
         assert_ne!(kept.canonicalize().unwrap(), kept);
     }
 
+    #[test]
+    fn retargeted_link_drops_cached_source_and_alias() {
+        use crate::vault::warm::reconcile_parallel;
+        let root = vault();
+        let outside = vault();
+        fs::write(
+            root.path().join("Real.md"),
+            "---\naliases: [Inside alias]\n---\nInside body",
+        )
+        .unwrap();
+        fs::write(outside.path().join("Private.md"), "# Private source").unwrap();
+        let link = root.path().join("Linked.md");
+        symlink("Real.md", &link).unwrap();
+        let (before_vault, before, _) =
+            reconcile_parallel(root.path(), None, false, &mut |_, _| Ok(())).unwrap();
+        assert!(before.source("Linked.md").unwrap().contains("Inside body"));
+
+        fs::remove_file(&link).unwrap();
+        symlink(outside.path().join("Private.md"), &link).unwrap();
+        assert_eq!(
+            unavailable_reason(&before_vault.read_note("Linked.md").unwrap_err()),
+            Some(UnavailableNoteLink::OutsideVault)
+        );
+        let (after_vault, after, _) =
+            reconcile_parallel(root.path(), Some(&before), false, &mut |_, _| Ok(())).unwrap();
+        assert!(after_vault
+            .notes
+            .iter()
+            .any(|note| note.path == "Linked.md"));
+        assert_eq!(after_vault.resolve("Linked").path(), None);
+        assert_eq!(after_vault.resolve("Inside alias").path(), Some("Real.md"));
+        assert!(after.source("Linked.md").is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn warm_reconcile_with_fifo_symlink_note_finishes() {
         use crate::vault::warm::reconcile_parallel;
@@ -472,6 +718,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifo_symlink_stays_unavailable_without_blocking_reads() {
         let root = vault();
@@ -499,12 +746,12 @@ mod tests {
         let root = vault();
         fs::write(root.path().join("Only.md"), "only note\n").unwrap();
         symlink("missing-target.md", root.path().join("Dangling.md")).unwrap();
-        symlink(".", root.path().join("loop")).unwrap();
+        symlink_dir(root.path(), root.path().join("loop")).unwrap();
         symlink("Loop-b.md", root.path().join("Loop-a.md")).unwrap();
         symlink("Loop-a.md", root.path().join("Loop-b.md")).unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join("Hidden.md"), "not in the vault\n").unwrap();
-        symlink(outside.path(), root.path().join("escaped")).unwrap();
+        symlink_dir(outside.path(), root.path().join("escaped")).unwrap();
         let scanned = Vault::scan(root.path()).unwrap();
         let paths: Vec<_> = scanned
             .notes

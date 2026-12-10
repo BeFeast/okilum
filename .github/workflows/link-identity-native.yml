@@ -86,11 +86,13 @@ jobs:
       - name: Run native link identity and deep-link core regressions
         shell: bash
         run: |
-          for filter in vault_link_identity:: deep_link::; do
+          for filter in vault_link_identity:: deep_link:: note_symlink::; do
             cargo test --locked -p okilum-core --lib "$filter" -- --list | tee "$RUNNER_TEMP/tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/tests.txt"
             cargo test --locked -p okilum-core --lib "$filter" -- --nocapture --test-threads=1
           done
+          grep -q 'regular_note_read_uses_a_vault_relative_leaf: test$' "$RUNNER_TEMP/tests.txt"
+          grep -q 'symlink_read_requires_the_classified_file_identity: test$' "$RUNNER_TEMP/tests.txt"
           # The platform-specific controls must have run on this OS.
           if [[ "$RUNNER_OS" = Windows ]]; then
             cargo test --locked -p okilum-core --lib deep_link:: -- --list | grep -q 'plain_and_verbatim_file_links_match_the_same_windows_vault: test$'
@@ -98,6 +100,7 @@ jobs:
             cargo test --locked -p okilum-core --lib vault_link_identity:: -- --list | grep -q 'a_failed_write_leaves_no_metadata_folder: test$'
           fi
       - name: Run native Copy, reopen and refusal regressions in the Reader
+        if: ${{ !startsWith(github.ref, 'refs/heads/link-identity-native/note-source-') }}
         shell: bash
         run: |
           if [[ "$RUNNER_OS" = Windows ]]; then

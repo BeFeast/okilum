@@ -29,7 +29,10 @@ pub(crate) const TERMINAL_LABEL: &str = "Open in terminal";
 pub(crate) fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
     let root = root.canonicalize()?;
     let path = root.join(rel).canonicalize()?;
-    anyhow::ensure!(path.starts_with(&root), "The file is outside this vault");
+    anyhow::ensure!(
+        path.starts_with(&root),
+        okilum_core::note_symlink::OUTSIDE_UNAVAILABLE
+    );
     Ok(path)
 }
 
