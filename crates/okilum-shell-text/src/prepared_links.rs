@@ -201,7 +201,7 @@ pub fn presentation(
 }
 
 pub struct PreparedDocument {
-    pub unavailable_reason: Option<&'static str>,
+    pub unavailable_reason: Option<okilum_core::note_symlink::UnavailableNoteLink>,
     /// Display title derived from the same source as the note body.
     pub title: Option<String>,
     pub canonical_source: Option<Arc<str>>,
@@ -251,7 +251,7 @@ impl PreparedDocument {
         }
     }
 
-    pub fn unavailable(reason: &'static str) -> Self {
+    pub fn unavailable(reason: okilum_core::note_symlink::UnavailableNoteLink) -> Self {
         Self {
             unavailable_reason: Some(reason),
             ..Self::empty()

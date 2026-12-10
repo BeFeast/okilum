@@ -116,7 +116,7 @@ impl Reader {
                 self.refresh_quick_viewer_vault(cx);
             }
         }
-        use okilum_core::note_symlink::{self, LinkKind};
+        use okilum_core::note_symlink::{self, LinkKind, UnavailableNoteLink};
         let link = note_symlink::classify(&self.vault_root, &self.vault_root.join(&request.rel));
         let document = document.or_else(|error| match note_symlink::unavailable_reason(&error) {
             Some(reason) => Ok(prepared_links::PreparedDocument::unavailable(reason)),
@@ -135,7 +135,7 @@ impl Reader {
             outline: prepared_outline,
         } = match document {
             _ if link == LinkKind::Outside => {
-                prepared_links::PreparedDocument::unavailable(note_symlink::OUTSIDE_UNAVAILABLE)
+                prepared_links::PreparedDocument::unavailable(UnavailableNoteLink::OutsideVault)
             }
             Ok(document) => document,
             Err(error) => {
@@ -181,6 +181,7 @@ impl Reader {
             None
         };
         self.link_notice = unavailable_reason
+            .map(UnavailableNoteLink::message)
             .or_else(|| {
                 matches!(link, LinkKind::Inside(_)).then_some(note_symlink::INSIDE_READ_ONLY)
             })

@@ -7180,7 +7180,7 @@ mod tests {
         assert!(prepared.canonical_source.is_none());
         assert_eq!(
             prepared.unavailable_reason,
-            Some(okilum_core::note_symlink::OUTSIDE_UNAVAILABLE)
+            Some(okilum_core::note_symlink::UnavailableNoteLink::OutsideVault)
         );
     }
 

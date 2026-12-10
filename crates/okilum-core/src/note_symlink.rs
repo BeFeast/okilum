@@ -20,27 +20,42 @@ pub const INSIDE_READ_ONLY: &str = "Linked note — read-only in this version";
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
 
-#[derive(Debug)]
-pub(crate) struct UnavailableNoteLink(&'static str);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnavailableNoteLink {
+    OutsideVault,
+    Unavailable,
+}
+
+impl UnavailableNoteLink {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::OutsideVault => OUTSIDE_UNAVAILABLE,
+            Self::Unavailable => UNAVAILABLE,
+        }
+    }
+}
+
 impl std::fmt::Display for UnavailableNoteLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.message())
     }
 }
 impl std::error::Error for UnavailableNoteLink {}
 
-fn unavailable(reason: &'static str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, UnavailableNoteLink(reason))
+fn unavailable(reason: UnavailableNoteLink) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
 }
 
 /// The Reader can open the path's identity with an empty pane and this notice.
-pub fn unavailable_reason(error: &anyhow::Error) -> Option<&'static str> {
+pub fn unavailable_reason(error: &anyhow::Error) -> Option<UnavailableNoteLink> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<std::io::Error>()?;
-        Some(error.get_ref()?.downcast_ref::<UnavailableNoteLink>()?.0)
+        error
+            .get_ref()?
+            .downcast_ref::<UnavailableNoteLink>()
+            .copied()
     })
 }
-
 /// Rename, move, and Inbox Move refuse symlinked notes (#3729).
 pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
 /// Trash refuses symlinked note paths until move semantics are defined (#3732).
@@ -218,26 +233,26 @@ pub(crate) fn open_note(vault_root: &Path, path: &Path) -> std::io::Result<fs::F
     if link {
         match classify(&root, path) {
             LinkKind::Inside(_) => {}
-            LinkKind::Outside => return Err(unavailable(OUTSIDE_UNAVAILABLE)),
-            _ => return Err(unavailable(UNAVAILABLE)),
+            LinkKind::Outside => return Err(unavailable(UnavailableNoteLink::OutsideVault)),
+            _ => return Err(unavailable(UnavailableNoteLink::Unavailable)),
         }
     }
     let file = open_target(path, link)?;
     let resolved = opened_path(&file)?;
     if resolved == root || !resolved.starts_with(&root) {
-        return Err(unavailable(OUTSIDE_UNAVAILABLE));
+        return Err(unavailable(UnavailableNoteLink::OutsideVault));
     }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(if link {
-            unavailable(UNAVAILABLE)
+            unavailable(UnavailableNoteLink::Unavailable)
         } else {
             std::io::Error::other("Not a regular note file")
         });
     }
     #[cfg(unix)]
     if link && std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-        return Err(unavailable(UNAVAILABLE));
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
     }
     Ok(file)
 }
@@ -462,12 +477,18 @@ mod tests {
         let scanned = Vault::scan(root.path()).unwrap();
         assert!(scanned.notes.iter().any(|note| note.path == "Outside.md"));
         let error = scanned.read_note("Outside.md").unwrap_err();
-        assert_eq!(unavailable_reason(&error), Some(OUTSIDE_UNAVAILABLE));
+        assert_eq!(
+            unavailable_reason(&error),
+            Some(UnavailableNoteLink::OutsideVault)
+        );
         assert_eq!(scanned.resolve("Outside").path(), None);
         let absolute = root.path().join("Outside.md");
         for path in ["Outside.md", absolute.to_str().unwrap()] {
             let error = crate::render::note_source(&scanned, path).unwrap_err();
-            assert_eq!(unavailable_reason(&error), Some(OUTSIDE_UNAVAILABLE));
+            assert_eq!(
+                unavailable_reason(&error),
+                Some(UnavailableNoteLink::OutsideVault)
+            );
         }
         assert!(crate::html_profile::render_note(&scanned, "Outside.md").is_err());
         let index = tempfile::tempdir().unwrap();
@@ -482,7 +503,10 @@ mod tests {
         ) else {
             panic!("a deferred editor must not load an outside target");
         };
-        assert_eq!(unavailable_reason(&error), Some(OUTSIDE_UNAVAILABLE));
+        assert_eq!(
+            unavailable_reason(&error),
+            Some(UnavailableNoteLink::OutsideVault)
+        );
         let Err(error) = crate::file_editor::FileEditor::open_in_vault(
             root.path(),
             &root.path().join("Outside.md"),
@@ -527,7 +551,7 @@ mod tests {
         symlink(outside.path().join("Private.md"), &link).unwrap();
         assert_eq!(
             unavailable_reason(&before_vault.read_note("Linked.md").unwrap_err()),
-            Some(OUTSIDE_UNAVAILABLE)
+            Some(UnavailableNoteLink::OutsideVault)
         );
         let (after_vault, after, _) =
             reconcile_parallel(root.path(), Some(&before), false, &mut |_, _| Ok(())).unwrap();

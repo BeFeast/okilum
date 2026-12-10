@@ -1469,7 +1469,7 @@ impl Searcher {
             Ok(raw) => Ok(Some(Self::document_for_text(f, vault, rel, title, &raw))),
             Err(error)
                 if crate::note_symlink::unavailable_reason(&error)
-                    == Some(crate::note_symlink::OUTSIDE_UNAVAILABLE)
+                    == Some(crate::note_symlink::UnavailableNoteLink::OutsideVault)
                     || error
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
