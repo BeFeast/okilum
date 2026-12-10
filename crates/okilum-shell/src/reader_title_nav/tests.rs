@@ -148,9 +148,7 @@ fn disambiguating_entries_rewrites_only_colliding_locations() {
         path: path.into(),
         label: label.into(),
         location: location(path, ""),
-        age: None,
-        folder: false,
-        unsaved: false,
+        ..Entry::default()
     };
     let mut entries = vec![
         entry("a/assistant/state.md", "state"),

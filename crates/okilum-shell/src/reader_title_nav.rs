@@ -291,14 +291,14 @@ impl Reader {
                         && (path == okilum_core::agent_imports::ROOT_CONTRACT
                             || !crate::reader_tree::hidden(path))))
         };
-        let entry = |path: &str, age: Option<String>| Entry {
+        let entry = |path: &str, at: Option<u64>| Entry {
             path: path.to_owned(),
-            vault_root: None,
             label: self.shortcut_label(path),
             location: location(path, &folder),
-            age,
+            age: at.map(|at| reader_sidebar::age_label(at, now)),
+            at,
             folder: self.tree.is_directory(path),
-            unsaved: false,
+            ..Entry::default()
         };
         let mut entries: Vec<_> = match menu {
             Menu::Recent => self
@@ -306,7 +306,7 @@ impl Reader {
                 .recent
                 .iter()
                 .filter(|(path, _)| shown(path))
-                .map(|(path, at)| entry(path, Some(reader_sidebar::age_label(*at, now))))
+                .map(|(path, at)| entry(path, Some(*at)))
                 .collect(),
             // A pin gone from the inventory stays listed only in the pinned
             // row, which says it is missing (#2789).
@@ -326,19 +326,22 @@ impl Reader {
         disambiguate(&mut entries, &folder);
         if folder.is_empty() {
             if let Some(archive) = &self.sidebar.archive_shortcuts {
-                let archived = |path: &str, age| Entry {
+                let archived = |path: &str, at: Option<u64>| Entry {
                     path: archive.root.join(path).to_string_lossy().into_owned(),
                     vault_root: Some(archive.root.clone()),
                     label: format!("(moved?) {}", self.note_label(path)),
                     location: Some(vault_name::folder_name(&archive.root)),
-                    age,
-                    folder: false,
-                    unsaved: false,
+                    age: at.map(|at| reader_sidebar::age_label(at, now)),
+                    at,
+                    ..Entry::default()
                 };
                 match menu {
-                    Menu::Recent => entries.extend(archive.recent.iter().map(|(path, at)| {
-                        archived(path, Some(reader_sidebar::age_label(*at, now)))
-                    })),
+                    Menu::Recent => entries.extend(
+                        archive
+                            .recent
+                            .iter()
+                            .map(|(path, at)| archived(path, Some(*at))),
+                    ),
                     Menu::Pinned => {
                         entries.extend(archive.pinned.iter().map(|path| archived(path, None)))
                     }

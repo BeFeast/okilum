@@ -25,7 +25,7 @@ pub const PROJECTS_SHOWN: usize = 5;
 pub const QUERY_LIMIT: usize = 100;
 
 /// One row of the Recent or Pinned menu, shared with Quick Open sections.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NavEntry {
     pub path: String,
     /// Owning vault for entries that carry an absolute path.
@@ -34,6 +34,8 @@ pub struct NavEntry {
     /// The parent folder's name; none at the scope's root.
     pub location: Option<String>,
     pub age: Option<String>,
+    /// Unix seconds behind `age`; orders Recent (all vaults) (#3752).
+    pub at: Option<u64>,
     pub folder: bool,
     /// An untitled draft that was never saved (#1528).
     pub unsaved: bool,
@@ -968,9 +970,7 @@ mod tests {
                 vault_root: None,
                 label: "Recent".into(),
                 location: None,
-                age: None,
-                folder: false,
-                unsaved: false,
+                ..NavEntry::default()
             }),
         ));
 
@@ -1243,9 +1243,8 @@ mod tests {
             vault_root: None,
             label: label.into(),
             location: None,
-            age: None,
             folder: !path.ends_with(".md"),
-            unsaved: false,
+            ..NavEntry::default()
         };
         let entries = vec![
             entry("B/notes.md", "Notes"),

@@ -226,7 +226,7 @@ mod lifecycle {
 /// A Recent card for a file outside the vault inventory, by absolute path.
 fn external_entry(
     path: &str,
-    age: Option<String>,
+    at: Option<u64>,
     unsaved: bool,
     label: Option<String>,
     location: Option<String>,
@@ -244,7 +244,8 @@ fn external_entry(
             .or_else(|| name(Some(file)))
             .unwrap_or_else(|| path.to_owned()),
         location: location.or_else(|| (!unsaved).then(|| name(file.parent())).flatten()),
-        age,
+        age: at.map(|at| reader_sidebar::age_label(at, reader_sidebar::now())),
+        at,
         folder: false,
         unsaved,
     }
@@ -479,17 +480,18 @@ impl Reader {
                 && !entries.iter().any(|entry| entry.path == current)
             {
                 let position = entries.iter().take_while(|entry| entry.unsaved).count();
+                let now = Some(u64::MAX); // Reads "now" and stays equal across refreshes.
                 entries.insert(
                     position,
-                    external_entry(&current, Some("now".into()), false, None, None, None),
+                    external_entry(&current, now, false, None, None, None),
                 );
             }
             entries.truncate(40);
             return entries;
         }
-        entries.extend(self.recent_vault_entries(vault_only).into_iter().take(40));
-        entries.truncate(40);
-        entries
+        // Newest first across vaults; the current vault leads equal times (#3752).
+        let vault = self.recent_vault_entries(vault_only).into_iter().take(40);
+        okilum_shell_kit::reader_recent_order::merge(&self.vault_root, vault.chain(entries), 40)
     }
 
     pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
@@ -546,14 +548,13 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            let now = reader_sidebar::now();
             let drafts = reader_untitled::list(&session);
             let mut entries: Vec<_> = drafts
                 .iter()
                 .map(|draft| {
                     external_entry(
                         &draft.file.to_string_lossy(),
-                        Some(reader_sidebar::age_label(draft.modified, now)),
+                        Some(draft.modified),
                         true,
                         Some(draft.label.clone()),
                         None,
@@ -572,7 +573,7 @@ impl Reader {
                         0,
                         external_entry(
                             &path,
-                            Some("now".into()),
+                            Some(u64::MAX), // "now"; see the single-file row above.
                             true,
                             Some(reader_untitled::default_label(&root)),
                             None,
@@ -601,7 +602,7 @@ impl Reader {
                     (!doc.single_file).then(|| external_vault_location(&doc.root, &doc.path));
                 entries.push(external_entry(
                     &path,
-                    (doc.at > 0).then(|| reader_sidebar::age_label(doc.at, now)),
+                    (doc.at > 0).then_some(doc.at),
                     false,
                     label,
                     location,
@@ -623,7 +624,7 @@ impl Reader {
                     if !entries.iter().any(|entry| entry.path == path) {
                         entries.push(external_entry(
                             &path,
-                            Some(reader_sidebar::age_label(at, now)),
+                            Some(at),
                             false,
                             file.parent()
                                 .zip(file.file_name())

@@ -1339,9 +1339,7 @@ mod tests {
             path: "broken.png".into(),
             label: "broken".into(),
             location: None,
-            age: None,
-            folder: false,
-            unsaved: false,
+            ..Default::default()
         }];
         let gallery = cx.new(|cx| Gallery::new(fixture.path().into(), entries, cx));
         cx.run_until_parked();
