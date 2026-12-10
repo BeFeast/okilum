@@ -3428,7 +3428,7 @@ mod tests {
                         warm(Some(snapshot)).2
                     })
                 };
-                eprintln!(
+                diagnostic_error!(
                     "CHECK_POLICY_PROFILE sample={sample} policy={policy} notes=8000 elapsed_ms={:.3} read={} reused={} fingerprinted={} fingerprint_bytes={}",
                     started.elapsed().as_secs_f64() * 1000.,
                     stats.read,
