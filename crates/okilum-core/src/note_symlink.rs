@@ -99,7 +99,7 @@ pub fn lists_as_file(root: &Path, path: &Path) -> bool {
 /// canonical; the final name is not followed, so an outside target does not
 /// replace the note's identity.
 pub fn vault_link_path(vault_root: &Path, path: &Path) -> Option<PathBuf> {
-    if !lists_as_file(vault_root, path) {
+    if !is_vault_symlink_note_path(path) || !lists_as_file(vault_root, path) {
         return None;
     }
     let parent = path.parent()?;
