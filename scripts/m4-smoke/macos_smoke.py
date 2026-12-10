@@ -710,6 +710,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         pre_quit_header = ""
         pre_quit_selection_px = 0
 
+        def focus_restart_note() -> None:
+            send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
+            time.sleep(1.0)
+            layout = lib.find_vault_layout(
+                read_json_file(profile_dir / "reader-ui.json") or {}, str(vault_path)
+            ) or {}
+            if Path(note_rel).stem == "@index" and layout.get("tree_cursor") == str(Path(note_rel).parent):
+                # Reveal selects the folder for an index note. Focus its visible
+                # index row without invoking Return, which starts a rename.
+                send_key_code_pid(active_proc.pid, 125)  # Down
+                time.sleep(0.3)
+
         try:
             # ------------------------------------------------------------------
             # Step 1: Cold start on isolated profile pointed at real Grove vault
@@ -777,52 +789,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             png2 = out_dir / "02-open-grove-files.png"
             cap2_ok, win2, cap2_err = snap(png2)
             ocr2 = helper.ocr(png2) if cap2_ok else []
-            text2 = ocr_text_joined(ocr2)
-
-            in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
-            if ax_ok and in_proj2:
+            if ax_ok:
                 files_btn = lib.find_header_files_button(ocr2)
                 if files_btn is not None:
-                    helper.click_window_norm(win2, files_btn[0], files_btn[1])
-                else:
-                    send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
-                time.sleep(1.5)
-                cap2_ok, win2, cap2_err = snap(png2)
-                ocr2 = helper.ocr(png2) if cap2_ok else []
-                text2 = ocr_text_joined(ocr2)
-                in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
-                if in_proj2:
-                    send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
+                    helper.click_window_norm(win2, *files_btn)
+                    time.sleep(0.4)
+                    cap2_ok, win2, cap2_err = snap(png2)
+                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                tree_tab = lib.find_sidebar_tree_tab(ocr2)
+                if tree_tab is None:
+                    send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
+                    time.sleep(0.4)
+                    cap2_ok, win2, cap2_err = snap(png2)
+                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
+                if tree_tab is not None:
+                    helper.click_window_norm(win2, *tree_tab)
                     time.sleep(1.2)
                     cap2_ok, win2, cap2_err = snap(png2)
                     ocr2 = helper.ocr(png2) if cap2_ok else []
-                    text2 = ocr_text_joined(ocr2)
-                    in_proj2, proj_markers2 = lib.is_project_mode_ocr(ocr2)
 
-            left_texts2 = [
-                str(l.get("text") or "").strip().lower()
-                for l in ocr2
-                if float(l.get("x", 1.0)) < 0.25
-            ]
-            sidebar_visible2 = any(
-                ("open / drafts" in t or "drafts" in t or t in vault_top_low)
-                for t in left_texts2
+            text2 = ocr_text_joined(ocr2)
+            in_proj2 = lib.find_header_files_button(ocr2) is not None
+            sidebar_visible2 = lib.find_sidebar_tree_tab(ocr2) is not None
+            tree_populated = any(
+                line.get("text", "").strip().lower() in vault_top_low
+                for line in ocr2
+                if float(line.get("x", 1.0)) < 0.18
             )
-            if ax_ok and not sidebar_visible2:
-                send_key_code_pid(active_proc.pid, 42, ["command", "shift"])  # Cmd+Shift+\
-                time.sleep(0.9)
-                cap2_ok, win2, cap2_err = snap(png2)
-                ocr2 = helper.ocr(png2) if cap2_ok else []
-                text2 = ocr_text_joined(ocr2)
-                left_texts2 = [
-                    str(l.get("text") or "").strip().lower()
-                    for l in ocr2
-                    if float(l.get("x", 1.0)) < 0.25
-                ]
-                sidebar_visible2 = any(
-                    ("open / drafts" in t or "drafts" in t or t in vault_top_low)
-                    for t in left_texts2
-                )
 
             ow2 = read_json_file(profile_dir / "open-windows.json") or {}
             roots2 = [lib.normalize_path(str(r)) for r in (ow2.get("roots") or [])]
@@ -830,21 +824,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 lib.normalize_path(str(vault_path)) in roots2
                 or vault_path.name.lower() in text2.lower()
             )
-            step2_ok = cap2_ok and vault_open and not in_proj2
+            step2_ok = cap2_ok and vault_open and not in_proj2 and sidebar_visible2 and tree_populated
             add_step(
                 "02-open-grove-files",
                 "PASS" if step2_ok else "FAIL",
                 (
                     f"vault={vault_path.name} open in Files (sidebar={sidebar_visible2})"
                     if step2_ok
-                    else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2} {proj_markers2})"
+                    else f"Files mode not confirmed (vault_open={vault_open}, in_project={in_proj2}, tree_populated={tree_populated})"
                 ),
                 screenshot=png2,
                 timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
                 details={
                     "open_windows_roots": roots2,
                     "in_project_mode": in_proj2,
-                    "project_markers": proj_markers2,
+                    "tree_populated": tree_populated,
                     "sidebar_visible": sidebar_visible2,
                     "ocr_lines": len(ocr2),
                 },
@@ -968,27 +962,36 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 ok_k, err_k = send_keystroke_pid(active_proc.pid, "k", ["command"])
                 time.sleep(0.7)
-                ok_type, err_type = send_keystroke_pid(active_proc.pid, search_query)
-                time.sleep(0.9)
                 cap5a_ok, _, cap5a_err = snap(png5a)
                 ocr5a = helper.ocr(png5a) if cap5a_ok else []
-                text5a = ocr_text_joined(ocr5a)
-                search_found = search_marker.lower() in text5a.lower()
-                if "all projects" in text5a.lower():
-                    send_key_code_pid(active_proc.pid, 48)  # Tab -> Files section
-                    time.sleep(0.3)
-                send_key_code_pid(active_proc.pid, 36)  # Return
-                time.sleep(1.0)
+                palette_visible = "quick open" in ocr_text_joined(ocr5a).casefold()
+                ok_type, err_type = True, ""
+                if palette_visible:
+                    ok_type, err_type = send_keystroke_pid(active_proc.pid, search_query)
+                    time.sleep(0.9)
+                    cap5a_ok, _, cap5a_err = snap(png5a)
+                    ocr5a = helper.ocr(png5a) if cap5a_ok else []
+                text5a = ocr_text_joined(ocr5a).casefold()
+                palette_visible = palette_visible and "quick open" in text5a
+                if palette_visible and ok_type:
+                    send_keystroke_pid(active_proc.pid, "4", ["command"])  # Files section
+                    send_key_code_pid(active_proc.pid, 36)  # Open selected result
+                    time.sleep(1.0)
+                opened = read_json_file(profile_dir / "open-windows.json") or {}
+                expected_stem = Path(search_query).stem.casefold()
+                search_found = palette_visible and (any(
+                    Path(str(note)).stem.casefold() == expected_stem
+                    for note in (opened.get("notes") or [])
+                ) or (
+                    args.search_marker is not None
+                    and search_marker.casefold() in text5a
+                ))
 
                 ok_tree, err_tree = send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
                 time.sleep(0.9)
                 cap5b_ok, _, cap5b_err = snap(png5b)
                 ocr5b = helper.ocr(png5b, crop=SIDEBAR_CROP) if cap5b_ok else []
                 tree_lines = [str(l.get("text") or "") for l in ocr5b if str(l.get("text") or "").strip()]
-                send_key_code_pid(active_proc.pid, 125)  # Down
-                time.sleep(0.3)
-                send_key_code_pid(active_proc.pid, 36)   # Return
-                time.sleep(0.8)
 
                 step5_fails: List[str] = []
                 if not ok_k:
@@ -997,8 +1000,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     step5_fails.append(f"typing search query failed: {err_type}")
                 if not cap5a_ok:
                     step5_fails.append(f"quick-switcher screenshot failed: {cap5a_err}")
+                elif not palette_visible:
+                    step5_fails.append("Quick Switcher did not open")
                 elif not search_found:
-                    step5_fails.append(f"search marker {search_marker!r} not visible in Quick Switcher OCR")
+                    step5_fails.append(f"Quick Switcher did not open a result for {search_query!r}")
                 if not ok_tree:
                     step5_fails.append(f"Reveal in Tree failed: {err_tree}")
                 if not cap5b_ok:
@@ -1019,6 +1024,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     timings_ms={"step_ms": round((time.monotonic() - t5) * 1000.0, 1)},
                     details={
                         "search_query": search_query,
+                        "palette_visible": palette_visible,
                         "search_found": search_found,
                         "tree_items_count": len(tree_lines),
                         "tree_items_sample": tree_lines[:12],
@@ -1042,8 +1048,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     details={"remediation": perms.get("remediation")},
                 )
             else:
-                send_key_code_pid(active_proc.pid, 53)  # Escape any popover
-                time.sleep(0.3)
                 ok_proj, err_proj = send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
                 time.sleep(1.5)
                 send_key_code_pid(active_proc.pid, 36)  # Return
@@ -1068,8 +1072,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 time.sleep(1.5)
                 activate_pid(active_proc.pid)
                 # Reveal in Tree (Cmd+Shift+L) so the note is selected in Tree before quit (#3656).
-                send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
-                time.sleep(1.0)
+                focus_restart_note()
                 cap6b_ok, win6b, cap6b_err = snap(png6b)
                 ocr6b = helper.ocr(png6b) if cap6b_ok else []
                 files_btn6b = lib.find_header_files_button(ocr6b)
@@ -1078,8 +1081,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     time.sleep(1.2)
                     forward_isolated([note_url])
                     time.sleep(1.2)
-                    send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
-                    time.sleep(1.0)
+                    focus_restart_note()
                     cap6b_ok, win6b, cap6b_err = snap(png6b)
                     ocr6b = helper.ocr(png6b) if cap6b_ok else []
 

@@ -123,9 +123,9 @@ enum Event {
     LimitedExternalRefresh(bool),
     Progress(String),
     Siblings(Vault, Option<VaultWatcher>),
-    SearchInventory {
-        notes: Vec<okilum_core::vault::Note>,
-        reconciled: Option<Arc<Vault>>,
+    Inventory {
+        vault: Arc<Vault>,
+        reconciled_names: Option<Vec<okilum_core::vault::Note>>,
     },
     PanelPreferences {
         root: PathBuf,
@@ -998,21 +998,30 @@ fn prepare_rest_with_io_and_snapshot(
             }
             Ok(())
         };
+        let publish_metadata = |vault: &Vault| {
+            send.send_blocking(Event::Inventory {
+                vault: Arc::new(vault.clone()),
+                reconciled_names: None,
+            })
+            .map_err(|_| anyhow::anyhow!("Reader closed"))
+        };
         let reconciled = if parallel {
-            warm::reconcile_parallel_prioritized(
+            warm::reconcile_parallel_prioritized_with_inventory(
                 root,
                 previous.as_ref(),
                 force_source_read,
                 &priority,
                 &mut report,
+                publish_metadata,
             )
         } else {
-            warm::reconcile_with_reader(
+            warm::reconcile_with_reader_and_inventory(
                 root,
                 previous.as_ref(),
                 force_source_read,
                 &mut report,
                 read,
+                publish_metadata,
             )
         };
         let (vault, mut snapshot, stats) = reconciled.with_context(|| {
@@ -1049,11 +1058,9 @@ fn prepare_rest_with_io_and_snapshot(
         // The Ready inventory and its incremental baseline share this index, so
         // note opens and Live Preview blocks never build it on the UI (#2803).
         published.warm_attachment_index();
-        send.send_blocking(Event::SearchInventory {
-            notes: okilum_core::quick_open::inventory(readable, &vault.entries),
-            // Publish cold and warm trees before search preparation; a usable
-            // inventory does not depend on a writable search cache.
-            reconciled: Some(published.clone()),
+        send.send_blocking(Event::Inventory {
+            reconciled_names: Some(okilum_core::quick_open::inventory(readable, &vault.entries)),
+            vault: published.clone(),
         })
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
         #[cfg(test)]
@@ -3251,7 +3258,7 @@ impl Reader {
         }
         let event_phase = match &event {
             Event::First { .. } => Some("first_ui_stage"),
-            Event::SearchInventory { .. } => Some("inventory_ui_publish"),
+            Event::Inventory { .. } => Some("inventory_ui_publish"),
             Event::Ready { .. } => Some("ready_ui_publish"),
             _ => None,
         };
@@ -3347,13 +3354,18 @@ impl Reader {
                     self.panel_widths = widths;
                 }
             }
-            Event::SearchInventory { notes, reconciled } => {
-                if let Some(vault) = reconciled {
-                    self.source_publication_epoch = self.source_publication_epoch.wrapping_add(1);
-                    self.vault = vault;
-                    self.set_backlinks(self.vault.backlinks(self.selected_file()), false);
+            Event::Inventory {
+                vault,
+                reconciled_names,
+            } => {
+                // Keep the warm tree and graph until reconciliation replaces them.
+                if reconciled_names.is_none() && self.vault.inventory_scanned {
+                    return;
                 }
-                self.quick_open.inventory = Some(Arc::new(notes));
+                self.source_publication_epoch = self.source_publication_epoch.wrapping_add(1);
+                self.vault = vault;
+                self.set_backlinks(self.vault.backlinks(self.selected_file()), false);
+                self.quick_open.inventory = reconciled_names.map(Arc::new);
                 self.refresh_quick_open(cx);
             }
             Event::Ready {
@@ -4700,9 +4712,9 @@ mod tests {
         let hook_observed = observed.clone();
         let hook = Arc::new(move |_: &Path| {
             while let Ok(event) = receive.try_recv() {
-                if let Event::SearchInventory {
-                    notes,
-                    reconciled: Some(vault),
+                if let Event::Inventory {
+                    reconciled_names: Some(notes),
+                    vault,
                 } = event
                 {
                     assert_eq!(notes.len(), 2);

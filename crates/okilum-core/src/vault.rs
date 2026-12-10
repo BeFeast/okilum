@@ -469,6 +469,20 @@ pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result
     crate::note_symlink::read_note_bytes(vault_root, path)
 }
 
+/// Read a bounded prefix through the same vault-relative open as a full note.
+pub fn read_note_source_prefix(
+    vault_root: &Path,
+    path: &Path,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    crate::note_symlink::open_note(vault_root, path)?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
     let bytes = read_source_bytes(path)?;
     display_note_from_bytes(bytes)

@@ -1228,7 +1228,20 @@ pub fn reconcile_with_reader(
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
+    reconcile_with_reader_and_inventory(root, previous, force_read, checkpoint, read, |_| Ok(()))
+}
+
+/// Publish the directory inventory before reading sources or preparing backlinks.
+pub fn reconcile_with_reader_and_inventory(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    force_read: bool,
+    checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    inventory: impl FnOnce(&Vault) -> Result<()>,
+) -> Result<(Vault, Snapshot, ReconcileStats)> {
     let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint)?;
+    inventory(&vault)?;
     let mut bank = CheckedSources::default();
     for (count, note) in vault
         .entries
@@ -1278,7 +1291,15 @@ pub fn reconcile_parallel_with_reader(
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     read: &(impl Fn(&Path) -> std::io::Result<Vec<u8>> + Sync),
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
-    reconcile_parallel_prioritized_with_reader(root, previous, force_read, &[], checkpoint, read)
+    reconcile_parallel_prioritized_with_reader(
+        root,
+        previous,
+        force_read,
+        &[],
+        checkpoint,
+        read,
+        |_| Ok(()),
+    )
 }
 
 pub fn reconcile_parallel_prioritized(
@@ -1288,6 +1309,25 @@ pub fn reconcile_parallel_prioritized(
     priority: &[String],
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
+    reconcile_parallel_prioritized_with_inventory(
+        root,
+        previous,
+        force_read,
+        priority,
+        checkpoint,
+        |_| Ok(()),
+    )
+}
+
+/// Parallel source reconciliation with an early metadata-only publication.
+pub fn reconcile_parallel_prioritized_with_inventory(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    force_read: bool,
+    priority: &[String],
+    checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    inventory: impl FnOnce(&Vault) -> Result<()>,
+) -> Result<(Vault, Snapshot, ReconcileStats)> {
     let vault_root = super::canonical_root(root)?;
     reconcile_parallel_prioritized_with_reader(
         root,
@@ -1296,6 +1336,7 @@ pub fn reconcile_parallel_prioritized(
         priority,
         checkpoint,
         &|path| super::read_note_source_bytes(&vault_root, path),
+        inventory,
     )
 }
 
@@ -1306,12 +1347,14 @@ fn reconcile_parallel_prioritized_with_reader(
     priority: &[String],
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     read: &(impl Fn(&Path) -> std::io::Result<Vec<u8>> + Sync),
+    inventory: impl FnOnce(&Vault) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
     let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint)?;
+    inventory(&vault)?;
     let mut work: Vec<_> = vault
         .entries
         .iter()
@@ -3776,6 +3819,7 @@ mod tests {
                     }
                     std::fs::read(path)
                 },
+                |_| Ok(()),
             )
         });
         started.recv().expect("priority source workers started");

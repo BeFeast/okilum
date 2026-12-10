@@ -322,6 +322,17 @@ def is_project_mode_ocr(ocr_lines: Sequence[Dict[str, Any]]) -> Tuple[bool, List
     return bool(markers), markers
 
 
+def find_sidebar_tree_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Locate Tree in the sidebar header, including a merged 'Tree Now' OCR box."""
+    for line in ocr_lines:
+        x, y = float(line.get("x", 1.0)), float(line.get("y", 1.0))
+        w, h = float(line.get("w", 0.0)), float(line.get("h", 0.0))
+        label = _extract_line_text(line).lower()
+        if x < 0.21 and 0.04 <= y < 0.10 and re.search(r"\btree\b", label):
+            return (x + w * (0.25 if "now" in label else 0.5), y + h * 0.5)
+    return None
+
+
 def normalize_header_text(raw: str) -> str:
     """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
 

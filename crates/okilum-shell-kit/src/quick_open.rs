@@ -520,7 +520,10 @@ pub fn result_title(root: &Path, titles: &HashMap<String, String>, hit: &SearchH
     titles
         .get(&hit.path)
         .cloned()
-        .or_else(|| display_title(&path))
+        .or_else(|| {
+            let head = okilum_core::vault::read_note_source_prefix(root, &path, 16 * 1024).ok()?;
+            okilum_core::note_title::from_bytes(&head)
+        })
         .unwrap_or_else(|| hit.title.clone())
 }
 

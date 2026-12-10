@@ -336,6 +336,16 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertEqual(lib.overall_status(res), "RED")
         self.assertIn("M4 smoke: RED", lib.summarize_result(res))
 
+    def test_tree_tab_uses_sidebar_header_in_now_and_tree(self) -> None:
+        note_text = {"text": "Tree", "x": 0.30, "y": 0.06, "w": 0.03, "h": 0.02}
+        sidebar_title = {"text": "Reveal current note in Tree", "x": 0.01, "y": 0.18}
+        self.assertIsNone(lib.find_sidebar_tree_tab([note_text, sidebar_title]))
+        for text, width in [("Tree", 0.04), ("Tree Now", 0.08)]:
+            label = {"text": text, "x": 0.10, "y": 0.06, "w": width, "h": 0.02}
+            x, y = lib.find_sidebar_tree_tab([note_text, sidebar_title, label])
+            self.assertAlmostEqual(x, 0.12)
+            self.assertAlmostEqual(y, 0.07)
+
     def test_project_mode_ocr_detects_header_files_button(self) -> None:
         ocr = [
             {"text": "Files", "x": 0.04, "y": 0.015, "w": 0.03, "h": 0.02},
