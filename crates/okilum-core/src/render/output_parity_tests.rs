@@ -526,6 +526,10 @@ fn reader_pipeline_matches_main_across_large_notes_and_review_cases() {
             format!("{prefix}\n| photo |\n| --- |\n| ![p](pic.png \"[[A|B]]\") |\n| ![[[A|B]]](pic.png) |\n| ![p](pic.png \"[[A\\|B]]\") |\n\n{suffix}"),
         ),
         (
+            "image title introduces a GFM table delimiter before the link pass",
+            format!("{prefix}\n| photo |\n| --- |\n| [![p](pic.png \"a&#124;b\")](target.md) |\n\n{suffix}"),
+        ),
+        (
             "image inside a link, references and link titles",
             format!("{prefix}\n[![p](pic.png)](target.md) [![outer ![inner](pic.png)](pic.png)][t]\n\n[t]: target.md\n\n![p][im]\n\n[im]: pic.png\n\n[t](target.md \"[[A|B]]\")\n\n{suffix}"),
         ),
