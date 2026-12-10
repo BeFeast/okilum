@@ -3408,45 +3408,83 @@ mod tests {
 
     /// #3761 review: a source bank header can extend past the first 64 KiB, so a
     /// changed generation between the sampled edges must still change the
-    /// identity when native metadata and both edges (including a stale or
-    /// colliding header CRC) are identical.
+    /// identity when native metadata, both edges and the header CRC32 collide.
     #[test]
     fn cache_revision_covers_a_bank_generation_between_the_sampled_edges() {
         let temp = tempfile::tempdir().unwrap();
+        const PAD: usize = 96;
+        let aliases: BTreeMap<String, Vec<String>> = (0..6_000)
+            .map(|n| (format!("notes/{n:08}.md"), vec![format!("Alias {n}")]))
+            .collect();
         let header = |generation: char| {
-            let aliases: BTreeMap<String, Vec<String>> = (0..6_000)
-                .map(|n| (format!("notes/{n:08}.md"), vec![format!("Alias {n}")]))
-                .collect();
             serde_json::to_vec(&serde_json::json!({
                 "schema": SCHEMA,
                 "id": "bank",
                 "aliases": aliases,
+                "pad": "x".repeat(PAD),
                 "search_generation": generation.to_string().repeat(64),
             }))
             .unwrap()
         };
-        // Valid v2 prefixes; the second reuses the first header CRC32, exactly
-        // as a CRC collision between the two generations would.
-        let bank = |header: &[u8], crc: &[u8]| {
+        let first = header('a');
+        let mut second = header('b');
+        // Forge a genuine CRC32 collision: for equal lengths CRC32 is affine over
+        // GF(2), so toggling pad bytes between 'x' and 'z' (one bit each) spans
+        // the 32-bit difference. Solve with an XOR basis over the toggles.
+        let pad = second.windows(PAD).position(|w| w == [b'x'; PAD]).unwrap();
+        let base = crc32fast::hash(&second);
+        let mut basis = [None::<(u32, u128)>; 32];
+        for toggle in 0..PAD {
+            let mut probe = second.clone();
+            probe[pad + toggle] ^= b'x' ^ b'z';
+            let (mut vector, mut combination) = (crc32fast::hash(&probe) ^ base, 1u128 << toggle);
+            for bit in (0..32).rev() {
+                if vector >> bit & 1 == 1 {
+                    match basis[bit] {
+                        Some((row, rows)) => {
+                            (vector, combination) = (vector ^ row, combination ^ rows)
+                        }
+                        None => {
+                            basis[bit] = Some((vector, combination));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let (mut difference, mut toggles) = (crc32fast::hash(&first) ^ base, 0u128);
+        for bit in (0..32).rev() {
+            if difference >> bit & 1 == 1 {
+                let (row, rows) = basis[bit].expect("pad toggles span every CRC32 bit");
+                (difference, toggles) = (difference ^ row, toggles ^ rows);
+            }
+        }
+        for toggle in (0..PAD).filter(|toggle| toggles >> toggle & 1 == 1) {
+            second[pad + toggle] ^= b'x' ^ b'z';
+        }
+        assert_eq!(first.len(), second.len());
+        assert_eq!(
+            crc32fast::hash(&first),
+            crc32fast::hash(&second),
+            "CRC32 collision"
+        );
+        // Two honest, valid v2 banks: each prefix carries its own computed CRC.
+        let bank = |header: &[u8]| {
             let size = (binary::PREFIX_LEN + header.len() + 200 * 1024) as u64;
             let mut bytes = binary::SNAPSHOT_MAGIC.to_vec();
             bytes.extend_from_slice(&binary::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
             bytes.extend_from_slice(&size.to_le_bytes());
             bytes.extend_from_slice(&[0; 8]);
             bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-            let crc = if crc.is_empty() {
-                binary::compute_header_crc(&bytes[0..20], &bytes[28..32], header).to_le_bytes()
-            } else {
-                crc.try_into().unwrap()
-            };
-            bytes[20..24].copy_from_slice(&crc);
+            let crc = binary::compute_header_crc(&bytes[0..20], &bytes[28..32], header);
+            bytes[20..24].copy_from_slice(&crc.to_le_bytes());
             bytes.extend_from_slice(header);
             bytes.extend(std::iter::repeat_n(b'p', 200 * 1024));
             bytes
         };
-        let old = bank(&header('a'), &[]);
-        let new = bank(&header('b'), &old[20..24]);
+        let (old, new) = (bank(&first), bank(&second));
         assert_eq!(old.len(), new.len());
+        assert_eq!(old[20..24], new[20..24], "equal computed header CRCs");
         let edge = crate::change_detection::EDGE_BYTES as usize;
         let at = old.windows(64).position(|w| w == [b'a'; 64]).unwrap();
         assert!(
@@ -3456,11 +3494,13 @@ mod tests {
         let (old_path, new_path) = (temp.path().join("old.bin"), temp.path().join("new.bin"));
         std::fs::write(&old_path, &old).unwrap();
         std::fs::write(&new_path, &new).unwrap();
-        assert_eq!(
-            Snapshot::read_search_generation_hint(&old_path).unwrap(),
-            Some("a".repeat(64)),
-            "positive control: a valid v2 source bank"
-        );
+        for (path, generation) in [(&old_path, "a"), (&new_path, "b")] {
+            assert_eq!(
+                Snapshot::read_search_generation_hint(path).unwrap(),
+                Some(generation.repeat(64)),
+                "positive control: both are valid v2 source banks"
+            );
+        }
         let size = old.len() as u64;
         let edges = |path: &Path| {
             let mut file = crate::change_detection::open_regular(path).unwrap();
