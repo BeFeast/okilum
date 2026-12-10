@@ -13,6 +13,7 @@ impl Reader {
     pub(super) fn read_copy_available(&self) -> bool {
         self.pane.editing.is_none()
             && self.pane.file_preview.is_none()
+            && !self.pane.outside_link
             && !self.selected_file().is_empty()
             && !self.pane.typed_navigation.active.get()
             && !self.tree_preview.is_open()
@@ -147,7 +148,8 @@ impl Snapshot {
 }
 
 pub(super) fn snapshot(state: &Reader, cx: &App) -> Option<Snapshot> {
-    if state.pane.editing.is_some() || state.pane.file_preview.is_some() {
+    if state.pane.editing.is_some() || state.pane.file_preview.is_some() || state.pane.outside_link
+    {
         return None;
     }
     let content = state.pane.content.read(cx);

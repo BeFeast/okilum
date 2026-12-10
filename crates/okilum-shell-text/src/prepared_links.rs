@@ -7,6 +7,12 @@ use std::collections::BTreeMap;
 pub type States = Arc<BTreeMap<String, LinkState>>;
 pub type SnippetLinks = Vec<(std::ops::Range<usize>, String)>;
 
+pub fn read_heading_source(vault: &Vault, rel: &str) -> std::io::Result<String> {
+    let bytes = okilum_core::vault::read_note_source_bytes(&vault.root, &vault.root.join(rel))?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Add click destinations to the visible Reader's unresolved links using
 /// only session metadata. Hover and export still use ordinary preparation.
 pub fn offer_outside_note_actions(

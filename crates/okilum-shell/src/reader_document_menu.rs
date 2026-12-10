@@ -243,7 +243,8 @@ impl Reader {
         if show_save {
             spare -= 32.;
         }
-        let show_find = spare >= 32.;
+        let allow_find = is_file || !self.pane.outside_link;
+        let show_find = allow_find && spare >= 32.;
         if show_find {
             spare -= 32.;
         }
@@ -494,7 +495,7 @@ impl Reader {
                     .menu("Zoom Out UI", Box::new(ui_zoom::ZoomOut))
                     .menu("Actual UI Size", Box::new(ui_zoom::Reset))
                     .separator();
-                if (!is_file || editing) && !show_find {
+                if allow_find && (!is_file || editing) && !show_find {
                     menu = menu.menu_with_icon(
                         "Find in note",
                         Icon::default().path("icons/text-search.svg"),

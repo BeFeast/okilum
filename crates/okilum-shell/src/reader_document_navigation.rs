@@ -294,6 +294,7 @@ impl Reader {
         self.pane.link_rendered_source = Some(Arc::from(source.as_str()));
         self.pane.link_identities = Arc::new(identities);
         self.pane.outside_link = outside_link;
+        self.pane.find_open &= !outside_link;
         let configured = reader_plugins(
             self.vault_root.clone(),
             TextView::new(&self.pane.content),
@@ -435,6 +436,9 @@ impl Reader {
     }
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.outside_link && self.pane.file_preview.is_none() {
+            return;
+        }
         if let Some(pdf) = self.pdf_viewer().cloned() {
             pdf.update(cx, |pdf, cx| pdf.open_find(window, cx));
             return;

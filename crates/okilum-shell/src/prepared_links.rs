@@ -504,9 +504,10 @@ impl Reader {
                         } else if !vault.paths_complete() && !vault.single_file {
                             return Err("Link unavailable while the vault is loading.".into());
                         } else {
-                            let raw = vault
-                                .read_note(target)
-                                .map_err(|_| "Document source is unavailable.".to_owned())?;
+                            let raw = okilum_shell_text::prepared_links::read_heading_source(
+                                &vault, target,
+                            )
+                            .map_err(|_| "Document source is unavailable.".to_owned())?;
                             let heading_source =
                                 okilum_core::render::reader_heading_source(&vault, target, &raw);
                             (raw, heading_source)
