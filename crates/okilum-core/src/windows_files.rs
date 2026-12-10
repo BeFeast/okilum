@@ -47,6 +47,18 @@ use windows_sys::Win32::{
 #[path = "windows_files/tests.rs"]
 mod tests;
 
+/// Handle information available even on volumes without FileIdInfo support.
+pub(crate) fn legacy_information(
+    file: &std::fs::File,
+) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // The file owns the live handle, and the output has the Win32 layout.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(information)
+}
+
 /// The normalized DOS path of the object referenced by the open handle.
 pub(crate) fn final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;

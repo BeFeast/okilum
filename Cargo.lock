@@ -6304,7 +6304,6 @@ dependencies = [
  "euclid",
  "flate2",
  "globset",
- "libc",
  "lzma-rust2",
  "markdown",
  "memchr",
