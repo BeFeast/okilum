@@ -403,19 +403,15 @@ impl Render for KeyboardSettings {
             self.pending = None;
         }
         let query = self.search.read(cx).value().to_string().to_lowercase();
-        self.visible = cx
-            .global::<Keymap>()
+        let keymap = cx.global::<Keymap>();
+        self.visible = keymap
             .rows
             .iter()
             .filter(|row| matches_query(row, query.trim()))
             .cloned()
             .collect();
-        let error = cx
-            .global::<Keymap>()
-            .error
-            .clone()
-            .or_else(|| self.error.clone());
-        let path = cx.global::<Keymap>().path.clone();
+        let error = keymap.error.clone().or_else(|| self.error.clone());
+        let path = keymap.path.clone();
         let can_edit = path.is_some() && !self.saving && self.pending.is_none();
         let pending = self.pending.as_ref().map(|pending| {
             let ready = pending.key.is_some() || pending.reset.is_some();
@@ -453,6 +449,7 @@ impl Render for KeyboardSettings {
         let draft_shortcut = None::<gpui::Div>;
         v_flex().id("keymap-settings").w_full().gap_3().key_context("KeymapSettings").track_focus(&self.focus)
             .child("Changes apply on this computer. keymap.json reloads automatically; all other defaults remain available.")
+            .child(okilum_shell_platform::shortcut_toast::settings_row(cx))
             .children(draft_shortcut)
             .child(gpui_component::input::Input::new(&self.search))
             .child(h_flex().gap_2()

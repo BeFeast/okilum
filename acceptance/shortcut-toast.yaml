@@ -1,0 +1,67 @@
+# #3750: opt-in shortcut toast names executed key chords and ignores plain typing.
+note: |
+  # Shortcut toast acceptance
+
+  The quick brown fox stays readable.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: keyboard
+region: [260, 90, 820, 540]
+ready_text: quick brown fox
+steps:
+  - id: initial
+    text: quick brown fox
+    ui_scale: 1.0
+  - id: zoom-while-off
+    # Preference is off by default: shortcut runs, no toast appears.
+    keys: [plus]
+    mods: [ctrl, shift]
+    wait: 0.45
+    ui_scale: 1.05
+    region: &toast_region [955, 682, 390, 38]
+    text_absent: ["Zoom in UI", "Ctrl+Shift"]
+  - id: reset-zoom-while-off
+    keys: [parenright]
+    mods: [ctrl, shift]
+    wait: 0.3
+    ui_scale: 1.0
+  - id: open-keyboard-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1
+    region: [420, 120, 720, 320]
+    text: Show a toast for keyboard shortcuts
+  - id: enable-shortcut-toast
+    click: [1033, 306]
+    wait: 0.3
+  - id: close-settings
+    keys: [Escape]
+    wait: 2.0
+    text: quick brown fox
+  - id: zoom-shows-toast
+    keys: [plus]
+    mods: [ctrl, shift]
+    wait: 0.5
+    ui_scale: 1.05
+    region: *toast_region
+    text_order: ["Ctrl+Shift+=", "Zoom in UI"]
+  - id: toast-auto-hides
+    wait: 1.8
+    region: *toast_region
+    text_absent: ["Zoom in UI", "Ctrl+Shift"]
+  - id: enter-edit-mode
+    keys: [e]
+    mods: [ctrl]
+    wait: 2.2
+    text: quick brown fox
+  - id: type-text
+    type: " typedphrase"
+    wait: 0.4
+    text: typedphrase
+  - id: no-toast-after-typing
+    wait: 0.1
+    region: *toast_region
+    text_absent: ["Ctrl+", "Zoom", "Edit", "typedphrase"]
