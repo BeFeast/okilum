@@ -1,5 +1,5 @@
 # Open BOM-marked UTF-16 LE and BE notes,
-# then open a UTF-16 text attachment and a file with an unsupported encoding.
+# a UTF-16 text attachment, damaged UTF-8, and an unsupported UTF-32 note.
 appearance: light
 preferences:
   note_open_mode: read
@@ -33,8 +33,19 @@ steps:
     keys: [e]
     mods: [ctrl]
     text: Save it as UTF-8 to edit
+  - id: damaged-utf8
+    reopen: Damaged.md
+    from: first_frame
+    max_ms: 8000
+    text: Recovery canary
+  - id: damaged-utf8-repair
+    region: [280, 90, 805, 38]
+    text: Repair
   - id: unsupported-encoding
     reopen: Unsupported.md
     from: first_frame
     max_ms: 8000
     text: Unsupported text encoding
+  - id: unsupported-has-no-repair
+    region: [280, 90, 805, 38]
+    text_absent: Repair

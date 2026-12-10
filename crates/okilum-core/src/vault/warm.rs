@@ -21,7 +21,8 @@ const LEGACY_SNAPSHOT_FILE: &str = "reader-snapshot.json";
 // v8 adds persisted display titles and moves the source bank to reader-snapshot.bin.
 // v9 discards sources, graph and index references made under the outside-link read policy.
 // v10 rebuilds search, titles and graph from strictly decoded note text.
-const SCHEMA: u32 = 10;
+// v11 restores the damaged UTF-8 recovery projection in search and backlinks.
+const SCHEMA: u32 = 11;
 const UTF16_NOTE: &str = "UTF-16 note";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -262,7 +263,7 @@ impl SharedBytes {
     }
 
     fn decoded_text(&self) -> Option<Cow<'_, str>> {
-        text_encoding::decode(self.as_slice())
+        text_encoding::decode_note(self.as_slice())
             .ok()
             .map(|(text, _)| text)
     }
@@ -1102,7 +1103,7 @@ impl Snapshot {
         use sha2::{Digest, Sha256};
         let mut fingerprint = compute_fingerprint.then(|| {
             let mut fingerprint = Sha256::new();
-            fingerprint.update(b"reader-search-v3");
+            fingerprint.update(b"reader-search-v4");
             fingerprint
         });
         let mut documents = Vec::with_capacity(notes.len());
@@ -1124,7 +1125,7 @@ impl Snapshot {
                 fingerprint.update(source.len().to_le_bytes());
                 fingerprint.update(source);
             }
-            let Ok((text, _)) = text_encoding::decode(source) else {
+            let Ok((text, _)) = text_encoding::decode_note(source) else {
                 continue;
             };
             documents.push(crate::search::SearchDocument {
@@ -1517,11 +1518,13 @@ fn check_source(
     stats.read += 1;
     match read(&path) {
         Ok(bytes) => {
-            if let Err(error) = text_encoding::decode(&bytes) {
+            if let Some(error) =
+                text_encoding::note_encoding_warning(&text_encoding::decode_note(&bytes))
+            {
                 result.unreadable = Some(UnreadableEntry {
                     path: path.clone(),
                     operation: super::DECODE_NOTE,
-                    error: error.to_string(),
+                    error: error.into(),
                 });
             }
             let after = SourceRevision::read_in_vault(root, &path).ok();
@@ -1962,7 +1965,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_encoding_keeps_raw_snapshot_and_skips_search_content() {
+    fn malformed_utf8_is_displayed_and_indexed_without_rewriting_its_raw_snapshot() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("vault");
         std::fs::create_dir_all(&root).unwrap();
@@ -1973,15 +1976,15 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let (vault, snapshot, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         let display = snapshot.source("Damaged.md").unwrap();
-        assert!(display.contains("Unsupported text encoding"));
+        assert!(display.contains('\u{fffd}'));
         assert_eq!(snapshot.sources().unwrap()["Damaged.md"], bytes);
-        assert!(vault.note_encoding("Damaged.md").read_only());
+        assert_eq!(vault.note_encoding("Damaged.md"), TextEncoding::DamagedUtf8);
         let document = crate::render::reader_document(&vault, "Damaged.md").unwrap();
         assert!(document.encoding.read_only());
-        assert!(document.rendered.contains("Unsupported text encoding"));
-        assert!(!document.rendered.contains('\u{fffd}'));
+        assert!(document.rendered.contains("encodingcanary"));
+        assert!(document.rendered.contains('\u{fffd}'));
         let searcher = crate::Searcher::build(&vault, &temp.path().join("index")).unwrap();
-        assert!(searcher.search("encodingcanary", 10).unwrap().is_empty());
+        assert_eq!(searcher.search("encodingcanary", 10).unwrap().len(), 1);
         let cache = temp.path().join("cache");
         save_provisional(&snapshot, &vault, &cache, Some("Damaged.md")).unwrap();
         let saved = Snapshot::load(&cache, &root).unwrap();
@@ -2008,7 +2011,7 @@ mod tests {
             "no replacement characters reach canonical bytes"
         );
         // Repair to a valid literal replacement character: it must become editable.
-        std::fs::write(&path, "# Repaired: \u{fffd}").unwrap();
+        std::fs::write(&path, display.as_bytes()).unwrap();
         let (_, repaired, _) = reconcile(&root, Some(&saved), true, &mut |_, _| Ok(())).unwrap();
         assert!(!repaired.vault().note_encoding("Damaged.md").read_only());
         assert!(

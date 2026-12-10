@@ -787,12 +787,18 @@ impl Vault {
         vault.build_backlinks_from(checkpoint, |rel| {
             let path = root.join(rel);
             match crate::note_symlink::read_note_bytes(root, &path).and_then(|bytes| {
-                let (text, encoding) = text_encoding::decode(&bytes)?;
+                let (text, encoding) = text_encoding::decode_note(&bytes)?;
                 Ok((text.into_owned(), encoding))
             }) {
                 Ok((text, encoding)) => {
                     if encoding == TextEncoding::Utf16 {
                         utf16_notes.insert(rel.to_owned());
+                    } else if encoding == TextEncoding::DamagedUtf8 {
+                        unreadable.push(UnreadableEntry {
+                            path,
+                            operation: DECODE_NOTE,
+                            error: text_encoding::DAMAGED_UTF8.into(),
+                        });
                     }
                     Some(text)
                 }
@@ -861,7 +867,7 @@ impl Vault {
         vault.build_backlinks_from(checkpoint, |path| {
             sources
                 .get(path)
-                .and_then(|bytes| text_encoding::decode(bytes).ok())
+                .and_then(|bytes| text_encoding::decode_note(bytes).ok())
                 .map(|(text, _)| text.into_owned())
         })?;
         Ok((vault, sources))
@@ -1579,9 +1585,11 @@ impl Vault {
 
     pub fn read_note(&self, rel: &str) -> Result<String> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        let bytes = read_note_source_bytes(&self.root, &self.root.join(rel))?;
-        let (text, _) = text_encoding::decode(&bytes).map_err(std::io::Error::from)?;
-        Ok(text.into_owned())
+        crate::open_diagnostics::fs(|| {
+            let bytes = read_note_source_bytes(&self.root, &self.root.join(rel))?;
+            Ok::<_, std::io::Error>(text_encoding::decode_note(&bytes)?.0.into_owned())
+        })
+        .with_context(|| format!("read {rel}"))
     }
 
     pub fn read_note_display(&self, rel: &str) -> Result<DisplayNote> {
@@ -1597,10 +1605,14 @@ impl Vault {
             return TextEncoding::Utf16;
         }
         let path = self.root.join(rel);
-        if self.unreadable.iter().any(|item| {
+        if let Some(item) = self.unreadable.iter().find(|item| {
             item.path == path && is_note_encoding_diagnostic(item.operation, &item.error)
         }) {
-            TextEncoding::Unsupported
+            if item.error == text_encoding::DAMAGED_UTF8 {
+                TextEncoding::DamagedUtf8
+            } else {
+                TextEncoding::Unsupported
+            }
         } else {
             TextEncoding::Utf8
         }
@@ -1616,16 +1628,16 @@ impl Vault {
     }
 
     fn add_note_encoding(&mut self, rel: &str, bytes: &[u8]) {
-        match text_encoding::decode(bytes) {
-            Ok((_, TextEncoding::Utf16)) => {
-                self.utf16_notes.insert(rel.to_owned());
-            }
-            Err(error) => self.unreadable.push(UnreadableEntry {
+        let decoded = text_encoding::decode_note(bytes);
+        if matches!(decoded, Ok((_, TextEncoding::Utf16))) {
+            self.utf16_notes.insert(rel.to_owned());
+        }
+        if let Some(error) = text_encoding::note_encoding_warning(&decoded) {
+            self.unreadable.push(UnreadableEntry {
                 path: self.root.join(rel),
                 operation: DECODE_NOTE,
-                error: error.to_string(),
-            }),
-            _ => {}
+                error: error.into(),
+            });
         }
     }
 

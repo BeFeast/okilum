@@ -3927,7 +3927,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn unsupported_encoding_opens_read_only_without_attention_or_search_content(
+    fn damaged_utf8_opens_read_only_without_attention_and_stays_searchable(
         cx: &mut TestAppContext,
     ) {
         let fixture = tempfile::tempdir().unwrap();
@@ -3966,8 +3966,8 @@ mod tests {
         reader.update_in(visual, |r, window, cx| {
             assert!(r.document_ready());
             assert_eq!(r.pane.current_rel, "Damaged.md");
-            assert!(r.pane.note_source.contains("Unsupported text encoding"));
-            assert!(!r.pane.note_source.contains('\u{fffd}'));
+            assert!(r.pane.note_source.contains("encodingcanary"));
+            assert!(r.pane.note_source.contains('\u{fffd}'));
             assert!(r.note_encoding.read_only());
             assert!(r.pane.note_canonical_source.is_none());
             assert_eq!(
@@ -3977,7 +3977,7 @@ mod tests {
                     .search("encodingcanary", 10)
                     .unwrap()
                     .len(),
-                0
+                1
             );
             r.toggle_source(window, cx);
             r.open_live_preview(window, cx);

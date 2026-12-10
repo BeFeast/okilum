@@ -6,6 +6,7 @@ pub enum TextEncoding {
     #[default]
     Utf8,
     Utf16,
+    DamagedUtf8,
     Unsupported,
 }
 
@@ -18,10 +19,13 @@ impl TextEncoding {
         match self {
             Self::Utf8 => "",
             Self::Utf16 => UTF16_READ_ONLY,
-            Self::Unsupported => "This note is read-only. Repair replaces unreadable characters and keeps the original in Note history.",
+            Self::DamagedUtf8 => "This note is read-only. Repair replaces unreadable characters and keeps the original in Note history.",
+            Self::Unsupported => "This note is read-only because its text encoding could not be decoded.",
         }
     }
 }
+
+pub(crate) const DAMAGED_UTF8: &str = "Invalid UTF-8; displayed with replacement characters";
 
 pub const UTF16_READ_ONLY: &str = "UTF-16 file is read-only. Save it as UTF-8 to edit.";
 
@@ -61,8 +65,31 @@ pub(crate) fn has_utf16_bom(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn display(bytes: &[u8]) -> (Cow<'_, str>, TextEncoding) {
-    decode(bytes)
+    decode_note(bytes)
         .unwrap_or_else(|error| (Cow::Borrowed(error.message()), TextEncoding::Unsupported))
+}
+
+/// Keep the Markdown recovery projection for damaged UTF-8. BOM-marked
+/// UTF-16 and inputs containing NULs must pass strict decoding.
+pub(crate) fn decode_note(bytes: &[u8]) -> Result<(Cow<'_, str>, TextEncoding), DecodeError> {
+    match decode(bytes) {
+        Err(DecodeError::Unsupported)
+            if !has_utf16_bom(bytes) && memchr::memchr(0, bytes).is_none() =>
+        {
+            Ok((String::from_utf8_lossy(bytes), TextEncoding::DamagedUtf8))
+        }
+        decoded => decoded,
+    }
+}
+
+pub(crate) fn note_encoding_warning(
+    decoded: &Result<(Cow<'_, str>, TextEncoding), DecodeError>,
+) -> Option<&'static str> {
+    match decoded {
+        Ok((_, TextEncoding::DamagedUtf8)) => Some(DAMAGED_UTF8),
+        Err(error) => Some(error.message()),
+        _ => None,
+    }
 }
 
 pub fn decode(bytes: &[u8]) -> Result<(Cow<'_, str>, TextEncoding), DecodeError> {
@@ -167,21 +194,46 @@ mod tests {
             b"\xfe\xff\xd8\x00\x00a",
         ] {
             assert_eq!(decode(bytes), Err(DecodeError::MalformedUtf16));
+            assert_eq!(decode_note(bytes), Err(DecodeError::MalformedUtf16));
             assert!(DecodeError::MalformedUtf16
                 .message()
                 .contains("malformed UTF-16"));
         }
         for bytes in [
-            b"\x81\xff\x80".as_slice(),
-            b"a\0b\0",
+            b"a\0b\0".as_slice(),
             b"\0a\0b",
             b"\xff\xfe\0\0a\0\0\0",
             b"\0\0\xfe\xff",
         ] {
             assert_eq!(decode(bytes), Err(DecodeError::Unsupported));
+            assert_eq!(decode_note(bytes), Err(DecodeError::Unsupported));
             assert!(DecodeError::Unsupported
                 .message()
                 .contains("Unsupported text encoding"));
+        }
+    }
+
+    #[test]
+    fn only_damaged_utf8_gets_a_recovery_projection() {
+        let damaged = b"Known text \xff";
+        assert_eq!(decode(damaged), Err(DecodeError::Unsupported));
+        let (text, encoding) = decode_note(damaged).unwrap();
+        assert_eq!(text, "Known text \u{fffd}");
+        assert_eq!(encoding, TextEncoding::DamagedUtf8);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Unsupported.md");
+        let repaired = dir.path().join("drafts");
+        for bytes in [
+            b"a\0b\0".as_slice(),
+            b"\xff\xfe\0\0a\0\0\0",
+            b"\0\0\xfe\xff",
+            b"\xff\xfeA",
+            b"\xff\xfe\x00\xd8",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(display(bytes).1, TextEncoding::Unsupported);
+            assert!(crate::file_editor::FileEditor::repair_encoding(&path, &repaired).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
 

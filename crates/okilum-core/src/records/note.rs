@@ -28,7 +28,7 @@ pub(crate) fn project(schema: &FieldSchema, source: Source<'_>) -> NoteRecord {
         findings: Vec::new(),
     };
 
-    let (text, _) = match crate::text_encoding::decode(source.bytes) {
+    let (text, _) = match crate::text_encoding::decode_note(source.bytes) {
         Ok(decoded) => decoded,
         Err(error) => {
             row.finding("fields/invalid", "source", error.to_string());

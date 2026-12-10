@@ -406,7 +406,7 @@ fn expand_embeds_structure(
                 } else {
                     match vault.read_note(&path) {
                         Ok(raw) => {
-                            info.title = crate::note_title::from_bytes(
+                            info.title = crate::note_title::from_prefix(
                                 &raw.as_bytes()[..raw.len().min(16 * 1024)],
                             )
                             .unwrap_or(info.title);

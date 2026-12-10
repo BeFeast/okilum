@@ -17,7 +17,7 @@ pub fn render(
         .text_color(cx.theme().muted_foreground)
         .gap_2()
         .child(div().flex_1().min_w_0().child(encoding.notice()))
-        .when(encoding == TextEncoding::Unsupported, |row| {
+        .when(encoding == TextEncoding::DamagedUtf8, |row| {
             row.child(
                 Button::new("note-encoding-repair")
                     .debug_selector(|| "note-encoding-repair".into())

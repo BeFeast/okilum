@@ -7,7 +7,7 @@ impl Reader {
         if self.read_only {
             return;
         }
-        if self.note_encoding != okilum_core::text_encoding::TextEncoding::Unsupported
+        if self.note_encoding != okilum_core::text_encoding::TextEncoding::DamagedUtf8
             || self.pane.current_rel.is_empty()
             || self.encoding_repair_pending.is_some()
             || self.move_applying
