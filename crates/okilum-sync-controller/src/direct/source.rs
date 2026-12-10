@@ -69,6 +69,45 @@ impl Source {
     }
 }
 impl Controller {
+    /// Whether Share on `vault` must open the existing-vault review instead
+    /// (#3764): Syncthing already syncs it (`.stfolder`, or a folder of a
+    /// selected runtime) and this computer has not saved it as its own source.
+    /// Only reads the marker and the configured inventory; never starts a daemon.
+    /// An unreachable runtime proves nothing here: `share_vault` repeats this
+    /// check strictly once the runtime is ready.
+    pub fn is_existing_synced_vault(&self, vault: &Path) -> Result<bool> {
+        let path = vault
+            .canonicalize()
+            .with_context(|| format!("resolve vault to share {}", vault.display()))?;
+        let configs = self.configuration_paths()?;
+        Ok(self.existing_unshared(&path, &configs).unwrap_or(false))
+    }
+    fn existing_unshared(&self, path: &Path, configs: &[PathBuf]) -> Result<bool> {
+        let saved = self
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .iter()
+            .any(|s| s.path == path);
+        if saved {
+            return Ok(false);
+        }
+        let marker = path.join(".stfolder");
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect Syncthing marker {}", marker.display()))
+            }
+        }
+        Ok(daemon::discover(configs)
+            .folders()?
+            .iter()
+            .any(|(_, folder)| folder == path))
+    }
     /// User consent to share this ordinary vault with this computer's approved
     /// peers, including computers paired before enrollment. `prepared` is the
     /// selected managed runtime's existing preparation directory, not a new home.
@@ -84,34 +123,10 @@ impl Controller {
         let configs = self.configuration_paths()?;
         // Existing external enrollment must be recognized before touching a
         // managed runtime that may never have been prepared on this computer.
-        let saved = self
-            .shared
-            .db
-            .lock()
-            .unwrap()
-            .sources
-            .iter()
-            .any(|s| s.path == path);
-        if !saved {
-            let marker = path.join(".stfolder");
-            match fs::symlink_metadata(&marker) {
-                Ok(_) => {
-                    anyhow::bail!("existing Syncthing vault requires Choose existing synced vault")
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("inspect Syncthing marker {}", marker.display()))
-                }
-            }
-            if daemon::discover(&configs)
-                .folders()?
-                .iter()
-                .any(|(_, folder)| folder == &path)
-            {
-                anyhow::bail!("existing Syncthing vault requires Choose existing synced vault");
-            }
-        }
+        ensure!(
+            !self.existing_unshared(&path, &configs)?,
+            "existing Syncthing vault requires Choose existing synced vault"
+        );
         #[cfg(any(target_os = "linux", windows))]
         let daemon = daemon::managed_identity(prepared);
         #[cfg(target_os = "macos")]
@@ -613,6 +628,40 @@ pub(super) fn record_removed_membership(db: &mut Database, vault: &ExistingVault
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn issue3764_marked_vault_is_existing_until_saved_as_own_source() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let controller = Controller::open(root.path().join("direct"), vec![])?;
+        let vault = root.path().join("vault-a");
+        fs::create_dir(&vault)?;
+        assert!(!controller.is_existing_synced_vault(&vault)?);
+        fs::create_dir(vault.join(".stfolder"))?;
+        assert!(controller.is_existing_synced_vault(&vault)?);
+        let error = controller
+            .share_vault(&root.path().join("prepared"), &vault)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Choose existing synced vault"));
+        // An interrupted share of this computer's own source resumes as Share.
+        let daemon = DaemonIdentity {
+            config_file: root.path().join("config.xml"),
+            device_id: "fixture".into(),
+            certificate_hash: "fixture".into(),
+        };
+        controller
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .sources
+            .push(Source::fixture(
+                "okilum-fixture",
+                vault.canonicalize()?,
+                daemon,
+                false,
+            ));
+        assert!(!controller.is_existing_synced_vault(&vault)?);
+        Ok(())
+    }
     #[test]
     fn source_policy_preserves_existing_bytes_and_refuses_unknown_precedence() -> Result<()> {
         let root = tempfile::tempdir()?;

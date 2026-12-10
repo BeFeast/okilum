@@ -113,6 +113,80 @@ fn reader_settings_sync_nonempty_and_expired_errors_have_actionable_recovery() {
 }
 
 #[test]
+fn issue3764_share_on_a_synced_vault_opens_existing_review() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let controller = Controller::open(directory.path().join("direct"), vec![])?;
+    let vault = directory.path().join("vault-b");
+    std::fs::create_dir(&vault)?;
+    let plain = super::route_existing_share(&controller, Operation::Share(vault.clone()))?;
+    assert!(matches!(plain, Operation::Share(path) if path == vault));
+    std::fs::create_dir(vault.join(".stfolder"))?;
+    let routed = super::route_existing_share(&controller, Operation::Share(vault.clone()))?;
+    assert!(matches!(routed, Operation::Inspect(path) if path == vault));
+    let read = super::route_existing_share(&controller, Operation::Read)?;
+    assert!(matches!(read, Operation::Read));
+    Ok(())
+}
+
+#[test]
+fn issue3764_share_and_received_vault_errors_are_not_connection_failures() {
+    let fallback = "Check the connection on both computers";
+    for (error, expected) in [
+        (
+            anyhow::anyhow!("existing Syncthing vault requires Choose existing synced vault")
+                .context("share vault /synthetic/vault-b using /synthetic/state"),
+            "already belongs to Syncthing",
+        ),
+        (
+            anyhow::anyhow!("Use Choose existing synced vault for an external Mac Sync connection"),
+            "already belongs to Syncthing",
+        ),
+        (
+            anyhow::anyhow!("select the managed Sync connection before sharing"),
+            "bundled Sync connection",
+        ),
+        (
+            anyhow::anyhow!("Ignore policy needs review before excluding interrupted .okilum-create files; custom rules were preserved"),
+            ".stignore needs review",
+        ),
+        (
+            anyhow::anyhow!("owned replica membership changed"),
+            "changed outside Okilum",
+        ),
+        (
+            anyhow::anyhow!("owned replica configuration witness changed"),
+            "changed outside Okilum",
+        ),
+    ] {
+        let message = user_error(&error);
+        assert!(message.contains(expected), "{error:#}: {message}");
+        assert!(!message.contains(fallback), "{error:#}: {message}");
+    }
+}
+
+#[test]
+fn issue3764_refresh_failure_reaches_the_diagnostic_log_once() {
+    let event = super::refresh_failure_event("refresh", None, Some("owned replica changed"))
+        .expect("a new refresh failure is logged");
+    assert_eq!(event["action"], "refresh");
+    assert_eq!(event["stage"], "refresh");
+    assert_eq!(event["error"], "owned replica changed");
+    assert!(super::refresh_failure_event(
+        "refresh",
+        Some("owned replica changed"),
+        Some("owned replica changed")
+    )
+    .is_none());
+    assert!(super::refresh_failure_event(
+        "refresh",
+        Some("owned replica changed"),
+        Some("daemon inventory is incomplete")
+    )
+    .is_some());
+    assert!(super::refresh_failure_event("refresh", None, None).is_none());
+}
+
+#[test]
 fn issue2589_mac_first_add_mints_url_without_runtime_or_approval() -> anyhow::Result<()> {
     use std::cell::Cell;
     let directory = tempfile::tempdir()?;

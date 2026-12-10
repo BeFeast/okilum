@@ -604,6 +604,15 @@ impl SyncSettings {
                     let succeeded = result.is_ok();
                     match result {
                         Ok(output) => {
+                            if let Some((trace, details)) =
+                                trace.as_ref().zip(refresh_failure_event(
+                                    action,
+                                    this.presentation.error_details.as_deref(),
+                                    output.diagnostic.as_deref(),
+                                ))
+                            {
+                                trace.event("sync_action_failed", details);
+                            }
                             if action == "reject" {
                                 this.presentation.wizard = None;
                             }
@@ -1347,6 +1356,8 @@ fn perform_with_locations(
             health::repair_or_restart(&controller)?;
         }
         #[cfg(any(target_os = "macos", windows))]
+        let operation = route_existing_share(&controller, operation)?;
+        #[cfg(any(target_os = "macos", windows))]
         prepare_native_runtime(&controller, &operation, connect_managed_runtime)?;
         let first_sync_recovery_read =
             matches!(&operation, Operation::Read | Operation::EnterPairing)
@@ -1690,17 +1701,19 @@ fn user_error(error: &anyhow::Error) -> String {
         "Sync setup could not verify the bundled connection. Refresh to retry.".into()
     } else if text.starts_with("not connected to ") {
         "The other computer could not be reached. Keep Okilum open there and check that both computers have a network connection.".into()
-    } else if cfg!(target_os = "linux") && text.contains("ignore policy") {
+    } else if text.contains("ignore policy") {
         "This vault’s .stignore needs review before sharing. Required exclusions: .okilum-index, .okilum-save-*, /.claude/worktrees and /worktrees. Includes and negated rules need a separately reviewed policy.".into()
-    } else if cfg!(target_os = "linux") && text.contains("existing synced vault") {
+    } else if text.contains("existing synced vault") {
         "This vault already belongs to Syncthing. Use Choose existing synced vault below.".into()
-    } else if cfg!(target_os = "linux") && text.contains("foreign managed sync runtime") {
+    } else if text.contains("foreign managed sync runtime") {
         "The managed Sync runtime was changed outside Okilum and was left untouched. Restore that runtime, or remove the connection and set Sync up again.".into()
-    } else if cfg!(target_os = "linux") && text.contains("existing managed sync runtime refused") {
+    } else if text.contains("existing managed sync runtime refused") {
         "The managed Sync runtime could not be updated safely and was left untouched.".into()
     } else if cfg!(target_os = "linux") && text.contains("packaged") {
         "This build does not include the verified Sync runtime. Install a Linux beta with Sync and try again.".into()
-    } else if cfg!(target_os = "linux") && text.contains("managed") {
+    } else if text.contains("select the managed sync connection")
+        || cfg!(target_os = "linux") && text.contains("managed")
+    {
         "Sharing an ordinary vault requires the bundled Sync connection. Keep existing Syncthing vaults on Choose existing synced vault.".into()
     } else if text.contains("choose a sync connection") {
         "Choose which existing Sync connection to use below, then try again.".into()
@@ -1717,6 +1730,10 @@ fn user_error(error: &anyhow::Error) -> String {
     {
         "This Syncthing version is not supported. Check again after using Syncthing v2.1.6 or v2.1.7."
             .into()
+    } else if text.contains("owned replica") || text.contains("destination directory identity") {
+        // #3764: a received vault's own Syncthing folder no longer matches what
+        // Okilum set up. Nothing is wrong with the connection; the folder was left alone.
+        "A received vault's Sync settings changed outside Okilum, so Okilum left that vault untouched. Open Details to see what changed.".into()
     } else if text.contains("daemon")
         || text.contains("configuration")
         || text.contains("syncthing")
@@ -1741,6 +1758,36 @@ fn user_error(error: &anyhow::Error) -> String {
     }
 }
 
+/// #3764: a Sync read that completed with a failed refresh still shows its
+/// banner, so its redacted cause must reach `reader-diagnostic.log` too. The
+/// same unchanged cause is logged once, not on every background re-check.
+fn refresh_failure_event(
+    action: &str,
+    shown: Option<&str>,
+    diagnostic: Option<&str>,
+) -> Option<serde_json::Value> {
+    let diagnostic = diagnostic.filter(|d| shown != Some(*d))?;
+    Some(serde_json::json!({
+        "action": action,
+        "stage": "refresh",
+        "error": diagnostic,
+    }))
+}
+/// #3764: Share on a vault Syncthing already syncs opens the existing-vault
+/// review, as Linux `route_share` does, before managed-runtime preparation or
+/// `share_vault` can refuse it with an error.
+#[cfg(any(target_os = "macos", windows, test))]
+fn route_existing_share(
+    controller: &Controller,
+    operation: Operation,
+) -> anyhow::Result<Operation> {
+    match operation {
+        Operation::Share(path) if controller.is_existing_synced_vault(&path)? => {
+            Ok(Operation::Inspect(path))
+        }
+        other => Ok(other),
+    }
+}
 #[cfg(any(target_os = "macos", windows, test))]
 fn prepare_native_runtime(
     controller: &Controller,
