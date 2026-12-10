@@ -201,6 +201,7 @@ pub fn presentation(
 }
 
 pub struct PreparedDocument {
+    pub unavailable_reason: Option<okilum_core::note_symlink::UnavailableNoteLink>,
     /// Display title derived from the same source as the note body.
     pub title: Option<String>,
     pub canonical_source: Option<Arc<str>>,
@@ -220,6 +221,7 @@ pub struct PreparedDocument {
 impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
     fn from(document: okilum_core::render::ReaderDocument) -> Self {
         Self {
+            unavailable_reason: None,
             title: okilum_core::note_title::from_bytes(document.canonical_source.as_bytes()),
             canonical_source: (!document.encoding_damaged).then_some(document.canonical_source),
             encoding_damaged: document.encoding_damaged,
@@ -236,6 +238,7 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
 impl PreparedDocument {
     pub fn empty() -> Self {
         Self {
+            unavailable_reason: None,
             title: None,
             canonical_source: None,
             encoding_damaged: false,
@@ -248,6 +251,13 @@ impl PreparedDocument {
         }
     }
 
+    pub fn unavailable(reason: okilum_core::note_symlink::UnavailableNoteLink) -> Self {
+        Self {
+            unavailable_reason: Some(reason),
+            ..Self::empty()
+        }
+    }
+
     pub fn html(vault: &Vault, rel: &str, source: Option<String>) -> anyhow::Result<Self> {
         let source = match source {
             Some(text) => okilum_core::vault::DisplayNote {
@@ -257,6 +267,7 @@ impl PreparedDocument {
             None => vault.read_note_display(rel)?,
         };
         Ok(Self {
+            unavailable_reason: None,
             title: okilum_core::note_title::from_bytes(source.text.as_bytes()),
             encoding_damaged: source.encoding_damaged,
             built_in: false,

@@ -1,17 +1,21 @@
-# A file symlink to a note outside the vault opens read-only and says why.
+# Open the vault link by its own identity and verify the pane stays empty.
 appearance: light
 open: Outside.md
 outside_note: |
-  # External
+  # External secret
 
   The outside fox stays outside the vault.
-region: [300, 90, 800, 540]
-ready_text: outside fox
+region: [280, 90, 1070, 650]
+# Verify the transient reason in the first ready frame.
+ready_text: Linked from outside this vault
 generate:
   - path: Outside.md
     kind: symlink
     outside: true
 steps:
-  - id: read-only-reason
-    region: [720, 620, 620, 140]
-    text: read-only
+  - id: listed-link
+    region: [0, 80, 260, 520]
+    text: Outside
+  - id: no-outside-content
+    region: [300, 90, 780, 540]
+    text_absent: [External secret, outside fox]

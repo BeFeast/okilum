@@ -964,13 +964,9 @@ mod reader_document_tests {
 
 fn read_source<'a>(vault: &Vault, rel: &'a str) -> anyhow::Result<(String, &'a str, bool)> {
     let path = std::path::Path::new(rel);
-    if path.is_absolute() {
-        let source = crate::open_diagnostics::fs(|| crate::vault::read_display_source(path))?;
-        Ok((source.text, "", source.encoding_damaged))
-    } else {
-        let source = vault.read_note_display(rel)?;
-        Ok((source.text, rel, source.encoding_damaged))
-    }
+    let source = vault.read_note_display(rel)?;
+    let from = if path.is_absolute() { "" } else { rel };
+    Ok((source.text, from, source.encoding_damaged))
 }
 
 /// The rewrite pipeline for one note body, frontmatter already stripped.
