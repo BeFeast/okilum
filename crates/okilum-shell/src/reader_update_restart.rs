@@ -403,10 +403,15 @@ mod tests {
         assert!(parse(&["--restore-file-window", "/note.md", "/other.md"]).is_err());
         assert!(parse(&["--restore-file-window", "/note.md"]).is_ok());
         assert!(parse(&["--restore-quick-window", "/folder"]).is_err());
+        // #3756: the Windows restart attempt id is consumed, never opened.
+        let attempt = okilum_shell_platform::windows_update_restart::ATTEMPT_ARGUMENT;
+        assert!(parse(&["--restore-file-window", "/note.md", attempt, "a"]).is_ok());
+        assert!(parse(&[attempt]).is_err());
         let launched = |args: &[&str]| match parse(args).unwrap() {
             reader_open::Command::Launch(opts) => opts.restart_windows,
             _ => panic!("restart must launch the reader"),
         };
+        assert_eq!(launched(&[attempt, "a"]), vec![]);
         assert_eq!(
             launched(&["--restore-quick-window", "/folder", "B/C.md"]),
             vec![Window::Quick {

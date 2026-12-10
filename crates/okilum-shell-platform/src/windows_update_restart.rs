@@ -18,7 +18,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const RECORD: &str = "windows-update-restart";
-const HEADER: &str = "okilum-update-restart 2";
+const HEADER: &str = "okilum-update-restart 3";
+/// Restart now passes this option with the attempt id through Velopack's
+/// restart arguments. Only a launch carrying the record's id claims it; the
+/// command line parser accepts and ignores it.
+pub const ATTEMPT_ARGUMENT: &str = "--update-restart-attempt";
 /// A record older than this describes another launch, not the relaunch.
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// Velopack log lines kept in the diagnostic.
@@ -151,12 +155,16 @@ fn sibling(state: &Path, kind: &str) -> PathBuf {
 pub struct Pending {
     file: PathBuf,
     record: PathBuf,
+    attempt: String,
 }
 
-/// Writes the record for `from` → `to` under a temporary name.
+/// Writes the record for `from` → `to` under a temporary name, with a new
+/// attempt id for the restart arguments.
 pub fn prepare(state: &Path, from: &str, to: &str, app_id: &str) -> std::io::Result<Pending> {
     let log = local_velopack_log(app_id);
-    prepare_at(state, from, to, std::process::id(), now(), log.as_deref())
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
+    let pid = std::process::id();
+    prepare_at(state, from, to, pid, &attempt, now(), log.as_deref())
 }
 
 fn prepare_at(
@@ -164,6 +172,7 @@ fn prepare_at(
     from: &str,
     to: &str,
     pid: u32,
+    attempt: &str,
     armed_at: u64,
     log: Option<&Path>,
 ) -> std::io::Result<Pending> {
@@ -176,16 +185,23 @@ fn prepare_at(
     std::fs::write(
         &file,
         format!(
-            "{HEADER}\nfrom={from}\nto={to}\npid={pid}\narmed_at={armed_at}\nlog_len={length}\n"
+            "{HEADER}\nfrom={from}\nto={to}\npid={pid}\nattempt={attempt}\n\
+             armed_at={armed_at}\nlog_len={length}\n"
         ),
     )?;
     Ok(Pending {
         file,
         record: state.join(RECORD),
+        attempt: attempt.to_owned(),
     })
 }
 
 impl Pending {
+    /// The restart arguments that let the relaunch claim this record.
+    pub fn arguments(&self) -> [std::ffi::OsString; 2] {
+        [ATTEMPT_ARGUMENT.into(), self.attempt.clone().into()]
+    }
+
     /// Publishes the record when the updater started; removes it otherwise.
     /// Once Update.exe runs it applies after this process exits, so a failed
     /// publication only loses the report and never stops the restart.
@@ -231,29 +247,31 @@ pub fn report_in_background(
         .name("update-restart-report".into())
         .spawn(move || {
             let velopack = local_velopack_log(&app_id);
+            let attempt = attempt_from(std::env::args_os());
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
-            report_with(
-                &state,
-                &running,
-                now(),
-                velopack.as_deref(),
-                wait,
-                log,
-                show,
-            );
+            let launch = (attempt.as_deref(), running.as_str());
+            report_with(&state, launch, now(), velopack.as_deref(), wait, log, show);
         });
+}
+
+/// The attempt id this process was relaunched with, if any. Arguments after
+/// `--` are literal file names.
+fn attempt_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<String> {
+    let mut args = args.into_iter().take_while(|arg| arg != "--");
+    args.find(|arg| arg == ATTEMPT_ARGUMENT)?;
+    args.next()?.into_string().ok()
 }
 
 fn report_with(
     state: &Path,
-    running: &str,
+    launch: (Option<&str>, &str),
     now: u64,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
     log: impl FnOnce(&str, &str),
     show: impl FnOnce(String),
 ) {
-    if let Some(outcome) = take_at(state, running, now, velopack, wait) {
+    if let Some(outcome) = take_at(state, launch, now, velopack, wait) {
         log(outcome.name(), &outcome.diagnostic());
         if let Some(message) = outcome.message() {
             show(message);
@@ -261,20 +279,17 @@ fn report_with(
     }
 }
 
-/// Claims and consumes the published record; None when there is none or
-/// another reader claimed it first.
-fn take_at(
-    state: &Path,
-    running: &str,
-    now: u64,
-    velopack: Option<&Path>,
-    wait: &mut dyn FnMut(),
-) -> Option<Outcome> {
-    let claimed = sibling(state, "claimed");
-    std::fs::rename(state.join(RECORD), &claimed).ok()?;
-    let text = std::fs::read_to_string(&claimed);
-    let _ = std::fs::remove_file(&claimed);
-    let text = text.ok()?;
+/// The fields `prepare` wrote.
+struct Record {
+    from: String,
+    to: String,
+    pid: u32,
+    attempt: String,
+    armed_at: u64,
+    length: u64,
+}
+
+fn parse(text: &str) -> Option<Record> {
     let mut lines = text.lines();
     if lines.next() != Some(HEADER) {
         return None;
@@ -286,14 +301,70 @@ fn take_at(
             .and_then(|line| line.strip_prefix('='))
             .map(str::to_owned)
     };
-    let (from, to) = (field("from")?, field("to")?);
-    let pid: u32 = field("pid")?.parse().ok()?;
-    let armed_at: u64 = field("armed_at")?.parse().ok()?;
-    let length: u64 = field("log_len")?.parse().ok()?;
+    Some(Record {
+        from: field("from")?,
+        to: field("to")?,
+        pid: field("pid")?.parse().ok()?,
+        attempt: field("attempt")?,
+        armed_at: field("armed_at")?.parse().ok()?,
+        length: field("log_len")?.parse().ok()?,
+    })
+}
+
+/// Takes the published record by renaming it to a name only this call uses,
+/// then reads and deletes it; None when another reader took it first.
+fn claim(state: &Path) -> Option<(PathBuf, String)> {
+    let claimed = sibling(state, "claimed");
+    std::fs::rename(state.join(RECORD), &claimed).ok()?;
+    let text = std::fs::read_to_string(&claimed).ok();
+    Some((claimed, text.unwrap_or_default()))
+}
+
+/// Consumes the published record when this launch may: the Velopack relaunch
+/// whose attempt id (`launch.0`) matches it, or anyone once it expired. An
+/// ordinary launch during Velopack's retries leaves a live record alone.
+/// `launch.1` is the running version. None when there is nothing to report.
+fn take_at(
+    state: &Path,
+    launch: (Option<&str>, &str),
+    now: u64,
+    velopack: Option<&Path>,
+    wait: &mut dyn FnMut(),
+) -> Option<Outcome> {
+    let (attempt, running) = launch;
     // A clock moved back by more than a minute is not trusted either.
-    if now.saturating_sub(armed_at) > LIFETIME.as_secs() || armed_at > now + 60 {
+    let expired = |record: &Record| {
+        now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
+    };
+    let published = std::fs::read_to_string(state.join(RECORD)).ok()?;
+    let ours = |record: &Record| attempt == Some(record.attempt.as_str());
+    match parse(&published) {
+        Some(record) if !expired(&record) && !ours(&record) => return None,
+        _ => {}
+    }
+    let (claimed, text) = claim(state)?;
+    let record = parse(&text);
+    if record.as_ref().is_some_and(|r| !expired(r) && !ours(r)) {
+        // Another Restart now published between the read and the claim.
+        if !state.join(RECORD).exists() {
+            let _ = std::fs::rename(&claimed, state.join(RECORD));
+        }
+        let _ = std::fs::remove_file(&claimed);
+        return None;
+    }
+    let _ = std::fs::remove_file(&claimed);
+    let record = record?;
+    if expired(&record) {
+        let (from, to) = (record.from, record.to);
         return Some(Outcome::Expired { from, to });
     }
+    let Record {
+        from,
+        to,
+        pid,
+        length,
+        ..
+    } = record;
     if running == to {
         return Some(Outcome::Installed { to });
     }
@@ -408,25 +479,29 @@ fn excerpt_line(line: &str) -> String {
     sanitize(line.trim()).chars().take(LINE_CHARS).collect()
 }
 
-/// Replaces every path with `<path>`, failing closed: a drive (`C:\`, `C:/`,
-/// `C:\\` as Rust Debug prints it) or UNC/verbatim start (`\\`) hides
-/// everything up to the next quote, or the rest of the line when unquoted.
-/// Profile folders, account names and network shares therefore never remain,
-/// whether or not they are under `%LOCALAPPDATA%`.
+/// Replaces every path with `<path>`, failing closed. A path starts at a
+/// drive (`C:\`, `C:/`, `C:\\` as Rust Debug prints it) or a UNC/verbatim
+/// prefix (`\\`). Inside a Debug string (opened by `"`) it ends at the
+/// closing `"`, skipping `\` escapes; any other path hides the rest of the
+/// line, because `'`, `` ` `` and spaces are valid in Windows names. Profile
+/// folders, account names and network shares therefore never remain.
 fn sanitize(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut index = 0;
     while index < chars.len() {
-        if path_starts(&chars, index) {
-            out.push_str(PATH);
-            while index < chars.len() && !matches!(chars[index], '"' | '\'' | '`') {
-                index += 1;
-            }
+        if !path_starts(&chars, index) {
+            out.push(chars[index]);
+            index += 1;
             continue;
         }
-        out.push(chars[index]);
-        index += 1;
+        out.push_str(PATH);
+        if index.checked_sub(1).map(|before| chars[before]) != Some('"') {
+            break;
+        }
+        while index < chars.len() && chars[index] != '"' {
+            index += if chars[index] == '\\' { 2 } else { 1 };
+        }
     }
     out
 }

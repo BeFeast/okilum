@@ -57,7 +57,8 @@ pub mod windows_cli_path;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod windows_uninstall;
 // #3756: Restart now reports an update Velopack did not install.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod windows_update_restart;
 
 #[cfg(test)]

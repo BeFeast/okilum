@@ -127,18 +127,25 @@ that is newly started that way can inherit `current`. Changing that needs a
 ### Reporting a failed install
 
 The record is kept in the Reader state directory of the session that chose
-Restart now (`windows-update-restart`, plain text, version 2): from-version,
-to-version, the arming process id, the time, and the length of Velopack's log
-at that moment.
+Restart now (`windows-update-restart`, plain text, version 3): from-version,
+to-version, the arming process id, a random attempt id, the time, and the
+length of Velopack's log at that moment. The attempt id also goes into
+Velopack's restart arguments as `--update-restart-attempt <id>`. The command
+line parser consumes it and ignores it, so it is never opened as a vault or
+file.
 
 1. It is written under a temporary name and renamed into place only after
    Update.exe has started, so a crash or a failed launch reports nothing.
    Temporary leftovers older than 15 minutes are removed at the next arming.
-2. The next start of that session claims the record by renaming it to a name
-   unique to the claiming process, then reads and deletes it. Only one start
-   can claim it, and a failed delete cannot report it twice.
+2. Only the start whose arguments carry the record's attempt id claims it,
+   which is Velopack's relaunch. An Okilum opened by hand while Velopack is
+   still retrying leaves the record alone. The claim renames the record to a
+   name unique to the claiming process, then reads and deletes it. Only one
+   start can claim it, and a failed delete cannot report it twice. If the
+   relaunch is forwarded to an already running Okilum, nobody claims the
+   record and it expires.
 3. A record older than 15 minutes, or dated more than a minute in the future,
-   is logged as `expired` and not shown.
+   is removed by any start, logged as `expired` and not shown.
 4. Off the UI thread, the start logs an `update_restart` diagnostic event:
    - `installed`: the new version is running.
    - `not_installed`: the previous version is running. A message box says the
@@ -154,8 +161,10 @@ after arming. It looks for the Update.exe session whose lines carry one
 error, so the start re-reads for up to two seconds until that line appears.
 
 - Only that session's WARN/ERROR lines are kept. Every drive, UNC or verbatim
-  path, including Rust-escaped `\\` forms, is replaced by `<path>` up to the
-  next quote, or to the end of the line when unquoted. Lines are then cut to
+  path, including Rust-escaped `\\` forms, is replaced by `<path>`. Inside a
+  Debug string (opened by `"`) the path ends at the closing `"`, with `\`
+  escapes skipped. Any other path hides the rest of the line, because `'`,
+  `` ` `` and spaces are valid in Windows names. Lines are then cut to
   400 characters, and at most 12 lines are kept.
 - When the log is missing, shorter than at arming (rotated), not UTF-8 text
   (UTF-16 is not parsed), or has no matching session, no lines are attached.

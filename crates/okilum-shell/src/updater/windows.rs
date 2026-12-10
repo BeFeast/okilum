@@ -142,7 +142,8 @@ fn restart_verified(cx: &mut gpui::App) {
                         let from = manager.get_current_version_as_string();
                         let id = manager.get_app_id();
                         let record = restart_record::prepare(&state, &from, &asset.Version, &id)?;
-                        let args = std::mem::take(&mut restart_args);
+                        let mut args = std::mem::take(&mut restart_args);
+                        args.extend(record.arguments());
                         let applied =
                             manager.wait_exit_then_apply_updates(asset, false, true, args);
                         Ok(record.finish(applied)?)

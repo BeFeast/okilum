@@ -3,6 +3,8 @@ use super::*;
 /// The process that chose Restart now, as Update.exe's `WaitPid` names it.
 const ARMING: u32 = 4242;
 const NOW: u64 = 1_800_000_000;
+/// The id Restart now passed in the relaunch's arguments.
+const ATTEMPT: &str = "attempt-1";
 
 /// Lines as Velopack 1.2.161's Update.exe writes them: `[update:<pid>]`
 /// prefix, banner, `Command: Apply` and `Wait: WaitPid(..)` first.
@@ -31,6 +33,9 @@ const PROFILE_PATH: &str =
     r"[ WARN] Deleting package D:\Profiles\someone\Downloads\pkg.nupkg to prevent update loop";
 const UNC_PATH: &str = r#"[ERROR] Hook failed for "\\fileserver\homes\someone\app.exe": denied"#;
 const SLASH_PATH: &str = r#"[ WARN] Skipping 'C:/Users/Someone/Desktop/Okilum.lnk': missing"#;
+/// Apostrophe and backtick are valid in Windows names.
+const APOSTROPHE_PATH: &str = r#"[ WARN] Failed to remove temp dir "C:\\Users\\Fi'xture\\AppData\\Local\\x" after 1ms: denied"#;
+const BACKTICK_PATH: &str = r"[ERROR] Hook failed: C:/Users/Back`tick/AppData/Local/x.exe: denied";
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -51,10 +56,18 @@ fn fixture(before_restart: &str) -> Fixture {
 }
 
 fn arm_at(f: &Fixture, armed_at: u64) {
-    prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, armed_at, Some(&f.log))
-        .unwrap()
-        .finish(Ok::<(), ()>(()))
-        .unwrap();
+    prepare_at(
+        &f.state,
+        "0.1.1",
+        "0.1.2",
+        ARMING,
+        ATTEMPT,
+        armed_at,
+        Some(&f.log),
+    )
+    .unwrap()
+    .finish(Ok::<(), ()>(()))
+    .unwrap();
 }
 
 fn arm(f: &Fixture) {
@@ -68,7 +81,18 @@ fn append(log: &Path, text: &str) {
 }
 
 fn take_waiting(f: &Fixture, running: &str, wait: &mut dyn FnMut()) -> Option<Outcome> {
-    take_at(&f.state, running, NOW + 20, Some(&f.log), wait)
+    take_at(
+        &f.state,
+        (Some(ATTEMPT), running),
+        NOW + 20,
+        Some(&f.log),
+        wait,
+    )
+}
+
+fn take_as(f: &Fixture, attempt: Option<&str>) -> Option<Outcome> {
+    let wait = &mut || ();
+    take_at(&f.state, (attempt, "0.1.1"), NOW + 20, Some(&f.log), wait)
 }
 
 fn take(f: &Fixture, running: &str) -> Option<Outcome> {
@@ -108,6 +132,8 @@ fn not_installed_reports_only_this_attempts_path_free_lines() {
             PROFILE_PATH,
             UNC_PATH,
             SLASH_PATH,
+            APOSTROPHE_PATH,
+            BACKTICK_PATH,
             &long,
             FINAL_ERROR,
         ],
@@ -126,22 +152,26 @@ fn not_installed_reports_only_this_attempts_path_free_lines() {
 
     let outcome = take(&f, "0.1.1").unwrap();
     let kept = lines(&outcome);
-    assert_eq!(kept.len(), 7, "{kept:#?}");
+    assert_eq!(kept.len(), 9, "{kept:#?}");
     assert!(kept[0].contains("used by another process"));
-    assert!(kept[6].contains("Unable to start the update"));
+    assert!(kept[8].contains("Unable to start the update"));
     let diagnostic = outcome.diagnostic();
     for foreign in ["older failure", "other app", "interleaved", "later helper"] {
         assert!(!diagnostic.contains(foreign), "{foreign}: {diagnostic}");
     }
-    for private in [
+    let private = [
         "Someone",
         "someone",
         "fileserver",
         "Profiles",
         "Users",
+        "xture",
+        "tick",
+        "AppData",
         ":\\",
         ":/",
-    ] {
+    ];
+    for private in private {
         assert!(!diagnostic.contains(private), "{private}: {diagnostic}");
     }
     // The long line's marker is itself cut; the cut leaves no path text.
@@ -161,7 +191,13 @@ fn every_path_form_is_replaced_before_shortening() {
     );
     assert_eq!(sanitize(r"at D:\x\y z and more"), "at <path>");
     assert_eq!(sanitize(r"\\?\C:\x"), PATH);
-    assert_eq!(sanitize("'c:/x/y' ok"), "'<path>' ok");
+    // Outside a Debug string a path hides the rest of the line.
+    assert_eq!(sanitize("'c:/x/y' ok"), "'<path>");
+    assert_eq!(
+        sanitize(r#"in "C:\\a\\Fi'xture\\b`c\\\"q\" d\\e" then"#),
+        r#"in "<path>" then"#
+    );
+    assert_eq!(sanitize("at C:/x/a`b/y' more"), "at <path>");
     assert_eq!(
         sanitize("code: 32, ratio 3:2 ABC:\\"),
         "code: 32, ratio 3:2 ABC:\\"
@@ -295,7 +331,16 @@ fn expired_and_future_records_do_not_report() {
 #[test]
 fn only_a_started_updater_publishes_the_record() {
     let f = fixture("");
-    let failed = prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, NOW, Some(&f.log)).unwrap();
+    let failed = prepare_at(
+        &f.state,
+        "0.1.1",
+        "0.1.2",
+        ARMING,
+        ATTEMPT,
+        NOW,
+        Some(&f.log),
+    );
+    let failed = failed.unwrap();
     assert_eq!(
         failed.finish(Err::<(), _>("spawn failed")),
         Err("spawn failed")
@@ -305,7 +350,16 @@ fn only_a_started_updater_publishes_the_record() {
 
     // A process that ended before Update.exe started leaves only a temporary
     // file: nothing is reported, and a later arming sweeps it once stale.
-    let crashed = prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, NOW, Some(&f.log)).unwrap();
+    let crashed = prepare_at(
+        &f.state,
+        "0.1.1",
+        "0.1.2",
+        ARMING,
+        ATTEMPT,
+        NOW,
+        Some(&f.log),
+    );
+    let crashed = crashed.unwrap();
     std::mem::forget(crashed);
     assert_eq!(take(&f, "0.1.1"), None);
     assert_eq!(std::fs::read_dir(&f.state).unwrap().count(), 1);
@@ -348,7 +402,7 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
         );
         report_with(
             &f.state,
-            running,
+            (Some(ATTEMPT), running),
             NOW + 20,
             Some(&f.log),
             &mut || (),
@@ -366,12 +420,62 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
     );
     report_with(
         &f.state,
-        "0.1.1",
+        (Some(ATTEMPT), "0.1.1"),
         NOW,
         None,
         &mut || (),
         |_, _| panic!(),
         |_| panic!(),
+    );
+}
+
+#[test]
+fn only_the_matching_relaunch_claims_a_live_record() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    // Opened by hand while Velopack still retries, or with another id.
+    assert_eq!(take_as(&f, None), None);
+    assert_eq!(take_as(&f, Some("attempt-0")), None);
+    assert!(
+        f.state.join(RECORD).exists(),
+        "the live record stays published"
+    );
+    // Velopack's relaunch carries the id: one report, then nothing.
+    assert_eq!(take_as(&f, Some(ATTEMPT)).unwrap().name(), "not_installed");
+    assert_eq!(take_as(&f, Some(ATTEMPT)), None);
+}
+
+#[test]
+fn any_launch_removes_an_expired_record() {
+    let f = fixture("");
+    arm_at(&f, NOW - LIFETIME.as_secs() - 60);
+    assert_eq!(take_as(&f, None).unwrap().name(), "expired");
+    assert!(!f.state.join(RECORD).exists());
+}
+
+#[test]
+fn the_restart_arguments_carry_the_records_attempt() {
+    let f = fixture("");
+    let pending = prepare(&f.state, "0.1.1", "0.1.2", "Example.App").unwrap();
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["okilum.exe".into(), "--restore-vault-window".into()];
+    args.extend(["/vault".into(), "".into()]);
+    args.extend(pending.arguments());
+    pending.finish(Ok::<(), ()>(())).unwrap();
+    let attempt = attempt_from(args.clone()).unwrap();
+    let published = std::fs::read_to_string(f.state.join(RECORD)).unwrap();
+    assert!(
+        published.contains(&format!("attempt={attempt}\n")),
+        "{published}"
+    );
+    // After `--` the same words are file names.
+    let mut literal: Vec<std::ffi::OsString> = vec!["okilum.exe".into(), "--".into()];
+    literal.extend(args.into_iter().skip(1));
+    assert_eq!(attempt_from(literal), None);
+    assert_eq!(
+        attempt_from(["okilum.exe".into(), ATTEMPT_ARGUMENT.into()]),
+        None
     );
 }
 
