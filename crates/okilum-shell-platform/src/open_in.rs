@@ -571,7 +571,7 @@ pub fn open(editor: &'static Editor, root: &Path, rel: &str, window: &mut Window
             Ok(line) => line,
             Err(error) => anyhow::bail!("{error}"),
         };
-        let mut child = std::process::Command::new(&editor.program)
+        let mut child = crate::child_dir::apply(&mut std::process::Command::new(&editor.program))
             .args(editor.args(&okilum_core::vault::plain_path(&path), line))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

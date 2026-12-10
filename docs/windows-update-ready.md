@@ -88,3 +88,38 @@ editor contents or retain the latest durable recovery draft, including canonical
 conflicts. Failure to protect a draft stops restart before updater arming. Recovery
 copies remain available through the existing Recover notes flow; restart does not
 silently discard an unsaved single-file editor.
+
+## Failed installs after Restart now (#3756)
+
+Velopack's `Update.exe apply` shows no error dialog. If it cannot install the
+package, it starts the previous version again and writes the reason only to
+`%LOCALAPPDATA%\velopack\velopack_BeFeast.Okilum.log`. The usual reason is that
+`<install>\current` cannot be renamed because another process still has it
+open. Velopack stops only the processes whose executable is inside the install
+folder. A process that just has `current` as its working directory is not
+stopped. The rename is retried for about ten seconds, and then the old version
+starts.
+
+Okilum itself runs with `current` as its working directory, because GPUI
+compiles the packaged `gpui-shaders` relative to it. Programs that Okilum starts
+and that can outlive it (Open in terminal, Open in an editor, external block
+editing) therefore start in the user's profile folder
+(`okilum_shell_platform::child_dir`). PowerShell's `Set-Location` does not
+change the process working directory, so without this an open Okilum terminal
+blocked every update until it was closed.
+
+Right before it arms the updater, Restart now writes a one-use
+`windows-update-restart` record (from-version, to-version, Velopack log length)
+in Reader state. The next start consumes the record and logs an
+`update_restart` diagnostic event:
+
+- `installed`: the new version is running.
+- `not_installed`: the previous version is running. The event carries the
+  warning and error lines Velopack logged since the record was written, with the
+  per-user application data folder written as `%LOCALAPPDATA%`. A message box
+  says the update was not installed and, when Velopack reported the folder in
+  use, asks the person to close the programs Okilum opened before choosing
+  Restart now again.
+- `unrelated`: another version is running.
+
+If the updater does not start, the record is removed and nothing is reported.

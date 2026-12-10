@@ -24,7 +24,7 @@ fn main() {
         .chain([encoded])
         .collect();
     let pid = match mode.as_str() {
-        "console" => windows_console::spawn(&powershell, &words).expect("console spawn"),
+        "console" => windows_console::spawn(&powershell, &words, None).expect("console spawn"),
         "redirected" => Command::new(&powershell)
             .args(&words)
             .stdin(Stdio::null())
