@@ -232,6 +232,45 @@ impl SourceRevision {
     }
 }
 
+/// Identity of a derived cache file that Okilum replaces only atomically
+/// (temp file + rename). Unlike [`SourceRevision::read`], a fresh file is not
+/// hashed in full: generation retention after each save read a 100+ MiB source
+/// bank two or three times (#3761). The fingerprint covers the first and last
+/// 64 KiB, where JSON hints keep their search generation, plus the complete
+/// header of a binary source bank, whose generation may lie past the first
+/// 64 KiB; never the source payload. Equal native metadata alone never proves
+/// equality, and a header CRC32 is not relied on to distinguish generations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheFileRevision {
+    metadata: SourceRevision,
+    content: [u8; 32],
+}
+
+impl CacheFileRevision {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = SourceRevision::metadata(path)?;
+        let content = Self::fingerprint(path, metadata.size)?;
+        if SourceRevision::metadata(path)? != metadata {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "File changed during revision check",
+            ));
+        }
+        Ok(Self { metadata, content })
+    }
+
+    /// One guarded handle (no symlink, FIFO or other non-regular file) supplies
+    /// both the edges and the header, so they come from one file instance.
+    fn fingerprint(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+        let mut file = crate::change_detection::open_regular(path)?;
+        let edges = crate::change_detection::hash_edges(&mut file, size)?;
+        Ok(match binary::header_region(&mut file, size)? {
+            Some(header) => crate::change_detection::digest(&[&edges[..], &header].concat()),
+            None => edges,
+        })
+    }
+}
+
 /// Shared slice into a backing byte buffer: O(1) clone and O(1) `Arc::ptr_eq`
 /// comparison for unchanged reused sources, zero Base64 overhead in memory.
 #[derive(Clone)]
@@ -3365,6 +3404,199 @@ mod tests {
             after.verified_after_read(&before, b"old!").is_none(),
             "unchanged bytes do not hide a metadata race"
         );
+    }
+
+    /// #3761 review: a source bank header can extend past the first 64 KiB, so a
+    /// changed generation between the sampled edges must still change the
+    /// identity when native metadata, both edges and the header CRC32 collide.
+    #[test]
+    fn cache_revision_covers_a_bank_generation_between_the_sampled_edges() {
+        let temp = tempfile::tempdir().unwrap();
+        const PAD: usize = 96;
+        let aliases: BTreeMap<String, Vec<String>> = (0..6_000)
+            .map(|n| (format!("notes/{n:08}.md"), vec![format!("Alias {n}")]))
+            .collect();
+        let header = |generation: char| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": SCHEMA,
+                "id": "bank",
+                "aliases": aliases,
+                "pad": "x".repeat(PAD),
+                "search_generation": generation.to_string().repeat(64),
+            }))
+            .unwrap()
+        };
+        let first = header('a');
+        let mut second = header('b');
+        // Forge a genuine CRC32 collision: for equal lengths CRC32 is affine over
+        // GF(2), so toggling pad bytes between 'x' and 'z' (one bit each) spans
+        // the 32-bit difference. Solve with an XOR basis over the toggles.
+        let pad = second.windows(PAD).position(|w| w == [b'x'; PAD]).unwrap();
+        let base = crc32fast::hash(&second);
+        let mut basis = [None::<(u32, u128)>; 32];
+        for toggle in 0..PAD {
+            let mut probe = second.clone();
+            probe[pad + toggle] ^= b'x' ^ b'z';
+            let (mut vector, mut combination) = (crc32fast::hash(&probe) ^ base, 1u128 << toggle);
+            for bit in (0..32).rev() {
+                if vector >> bit & 1 == 1 {
+                    match basis[bit] {
+                        Some((row, rows)) => {
+                            (vector, combination) = (vector ^ row, combination ^ rows)
+                        }
+                        None => {
+                            basis[bit] = Some((vector, combination));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let (mut difference, mut toggles) = (crc32fast::hash(&first) ^ base, 0u128);
+        for bit in (0..32).rev() {
+            if difference >> bit & 1 == 1 {
+                let (row, rows) = basis[bit].expect("pad toggles span every CRC32 bit");
+                (difference, toggles) = (difference ^ row, toggles ^ rows);
+            }
+        }
+        for toggle in (0..PAD).filter(|toggle| toggles >> toggle & 1 == 1) {
+            second[pad + toggle] ^= b'x' ^ b'z';
+        }
+        assert_eq!(first.len(), second.len());
+        assert_eq!(
+            crc32fast::hash(&first),
+            crc32fast::hash(&second),
+            "CRC32 collision"
+        );
+        // Two honest, valid v2 banks: each prefix carries its own computed CRC.
+        let bank = |header: &[u8]| {
+            let size = (binary::PREFIX_LEN + header.len() + 200 * 1024) as u64;
+            let mut bytes = binary::SNAPSHOT_MAGIC.to_vec();
+            bytes.extend_from_slice(&binary::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            let crc = binary::compute_header_crc(&bytes[0..20], &bytes[28..32], header);
+            bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+            bytes.extend_from_slice(header);
+            bytes.extend(std::iter::repeat_n(b'p', 200 * 1024));
+            bytes
+        };
+        let (old, new) = (bank(&first), bank(&second));
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old[20..24], new[20..24], "equal computed header CRCs");
+        let edge = crate::change_detection::EDGE_BYTES as usize;
+        let at = old.windows(64).position(|w| w == [b'a'; 64]).unwrap();
+        assert!(
+            at > edge && at < old.len() - edge,
+            "generation between the edges"
+        );
+        let (old_path, new_path) = (temp.path().join("old.bin"), temp.path().join("new.bin"));
+        std::fs::write(&old_path, &old).unwrap();
+        std::fs::write(&new_path, &new).unwrap();
+        for (path, generation) in [(&old_path, "a"), (&new_path, "b")] {
+            assert_eq!(
+                Snapshot::read_search_generation_hint(path).unwrap(),
+                Some(generation.repeat(64)),
+                "positive control: both are valid v2 source banks"
+            );
+        }
+        let size = old.len() as u64;
+        let edges = |path: &Path| {
+            let mut file = crate::change_detection::open_regular(path).unwrap();
+            crate::change_detection::hash_edges(&mut file, size).unwrap()
+        };
+        assert_eq!(
+            edges(&old_path),
+            edges(&new_path),
+            "positive control: the sampled edges alone collide"
+        );
+        // Identical native metadata, as on a cache volume without reliable identity.
+        let metadata = SourceRevision::metadata(&old_path).unwrap();
+        let revision = |path: &Path| CacheFileRevision {
+            metadata: metadata.clone(),
+            content: CacheFileRevision::fingerprint(path, size).unwrap(),
+        };
+        assert_ne!(revision(&old_path), revision(&new_path));
+        assert_eq!(revision(&old_path), revision(&old_path));
+        // Any other file keeps the edge fingerprint alone.
+        let json = temp.path().join("hint.json");
+        std::fs::write(&json, &old[8..]).unwrap();
+        let mut file = crate::change_detection::open_regular(&json).unwrap();
+        assert_eq!(
+            CacheFileRevision::fingerprint(&json, size - 8).unwrap(),
+            crate::change_detection::hash_edges(&mut file, size - 8).unwrap()
+        );
+        // The guarded handle never follows a symlink or waits on a FIFO.
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(&old_path, &link).unwrap();
+            assert!(CacheFileRevision::fingerprint(&link, size).is_err());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let fifo = temp.path().join("fifo.bin");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert!(CacheFileRevision::fingerprint(&fifo, size).is_err());
+        }
+    }
+
+    /// #3761 paired A/B of the warm "Checking notes" policy on one 8,000-note
+    /// (~125 MiB) vault: content verification of every note, as on macOS before
+    /// local APFS joined the known filesystems, against the known-local stat-only
+    /// policy. Thread-scoped hooks need the sequential checker:
+    /// `cargo test -p okilum-core --lib warm_check_policy_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "profile"]
+    fn warm_check_policy_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = "ordinary source text with [[links]] and words ".repeat(340);
+        for n in 0..8_000 {
+            let folder = temp.path().join(format!("area-{}", n % 40));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join(format!("note-{n}.md")),
+                format!("# Note {n}\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let aged = || std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let warm = |previous: Option<&Snapshot>| {
+            reconcile(temp.path(), previous, false, &mut |_, _| Ok(())).unwrap()
+        };
+        let verified = crate::change_detection::with_content_checks(|| warm(None).1);
+        let native = crate::change_detection::with_native_ctime_clock(aged, || warm(None).1);
+        for sample in 0..5 {
+            for (policy, snapshot) in [("verify_all", &verified), ("known_local", &native)] {
+                let started = std::time::Instant::now();
+                let stats = if policy == "verify_all" {
+                    crate::change_detection::with_content_checks(|| warm(Some(snapshot)).2)
+                } else {
+                    crate::change_detection::with_native_ctime_clock(aged, || {
+                        warm(Some(snapshot)).2
+                    })
+                };
+                diagnostic_error!(
+                    "CHECK_POLICY_PROFILE sample={sample} policy={policy} notes=8000 elapsed_ms={:.3} read={} reused={} fingerprinted={} fingerprint_bytes={}",
+                    started.elapsed().as_secs_f64() * 1000.,
+                    stats.read,
+                    stats.reused,
+                    stats.reuse.fingerprinted,
+                    stats.reuse.fingerprint_bytes
+                );
+                assert_eq!((stats.read, stats.reused), (0, 8_000));
+                let expected = if policy == "verify_all" { 8_000 } else { 0 };
+                assert_eq!(stats.reuse.fingerprinted, expected);
+            }
+        }
     }
 
     #[cfg(unix)]
