@@ -6,6 +6,7 @@ outside_note: |
 
   The outside fox stays outside the vault.
 region: [280, 90, 1070, 650]
+# Verify the transient reason in the first ready frame.
 ready_text: Linked from outside this vault
 generate:
   - path: Outside.md
@@ -15,9 +16,6 @@ steps:
   - id: listed-link
     region: [0, 80, 260, 520]
     text: Outside
-  - id: outside-link-reason
-    region: [720, 620, 630, 140]
-    text: Linked from outside this vault
   - id: no-outside-content
     region: [300, 90, 780, 540]
     text_absent: [External secret, outside fox]
