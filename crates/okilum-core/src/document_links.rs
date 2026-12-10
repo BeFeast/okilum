@@ -240,7 +240,8 @@ pub(crate) fn comrak_chunk_starts(source: &str) -> Vec<usize> {
     if source.len() < 2 * COMRAK_CHUNK_BYTES {
         return starts;
     }
-    if source.starts_with("---") || source.contains("]:") || has_spanning_html_tag(source) {
+    let trimmed_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if trimmed_bom.starts_with("---") || source.contains("]:") || has_spanning_html_tag(source) {
         return starts;
     }
     let mut fence: Option<(u8, usize)> = None;
@@ -260,7 +261,7 @@ pub(crate) fn comrak_chunk_starts(source: &str) -> Vec<usize> {
         }
         match (fence, marker) {
             (Some((ch, len)), Some((mch, mlen, info)))
-                if mch == ch && mlen >= len && info.trim().is_empty() =>
+                if mch == ch && mlen >= len && info.bytes().all(|b| b == b' ' || b == b'\t') =>
             {
                 fence = None;
             }
@@ -644,10 +645,16 @@ pub(crate) fn parse_images_and_links_with(
     let parse_source = wiki_parse_source_cow(source);
     let wiki_masked = matches!(parse_source, Cow::Owned(_));
     let starts = comrak_chunk_starts(source);
-    let (images, mut links) = {
+    // When wiki pipe masking modified the parse source, table cell boundaries
+    // can differ from unmasked CommonMark/GFM (e.g. `| ![p](pic.png "[[A|B]]") |`).
+    // Parse images against the untouched source in that case so image discovery
+    // matches the original unmasked pass exactly.
+    let separate_unmasked_images = include_images && wiki_masked && source.contains("![");
+    let fused_images = include_images && !separate_unmasked_images;
+    let (mut images, mut links) = {
         let _phase = crate::open_diagnostics::phase("parse");
         if starts.len() < 2 {
-            parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, include_images)
+            parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, fused_images)
         } else {
             let parse_ref: &str = &parse_source;
             let chunk_results = map_chunks_parallel(source.len(), &starts, |_, range| {
@@ -656,7 +663,7 @@ pub(crate) fn parse_images_and_links_with(
                     &parse_ref[range.clone()],
                     wiki_masked,
                     range.start,
-                    include_images,
+                    fused_images,
                 )
             });
             let mut all_images = Vec::new();
@@ -668,6 +675,26 @@ pub(crate) fn parse_images_and_links_with(
             (all_images, all_links)
         }
     };
+    if separate_unmasked_images {
+        let _phase = crate::open_diagnostics::phase("parse");
+        if starts.len() < 2 {
+            images = parse_chunk_images_and_links(source, source, false, 0, true).0;
+        } else {
+            let chunk_images = map_chunks_parallel(source.len(), &starts, |_, range| {
+                parse_chunk_images_and_links(
+                    &source[range.clone()],
+                    &source[range.clone()],
+                    false,
+                    range.start,
+                    true,
+                )
+                .0
+            });
+            for chunk in chunk_images {
+                images.extend(chunk);
+            }
+        }
+    }
     let strict_links: Vec<ParsedLink> = links.iter().map(|(l, _)| l.clone()).collect();
     let fallback = paths::fallback_after_strict(
         source,
@@ -688,6 +715,43 @@ pub(crate) fn parse_images_and_links_with(
         links.sort_by_key(|(link, _)| link.range.start);
     }
     crate::open_diagnostics::count("parsed_links", links.len());
+    (images, links)
+}
+
+/// Whole-document unchunked single-Comrak-parse oracle for differential tests.
+#[cfg(test)]
+pub(crate) fn parse_images_and_links_whole_serial(
+    source: &str,
+    include_images: bool,
+    resolve_target: impl FnMut(&str) -> ResolvedLink,
+    allow_verified_outside: bool,
+) -> ParsedImagesAndLinks {
+    let parse_source = wiki_parse_source_cow(source);
+    let wiki_masked = matches!(parse_source, Cow::Owned(_));
+    let images = if include_images {
+        parse_chunk_images_and_links(source, source, false, 0, true).0
+    } else {
+        Vec::new()
+    };
+    let (_, mut links) = parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, false);
+    let strict_links: Vec<ParsedLink> = links.iter().map(|(l, _)| l.clone()).collect();
+    let fallback = paths::fallback_after_strict(
+        source,
+        &strict_links,
+        resolve_target,
+        allow_verified_outside,
+    );
+    if !fallback.is_empty() {
+        for (link, dest_range) in fallback {
+            let label_start = link.range.start + 1;
+            let label_end = dest_range.start.saturating_sub(2);
+            let label_range = (label_start <= label_end
+                && source.get(label_start..label_end).is_some())
+            .then_some(label_start..label_end);
+            links.push((link, label_range));
+        }
+        links.sort_by_key(|(link, _)| link.range.start);
+    }
     (images, links)
 }
 

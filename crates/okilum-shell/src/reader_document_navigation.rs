@@ -126,6 +126,7 @@ impl Reader {
             identities,
             frontmatter,
             outline: prepared_outline,
+            reader_deferred,
         } = match document {
             Ok(document) => document,
             Err(error) => {
@@ -236,7 +237,8 @@ impl Reader {
         self.invalidate_links();
         self.pane.link_presentations = Arc::default();
         self.pane.link_original_source = original_body.as_deref().map(Arc::from);
-        self.pane.link_rendered_source = Some(Arc::from(source.as_str()));
+        self.pane.link_rendered_source = (!reader_deferred).then(|| Arc::from(source.as_str()));
+        self.pane.reader_deferred = reader_deferred;
         self.pane.link_identities = Arc::new(identities);
         let configured = reader_plugins(
             self.vault_root.clone(),

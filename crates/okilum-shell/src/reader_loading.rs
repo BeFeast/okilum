@@ -2102,6 +2102,7 @@ impl Reader {
             && !self.pane.current_rel.is_empty()
             && self.pane.file_preview.is_none()
         {
+            self.pane.reader_deferred = false;
             self.pane.link_rendered_source = None;
             self.reconcile_document_source(None, window, cx);
         }

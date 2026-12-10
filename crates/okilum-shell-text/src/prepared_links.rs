@@ -7,6 +7,34 @@ use std::collections::BTreeMap;
 pub type States = Arc<BTreeMap<String, LinkState>>;
 pub type SnippetLinks = Vec<(std::ops::Range<usize>, String)>;
 
+/// Where to land once the document is rendered.
+pub enum Landing {
+    /// An explicit bare document link opens at the top, without a flash.
+    Top,
+    Task(Box<okilum_core::tasks::Task>),
+    /// A file line from an external link (#1049), 1-based.
+    Line(u32),
+    /// The file line the editor showed at its top when it was left (#1296),
+    /// 1-based: the Reader opens there quietly, without a flash or notice.
+    Place(u32),
+}
+
+pub struct DocumentRequest {
+    pub rel: String,
+    pub jump: Option<String>,
+    pub heading: Option<String>,
+    pub history_index: Option<usize>,
+    pub restore_position: Option<ListOffset>,
+}
+
+pub enum LinkSource {
+    Displayed(Arc<str>, Arc<str>),
+    Editing(
+        okilum_core::source_projection::revision::Text,
+        gpui_component::input::projection::SourceStamp,
+    ),
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static PAINTED_LINKS: std::cell::RefCell<Option<Vec<(String, bool, bool)>>> = const { std::cell::RefCell::new(None) };
@@ -215,6 +243,8 @@ pub struct PreparedDocument {
     /// The «On this page» headings of `source`, when they were prepared off
     /// the UI thread; a 10 MiB note takes over 100 ms to scan (#3073).
     pub outline: Option<Vec<document_links::HeadingEntry>>,
+    /// True only when Source-first startup intentionally skipped Reader rendering.
+    pub reader_deferred: bool,
 }
 
 impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
@@ -229,6 +259,7 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
             identities: document.links,
             frontmatter: document.frontmatter,
             outline: None,
+            reader_deferred: false,
         }
     }
 }
@@ -303,7 +334,7 @@ impl PreparedDocument {
     /// Whether this document skipped the Reader Markdown rewrite because the
     /// note is opening straight into Source mode.
     pub fn is_source_first(&self) -> bool {
-        self.canonical_source.is_some() && self.original.is_none() && self.source.is_empty()
+        self.reader_deferred
     }
 
     pub fn source_first(vault: &Vault, rel: &str, raw: &str) -> Self {
@@ -312,6 +343,7 @@ impl PreparedDocument {
         ));
         doc.original = None;
         doc.outline = Some(Vec::new());
+        doc.reader_deferred = true;
         doc
     }
 
@@ -362,6 +394,7 @@ impl PreparedDocument {
             identities: Vec::new(),
             frontmatter: None,
             outline: None,
+            reader_deferred: false,
         }
     }
 
@@ -388,6 +421,7 @@ impl PreparedDocument {
             identities: Vec::new(),
             frontmatter: None,
             outline: None,
+            reader_deferred: false,
         })
     }
 }

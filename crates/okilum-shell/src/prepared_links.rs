@@ -13,36 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use okilum_shell_text::prepared_links::{
-    decorate_snippet, external_tooltip, presentation, snippet_links, PreparedDocument, States,
+    decorate_snippet, external_tooltip, presentation, snippet_links, DocumentRequest, Landing,
+    LinkSource, PreparedDocument, States,
 };
-
-/// Where to land once the document is rendered.
-pub(crate) enum Landing {
-    /// An explicit bare document link opens at the top, without a flash.
-    Top,
-    Task(Box<okilum_core::tasks::Task>),
-    /// A file line from an external link (#1049), 1-based.
-    Line(u32),
-    /// The file line the editor showed at its top when it was left (#1296),
-    /// 1-based: the Reader opens there quietly, without a flash or notice.
-    Place(u32),
-}
-
-pub(crate) struct DocumentRequest {
-    pub rel: String,
-    pub jump: Option<String>,
-    pub heading: Option<String>,
-    pub history_index: Option<usize>,
-    pub restore_position: Option<ListOffset>,
-}
-
-enum LinkSource {
-    Displayed(Arc<str>, Arc<str>),
-    Editing(
-        okilum_core::source_projection::revision::Text,
-        gpui_component::input::projection::SourceStamp,
-    ),
-}
 
 impl Reader {
     pub(crate) fn prepare_document(
@@ -129,7 +102,9 @@ impl Reader {
             self.reshow_deleted_notice(cx);
             return;
         }
-        if self.guard_pane_exit(self.pane.id(), cx).is_err() {
+        if self.pane.deferred_read_exit.is_none()
+            && self.guard_pane_exit(self.pane.id(), cx).is_err()
+        {
             return;
         }
         self.cancel_pending_landing();
@@ -341,6 +316,14 @@ impl Reader {
                 let unplaced_line = document.is_ok().then_some(unplaced_line).flatten();
                 let _phase = reader_diagnostics::phase(cx, "note_open_accept");
                 let navigation = this.pane.navigation.generation;
+                if let Some((file, input)) = this.pane.deferred_read_exit.take().filter(|_| document.is_ok()) {
+                    if !this.leave_source(cx) { return; }
+                    this.ui_state.source_mode = false;
+                    this.ui_state.read_chosen = Some(this.pane.current_rel.clone());
+                    this.ui_state.auto_edit = false;
+                    this.retained_edit = input.map(|i| (file, i.update(cx, |i, _| i.take_edit_history())));
+                    this.focus_handle.focus(window, cx);
+                }
                 this.accept_prepared_document(request, document, window, cx);
                 this.pane.navigation.flash_pending = flash_block;
                 if let Some(line) = landing_line {

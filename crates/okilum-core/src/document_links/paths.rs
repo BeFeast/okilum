@@ -90,7 +90,10 @@ pub(super) fn fallback_after_strict(
     let mut candidates = Vec::new();
     let mut masked: Option<Vec<u8>> = None;
     let mut at = 0;
-    while let Some(rel) = bytes[at..].iter().position(|&b| b == b'[') {
+    while let Some(rel) = bytes
+        .get(at..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'['))
+    {
         at += rel;
         if at > 0 && matches!(bytes[at - 1], b'!' | b'[') {
             at += 1;
@@ -102,7 +105,7 @@ pub(super) fn fallback_after_strict(
         while at < bytes.len() && depth > 0 && !matches!(bytes[at], b'\n' | b'\r') {
             match bytes[at] {
                 b'\\' => {
-                    at += 2;
+                    at = (at + 2).min(bytes.len());
                     continue;
                 }
                 b'[' => depth += 1,
@@ -120,7 +123,7 @@ pub(super) fn fallback_after_strict(
         while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
             match bytes[at] {
                 b'\\' => {
-                    at += 2;
+                    at = (at + 2).min(bytes.len());
                     continue;
                 }
                 b'(' => depth += 1,

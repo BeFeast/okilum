@@ -902,6 +902,15 @@ impl Reader {
                 .as_ref()
                 .and_then(|input| input.read(cx).top_visible_line())
                 .and_then(|line| u32::try_from(line + 1).ok());
+            if !plain_file && self.pane.reader_deferred {
+                if !self.save_source(cx) {
+                    return;
+                }
+                self.pane.deferred_read_exit = Some((file, input));
+                let rel = self.pane.current_rel.clone();
+                self.prepare_document_at_place(&rel, place, window, cx);
+                return;
+            }
             if !self.leave_source(cx) {
                 return;
             }
@@ -3229,6 +3238,15 @@ impl Reader {
                 self.ui_state.source_mode = false;
                 self.ui_state.read_chosen = Some(self.pane.current_rel.clone());
                 self.ui_state.auto_edit = false;
+                if self.pane.reader_deferred {
+                    self.pane.reader_deferred = false;
+                    self.pane.link_rendered_source = None;
+                    self.reconcile_document_source(
+                        self.pane.note_canonical_source.clone(),
+                        window,
+                        cx,
+                    );
+                }
                 self.link_notice = Some("Draft kept in recovery. Reopen this note and enter source mode to restore it. If it was moved, restore its original path first.".into());
                 self.focus_handle.focus(window, cx);
             }

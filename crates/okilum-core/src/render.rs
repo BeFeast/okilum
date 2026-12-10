@@ -847,6 +847,17 @@ pub fn reader_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocumen
 /// body line is an unambiguous ATX H1 or when the body contains no H1 markers.
 pub fn display_title(raw: &str) -> Option<String> {
     let body = without_frontmatter(raw);
+    let body_bytes = body.as_bytes();
+    // Comrak handles UTF-8 BOM at the start of body and bare CR line breaks,
+    // which `str::lines()` does not split; defer those rare inputs to the
+    // canonical whole-document title parser.
+    let has_bare_cr = body_bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && body_bytes.get(i + 1) != Some(&b'\n'));
+    if has_bare_cr || body.starts_with('\u{feff}') {
+        return crate::note_title::from_bytes(raw.as_bytes());
+    }
     if let Some(first_line) = body
         .lines()
         .find(|line| !line.trim_matches([' ', '\t', '\r']).is_empty())
@@ -2223,6 +2234,10 @@ mod perf_differential_tests {
             "![missing](missing.png) and [[missing]] and [space](Space Note.md)\n",
             "[![img in space link](attachments/pic.png)](Space Note.md)\n",
             "| col | link |\n| --- | --- |\n| a | [[target\\|pipe alias]] |\n| b | ![t](attachments/pic.png) |\n",
+            "| col |\n| --- |\n| ![p](attachments/pic.png \"[[A|B]]\") |\n",
+            "| col |\n| --- |\n| ![alt [[A|B]]](attachments/pic.png) |\n",
+            "[ok](target.md) [unfinished\\",
+            "[ok](target.md) [label](target.md\\",
             "![alt [[a|b]]](attachments/pic.png) and `![code](attachments/pic.png)` and `[[target]]`\n",
             "```md\n![fenced](attachments/pic.png)\n[[target]]\n```\n\n![real](attachments/pic.png)\n",
             "![](diagram.excalidraw \"okilum-drawing-size:300\")\n",
@@ -2290,6 +2305,54 @@ mod perf_differential_tests {
         assert_eq!(actual_out, expected_out);
         assert_eq!(actual_ids, expected_ids);
 
+        // True whole-document unchunked Comrak oracle parity on Large.md shape,
+        // false closing fences with trailing NBSP, and BOM-prefixed YAML frontmatter.
+        let resolver = crate::document_links::IndexedResolver::new(&vault);
+        let oracle_parse = |src: &str| {
+            crate::document_links::parse_images_and_links_whole_serial(
+                src,
+                true,
+                |t| resolver.resolve(t, false, "Large.md"),
+                true,
+            )
+        };
+        let pr_parse = |src: &str| {
+            crate::document_links::parse_images_and_links_with(
+                src,
+                true,
+                |t| resolver.resolve(t, false, "Large.md"),
+                true,
+            )
+        };
+        assert_eq!(pr_parse(&doc), oracle_parse(&doc));
+
+        let pad = "Code line inside unclosed tilde fence.\n".repeat(900);
+        let nbsp_false_close =
+            format!("~~~\n{pad}~~~\u{00a0}\n\n# Still code\n\n[target](Targets/Target%20000.md)\n");
+        assert_eq!(
+            crate::document_links::comrak_chunk_starts(&nbsp_false_close),
+            vec![0],
+            "NBSP after closing tilde fence must not close the fence"
+        );
+        assert_eq!(pr_parse(&nbsp_false_close), oracle_parse(&nbsp_false_close));
+        assert!(
+            crate::document_links::HeadingInventory::new(&nbsp_false_close)
+                .entries
+                .is_empty(),
+            "heading inside NBSP-unclosed fence must not be indexed"
+        );
+
+        let bom_frontmatter = format!(
+            "\u{feff}---\ntitle: BOM\n---\n\n{}# Heading After BOM\n\n[[Target 000]]\n",
+            "Filler paragraph line.\n\n".repeat(1200)
+        );
+        assert_eq!(
+            crate::document_links::comrak_chunk_starts(&bom_frontmatter),
+            vec![0],
+            "BOM-prefixed YAML frontmatter must disable chunking"
+        );
+        assert_eq!(pr_parse(&bom_frontmatter), oracle_parse(&bom_frontmatter));
+
         // Verify HeadingInventory chunk-parallel matches single-pass serial.
         let parallel_inv = crate::document_links::HeadingInventory::new(&actual_out);
         // Disable chunking by prepending a reference definition comment-free guard check:
@@ -2333,6 +2396,14 @@ mod perf_differential_tests {
             "{}Setext H1 Title\n=========\n",
             "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
         );
+        let long_bom_h1 = format!(
+            "\u{feff}# Real BOM Title\n\n{}",
+            "Ordinary prose paragraph.\n\n".repeat(800)
+        );
+        let long_bare_cr_h1 = format!(
+            "{}\r# Late Bare CR Title\r",
+            "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
+        );
         let cases: &[&str] = &[
             "# Simple Title\n\nBody.\n",
             "---\ntitle: Ignored\n---\n\n# Section 0000 with *emphasis* and `code` &amp; text\n",
@@ -2347,6 +2418,8 @@ mod perf_differential_tests {
             &long_no_h1,
             &long_late_h1,
             &long_setext,
+            &long_bom_h1,
+            &long_bare_cr_h1,
         ];
         for raw in cases {
             assert_eq!(

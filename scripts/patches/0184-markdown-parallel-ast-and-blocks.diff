@@ -1,3 +1,5 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 3fda66e9..a8dc4ac1 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
 @@ -1,4 +1,11 @@
@@ -334,6 +336,15 @@
          return starts;
      }
  
+@@ -494,7 +677,7 @@ fn chunk_starts(source: &str, options: &markdown::ParseOptions) -> Vec<usize> {
+         }
+         match (fence, marker) {
+             (Some((ch, len)), Some((mch, mlen, info))) => {
+-                if mch == ch && mlen >= len && info.trim().is_empty() {
++                if mch == ch && mlen >= len && info.bytes().all(|b| b == b' ' || b == b'\t') {
+                     fence = None;
+                 }
+             }
 @@ -568,7 +751,9 @@ fn is_atx_heading(line: &str) -> bool {
  }
  
@@ -1085,7 +1096,7 @@
          assert!(mark_at(cell, "italic").italic);
          assert!(mark_at(cell, "bold").bold);
      }
-@@ -2316,4 +2633,109 @@ mod tests {
+@@ -2316,4 +2633,159 @@ mod tests {
          assert!(!mark_at(&paragraph, "foo#bar").tag);
          assert!(!mark_at(&paragraph, "#inlink").tag);
      }
@@ -1167,6 +1178,56 @@
 +            assert_eq!(parallel.blocks.len(), serial.blocks.len(), "{name}: block count");
 +            assert_eq!(parallel, serial, "{name}: ParsedDocument mismatch");
 +            assert_eq!(parallel_cx.link_refs, serial_cx.link_refs, "{name}: link_refs");
++        }
++    }
++
++    #[test]
++    fn parallel_parse_matches_whole_serial_oracle_on_boundary_constructs() {
++        let filler = "Filler paragraph with enough prose to cross an 8 KiB chunk cut.\n\n".repeat(160);
++        // 1. False closing fence with trailing U+00A0 must not close a tilde fence.
++        let nbsp_fence = format!(
++            "~~~\n{filler}~~~\u{00a0}\n\n# Still code\n\n[link](okilum://open/x.md)\n"
++        );
++        // 2. List and quote exits before column-0 ATX heading across chunk boundaries.
++        let list_and_quote = format!(
++            "- list item one\n  continuation\n\n{filler}# After list\n\n> quote line\n> second line\n\n{filler}# After quote\n\n{filler}Body text.\n"
++        );
++        // 3. Setext heading near chunk boundary.
++        let setext = format!(
++            "{filler}Setext Title\n============\n\n{filler}# After setext\n\n{filler}Body.\n"
++        );
++        // 4. Reference definitions and footnotes disable chunking safely.
++        let ref_def = format!(
++            "{filler}# Heading with [ref][k]\n\n{filler}[k]: https://example.com\n"
++        );
++        let footnote = format!(
++            "{filler}# Heading with [^1]\n\n{filler}[^1]: Footnote body.\n"
++        );
++        // 5. Frontmatter-like leading delimiter + headings.
++        let frontmatter = format!(
++            "---\ntitle: Test\n---\n\n{filler}# After frontmatter\n\n{filler}Body.\n"
++        );
++        for (name, doc, expect_chunked) in [
++            ("nbsp_fence", nbsp_fence, false),
++            ("list_and_quote", list_and_quote, true),
++            ("setext", setext, true),
++            ("ref_def", ref_def, false),
++            ("footnote", footnote, false),
++            ("frontmatter", frontmatter, true),
++        ] {
++            let mut par_cx = NodeContext::default();
++            let options = par_cx.markdown_extensions.parse_options();
++            let starts = chunk_starts(&doc, &options);
++            if expect_chunked {
++                assert!(starts.len() >= 2, "{name}: expected chunking");
++            } else {
++                assert_eq!(starts, vec![0], "{name}: expected single-chunk fallback");
++            }
++            let par = parse(&doc, &mut par_cx).unwrap();
++            let mut ser_cx = NodeContext::default();
++            let ser = parse_single(&doc, &options, &mut ser_cx).unwrap();
++            assert_eq!(par, ser, "{name}: ParsedDocument mismatch");
++            assert_eq!(par_cx.link_refs, ser_cx.link_refs, "{name}: link_refs mismatch");
 +        }
 +    }
 +
