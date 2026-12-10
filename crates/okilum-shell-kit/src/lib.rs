@@ -37,6 +37,7 @@ pub mod reader_history;
 pub mod reader_layout;
 pub mod reader_open_windows;
 pub mod reader_projects_help;
+pub mod reader_recent_order;
 pub mod reader_recent_vaults;
 pub mod reader_sidebar;
 pub mod reader_sync_help;

@@ -5,6 +5,9 @@ pub(super) mod gallery;
 mod thumb_code;
 mod thumb_markdown;
 
+use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
+use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
+use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
@@ -50,6 +53,8 @@ pub(super) struct Switcher {
     /// drafts, files opened in other vaults, and files opened on their own.
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
+    /// Newest recorded time of current-vault files, standalone opens included (#3752).
+    current_times: std::collections::HashMap<String, u64>,
     archived_drafts: Vec<reader_untitled::Listed>,
     external_generation: u64,
 }
@@ -221,52 +226,6 @@ mod lifecycle {
             assert_eq!(step("a", 3), None);
         }
     }
-}
-
-/// A Recent card for a file outside the vault inventory, by absolute path.
-fn external_entry(
-    path: &str,
-    age: Option<String>,
-    unsaved: bool,
-    label: Option<String>,
-    location: Option<String>,
-    vault_root: Option<PathBuf>,
-) -> reader_title_nav::Entry {
-    let file = Path::new(path);
-    let name = |path: Option<&Path>| {
-        path.and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-    };
-    reader_title_nav::Entry {
-        path: path.to_owned(),
-        vault_root,
-        label: label
-            .or_else(|| name(Some(file)))
-            .unwrap_or_else(|| path.to_owned()),
-        location: location.or_else(|| (!unsaved).then(|| name(file.parent())).flatten()),
-        age,
-        folder: false,
-        unsaved,
-    }
-}
-
-/// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
-fn external_note_title(root: &Path, relative: &str) -> Option<String> {
-    let file = Path::new(relative);
-    if !file.extension()?.eq_ignore_ascii_case("md") {
-        return None;
-    }
-    okilum_core::vault::read_note_source_prefix(root, &root.join(file), 4096)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| {
-            text.lines()
-                .filter_map(|line| line.trim().strip_prefix('#'))
-                .map(|heading| heading.trim_start_matches('#').trim())
-                .find(|heading| !heading.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| Some(file.file_stem()?.to_string_lossy().into_owned()))
 }
 
 fn external_vault_location(root: &Path, relative: &str) -> String {
@@ -479,17 +438,20 @@ impl Reader {
                 && !entries.iter().any(|entry| entry.path == current)
             {
                 let position = entries.iter().take_while(|entry| entry.unsaved).count();
+                let now = Some(u64::MAX); // Reads "now" and stays equal across refreshes.
                 entries.insert(
                     position,
-                    external_entry(&current, Some("now".into()), false, None, None, None),
+                    external_entry(&current, now, false, None, None, None),
                 );
             }
-            entries.truncate(40);
+            entries.truncate(RECENT_GALLERY_LIMIT);
             return entries;
         }
-        entries.extend(self.recent_vault_entries(vault_only).into_iter().take(40));
-        entries.truncate(40);
-        entries
+        // Newest first across vaults, capped only after the merge; the current
+        // vault leads equal times (#3752).
+        let times = &self.recent_switcher.current_times;
+        let vault = with_history_times(self.recent_vault_entries(vault_only), times);
+        merge(&self.vault_root, vault.chain(entries), RECENT_GALLERY_LIMIT)
     }
 
     pub(super) fn recent_vault_entries(&self, vault_only: bool) -> Vec<reader_title_nav::Entry> {
@@ -546,20 +508,9 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            let now = reader_sidebar::now();
-            let drafts = reader_untitled::list(&session);
+            let drafts = reader_untitled::list(&session).into_iter();
             let mut entries: Vec<_> = drafts
-                .iter()
-                .map(|draft| {
-                    external_entry(
-                        &draft.file.to_string_lossy(),
-                        Some(reader_sidebar::age_label(draft.modified, now)),
-                        true,
-                        Some(draft.label.clone()),
-                        None,
-                        None,
-                    )
-                })
+                .map(|draft| draft_row(&draft.file.to_string_lossy(), draft.modified, draft.label))
                 .collect();
             // Keep the current draft accessible even when the bounded listing omits it.
             if let Some((root, file)) = current.and_then(|root| {
@@ -568,83 +519,50 @@ impl Reader {
             }) {
                 let path = file.to_string_lossy().into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
-                    entries.insert(
-                        0,
-                        external_entry(
-                            &path,
-                            Some("now".into()),
-                            true,
-                            Some(reader_untitled::default_label(&root)),
-                            None,
-                            None,
-                        ),
-                    );
+                    // u64::MAX reads "now"; see the single-file row above.
+                    let label = reader_untitled::default_label(&root);
+                    entries.insert(0, draft_row(&path, u64::MAX, label));
                 }
             }
-            let docs =
+            let mut opened =
                 reader_history::ReadingHistory::recent_documents(&session).unwrap_or_default();
-            for doc in docs {
-                if !single_file && !doc.single_file && doc.root == current_vault_root {
-                    continue;
-                }
-                let file = doc.root.join(&doc.path);
-                if reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file)).is_some()
-                {
-                    continue;
-                }
-                let path = file.to_string_lossy().into_owned();
-                if entries.iter().any(|entry| entry.path == path) {
-                    continue;
-                }
-                let label = external_note_title(&doc.root, &doc.path);
-                let location =
-                    (!doc.single_file).then(|| external_vault_location(&doc.root, &doc.path));
-                entries.push(external_entry(
-                    &path,
-                    (doc.at > 0).then(|| reader_sidebar::age_label(doc.at, now)),
-                    false,
-                    label,
-                    location,
-                    (!doc.single_file).then_some(doc.root),
-                ));
-            }
             if single_file {
                 let files =
                     reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
-                for (file, at) in files {
-                    // Drafts are listed above, saved or not.
-                    if !file.is_file()
-                        || reader_untitled::draft_folder(&session, file.parent().unwrap_or(&file))
-                            .is_some()
-                    {
-                        continue;
-                    }
-                    let path = file.to_string_lossy().into_owned();
-                    if !entries.iter().any(|entry| entry.path == path) {
-                        entries.push(external_entry(
-                            &path,
-                            Some(reader_sidebar::age_label(at, now)),
-                            false,
-                            file.parent()
-                                .zip(file.file_name())
-                                .and_then(|(root, name)| external_note_title(root, name.to_str()?)),
-                            None,
-                            None,
-                        ));
-                    }
-                }
+                let files = files.into_iter().filter(|(file, _)| file.is_file());
+                opened.extend(files.filter_map(|(file, at)| {
+                    Some(reader_history::RecentDocument {
+                        root: file.parent()?.to_owned(),
+                        path: file.file_name()?.to_string_lossy().into_owned(),
+                        at,
+                        single_file: true,
+                    })
+                }));
             }
-            entries.truncate(40);
-            (entries, reader_untitled::archive::list_archived(&session))
+            // Records of one file collapse onto their owning vault before any
+            // title is read (#3752); drafts are listed above, saved or not.
+            let draft = |file: &Path| {
+                reader_untitled::draft_folder(&session, file.parent().unwrap_or(file)).is_some()
+            };
+            let current = (!single_file).then_some(current_vault_root.as_path());
+            let location = external_vault_location;
+            let outside = outside_history_rows(opened, current, draft, note_title, location);
+            entries.extend(outside.rows);
+            // Drafts first, then newest first; the gallery caps after its own merge.
+            let entries = merge(&current_vault_root, entries, usize::MAX);
+            let archived = reader_untitled::archive::list_archived(&session);
+            (entries, outside.current_times, archived)
         });
         cx.spawn(async move |this, cx| {
-            let (entries, archived_drafts) = read.await;
+            let (entries, times, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
+                        || this.recent_switcher.current_times != times
                         || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
+                    this.recent_switcher.current_times = times;
                     this.recent_switcher.archived_drafts = archived_drafts;
                     cx.notify();
                 }
