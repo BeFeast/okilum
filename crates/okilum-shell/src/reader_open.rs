@@ -1564,7 +1564,9 @@ fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut 
     let Some(reader) = source.upgrade() else {
         return;
     };
-    let handle = reader.read(cx).reader_window;
+    let outgoing = reader.read(cx);
+    let handle = outgoing.reader_window;
+    let root = outgoing.vault_root.clone();
     let flush_task = handle
         .update(cx, |_, _, cx| {
             reader.update(cx, |reader, cx| {
@@ -1578,32 +1580,56 @@ fn replace_vault(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut 
         })
         .ok()
         .flatten();
-    let Some(flush_task) = flush_task else {
+    let Some(mut flush_task) = flush_task else {
         return;
     };
-    // Keep fsync off the UI thread, but await durable commit of the outgoing
-    // vault's state before replacing the window.
+    const MAX_FLUSHES: usize = 4;
     cx.spawn(async move |cx| {
-        let result = flush_task.await;
-        cx.update(|cx| match result {
-            Ok(()) => {
-                let Some(reader) = source.upgrade() else {
-                    return;
-                };
-                let _ = handle.update(cx, |_, window, cx| {
-                    reader.update(cx, |reader, cx| {
-                        if !reader.save_source(cx) {
-                            return;
-                        }
-                        reader.start_loading(opts, window, cx);
-                    });
-                    window.activate_window();
+        for attempt in 1..=MAX_FLUSHES {
+            let result = flush_task
+                .await
+                .context("Could not save UI state before switching vaults");
+            let next = cx.update(|cx| {
+                let next = result.and_then(|()| {
+                    let Some(reader) = source.upgrade() else {
+                        return Ok(None);
+                    };
+                    handle
+                        .update(cx, |_, window, cx| {
+                            reader.update(cx, |reader, cx| {
+                                if reader.vault_root != root || !reader.save_source(cx) {
+                                    return Ok(None);
+                                }
+                                // Capture scroll changes even if the next-frame recorder hasn't run.
+                                reader.record_ui_state(reader.ui_state.was_active(), cx);
+                                if !super::reader_ui_state::flush_is_current(cx) {
+                                    anyhow::ensure!(
+                                        attempt < MAX_FLUSHES,
+                                        "UI state kept changing while switching vaults. Try again."
+                                    );
+                                    return Ok(Some(super::reader_ui_state::flush_async(cx)));
+                                }
+                                // No input can run between checking durability and starting the switch.
+                                reader.start_loading(opts.clone(), window, cx);
+                                window.activate_window();
+                                Ok(None)
+                            })
+                        })
+                        .unwrap_or(Ok(None))
                 });
-            }
-            Err(error) => {
-                show_error(error.context("Save UI state before switching vaults"), cx);
-            }
-        });
+                match next {
+                    Ok(next) => next,
+                    Err(error) => {
+                        show_error(error, cx);
+                        None
+                    }
+                }
+            });
+            let Some(next) = next else {
+                break;
+            };
+            flush_task = next;
+        }
     })
     .detach();
 }
@@ -6887,11 +6913,26 @@ mod destination_tests {
         });
         cx.run_until_parked();
         cx.update(|cx| {
+            let reader = source.upgrade().unwrap();
             assert_eq!(
-                source.upgrade().unwrap().read(cx).vault_root,
+                reader.read(cx).vault_root,
                 roots[0],
                 "switch must not complete while outgoing UI state flush is blocked"
             );
+            original
+                .update(cx, |_, window, cx| {
+                    reader.update(cx, |reader, cx| {
+                        reader.open_note("note.md", None, window, cx)
+                    });
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                source.upgrade().unwrap().read(cx).selected_file(),
+                "note.md"
+            )
         });
         drop(blocked);
         cx.run_until_parked();
@@ -6907,8 +6948,8 @@ mod destination_tests {
             serde_json::from_slice(&std::fs::read(state.join("reader-ui.json")).unwrap()).unwrap();
         assert_eq!(
             saved["vaults"][roots[0].to_string_lossy().as_ref()]["note"],
-            "other.md",
-            "outgoing vault layout reached disk before switch"
+            "note.md",
+            "the note opened during the blocked flush reached disk before the debounce fired"
         );
         // Failed flush must show an error window and refuse to replace the outgoing vault.
         let lock = state.join("reader-ui.lock");
@@ -6937,6 +6978,61 @@ mod destination_tests {
                 cx.windows().len() > before_windows,
                 "failed flush must display an error window"
             );
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn replace_vault_reports_uninitialized_ui_state_store(cx: &mut TestAppContext) {
+        use super::super::{reader_ui_state, Opts};
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("reader-ui.json"), "invalid JSON").unwrap();
+        let first = fixture.path().join("first");
+        let second = fixture.path().join("second");
+        for root in [&first, &second] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("note.md"), "# Note").unwrap();
+        }
+        let first = first.canonicalize().unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            install(cx);
+            reader_ui_state::install(&state, cx);
+            assert!(reader_ui_state::block_flush_async_for_test(cx).is_none());
+            finish_open(
+                Ok(Opts {
+                    vault: Some(first.clone()),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let (source, before_windows) = cx.update(|cx| {
+            let reader = readers(cx).pop().unwrap();
+            assert_eq!(reader.read(cx).vault_root, first);
+            let before_windows = cx.windows().len();
+            replace_vault(
+                reader.downgrade(),
+                Opts {
+                    vault: Some(second.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+                cx,
+            );
+            (reader, before_windows)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                cx.windows().len() > before_windows,
+                "uninitialized UI state must display a switch error"
+            );
+            assert_eq!(source.read(cx).vault_root, first);
             for handle in cx.windows() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
