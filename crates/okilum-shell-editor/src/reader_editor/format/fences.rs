@@ -106,83 +106,26 @@ pub fn enter(text: &str, selection: Range<usize>) -> Option<ListEdit> {
     })
 }
 
-/// Zero-flatten [`typed`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+/// Rope quick-reject wrapper around [`typed`]: avoids flattening the rope on
+/// ordinary keystrokes, and delegates every 3rd+ fence character to [`typed`]
+/// verbatim so CommonMark/frontmatter/container semantics remain identical.
 pub fn typed_text(
     text: &okilum_core::source_projection::revision::Text,
     selection: Range<usize>,
     ch: char,
 ) -> Option<TypedEdit> {
     use crate::reader_editor::rope_text;
-    if !selection.is_empty() || !matches!(ch, '`' | '~') {
+    if !selection.is_empty()
+        || !matches!(ch, '`' | '~')
+        || rope_text::run_before(text, selection.start, ch as u8) < 2
+    {
         return None;
     }
-    let at = selection.start;
-    let run = rope_text::run_before(text, at, ch as u8);
-    if run < 2 {
-        return None;
-    }
-    let lstart = rope_text::line_start(text, at);
-    let end = rope_text::line_end(text, lstart);
-    let safe_at = at.min(end);
-    let after = text.slice(safe_at..end);
-    if !after.trim().is_empty() {
-        return None;
-    }
-    // Fast bounded path: a plain top-level fence line (0..=1 spaces + fence
-    // chars only) cannot belong to a blockquote, list item, footnote, or
-    // indented code block, so when `can_open_top_level_fence` rules out open
-    // frontmatter, HTML blocks, and open top-level fences, the opener depends
-    // solely on the current line (avoiding copying a multi-megabyte prefix).
-    let line_prefix = text.slice(lstart..safe_at);
-    let trimmed_prefix = line_prefix.trim_start_matches(' ');
-    let plain_top_level = line_prefix.len() - trimmed_prefix.len() <= 1
-        && trimmed_prefix.bytes().all(|b| b == ch as u8);
-    let opening = if plain_top_level && rope_text::can_open_top_level_fence(text, lstart) {
-        let mut line_candidate = String::with_capacity((end - lstart) + 1);
-        line_candidate.push_str(&line_prefix);
-        line_candidate.push(ch);
-        line_candidate.push_str(&after);
-        source_fences::opening_line(&line_candidate)?
-    } else {
-        let mut candidate = String::with_capacity(end + 1);
-        for chunk in text.rope().slice(0..safe_at).chunks() {
-            candidate.push_str(chunk);
-        }
-        candidate.push(ch);
-        candidate.push_str(&after);
-        source_fences::opening_line(&candidate)?
-    };
-    if opening.character != ch || opening.length != run + 1 {
-        return None;
-    }
-    let marker = ch.to_string().repeat(run + 1);
-    let closing = format!("{}{marker}", opening.continuation);
-    let edit = if run == 2 {
-        if rope_text::next_line(text, end).is_some_and(|r| text.slice(r) == closing) {
-            return None;
-        }
-        (
-            end + 1..end + 1,
-            format!("{}{closing}", rope_text::newline(text)),
-        )
-    } else {
-        let next = rope_text::next_line(text, end)?;
-        if text.slice(next.clone())
-            != format!("{}{}", opening.continuation, ch.to_string().repeat(run))
-        {
-            return None;
-        }
-        let start = next.start + opening.continuation.len() + 1;
-        (start..start + run, marker)
-    };
-    Some(TypedEdit {
-        insert_typed: true,
-        edits: vec![edit],
-        selection: at + 1..at + 1,
-    })
+    typed(text, selection, ch)
 }
 
-/// Zero-flatten [`enter`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+/// Rope quick-reject wrapper around [`enter`]: avoids flattening the rope on
+/// non-fence lines, and delegates adjacent fence-line Enter to [`enter`] verbatim.
 pub fn enter_text(
     text: &okilum_core::source_projection::revision::Text,
     selection: Range<usize>,
@@ -206,27 +149,7 @@ pub fn enter_text(
     if !next_slice.contains("```") && !next_slice.contains("~~~") {
         return None;
     }
-    let mut prefix = String::with_capacity(at);
-    for chunk in text.rope().slice(0..at).chunks() {
-        prefix.push_str(chunk);
-    }
-    let opening = source_fences::opening_line(&prefix)?;
-    if next_slice
-        != format!(
-            "{}{}",
-            opening.continuation,
-            opening.character.to_string().repeat(opening.length)
-        )
-    {
-        return None;
-    }
-    let insert = format!("{}{}", rope_text::newline(text), opening.continuation);
-    let caret = at + insert.len();
-    Some(ListEdit {
-        edits: vec![(at..at, insert)],
-        selection: caret..caret,
-        revert: None,
-    })
+    enter(text, selection)
 }
 
 #[cfg(test)]
@@ -323,39 +246,6 @@ mod tests {
             let mut actual = lists::apply(&text, &edit.edits);
             actual.insert(edit.selection.start, '|');
             assert_eq!(actual, after);
-        }
-    }
-
-    #[test]
-    fn typed_text_matches_str_typed_across_containers_and_blocks() {
-        for (marked, ch) in [
-            ("``|", '`'),
-            (" ``|", '`'),
-            ("  ``|", '`'),
-            ("    ``|", '`'),
-            ("> ```\n> ``|", '`'),
-            ("- ```\n  ``|", '`'),
-            ("- item\n    ``|", '`'),
-            ("```foo`bar\n```\n``|", '`'),
-            ("<!--\n``|", '`'),
-            ("+++\ntitle = 'x'\n```\n+++\n``|", '`'),
-            ("+++\n``|", '`'),
-            ("---\n``|", '`'),
-            ("---\na: 1\n---\n``|", '`'),
-            ("```\ncode\n```\n``|", '`'),
-            ("~~~\ncode\n~~~\n~~|", '~'),
-            ("```\n``|", '`'),
-            ("> - ``|", '`'),
-            ("- [ ] Task\n  ``|", '`'),
-        ] {
-            let at = marked.find('|').unwrap();
-            let src = marked.replacen('|', "", 1);
-            let rope = okilum_core::source_projection::revision::Text::from("").replace(0..0, &src);
-            assert_eq!(
-                typed_text(&rope, at..at, ch),
-                typed(&src, at..at, ch),
-                "mismatch for {marked:?}"
-            );
         }
     }
 }

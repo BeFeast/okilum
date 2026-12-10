@@ -781,4 +781,194 @@ fn differential_ru_45k_and_raw_tail_60k_match_fresh_reference() {
         p_del_inc.as_ref(),
         p_del_fresh.as_ref(),
     );
+
+    // 4. Verbatim main (1696c79c9) O(N^2) MathOverlay::new_persistent oracle
+    //    over inserts, deletes, reveal/hide, and CRLF math seams.
+    let main_oracle_math_text = |display: &okilum_core::source_projection::revision::Text,
+                                 formulas: &[(Range<usize>, Arc<tex::Linear>)],
+                                 previous: Option<&MathOverlay>|
+     -> okilum_core::source_projection::revision::Text {
+        let mut segments = Vec::with_capacity(formulas.len());
+        let mut core_at = 0;
+        let mut shown_at = 0;
+        for (core, rendered) in formulas {
+            shown_at += core.start - core_at;
+            let shown = shown_at..shown_at + rendered.text.len();
+            core_at = core.end;
+            shown_at = shown.end;
+            segments.push((core.clone(), shown, rendered.text.clone()));
+        }
+        if let Some((old, edit)) =
+            previous.and_then(|old| display.edit_since(old.core.id()).map(|edit| (old, edit)))
+        {
+            let mut start = edit.old.start;
+            let mut end = edit.old.end;
+            let mut dirty = !edit.old.is_empty() || edit.inserted != 0;
+            let moved = |r: &Range<usize>| {
+                if r.end <= edit.old.start {
+                    Some(r.clone())
+                } else if r.start >= edit.old.end {
+                    Some(edit.forward(r.start)..edit.forward(r.end))
+                } else {
+                    None
+                }
+            };
+            for item in &old.segments {
+                if !segments.iter().any(|(core, _, text)| {
+                    moved(&item.core).as_ref() == Some(core) && item.rendered.text == *text
+                }) {
+                    if dirty {
+                        start = start.min(item.core.start);
+                        end = end.max(item.core.end);
+                    } else {
+                        start = item.core.start;
+                        end = item.core.end;
+                        dirty = true;
+                    }
+                }
+            }
+            for (core, _, text) in &segments {
+                if !old.segments.iter().any(|old| {
+                    moved(&old.core).as_ref() == Some(core) && old.rendered.text == *text
+                }) {
+                    let range = edit.backward(core.start)..edit.backward(core.end);
+                    if dirty {
+                        start = start.min(range.start);
+                        end = end.max(range.end);
+                    } else {
+                        start = range.start;
+                        end = range.end;
+                        dirty = true;
+                    }
+                }
+            }
+            for item in &old.segments {
+                if item.core.start < start && start < item.core.end {
+                    start = item.core.start;
+                }
+                if item.core.start < end && end < item.core.end {
+                    end = item.core.end;
+                }
+            }
+            let new_end = edit.forward(end);
+            let mut fragment = String::new();
+            let mut at = start;
+            for (core, _, text) in segments
+                .iter()
+                .filter(|(core, _, _)| start <= core.start && core.end <= new_end)
+            {
+                fragment.push_str(&display.slice(at..core.start));
+                fragment.push_str(text);
+                at = core.end;
+            }
+            fragment.push_str(&display.slice(at..new_end));
+            let range = old.forward(start, ConcealBias::Left)..old.forward(end, ConcealBias::Right);
+            if range.is_empty() && fragment.is_empty() {
+                old.text.clone()
+            } else {
+                old.text.replace(range, &fragment)
+            }
+        } else {
+            let mut text = display.clone();
+            for (core, _, rendered) in segments.iter().rev() {
+                text = text.replace(core.clone(), rendered);
+            }
+            text
+        }
+    };
+
+    let lin_a = Arc::new(tex::linear("x^2 + y^2").unwrap());
+    let lin_b = Arc::new(tex::linear("\\alpha + \\beta").unwrap());
+    let base_disp = okilum_core::source_projection::revision::Text::from(
+        "Intro\r\n\r\nx^2 + y^2 and \\alpha + \\beta end\r\n",
+    );
+    let f0 = vec![(9..18, lin_a.clone()), (23..38, lin_b.clone())];
+    let ov0 = MathOverlay::new_persistent(&base_disp, f0.clone(), None);
+    assert_eq!(
+        &*ov0.text,
+        &*main_oracle_math_text(&base_disp, &f0, None),
+        "MathOverlay initial CRLF build must match main oracle"
+    );
+    // Insert before first formula, then delete across prefix, then drop first formula (reveal).
+    let disp_ins = base_disp.replace(0..0, "Prefix ");
+    let f_ins = vec![(16..25, lin_a.clone()), (30..45, lin_b.clone())];
+    let ov_ins = MathOverlay::new_persistent(&disp_ins, f_ins.clone(), Some(&ov0));
+    assert_eq!(
+        &*ov_ins.text,
+        &*main_oracle_math_text(&disp_ins, &f_ins, Some(&ov0)),
+        "MathOverlay insert shift must match main oracle"
+    );
+    let disp_del = disp_ins.replace(0..7, "");
+    let f_del = vec![(9..18, lin_a.clone()), (23..38, lin_b.clone())];
+    let ov_del = MathOverlay::new_persistent(&disp_del, f_del.clone(), Some(&ov_ins));
+    assert_eq!(
+        &*ov_del.text,
+        &*main_oracle_math_text(&disp_del, &f_del, Some(&ov_ins)),
+        "MathOverlay delete shift must match main oracle"
+    );
+    let f_rev = vec![(23..38, lin_b.clone())];
+    let ov_rev = MathOverlay::new_persistent(&disp_del, f_rev.clone(), Some(&ov_del));
+    assert_eq!(
+        &*ov_rev.text,
+        &*main_oracle_math_text(&disp_del, &f_rev, Some(&ov_del)),
+        "MathOverlay reveal diff must match main oracle"
+    );
+
+    // 5. CRLF multi-paragraph fixture: insert, delete, selection, and IME across
+    //    headings, bold, math, entities, quotes, and lists.
+    let crlf_doc = concat!(
+        "# Заголовок\r\n\r\n",
+        "Текст **жирный** и $x^2 + y^2$ и &#x2014; и &#x0002014; -- \"кавычки\".\r\n\r\n",
+        "- [x] задача с *курсивом* и `код`.\r\n\r\n",
+        "```text\r\nalpha\r\n```\r\n",
+    );
+    let mut crlf_rope = gpui_component::Rope::from_str(crlf_doc);
+    let mut crlf_text = SourceText::from_rope(crlf_rope.clone());
+    let crlf_snap0 = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7004,
+            generation: 1,
+        },
+        text: crlf_text.clone(),
+    };
+    let crlf_prov = CachedProvider::classify(crlf_snap0.clone());
+    let crlf_steps: [(usize, usize, &str); 3] = [
+        (0, 0, " "),
+        (0, 1, ""),
+        (crlf_doc.len(), crlf_doc.len(), " tail\r\n"),
+    ];
+    let mut cur_crlf = crlf_doc.to_owned();
+    for (idx, (from, to, ins)) in crlf_steps.into_iter().enumerate() {
+        cur_crlf.replace_range(from..to, ins);
+        crlf_rope.replace(from..to, ins);
+        crlf_text = crlf_text.edited(crlf_rope.clone(), from..to, ins.len());
+        let snap = SourceSnapshot {
+            stamp: SourceStamp {
+                document: 7004,
+                generation: idx as u64 + 2,
+            },
+            text: crlf_text.clone(),
+        };
+        let reused =
+            CachedProvider::from_links_reusing(snap.clone(), parse_links(&snap), Some(&crlf_prov));
+        let fresh = CachedProvider::classify(snap.clone());
+        for caret in [0, from + ins.len(), cur_crlf.len()] {
+            let active = ActiveSource {
+                anchor: SourceByte(caret),
+                head: SourceByte(caret),
+                ..Default::default()
+            };
+            let p_reused = reused
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .unwrap();
+            let p_fresh = fresh
+                .compose_with_syntax(&snap, &active, Some(colors), CODE_FONT, Some(&theme))
+                .unwrap();
+            assert_same_projection(
+                &format!("crlf step={idx} caret={caret}"),
+                p_reused.as_ref(),
+                p_fresh.as_ref(),
+            );
+        }
+    }
 }

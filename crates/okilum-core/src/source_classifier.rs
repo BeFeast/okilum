@@ -1030,108 +1030,17 @@ pub fn character_reference(text: &str) -> Option<(usize, String)> {
     let body = text.strip_prefix('&')?;
     let end = body.bytes().take(33).position(|b| b == b';')?;
     let name = &body[..end];
-    let raw = &text[..end + 2];
-    if let Some(number) = name.strip_prefix('#') {
-        let codepoint = if let Some(hex) = number.strip_prefix(['x', 'X']) {
-            // Preserve the editor's 1..=6 hex digit rule for parity with main.
-            if !(1..=6).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            let mut cp = 0u32;
-            for b in hex.bytes() {
-                cp = (cp * 16 + ((b as u32 | 32) % 39 - 9)).min(0x11_0000);
-            }
-            cp
-        } else {
-            if !(1..=7).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let mut cp = 0u32;
-            for b in number.bytes() {
-                cp = (cp * 10 + (b - b'0') as u32).min(0x11_0000);
-            }
-            cp
-        };
-        let ch =
-            if codepoint == 0 || (0xD800..=0xE000).contains(&codepoint) || codepoint >= 0x11_0000 {
-                '\u{FFFD}'
-            } else {
-                char::from_u32(codepoint).unwrap_or('\u{FFFD}')
-            };
-        return (!ch.is_control()).then(|| (raw.len(), ch.to_string()));
-    }
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let shaped = match name.strip_prefix('#') {
+        Some(number) => match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (1..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            None => (1..=7).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()),
+        },
+        None => !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()),
+    };
+    if !shaped {
         return None;
     }
-    if let Some(common) = common_named_entity(name) {
-        return Some((raw.len(), common.to_owned()));
-    }
-    type EntityCache = std::sync::RwLock<std::collections::HashMap<Box<str>, Option<Box<str>>>>;
-    static ENTITY_CACHE: std::sync::OnceLock<EntityCache> = std::sync::OnceLock::new();
-    const MAX_ENTITY_CACHE: usize = 2048;
-    let cache = ENTITY_CACHE.get_or_init(Default::default);
-    if let Ok(guard) = cache.read() {
-        if let Some(entry) = guard.get(name) {
-            return entry
-                .as_ref()
-                .map(|decoded| (raw.len(), decoded.to_string()));
-        }
-    }
-    let decoded = decode_entity_via_comrak(raw);
-    if let Ok(mut guard) = cache.write() {
-        if guard.len() >= MAX_ENTITY_CACHE {
-            guard.clear();
-        }
-        guard.insert(name.into(), decoded.as_deref().map(Box::<str>::from));
-    }
-    decoded.map(|value| (raw.len(), value))
-}
-
-fn common_named_entity(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "nbsp" => "\u{00a0}",
-        "amp" | "AMP" => "&",
-        "lt" | "LT" => "<",
-        "gt" | "GT" => ">",
-        "quot" | "QUOT" => "\"",
-        "apos" => "'",
-        "mdash" => "\u{2014}",
-        "ndash" => "\u{2013}",
-        "hellip" => "\u{2026}",
-        "copy" | "COPY" => "\u{00a9}",
-        "reg" | "REG" => "\u{00ae}",
-        "trade" | "TRADE" => "\u{2122}",
-        "times" => "\u{00d7}",
-        "divide" => "\u{00f7}",
-        "plusmn" => "\u{00b1}",
-        "deg" => "\u{00b0}",
-        "laquo" => "\u{00ab}",
-        "raquo" => "\u{00bb}",
-        "ldquo" => "\u{201c}",
-        "rdquo" => "\u{201d}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "bull" => "\u{2022}",
-        "middot" => "\u{00b7}",
-        "sect" => "\u{00a7}",
-        "para" => "\u{00b6}",
-        "euro" => "\u{20ac}",
-        "pound" => "\u{00a3}",
-        "yen" => "\u{00a5}",
-        "cent" => "\u{00a2}",
-        "rarr" => "\u{2192}",
-        "larr" => "\u{2190}",
-        "uarr" => "\u{2191}",
-        "darr" => "\u{2193}",
-        "harr" => "\u{2194}",
-        "thinsp" => "\u{2009}",
-        "ensp" => "\u{2002}",
-        "emsp" => "\u{2003}",
-        _ => return None,
-    })
-}
-
-fn decode_entity_via_comrak(raw: &str) -> Option<String> {
+    let raw = &text[..end + 2];
     let arena = Arena::new();
     let root = comrak::parse_document(&arena, raw, &Options::default());
     let paragraph = root.first_child()?;
@@ -1143,7 +1052,7 @@ fn decode_entity_via_comrak(raw: &str) -> Option<String> {
         NodeValue::Text(value) if &**value != raw => value.to_string(),
         _ => return None,
     };
-    (!decoded.is_empty() && !decoded.chars().any(char::is_control)).then_some(decoded)
+    (!decoded.is_empty() && !decoded.chars().any(char::is_control)).then_some((raw.len(), decoded))
 }
 
 /// Keep authored escapes/entities. A `$` left as text is money or a formula
@@ -1172,130 +1081,3 @@ fn plain(raw: &str) -> Option<()> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod entity_fast_path_tests {
-    use super::*;
-
-    #[test]
-    fn character_reference_fast_path_matches_comrak_reference() {
-        let cases = [
-            "&nbsp;",
-            "&amp;",
-            "&AMP;",
-            "&lt;",
-            "&LT;",
-            "&gt;",
-            "&GT;",
-            "&quot;",
-            "&QUOT;",
-            "&apos;",
-            "&mdash;",
-            "&ndash;",
-            "&hellip;",
-            "&copy;",
-            "&COPY;",
-            "&reg;",
-            "&REG;",
-            "&trade;",
-            "&TRADE;",
-            "&times;",
-            "&divide;",
-            "&plusmn;",
-            "&deg;",
-            "&laquo;",
-            "&raquo;",
-            "&ldquo;",
-            "&rdquo;",
-            "&lsquo;",
-            "&rsquo;",
-            "&bull;",
-            "&middot;",
-            "&sect;",
-            "&para;",
-            "&euro;",
-            "&pound;",
-            "&yen;",
-            "&cent;",
-            "&rarr;",
-            "&larr;",
-            "&uarr;",
-            "&darr;",
-            "&harr;",
-            "&thinsp;",
-            "&ensp;",
-            "&emsp;",
-            // Rare named entities (cache + comrak fallback)
-            "&alpha;",
-            "&Omega;",
-            "&frac12;",
-            "&infin;",
-            "&NotEqual;",
-            // Invalid / non-entities
-            "&notanentity;",
-            "&;",
-            "&foo",
-            "&123;",
-            // Numeric decimal & hex (including control chars, surrogates, zero, overflow)
-            "&#0;",
-            "&#9;",
-            "&#10;",
-            "&#13;",
-            "&#31;",
-            "&#32;",
-            "&#38;",
-            "&#65;",
-            "&#127;",
-            "&#128;",
-            "&#160;",
-            "&#8212;",
-            "&#55296;",
-            "&#57343;",
-            "&#128512;",
-            "&#1114111;",
-            "&#1114112;",
-            "&#9999999;",
-            "&#10000000;",
-            "&#;",
-            "&#x0;",
-            "&#x0a;",
-            "&#x26;",
-            "&#X26;",
-            "&#x2014;",
-            "&#xD800;",
-            "&#xDFFF;",
-            "&#x1F600;",
-            "&#x10FFFF;",
-            "&#x110000;",
-            "&#x;",
-        ];
-        for raw in cases {
-            let expected = {
-                let end = raw.find(';');
-                if let Some(end) = end.filter(|&e| e > 1 && e <= 33) {
-                    decode_entity_via_comrak(&raw[..=end]).map(|v| (end + 1, v))
-                } else {
-                    None
-                }
-            };
-            assert_eq!(
-                character_reference(raw),
-                expected,
-                "character_reference mismatch for {raw:?}"
-            );
-            // Second call exercises the cache hit path for rare/unknown named entities.
-            assert_eq!(
-                character_reference(raw),
-                expected,
-                "cached character_reference mismatch for {raw:?}"
-            );
-        }
-        // Preserve main's 6-digit hex editor rule (7-digit hex stays authored).
-        assert_eq!(character_reference("&#x0002014;"), None);
-        assert_eq!(character_reference("&#x1234567;"), None);
-        assert_eq!(
-            character_reference("&#x2014;"),
-            Some((8, "\u{2014}".into()))
-        );
-    }
-}

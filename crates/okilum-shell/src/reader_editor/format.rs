@@ -539,9 +539,6 @@ fn heading_edit(text: &str, line: &lists::Line, level: usize) -> Option<Edit> {
 
 pub(crate) use okilum_shell_editor::reader_editor::format::pairs::Pairing;
 
-/// What typing `ch` at `selection` does instead of plain typing, if
-/// anything: wrap the selection, type over the closer a pair put there, or
-/// close a pair.
 #[cfg(test)]
 pub(crate) fn typed(
     text: &str,
@@ -549,7 +546,7 @@ pub(crate) fn typed(
     ch: char,
     pairing: Pairing,
 ) -> Option<TypedEdit> {
-    let rope = okilum_core::source_projection::revision::Text::from(text);
+    let rope = okilum_core::source_projection::revision::Text::from("").replace(0..0, text);
     typed_text(&rope, selection, ch, pairing)
 }
 
@@ -1541,32 +1538,5 @@ mod key_tests {
         visual.run_until_parked();
         visual.simulate_input(" (");
         assert_eq!(shown(&note, visual), "ab漢 ( (|)", "after the settle");
-    }
-
-    #[test]
-    fn typed_text_handles_crlf_boundaries_and_ten_mib_single_line_without_copying() {
-        use okilum_core::source_projection::revision::{reset_work, take_work, Text};
-        let pairing = Pairing {
-            brackets: true,
-            markdown: true,
-            fences: true,
-        };
-        let crlf = Text::from("x\r\ny");
-        // Byte 1 (before \r) and byte 2 (between \r and \n) must match main's
-        // direct character lookahead without panicking on reverse slices.
-        let before_cr = typed_text(&crlf, 1..1, '(', pairing);
-        assert!(before_cr.is_some(), "caret before CR sees whitespace");
-        let between_crlf = typed_text(&crlf, 2..2, '(', pairing);
-        assert!(between_crlf.is_some(), "caret between CR and LF sees LF");
-        assert_eq!(between_crlf.unwrap().selection, 3..3);
-
-        // 10 MiB single-line note: typing '(' at EOF neither flattens nor copies the line.
-        let ten_mib = "a".repeat(10 * 1024 * 1024);
-        let rope = Text::from("").replace(0..0, &ten_mib);
-        let eof = rope.len();
-        reset_work();
-        let edit = typed_text(&rope, eof..eof, '(', pairing).expect("pair at EOF");
-        assert_eq!(edit.edits, vec![(eof + 1..eof + 1, ")".to_owned())]);
-        assert_eq!(take_work().flattened_bytes, 0);
     }
 }

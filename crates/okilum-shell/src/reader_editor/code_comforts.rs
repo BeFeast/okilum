@@ -19,8 +19,6 @@ use super::lists::{self, Edit, ListEdit};
 use super::*;
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
 use gpui_component::input::{Enter, Indent, IndentInline, Outdent, OutdentInline};
-use okilum_core::source_projection::revision::Text;
-use okilum_shell_editor::reader_editor::rope_text;
 use std::ops::Range;
 
 gpui::actions!(okilum, [ToggleCodeComment]);
@@ -48,24 +46,160 @@ pub(super) fn ensure_keys(cx: &mut App) {
 }
 
 /// The body of a fenced code block: whole lines between the fences.
-pub(super) type Block = rope_text::CodeBlock;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Block {
+    /// From the first body line's start to the last body line's end (before
+    /// its newline). An unclosed fence runs to the end of the note, as in
+    /// CommonMark.
+    pub body: Range<usize>,
+    /// The canonical language the info string names, if any.
+    pub language: Option<String>,
+}
+
+impl Block {
+    fn contains(&self, offset: usize) -> bool {
+        self.body.start <= offset && offset <= self.body.end
+    }
+}
 
 /// A fence line: its character, length and info string. The same rule as
 /// [`lists::in_code`]: up to three spaces, three or more marks.
-pub(super) use rope_text::fence_line as fence;
+pub(super) fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent >= 4 {
+        return None;
+    }
+    let body = line[indent..].trim_end_matches(['\r', ' ', '\t']);
+    let ch = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = body.chars().take_while(|&c| c == ch).count();
+    if run < 3 {
+        return None;
+    }
+    Some((ch, run, body[run..].trim()))
+}
+
+/// The front matter's end: a `---` first line up to `---` or `...`.
+fn front_matter_end(text: &str) -> usize {
+    let from = lists::bom(text);
+    if !(text[from..].starts_with("---") && lists::line_end(text, from) - from == 3) {
+        return from;
+    }
+    let mut at = lists::line_end(text, from);
+    for _ in 0..lists::SCAN_LINES {
+        let Some(newline) = text[at..].find('\n') else {
+            break;
+        };
+        let next = at + newline + 1;
+        at = lists::line_end(text, next);
+        let raw = text[next..at].trim_end();
+        if raw == "---" || raw == "..." {
+            return at;
+        }
+    }
+    from
+}
+
+/// The language a fence's info string names, through the shared alias map
+/// (`rs`, `py`, `cs`, `C#` …).
+fn language(info: &str) -> Option<String> {
+    let word = info.split_whitespace().next()?;
+    let word = word.trim_start_matches('{').trim_start_matches('.');
+    (!word.is_empty()).then(|| okilum_core::code_language::canonical(word))
+}
 
 /// The fenced block whose body holds `offset`, if any. Fence lines are not
 /// body. Indented code, blockquote and list-marker fences are not seen as
 /// fences here, as in [`lists::in_code`].
 pub(super) fn block_at(text: &str, offset: usize) -> Option<Block> {
-    rope_text::block_at(&Text::from(text), offset)
+    let mut start = front_matter_end(text);
+    if offset < start {
+        return None;
+    }
+    // (character, length, body start, language)
+    let mut open: Option<(char, usize, usize, Option<String>)> = None;
+    loop {
+        let end = lists::line_end(text, start);
+        let line = &text[start..end];
+        let next = text[end..].find('\n').map(|at| end + at + 1);
+        match &open {
+            Some((ch, len, body, lang)) => {
+                if fence(line)
+                    .is_some_and(|(c, run, info)| c == *ch && run >= *len && info.is_empty())
+                {
+                    if offset < start {
+                        // The last body line ends before its newline.
+                        let body_end = lists::line_end(text, lists::line_start(text, start - 1));
+                        return (*body < start && offset >= *body).then(|| Block {
+                            body: *body..body_end,
+                            language: lang.clone(),
+                        });
+                    }
+                    open = None;
+                }
+            }
+            None => {
+                if start > offset {
+                    return None;
+                }
+                if let Some((ch, len, info)) = fence(line) {
+                    // A backtick fence's info string has no backtick.
+                    if !(ch == '`' && info.contains('`')) {
+                        open = Some((ch, len, next.unwrap_or(text.len() + 1), language(info)));
+                    }
+                }
+            }
+        }
+        match next {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+    let (_, _, body, language) = open?;
+    (body <= text.len() && offset >= body).then_some(Block {
+        body: body..text.len(),
+        language,
+    })
 }
 
 /// Ordinary fence inventory for background code-operation metadata. Unlike
 /// repeated block_at calls this walks the document once; it never runs from
 /// the foreground caret/render path.
 pub(super) fn blocks(text: &str) -> Vec<Block> {
-    rope_text::blocks(&Text::from(text))
+    let mut blocks = Vec::new();
+    let mut start = front_matter_end(text);
+    let mut open: Option<(char, usize, usize, Option<String>)> = None;
+    loop {
+        let end = lists::line_end(text, start);
+        let line = &text[start..end];
+        let next = text[end..].find('\n').map(|at| end + at + 1);
+        if let Some((ch, len, body, language)) = &open {
+            if fence(line).is_some_and(|(c, run, info)| c == *ch && run >= *len && info.is_empty())
+            {
+                if *body < start {
+                    blocks.push(Block {
+                        body: *body..lists::line_end(text, lists::line_start(text, start - 1)),
+                        language: language.clone(),
+                    });
+                }
+                open = None;
+            }
+        } else if let Some((ch, len, info)) = fence(line) {
+            if !(ch == '`' && info.contains('`')) {
+                open = Some((ch, len, next.unwrap_or(text.len() + 1), language(info)));
+            }
+        }
+        match next {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+    if let Some((_, _, body, language)) = open.filter(|(_, _, body, _)| *body <= text.len()) {
+        blocks.push(Block {
+            body: body..text.len(),
+            language,
+        });
+    }
+    blocks
 }
 
 /// The line comment of a language Okilum highlights, if it has one. Unknown
@@ -85,6 +219,23 @@ fn line_comment(language: &str) -> Option<&'static str> {
     gpui_component::highlighter::LanguageRegistry::singleton()
         .language(language)
         .map(|_| token)
+}
+
+/// One indentation level of the block: a tab when its lines use tabs, else
+/// its smallest space indentation (2 to 8), else four spaces.
+fn indent_unit(text: &str, block: &Block) -> String {
+    let body = &text[block.body.clone()];
+    if body.split('\n').any(|line| line.starts_with('\t')) {
+        return "\t".into();
+    }
+    let width = body
+        .split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .filter(|&width| width > 0)
+        .min()
+        .map_or(4, |width| width.clamp(2, 8));
+    " ".repeat(width)
 }
 
 /// One active fenced-code indentation policy per editor session. Source
@@ -108,25 +259,14 @@ impl Indentation {
         self.active = None;
     }
 
-    #[cfg(test)]
-    fn resolve(
-        &mut self,
-        document: u64,
-        text: &str,
-        block: &Block,
-        preference: Option<gpui_component::input::TabSize>,
-    ) -> String {
-        self.resolve_text(document, &Text::from(text), block, preference)
-    }
-
     /// Current Reader has no explicit indentation setting and supplies None.
     /// A future explicit Input TabSize must be supplied here too; changing or
     /// unsetting it invalidates the inferred policy, without persisting a new
     /// preference. Soft-tab widths have the Input contract: positive columns.
-    fn resolve_text(
+    fn resolve(
         &mut self,
         document: u64,
-        text: &Text,
+        text: &str,
         block: &Block,
         preference: Option<gpui_component::input::TabSize>,
     ) -> String {
@@ -138,20 +278,13 @@ impl Indentation {
             );
             (tab.tab_size, tab.hard_tabs)
         });
-        let hash_range = |range: Range<usize>| -> [u8; 32] {
-            let mut hasher = Sha256::new();
-            for chunk in text.rope().slice(range).chunks() {
-                hasher.update(chunk.as_bytes());
-            }
-            hasher.finalize().into()
-        };
         // Keep no source text and no global cache. Both sides of the editable
         // body identify this fence: an inserted/deleted closer, changed opener
         // or outside structural edit cannot inherit an earlier fence's unit.
         let key = IndentationKey {
             document,
-            prefix: hash_range(0..block.body.start),
-            suffix: hash_range(block.body.end..text.len()),
+            prefix: Sha256::digest(&text.as_bytes()[..block.body.start]).into(),
+            suffix: Sha256::digest(&text.as_bytes()[block.body.end..]).into(),
             preference,
         };
         if let Some((current, unit)) = &self.active {
@@ -162,10 +295,18 @@ impl Indentation {
         let unit = match preference {
             Some((_, true)) => "\t".into(),
             Some((columns, false)) => " ".repeat(columns),
-            None => rope_text::indent_unit(text, block.body.clone()),
+            None => indent_unit(text, block),
         };
         self.active = Some((key, unit.clone()));
         unit
+    }
+}
+
+/// The document's newline: the first one decides, as the editor does.
+fn newline(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(at) if at > 0 && text.as_bytes()[at - 1] == b'\r' => "\r\n",
+        _ => "\n",
     }
 }
 
@@ -191,7 +332,12 @@ fn code_pair_char(ch: char) -> bool {
 /// What typing `ch` at `selection` inside `block` does instead of plain
 /// typing: wrap the selection, type over the closer at the caret, or close a
 /// pair. One Undo step takes the whole change back.
-fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+pub(super) fn typed(
+    text: &str,
+    block: &Block,
+    selection: Range<usize>,
+    ch: char,
+) -> Option<TypedEdit> {
     // JS/TS template strings and Go raw strings use backtick delimiters.
     // In other languages backticks remain literal, not a guessed string.
     if ch == '`'
@@ -215,13 +361,9 @@ fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> 
         });
     }
     let at = selection.start;
-    let lstart = rope_text::line_start(text, at);
-    let lend = rope_text::line_end(text, lstart);
-    let safe_at = at.min(lend);
-    let prev = rope_text::char_before(text, lstart, safe_at);
-    let next = text
-        .rope()
-        .slice(at..)
+    let before = &text[lists::line_start(text, at)..at];
+    let prev = before.chars().next_back();
+    let next = text[at..]
         .chars()
         .next()
         .filter(|&c| c != '\r' && c != '\n');
@@ -233,7 +375,7 @@ fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> 
     // Go raw strings have no escape sequences: a backslash before their
     // closing backtick must not prevent type-over. Other quotes/pairs keep
     // their existing escape handling.
-    let backslashes = rope_text::run_before(text, safe_at, b'\\');
+    let backslashes = before.chars().rev().take_while(|&c| c == '\\').count();
     let raw_go_quote = ch == '`' && block.language.as_deref() == Some("go");
     if backslashes % 2 == 1 && !raw_go_quote {
         return None;
@@ -273,19 +415,19 @@ fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> 
 /// Reuse the pinned component's grammar only for this explicit Enter action,
 /// bounded to short snippets and a parse budget. An unavailable/uncertain tree
 /// means keep the existing indentation, never guess an additional level.
-fn python_code_colon(text: &Text, block: &Block, at: usize) -> Option<bool> {
+fn python_code_colon(text: &str, block: &Block, at: usize) -> Option<bool> {
     const MAX_SNIPPET_BYTES: usize = 64 * 1024;
-    if block.body.len() > MAX_SNIPPET_BYTES || !block.body.contains(&at) {
+    let body = &text[block.body.clone()];
+    if body.len() > MAX_SNIPPET_BYTES || !block.body.contains(&at) {
         return None;
     }
-    let body = text.slice(block.body.clone());
     crate::source_presentation::code_languages::install();
     let config = gpui_component::highlighter::LanguageRegistry::singleton().language("python")?;
     config.language.as_ref()?;
     let mut syntax = gpui_component::highlighter::SyntaxHighlighter::new("python");
     if !syntax.update(
         None,
-        &gpui_component::Rope::from_str(&body),
+        &gpui_component::Rope::from_str(body),
         Some(std::time::Duration::from_millis(20)),
     ) {
         return None;
@@ -318,27 +460,24 @@ fn python_code_colon(text: &Text, block: &Block, at: usize) -> Option<bool> {
 /// Enter in a code block: the new line keeps the indentation; after an
 /// opening bracket (or `:` in Python) it goes one level deeper, and a closer
 /// right at the caret moves to its own line at the old indentation.
-fn enter_text(
-    text: &Text,
+pub(super) fn enter(
+    text: &str,
     block: &Block,
     selection: Range<usize>,
-    unit: impl FnOnce() -> Option<String>,
+    unit: &str,
 ) -> Option<ListEdit> {
-    let start = rope_text::line_start(text, selection.start);
-    let end_lstart = rope_text::line_start(text, selection.end);
-    let line_end_offset = rope_text::line_end(text, end_lstart);
-    let before = text.slice(start..selection.start);
-    let indent = leading_whitespace(&before);
-    let nl = rope_text::newline(text);
+    let start = lists::line_start(text, selection.start);
+    let line_end_offset = lists::line_end(text, lists::line_start(text, selection.end));
+    let before = &text[start..selection.start];
+    let indent = leading_whitespace(before);
+    let after = &text[selection.end..line_end_offset];
+    let nl = newline(text);
     let trimmed = before.trim_end();
     let opened = trimmed.chars().next_back();
     let python_opens = opened == Some(':')
         && block.language.as_deref() == Some("python")
         && python_code_colon(text, block, start + trimmed.len() - 1).unwrap_or(false);
     let deeper = matches!(opened, Some('{' | '(' | '[')) || python_opens;
-    // Always infer/pin the fence's indentation unit on Enter, matching main so a
-    // subsequent Tab after adding an indented line keeps the pinned 4-space unit.
-    let unit = unit();
     if !deeper {
         let insert = format!("{nl}{indent}");
         let caret = selection.start + insert.len();
@@ -348,8 +487,6 @@ fn enter_text(
             revert: None,
         });
     }
-    let unit = unit?;
-    let after = text.slice(selection.end..line_end_offset);
     let inner = format!("{indent}{unit}");
     let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
     let closes = opened
@@ -371,28 +508,27 @@ fn enter_text(
     })
 }
 
-/// The `(start, end)` of the lines a command acts on: every line the selection
+/// The starts of the lines a command acts on: every line the selection
 /// touches (not one it only ends at the start of), only inside the block.
-fn selected_lines(text: &Text, block: &Block, selection: &Range<usize>) -> Vec<(usize, usize)> {
-    let from = rope_text::line_start(text, selection.start.max(block.body.start));
+fn selected_lines(text: &str, block: &Block, selection: &Range<usize>) -> Vec<usize> {
+    let from = lists::line_start(text, selection.start.max(block.body.start));
     let mut last = selection.end.min(block.body.end);
     if selection.end > selection.start
         && selection.end <= block.body.end
         && last > from
-        && rope_text::line_start(text, last) == last
+        && lists::line_start(text, last) == last
     {
         last -= 1;
     }
     let mut lines = Vec::new();
     let mut start = from;
     loop {
-        let end = rope_text::line_end(text, start);
-        lines.push((start, end));
-        let bounds = text.line_bounds(start);
-        if bounds.end <= start || text.byte(bounds.end - 1) != Some(b'\n') {
+        lines.push(start);
+        let end = lists::line_end(text, start);
+        let Some(newline) = text[end..].find('\n') else {
             break;
-        }
-        start = bounds.end;
+        };
+        start = end + newline + 1;
         if start > last || start > block.body.end {
             break;
         }
@@ -413,8 +549,8 @@ fn mapped(edits: &[Edit], selection: &Range<usize>) -> Range<usize> {
 /// Tab and Shift+Tab in a code block. With a caret, Tab inserts one level
 /// and Shift+Tab outdents its line; with a selection both act on every
 /// selected line of the block.
-fn indent_text(
-    text: &Text,
+pub(super) fn indent(
+    text: &str,
     block: &Block,
     selection: Range<usize>,
     outdent: bool,
@@ -429,8 +565,8 @@ fn indent_text(
         });
     }
     let mut edits: Vec<Edit> = Vec::new();
-    for (start, end) in selected_lines(text, block, &selection) {
-        let line = text.slice(start..end);
+    for start in selected_lines(text, block, &selection) {
+        let line = &text[start..lists::line_end(text, start)];
         if outdent {
             let remove = if line.starts_with('\t') {
                 1
@@ -465,11 +601,15 @@ fn indent_text(
 /// Cmd/Ctrl+/ in a code block of a known language: comment the selected
 /// lines at their common indentation, or uncomment them when every line
 /// with text already is. Blank lines stay as they are.
-fn toggle_comment_text(text: &Text, block: &Block, selection: Range<usize>) -> Option<ListEdit> {
+pub(super) fn toggle_comment(
+    text: &str,
+    block: &Block,
+    selection: Range<usize>,
+) -> Option<ListEdit> {
     let token = line_comment(block.language.as_deref()?)?;
-    let lines: Vec<(usize, std::borrow::Cow<'_, str>)> = selected_lines(text, block, &selection)
+    let lines: Vec<(usize, &str)> = selected_lines(text, block, &selection)
         .into_iter()
-        .map(|(start, end)| (start, text.slice(start..end)))
+        .map(|start| (start, &text[start..lists::line_end(text, start)]))
         .filter(|(_, line)| !line.trim().is_empty())
         .collect();
     if lines.is_empty() {
@@ -484,7 +624,7 @@ fn toggle_comment_text(text: &Text, block: &Block, selection: Range<usize>) -> O
             .map(|(start, line)| {
                 let at = start + leading_whitespace(line).len();
                 let mut end = at + token.len();
-                if text.byte(end) == Some(b' ') {
+                if text[end..].starts_with(' ') {
                     end += 1;
                 }
                 (at..end, String::new())
@@ -515,11 +655,17 @@ pub(super) fn typed_hook(markdown: TypedTextHook) -> TypedTextHook {
         let mut chars = input.typed.chars();
         let ch = chars.next()?;
         if chars.next().is_none() && code_pair_char(ch) && reader_ui_state::auto_pair(cx).0 {
-            let text = Text::from_rope(input.text.clone());
-            if let Some(block) = rope_text::block_at(&text, input.selection.start)
-                .filter(|block| block.contains(input.selection.end))
+            let rope =
+                okilum_core::source_projection::revision::Text::from_rope(input.text.clone());
+            if okilum_shell_editor::reader_editor::rope_text::block_at(&rope, input.selection.start)
+                .is_some()
             {
-                return typed_text(&text, &block, input.selection.clone(), ch);
+                let text = input.text.to_string();
+                if let Some(block) = block_at(&text, input.selection.start)
+                    .filter(|block| block.contains(input.selection.end))
+                {
+                    return typed(&text, &block, input.selection.clone(), ch);
+                }
             }
         }
         markdown(input, cx)
@@ -533,23 +679,24 @@ impl Reader {
         &self,
         window: &Window,
         cx: &App,
-    ) -> Option<(Entity<EditorState>, Text, Range<usize>, Block)> {
+    ) -> Option<(Entity<EditorState>, String, Range<usize>, Block)> {
         let input = self.list_input(window, cx)?;
         let (text, selection) = {
             let state = input.read(cx);
-            (
-                Text::from_rope(state.text().clone()),
-                state.selected_range(),
-            )
+            let selection = state.selected_range();
+            let rope =
+                okilum_core::source_projection::revision::Text::from_rope(state.text().clone());
+            okilum_shell_editor::reader_editor::rope_text::block_at(&rope, selection.start)?;
+            (state.value().to_string(), selection)
         };
-        let block = rope_text::block_at(&text, selection.start)?;
+        let block = block_at(&text, selection.start)?;
         Some((input, text, selection, block))
     }
 
     fn code_indent_unit(
         &mut self,
         input: &Entity<EditorState>,
-        text: &Text,
+        text: &str,
         block: &Block,
         cx: &App,
     ) -> Option<String> {
@@ -559,7 +706,7 @@ impl Reader {
                 .editing
                 .as_mut()?
                 .code_indentation
-                .resolve_text(document, text, block, None),
+                .resolve(document, text, block, None),
         )
     }
 
@@ -580,9 +727,10 @@ impl Reader {
         if !block.contains(selection.end) {
             return;
         }
-        if let Some(edit) = enter_text(&text, &block, selection, || {
-            self.code_indent_unit(&input, &text, &block, cx)
-        }) {
+        let Some(unit) = self.code_indent_unit(&input, &text, &block, cx) else {
+            return;
+        };
+        if let Some(edit) = enter(&text, &block, selection, &unit) {
             if self.apply_list_edit(&input, edit, window, cx) {
                 cx.stop_propagation();
             }
@@ -600,7 +748,7 @@ impl Reader {
         let Some(unit) = self.code_indent_unit(&input, &text, &block, cx) else {
             return;
         };
-        let Some(edit) = indent_text(&text, &block, selection, outdent, &unit) else {
+        let Some(edit) = indent(&text, &block, selection, outdent, &unit) else {
             return;
         };
         if edit.edits.is_empty() || self.apply_list_edit(&input, edit, window, cx) {
@@ -615,22 +763,19 @@ impl Reader {
         };
         let (text, selection) = {
             let state = input.read(cx);
-            (
-                Text::from_rope(state.text().clone()),
-                state.selected_range(),
-            )
+            (state.value().to_string(), state.selected_range())
         };
         // The block the selection starts in, or the one it ends in when it
         // starts in prose: only that block's lines change.
-        let block = rope_text::block_at(&text, selection.start).or_else(|| {
+        let block = block_at(&text, selection.start).or_else(|| {
             let end = if selection.end > selection.start
-                && rope_text::line_start(&text, selection.end) == selection.end
+                && lists::line_start(&text, selection.end) == selection.end
             {
                 selection.end - 1
             } else {
                 selection.end
             };
-            rope_text::block_at(&text, end)
+            block_at(&text, end)
         });
         let Some(block) = block else {
             cx.propagate();
@@ -642,7 +787,7 @@ impl Reader {
         let selection = selection.start.max(block.body.start)..selection.end;
         // No known comment syntax (or only blank lines): nothing is guessed,
         // and the key stays the block's.
-        if let Some(edit) = toggle_comment_text(&text, &block, selection) {
+        if let Some(edit) = toggle_comment(&text, &block, selection) {
             self.apply_list_edit(&input, edit, window, cx);
         }
     }
@@ -1134,18 +1279,14 @@ mod tests {
             let (text, selection) = marked(&format!("```py\n{body}\n```"));
             let at = selection.start - 1;
             let block = block_at(&text, at).unwrap();
-            assert_eq!(
-                python_code_colon(&Text::from(text.as_str()), &block, at),
-                expected,
-                "{body}"
-            );
+            assert_eq!(python_code_colon(&text, &block, at), expected, "{body}");
         }
         let body = format!("{}# note:", " ".repeat(64 * 1024));
         let text = format!("```py\n{body}\n```");
         let at = text.rfind(':').unwrap();
         let block = block_at(&text, at).unwrap();
         assert_eq!(
-            python_code_colon(&Text::from(text.as_str()), &block, at),
+            python_code_colon(&text, &block, at),
             None,
             "oversized snippets do not parse on Enter"
         );
@@ -1756,27 +1897,5 @@ mod tests {
                 "{key}: read-only"
             );
         }
-    }
-
-    #[test]
-    fn enter_pins_four_space_default_before_later_two_space_tab() {
-        let mut cache = Indentation::default();
-        let initial = "```rust\nlet a = 1;\n```\n";
-        let text0 = Text::from(initial);
-        let at0 = "```rust\nlet a = 1;".len();
-        let block0 = rope_text::block_at(&text0, at0).unwrap();
-        let enter_edit = enter_text(&text0, &block0, at0..at0, || {
-            Some(cache.resolve_text(1, &text0, &block0, None))
-        })
-        .expect("enter inside fence");
-        assert_eq!(enter_edit.edits, vec![(at0..at0, "\n".to_owned())]);
-
-        // After adding a 2-space-indented row, Tab inside the same fence still
-        // uses the pinned 4-space default because the fence's prefix/suffix stayed put.
-        let edited = "```rust\nlet a = 1;\n  let b = 2;\n```\n";
-        let text1 = Text::from(edited);
-        let at1 = "```rust\nlet a = 1;\n  let b = 2;".len();
-        let block1 = rope_text::block_at(&text1, at1).unwrap();
-        assert_eq!(cache.resolve_text(1, &text1, &block1, None), "    ");
     }
 }

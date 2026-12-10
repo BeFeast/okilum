@@ -634,16 +634,6 @@ fn soft_prefix(text: &str, line: &Line) -> String {
 
 /// Enter (or Shift+Enter) with `selection` in a Markdown note.
 pub fn enter(text: &str, selection: Range<usize>, shift: bool) -> Option<ListEdit> {
-    enter_inner(text, selection, shift, true, newline(text))
-}
-
-fn enter_inner(
-    text: &str,
-    selection: Range<usize>,
-    shift: bool,
-    check_code: bool,
-    nl: &'static str,
-) -> Option<ListEdit> {
     if selection.end > text.len()
         || !text.is_char_boundary(selection.start)
         || !text.is_char_boundary(selection.end)
@@ -655,9 +645,10 @@ fn enter_inner(
     if line.marker.is_none() && line.quote_end == line.start {
         return None;
     }
-    if selection.start < line.content.min(line.end) || (check_code && in_code(text, line.start)) {
+    if selection.start < line.content.min(line.end) || in_code(text, line.start) {
         return None;
     }
+    let nl = newline(text);
     if shift {
         let insert = format!("{nl}{}", soft_prefix(text, &line));
         let caret = selection.start + insert.len();
@@ -820,15 +811,6 @@ fn indent_bytes(indent: &str, cols: usize) -> usize {
 /// on the caret line with its children, or every line of a multi-line
 /// selection, one level in or out.
 pub fn indent(text: &str, selection: Range<usize>, outdent: bool) -> Option<ListEdit> {
-    indent_inner(text, selection, outdent, true)
-}
-
-fn indent_inner(
-    text: &str,
-    selection: Range<usize>,
-    outdent: bool,
-    check_code: bool,
-) -> Option<ListEdit> {
     if selection.end > text.len()
         || selection.start > selection.end
         || !text.is_char_boundary(selection.start)
@@ -845,7 +827,7 @@ fn indent_inner(
         last_offset -= 1;
     }
     let last = line_at(text, last_offset.max(first.start));
-    if check_code && in_code(text, first.start) {
+    if in_code(text, first.start) {
         return None;
     }
     let mut block = vec![first.clone()];
@@ -941,176 +923,72 @@ fn indent_inner(
     finish(text, primary, &anchors, selection, None)
 }
 
-fn shift_list_edit(mut edit: ListEdit, base: usize) -> ListEdit {
-    if base == 0 {
-        return edit;
-    }
-    for (range, _) in &mut edit.edits {
-        range.start += base;
-        range.end += base;
-    }
-    edit.selection.start += base;
-    edit.selection.end += base;
-    if let Some(rev) = &mut edit.revert {
-        rev.prefix.start += base;
-        rev.prefix.end += base;
-    }
-    edit
-}
-
-fn is_list_barrier(
-    text: &okilum_core::source_projection::revision::Text,
-    row: usize,
-    forbid_bom_lead: bool,
-) -> bool {
-    let start = text.line_start(row);
-    let end = crate::reader_editor::rope_text::line_end(text, start);
-    if end <= start {
-        return false;
-    }
-    let Some(b) = text.byte(start) else {
-        return false;
-    };
-    if forbid_bom_lead && b == 0xEF {
-        return false;
-    }
-    if b >= 0x80
-        && text
-            .rope()
-            .slice(start..end)
-            .chars()
-            .all(char::is_whitespace)
-    {
-        return false;
-    }
-    !matches!(b, b' ' | b'\t' | b'>' | b'-' | b'*' | b'+' | b'0'..=b'9')
-}
-
-/// Bounded local byte window around `first_row..=last_row` covering every list
-/// or blockquote line any scan (`item_above`, `subtree`, `siblings`, `renumber`)
-/// can visit, without flattening a multi-megabyte rope.
-fn local_window(
-    text: &okilum_core::source_projection::revision::Text,
-    first_row: usize,
-    last_row: usize,
-) -> Range<usize> {
-    let limit_up = first_row.saturating_sub(SCAN_LINES + 2);
-    let mut top_row = first_row;
-    while top_row > limit_up {
-        top_row -= 1;
-        if is_list_barrier(text, top_row, true) {
-            break;
-        }
-    }
-    while top_row > 0 && text.byte(text.line_start(top_row)) == Some(0xEF) {
-        top_row -= 1;
-    }
-    let total_rows = text.line_at(text.len()) + 1;
-    let limit_down = (last_row + SCAN_LINES + 2).min(total_rows.saturating_sub(1));
-    let mut bot_row = last_row.min(total_rows.saturating_sub(1));
-    while bot_row < limit_down {
-        bot_row += 1;
-        if is_list_barrier(text, bot_row, false) {
-            break;
-        }
-    }
-    let win_start = text.line_start(top_row);
-    let win_end = text.line_bounds(text.line_start(bot_row)).end;
-    win_start..win_end
-}
-
-/// Zero-flatten [`enter`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+/// Rope quick-reject wrapper around [`enter`]: inspects only the current line
+/// for ordinary prose (zero flatten), and delegates every list/quote line
+/// directly to [`enter`] so renumbering, blank lines, and Unicode semantics
+/// remain 100% identical to `&str`.
 pub fn enter_text(
     text: &okilum_core::source_projection::revision::Text,
     selection: Range<usize>,
     shift: bool,
 ) -> Option<ListEdit> {
     use crate::reader_editor::rope_text;
-    if selection.start > selection.end
+    let b = rope_text::bom(text);
+    if selection.start < b
+        || selection.end < b
+        || selection.start > selection.end
         || selection.end > text.len()
-        || !text.is_char_boundary(selection.start)
-        || !text.is_char_boundary(selection.end)
-        || rope_text::range_contains_byte(text, selection.clone(), b'\n')
     {
         return None;
     }
-    let cur_start = rope_text::line_start(text, selection.start);
-    let cur_end = rope_text::line_end(text, cur_start);
-    let cur_line = text.slice(cur_start..cur_end);
-    let line = parse(&cur_line, 0, cur_line.len());
-    if line.marker.is_none() && line.quote_end == 0 {
+    let lstart = rope_text::line_start(text, selection.start);
+    let lend = rope_text::line_end(text, lstart);
+    let current = text.slice(lstart..lend);
+    let line = line_at(&current, 0);
+    if !line.item() && line.quote_end == line.start {
         return None;
     }
-    if selection.start < cur_start + line.content.min(line.end)
-        || rope_text::in_code(text, cur_start)
-    {
-        return None;
-    }
-    let row = text.line_at(cur_start);
-    let win = local_window(text, row, row);
-    let slice = text.slice(win.clone());
-    let local_sel = (selection.start - win.start)..(selection.end - win.start);
-    let edit = enter_inner(&slice, local_sel, shift, false, rope_text::newline(text))?;
-    Some(shift_list_edit(edit, win.start))
+    enter(text, selection, shift)
 }
 
-/// Zero-flatten [`indent`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+/// Rope quick-reject wrapper around [`indent`]: avoids flattening on plain
+/// prose Tab when the caret is not on a list item, delegating everything else
+/// directly to [`indent`].
 pub fn indent_text(
     text: &okilum_core::source_projection::revision::Text,
     selection: Range<usize>,
     outdent: bool,
 ) -> Option<ListEdit> {
     use crate::reader_editor::rope_text;
-    if selection.start > selection.end
+    let b = rope_text::bom(text);
+    if selection.start < b
+        || selection.end < b
+        || selection.start > selection.end
         || selection.end > text.len()
-        || !text.is_char_boundary(selection.start)
-        || !text.is_char_boundary(selection.end)
     {
         return None;
     }
-    let first_start = rope_text::line_start(text, selection.start);
-    let mut last_offset = selection.end;
-    if selection.end > selection.start && text.byte(selection.end - 1) == Some(b'\n') {
-        last_offset -= 1;
+    if selection.is_empty() {
+        let lstart = rope_text::line_start(text, selection.start);
+        let lend = rope_text::line_end(text, lstart);
+        let current = text.slice(lstart..lend);
+        if !line_at(&current, 0).item() {
+            return None;
+        }
     }
-    let last_start = rope_text::line_start(text, last_offset.max(first_start));
-    if first_start == last_start {
-        let first_end = rope_text::line_end(text, first_start);
-        let first_line = text.slice(first_start..first_end);
-        parse(&first_line, 0, first_line.len()).marker.as_ref()?;
-    }
-    if rope_text::in_code(text, first_start) {
-        return None;
-    }
-    let first_row = text.line_at(first_start);
-    let last_row = text.line_at(last_start);
-    let win = local_window(text, first_row, last_row);
-    let slice = text.slice(win.clone());
-    let local_sel = (selection.start - win.start)..(selection.end - win.start);
-    let edit = indent_inner(&slice, local_sel, outdent, false)?;
-    Some(shift_list_edit(edit, win.start))
+    indent(text, selection, outdent)
 }
 
-/// Zero-flatten [`revert`] over a persistent [`okilum_core::source_projection::revision::Text`] rope.
+/// Rope wrapper around [`revert`]: only invoked while an active list-continuation
+/// revert is pending right after Enter on a list item, delegating directly to [`revert`].
 pub fn revert_text(
     text: &okilum_core::source_projection::revision::Text,
-    rev: &Revert,
+    pending: &Revert,
 ) -> Option<ListEdit> {
-    if rev.prefix.end > text.len()
-        || !text.is_char_boundary(rev.prefix.start)
-        || !text.is_char_boundary(rev.prefix.end)
-    {
+    if pending.prefix.end > text.len() {
         return None;
     }
-    let row = text.line_at(rev.prefix.start);
-    let win = local_window(text, row, row);
-    let slice = text.slice(win.clone());
-    let local_rev = Revert {
-        prefix: (rev.prefix.start - win.start)..(rev.prefix.end - win.start),
-        soft: rev.soft.clone(),
-    };
-    let edit = revert(&slice, &local_rev)?;
-    Some(shift_list_edit(edit, win.start))
+    revert(text, pending)
 }
 
 #[cfg(test)]

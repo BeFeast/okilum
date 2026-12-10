@@ -88,16 +88,13 @@ pub fn typed_text(
         });
     }
     let at = selection.start;
-    let lend = rope_text::line_end(text, lstart);
-    let safe_at = at.min(lend);
     let next = text.rope().slice(at..).chars().next();
-    typed_on_rope(text, lstart, safe_at, at, next, ch)
+    typed_on_rope(text, lstart, at, next, ch)
 }
 
 fn typed_on_rope(
     text: &Text,
     lstart: usize,
-    safe_at: usize,
     at: usize,
     next: Option<char>,
     ch: char,
@@ -121,7 +118,7 @@ fn typed_on_rope(
         }
         let mut opens = 0usize;
         let mut closes = 0usize;
-        for chunk in text.rope().slice(lstart..safe_at).chunks() {
+        for chunk in text.rope().slice(lstart..at).chunks() {
             for c in chunk.chars() {
                 if c == open {
                     opens += 1;
@@ -132,10 +129,10 @@ fn typed_on_rope(
         }
         return (opens > closes).then_some(over);
     }
-    let prev = rope_text::char_before(text, lstart, safe_at);
+    let prev = rope_text::char_before(text, lstart, at);
     if MARKDOWN_PAIRS.contains(&ch) {
         let mark = ch as u8;
-        let left = rope_text::run_before(text, safe_at, mark);
+        let left = rope_text::run_before(text, at, mark);
         let right = {
             let mut n = 0usize;
             for chunk in text.rope().slice(at..).chunks() {
@@ -148,7 +145,7 @@ fn typed_on_rope(
             n
         };
         if right > 0 {
-            let outside = rope_text::char_before(text, lstart, safe_at.saturating_sub(left))
+            let outside = rope_text::char_before(text, 0, at.saturating_sub(left))
                 .is_none_or(|c| !c.is_alphanumeric());
             if left == right && outside && ch != '`' {
                 return Some(pair(ch));
@@ -157,7 +154,7 @@ fn typed_on_rope(
         }
         let start = text
             .rope()
-            .slice(lstart..safe_at)
+            .slice(lstart..at)
             .chars()
             .all(char::is_whitespace);
         if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || (start && ch != '`') || !free {
@@ -169,7 +166,7 @@ fn typed_on_rope(
         if next == Some(ch) {
             let mut count = 0usize;
             let mut prev_alnum = false;
-            let mut iter = text.rope().slice(lstart..safe_at).chars().peekable();
+            let mut iter = text.rope().slice(lstart..at).chars().peekable();
             while let Some(c) = iter.next() {
                 let next_alnum = iter
                     .peek()
@@ -192,4 +189,165 @@ fn typed_on_rope(
     }
     let close = closer(ch)?;
     free.then(|| pair(close))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader_editor::format::run_before;
+    use crate::reader_editor::lists;
+    use okilum_core::source_projection::revision::{reset_work, take_work};
+
+    /// Verbatim main (`1696c79c9`) `&str` reference implementation of `format::typed`.
+    fn main_oracle_typed(
+        text: &str,
+        selection: Range<usize>,
+        ch: char,
+        pairing: Pairing,
+    ) -> Option<TypedEdit> {
+        let b = lists::bom(text);
+        let selection = selection.start.max(b)..selection.end.max(b);
+        if pairing.fences {
+            if let Some(edit) = fences::typed(text, selection.clone(), ch) {
+                return Some(edit);
+            }
+        }
+        if !may_format(ch, !selection.is_empty(), pairing)
+            || lists::in_code(text, lists::line_start(text, selection.start))
+        {
+            return None;
+        }
+        let width = ch.len_utf8();
+        if !selection.is_empty() {
+            let close = if WRAP.contains(&ch) { ch } else { closer(ch)? };
+            return Some(TypedEdit {
+                insert_typed: false,
+                edits: vec![
+                    (selection.start..selection.start, ch.to_string()),
+                    (selection.end..selection.end, close.to_string()),
+                ],
+                selection: selection.start + width..selection.end + width,
+            });
+        }
+        let at = selection.start;
+        let before = &text[lists::line_start(text, at)..at];
+        let prev = before.chars().next_back();
+        let next = text[at..].chars().next();
+        let over = TypedEdit {
+            insert_typed: false,
+            edits: Vec::new(),
+            selection: at + width..at + width,
+        };
+        let pair = |close: char| TypedEdit {
+            insert_typed: true,
+            edits: vec![(at + width..at + width, close.to_string())],
+            selection: at + width..at + width,
+        };
+        let free = next.is_none_or(|c| c.is_whitespace() || ")]}».,;:!?".contains(c));
+        if let Some(open) = opener(ch) {
+            let unclosed = before.matches(open).count() > before.matches(ch).count();
+            return (next == Some(ch) && unclosed).then_some(over);
+        }
+        if MARKDOWN_PAIRS.contains(&ch) {
+            let mark = ch as u8;
+            let left = run_before(text, at, mark);
+            let right = text.as_bytes()[at..]
+                .iter()
+                .take_while(|&&b| b == mark)
+                .count();
+            if right > 0 {
+                let outside = text[..at - left]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                if left == right && outside && ch != '`' {
+                    return Some(pair(ch));
+                }
+                return (left <= right).then_some(over);
+            }
+            let start = before.trim().is_empty();
+            if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || (start && ch != '`') || !free
+            {
+                return None;
+            }
+            return Some(pair(ch));
+        }
+        if ch == '"' || ch == '\'' {
+            if next == Some(ch) {
+                let mut count = 0usize;
+                let mut prev_alnum = false;
+                let mut iter = before.chars().peekable();
+                while let Some(c) = iter.next() {
+                    let next_alnum = iter
+                        .peek()
+                        .copied()
+                        .or(next)
+                        .is_some_and(char::is_alphanumeric);
+                    if c == ch && !(prev_alnum && next_alnum) {
+                        count += 1;
+                    }
+                    prev_alnum = c.is_alphanumeric();
+                }
+                if count % 2 == 1 {
+                    return Some(over);
+                }
+            }
+            if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || !free || next == Some(ch) {
+                return None;
+            }
+            return Some(pair(ch));
+        }
+        let close = closer(ch)?;
+        free.then(|| pair(close))
+    }
+
+    #[test]
+    fn typed_text_matches_main_oracle_at_crlf_boundaries_and_ten_mib_single_line() {
+        let pairing = Pairing {
+            brackets: true,
+            markdown: true,
+            fences: true,
+        };
+        for sample in [
+            "x\r\ny",
+            "\"hello\"\r\n'world'\r\n",
+            "(a)\r\n*b*\r\n`c`\r\n",
+            "\u{feff}x\r\ny",
+        ] {
+            let rope = Text::from("").replace(0..0, sample);
+            for (at, _) in sample
+                .char_indices()
+                .chain(std::iter::once((sample.len(), '\0')))
+            {
+                for ch in ['(', ')', '"', '\'', '*', '_', '`', '[', ']'] {
+                    assert_eq!(
+                        typed_text(&rope, at..at, ch, pairing),
+                        main_oracle_typed(sample, at..at, ch, pairing),
+                        "mismatch at byte {at} for {ch:?} in {sample:?}"
+                    );
+                }
+            }
+        }
+        // Round-2 positive control: at byte 2 of "x\r\ny", main sees CR before caret and pairs `"`.
+        let crlf_rope = Text::from("").replace(0..0, "x\r\ny");
+        assert!(
+            typed_text(&crlf_rope, 2..2, '"', pairing).is_some(),
+            "caret between CR and LF must pair quote like main"
+        );
+
+        // 10 MiB single-line note: typing '(' at EOF neither flattens nor scans the line.
+        let ten_mib = "a".repeat(10 * 1024 * 1024);
+        let rope = Text::from("").replace(0..0, &ten_mib);
+        let eof = rope.len();
+        reset_work();
+        let edit = typed_text(&rope, eof..eof, '(', pairing).expect("pair at EOF");
+        assert_eq!(edit.edits, vec![(eof + 1..eof + 1, ")".to_owned())]);
+        let work = take_work();
+        assert_eq!(work.flattened_bytes, 0);
+        assert!(
+            work.scanned_bytes < 1024,
+            "expected O(1) scan on 10 MiB single line, scanned {} bytes",
+            work.scanned_bytes
+        );
+    }
 }

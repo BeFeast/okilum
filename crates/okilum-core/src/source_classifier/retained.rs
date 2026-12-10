@@ -2310,4 +2310,176 @@ mod tests {
         let retained = RetainedPresentation::new(&classify(&snapshot(1, "# A\nb")));
         assert!(retained.remap_raw_tail(&snapshot(2, "# A\n\nb")).is_none());
     }
+
+    /// Verbatim main (`1696c79c9`) `prepare_reveal` + un-reused `project` oracle.
+    fn main_oracle_prepare_reveal(
+        retained: &RetainedPresentation,
+        active: &Active,
+    ) -> RevealSnapshot {
+        let mut reveal = RevealSnapshot {
+            active: active.clone(),
+            projection: retained.base.clone().unwrap(),
+        };
+        let headings: Vec<_> = retained
+            .styles
+            .iter()
+            .filter(|s| matches!(s.style, Style::Heading(_)))
+            .map(|s| s.range.clone())
+            .collect();
+        let heading_scope = |marker: &Range<usize>| {
+            let index = headings
+                .binary_search_by_key(&marker.end, |h| h.start)
+                .or_else(|_| headings.binary_search_by_key(&marker.start, |h| h.end))
+                .ok()?;
+            let h = &headings[index];
+            let text = retained.snapshot.text();
+            let line = text.line_bounds(h.start);
+            if !reveal.touches(&line) {
+                return Some(line);
+            }
+            let start = line.start;
+            let mut end = text.line_bounds(h.end).end;
+            if end > 0 && text.byte(end - 1) == Some(b'\n') {
+                end -= 1;
+            }
+            if end > 0 && text.byte(end - 1) == Some(b'\r') {
+                end -= 1;
+            }
+            let region = retained
+                .plan
+                .regions()
+                .iter()
+                .find(|r| r.block().start <= h.start && h.end <= r.block().end)?;
+            Some(start.min(marker.start)..end.min(region.block().end).max(marker.end))
+        };
+        let mut revealed = false;
+        let regions: Vec<_> = retained
+            .plan
+            .regions()
+            .iter()
+            .map(|region| match region {
+                Region::Source(r) => Region::Source(r.clone()),
+                Region::Conceal { block, markers } => {
+                    let kept: Vec<_> = markers
+                        .iter()
+                        .filter(|marker| {
+                            let scope = heading_scope(marker).unwrap_or_else(|| {
+                                retained
+                                    .marker_scopes
+                                    .binary_search_by_key(&marker.start, |(m, _)| m.start)
+                                    .ok()
+                                    .map_or_else(
+                                        || (*marker).clone(),
+                                        |i| retained.marker_scopes[i].1.clone(),
+                                    )
+                            });
+                            let keep = !reveal.touches(&scope);
+                            revealed |= !keep;
+                            keep
+                        })
+                        .cloned()
+                        .collect();
+                    Region::Conceal {
+                        block: block.clone(),
+                        markers: kept,
+                    }
+                }
+            })
+            .collect();
+        if !revealed {
+            return reveal;
+        }
+        reveal.projection = Arc::new(
+            crate::source_projection::project(
+                &retained.snapshot,
+                &Plan::new(&retained.snapshot, regions),
+                &Active::default(),
+            )
+            .unwrap(),
+        );
+        reveal
+    }
+
+    #[test]
+    fn prepare_reveal_and_project_reusing_match_main_oracle_across_fixtures_and_edits() {
+        let crlf_doc = concat!(
+            "# Heading One\r\n\r\n",
+            "Body with **bold**, *italic*, `code`, and $x^2 + y^2$.\r\n\r\n",
+            "- [x] task one with **nested** text\r\n",
+            "- [ ] task two\r\n\r\n",
+            "> Quoted **line**\r\n\r\n",
+            "## Heading Two\r\n\r\n",
+            "Tail with ~~strike~~ and [[Target|Alias]].\r\n",
+        );
+        let mut ru_45k = String::with_capacity(48 * 1024);
+        for i in 0..260usize {
+            ru_45k.push_str(&format!(
+                "## Раздел {i:03} с *курсивом* и **жирным**\n\nТекст абзаца {i}: $x^2 + y^2$, `код`, ~~зачеркнуто~~, [[Цель {i}|Ссылка]], -- \"кавычки\"...\n\n- [x] пункт {i}\n- [ ] задача {i}\n\n"
+            ));
+        }
+        let ru_45k = ru_45k.as_str();
+        let raw_60k = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/perf/editor/raw-tail-60k.md"
+        ));
+
+        for (label, doc) in [
+            ("crlf", crlf_doc),
+            ("ru-45k", ru_45k),
+            ("raw-tail-60k", raw_60k),
+        ] {
+            let snap = snapshot(1, doc);
+            let retained = RetainedPresentation::new(&classify(&snap));
+            let len = doc.len();
+            let mut offsets: Vec<usize> = (0..=24)
+                .map(|k| {
+                    let mut p = (len * k) / 24;
+                    while p > 0 && !doc.is_char_boundary(p) {
+                        p -= 1;
+                    }
+                    p
+                })
+                .collect();
+            offsets.sort_unstable();
+            offsets.dedup();
+            for &at in &offsets {
+                let mut end = (at + 12).min(len);
+                while end > at && !doc.is_char_boundary(end) {
+                    end -= 1;
+                }
+                for active in [
+                    Active {
+                        selection: Some(at..at),
+                        composition: None,
+                    },
+                    Active {
+                        selection: Some(at..end),
+                        composition: None,
+                    },
+                    Active {
+                        selection: Some(at..at),
+                        composition: (end > at).then_some(at..end),
+                    },
+                ] {
+                    if retained.validate_active(&active).is_err() {
+                        continue;
+                    }
+                    let actual = retained.prepare_reveal(&active).unwrap();
+                    let expected = main_oracle_prepare_reveal(&retained, &active);
+                    assert_eq!(
+                        actual.projection.display(),
+                        expected.projection.display(),
+                        "{label} @{at}..{end}: display mismatch"
+                    );
+                    for probe in [0, at, end, len] {
+                        assert_eq!(
+                            actual.projection.source_to_display(&snap, probe),
+                            expected.projection.source_to_display(&snap, probe),
+                            "{label} @{at}: source_to_display({probe})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

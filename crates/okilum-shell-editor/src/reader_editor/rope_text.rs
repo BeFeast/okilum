@@ -420,123 +420,6 @@ pub fn blocks(text: &Text) -> Vec<CodeBlock> {
     out
 }
 
-/// Zero-flatten equivalent of `code_comforts::indent_unit`: one indentation
-/// level of `body` (tab if any line starts with `\t`, else smallest non-zero
-/// space indent clamped to 2..=8, else 4 spaces).
-pub fn indent_unit(text: &Text, body: Range<usize>) -> String {
-    let mut min_spaces: Option<usize> = None;
-    let slice = text.rope().slice(body);
-    let mut at_line_start = true;
-    let mut leading_spaces = 0usize;
-    let mut line_non_ws = false;
-    for ch in slice.chars() {
-        if ch == '\n' {
-            if line_non_ws && leading_spaces > 0 {
-                min_spaces = Some(min_spaces.map_or(leading_spaces, |m| m.min(leading_spaces)));
-            }
-            at_line_start = true;
-            leading_spaces = 0;
-            line_non_ws = false;
-        } else if at_line_start {
-            if ch == '\t' && leading_spaces == 0 {
-                return "\t".into();
-            } else if ch == ' ' {
-                leading_spaces += 1;
-            } else {
-                at_line_start = false;
-                if !ch.is_whitespace() {
-                    line_non_ws = true;
-                }
-            }
-        } else if !line_non_ws && !ch.is_whitespace() {
-            line_non_ws = true;
-        }
-    }
-    if line_non_ws && leading_spaces > 0 {
-        min_spaces = Some(min_spaces.map_or(leading_spaces, |m| m.min(leading_spaces)));
-    }
-    let width = min_spaces.map_or(4, |w| w.clamp(2, 8));
-    " ".repeat(width)
-}
-
-/// Whether `text[..offset]` contains any `<` that could open a spanning HTML
-/// block (kinds 1-5) before `offset`, scanned in chunks without allocating.
-pub fn has_html_tag_before(text: &Text, offset: usize) -> bool {
-    for chunk in text.rope().slice(0..offset.min(text.len())).chunks() {
-        if chunk.as_bytes().contains(&b'<') {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a plain top-level fence line (0..=1 spaces followed by fence chars)
-/// at `lstart` is guaranteed to be outside any unclosed frontmatter, HTML
-/// block, or top-level fenced code block in `text[..lstart]`.
-///
-/// Uses exact CommonMark fence opener/closer rules (`fence_line`, including
-/// rejecting backtick info strings containing `` ` ``) and falls back
-/// conservatively on TOML (`+++`) frontmatter or any `<` before `lstart`.
-pub fn can_open_top_level_fence(text: &Text, lstart: usize) -> bool {
-    if has_html_tag_before(text, lstart) {
-        return false;
-    }
-    let b = bom(text);
-    let mut scan_from = b;
-    if lstart > b {
-        let first_end = line_end(text, b);
-        let first = text.slice(b..first_end);
-        if first == "+++" {
-            return false;
-        }
-        if first == "---" {
-            let mut at = first_end;
-            let mut closed = None;
-            while at < lstart {
-                let Some(next) = next_line(text, at) else {
-                    break;
-                };
-                if next.start >= lstart {
-                    break;
-                }
-                let line = text.slice(next.clone());
-                let trimmed = line.trim_end();
-                if trimmed == "---" || trimmed == "..." {
-                    closed = Some(next.end);
-                    break;
-                }
-                at = next.end;
-            }
-            let Some(fm_end) = closed else {
-                return false;
-            };
-            scan_from = fm_end;
-        }
-    }
-    let scan_from = scan_from.min(lstart);
-    let mut open: Option<(char, usize)> = None;
-    stream_lines(text, scan_from, lstart, |_, _, cand| {
-        if let Some(bytes) = cand {
-            let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-            if let Ok(line) = std::str::from_utf8(bytes) {
-                if let Some((ch, flen)) = open {
-                    if fence_line(line)
-                        .is_some_and(|(c, run, info)| c == ch && run >= flen && info.is_empty())
-                    {
-                        open = None;
-                    }
-                } else if let Some((ch, flen, info)) = fence_line(line) {
-                    if !(ch == '`' && info.contains('`')) {
-                        open = Some((ch, flen));
-                    }
-                }
-            }
-        }
-        true
-    });
-    open.is_none()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +476,13 @@ mod tests {
                     lists::in_code(doc, ls),
                     "in_code @{ls} in {doc:?}"
                 );
+            }
+            let work = take_work();
+            assert_eq!(
+                work.flattened_bytes, 0,
+                "rope line/code queries must never flatten"
+            );
+            for (offset, _) in doc.char_indices().chain(std::iter::once((doc.len(), '\0'))) {
                 for shift in [false, true] {
                     assert_eq!(
                         lists::enter_text(&rope, offset..offset, shift),
@@ -620,8 +510,6 @@ mod tests {
                     );
                 }
             }
-            let work = take_work();
-            assert_eq!(work.flattened_bytes, 0, "rope must never be flattened");
         }
     }
 
@@ -651,7 +539,18 @@ mod tests {
         assert_eq!(block_at(&rope, tail_pos), None);
         assert!(!in_code(&rope, line_start(&rope, tail_pos)));
 
-        // List Enter and Tab deep inside a huge rope: matches &str reference, zero flatten.
+        // Code block lookup deep inside a huge rope: zero flatten.
+        let in_fn = fence_pos + "```rust\n    fn".len();
+        let block = block_at(&rope, in_fn).expect("inside rust fence");
+        assert_eq!(block.language.as_deref(), Some("rust"));
+
+        let work = take_work();
+        assert_eq!(
+            work.flattened_bytes, 0,
+            "prose hooks must never flatten a huge rope"
+        );
+
+        // List/fence candidates delegate to main's exact `&str` implementation.
         let at_beta = list_pos + "- alpha\n- beta".len();
         assert_eq!(
             lists::enter_text(&rope, at_beta..at_beta, false),
@@ -661,51 +560,34 @@ mod tests {
             lists::indent_text(&rope, at_beta..at_beta, false),
             lists::indent(&big, at_beta..at_beta, false)
         );
-
-        // Code block lookup & indent unit deep inside a huge rope: zero flatten.
-        let in_fn = fence_pos + "```rust\n    fn".len();
-        let block = block_at(&rope, in_fn).expect("inside rust fence");
-        assert_eq!(block.language.as_deref(), Some("rust"));
-        assert_eq!(indent_unit(&rope, block.body.clone()), "    ");
-
-        let work = take_work();
-        assert_eq!(work.flattened_bytes, 0, "huge rope must never be flattened");
-
-        // Typing the 3rd fence backtick at EOF of a 1 MiB note matches `&str` reference
-        // without copying or flattening the preceding megabyte.
-        let mut with_fence = big.clone();
-        with_fence.push_str("\n``");
-        let fence_at = with_fence.len();
-        let fence_rope = make_rope(&with_fence);
-        reset_work();
-        let got = fences::typed_text(&fence_rope, fence_at..fence_at, '`');
-        let expected = fences::typed(&with_fence, fence_at..fence_at, '`');
-        assert_eq!(got, expected);
-        assert!(
-            got.is_some(),
-            "positive control: 3rd backtick opens a fence"
-        );
-        assert_eq!(take_work().flattened_bytes, 0);
     }
 
     #[test]
-    fn unicode_nbsp_blank_lines_match_str_reference_in_lists_and_code_indent() {
-        let list_src = "1. one\n\u{00a0}\n2. two\n";
-        let list_rope = make_rope(list_src);
-        let at = "1. one".len();
-        assert_eq!(
-            lists::enter_text(&list_rope, at..at, false),
-            lists::enter(list_src, at..at, false),
-            "Enter must continue renumbering across U+00A0 blank lines"
-        );
+    fn reviewer_edge_cases_match_main_str_reference_exactly() {
+        // Round-1 NBSP and Round-2 form-feed blank lines in ordered lists.
+        for list_src in ["1. one\n\u{00a0}\n2. two\n", "1. one\n\u{000c}\n2. two\n"] {
+            let list_rope = make_rope(list_src);
+            let at = "1. one".len();
+            assert_eq!(
+                lists::enter_text(&list_rope, at..at, false),
+                lists::enter(list_src, at..at, false),
+                "Enter must match main for {list_src:?}"
+            );
+        }
 
-        let code_src = "```rust\n  \u{00a0}\n    let x = 1;\n```\n";
-        let code_rope = make_rope(code_src);
-        let block = block_at(&code_rope, "```rust\n  \u{00a0}\n    let".len()).unwrap();
-        assert_eq!(
-            indent_unit(&code_rope, block.body),
-            "    ",
-            "NBSP-only line must be ignored as blank when inferring indent width"
-        );
+        // Round-2 trailing-space frontmatter delimiter and NBSP closing fence.
+        for (src, ch) in [
+            ("---\na: 1\n--- \n``", '`'),
+            ("```\ncode\n```\u{00a0}\n``", '`'),
+            ("~~~\ncode\n~~~\u{00a0}\n~~", '~'),
+        ] {
+            let rope = make_rope(src);
+            let at = src.len();
+            assert_eq!(
+                fences::typed_text(&rope, at..at, ch),
+                fences::typed(src, at..at, ch),
+                "fences::typed_text must match main for {src:?}"
+            );
+        }
     }
 }
