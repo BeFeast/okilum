@@ -58,7 +58,11 @@ impl<W: Write> Write for CrcWriter<W> {
     }
 }
 
-fn compute_header_crc(prefix_0_20: &[u8], header_len_bytes: &[u8], header_bytes: &[u8]) -> u32 {
+pub(super) fn compute_header_crc(
+    prefix_0_20: &[u8],
+    header_len_bytes: &[u8],
+    header_bytes: &[u8],
+) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(prefix_0_20);
     hasher.update(header_len_bytes);
@@ -362,11 +366,15 @@ pub(super) fn decode_snapshot(backing: Arc<Vec<u8>>) -> Result<Snapshot> {
 /// The prefix and complete JSON header of a source bank, without its payload,
 /// or `None` for any other file. Revision evidence only: validation stays with
 /// [`read_header_hint`]. An impossible header length is an error, never `None`.
-pub(super) fn header_region(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+/// Reads through the caller's guarded handle, the same file instance as its edges.
+pub(super) fn header_region(
+    file: &mut std::fs::File,
+    size: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
     if size < PREFIX_LEN as u64 {
         return Ok(None);
     }
-    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(0))?;
     let mut region = vec![0u8; PREFIX_LEN];
     file.read_exact(&mut region)?;
     if &region[0..8] != SNAPSHOT_MAGIC {

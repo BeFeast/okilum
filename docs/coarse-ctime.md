@@ -72,9 +72,11 @@ these files only atomically. JSON hints keep their generation name within their
 first or last 64 KiB; a binary source bank keeps it in its JSON header, which can
 extend past the first 64 KiB. Their identity (`CacheFileRevision`) is native
 metadata plus SHA-256 of the size, both 64 KiB ends and, for a source bank, the
-complete header, never the source payload: a checkpoint is always inside the
-two-second window, so before #3761 every save hashed a 145 MB source bank two or
-three times (0.85–3.4 s on the M4). A changed generation always changes the
+complete header, never the source payload. One handle, opened without following
+symlinks or blocking on a FIFO and required to be a regular file, supplies both
+the ends and the header, so they come from one file instance. A checkpoint is
+always inside the two-second window, so before #3761 every save hashed a 145 MB
+source bank two or three times (0.85–3.4 s on the M4). A changed generation always changes the
 identity, even when native metadata and the header CRC32 collide.
 
 ## Save and conflict safety

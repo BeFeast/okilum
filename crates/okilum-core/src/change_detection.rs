@@ -17,7 +17,9 @@ pub(crate) fn hash_file(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
     hash_reader(open_regular(path)?, size)
 }
 
-fn open_regular(path: &Path) -> std::io::Result<File> {
+/// Open without following a symlink or blocking on a FIFO, then require a
+/// regular file. Callers read every byte they compare through this one handle.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     let file = File::from(rustix::fs::open(
         path,
@@ -39,16 +41,17 @@ fn open_regular(path: &Path) -> std::io::Result<File> {
 pub(crate) const EDGE_BYTES: u64 = 64 * 1024;
 
 /// SHA-256 over the observed size and the first and last [`EDGE_BYTES`] (the
-/// whole file when it is at most twice that). Bounded IO for Okilum's own
-/// atomically replaced cache files; never a canonical note revision (#3761).
-pub(crate) fn hash_edges(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+/// whole file when it is at most twice that) of a handle from [`open_regular`].
+/// Bounded IO for Okilum's own atomically replaced cache files; never a
+/// canonical note revision (#3761).
+pub(crate) fn hash_edges(file: &mut File, size: u64) -> std::io::Result<[u8; 32]> {
     use std::io::{Seek, SeekFrom};
-    let mut file = open_regular(path)?;
+    file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
     hash.update(size.to_le_bytes());
     if size <= 2 * EDGE_BYTES {
         let mut bytes = Vec::with_capacity(size as usize);
-        (&mut file).take(size + 1).read_to_end(&mut bytes)?;
+        file.take(size + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != size {
             return Err(changed_during_check());
         }
@@ -267,6 +270,10 @@ mod tests {
         ] {
             assert!(!local_apfs(local, &name(kind)), "{local} {kind}");
         }
+    }
+
+    fn hash_edges(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+        super::hash_edges(&mut open_regular(path)?, size)
     }
 
     #[test]

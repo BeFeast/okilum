@@ -259,9 +259,12 @@ impl CacheFileRevision {
         Ok(Self { metadata, content })
     }
 
+    /// One guarded handle (no symlink, FIFO or other non-regular file) supplies
+    /// both the edges and the header, so they come from one file instance.
     fn fingerprint(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
-        let edges = crate::change_detection::hash_edges(path, size)?;
-        Ok(match binary::header_region(path, size)? {
+        let mut file = crate::change_detection::open_regular(path)?;
+        let edges = crate::change_detection::hash_edges(&mut file, size)?;
+        Ok(match binary::header_region(&mut file, size)? {
             Some(header) => crate::change_detection::digest(&[&edges[..], &header].concat()),
             None => edges,
         })
@@ -3410,24 +3413,39 @@ mod tests {
     #[test]
     fn cache_revision_covers_a_bank_generation_between_the_sampled_edges() {
         let temp = tempfile::tempdir().unwrap();
-        let bank = |generation: char| {
+        let header = |generation: char| {
             let aliases: BTreeMap<String, Vec<String>> = (0..6_000)
                 .map(|n| (format!("notes/{n:08}.md"), vec![format!("Alias {n}")]))
                 .collect();
-            let header = serde_json::to_vec(&serde_json::json!({
+            serde_json::to_vec(&serde_json::json!({
+                "schema": SCHEMA,
+                "id": "bank",
                 "aliases": aliases,
                 "search_generation": generation.to_string().repeat(64),
             }))
-            .unwrap();
-            // Fixed prefix: the header CRC is not recomputed, as if it collided.
+            .unwrap()
+        };
+        // Valid v2 prefixes; the second reuses the first header CRC32, exactly
+        // as a CRC collision between the two generations would.
+        let bank = |header: &[u8], crc: &[u8]| {
+            let size = (binary::PREFIX_LEN + header.len() + 200 * 1024) as u64;
             let mut bytes = binary::SNAPSHOT_MAGIC.to_vec();
-            bytes.extend_from_slice(&[0; 20]);
+            bytes.extend_from_slice(&binary::SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&[0; 8]);
             bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&header);
+            let crc = if crc.is_empty() {
+                binary::compute_header_crc(&bytes[0..20], &bytes[28..32], header).to_le_bytes()
+            } else {
+                crc.try_into().unwrap()
+            };
+            bytes[20..24].copy_from_slice(&crc);
+            bytes.extend_from_slice(header);
             bytes.extend(std::iter::repeat_n(b'p', 200 * 1024));
             bytes
         };
-        let (old, new) = (bank('a'), bank('b'));
+        let old = bank(&header('a'), &[]);
+        let new = bank(&header('b'), &old[20..24]);
         assert_eq!(old.len(), new.len());
         let edge = crate::change_detection::EDGE_BYTES as usize;
         let at = old.windows(64).position(|w| w == [b'a'; 64]).unwrap();
@@ -3438,10 +3456,19 @@ mod tests {
         let (old_path, new_path) = (temp.path().join("old.bin"), temp.path().join("new.bin"));
         std::fs::write(&old_path, &old).unwrap();
         std::fs::write(&new_path, &new).unwrap();
-        let size = old.len() as u64;
         assert_eq!(
-            crate::change_detection::hash_edges(&old_path, size).unwrap(),
-            crate::change_detection::hash_edges(&new_path, size).unwrap(),
+            Snapshot::read_search_generation_hint(&old_path).unwrap(),
+            Some("a".repeat(64)),
+            "positive control: a valid v2 source bank"
+        );
+        let size = old.len() as u64;
+        let edges = |path: &Path| {
+            let mut file = crate::change_detection::open_regular(path).unwrap();
+            crate::change_detection::hash_edges(&mut file, size).unwrap()
+        };
+        assert_eq!(
+            edges(&old_path),
+            edges(&new_path),
             "positive control: the sampled edges alone collide"
         );
         // Identical native metadata, as on a cache volume without reliable identity.
@@ -3455,10 +3482,31 @@ mod tests {
         // Any other file keeps the edge fingerprint alone.
         let json = temp.path().join("hint.json");
         std::fs::write(&json, &old[8..]).unwrap();
+        let mut file = crate::change_detection::open_regular(&json).unwrap();
         assert_eq!(
             CacheFileRevision::fingerprint(&json, size - 8).unwrap(),
-            crate::change_detection::hash_edges(&json, size - 8).unwrap()
+            crate::change_detection::hash_edges(&mut file, size - 8).unwrap()
         );
+        // The guarded handle never follows a symlink or waits on a FIFO.
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link.bin");
+            std::os::unix::fs::symlink(&old_path, &link).unwrap();
+            assert!(CacheFileRevision::fingerprint(&link, size).is_err());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let fifo = temp.path().join("fifo.bin");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert!(CacheFileRevision::fingerprint(&fifo, size).is_err());
+        }
     }
 
     /// #3761 paired A/B of the warm "Checking notes" policy on one 8,000-note
