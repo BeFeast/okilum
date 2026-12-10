@@ -300,12 +300,11 @@ impl Reader {
                     "The retained vault was redirected"
                 );
                 let metadata = std::fs::symlink_metadata(vault.root.join(&selected))?;
-                let path = reader_files::checked_path(&vault.root, &selected)?;
                 anyhow::ensure!(
                     metadata.is_file() && !metadata.file_type().is_symlink(),
                     "Returned note is not a regular file"
                 );
-                Ok(okilum_core::vault::read_display_source(&path)?.text)
+                Ok(vault.read_note_display(&selected)?.text)
             };
             read()
         });

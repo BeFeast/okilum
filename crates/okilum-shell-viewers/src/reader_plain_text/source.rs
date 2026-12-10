@@ -17,13 +17,25 @@ pub fn load(path: &Path) -> io::Result<Preview> {
     read(File::open(path)?)
 }
 
+pub fn load_note(root: &Path, path: &Path) -> io::Result<Preview> {
+    Ok(decode(okilum_core::vault::read_note_source_prefix(
+        root,
+        path,
+        LIMIT + 1,
+    )?))
+}
+
 fn read(reader: impl Read) -> io::Result<Preview> {
     let mut bytes = Vec::new();
     reader.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    Ok(decode(bytes))
+}
+
+fn decode(mut bytes: Vec<u8>) -> Preview {
     let partial = bytes.len() > LIMIT;
     bytes.truncate(LIMIT);
     if bytes.contains(&0) {
-        return Ok(Preview::Unsupported);
+        return Preview::Unsupported;
     }
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     let text = match std::str::from_utf8(bytes) {
@@ -32,12 +44,12 @@ fn read(reader: impl Read) -> io::Result<Preview> {
             // A character split by our own bound is not an encoding error.
             std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid UTF-8 prefix")
         }
-        Err(_) => return Ok(Preview::Unsupported),
+        Err(_) => return Preview::Unsupported,
     };
-    Ok(Preview::Content {
+    Preview::Content {
         text: text.to_owned(),
         partial,
-    })
+    }
 }
 
 /// Reuse Reader selection without interpreting any authored Markdown or HTML.

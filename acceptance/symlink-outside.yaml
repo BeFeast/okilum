@@ -14,22 +14,27 @@ outside_note: |
 region: [280, 80, 1070, 650]
 ready_text: Start page
 wait_for_vault: 20
+rig:
+  persistent_pointer: true
 generate:
   - path: Outside.md
     kind: symlink
     outside: true
 steps:
   - id: open-link-from-tree
-    click: [74, 138]
-    wait: 0.5
+    click_word: Outside
+    click_region: [0, 120, 260, 80]
+    wait: 1
     text_order: [Linked from outside this vault, External document, outsidequartz]
   - id: return-to-start
-    click: [74, 166]
-    wait: 0.5
+    click_word: scenario
+    click_region: [0, 120, 260, 80]
+    wait: 1
     text: Open linked document
   - id: follow-document-link
-    click: [427, 248]
-    wait: 0.5
+    click_word: linked
+    click_region: [300, 225, 740, 85]
+    wait: 1
     text_order: [Linked from outside this vault, External document, outsidequartz]
   - id: open-name-search
     keys: [k]
