@@ -5,7 +5,7 @@ mod binary;
 pub mod incremental;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::sync::Arc;
 #[cfg(any(not(windows), test))]
@@ -353,6 +353,22 @@ struct CachedUnreadable {
     error: String,
 }
 
+const UNAVAILABLE_LINK_TARGET: &str = "unavailable link target";
+
+fn cached_unavailable_links(root: &Path, records: &[CachedUnreadable]) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.operation.as_str(),
+                UNAVAILABLE_LINK_TARGET | super::UNAVAILABLE_NOTE_LINK
+            )
+        })
+        .filter_map(|record| record.path.strip_prefix(root).ok())
+        .map(super::note_path)
+        .collect()
+}
+
 // Keep the cache wire format compatible: availability records carry their own
 // tag and are partitioned into runtime state when decoded, never into unreadable.
 fn cached_availability(vault: &Vault) -> Vec<CachedUnreadable> {
@@ -374,6 +390,11 @@ fn cached_availability(vault: &Vault) -> Vec<CachedUnreadable> {
                     error: super::CLOUD_PENDING.into(),
                 }),
         )
+        .chain(vault.unavailable_links.iter().map(|path| CachedUnreadable {
+            path: vault.root.join(path),
+            operation: UNAVAILABLE_LINK_TARGET.into(),
+            error: String::new(),
+        }))
         .collect()
 }
 
@@ -532,6 +553,10 @@ fn cached_vault(
     );
     vault.root = root.to_path_buf();
     vault.entries = entries.to_vec();
+    vault.unavailable_links = cached_unavailable_links(root, unreadable);
+    vault
+        .occupied_paths
+        .extend(vault.unavailable_links.iter().map(|path| path.link_key()));
     vault.backlink_map = links.clone();
     vault.aliases = aliases.clone();
     vault.rebuild_alias_map();
@@ -542,7 +567,10 @@ fn cached_vault(
         .collect();
     vault.unreadable = unreadable
         .iter()
-        .filter(|item| !super::is_cloud_placeholder_diagnostic(&item.operation, &item.error))
+        .filter(|item| {
+            item.operation != UNAVAILABLE_LINK_TARGET
+                && !super::is_cloud_placeholder_diagnostic(&item.operation, &item.error)
+        })
         .map(|item| {
             let operation = if super::is_note_encoding_diagnostic(&item.operation, &item.error) {
                 super::DECODE_NOTE
@@ -1579,6 +1607,15 @@ fn finish_reconcile(
         Some(old) if old.folders != **vault.folders() => Some("layout_changed"),
         Some(old) if old.nested_boundaries != *vault.nested_boundaries() => {
             Some("nested_boundaries_changed")
+        }
+        Some(old)
+            if cached_unavailable_links(&old.root, &old.unreadable) != vault.unavailable_links
+                || vault
+                    .unavailable_links
+                    .iter()
+                    .any(|path| old.links.contains_key(path)) =>
+        {
+            Some("link_availability_changed")
         }
         _ if changed_paths >= limit => Some("changed_paths_limit"),
         _ => None,
