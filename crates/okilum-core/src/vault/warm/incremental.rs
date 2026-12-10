@@ -437,6 +437,10 @@ impl State {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
                 "Invalid incremental note identity"
             );
+            ensure!(
+                self.vault.link_target_available(path),
+                "Previously unavailable link requires full reconciliation"
+            );
             let absolute = self.vault.root.join(path);
             let mut parent = Path::new(path).parent();
             while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {

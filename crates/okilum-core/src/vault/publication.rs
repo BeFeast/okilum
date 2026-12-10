@@ -77,6 +77,7 @@ impl Clone for Vault {
             occupied_paths: self.occupied_paths.clone(),
             non_directory_paths: self.non_directory_paths.clone(),
             symlink_paths: self.symlink_paths.clone(),
+            unavailable_links: self.unavailable_links.clone(),
             graph_root: self.graph_root.clone(),
             graph_os_paths: self.graph_os_paths.clone(),
             publication: Default::default(),
