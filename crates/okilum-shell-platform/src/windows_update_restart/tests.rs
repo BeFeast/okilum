@@ -455,9 +455,10 @@ fn any_launch_removes_an_expired_record() {
 #[test]
 fn removing_an_expired_attempt_never_touches_a_fresh_one() {
     let f = fixture("");
-    arm_with(&f, "old", NOW - LIFETIME.as_secs() - 60);
-    // A newer Restart now published while the old record was still there.
+    // Both are published: an expired attempt and a newer one. (Arming at the
+    // fixture's future NOW would sweep the other file by its real mtime.)
     arm_with(&f, "new", NOW);
+    arm_with(&f, "old", NOW - LIFETIME.as_secs() - 60);
     append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
     assert_eq!(take_as(&f, None).unwrap().name(), "expired");
     assert!(!published(&f, "old"));

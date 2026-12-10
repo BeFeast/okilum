@@ -333,10 +333,9 @@ fn expired(record: &Record, now: u64) -> bool {
 /// Removes every published record that reads as expired; reports the first.
 /// Only files read as expired are claimed, so a fresh attempt is never lost.
 fn remove_expired(state: &Path, now: u64) -> Option<Outcome> {
-    let mut first = None;
+    let (mut first, prefix) = (None, format!("{RECORD}-"));
     for entry in std::fs::read_dir(state).ok()?.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(&format!("{RECORD}-")) {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
             continue;
         }
         let stale = std::fs::read_to_string(entry.path())
