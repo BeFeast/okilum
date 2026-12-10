@@ -262,6 +262,9 @@ impl Controller {
         let _guard = self.shared.transfer_lock.lock().unwrap();
         validate(text)?;
         let fresh = self.ignore_preview(&preview.vault.path)?;
+        // #3764: background ignore loops skip a read-only archive; an explicit
+        // save refuses it whatever the filesystem permissions allow.
+        crate::admission::refuse_read_only_archive(&fresh.vault.path)?;
         ensure!(
             existing::same_binding(&fresh.vault, &preview.vault)
                 && fresh.policy == preview.policy

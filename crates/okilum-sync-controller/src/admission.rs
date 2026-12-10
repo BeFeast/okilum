@@ -3,7 +3,7 @@
 //! its autonomous launch and records folder authority before any REST effect.
 use crate::daemon::DaemonIdentity;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Configuration {
     _operation: Option<okilum_write_authority::OperationGuard>,
@@ -14,12 +14,43 @@ pub(crate) struct Configuration {
 /// never publishes into one. Sync effects that only restart or relabel an
 /// existing folder's connections hold its admission without a write target
 /// instead: a local drain hold on the archive still refuses them.
+///
+/// Write admission checks the canonical path's lifecycle before the configured
+/// one, so the refusal it reports decides: an archive reached lexically through
+/// a symlink never masks an unverifiable lifecycle around the real vault.
 pub(crate) fn read_only_archive(root: &Path) -> bool {
     use okilum_write_authority::vault_descriptor::Lifecycle;
-    Lifecycle::archived(root)
-        || root
-            .canonicalize()
-            .is_ok_and(|root| Lifecycle::archived(&root))
+    let refusal = |directory: &Path| {
+        directory
+            .ancestors()
+            .map(Lifecycle::load)
+            .find(|lifecycle| *lifecycle != Lifecycle::Writable)
+    };
+    let canonical = canonical(root);
+    match refusal(&canonical) {
+        Some(lifecycle) => lifecycle == Lifecycle::Archive,
+        None => canonical != root && refusal(root) == Some(Lifecycle::Archive),
+    }
+}
+/// The nearest existing ancestor resolved, with the missing rest appended, as
+/// write admission resolves a destination.
+fn canonical(root: &Path) -> PathBuf {
+    root.ancestors()
+        .find_map(|existing| {
+            let rest = root.strip_prefix(existing).ok()?;
+            Some(existing.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| root.to_owned())
+}
+/// Explicit Sync changes to a vault's own files or versioning refuse a
+/// read-only archive (#3764), the same refusal write admission reports.
+pub(crate) fn refuse_read_only_archive(root: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !read_only_archive(root),
+        "This vault is a read-only archive: {}",
+        root.display()
+    );
+    Ok(())
 }
 pub(crate) fn configuration(
     daemon: &DaemonIdentity,

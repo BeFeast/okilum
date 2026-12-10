@@ -138,6 +138,7 @@ impl Controller {
     pub fn set_history_retention(&self, path: &Path, days: RetentionDays) -> Result<Snapshot> {
         self.check()?;
         let _guard = self.shared.transfer_lock.lock().unwrap();
+        crate::admission::refuse_read_only_archive(path)?;
         if self.set_source_retention(path, days)? {
             return self.snapshot();
         }

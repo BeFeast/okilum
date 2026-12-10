@@ -766,7 +766,9 @@ pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeCo
             root.canonicalize()? == saved.root && identity(root)? == saved.identity,
             "managed folder root changed"
         );
-        if crate::admission::read_only_archive(root) {
+        // The saved canonical root, as its operation would admit it: a symlink
+        // under an archive cannot stand in for the vault's own lifecycle.
+        if crate::admission::read_only_archive(&saved.root) {
             without_root.push(saved.authority.admit_without_root()?);
         } else {
             operations.push(saved.authority.open()?.operation()?);

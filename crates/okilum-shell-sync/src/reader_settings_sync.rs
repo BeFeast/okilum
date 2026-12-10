@@ -1288,6 +1288,23 @@ fn refresh_settings_snapshot(
         }
     }
 }
+/// Open the journal, or reuse the open controller. One opened before this
+/// computer had any Sync connection keeps that empty inventory; it adopts the
+/// connections found now, as a fresh open would, so Share on a synced vault
+/// inspects the real configuration instead of none (#3764).
+fn open_or_reuse(
+    controller: Option<Controller>,
+    state: &Path,
+    configs: &[PathBuf],
+) -> anyhow::Result<Controller> {
+    let Some(controller) = controller else {
+        return Controller::open(state.to_owned(), configs.to_vec());
+    };
+    if !configs.is_empty() && controller.configuration_paths()?.is_empty() {
+        controller.set_configurations(configs.to_vec())?;
+    }
+    Ok(controller)
+}
 fn perform_with_locations(
     controller: Option<Controller>,
     operation: Operation,
@@ -1345,10 +1362,7 @@ fn perform_with_locations(
         #[cfg(target_os = "linux")]
         let configs = runtime.configs.clone();
         ticket.check()?;
-        let controller = match controller {
-            Some(c) => c,
-            None => Controller::open(state.clone(), configs.clone())?,
-        };
+        let controller = open_or_reuse(controller, &state, &configs)?;
         let guard = ControllerGuard {
             ticket: ticket.clone(),
             controller: controller.clone(),

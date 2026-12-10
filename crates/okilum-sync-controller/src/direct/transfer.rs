@@ -1794,10 +1794,15 @@ impl Controller {
     ) -> Result<()> {
         let mut membership_error = None;
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for mut transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase != Phase::Preparing)
-        {
+        // #3764: versioning governs cleanup of a vault's `.stversions`. A
+        // read-only archive keeps its configured versioning, including a
+        // journaled change, until it becomes writable again.
+        for mut transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase != Phase::Preparing
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             if let Err(error) = self.apply_transfer_history(&mut transfer) {
                 warnings.push(history::HistoryWarning { path: transfer.path.clone(), message: format!("Previous Sync versions could not be updated: {error:#}. Check this folder and its Sync connection.") });
                 if error.is::<MembershipChanged>() {

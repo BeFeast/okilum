@@ -134,90 +134,94 @@ fn received(
     Ok((transfer, folder))
 }
 
-#[test]
-fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
-    let access = okilum_sync::NetworkAccess::new(true);
-    let _scope = access.enter();
-    let runtime = tempfile::tempdir()?;
-    let base = runtime.path().canonicalize()?;
-    let prepared = base.join("prepared");
-    let home = prepared.join("syncthing");
-    private::directory(&prepared)?;
-    private::directory(&home)?;
-    let archive = base.join(ARCHIVE);
-    let synced = base.join(SYNCED);
-    std::fs::create_dir(&archive)?;
-    std::fs::create_dir(&synced)?;
-    let rest = Arc::new(Mutex::new(json!({
-        "folders": {},
-        "devices": {"sender": {"deviceID":"sender","addresses":["dynamic"],"introducer":true}},
-        "mutations": [],
-    })));
-    let address = serve(rest.clone())?;
-    let config = home.join("config.xml");
-    private::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>fixture-key</apikey></gui></configuration>"#).as_bytes())?;
-    private::write(&home.join("cert.pem"), b"fixture certificate")?;
-    let identity = DaemonIdentity {
-        config_file: config.canonicalize()?,
-        device_id: "receiver".into(),
-        certificate_hash: format!("{:x}", Sha256::digest(b"fixture certificate")),
-    };
-    let receipt = json!({
-        "request": {"executable": base.join("syncthing"), "rest_address": address,
-            "listen_address": "127.0.0.1:22000"},
-        "binary_version": crate::daemon::CLIENT_VERSION,
-        "binary_hash": crate::linux_bootstrap::BINARY_SHA,
-        "identity": identity,
-    });
-    private::write(
-        &prepared.join("prepared.json"),
-        &serde_json::to_vec(&receipt)?,
-    )?;
-    crate::managed_launch::initialize(&crate::lifecycle::ManagedInstance {
-        home: home.clone(),
-        executable: PathBuf::from("/bin/true").canonicalize()?,
-    })?;
-    let peer = Uuid::new_v4();
-    let (archive_transfer, archive_folder) = received(&archive, ARCHIVE, &identity, peer)?;
-    let (synced_transfer, synced_folder) = received(&synced, SYNCED, &identity, peer)?;
-    {
-        let mut state = rest.lock().unwrap();
-        state["folders"][ARCHIVE] = archive_folder.clone();
-        state["folders"][SYNCED] = synced_folder.clone();
+/// A managed runtime behind the loopback double, with nothing configured yet.
+struct Runtime {
+    _directory: tempfile::TempDir,
+    base: PathBuf,
+    rest: Arc<Mutex<Value>>,
+    identity: DaemonIdentity,
+    config: PathBuf,
+}
+impl Runtime {
+    fn new() -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let prepared = base.join("prepared");
+        let home = prepared.join("syncthing");
+        private::directory(&prepared)?;
+        private::directory(&home)?;
+        let rest = Arc::new(Mutex::new(json!({
+            "folders": {},
+            "devices": {"sender": {"deviceID":"sender","addresses":["dynamic"],"introducer":true}},
+            "mutations": [],
+        })));
+        let address = serve(rest.clone())?;
+        let config = home.join("config.xml");
+        private::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>fixture-key</apikey></gui></configuration>"#).as_bytes())?;
+        private::write(&home.join("cert.pem"), b"fixture certificate")?;
+        let identity = DaemonIdentity {
+            config_file: config.canonicalize()?,
+            device_id: "receiver".into(),
+            certificate_hash: format!("{:x}", Sha256::digest(b"fixture certificate")),
+        };
+        let receipt = json!({
+            "request": {"executable": base.join("syncthing"), "rest_address": address,
+                "listen_address": "127.0.0.1:22000"},
+            "binary_version": crate::daemon::CLIENT_VERSION,
+            "binary_hash": crate::linux_bootstrap::BINARY_SHA,
+            "identity": identity,
+        });
+        private::write(
+            &prepared.join("prepared.json"),
+            &serde_json::to_vec(&receipt)?,
+        )?;
+        crate::managed_launch::initialize(&crate::lifecycle::ManagedInstance {
+            home,
+            executable: PathBuf::from("/bin/true").canonicalize()?,
+        })?;
+        Ok(Self {
+            _directory: directory,
+            base,
+            rest,
+            identity,
+            config,
+        })
     }
-    // Both folders were received writable; the archive lifecycle arrived later
-    // through Sync itself, as the vault's own descriptor.
-    for (id, root) in [(ARCHIVE, &archive), (SYNCED, &synced)] {
-        drop(crate::managed_launch::configuration(&identity, id, root)?);
+    fn mutations(&self) -> Value {
+        self.rest.lock().unwrap()["mutations"].clone()
     }
-    std::fs::write(
-        archive.join(".okilum/vault.json"),
-        br#"{"version":1,"lifecycle":{"state":"archive","read_only":true}}"#,
-    )?;
-    assert!(
-        okilum_write_authority::operation(&archive)
-            .err()
-            .is_some_and(|error| error.to_string().contains("read-only archive")),
-        "control: write admission refuses the archive"
-    );
-
-    // Runtime-wide effects keep every folder's admission, without a write
-    // target for the archive.
-    drop(crate::managed_launch::runtime_configuration(&identity)?);
-    for root in [&archive, &synced] {
-        let hold =
-            okilum_write_authority::Authority::for_root(root)?.begin_drain("fixture-drain")?;
-        assert!(
-            crate::managed_launch::runtime_configuration(&identity).is_err(),
-            "a local drain hold still refuses runtime-wide effects"
-        );
-        let token = hold.token().clone();
-        hold.release(&token)?;
+    /// Configure `id` at `root` and register it while it is still writable:
+    /// an archive lifecycle arrives later through Sync, as the vault's own
+    /// descriptor.
+    fn configure(&self, id: &str, root: &Path, folder: Value) -> Result<()> {
+        self.rest.lock().unwrap()["folders"][id] = folder;
+        drop(crate::managed_launch::configuration(
+            &self.identity,
+            id,
+            root,
+        )?);
+        Ok(())
     }
-
-    let controller = Controller::open(base.join("direct"), vec![config.clone()])?;
-    let public = wire::public(&wire::random()?)?;
-    {
+    /// A received vault at `base/id`, configured and registered writable.
+    fn receive(&self, id: &str, peer: Uuid) -> Result<(PathBuf, Transfer, Value)> {
+        let root = self.base.join(id);
+        std::fs::create_dir(&root)?;
+        let (transfer, folder) = received(&root, id, &self.identity, peer)?;
+        self.configure(id, &root, folder.clone())?;
+        Ok((root, transfer, folder))
+    }
+    /// A controller that paired with `peer` and received `transfers`, each
+    /// attached as an existing vault.
+    fn controller(&self, peer: Uuid, transfers: Vec<Transfer>) -> Result<Controller> {
+        let controller = Controller::open(self.base.join("direct"), vec![self.config.clone()])?;
+        let public = wire::public(&wire::random()?)?;
+        let mut attached = Vec::new();
+        for transfer in &transfers {
+            attached.push(inspect_existing(
+                std::slice::from_ref(&self.config),
+                &transfer.path,
+            )?);
+        }
         let mut db = controller.shared.db.lock().unwrap();
         db.peers.insert(
             peer,
@@ -230,20 +234,58 @@ fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
                 public,
                 key: [0; 32],
                 endpoint: "127.0.0.1:9".parse()?,
-                allowed: vec![ARCHIVE.into(), SYNCED.into()],
+                allowed: transfers.iter().map(|t| t.vault.clone()).collect(),
                 syncthing_device: Some("sender".into()),
                 addresses: vec!["tcp://192.0.2.10:22000".into()],
             },
         );
-        db.transfers.push(archive_transfer);
-        db.transfers.push(synced_transfer);
+        db.transfers.extend(transfers);
+        db.attached.extend(attached);
+        drop(db);
+        Ok(controller)
     }
-    for root in [&archive, &synced] {
-        let attached = inspect_existing(std::slice::from_ref(&config), root)?;
-        controller.shared.db.lock().unwrap().attached.push(attached);
-    }
-    let mutations = || rest.lock().unwrap()["mutations"].clone();
+}
+/// The archive descriptor alone: the filesystem stays writable.
+fn archive(root: &Path) -> Result<()> {
+    std::fs::write(
+        root.join(".okilum/vault.json"),
+        br#"{"version":1,"lifecycle":{"state":"archive","read_only":true}}"#,
+    )?;
+    assert!(
+        okilum_write_authority::operation(root)
+            .err()
+            .is_some_and(|error| error.to_string().contains("read-only archive")),
+        "control: write admission refuses the archive"
+    );
+    Ok(())
+}
 
+#[test]
+fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let runtime = Runtime::new()?;
+    let identity = &runtime.identity;
+    let peer = Uuid::new_v4();
+    let (archive, archive_transfer, archive_folder) = runtime.receive(ARCHIVE, peer)?;
+    let (synced, synced_transfer, _) = runtime.receive(SYNCED, peer)?;
+    self::archive(&archive)?;
+
+    // Runtime-wide effects keep every folder's admission, without a write
+    // target for the archive.
+    drop(crate::managed_launch::runtime_configuration(identity)?);
+    for root in [&archive, &synced] {
+        let hold =
+            okilum_write_authority::Authority::for_root(root)?.begin_drain("fixture-drain")?;
+        assert!(
+            crate::managed_launch::runtime_configuration(identity).is_err(),
+            "a local drain hold still refuses runtime-wide effects"
+        );
+        let token = hold.token().clone();
+        hold.release(&token)?;
+    }
+
+    let controller = runtime.controller(peer, vec![archive_transfer, synced_transfer])?;
     let snapshot = controller.refresh()?;
     assert!(
         snapshot.policy_warnings.is_empty(),
@@ -258,19 +300,22 @@ fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
     // The address hint applied under the runtime admission; the synced vault's
     // include was published and rescanned. Nothing touched the archive folder.
     assert_eq!(
-        mutations(),
+        runtime.mutations(),
         json!([
             "PATCH /rest/config/devices/sender",
             format!("POST /rest/db/scan?folder={SYNCED}"),
         ])
     );
     assert_eq!(
-        rest.lock().unwrap()["devices"]["sender"]["addresses"],
+        runtime.rest.lock().unwrap()["devices"]["sender"]["addresses"],
         json!(["dynamic", "tcp://192.0.2.10:22000"])
     );
     let local = shared_ignores::pre_staging_copy();
     assert_eq!(std::fs::read_to_string(archive.join(".stignore"))?, local);
-    assert_eq!(rest.lock().unwrap()["folders"][ARCHIVE], archive_folder);
+    assert_eq!(
+        runtime.rest.lock().unwrap()["folders"][ARCHIVE],
+        archive_folder
+    );
     let upgraded = std::fs::read_to_string(synced.join(".stignore"))?;
     assert!(
         upgraded.starts_with(shared_ignores::INCLUDE) && upgraded.ends_with(&local),
@@ -289,7 +334,159 @@ fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
     // Steady state: a second refresh changes nothing and still reports nothing.
     let snapshot = controller.refresh()?;
     assert!(snapshot.policy_warnings.is_empty());
-    assert_eq!(mutations().as_array().unwrap().len(), 2);
+    assert_eq!(runtime.mutations().as_array().unwrap().len(), 2);
+    controller.shutdown();
+    Ok(())
+}
+
+/// Post-merge review of #3768: the configured path reaches the vault through a
+/// symlink inside an archive, but the vault itself sits under a folder whose
+/// lifecycle descriptor is malformed. Write admission checks the canonical
+/// lifecycle first and refuses it; runtime-wide effects must refuse it too,
+/// not hold it as an archive without a write target.
+#[test]
+fn issue3764_archive_symlink_does_not_mask_an_unverifiable_lifecycle() -> Result<()> {
+    use okilum_write_authority::vault_descriptor::{Lifecycle, ARCHIVE_MARKER};
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let runtime = Runtime::new()?;
+    let archive = runtime.base.join("archive");
+    let unverifiable = runtime.base.join("unverifiable");
+    let vault = unverifiable.join("shelf/vault");
+    std::fs::create_dir(&archive)?;
+    std::fs::create_dir_all(&vault)?;
+    // Only an intermediate component is a symlink, so the folder root and its
+    // identity still match the managed binding. The malformed descriptor is
+    // an ancestor of the canonical vault only, never of the configured path.
+    std::os::unix::fs::symlink(unverifiable.join("shelf"), archive.join("linked"))?;
+    let configured = archive.join("linked/vault");
+    runtime.configure(
+        "linked",
+        &configured,
+        json!({"id":"linked","label":"linked","path":configured,"type":"sendreceive",
+            "paused":false,"devices":[{"deviceID":"receiver"}]}),
+    )?;
+    drop(crate::managed_launch::runtime_configuration(
+        &runtime.identity,
+    )?);
+
+    std::fs::write(archive.join(ARCHIVE_MARKER), b"")?;
+    std::fs::create_dir(unverifiable.join(".okilum"))?;
+    std::fs::write(unverifiable.join(".okilum/vault.json"), b"{not json")?;
+    // Controls: lexically the path is inside an archive, while its canonical
+    // vault's lifecycle cannot be verified, which write admission reports.
+    assert!(Lifecycle::archived(&configured));
+    let refused = okilum_write_authority::operation(&configured)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{refused:#}").contains("lifecycle cannot be verified"),
+        "{refused:#}"
+    );
+
+    assert!(!crate::admission::read_only_archive(&configured));
+    let error = crate::managed_launch::runtime_configuration(&runtime.identity)
+        .err()
+        .expect("runtime-wide effects refuse the unverifiable vault");
+    assert!(
+        format!("{error:#}").contains("lifecycle cannot be verified"),
+        "{error:#}"
+    );
+    assert_eq!(runtime.mutations(), json!([]));
+    Ok(())
+}
+
+/// Post-merge review of #3768: versioning governs cleanup of `.stversions`.
+/// A received archive whose versioning differs from its recorded retention,
+/// with the change already journaled, keeps it through refresh, and an
+/// explicit retention choice is refused.
+#[test]
+fn issue3764_refresh_and_retention_leave_archive_versioning() -> Result<()> {
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let runtime = Runtime::new()?;
+    let peer = Uuid::new_v4();
+    let (archive, mut archive_transfer, archive_folder) = runtime.receive(ARCHIVE, peer)?;
+    archive_transfer.history.days = history::RetentionDays::try_from(90)?;
+    assert!(
+        archive_transfer.history.prepare(&archive_folder)?,
+        "control: the recorded retention needs a versioning PATCH"
+    );
+    self::archive(&archive)?;
+    let controller = runtime.controller(peer, vec![archive_transfer])?;
+
+    let snapshot = controller.refresh()?;
+    assert!(
+        snapshot.history_warnings.is_empty(),
+        "{:?}",
+        snapshot
+            .history_warnings
+            .iter()
+            .map(|w| &w.message)
+            .collect::<Vec<_>>()
+    );
+    let error = controller
+        .set_history_retention(&archive, history::RetentionDays::try_from(30)?)
+        .expect_err("an explicit retention choice refuses the archive");
+    assert!(error.to_string().contains("read-only archive"), "{error:#}");
+    assert_eq!(
+        runtime.mutations(),
+        json!(["PATCH /rest/config/devices/sender"]),
+        "only the runtime-wide address hint; no versioning PATCH"
+    );
+    assert_eq!(
+        runtime.rest.lock().unwrap()["folders"][ARCHIVE],
+        archive_folder
+    );
+    let db = controller.shared.db.lock().unwrap();
+    let saved = db.transfers.iter().find(|t| t.vault == ARCHIVE).unwrap();
+    assert!(saved.history.has_pending(), "the journaled change waits");
+    assert_eq!(u64::from(saved.history.days.days()), 90);
+    drop(db);
+    controller.shutdown();
+    Ok(())
+}
+
+/// Post-merge review of #3768: Save shared ignores on an attached vault whose
+/// archive lifecycle is only its descriptor, with writable files, changes
+/// neither `.okilum/sync-ignore` nor `.stignore`, and asks for no rescan.
+#[test]
+fn issue3764_save_shared_ignores_refuses_a_descriptor_only_archive() -> Result<()> {
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let runtime = Runtime::new()?;
+    let peer = Uuid::new_v4();
+    let (archive, archive_transfer, _) = runtime.receive(ARCHIVE, peer)?;
+    let (synced, synced_transfer, _) = runtime.receive(SYNCED, peer)?;
+    self::archive(&archive)?;
+    let controller = runtime.controller(peer, vec![archive_transfer, synced_transfer])?;
+    let files = |root: &Path| -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            std::fs::read(root.join(shared_ignores::POLICY_PATH))?,
+            std::fs::read(root.join(".stignore"))?,
+        ))
+    };
+
+    // Control: the same save on the writable vault publishes the include.
+    let before = files(&synced)?;
+    let preview = controller.preview_ignore_policy(&synced)?;
+    controller.apply_ignore_policy(&preview, &preview.text)?;
+    assert_ne!(files(&synced)?, before, "control: the save writes");
+    assert_eq!(
+        runtime.mutations(),
+        json!([format!("POST /rest/db/scan?folder={SYNCED}")])
+    );
+
+    let metadata = std::fs::metadata(archive.join(".stignore"))?;
+    assert!(!metadata.permissions().readonly(), "writable filesystem");
+    let before = files(&archive)?;
+    let preview = controller.preview_ignore_policy(&archive)?;
+    let error = controller
+        .apply_ignore_policy(&preview, &preview.text)
+        .expect_err("an explicit save refuses the archive");
+    assert!(error.to_string().contains("read-only archive"), "{error:#}");
+    assert_eq!(files(&archive)?, before);
+    assert_eq!(runtime.mutations().as_array().unwrap().len(), 1);
     controller.shutdown();
     Ok(())
 }

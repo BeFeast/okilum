@@ -2835,6 +2835,65 @@ fn issue3764_share_on_synced_vault_next_to_archive_opens_existing_review(cx: &mu
     controller.shutdown();
 }
 
+/// Post-merge review of #3768: Settings opened before this computer had any
+/// Sync connection keeps its controller. Once a connection exists, Share on a
+/// vault Syncthing syncs routes to Inspect on that same controller, which must
+/// see the discovered configuration instead of the empty one it opened with.
+#[cfg(unix)]
+#[test]
+fn issue3764_reused_controller_adopts_discovered_connections() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let access = okilum_t3::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let state = base.join("direct");
+    let opened = super::open_or_reuse(None, &state, &[])?;
+    assert!(opened.configuration_paths()?.is_empty());
+
+    let vault = base.join("synced-vault");
+    std::fs::create_dir_all(vault.join(".stfolder"))?;
+    let address = issue3764_rest(
+        serde_json::json!([{"id":"synced-vault","label":"synced-vault",
+        "path":vault,"type":"sendreceive","paused":false,"devices":[{"deviceID":"local-device"}]}]),
+    );
+    let home = base.join("connection");
+    std::fs::create_dir(&home)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    let config = home.join("config.xml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic-fixture-key</apikey></gui></configuration>"#
+        ),
+    )?;
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+    let configs = vec![config];
+    // Control: the empty inventory the controller opened with cannot inspect it.
+    assert!(direct::inspect_existing(&opened.configuration_paths()?, &vault).is_err());
+
+    let reused = super::open_or_reuse(Some(opened.clone()), &state, &configs)?;
+    assert_eq!(
+        opened.configuration_paths()?,
+        configs,
+        "the same controller adopts the connection"
+    );
+    let routed = super::route_existing_share(&reused, Operation::Share(vault.clone()))?;
+    let Operation::Inspect(path) = routed else {
+        panic!("Share on a synced vault opens the existing-vault review");
+    };
+    let inspected = direct::inspect_existing(&reused.configuration_paths()?, &path)?;
+    assert_eq!(inspected.path, vault);
+
+    // A controller with its own connections keeps them.
+    let other = base.join("other/config.xml");
+    super::open_or_reuse(Some(reused.clone()), &state, std::slice::from_ref(&other))?;
+    assert_eq!(reused.configuration_paths()?, configs);
+    reused.shutdown();
+    Ok(())
+}
+
 #[test]
 fn issue3764_read_only_archive_error_names_the_archive() {
     let message = user_error(
