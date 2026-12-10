@@ -12,6 +12,7 @@ outside_note: |
 
   The outside document contains the word outsidequartz.
 region: [280, 80, 1070, 650]
+# Check the startup explanation in the first ready frame.
 ready_text: Linked from outside this vault
 wait_for_vault: 20
 rig:
@@ -22,7 +23,6 @@ generate:
     outside: true
 steps:
   - id: startup-refuses
-    text: Linked from outside this vault
     text_absent: [External document, outsidequartz]
   - id: select-start
     click: [58, 166]
