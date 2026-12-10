@@ -10,6 +10,7 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+pub mod encoding_notice;
 pub mod extra_blank_line_hints;
 pub mod hooks;
 pub mod markdown_style;

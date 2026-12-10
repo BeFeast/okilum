@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn project(schema: &FieldSchema, source: Source<'_>) -> NoteRecord {
-    let text = String::from_utf8_lossy(source.bytes);
     let path = schema.layout.project(source.path);
     let mut row = NoteRecord {
         path: source.path.to_owned(),
@@ -29,6 +28,13 @@ pub(crate) fn project(schema: &FieldSchema, source: Source<'_>) -> NoteRecord {
         findings: Vec::new(),
     };
 
+    let (text, _) = match crate::text_encoding::decode(source.bytes) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            row.finding("fields/invalid", "source", error.to_string());
+            return row;
+        }
+    };
     if path.legacy {
         row.finding(
             "fields/legacy-path",

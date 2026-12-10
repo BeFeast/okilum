@@ -357,7 +357,7 @@ impl OutsideNoteLinks {
             note.check_link(&vault_root.join(rel))
         });
         self.check(rel, result).map_err(|_| refused())?;
-        Ok(crate::vault::display_note_from_bytes(bytes)?)
+        Ok(crate::vault::display_note_from_bytes(&bytes))
     }
 }
 

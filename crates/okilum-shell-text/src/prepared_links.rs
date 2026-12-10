@@ -9,8 +9,7 @@ pub type SnippetLinks = Vec<(std::ops::Range<usize>, String)>;
 
 pub fn read_heading_source(vault: &Vault, rel: &str) -> std::io::Result<String> {
     let bytes = okilum_core::vault::read_note_source_bytes(&vault.root, &vault.root.join(rel))?;
-    String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    Ok(okilum_core::text_encoding::decode(&bytes)?.0.into_owned())
 }
 
 /// Add click destinations to the visible Reader's unresolved links using
@@ -243,7 +242,7 @@ pub struct PreparedDocument {
     /// Display title derived from the same source as the note body.
     pub title: Option<String>,
     pub canonical_source: Option<Arc<str>>,
-    pub encoding_damaged: bool,
+    pub encoding: okilum_core::text_encoding::TextEncoding,
     /// Shipped content with no on-disk note, even when a view path is assigned.
     pub built_in: bool,
     pub source: String,
@@ -262,8 +261,8 @@ impl From<okilum_core::render::ReaderDocument> for PreparedDocument {
             unavailable_reason: None,
             outside_link: false,
             title: okilum_core::note_title::from_bytes(document.canonical_source.as_bytes()),
-            canonical_source: (!document.encoding_damaged).then_some(document.canonical_source),
-            encoding_damaged: document.encoding_damaged,
+            canonical_source: (!document.encoding.read_only()).then_some(document.canonical_source),
+            encoding: document.encoding,
             built_in: false,
             source: document.rendered,
             original: Some(document.original_body),
@@ -283,7 +282,7 @@ impl PreparedDocument {
     ) -> anyhow::Result<Self> {
         let mut document = Self {
             outside_link: true,
-            encoding_damaged: display.encoding_damaged,
+            encoding: display.encoding,
             ..Self::empty()
         };
         if html {
@@ -311,7 +310,7 @@ impl PreparedDocument {
             outside_link: false,
             title: None,
             canonical_source: None,
-            encoding_damaged: false,
+            encoding: Default::default(),
             built_in: false,
             source: String::new(),
             original: Some(String::new()),
@@ -332,7 +331,7 @@ impl PreparedDocument {
         let source = match source {
             Some(text) => okilum_core::vault::DisplayNote {
                 text,
-                encoding_damaged: vault.note_encoding_damaged(rel),
+                encoding: vault.note_encoding(rel),
             },
             None => vault.read_note_display(rel)?,
         };
@@ -340,7 +339,7 @@ impl PreparedDocument {
             unavailable_reason: None,
             outside_link: false,
             title: okilum_core::note_title::from_bytes(source.text.as_bytes()),
-            encoding_damaged: source.encoding_damaged,
+            encoding: source.encoding,
             built_in: false,
             source: okilum_core::render::render_html_from_source(
                 vault,

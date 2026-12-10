@@ -759,7 +759,7 @@ struct Reader {
     /// input has focus. Clicking the text hands focus to the TextView, which
     /// sits under the same key context, so the bindings keep working.
     focus_handle: FocusHandle,
-    note_encoding_damaged: bool,
+    note_encoding: okilum_core::text_encoding::TextEncoding,
     encoding_repair_pending: Option<PathBuf>,
     draft_outline: reader_outline::DraftOutline,
     /// Folder tree over the published inventory (#335). Rebuilt only when the

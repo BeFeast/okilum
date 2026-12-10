@@ -2,7 +2,7 @@
 use comrak::{nodes::NodeValue, parse_document, Arena, Options};
 
 pub fn from_bytes(source: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(source);
+    let (text, _) = crate::text_encoding::decode(source).ok()?;
     let body = crate::render::without_frontmatter(&text);
     // Fast path for the common cases: an unambiguous leading ATX `# Heading` or
     // a body that cannot contain any top-level H1 (ATX or Setext). Any inline
@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     fn reference_from_bytes(source: &[u8]) -> Option<String> {
-        let text = String::from_utf8_lossy(source);
+        let (text, _) = crate::text_encoding::decode(source).ok()?;
         let body = crate::render::without_frontmatter(&text);
         comrak_h1(body).or_else(|| frontmatter_title(&text))
     }

@@ -1,4 +1,5 @@
 use crate::prose::prose_spans;
+use crate::text_encoding::{self, TextEncoding};
 use crate::vault_descriptor::{self, NestedBoundaries};
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -416,10 +417,7 @@ pub(crate) fn cloud_read_error(error: &std::io::Error) -> bool {
         .is_some_and(|source| source.is::<CloudPlaceholder>())
 }
 
-/// What a failed read of a note is called. `read_to_string` reports bytes that are not UTF-8 as
-/// `InvalidData`: the same fact a byte read followed by a UTF-8 check reports as
-/// [`DECODE_NOTE`], so a cold scan and an incremental one describe the same file the same way
-/// (and the Reader can say "text encoding", not "could not be read").
+/// Classify rooted read errors consistently across cold and incremental scans.
 fn read_failure_operation(error: &std::io::Error) -> &'static str {
     if unavailable_link_read_error(error) {
         UNAVAILABLE_NOTE_LINK
@@ -443,14 +441,15 @@ pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
             CloudPlaceholder,
         ));
     }
-    std::fs::read_to_string(path)
+    text_encoding::editable_utf8(std::fs::read(path)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
 }
 
-/// A display projection only: replacement characters never authorize a write.
+/// A display projection only. Editing requires a separate, exact source read.
 #[derive(Debug, Clone)]
 pub struct DisplayNote {
     pub text: String,
-    pub encoding_damaged: bool,
+    pub encoding: TextEncoding,
 }
 
 /// Preserve raw source bytes for Reader snapshots, including malformed UTF-8.
@@ -484,19 +483,21 @@ pub fn read_note_source_prefix(
 }
 
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
-    let bytes = read_source_bytes(path)?;
-    display_note_from_bytes(bytes)
+    Ok(display_note_from_bytes(&read_source_bytes(path)?))
 }
 
-pub(crate) fn display_note_from_bytes(bytes: Vec<u8>) -> std::io::Result<DisplayNote> {
-    Ok(DisplayNote {
-        encoding_damaged: std::str::from_utf8(&bytes).is_err(),
-        text: String::from_utf8_lossy(&bytes).into_owned(),
-    })
+pub(crate) fn display_note_from_bytes(bytes: &[u8]) -> DisplayNote {
+    let (text, encoding) = text_encoding::display(bytes);
+    DisplayNote {
+        text: text.into_owned(),
+        encoding,
+    }
 }
 
 fn read_display_in_vault(root: &Path, path: &Path) -> std::io::Result<DisplayNote> {
-    display_note_from_bytes(crate::note_symlink::read_note_bytes(root, path)?)
+    Ok(display_note_from_bytes(
+        &crate::note_symlink::read_note_bytes(root, path)?,
+    ))
 }
 
 /// Scan-admitted browser metadata. Identity is the complete root-relative path.
@@ -716,6 +717,7 @@ pub struct Vault {
     non_directory_paths: HashSet<String>,
     symlink_paths: HashSet<String>,
     unavailable_links: std::collections::BTreeSet<String>,
+    utf16_notes: std::collections::BTreeSet<String>,
     pub(crate) graph_root: Option<PathBuf>,
     pub(crate) graph_os_paths: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<String>>>>,
     /// Attachment suffix lookup for this exact inventory (#2803).
@@ -765,6 +767,7 @@ impl Vault {
             && self.non_directory_paths == other.non_directory_paths
             && self.symlink_paths == other.symlink_paths
             && self.unavailable_links == other.unavailable_links
+            && self.utf16_notes == other.utf16_notes
             && self.graph_root == other.graph_root
     }
 
@@ -780,18 +783,18 @@ impl Vault {
         let mut vault = Self::scan_metadata_with(root, checkpoint)?;
         let mut unreadable = Vec::new();
         let mut cloud_placeholders = Vec::new();
-        vault.build_backlinks_from(checkpoint, |path| {
-            let path = root.join(path);
-            match read_display_in_vault(root, &path) {
-                Ok(source) => {
-                    if source.encoding_damaged {
-                        unreadable.push(UnreadableEntry {
-                            path,
-                            operation: DECODE_NOTE,
-                            error: "Invalid UTF-8; displayed with replacement characters".into(),
-                        });
+        let mut utf16_notes = std::collections::BTreeSet::new();
+        vault.build_backlinks_from(checkpoint, |rel| {
+            let path = root.join(rel);
+            match crate::note_symlink::read_note_bytes(root, &path).and_then(|bytes| {
+                let (text, encoding) = text_encoding::decode(&bytes)?;
+                Ok((text.into_owned(), encoding))
+            }) {
+                Ok((text, encoding)) => {
+                    if encoding == TextEncoding::Utf16 {
+                        utf16_notes.insert(rel.to_owned());
                     }
-                    Some(source.text)
+                    Some(text)
                 }
                 Err(error) if cloud_read_error(&error) || cloud_placeholder(&path) => {
                     cloud_placeholders.push(path);
@@ -807,6 +810,7 @@ impl Vault {
                 }
             }
         })?;
+        vault.utf16_notes = utf16_notes;
         vault.unreadable.extend(unreadable);
         vault.cloud_placeholders.extend(cloud_placeholders);
         vault.finish_scan_report();
@@ -831,28 +835,20 @@ impl Vault {
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
         let mut vault = Self::scan_metadata_with(root, checkpoint)?;
         let mut sources = HashMap::with_capacity(vault.notes.len());
-        for (count, note) in vault.notes.iter().enumerate() {
+        for count in 0..vault.notes.len() {
             checkpoint("Reading notes", count)?;
-            let path = root.join(&note.path);
+            let rel = vault.notes[count].path.clone();
+            let path = root.join(&rel);
             if cloud_placeholder(&path) {
                 vault.cloud_placeholders.push(path);
                 continue;
             }
             let result = read(&path);
             match result {
-                Ok(bytes) => match std::str::from_utf8(&bytes) {
-                    Ok(_) => {
-                        sources.insert(note.path.clone(), bytes);
-                    }
-                    Err(error) => {
-                        vault.unreadable.push(UnreadableEntry {
-                            path,
-                            operation: DECODE_NOTE,
-                            error: error.to_string(),
-                        });
-                        sources.insert(note.path.clone(), bytes);
-                    }
-                },
+                Ok(bytes) => {
+                    vault.add_note_encoding(&rel, &bytes);
+                    sources.insert(rel, bytes);
+                }
                 Err(error) if cloud_read_error(&error) => vault.cloud_placeholders.push(path),
                 Err(error) => vault.unreadable.push(UnreadableEntry {
                     error: read_error(&path, &error),
@@ -865,7 +861,8 @@ impl Vault {
         vault.build_backlinks_from(checkpoint, |path| {
             sources
                 .get(path)
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .and_then(|bytes| text_encoding::decode(bytes).ok())
+                .map(|(text, _)| text.into_owned())
         })?;
         Ok((vault, sources))
     }
@@ -1151,6 +1148,7 @@ impl Vault {
             non_directory_paths,
             symlink_paths,
             unavailable_links,
+            utf16_notes: Default::default(),
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
@@ -1370,6 +1368,7 @@ impl Vault {
             non_directory_paths: HashSet::new(),
             symlink_paths: HashSet::new(),
             unavailable_links: Default::default(),
+            utf16_notes: Default::default(),
             graph_root: None,
             graph_os_paths: Default::default(),
             attachment_index: Default::default(),
@@ -1580,24 +1579,54 @@ impl Vault {
 
     pub fn read_note(&self, rel: &str) -> Result<String> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        Ok(self.read_note_display(rel)?.text)
+        let bytes = read_note_source_bytes(&self.root, &self.root.join(rel))?;
+        let (text, _) = text_encoding::decode(&bytes).map_err(std::io::Error::from)?;
+        Ok(text.into_owned())
     }
 
     pub fn read_note_display(&self, rel: &str) -> Result<DisplayNote> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
         let path = self.root.join(rel);
-        crate::open_diagnostics::fs(|| {
-            display_note_from_bytes(crate::note_symlink::read_note_bytes(&self.root, &path)?)
-        })
-        .with_context(|| format!("read {rel}"))
+        crate::open_diagnostics::fs(|| read_display_in_vault(&self.root, &path))
+            .with_context(|| format!("read {rel}"))
     }
 
     /// Encoding information captured with a cached display source.
-    pub fn note_encoding_damaged(&self, rel: &str) -> bool {
+    pub fn note_encoding(&self, rel: &str) -> TextEncoding {
+        if self.utf16_notes.contains(rel) {
+            return TextEncoding::Utf16;
+        }
         let path = self.root.join(rel);
-        self.unreadable.iter().any(|item| {
+        if self.unreadable.iter().any(|item| {
             item.path == path && is_note_encoding_diagnostic(item.operation, &item.error)
-        })
+        }) {
+            TextEncoding::Unsupported
+        } else {
+            TextEncoding::Utf8
+        }
+    }
+
+    fn record_note_encoding(&mut self, rel: &str, bytes: &[u8]) {
+        let path = self.root.join(rel);
+        self.unreadable.retain(|item| {
+            item.path != path || !is_note_encoding_diagnostic(item.operation, &item.error)
+        });
+        self.utf16_notes.remove(rel);
+        self.add_note_encoding(rel, bytes);
+    }
+
+    fn add_note_encoding(&mut self, rel: &str, bytes: &[u8]) {
+        match text_encoding::decode(bytes) {
+            Ok((_, TextEncoding::Utf16)) => {
+                self.utf16_notes.insert(rel.to_owned());
+            }
+            Err(error) => self.unreadable.push(UnreadableEntry {
+                path: self.root.join(rel),
+                operation: DECODE_NOTE,
+                error: error.to_string(),
+            }),
+            _ => {}
+        }
     }
 
     /// Resolve a wikilink target ("Note", "Dir/Note", "Note#Heading", with any
@@ -2846,7 +2875,7 @@ mod preimage_visibility_tests {
                 .all(|entry| entry.path != root.join("._Note.md")),
             "metadata is excluded before it can become an encoding diagnostic"
         );
-        assert!(!vault.note_encoding_damaged("._Note.md"));
+        assert!(!vault.note_encoding("._Note.md").read_only());
         assert!(
             vault.read_note_display("._Note.md").is_err(),
             "explicit display cannot offer Repair for a sidecar"
@@ -2855,7 +2884,8 @@ mod preimage_visibility_tests {
             vault
                 .read_note_display("Damaged.md")
                 .unwrap()
-                .encoding_damaged,
+                .encoding
+                .read_only(),
             "positive control: genuine invalid UTF-8 remains repairable"
         );
         let cached = Vault::from_note_paths(["._Note.md".into(), "Note.md".into()]);

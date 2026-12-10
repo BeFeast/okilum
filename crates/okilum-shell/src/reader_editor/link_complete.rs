@@ -668,10 +668,13 @@ fn metadata_prefix(root: &std::path::Path, path: &std::path::Path) -> std::io::R
     }
     #[cfg(test)]
     METADATA_READS.with(|reads| reads.set(reads.get() + 1));
-    let bytes = okilum_core::vault::read_note_source_prefix(root, path, MAX_METADATA_BYTES)?;
-    // A prefix can end mid-codepoint after a complete frontmatter block.
-    let end = std::str::from_utf8(&bytes).map_or_else(|error| error.valid_up_to(), |_| bytes.len());
-    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    let bytes = okilum_core::vault::read_note_source_prefix(root, path, MAX_METADATA_BYTES + 1)?;
+    Ok(okilum_core::text_encoding::decode_prefix(
+        &bytes[..bytes.len().min(MAX_METADATA_BYTES)],
+        bytes.len() > MAX_METADATA_BYTES,
+    )?
+    .0
+    .into_owned())
 }
 
 fn type_badge(text: &str) -> Option<String> {

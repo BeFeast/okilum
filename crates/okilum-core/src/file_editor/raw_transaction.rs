@@ -21,6 +21,10 @@ pub(super) struct ByteTransaction {
 impl FileEditor {
     pub fn repair_encoding(path: &Path, state: &Path) -> Result<Save> {
         let original = fs::read(path)?;
+        anyhow::ensure!(
+            !crate::text_encoding::has_utf16_bom(&original),
+            crate::text_encoding::UTF16_READ_ONLY
+        );
         if std::str::from_utf8(&original).is_ok() {
             return Ok(Save::Conflict);
         }

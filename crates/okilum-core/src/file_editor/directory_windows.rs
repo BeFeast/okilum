@@ -40,10 +40,7 @@ impl Directory {
     }
     pub fn read(&self, name: &OsStr) -> Result<(String, crate::windows_files::Identity)> {
         let (bytes, identity) = self.read_bytes(name)?;
-        Ok((
-            String::from_utf8(bytes).context("Only lossless UTF-8 source editing is supported")?,
-            identity,
-        ))
+        Ok((crate::text_encoding::editable_utf8(bytes)?, identity))
     }
     pub fn read_bytes(&self, name: &OsStr) -> Result<(Vec<u8>, crate::windows_files::Identity)> {
         let native = self.pin()?;

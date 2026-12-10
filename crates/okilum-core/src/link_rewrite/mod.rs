@@ -1111,7 +1111,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sidecars_stay_excluded_and_invalid_utf8_remains_searchable_without_rewriting() {
+    fn sidecars_and_unsupported_encodings_are_excluded_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir(root.join("Work")).unwrap();
@@ -1135,7 +1135,7 @@ mod tests {
             .unreadable
             .iter()
             .any(|n| n.path.ends_with("invalid.md")));
-        assert_eq!(vault.backlinks("from.md").len(), 2);
+        assert_eq!(vault.backlinks("from.md").len(), 1);
         let (warm, snapshot, _) =
             crate::vault::warm::reconcile(root, None, false, &mut |_, _| Ok(())).unwrap();
         assert!(!warm.entries.iter().any(|n| n.path.contains("._")));
@@ -1147,12 +1147,12 @@ mod tests {
             .unreadable
             .iter()
             .any(|entry| entry.path.ends_with("invalid.md")));
-        assert_eq!(warm.backlinks("from.md").len(), 2);
+        assert_eq!(warm.backlinks("from.md").len(), 1);
         let index = tempfile::tempdir().unwrap();
         let search = crate::search::Searcher::build(&vault, index.path()).unwrap();
         assert!(!search.search("ordinaryneedle", 10).unwrap().is_empty());
         assert!(search.search("sidecarneedle", 10).unwrap().is_empty());
-        assert_eq!(search.search("badneedle", 10).unwrap().len(), 1);
+        assert!(search.search("badneedle", 10).unwrap().is_empty());
         search.update_note(&vault, "._valid.md").unwrap();
         assert!(search.search("sidecarneedle", 10).unwrap().is_empty());
         let preview = Preview::prepare(root, "from.md", "to.md").unwrap();
