@@ -5,7 +5,9 @@ The production spawner (crates/okilum-shell-project/src/project_terminal/windows
 is compiled as is and starts the System32 PowerShell in a new console, from a
 working directory that holds a decoy powershell.exe. A PowerShell profile that
 is active only for this control records whether stdin/stdout are console
-handles, which executable runs, and the folder at the first interactive prompt.
+handles, which executable runs, its process working directory (#3756: started
+outside the folder Okilum runs in, and kept after Set-Location) and the folder
+at the first interactive prompt.
 Two negative controls reproduce the #2858 head: std handles plus a new console
 (stdin redirected), and `cmd /c start powershell.exe` from the folder (decoy).
 """
@@ -23,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_ENV = {key: value for key, value in os.environ.items() if key.upper() != 'PSMODULEPATH'}
 PROFILE = r'''
 if ($env:OKILUM_TERMINAL_MARKER_START) {
-    [IO.File]::WriteAllText($env:OKILUM_TERMINAL_MARKER_START, ('{0}|{1}|{2}' -f [Console]::IsInputRedirected, [Console]::IsOutputRedirected, (Get-Process -Id $PID).Path))
+    [IO.File]::WriteAllText($env:OKILUM_TERMINAL_MARKER_START, ('{0}|{1}|{2}|{3}' -f [Console]::IsInputRedirected, [Console]::IsOutputRedirected, [Environment]::CurrentDirectory, (Get-Process -Id $PID).Path))
     function global:prompt {
         [IO.File]::WriteAllText($env:OKILUM_TERMINAL_MARKER_PROMPT, (Get-Location).ProviderPath)
         [Environment]::Exit(0)
@@ -47,13 +49,14 @@ def same(a, b):
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-def run(helper, mode, folder, markers, want):
+def run(helper, mode, folder, markers, want, directory=None):
     for marker in markers.values():
         marker.unlink(missing_ok=True)
     env = dict(BASE_ENV, OKILUM_TERMINAL_MARKER_START=str(markers['start']),
                OKILUM_TERMINAL_MARKER_PROMPT=str(markers['prompt']))
     # The selected folder is the working directory, as Okilum's could be.
-    started = subprocess.run([str(helper), mode, encoded(folder)], cwd=folder, env=env,
+    command = [str(helper), mode, encoded(folder)] + ([str(directory)] if directory else [])
+    started = subprocess.run(command, cwd=folder, env=env,
                              text=True, stdout=subprocess.PIPE, check=True).stdout
     pid = int(started.split('PID ')[1].split()[0])
     deadline = time.monotonic() + 120
@@ -95,15 +98,24 @@ def main():
             if policy in ('Restricted', 'AllSigned', 'Undefined'):
                 powershell('Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force')
 
-            fixed = run(helper, 'console', folder, markers, ['start', 'prompt'])
+            home = temporary / 'home'
+            home.mkdir()
+            fixed = run(helper, 'console', folder, markers, ['start', 'prompt'], home)
             print('console:', fixed, flush=True)
-            stdin, stdout, image = fixed['start'].split('|', 2)
+            stdin, stdout, cwd, image = fixed['start'].split('|', 3)
+            if not same(cwd, home):
+                raise RuntimeError(f'Console PowerShell runs in {cwd}, not the given {home}')
             if (stdin, stdout) != ('False', 'False'):
                 raise RuntimeError(f'Console PowerShell has redirected std handles: {fixed}')
             if not same(image, real):
                 raise RuntimeError(f'Console route ran {image}, not {real}')
             if not same(fixed['prompt'], folder):
                 raise RuntimeError(f'Interactive prompt is in {fixed["prompt"]}, not {folder}')
+
+            inherited = run(helper, 'console-inherit', folder, markers, ['start'])
+            print('console without a directory (pre-#3756):', inherited, flush=True)
+            if not same(inherited['start'].split('|', 3)[2], folder):
+                raise RuntimeError('Negative control: the console did not inherit the launch directory')
 
             redirected = run(helper, 'redirected', folder, markers, ['start'])
             print('redirected (#2858 head):', redirected, flush=True)
@@ -121,8 +133,9 @@ def main():
                 profile.write_bytes(previous)
             if policy in ('Restricted', 'AllSigned', 'Undefined'):
                 powershell(f'Set-ExecutionPolicy -Scope CurrentUser {policy} -Force')
-    print('Open in terminal console fallback: interactive System32 PowerShell PASS; '
-          '#2858 handles and cwd decoy FAIL as required', flush=True)
+    print('Open in terminal console fallback: interactive System32 PowerShell in the given '
+          'directory PASS; inherited directory, #2858 handles and cwd decoy FAIL as required',
+          flush=True)
 
 
 if __name__ == '__main__':

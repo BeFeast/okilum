@@ -88,3 +88,88 @@ editor contents or retain the latest durable recovery draft, including canonical
 conflicts. Failure to protect a draft stops restart before updater arming. Recovery
 copies remain available through the existing Recover notes flow; restart does not
 silently discard an unsaved single-file editor.
+
+## Failed installs after Restart now (#3756)
+
+Velopack's `Update.exe apply` shows no error dialog. If it cannot install the
+package, it starts the previous version again and writes the reason only to
+`%LOCALAPPDATA%\velopack\velopack_BeFeast.Okilum.log`. The usual reason is that
+`<install>\current` cannot be renamed because another process still has it
+open. Velopack stops only the processes whose executable is inside the install
+folder. A process that just has `current` as its working directory is not
+stopped. The rename is retried for about ten seconds, and then the old version
+starts.
+
+### Working directory of programs Okilum starts
+
+Okilum itself runs with `current` as its working directory, because GPUI
+compiles the packaged `gpui-shaders` relative to it. On Windows every program
+Okilum starts that can outlive it begins in the user's profile folder
+(`okilum_shell_platform::child_dir`):
+
+- Open in terminal (the PowerShell console and Windows Terminal routes).
+- Open in an editor, external block editing, and log source editors.
+- Okilum PDF.
+- Open with default app and the Explorer fallback of Reveal (ShellExecuteW
+  with an explicit directory).
+
+PowerShell's `Set-Location` does not change the process working directory, so
+before this an open Okilum terminal blocked every update until it was closed.
+Relative paths in a custom editor, terminal or log-editor command now resolve
+from the profile folder, not from the install folder. The built-in routes pass
+absolute targets.
+
+Remaining exception: GPUI's own `open_url` (links, URLs and other default-app
+calls that go through GPUI) calls ShellExecuteW without a directory. A handler
+that is newly started that way can inherit `current`. Changing that needs a
+`gpui-pre-windows` patch, which needs Oleg's approval.
+
+### Reporting a failed install
+
+Each Restart now creates a random alphanumeric attempt id. The record is kept
+in the Reader state directory of the session that chose Restart now, as
+`windows-update-restart-<id>` (plain text, version 3): from-version,
+to-version, the arming process id, the attempt id, the time, and the length of
+Velopack's log at that moment. The id goes first into Velopack's restart
+arguments as `--update-restart-attempt <id>`. The Reader command line parser
+extracts it with the same rules that consume restore operands, so a restored
+file named `--` or `--update-restart-attempt` cannot hide it, and it is never
+opened as a vault or file.
+
+1. It is written under a temporary name and renamed into place only after
+   Update.exe has started, so a crash or a failed launch reports nothing.
+   Temporary leftovers older than 15 minutes are removed at the next arming.
+2. Only the start whose arguments carry the attempt id claims that id's file,
+   which is Velopack's relaunch. An Okilum opened by hand while Velopack is
+   still retrying leaves the record alone. The claim renames the file to a
+   name unique to the claiming process, then reads and deletes it. Only one
+   start can claim it, and a failed delete cannot report it twice. If the
+   relaunch is forwarded to an already running Okilum, nobody claims the
+   record and it expires.
+3. A start without its own record removes every record that it read as older
+   than 15 minutes, or dated more than a minute in the future. It logs one
+   `expired` event and shows nothing. A newer attempt has another file name,
+   so cleanup never touches it. Leftovers of any kind older than 15 minutes
+   are also removed at the next arming.
+4. Off the UI thread, the start logs an `update_restart` diagnostic event:
+   - `installed`: the new version is running.
+   - `not_installed`: the previous version is running. A message box says the
+     update was not installed. When Velopack reported the folder in use, it asks
+     the person to close the programs Okilum opened before choosing Restart now
+     again.
+   - `unrelated`: another version is running.
+
+For `not_installed`, the start reads at most 256 KiB of Velopack's log written
+after arming. It looks for the Update.exe session whose lines carry one
+`[update:<pid>]` prefix and that logged `Command: Apply` with
+`WaitPid(<arming pid>)`. Velopack starts the old app before it writes its final
+error, so the start re-reads for up to two seconds until that line appears.
+
+- Only that session's WARN/ERROR lines are kept. Every drive, UNC or verbatim
+  path, including Rust-escaped `\\` forms, is replaced by `<path>`. Inside a
+  Debug string (opened by `"`) the path ends at the closing `"`, with `\`
+  escapes skipped. Any other path hides the rest of the line, because `'`,
+  `` ` `` and spaces are valid in Windows names. Lines are then cut to
+  400 characters, and at most 12 lines are kept.
+- When the log is missing, shorter than at arming (rotated), not UTF-8 text
+  (UTF-16 is not parsed), or has no matching session, no lines are attached.

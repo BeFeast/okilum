@@ -1,5 +1,6 @@
 //! Installed Windows releases: policy-controlled download, explicit guarded restart.
 //! Installation ID BeFeast.Okilum deliberately differs from Reader state `okilum`.
+use okilum_shell_platform::windows_update_restart as restart_record;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex, OnceLock,
@@ -134,15 +135,19 @@ fn restart_verified(cx: &mut gpui::App) {
                 }
                 RestartStep::ProtectEditors => crate::reader_update_restart::protect_editors(cx)?,
                 RestartStep::PersistState => crate::reader_ui_state::prepare_for_restart(cx)?,
-                RestartStep::ArmUpdater => arm_verified(&manager, asset, || {
-                    manager.wait_exit_then_apply_updates(
-                        asset,
-                        false,
-                        true,
-                        std::mem::take(&mut restart_args),
-                    )?;
-                    Ok(())
-                })?,
+                RestartStep::ArmUpdater => {
+                    let state = crate::reader_ui_state::state_directory(cx)?;
+                    arm_verified(&manager, asset, || {
+                        let from = manager.get_current_version_as_string();
+                        let id = manager.get_app_id();
+                        let record = restart_record::prepare(&state, &from, &asset.Version, &id)?;
+                        let mut args = record.arguments().to_vec();
+                        args.append(&mut restart_args);
+                        let applied =
+                            manager.wait_exit_then_apply_updates(asset, false, true, args);
+                        Ok(record.finish(applied)?)
+                    })?
+                }
                 RestartStep::Quit => {
                     super::restart_feedback::record(
                         "accepted",
@@ -441,8 +446,14 @@ fn settings() -> bool {
     install() == Install::Installed
 }
 
-pub(super) fn start() {
+pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
     if settings() {
+        // What the last Restart now installed; a silent Velopack rollback is shown (#3756).
+        let state = crate::reader_ui_state::state_directory(cx);
+        if let (Ok(state), Some(running), Ok(manager)) = (state, package_version(), manager()) {
+            let launch = (attempt, running, manager.get_app_id());
+            restart_record::report_in_background(state, launch, super::restart_feedback::record);
+        }
         super::startup_check();
     }
 }
@@ -479,7 +490,7 @@ pub(super) fn set_beta(value: bool) {
                 state().lock().unwrap().observe(None);
             }
         }
-        Err(error) => message(&format!("Could not save update channel: {error}")),
+        Err(error) => restart_record::show(format!("Could not save update channel: {error}")),
     }
 }
 
@@ -749,20 +760,6 @@ fn check_and_download(
                 "No release has been published on the selected channel yet.".into(),
             ))
         }
-    }
-}
-
-fn message(text: &str) {
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = "Okilum Updates".encode_utf16().chain(Some(0)).collect();
-    // The buffers remain alive throughout the synchronous Win32 call.
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK,
-        );
     }
 }
 

@@ -153,15 +153,16 @@ fn launch(project: &okilum_t3::projects::Project) -> anyhow::Result<()> {
     run(command::plan(&initial, &launcher))
 }
 
-/// The process for a plan. It inherits Okilum's own working directory, never
-/// the selected folder: the folder travels as an argument. An AppImage's own
-/// variables are not inherited.
+/// The process for a plan. It never starts in the selected folder: the folder
+/// travels as an argument. On Windows it starts outside Okilum's install
+/// folder (#3756); elsewhere it inherits Okilum's working directory. An
+/// AppImage's own variables are not inherited.
 pub fn process(
     plan: &command::Plan,
     get: impl Fn(&str) -> Option<String>,
 ) -> std::process::Command {
     let mut process = std::process::Command::new(&plan.program);
-    process
+    okilum_shell_platform::child_dir::apply(&mut process)
         .args(&plan.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -183,7 +184,8 @@ fn run(plan: command::Plan) -> anyhow::Result<()> {
     // handles, nothing inherited; the console outlives this launch.
     #[cfg(windows)]
     if plan.new_console {
-        windows_console::spawn(&plan.program, &plan.args)
+        let directory = okilum_shell_platform::child_dir::outside_install();
+        windows_console::spawn(&plan.program, &plan.args, directory.as_deref())
             .with_context(|| format!("Cannot start system terminal {}", plan.program.display()))?;
         return Ok(());
     }

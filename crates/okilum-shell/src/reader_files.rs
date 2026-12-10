@@ -376,11 +376,7 @@ impl Reader {
             let copy = copy.clone();
             menu.item(PopupMenuItem::new("Open with default app").on_click({
                 let path = path.clone();
-                move |_, _, cx| {
-                    if let Ok(url) = url::Url::from_file_path(&path) {
-                        cx.open_url(url.as_str());
-                    }
-                }
+                move |_, _, cx| okilum_shell_platform::child_dir::open_with_default_app(&path, cx)
             }))
             .item(
                 PopupMenuItem::new(label.clone())

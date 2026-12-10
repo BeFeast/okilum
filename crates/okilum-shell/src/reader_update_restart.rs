@@ -404,18 +404,23 @@ mod tests {
         assert!(parse(&["--restore-file-window", "/note.md"]).is_ok());
         assert!(parse(&["--restore-quick-window", "/folder"]).is_err());
         let launched = |args: &[&str]| match parse(args).unwrap() {
-            reader_open::Command::Launch(opts) => opts.restart_windows,
+            reader_open::Command::Launch(o) => (o.restart_windows, o.update_restart_attempt),
             _ => panic!("restart must launch the reader"),
         };
+        // #3756: restore operands named like options never hide the attempt id.
+        let attempt = okilum_shell_platform::windows_update_restart::ATTEMPT_ARGUMENT;
+        let file = "--restore-file-window";
+        let (windows, id) = launched(&[file, "--", file, attempt, attempt, "a"]);
+        assert_eq!((windows.len(), id.as_deref()), (2, Some("a")));
         assert_eq!(
-            launched(&["--restore-quick-window", "/folder", "B/C.md"]),
+            launched(&["--restore-quick-window", "/folder", "B/C.md"]).0,
             vec![Window::Quick {
                 root: "/folder".into(),
                 note: Some("B/C.md".into()),
             }]
         );
         assert_eq!(
-            launched(&["--restore-quick-window", "/folder", ""]),
+            launched(&["--restore-quick-window", "/folder", ""]).0,
             vec![Window::Quick {
                 root: "/folder".into(),
                 note: None,

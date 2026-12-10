@@ -470,6 +470,10 @@ pub(crate) fn parse_args(
                         });
                     continue;
                 }
+                Some("--update-restart-attempt") => {
+                    opts.update_restart_attempt = value()?.into_string().ok();
+                    continue;
+                }
                 Some("--vault") => {
                     explicit_reader = true;
                     explicit_vault = true;

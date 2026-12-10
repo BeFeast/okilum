@@ -126,7 +126,8 @@ pub(super) fn editor_label(cx: &App) -> String {
 }
 
 fn spawn(launch: &Launch) -> anyhow::Result<()> {
-    let mut child = std::process::Command::new(&launch.program)
+    let mut command = std::process::Command::new(&launch.program);
+    let mut child = okilum_shell_platform::child_dir::apply(&mut command)
         .args(&launch.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

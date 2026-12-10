@@ -19,6 +19,8 @@ pub mod draft_shortcut_store;
 // #3566: uninstall's New draft shortcut removal (Linux GNOME/KDE bindings).
 #[cfg(any(target_os = "linux", test))]
 pub mod draft_shortcut_uninstall;
+// #3756: long-lived children start outside the Windows install folder.
+pub mod child_dir;
 pub mod hooks;
 #[cfg(windows)]
 pub mod markdown_handler;
@@ -54,6 +56,10 @@ pub mod windows_cli_path;
 #[cfg(any(windows, test, feature = "test-support"))]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod windows_uninstall;
+// #3756: Restart now reports an update Velopack did not install.
+#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod windows_update_restart;
 
 #[cfg(test)]
 #[allow(dead_code)]

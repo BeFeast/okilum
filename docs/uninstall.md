@@ -167,7 +167,8 @@ newer version, so the uninstall hook that runs is then that build's. Check
 `current\okilum.exe`'s version before uninstalling.
 
 Known residue owned by Windows or Velopack, not by Okilum: Velopack's shared log
-`%LOCALAPPDATA%\velopack\velopack.log` (only written by `Setup.exe`) and
+`%LOCALAPPDATA%\velopack\velopack.log` (written by `Setup.exe`), Update.exe's
+`velopack_BeFeast.Okilum.log` in the same folder, and
 Explorer's `Recent` entries. The acceptance snapshot lists them separately.
 
 ## Linux (Arch package `okilum`)

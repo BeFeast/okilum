@@ -506,6 +506,8 @@ struct Opts {
     existing_path_only: bool,
     /// Exact window set supplied by the updater, independent of launch defaults.
     restart_windows: Vec<reader_update_restart::Window>,
+    /// Windows Restart now attempt this relaunch may report on (#3756).
+    update_restart_attempt: Option<String>,
     /// An explicit CLI/OS open created this empty Markdown file (#1835).
     created_note: bool,
     /// More log files opened with `open_path`, in one view (#1160).
@@ -1570,7 +1572,7 @@ pub fn run() {
         }
         drop(keys_phase);
         let updater_phase = diagnostics.phase("updater_install");
-        updater::install(cx);
+        updater::install(cx, opts.update_restart_attempt.clone());
         drop(updater_phase);
         #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
         appimage_acceptance::install(cx);

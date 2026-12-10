@@ -118,7 +118,10 @@ impl PdfViewer {
             let source = pdf.path.clone();
             menu = menu.item(PopupMenuItem::new("Open in Okilum PDF").on_click(
                 move |_, window, cx| {
-                    if let Err(error) = std::process::Command::new(&program).arg(&source).spawn() {
+                    let mut command = std::process::Command::new(&program);
+                    // Not in Okilum's Windows install folder (#3756).
+                    let command = okilum_shell_platform::child_dir::apply(&mut command);
+                    if let Err(error) = command.arg(&source).spawn() {
                         reader_toast::error(
                             format!("Could not open Okilum PDF: {error}"),
                             window,

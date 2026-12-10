@@ -201,7 +201,7 @@ fn with_startup_window(cx: &App, confirm: impl FnOnce()) {
 }
 
 /// Start Sparkle before the menus are built, so they reflect its availability.
-pub(crate) fn install(_cx: &mut App) {
+pub(crate) fn install(_cx: &mut App, _attempt: Option<String>) {
     restart_feedback::install(_cx);
     crate::reader_settings::install(_cx);
     install_schedule(_cx);
@@ -228,7 +228,7 @@ pub(crate) fn install(_cx: &mut App) {
     whats_new::install(_cx);
     #[cfg(windows)]
     {
-        windows::start();
+        windows::start(_cx, _attempt);
         #[cfg(not(test))]
         windows::refresh_sync_helper(crate::reader_features::access(
             crate::reader_features::Feature::Sync,
