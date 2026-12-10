@@ -3,6 +3,7 @@
 //! its autonomous launch and records folder authority before any REST effect.
 use crate::daemon::DaemonIdentity;
 use anyhow::Result;
+use okilum_write_authority::vault_descriptor::Lifecycle;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Configuration {
@@ -19,7 +20,11 @@ pub(crate) struct Configuration {
 /// one, so the refusal it reports decides: an archive reached lexically through
 /// a symlink never masks an unverifiable lifecycle around the real vault.
 pub(crate) fn read_only_archive(root: &Path) -> bool {
-    use okilum_write_authority::vault_descriptor::Lifecycle;
+    lifecycle(root) == Lifecycle::Archive
+}
+/// The lifecycle write admission reports for `root`: the first refusal on the
+/// canonical vault or an enclosing folder, then on the configured path.
+fn lifecycle(root: &Path) -> Lifecycle {
     let refusal = |directory: &Path| {
         directory
             .ancestors()
@@ -27,10 +32,9 @@ pub(crate) fn read_only_archive(root: &Path) -> bool {
             .find(|lifecycle| *lifecycle != Lifecycle::Writable)
     };
     let canonical = canonical(root);
-    match refusal(&canonical) {
-        Some(lifecycle) => lifecycle == Lifecycle::Archive,
-        None => canonical != root && refusal(root) == Some(Lifecycle::Archive),
-    }
+    refusal(&canonical)
+        .or_else(|| (canonical != root).then(|| refusal(root)).flatten())
+        .unwrap_or(Lifecycle::Writable)
 }
 /// The nearest existing ancestor resolved, with the missing rest appended, as
 /// write admission resolves a destination.
@@ -42,14 +46,17 @@ fn canonical(root: &Path) -> PathBuf {
         })
         .unwrap_or_else(|| root.to_owned())
 }
-/// Explicit Sync changes to a vault's own files or versioning refuse a
-/// read-only archive (#3764), the same refusal write admission reports.
-pub(crate) fn refuse_read_only_archive(root: &Path) -> Result<()> {
-    anyhow::ensure!(
-        !read_only_archive(root),
-        "This vault is a read-only archive: {}",
-        root.display()
-    );
+/// Every Sync change to a vault's own files or versioning, and every write
+/// admission through a saved (possibly enclosing) authority, requires the
+/// vault's own lifecycle to be writable: a read-only archive keeps its archive
+/// refusal, and an unverifiable lifecycle is refused too (#3764). The order and
+/// messages are those of write admission.
+pub(crate) fn ensure_writable_lifecycle(root: &Path) -> Result<()> {
+    let canonical = canonical(root);
+    Lifecycle::check_ancestors(&canonical)?;
+    if canonical != root {
+        Lifecycle::check_ancestors(root)?;
+    }
     Ok(())
 }
 pub(crate) fn configuration(

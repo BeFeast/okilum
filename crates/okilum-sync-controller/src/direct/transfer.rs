@@ -1644,6 +1644,8 @@ impl Controller {
             .create_ignores
             .prepare(&folder, &bytes, &connection.ignores)?
         {
+            // #3764: only a writable lifecycle receives the staging rule.
+            crate::admission::ensure_writable_lifecycle(&transfer.path)?;
             self.save_transfer(transfer)?;
             transfer.create_ignores.apply(
                 &api,
@@ -1760,6 +1762,8 @@ impl Controller {
         let folder = api.folder(&transfer.vault)?;
         validate_owned(transfer, &self.granted(transfer), &folder)?;
         if transfer.history.prepare(&folder)? {
+            // #3764: versioning governs `.stversions` cleanup in the vault.
+            crate::admission::ensure_writable_lifecycle(&transfer.path)?;
             self.save_transfer(transfer)?;
             self.check()?;
             let after = transfer.history.apply(&api, &transfer.vault)?;

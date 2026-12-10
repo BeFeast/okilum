@@ -205,6 +205,15 @@ impl Runtime {
     /// A received vault at `base/id`, configured and registered writable.
     fn receive(&self, id: &str, peer: Uuid) -> Result<(PathBuf, Transfer, Value)> {
         let root = self.base.join(id);
+        self.receive_at(id, root, peer)
+    }
+    /// A received vault at `root`, configured and registered writable.
+    fn receive_at(
+        &self,
+        id: &str,
+        root: PathBuf,
+        peer: Uuid,
+    ) -> Result<(PathBuf, Transfer, Value)> {
         std::fs::create_dir(&root)?;
         let (transfer, folder) = received(&root, id, &self.identity, peer)?;
         self.configure(id, &root, folder.clone())?;
@@ -342,57 +351,157 @@ fn issue3764_read_only_archive_folder_does_not_poison_refresh() -> Result<()> {
 /// Post-merge review of #3768: the configured path reaches the vault through a
 /// symlink inside an archive, but the vault itself sits under a folder whose
 /// lifecycle descriptor is malformed. Write admission checks the canonical
-/// lifecycle first and refuses it; runtime-wide effects must refuse it too,
-/// not hold it as an archive without a write target.
+/// lifecycle first and refuses it; runtime-wide effects and the folder's own
+/// configuration must refuse it too, not hold it as an archive without a write
+/// target. Review of #3770: the same holds when the vault was registered under
+/// an enclosing writer scope, whose saved authority admits only its own root.
 #[test]
 fn issue3764_archive_symlink_does_not_mask_an_unverifiable_lifecycle() -> Result<()> {
     use okilum_write_authority::vault_descriptor::{Lifecycle, ARCHIVE_MARKER};
     let access = okilum_sync::NetworkAccess::new(true);
     let _scope = access.enter();
-    let runtime = Runtime::new()?;
-    let archive = runtime.base.join("archive");
-    let unverifiable = runtime.base.join("unverifiable");
-    let vault = unverifiable.join("shelf/vault");
-    std::fs::create_dir(&archive)?;
-    std::fs::create_dir_all(&vault)?;
-    // Only an intermediate component is a symlink, so the folder root and its
-    // identity still match the managed binding. The malformed descriptor is
-    // an ancestor of the canonical vault only, never of the configured path.
-    std::os::unix::fs::symlink(unverifiable.join("shelf"), archive.join("linked"))?;
-    let configured = archive.join("linked/vault");
-    runtime.configure(
-        "linked",
-        &configured,
-        json!({"id":"linked","label":"linked","path":configured,"type":"sendreceive",
-            "paused":false,"devices":[{"deviceID":"receiver"}]}),
-    )?;
-    drop(crate::managed_launch::runtime_configuration(
-        &runtime.identity,
-    )?);
+    for enclosing in [false, true] {
+        let runtime = Runtime::new()?;
+        let archive = runtime.base.join("archive");
+        let scope = runtime.base.join("scope");
+        let unverifiable = scope.join("unverifiable");
+        let vault = unverifiable.join("shelf/vault");
+        std::fs::create_dir(&archive)?;
+        std::fs::create_dir_all(&vault)?;
+        if enclosing {
+            drop(okilum_write_authority::operation(&scope)?);
+        }
+        // Only an intermediate component is a symlink, so the folder root and
+        // its identity still match the managed binding. The malformed
+        // descriptor is an ancestor of the canonical vault only, never of the
+        // configured path.
+        std::os::unix::fs::symlink(unverifiable.join("shelf"), archive.join("linked"))?;
+        let configured = archive.join("linked/vault");
+        runtime.configure(
+            "linked",
+            &configured,
+            json!({"id":"linked","label":"linked","path":configured,"type":"sendreceive",
+                "paused":false,"devices":[{"deviceID":"receiver"}]}),
+        )?;
+        drop(crate::managed_launch::runtime_configuration(
+            &runtime.identity,
+        )?);
 
-    std::fs::write(archive.join(ARCHIVE_MARKER), b"")?;
-    std::fs::create_dir(unverifiable.join(".okilum"))?;
-    std::fs::write(unverifiable.join(".okilum/vault.json"), b"{not json")?;
-    // Controls: lexically the path is inside an archive, while its canonical
-    // vault's lifecycle cannot be verified, which write admission reports.
-    assert!(Lifecycle::archived(&configured));
-    let refused = okilum_write_authority::operation(&configured)
-        .err()
-        .unwrap();
+        std::fs::write(archive.join(ARCHIVE_MARKER), b"")?;
+        std::fs::create_dir(unverifiable.join(".okilum"))?;
+        std::fs::write(unverifiable.join(".okilum/vault.json"), b"{not json")?;
+        // Controls: lexically the path is inside an archive, while its
+        // canonical vault's lifecycle cannot be verified, which write
+        // admission reports. An enclosing scope's own root stays writable.
+        assert!(Lifecycle::archived(&configured));
+        let refused = okilum_write_authority::operation(&configured)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{refused:#}").contains("lifecycle cannot be verified"),
+            "{refused:#}"
+        );
+        if enclosing {
+            drop(okilum_write_authority::operation(&scope)?);
+        }
+
+        assert!(!crate::admission::read_only_archive(&configured));
+        let error = crate::managed_launch::runtime_configuration(&runtime.identity)
+            .err()
+            .expect("runtime-wide effects refuse the unverifiable vault");
+        assert!(
+            format!("{error:#}").contains("lifecycle cannot be verified"),
+            "enclosing {enclosing}: {error:#}"
+        );
+        let error = crate::managed_launch::configuration(&runtime.identity, "linked", &configured)
+            .err()
+            .expect("the folder's own configuration refuses the unverifiable vault");
+        assert!(
+            format!("{error:#}").contains("lifecycle cannot be verified"),
+            "enclosing {enclosing}: {error:#}"
+        );
+        assert_eq!(runtime.mutations(), json!([]));
+    }
+    Ok(())
+}
+
+/// Review of #3770: a received vault whose own descriptor is malformed, inside
+/// a read-only archive, has an unverifiable lifecycle, not an archive one.
+/// Background ignore and history reconciliation, an explicit retention choice
+/// and Save shared ignores all refuse it before any file write, rescan or
+/// versioning PATCH, and say why.
+#[test]
+fn issue3764_unverifiable_lifecycle_blocks_sync_mutations() -> Result<()> {
+    use okilum_write_authority::vault_descriptor::ARCHIVE_MARKER;
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let runtime = Runtime::new()?;
+    let peer = Uuid::new_v4();
+    let shelf = runtime.base.join("shelf");
+    std::fs::create_dir(&shelf)?;
+    let (vault, mut transfer, folder) = runtime.receive_at("nested", shelf.join("nested"), peer)?;
+    // The recorded retention differs from the folder's versioning: a
+    // reconciliation would PATCH it.
+    transfer.history.days = history::RetentionDays::try_from(90)?;
+    let controller = runtime.controller(peer, vec![transfer])?;
+    std::fs::write(shelf.join(ARCHIVE_MARKER), b"")?;
+    std::fs::write(vault.join(".okilum/vault.json"), b"{not json")?;
+    assert!(!crate::admission::read_only_archive(&vault));
+    let refused = okilum_write_authority::operation(&vault).err().unwrap();
     assert!(
         format!("{refused:#}").contains("lifecycle cannot be verified"),
-        "{refused:#}"
+        "control: write admission refuses it: {refused:#}"
     );
+    let files = || -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((
+            std::fs::read(vault.join(shared_ignores::POLICY_PATH))?,
+            std::fs::read(vault.join(".stignore"))?,
+        ))
+    };
+    let before = files()?;
+    let unverifiable = |message: &str| message.contains("lifecycle cannot be verified");
 
-    assert!(!crate::admission::read_only_archive(&configured));
-    let error = crate::managed_launch::runtime_configuration(&runtime.identity)
-        .err()
-        .expect("runtime-wide effects refuse the unverifiable vault");
+    controller.reconcile_create_ignores()?;
+    controller.reconcile_history()?;
+    let snapshot = controller.snapshot()?;
     assert!(
-        format!("{error:#}").contains("lifecycle cannot be verified"),
-        "{error:#}"
+        snapshot
+            .policy_warnings
+            .iter()
+            .any(|w| w.path == vault && unverifiable(&w.message)),
+        "{:?}",
+        snapshot
+            .policy_warnings
+            .iter()
+            .map(|w| &w.message)
+            .collect::<Vec<_>>()
     );
-    assert_eq!(runtime.mutations(), json!([]));
+    assert!(
+        snapshot
+            .history_warnings
+            .iter()
+            .any(|w| w.path == vault && unverifiable(&w.message)),
+        "{:?}",
+        snapshot
+            .history_warnings
+            .iter()
+            .map(|w| &w.message)
+            .collect::<Vec<_>>()
+    );
+    let error = controller
+        .set_history_retention(&vault, history::RetentionDays::try_from(30)?)
+        .expect_err("an explicit retention choice refuses it");
+    assert!(unverifiable(&format!("{error:#}")), "{error:#}");
+    let preview = controller.preview_ignore_policy(&vault)?;
+    let error = controller
+        .apply_ignore_policy(&preview, &preview.text)
+        .expect_err("an explicit save refuses it");
+    assert!(unverifiable(&format!("{error:#}")), "{error:#}");
+
+    assert_eq!(files()?, before, "no file write");
+    assert_eq!(runtime.mutations(), json!([]), "no rescan or PATCH");
+    assert_eq!(runtime.rest.lock().unwrap()["folders"]["nested"], folder);
+    controller.shutdown();
     Ok(())
 }
 

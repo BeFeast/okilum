@@ -475,6 +475,8 @@ impl Controller {
             .create_ignores
             .prepare(&api.folder(&source.id)?, &bytes, &expected)?
         {
+            // #3764: only a writable lifecycle receives the staging rule.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             source.create_ignores.apply(
                 &api,
@@ -551,6 +553,8 @@ impl Controller {
     fn apply_source_history(&self, source: &mut Source) -> Result<()> {
         let api = self.source_history_binding(source)?;
         if source.history.prepare(&api.folder(&source.id)?)? {
+            // #3764: versioning governs `.stversions` cleanup in the vault.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             self.check()?;
             let after = source.history.apply(&api, &source.id)?;
