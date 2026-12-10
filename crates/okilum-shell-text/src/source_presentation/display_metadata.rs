@@ -10,10 +10,47 @@ pub struct Inline {
     rendered: Arc<tex::Linear>,
 }
 #[derive(Clone)]
+struct ProseItem {
+    range: Range<usize>,
+    rendered: Arc<tex::Linear>,
+}
+#[derive(Clone)]
 struct Prose {
     range: Range<usize>,
+    shift: isize,
     inventory: punctuation::Inventory,
-    rendered: Vec<Inline>,
+    rendered: Arc<[ProseItem]>,
+}
+struct IneligibleStyles<'a> {
+    styles: &'a [source_classifier::StyleSpan],
+    next: usize,
+    active: Vec<Range<usize>>,
+}
+impl<'a> IneligibleStyles<'a> {
+    fn new(styles: &'a [source_classifier::StyleSpan]) -> Self {
+        Self {
+            styles,
+            next: 0,
+            active: Vec::new(),
+        }
+    }
+    fn for_block(&mut self, block: &Range<usize>) -> &[Range<usize>] {
+        self.active.retain(|r| r.end > block.start);
+        while let Some(s) = self.styles.get(self.next) {
+            if s.range.start >= block.end {
+                break;
+            }
+            self.next += 1;
+            if matches!(
+                s.style,
+                Style::Code | Style::CodeBlock | Style::Math | Style::Definition
+            ) && s.range.end > block.start
+            {
+                self.active.push(s.range.clone());
+            }
+        }
+        &self.active
+    }
 }
 pub struct Metadata {
     snapshot: Snapshot,
@@ -78,24 +115,26 @@ impl Metadata {
                 (range.clone(), hash.finish())
             })
             .collect();
+        let mut ineligible = IneligibleStyles::new(retained.styles());
+        let prose = retained
+            .prose_blocks()
+            .map(|(block, markers)| {
+                let inventory =
+                    punctuation::Inventory::new(&text.slice(block.clone()), block.start, |range| {
+                        boundary(retained, range)
+                    });
+                let rendered = punctuated(&inventory, markers, ineligible.for_block(block));
+                Prose {
+                    range: block.clone(),
+                    shift: 0,
+                    inventory,
+                    rendered,
+                }
+            })
+            .collect();
         Self {
             inline: candidates(provider, retained, None),
-            prose: retained
-                .prose_blocks()
-                .map(|(block, markers)| {
-                    let inventory = punctuation::Inventory::new(
-                        &text.slice(block.clone()),
-                        block.start,
-                        |range| boundary(retained, range),
-                    );
-                    let rendered = punctuated(&inventory, retained, markers, block);
-                    Prose {
-                        range: block.clone(),
-                        inventory,
-                        rendered,
-                    }
-                })
-                .collect(),
+            prose,
             snapshot,
             indents,
             tables,
@@ -139,72 +178,89 @@ impl Metadata {
         let old_lines = self.snapshot.text().line_bounds(edit.old.start).start
             ..self.snapshot.text().line_bounds(edit.old.end).end;
         let new_lines = old_lines.start..edit.forward(old_lines.end);
-        self.prose = retained
-            .prose_blocks()
-            .filter_map(|(block, markers)| {
-                let old = self.prose.iter().find(|p| {
-                    let mapped = moved(&p.range, &edit).or_else(|| {
-                        (p.range.start <= edit.old.start && edit.old.end <= p.range.end)
-                            .then(|| p.range.start..edit.forward(p.range.end))
-                    });
-                    mapped.as_ref() == Some(block)
-                });
-                let inventory = if let Some(old) = old {
-                    // A structural prefix can share a logical line with an
-                    // unchanged prose run. Preserve its lexical proof using
-                    // the actual edit, then map suffix coordinates before
-                    // considering the broader dirty wrapping lines.
-                    if old.range.end <= edit.old.start {
-                        old.inventory.clone()
-                    } else if old.range.start >= edit.old.end {
-                        old.inventory.shifted(|at| edit.forward(at))
-                    } else {
-                        let dirty =
-                            old_lines.start.max(old.range.start)..old_lines.end.min(old.range.end);
-                        let new_end = edit.forward(dirty.end);
-                        old.inventory.remap(
-                            dirty.clone(),
-                            &next.text().slice(dirty.start..new_end),
-                            &edit,
-                            |range| boundary(retained, range),
-                        )
-                    }
+        let delta = edit.inserted as isize - edit.old.len() as isize;
+        let mut ineligible = IneligibleStyles::new(retained.styles());
+        let mut old_idx = 0usize;
+        let mapped_old = |p: &Prose| -> Option<Range<usize>> {
+            moved(&p.range, &edit).or_else(|| {
+                (p.range.start <= edit.old.start && edit.old.end <= p.range.end)
+                    .then(|| p.range.start..edit.forward(p.range.end))
+            })
+        };
+        let mut next_prose = Vec::with_capacity(self.prose.len());
+        for (block, markers) in retained.prose_blocks() {
+            let mut old = None;
+            while old_idx < self.prose.len() {
+                let Some(mapped) = mapped_old(&self.prose[old_idx]) else {
+                    old_idx += 1;
+                    continue;
+                };
+                if (mapped.start, mapped.end) < (block.start, block.end) {
+                    old_idx += 1;
                 } else {
-                    // A new structural run has no reusable lexical proof. The
-                    // retained classifier already bounds local reparses; leave an
-                    // oversized new run raw until canonical worker adoption.
-                    if block.len() > new_lines.len() + 4096 {
-                        return None;
+                    if mapped == *block {
+                        old = Some(&self.prose[old_idx]);
+                        old_idx += 1;
                     }
-                    punctuation::Inventory::new(
-                        &next.text().slice(block.clone()),
-                        block.start,
+                    break;
+                }
+            }
+            let inventory = if let Some(old) = old {
+                // A structural prefix can share a logical line with an
+                // unchanged prose run. Preserve its lexical proof using
+                // the actual edit, then map suffix coordinates before
+                // considering the broader dirty wrapping lines.
+                if old.range.end <= edit.old.start {
+                    old.inventory.clone()
+                } else if old.range.start >= edit.old.end {
+                    old.inventory.shifted_by(delta)
+                } else {
+                    let dirty =
+                        old_lines.start.max(old.range.start)..old_lines.end.min(old.range.end);
+                    let new_end = edit.forward(dirty.end);
+                    old.inventory.remap(
+                        dirty.clone(),
+                        &next.text().slice(dirty.start..new_end),
+                        &edit,
                         |range| boundary(retained, range),
                     )
-                };
-                let rendered = if let Some(old) = old.filter(|old| {
-                    old.range.end <= old_lines.start || old.range.start >= old_lines.end
-                }) {
-                    old.rendered
-                        .iter()
-                        .filter_map(|item| {
-                            Some(Inline {
-                                range: moved(&item.range, &edit)?,
-                                scope: block.clone(),
-                                rendered: item.rendered.clone(),
-                            })
-                        })
-                        .collect()
+                }
+            } else {
+                // A new structural run has no reusable lexical proof. The
+                // retained classifier already bounds local reparses; leave an
+                // oversized new run raw until canonical worker adoption.
+                if block.len() > new_lines.len() + 4096 {
+                    continue;
+                }
+                punctuation::Inventory::new(
+                    &next.text().slice(block.clone()),
+                    block.start,
+                    |range| boundary(retained, range),
+                )
+            };
+            let (rendered, shift) = if let Some(old) = old
+                .filter(|old| old.range.end <= old_lines.start || old.range.start >= old_lines.end)
+            {
+                let extra = if old.range.start >= old_lines.end {
+                    delta
                 } else {
-                    punctuated(&inventory, retained, markers, block)
+                    0
                 };
-                Some(Prose {
-                    range: block.clone(),
-                    inventory,
-                    rendered,
-                })
-            })
-            .collect();
+                (Arc::clone(&old.rendered), old.shift + extra)
+            } else {
+                (
+                    punctuated(&inventory, markers, ineligible.for_block(block)),
+                    0,
+                )
+            };
+            next_prose.push(Prose {
+                range: block.clone(),
+                shift,
+                inventory,
+                rendered,
+            });
+        }
+        self.prose = next_prose;
         self.indents = self
             .indents
             .iter()
@@ -277,18 +333,34 @@ impl Metadata {
         projection: &Projection,
         reveal: &source_classifier::RevealSnapshot,
     ) -> Option<MathOverlay> {
-        let map = |at| projection.source_to_display(projection.snapshot(), at).ok();
-        let formulas: Vec<_> = self
-            .inline
-            .iter()
-            .chain(self.prose.iter().flat_map(|p| &p.rendered))
-            .filter(|item| !reveal.is_raw(projection.snapshot(), &item.scope))
-            .filter_map(|item| {
-                let (start, end) = (map(item.range.start)?, map(item.range.end)?);
-                (start < end).then_some((start..end, item.rendered.clone()))
-            })
-            .collect();
-        let mut formulas = formulas;
+        let snapshot = projection.snapshot();
+        let map = |at| projection.source_to_display(snapshot, at).ok();
+        let mut formulas = Vec::new();
+        for item in &self.inline {
+            if reveal.is_raw(snapshot, &item.scope) {
+                continue;
+            }
+            if let (Some(start), Some(end)) = (map(item.range.start), map(item.range.end)) {
+                if start < end {
+                    formulas.push((start..end, item.rendered.clone()));
+                }
+            }
+        }
+        for prose in &self.prose {
+            if prose.rendered.is_empty() || reveal.is_raw(snapshot, &prose.range) {
+                continue;
+            }
+            let shift = prose.shift;
+            for item in prose.rendered.iter() {
+                let r_start = item.range.start.wrapping_add_signed(shift);
+                let r_end = item.range.end.wrapping_add_signed(shift);
+                if let (Some(start), Some(end)) = (map(r_start), map(r_end)) {
+                    if start < end {
+                        formulas.push((start..end, item.rendered.clone()));
+                    }
+                }
+            }
+        }
         formulas.sort_by_key(|(range, _)| range.start);
         // An empty overlay still records its persistent display receipt, so
         // entering/leaving the last formula cannot force cold native layout.
@@ -320,13 +392,23 @@ fn candidates(
     let snapshot = retained.snapshot();
     let source = snapshot.text();
     let styles = retained.styles();
+    let slice = if let Some(d) = &dirty {
+        // Inline `$...$` formulas never cross lines, so a formula starting
+        // before the edited line cannot intersect `d`.
+        let line_start = source.line_bounds(d.start.min(source.len())).start;
+        let first = styles.partition_point(|s| s.range.start < line_start);
+        let end = styles.partition_point(|s| s.range.start <= d.end);
+        &styles[first..end]
+    } else {
+        styles
+    };
     let touched = |scope: &Range<usize>| {
         dirty
             .as_ref()
             .is_none_or(|d| d.start <= scope.end && scope.start <= d.end)
     };
     let mut out = Vec::new();
-    for style in styles
+    for style in slice
         .iter()
         .filter(|s| s.style == Style::Math && touched(&s.range))
     {
@@ -361,39 +443,32 @@ fn boundary(retained: &RetainedPresentation, range: &Range<usize>) -> bool {
         })
         .is_ok()
 }
-fn eligible(
-    retained: &RetainedPresentation,
-    markers: &[Range<usize>],
-    range: &Range<usize>,
-) -> bool {
-    !markers
+fn eligible(markers: &[Range<usize>], ineligible: &[Range<usize>], range: &Range<usize>) -> bool {
+    let m0 = markers.partition_point(|m| m.end <= range.start);
+    if markers.get(m0).is_some_and(|m| m.start < range.end) {
+        return false;
+    }
+    !ineligible
         .iter()
-        .any(|m| m.start < range.end && range.start < m.end)
-        && !retained.styles().iter().any(|s| {
-            matches!(
-                s.style,
-                Style::Code | Style::CodeBlock | Style::Math | Style::Definition
-            ) && s.range.start < range.end
-                && range.start < s.range.end
-        })
+        .take_while(|r| r.start < range.end)
+        .any(|r| range.start < r.end)
 }
 
 fn punctuated(
     inventory: &punctuation::Inventory,
-    retained: &RetainedPresentation,
     markers: &[Range<usize>],
-    scope: &Range<usize>,
-) -> Vec<Inline> {
+    ineligible: &[Range<usize>],
+) -> Arc<[ProseItem]> {
     inventory
-        .replacements(|range| eligible(retained, markers, range))
+        .replacements(|range| eligible(markers, ineligible, range))
         .into_iter()
-        .map(|(range, glyph)| Inline {
+        .map(|(range, glyph)| ProseItem {
             range,
-            scope: scope.clone(),
             rendered: Arc::new(tex::Linear {
                 text: glyph.into(),
                 runs: Vec::new(),
             }),
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }

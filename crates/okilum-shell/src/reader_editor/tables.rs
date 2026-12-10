@@ -7,6 +7,7 @@ use super::ime_guard::Trigger;
 use super::lists::ListEdit;
 use super::*;
 use gpui_component::input::{IndentInline, OutdentInline};
+use gpui_component::RopeExt as _;
 use okilum_core::source_classifier::{self, decorations::Kind};
 use okilum_core::source_projection::Snapshot;
 use okilum_shell_editor::reader_editor::table_model::{self as model, Alignment, Command};
@@ -186,9 +187,31 @@ impl Reader {
         let Some(input) = self.list_input(window, cx) else {
             return;
         };
+        // Every regular GFM table row contains at least one '|'; reject
+        // ordinary lines directly from the rope without flattening or
+        // classifying the whole note on every Tab/Shift+Tab.
         let (text, selection) = {
             let state = input.read(cx);
-            (state.value(), state.selected_range())
+            let rope = state.text();
+            let selection = state.selected_range();
+            let possible = rope.len() <= source_classifier::MAX_BYTES
+                && selection.start <= selection.end
+                && selection.end <= rope.len()
+                && rope
+                    .slice_line(rope.offset_to_point(selection.start).row)
+                    .chunks()
+                    .any(|chunk| chunk.as_bytes().contains(&b'|'));
+            if !possible {
+                if !matches!(command, Command::Next | Command::Previous) {
+                    reader_toast::error(
+                        "Place the caret in a regular table cell. Table commands require equally sized rows; the header row and final column cannot be deleted.",
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            (state.value(), selection)
         };
         let Some(edit) = change(&text, selection, command) else {
             if !matches!(command, Command::Next | Command::Previous) {

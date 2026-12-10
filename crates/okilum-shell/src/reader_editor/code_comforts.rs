@@ -655,11 +655,17 @@ pub(super) fn typed_hook(markdown: TypedTextHook) -> TypedTextHook {
         let mut chars = input.typed.chars();
         let ch = chars.next()?;
         if chars.next().is_none() && code_pair_char(ch) && reader_ui_state::auto_pair(cx).0 {
-            let text = input.text.to_string();
-            if let Some(block) = block_at(&text, input.selection.start)
-                .filter(|block| block.contains(input.selection.end))
+            let rope =
+                okilum_core::source_projection::revision::Text::from_rope(input.text.clone());
+            if okilum_shell_editor::reader_editor::rope_text::block_at(&rope, input.selection.start)
+                .is_some()
             {
-                return typed(&text, &block, input.selection.clone(), ch);
+                let text = input.text.to_string();
+                if let Some(block) = block_at(&text, input.selection.start)
+                    .filter(|block| block.contains(input.selection.end))
+                {
+                    return typed(&text, &block, input.selection.clone(), ch);
+                }
             }
         }
         markdown(input, cx)
@@ -677,7 +683,11 @@ impl Reader {
         let input = self.list_input(window, cx)?;
         let (text, selection) = {
             let state = input.read(cx);
-            (state.value().to_string(), state.selected_range())
+            let selection = state.selected_range();
+            let rope =
+                okilum_core::source_projection::revision::Text::from_rope(state.text().clone());
+            okilum_shell_editor::reader_editor::rope_text::block_at(&rope, selection.start)?;
+            (state.value().to_string(), selection)
         };
         let block = block_at(&text, selection.start)?;
         Some((input, text, selection, block))

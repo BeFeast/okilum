@@ -21,7 +21,7 @@ pub(crate) use okilum_shell_editor::reader_editor::lists::apply;
 pub(crate) use okilum_shell_editor::reader_editor::lists::{
     bom, in_code, line_at, line_end, line_start, map_offset, Edit, Line, ListEdit, SCAN_LINES,
 };
-use okilum_shell_editor::reader_editor::lists::{enter, indent, revert, Revert};
+use okilum_shell_editor::reader_editor::lists::{enter_text, indent_text, revert_text, Revert};
 
 /// The revert of the last continuation, valid while the source and caret are
 /// exactly as that continuation left them.
@@ -81,14 +81,20 @@ impl Reader {
         };
         let (text, selection) = {
             let state = input.read(cx);
-            (state.value(), state.selected_range())
+            (
+                okilum_core::source_projection::revision::Text::from_rope(state.text().clone()),
+                state.selected_range(),
+            )
         };
         let fence = reader_ui_state::close_code_fences(cx)
             .then(|| {
-                okilum_shell_editor::reader_editor::format::fences::enter(&text, selection.clone())
+                okilum_shell_editor::reader_editor::format::fences::enter_text(
+                    &text,
+                    selection.clone(),
+                )
             })
             .flatten();
-        if let Some(edit) = fence.or_else(|| enter(&text, selection, action.shift)) {
+        if let Some(edit) = fence.or_else(|| enter_text(&text, selection, action.shift)) {
             if self.apply_list_edit(&input, edit, window, cx) {
                 cx.stop_propagation();
             }
@@ -105,9 +111,12 @@ impl Reader {
         };
         let (text, selection) = {
             let state = input.read(cx);
-            (state.value(), state.selected_range())
+            (
+                okilum_core::source_projection::revision::Text::from_rope(state.text().clone()),
+                state.selected_range(),
+            )
         };
-        if let Some(edit) = indent(&text, selection, outdent) {
+        if let Some(edit) = indent_text(&text, selection, outdent) {
             if self.apply_list_edit(&input, edit, window, cx) {
                 cx.stop_propagation();
             }
@@ -131,15 +140,15 @@ impl Reader {
         let Some(input) = self.list_input(window, cx) else {
             return;
         };
-        let (text, selection, stamp) = {
-            let state = input.read(cx);
-            (state.value(), state.selected_range(), state.source_stamp())
-        };
         let caret = pending.revert.prefix.end;
-        if stamp != pending.stamp || selection != (caret..caret) {
-            return;
-        }
-        if let Some(edit) = revert(&text, &pending.revert) {
+        let text = {
+            let state = input.read(cx);
+            if state.source_stamp() != pending.stamp || state.selected_range() != (caret..caret) {
+                return;
+            }
+            okilum_core::source_projection::revision::Text::from_rope(state.text().clone())
+        };
+        if let Some(edit) = revert_text(&text, &pending.revert) {
             if self.apply_list_edit(&input, edit, window, cx) {
                 cx.stop_propagation();
             }

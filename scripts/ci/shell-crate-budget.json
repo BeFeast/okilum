@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241517,
+      "max_lines": 241420,
       "measured": {
-        "lines": 239695,
-        "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
-        "date": "2026-12-06",
-        "lowered_from": 241100,
-        "reason": "Moved 1,284 lines of Markdown table transformations and their tests out of okilum-shell, leaving room for pending PRs (#3677, epic #3241)."
+        "lines": 241410,
+        "commit": "Preserve Markdown output while optimizing note preparation (#3739)",
+        "date": "2026-12-10",
+        "lowered_from": 241498,
+        "reason": "#3740 moved source editing code out of okilum-shell. Main b4e8d24ed measures 241,401 lines. The merged tree with #3739 measures 241,410 after the restored Source frame change and deleted-draft assertion. The limit leaves ten lines of headroom."
       },
       "raised": [
         {
@@ -108,12 +108,6 @@
           "pr": "#3736",
           "date": "2026-12-10",
           "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. After rebasing on main a3200ccf1 (#3742 and #3741), the shell measures 241,498 lines, 78 above the previous budget, with zero headroom."
-        },
-        {
-          "to": 241517,
-          "from": 241498,
-          "pr": "#3739",
-          "reason": "Main 6c09c3e80 measures 241,498 lines. The merged tree measures 241,507 after skipping the redundant restored Source frame at the origin and asserting that parking a deleted note retains its canonical Reader body. Ten lines cover headroom."
         }
       ]
     }
