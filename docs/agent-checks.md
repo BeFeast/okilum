@@ -86,10 +86,9 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
 
 ## When which check runs (Oleg 13.11 ~14:20, ~15:10)
 
-- **Before merge:** nothing from this file gates a day merge; the merge gate
-  is `devctl gate` (`AGENTS.md`). The optional fast check (formatting, script
-  checks and a Linux workspace compile, about 10–15 minutes) is still
-  available:
+- **Before merge:** the merge gate is `devctl gate` (`AGENTS.md`).
+  Fast check (formatting, script checks and a Linux workspace compile,
+  about 10–15 minutes):
 
   ```bash
   H=github scripts/agent/gh-check.sh --fast
