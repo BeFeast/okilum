@@ -1,0 +1,386 @@
+use super::*;
+
+/// The process that chose Restart now, as Update.exe's `WaitPid` names it.
+const ARMING: u32 = 4242;
+const NOW: u64 = 1_800_000_000;
+
+/// Lines as Velopack 1.2.161's Update.exe writes them: `[update:<pid>]`
+/// prefix, banner, `Command: Apply` and `Wait: WaitPid(..)` first.
+fn session(updater: u32, waited: u32, body: &[&str]) -> String {
+    let mut text = String::new();
+    for line in [
+        format!("[ INFO] {BANNER} (1.2.161)"),
+        "[ INFO] Command: Apply".to_owned(),
+        format!("[ INFO]     Wait: WaitPid({waited})"),
+    ]
+    .iter()
+    .map(String::as_str)
+    .chain(body.iter().copied())
+    {
+        text.push_str(&format!("[update:{updater}] [09:00:01] {line}\n"));
+    }
+    text
+}
+
+const FINAL_ERROR: &str = "[ERROR] An error has occurred: Error applying package: Unable to start the update, because one or more running processes prevented it. Try again later, or if the issue persists, restart your computer.";
+const RETRY: &str = r#"[ WARN] Retrying operation in 1000ms... (error was: Os { code: 32, kind: Uncategorized, message: "The process cannot access the file because it is being used by another process." })"#;
+/// `{:?}` of a path doubles every backslash.
+const DEBUG_PATH: &str = r#"[ WARN] Failed to remove temp dir "C:\\Users\\Someone\\AppData\\Local\\Example.App\\packages\\VelopackTemp\\x" after 3ms: denied"#;
+/// Unquoted, outside %LOCALAPPDATA%.
+const PROFILE_PATH: &str =
+    r"[ WARN] Deleting package D:\Profiles\someone\Downloads\pkg.nupkg to prevent update loop";
+const UNC_PATH: &str = r#"[ERROR] Hook failed for "\\fileserver\homes\someone\app.exe": denied"#;
+const SLASH_PATH: &str = r#"[ WARN] Skipping 'C:/Users/Someone/Desktop/Okilum.lnk': missing"#;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    log: PathBuf,
+}
+
+fn fixture(before_restart: &str) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let log = dir.path().join("velopack_Example.App.log");
+    std::fs::write(&log, before_restart).unwrap();
+    Fixture {
+        _dir: dir,
+        state,
+        log,
+    }
+}
+
+fn arm_at(f: &Fixture, armed_at: u64) {
+    prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, armed_at, Some(&f.log))
+        .unwrap()
+        .finish(Ok::<(), ()>(()))
+        .unwrap();
+}
+
+fn arm(f: &Fixture) {
+    arm_at(f, NOW);
+}
+
+fn append(log: &Path, text: &str) {
+    let mut all = std::fs::read(log).unwrap_or_default();
+    all.extend_from_slice(text.as_bytes());
+    std::fs::write(log, all).unwrap();
+}
+
+fn take_waiting(f: &Fixture, running: &str, wait: &mut dyn FnMut()) -> Option<Outcome> {
+    take_at(&f.state, running, NOW + 20, Some(&f.log), wait)
+}
+
+fn take(f: &Fixture, running: &str) -> Option<Outcome> {
+    take_waiting(f, running, &mut || {
+        panic!("a complete session needs no wait")
+    })
+}
+
+fn lines(outcome: &Outcome) -> &[String] {
+    match outcome {
+        Outcome::NotInstalled {
+            log: Some(lines), ..
+        } => lines,
+        other => panic!("expected NotInstalled with lines, got {other:?}"),
+    }
+}
+
+#[test]
+fn not_installed_reports_only_this_attempts_path_free_lines() {
+    // Before Restart now: an older failure, also for this process id.
+    let f = fixture(&session(
+        1,
+        ARMING,
+        &["[ERROR] An error has occurred: older failure"],
+    ));
+    arm(&f);
+    let long = format!(
+        r#"[ WARN] {} "C:\\Users\\Someone\\AppData\\Local\\Example.App\\current" busy"#,
+        "x".repeat(LINE_CHARS - 40)
+    );
+    let mut ours = session(
+        4100,
+        ARMING,
+        &[
+            RETRY,
+            DEBUG_PATH,
+            PROFILE_PATH,
+            UNC_PATH,
+            SLASH_PATH,
+            &long,
+            FINAL_ERROR,
+        ],
+    );
+    // Another updater writing at the same time, inside our session.
+    let other = "[update:5000] [09:00:02] [ERROR] interleaved other updater\n";
+    let middle = ours.find(DEBUG_PATH).unwrap();
+    ours.insert_str(middle - "[update:4100] [09:00:01] ".len(), other);
+    append(&f.log, &session(77, 999, &["[ERROR] other app's apply"]));
+    append(&f.log, &ours);
+    // A later helper session that is not an apply for this process.
+    append(
+        &f.log,
+        &format!("[update:6000] [09:05:00] [ INFO] {BANNER}\n[update:6000] [09:05:00] [ERROR] later helper\n"),
+    );
+
+    let outcome = take(&f, "0.1.1").unwrap();
+    let kept = lines(&outcome);
+    assert_eq!(kept.len(), 7, "{kept:#?}");
+    assert!(kept[0].contains("used by another process"));
+    assert!(kept[6].contains("Unable to start the update"));
+    let diagnostic = outcome.diagnostic();
+    for foreign in ["older failure", "other app", "interleaved", "later helper"] {
+        assert!(!diagnostic.contains(foreign), "{foreign}: {diagnostic}");
+    }
+    for private in [
+        "Someone",
+        "someone",
+        "fileserver",
+        "Profiles",
+        "Users",
+        ":\\",
+        ":/",
+    ] {
+        assert!(!diagnostic.contains(private), "{private}: {diagnostic}");
+    }
+    // The long line's marker is itself cut; the cut leaves no path text.
+    assert!(diagnostic.matches(PATH).count() >= 4, "{diagnostic}");
+    assert!(kept.iter().all(|line| line.chars().count() <= LINE_CHARS));
+    let message = outcome.message().unwrap();
+    assert!(message.contains("0.1.2 was not installed"), "{message}");
+    assert!(message.contains("in use"), "{message}");
+    assert_eq!(outcome.name(), "not_installed");
+}
+
+#[test]
+fn every_path_form_is_replaced_before_shortening() {
+    assert_eq!(
+        sanitize(r#"dir "C:\\Users\\A B\\x" after"#),
+        r#"dir "<path>" after"#
+    );
+    assert_eq!(sanitize(r"at D:\x\y z and more"), "at <path>");
+    assert_eq!(sanitize(r"\\?\C:\x"), PATH);
+    assert_eq!(sanitize("'c:/x/y' ok"), "'<path>' ok");
+    assert_eq!(
+        sanitize("code: 32, ratio 3:2 ABC:\\"),
+        "code: 32, ratio 3:2 ABC:\\"
+    );
+    // A path starting just before the cut leaves no drive or folder text.
+    // Shortening first would keep `C:\U` at characters 396..400.
+    let line = format!("[ WARN] {}C:\\Users\\Someone", "x ".repeat(194));
+    let kept = excerpt_line(&line);
+    assert!(kept.chars().count() <= LINE_CHARS);
+    assert!(!kept.contains("C:") && !kept.contains("Some"), "{kept}");
+}
+
+#[test]
+fn relaunch_before_the_final_error_waits_for_it() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[RETRY]));
+    let mut waits = 0;
+    let outcome = take_waiting(&f, "0.1.1", &mut || {
+        waits += 1;
+        append(&f.log, &format!("[update:4100] [09:00:13] {FINAL_ERROR}\n"));
+    })
+    .unwrap();
+    assert_eq!(waits, 1);
+    assert!(lines(&outcome)
+        .last()
+        .unwrap()
+        .contains("Unable to start the update"));
+}
+
+#[test]
+fn a_session_without_its_final_line_stops_after_bounded_waits() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[RETRY]));
+    let mut waits = 0;
+    let outcome = take_waiting(&f, "0.1.1", &mut || waits += 1).unwrap();
+    assert_eq!(waits, FLUSH_TRIES - 1);
+    assert_eq!(lines(&outcome).len(), 1);
+}
+
+#[test]
+fn an_uncorrelated_log_attaches_nothing() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(77, 999, &[FINAL_ERROR]));
+    let outcome = take_waiting(&f, "0.1.1", &mut || ()).unwrap();
+    assert!(matches!(
+        outcome,
+        Outcome::NotInstalled {
+            log: None,
+            in_use: false,
+            ..
+        }
+    ));
+    assert!(outcome.diagnostic().contains("was not found"));
+    assert!(outcome.message().unwrap().contains("restart Windows"));
+}
+
+#[test]
+fn rotated_missing_and_utf16_logs_attach_nothing() {
+    let f = fixture(&"x".repeat(4096));
+    arm(&f);
+    // Rotated: shorter than at arming, even though it holds a matching session.
+    std::fs::write(&f.log, session(4100, ARMING, &[FINAL_ERROR])).unwrap();
+    let outcome = take_waiting(&f, "0.1.1", &mut || ()).unwrap();
+    assert!(matches!(outcome, Outcome::NotInstalled { log: None, .. }));
+
+    let f = fixture("");
+    arm(&f);
+    let wide: Vec<u8> = session(4100, ARMING, &[FINAL_ERROR])
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&f.log, wide).unwrap();
+    let outcome = take_waiting(&f, "0.1.1", &mut || ()).unwrap();
+    assert!(matches!(outcome, Outcome::NotInstalled { log: None, .. }));
+
+    let f = fixture("");
+    arm(&f);
+    std::fs::remove_file(&f.log).unwrap();
+    let outcome = take_waiting(&f, "0.1.1", &mut || ()).unwrap();
+    assert!(matches!(outcome, Outcome::NotInstalled { log: None, .. }));
+}
+
+#[test]
+fn the_log_read_is_capped() {
+    let f = fixture("before\n");
+    std::fs::write(
+        &f.log,
+        format!("before\n{}", "y".repeat(4 * READ_CAP as usize)),
+    )
+    .unwrap();
+    let text = read_since(&f.log, 7).unwrap();
+    assert_eq!(text.len() as u64, READ_CAP);
+    assert!(text.starts_with('y'));
+    assert_eq!(read_since(&f.log, 1 << 40), None);
+}
+
+#[test]
+fn concurrent_starts_claim_the_record_once() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    let reports: Vec<bool> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| take(&f, "0.1.1").is_some()))
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    assert_eq!(reports.iter().filter(|reported| **reported).count(), 1);
+    assert_eq!(take(&f, "0.1.1"), None);
+    assert_eq!(
+        std::fs::read_dir(&f.state).unwrap().count(),
+        0,
+        "no leftovers"
+    );
+}
+
+#[test]
+fn expired_and_future_records_do_not_report() {
+    for armed_at in [NOW - LIFETIME.as_secs() - 60, NOW + 3600] {
+        let f = fixture("");
+        arm_at(&f, armed_at);
+        let outcome = take(&f, "0.1.1").unwrap();
+        assert_eq!(outcome.name(), "expired");
+        assert_eq!(outcome.message(), None);
+    }
+}
+
+#[test]
+fn only_a_started_updater_publishes_the_record() {
+    let f = fixture("");
+    let failed = prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, NOW, Some(&f.log)).unwrap();
+    assert_eq!(
+        failed.finish(Err::<(), _>("spawn failed")),
+        Err("spawn failed")
+    );
+    assert_eq!(take(&f, "0.1.1"), None);
+    assert_eq!(std::fs::read_dir(&f.state).unwrap().count(), 0);
+
+    // A process that ended before Update.exe started leaves only a temporary
+    // file: nothing is reported, and a later arming sweeps it once stale.
+    let crashed = prepare_at(&f.state, "0.1.1", "0.1.2", ARMING, NOW, Some(&f.log)).unwrap();
+    std::mem::forget(crashed);
+    assert_eq!(take(&f, "0.1.1"), None);
+    assert_eq!(std::fs::read_dir(&f.state).unwrap().count(), 1);
+    sweep(&f.state, now() + LIFETIME.as_secs() + 60);
+    assert_eq!(std::fs::read_dir(&f.state).unwrap().count(), 0);
+}
+
+#[test]
+fn installed_unrelated_and_foreign_records_show_nothing() {
+    let f = fixture("");
+    arm(&f);
+    let outcome = take(&f, "0.1.2").unwrap();
+    assert_eq!(outcome, Outcome::Installed { to: "0.1.2".into() });
+    assert_eq!(outcome.message(), None);
+    arm(&f);
+    assert_eq!(take(&f, "0.1.9").unwrap().name(), "unrelated");
+    std::fs::create_dir_all(&f.state).unwrap();
+    std::fs::write(
+        f.state.join(RECORD),
+        "okilum-update-restart 1\nfrom=0.1.1\n",
+    )
+    .unwrap();
+    assert_eq!(take(&f, "0.1.1"), None);
+    assert!(
+        !f.state.join(RECORD).exists(),
+        "a foreign record is consumed"
+    );
+}
+
+#[test]
+fn report_logs_every_outcome_and_shows_only_a_failed_install() {
+    let f = fixture("");
+    let mut logged = Vec::new();
+    let mut shown = Vec::new();
+    for running in ["0.1.2", "0.1.1", "0.1.1"] {
+        arm(&f);
+        append(
+            &f.log,
+            &session(4100 + logged.len() as u32, ARMING, &[FINAL_ERROR]),
+        );
+        report_with(
+            &f.state,
+            running,
+            NOW + 20,
+            Some(&f.log),
+            &mut || (),
+            |name, text| logged.push((name.to_owned(), text.to_owned())),
+            |message| shown.push(message),
+        );
+    }
+    let names: Vec<_> = logged.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["installed", "not_installed", "not_installed"]);
+    assert_eq!(shown.len(), 2);
+    assert!(
+        shown[0].contains("Okilum 0.1.1 started again"),
+        "{}",
+        shown[0]
+    );
+    report_with(
+        &f.state,
+        "0.1.1",
+        NOW,
+        None,
+        &mut || (),
+        |_, _| panic!(),
+        |_| panic!(),
+    );
+}
+
+#[test]
+fn velopack_log_matches_update_exe_naming() {
+    assert_eq!(
+        velopack_log(Path::new("L"), "Example.App"),
+        Path::new("L")
+            .join("velopack")
+            .join("velopack_Example.App.log")
+    );
+}

@@ -6,7 +6,7 @@
 //! release it. Velopack then cannot rename the folder to install an update and
 //! starts the old version again. Such children start in the user's profile
 //! folder instead. Other platforms keep the inherited directory.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The directory a long-lived child starts in, when it must not inherit ours.
 pub fn outside_install() -> Option<PathBuf> {
@@ -22,6 +22,43 @@ pub fn apply(command: &mut std::process::Command) -> &mut std::process::Command 
         command.current_dir(directory);
     }
     command
+}
+
+/// Opens `target` with its default handler through the Windows shell, the
+/// handler starting in `outside_install()`. Returns ShellExecuteW's code;
+/// above 32 is success.
+#[cfg(windows)]
+pub fn shell_open(target: &Path) -> isize {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |text: &std::ffi::OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
+    let (verb, target) = (wide("open".as_ref()), wide(target.as_os_str()));
+    let directory = outside_install().map(|directory| wide(directory.as_os_str()));
+    // SAFETY: every NUL-terminated buffer outlives the synchronous call.
+    (unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |directory| directory.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    }) as isize
+}
+
+/// «Open with default app» for a local file. On Windows the shell call gets an
+/// explicit working directory; GPUI's own `open_url` passes none (#3756).
+pub fn open_with_default_app(path: &Path, cx: &gpui::App) {
+    #[cfg(windows)]
+    if shell_open(path) > 32 {
+        return;
+    }
+    if let Ok(url) = url::Url::from_file_path(path) {
+        cx.open_url(url.as_str());
+    }
 }
 
 #[cfg(test)]

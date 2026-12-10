@@ -228,7 +228,7 @@ pub(crate) fn install(_cx: &mut App) {
     whats_new::install(_cx);
     #[cfg(windows)]
     {
-        windows::start();
+        windows::start(_cx);
         #[cfg(not(test))]
         windows::refresh_sync_helper(crate::reader_features::access(
             crate::reader_features::Feature::Sync,

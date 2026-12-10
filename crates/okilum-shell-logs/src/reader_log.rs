@@ -1260,7 +1260,9 @@ impl LogView {
             Open::Url(url) => cx.open_url(&url),
             Open::Command(words) => {
                 let (program, args) = words.split_first().expect("a non-empty command");
-                if let Err(error) = std::process::Command::new(program)
+                let mut command = std::process::Command::new(program);
+                // Not in Okilum's Windows install folder (#3756).
+                if let Err(error) = okilum_shell_platform::child_dir::apply(&mut command)
                     .args(args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())

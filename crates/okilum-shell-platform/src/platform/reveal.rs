@@ -55,12 +55,8 @@ mod windows {
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
-    use windows_sys::Win32::UI::Shell::{
-        ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
-    };
+    use windows_sys::Win32::UI::Shell::{ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
     /// Called on the UI thread while Okilum is the foreground app (the user
     /// just clicked or pressed the key): Explorer runs in its own process and
@@ -106,19 +102,8 @@ mod windows {
         if selected >= 0 {
             return Ok(());
         }
-        let folder = path.parent().unwrap_or(path);
-        let open = wide(Path::new("open"));
-        let target = wide(folder);
-        let code = unsafe {
-            ShellExecuteW(
-                null_mut(),
-                open.as_ptr(),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        } as isize;
+        // A newly started Explorer must not keep Okilum's install folder (#3756).
+        let code = crate::child_dir::shell_open(path.parent().unwrap_or(path));
         anyhow::ensure!(
             code > 32,
             "Explorer could not show {} (HRESULT {selected:#010x}) or open its folder (code {code})",
