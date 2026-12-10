@@ -126,26 +126,31 @@ that is newly started that way can inherit `current`. Changing that needs a
 
 ### Reporting a failed install
 
-The record is kept in the Reader state directory of the session that chose
-Restart now (`windows-update-restart`, plain text, version 3): from-version,
-to-version, the arming process id, a random attempt id, the time, and the
-length of Velopack's log at that moment. The attempt id also goes into
-Velopack's restart arguments as `--update-restart-attempt <id>`. The command
-line parser consumes it and ignores it, so it is never opened as a vault or
-file.
+Each Restart now creates a random alphanumeric attempt id. The record is kept
+in the Reader state directory of the session that chose Restart now, as
+`windows-update-restart-<id>` (plain text, version 3): from-version,
+to-version, the arming process id, the attempt id, the time, and the length of
+Velopack's log at that moment. The id goes first into Velopack's restart
+arguments as `--update-restart-attempt <id>`. The Reader command line parser
+extracts it with the same rules that consume restore operands, so a restored
+file named `--` or `--update-restart-attempt` cannot hide it, and it is never
+opened as a vault or file.
 
 1. It is written under a temporary name and renamed into place only after
    Update.exe has started, so a crash or a failed launch reports nothing.
    Temporary leftovers older than 15 minutes are removed at the next arming.
-2. Only the start whose arguments carry the record's attempt id claims it,
+2. Only the start whose arguments carry the attempt id claims that id's file,
    which is Velopack's relaunch. An Okilum opened by hand while Velopack is
-   still retrying leaves the record alone. The claim renames the record to a
+   still retrying leaves the record alone. The claim renames the file to a
    name unique to the claiming process, then reads and deletes it. Only one
    start can claim it, and a failed delete cannot report it twice. If the
    relaunch is forwarded to an already running Okilum, nobody claims the
    record and it expires.
-3. A record older than 15 minutes, or dated more than a minute in the future,
-   is removed by any start, logged as `expired` and not shown.
+3. A start without its own record removes every record that it read as older
+   than 15 minutes, or dated more than a minute in the future. It logs one
+   `expired` event and shows nothing. A newer attempt has another file name,
+   so cleanup never touches it. Leftovers of any kind older than 15 minutes
+   are also removed at the next arming.
 4. Off the UI thread, the start logs an `update_restart` diagnostic event:
    - `installed`: the new version is running.
    - `not_installed`: the previous version is running. A message box says the

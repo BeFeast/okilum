@@ -6,9 +6,11 @@
 //! writes the reason only to its own log.
 //!
 //! Restart now writes a record under a temporary name and publishes it (rename)
-//! only after Update.exe has started. The next start of the same Reader state
-//! claims it (rename), so it is reported at most once, and only within
-//! `LIFETIME`. When the previous version is running, the report carries the
+//! as `windows-update-restart-<attempt id>` only after Update.exe has started.
+//! The relaunch with that id in its arguments claims exactly that file
+//! (rename), so it is reported at most once, and only within `LIFETIME`. Any
+//! start removes records it read as expired; a fresh record of another
+//! attempt has another name and is never touched. When the previous version is running, the report carries the
 //! warning and error lines of the Update.exe session that waited for the
 //! arming process, read off the UI thread with a hard byte cap. Paths in those
 //! lines are replaced before anything is kept.
@@ -19,9 +21,9 @@ use std::time::Duration;
 
 const RECORD: &str = "windows-update-restart";
 const HEADER: &str = "okilum-update-restart 3";
-/// Restart now passes this option with the attempt id through Velopack's
-/// restart arguments. Only a launch carrying the record's id claims it; the
-/// command line parser accepts and ignores it.
+/// Restart now passes this option with the attempt id first in Velopack's
+/// restart arguments. The Reader command line parser extracts it, and only a
+/// launch carrying the record's id claims that record.
 pub const ATTEMPT_ARGUMENT: &str = "--update-restart-attempt";
 /// A record older than this describes another launch, not the relaunch.
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -189,11 +191,20 @@ fn prepare_at(
              armed_at={armed_at}\nlog_len={length}\n"
         ),
     )?;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt id");
     Ok(Pending {
         file,
-        record: state.join(RECORD),
+        record: record_path(state, attempt).ok_or_else(invalid)?,
         attempt: attempt.to_owned(),
     })
+}
+
+/// The published record of one attempt. Ids are short ASCII alphanumerics,
+/// so an argument can never name another file.
+fn record_path(state: &Path, attempt: &str) -> Option<PathBuf> {
+    let valid = (1..=64).contains(&attempt.len())
+        && attempt.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    valid.then(|| state.join(format!("{RECORD}-{attempt}")))
 }
 
 impl Pending {
@@ -214,13 +225,14 @@ impl Pending {
     }
 }
 
-/// Removes temporary and claimed leftovers older than `LIFETIME` (a process
-/// that ended between writing and publishing or reading).
+/// Removes leftovers older than `LIFETIME`: temporary and claimed files of a
+/// process that ended between writing and publishing or reading, and records
+/// nobody claimed.
 fn sweep(state: &Path, now: u64) {
     let Ok(entries) = std::fs::read_dir(state) else {
         return;
     };
-    let prefix = format!("{RECORD}.");
+    let prefix = RECORD;
     for entry in entries.flatten() {
         let old = entry
             .metadata()
@@ -234,32 +246,24 @@ fn sweep(state: &Path, now: u64) {
     }
 }
 
-/// Claims the published record on a background thread; `log` gets the outcome
-/// name and diagnostic, `show` the message when the update was not installed.
+/// Reports on a background thread what this process's restart attempt
+/// installed: `launch` is the attempt id from the command line, the running
+/// version and the Velopack app id. `log` gets the outcome name and diagnostic;
+/// the message box appears when the update was not installed.
 pub fn report_in_background(
     state: PathBuf,
-    running: String,
-    app_id: String,
+    launch: (Option<String>, String, String),
     log: fn(&str, &str),
-    show: fn(String),
 ) {
     let _ = std::thread::Builder::new()
         .name("update-restart-report".into())
         .spawn(move || {
+            let (attempt, running, app_id) = launch;
             let velopack = local_velopack_log(&app_id);
-            let attempt = attempt_from(std::env::args_os());
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
             let launch = (attempt.as_deref(), running.as_str());
             report_with(&state, launch, now(), velopack.as_deref(), wait, log, show);
         });
-}
-
-/// The attempt id this process was relaunched with, if any. Arguments after
-/// `--` are literal file names.
-fn attempt_from(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<String> {
-    let mut args = args.into_iter().take_while(|arg| arg != "--");
-    args.find(|arg| arg == ATTEMPT_ARGUMENT)?;
-    args.next()?.into_string().ok()
 }
 
 fn report_with(
@@ -311,19 +315,46 @@ fn parse(text: &str) -> Option<Record> {
     })
 }
 
-/// Takes the published record by renaming it to a name only this call uses,
+/// Takes the record at `path` by renaming it to a name only this call uses,
 /// then reads and deletes it; None when another reader took it first.
-fn claim(state: &Path) -> Option<(PathBuf, String)> {
+fn claim(state: &Path, path: &Path) -> Option<Record> {
     let claimed = sibling(state, "claimed");
-    std::fs::rename(state.join(RECORD), &claimed).ok()?;
-    let text = std::fs::read_to_string(&claimed).ok();
-    Some((claimed, text.unwrap_or_default()))
+    std::fs::rename(path, &claimed).ok()?;
+    let text = std::fs::read_to_string(&claimed);
+    let _ = std::fs::remove_file(&claimed);
+    parse(&text.ok()?)
 }
 
-/// Consumes the published record when this launch may: the Velopack relaunch
-/// whose attempt id (`launch.0`) matches it, or anyone once it expired. An
-/// ordinary launch during Velopack's retries leaves a live record alone.
-/// `launch.1` is the running version. None when there is nothing to report.
+/// A clock moved back by more than a minute is not trusted either.
+fn expired(record: &Record, now: u64) -> bool {
+    now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
+}
+
+/// Removes every published record that reads as expired; reports the first.
+/// Only files read as expired are claimed, so a fresh attempt is never lost.
+fn remove_expired(state: &Path, now: u64) -> Option<Outcome> {
+    let mut first = None;
+    for entry in std::fs::read_dir(state).ok()?.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&format!("{RECORD}-")) {
+            continue;
+        }
+        let stale = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| parse(&text))
+            .is_some_and(|record| expired(&record, now));
+        if let Some(record) = stale.then(|| claim(state, &entry.path())).flatten() {
+            let (from, to) = (record.from, record.to);
+            first.get_or_insert(Outcome::Expired { from, to });
+        }
+    }
+    first
+}
+
+/// Consumes this launch's record: the one named by its attempt id
+/// (`launch.0`), which only Velopack's relaunch carries. An ordinary launch
+/// during Velopack's retries has no id and leaves it. `launch.1` is the
+/// running version. Without an own record, expired records are removed.
 fn take_at(
     state: &Path,
     launch: (Option<&str>, &str),
@@ -332,29 +363,14 @@ fn take_at(
     wait: &mut dyn FnMut(),
 ) -> Option<Outcome> {
     let (attempt, running) = launch;
-    // A clock moved back by more than a minute is not trusted either.
-    let expired = |record: &Record| {
-        now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
+    let own = attempt
+        .and_then(|attempt| record_path(state, attempt))
+        .and_then(|path| claim(state, &path))
+        .filter(|record| Some(record.attempt.as_str()) == attempt);
+    let Some(record) = own else {
+        return remove_expired(state, now);
     };
-    let published = std::fs::read_to_string(state.join(RECORD)).ok()?;
-    let ours = |record: &Record| attempt == Some(record.attempt.as_str());
-    match parse(&published) {
-        Some(record) if !expired(&record) && !ours(&record) => return None,
-        _ => {}
-    }
-    let (claimed, text) = claim(state)?;
-    let record = parse(&text);
-    if record.as_ref().is_some_and(|r| !expired(r) && !ours(r)) {
-        // Another Restart now published between the read and the claim.
-        if !state.join(RECORD).exists() {
-            let _ = std::fs::rename(&claimed, state.join(RECORD));
-        }
-        let _ = std::fs::remove_file(&claimed);
-        return None;
-    }
-    let _ = std::fs::remove_file(&claimed);
-    let record = record?;
-    if expired(&record) {
+    if expired(&record, now) {
         let (from, to) = (record.from, record.to);
         return Some(Outcome::Expired { from, to });
     }
@@ -516,6 +532,10 @@ fn path_starts(chars: &[char], index: usize) -> bool {
     let unc = at(0) == Some('\\') && at(1) == Some('\\') && previous != Some('\\');
     drive || unc
 }
+
+/// Elsewhere (unit tests) nothing is shown.
+#[cfg(not(windows))]
+pub fn show(_text: String) {}
 
 /// Shows `text` in a standard Windows message box on its own thread, so the
 /// app keeps running while it is open.

@@ -470,9 +470,8 @@ pub(crate) fn parse_args(
                         });
                     continue;
                 }
-                // #3756: the Windows updater reads it from the process arguments.
                 Some("--update-restart-attempt") => {
-                    value()?;
+                    opts.update_restart_attempt = value()?.into_string().ok();
                     continue;
                 }
                 Some("--vault") => {

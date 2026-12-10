@@ -136,14 +136,13 @@ fn restart_verified(cx: &mut gpui::App) {
                 RestartStep::ProtectEditors => crate::reader_update_restart::protect_editors(cx)?,
                 RestartStep::PersistState => crate::reader_ui_state::prepare_for_restart(cx)?,
                 RestartStep::ArmUpdater => {
-                    // Velopack restarts the old version silently if it cannot install (#3756).
                     let state = crate::reader_ui_state::state_directory(cx)?;
                     arm_verified(&manager, asset, || {
                         let from = manager.get_current_version_as_string();
                         let id = manager.get_app_id();
                         let record = restart_record::prepare(&state, &from, &asset.Version, &id)?;
-                        let mut args = std::mem::take(&mut restart_args);
-                        args.extend(record.arguments());
+                        let mut args = record.arguments().to_vec();
+                        args.append(&mut restart_args);
                         let applied =
                             manager.wait_exit_then_apply_updates(asset, false, true, args);
                         Ok(record.finish(applied)?)
@@ -447,13 +446,13 @@ fn settings() -> bool {
     install() == Install::Installed
 }
 
-pub(super) fn start(cx: &gpui::App) {
+pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
     if settings() {
         // What the last Restart now installed; a silent Velopack rollback is shown (#3756).
         let state = crate::reader_ui_state::state_directory(cx);
         if let (Ok(state), Some(running), Ok(manager)) = (state, package_version(), manager()) {
-            let (log, show) = (super::restart_feedback::record, restart_record::show);
-            restart_record::report_in_background(state, running, manager.get_app_id(), log, show);
+            let launch = (attempt, running, manager.get_app_id());
+            restart_record::report_in_background(state, launch, super::restart_feedback::record);
         }
         super::startup_check();
     }

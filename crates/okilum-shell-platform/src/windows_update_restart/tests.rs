@@ -4,7 +4,7 @@ use super::*;
 const ARMING: u32 = 4242;
 const NOW: u64 = 1_800_000_000;
 /// The id Restart now passed in the relaunch's arguments.
-const ATTEMPT: &str = "attempt-1";
+const ATTEMPT: &str = "attempt1";
 
 /// Lines as Velopack 1.2.161's Update.exe writes them: `[update:<pid>]`
 /// prefix, banner, `Command: Apply` and `Wait: WaitPid(..)` first.
@@ -55,19 +55,27 @@ fn fixture(before_restart: &str) -> Fixture {
     }
 }
 
-fn arm_at(f: &Fixture, armed_at: u64) {
+fn arm_with(f: &Fixture, attempt: &str, armed_at: u64) {
     prepare_at(
         &f.state,
         "0.1.1",
         "0.1.2",
         ARMING,
-        ATTEMPT,
+        attempt,
         armed_at,
         Some(&f.log),
     )
     .unwrap()
     .finish(Ok::<(), ()>(()))
     .unwrap();
+}
+
+fn arm_at(f: &Fixture, armed_at: u64) {
+    arm_with(f, ATTEMPT, armed_at);
+}
+
+fn published(f: &Fixture, attempt: &str) -> bool {
+    record_path(&f.state, attempt).unwrap().exists()
 }
 
 fn arm(f: &Fixture) {
@@ -376,17 +384,10 @@ fn installed_unrelated_and_foreign_records_show_nothing() {
     assert_eq!(outcome.message(), None);
     arm(&f);
     assert_eq!(take(&f, "0.1.9").unwrap().name(), "unrelated");
-    std::fs::create_dir_all(&f.state).unwrap();
-    std::fs::write(
-        f.state.join(RECORD),
-        "okilum-update-restart 1\nfrom=0.1.1\n",
-    )
-    .unwrap();
+    let foreign = record_path(&f.state, ATTEMPT).unwrap();
+    std::fs::write(&foreign, "okilum-update-restart 1\nfrom=0.1.1\n").unwrap();
     assert_eq!(take(&f, "0.1.1"), None);
-    assert!(
-        !f.state.join(RECORD).exists(),
-        "a foreign record is consumed"
-    );
+    assert!(!foreign.exists(), "a foreign record is consumed");
 }
 
 #[test]
@@ -436,11 +437,8 @@ fn only_the_matching_relaunch_claims_a_live_record() {
     append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
     // Opened by hand while Velopack still retries, or with another id.
     assert_eq!(take_as(&f, None), None);
-    assert_eq!(take_as(&f, Some("attempt-0")), None);
-    assert!(
-        f.state.join(RECORD).exists(),
-        "the live record stays published"
-    );
+    assert_eq!(take_as(&f, Some("attempt0")), None);
+    assert!(published(&f, ATTEMPT), "the live record stays published");
     // Velopack's relaunch carries the id: one report, then nothing.
     assert_eq!(take_as(&f, Some(ATTEMPT)).unwrap().name(), "not_installed");
     assert_eq!(take_as(&f, Some(ATTEMPT)), None);
@@ -451,32 +449,43 @@ fn any_launch_removes_an_expired_record() {
     let f = fixture("");
     arm_at(&f, NOW - LIFETIME.as_secs() - 60);
     assert_eq!(take_as(&f, None).unwrap().name(), "expired");
-    assert!(!f.state.join(RECORD).exists());
+    assert!(!published(&f, ATTEMPT));
 }
 
 #[test]
-fn the_restart_arguments_carry_the_records_attempt() {
+fn removing_an_expired_attempt_never_touches_a_fresh_one() {
+    let f = fixture("");
+    arm_with(&f, "old", NOW - LIFETIME.as_secs() - 60);
+    // A newer Restart now published while the old record was still there.
+    arm_with(&f, "new", NOW);
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    assert_eq!(take_as(&f, None).unwrap().name(), "expired");
+    assert!(!published(&f, "old"));
+    assert!(published(&f, "new"), "the fresh attempt is intact");
+    // The old relaunch, arriving late, finds nothing; the new one reports.
+    assert_eq!(take_as(&f, Some("old")), None);
+    assert_eq!(take_as(&f, Some("new")).unwrap().name(), "not_installed");
+    assert_eq!(take_as(&f, Some("new")), None);
+}
+
+#[test]
+fn the_restart_arguments_name_the_published_record() {
     let f = fixture("");
     let pending = prepare(&f.state, "0.1.1", "0.1.2", "Example.App").unwrap();
-    let mut args: Vec<std::ffi::OsString> =
-        vec!["okilum.exe".into(), "--restore-vault-window".into()];
-    args.extend(["/vault".into(), "".into()]);
-    args.extend(pending.arguments());
+    let [option, attempt] = pending.arguments();
+    assert_eq!(option, ATTEMPT_ARGUMENT);
+    let attempt = attempt.into_string().unwrap();
     pending.finish(Ok::<(), ()>(())).unwrap();
-    let attempt = attempt_from(args.clone()).unwrap();
-    let published = std::fs::read_to_string(f.state.join(RECORD)).unwrap();
-    assert!(
-        published.contains(&format!("attempt={attempt}\n")),
-        "{published}"
-    );
-    // After `--` the same words are file names.
-    let mut literal: Vec<std::ffi::OsString> = vec!["okilum.exe".into(), "--".into()];
-    literal.extend(args.into_iter().skip(1));
-    assert_eq!(attempt_from(literal), None);
-    assert_eq!(
-        attempt_from(["okilum.exe".into(), ATTEMPT_ARGUMENT.into()]),
-        None
-    );
+    assert!(published(&f, &attempt));
+    let wait = &mut || ();
+    let launch = (Some(attempt.as_str()), "0.1.2");
+    let outcome = take_at(&f.state, launch, now(), None, wait).unwrap();
+    assert_eq!(outcome.name(), "installed");
+    // Ids that could name another file are refused.
+    for bad in ["", "../x", "a-b", "a.b", &"a".repeat(65)] {
+        assert_eq!(record_path(&f.state, bad), None, "{bad}");
+        assert_eq!(take_as(&f, Some(bad)), None);
+    }
 }
 
 #[test]
