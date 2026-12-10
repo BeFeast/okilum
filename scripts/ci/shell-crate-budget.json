@@ -107,7 +107,7 @@
           "from": 241420,
           "pr": "#3736",
           "date": "2026-12-10",
-          "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. The shell measures 241,498 lines, 78 above the previous budget."
+          "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. After rebasing on main a3200ccf1 (#3742 and #3741), the shell measures 241,498 lines, 78 above the previous budget, with zero headroom."
         }
       ]
     }

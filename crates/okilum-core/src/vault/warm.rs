@@ -544,20 +544,20 @@ fn cached_vault(
         .iter()
         .filter(|item| !super::is_cloud_placeholder_diagnostic(&item.operation, &item.error))
         .map(|item| {
-            let encoding = super::is_note_encoding_diagnostic(&item.operation, &item.error);
+            let operation = if super::is_note_encoding_diagnostic(&item.operation, &item.error) {
+                super::DECODE_NOTE
+            } else if item.operation == super::UNAVAILABLE_NOTE_LINK {
+                super::UNAVAILABLE_NOTE_LINK
+            } else {
+                "previous scan"
+            };
             UnreadableEntry {
                 path: item.path.clone(),
-                operation: if encoding {
-                    super::DECODE_NOTE
-                } else {
-                    "previous scan"
-                },
-                // Encoding is retained as an operation, so its diagnostic is already
-                // self-describing. Republishing it must not add another prefix.
-                error: if encoding {
-                    item.error.clone()
-                } else {
+                operation,
+                error: if operation == "previous scan" {
                     format!("{}: {}", item.operation, item.error)
+                } else {
+                    item.error.clone()
                 },
             }
         })
@@ -1154,7 +1154,7 @@ impl Snapshot {
         );
         file.flush()?;
         file.persist(base.join(SNAPSHOT_FILE))?;
-        // Remove any superseded v6 JSON source bank or obsolete delta only after atomic persist succeeds.
+        // Remove any legacy JSON source bank or obsolete delta only after atomic persist succeeds.
         let _ = std::fs::remove_file(base.join(LEGACY_SNAPSHOT_FILE));
         let _ = std::fs::remove_file(base.join("reader-delta.json"));
         Ok(())
@@ -2284,7 +2284,11 @@ mod tests {
             absolute.display()
         );
         std::fs::write(root.join("notes/start.md"), text).unwrap();
-        let (vault, _, _) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
+        let (vault, _snapshot, _) =
+            reconcile_parallel_prioritized(&root, None, false, &["notes/".into()], &mut |_, _| {
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(vault.backlinks("notes/local.md").len(), 1);
         assert!(vault.backlinks("local.md").is_empty());
         // Drive-letter Markdown destinations remain unsupported on Windows.
@@ -2296,6 +2300,7 @@ mod tests {
         assert!(vault.backlinks("blocked.md").is_empty());
         #[cfg(unix)]
         {
+            assert!(vault.paths_complete());
             assert!(vault.backlinks("dangling.md").is_empty());
             assert!(vault
                 .notes
@@ -2305,6 +2310,15 @@ mod tests {
                 item.path.ends_with("notes/dangling.md")
                     && item.operation == super::super::UNAVAILABLE_NOTE_LINK
             }));
+            let cache = temp.path().join("cache");
+            save_provisional(&_snapshot, &vault, &cache, Some("notes/start.md")).unwrap();
+            let startup = StartupSnapshot::load(&cache, &root).unwrap();
+            let bank = Snapshot::load_checked(&cache, &root).unwrap();
+            for restored in [startup.vault(), bank.vault()] {
+                assert!(restored.paths_complete());
+                assert_eq!(restored.backlinks("root.md").len(), 3);
+                assert!(restored.backlinks("dangling.md").is_empty());
+            }
         }
     }
 
@@ -3910,17 +3924,17 @@ mod tests {
         std::fs::write(root.join("a.md"), "# Alpha\n[[b]]").unwrap();
         std::fs::write(root.join("b.md"), "# Beta").unwrap();
 
-        // 1. Valid v6 JSON source bank + corrupt-Base64 v6 delta without binary file ->
+        // 1. Valid v7 JSON source bank + leftover corrupt-Base64 v6 delta without binary file ->
         // clean miss + full rebuild + cleanup of both legacy bank and bad delta, followed
         // by a clean second launch hitting both startup manifest and binary bank.
         let canonical = super::canonical_root(&root).unwrap();
         let legacy = cache.join(LEGACY_SNAPSHOT_FILE);
         let legacy_bank = serde_json::json!({
-            "schema": 6,
+            "schema": 7,
             "root": canonical,
             "folders": crate::vault_conventions::Folders::default(),
             "nested_boundaries": super::NestedBoundaries::default(),
-            "id": "legacy-v6-snapshot-id",
+            "id": "legacy-v7-snapshot-id",
             "entries": [
                 {"path": "a.md", "kind": "Markdown"},
                 {"path": "b.md", "kind": "Markdown"}
@@ -3944,10 +3958,17 @@ mod tests {
             "search_generation": null
         });
         std::fs::write(&legacy, serde_json::to_vec(&legacy_bank).unwrap()).unwrap();
+        let mut legacy_startup = legacy_bank;
+        legacy_startup.as_object_mut().unwrap().remove("sources");
+        std::fs::write(
+            cache.join("reader-startup.json"),
+            serde_json::to_vec(&legacy_startup).unwrap(),
+        )
+        .unwrap();
         let bad_v6_delta = serde_json::json!({
             "schema": 6,
             "root": canonical,
-            "source_id": "legacy-v6-snapshot-id",
+            "source_id": "legacy-v7-snapshot-id",
             "entries": {},
             "sources": {
                 "a.md": {"stamp": null, "bytes": "!!!not-valid-base64!!!"}
@@ -3960,7 +3981,8 @@ mod tests {
         });
         let delta_path = cache.join("reader-delta.json");
         std::fs::write(&delta_path, serde_json::to_vec(&bad_v6_delta).unwrap()).unwrap();
-        assert!(StartupSnapshot::load(&cache, &root).is_err());
+        let startup_error = StartupSnapshot::load(&cache, &root).err().unwrap();
+        assert!(startup_error.to_string().contains("schema/root mismatch"));
         assert!(Snapshot::load(&cache, &root).is_none());
         let (vault, rebuilt, stats) = reconcile(&root, None, false, &mut |_, _| Ok(())).unwrap();
         assert_eq!((stats.read, stats.reused), (2, 0));
@@ -3974,7 +3996,7 @@ mod tests {
             !delta_path.exists(),
             "obsolete reader-delta.json retired after rebuild"
         );
-        // Even if a bad v6 delta reappears beside a v7 snapshot, Delta::load checks
+        // Even if a bad v6 delta reappears beside a schema 8 snapshot, Delta::load checks
         // schema/root/source_id BEFORE decoding Base64 so second launch still hits both caches.
         std::fs::write(&delta_path, serde_json::to_vec(&bad_v6_delta).unwrap()).unwrap();
         let startup2 = StartupSnapshot::load(&cache, &root).unwrap();
