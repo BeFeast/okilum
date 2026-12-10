@@ -92,7 +92,7 @@ fn take_waiting(f: &Fixture, running: &str, wait: &mut dyn FnMut()) -> Option<Ou
     take_at(
         &f.state,
         (Some(ATTEMPT), running),
-        NOW + 20,
+        &|| NOW + 20,
         Some(&f.log),
         wait,
     )
@@ -100,7 +100,13 @@ fn take_waiting(f: &Fixture, running: &str, wait: &mut dyn FnMut()) -> Option<Ou
 
 fn take_as(f: &Fixture, attempt: Option<&str>) -> Option<Outcome> {
     let wait = &mut || ();
-    take_at(&f.state, (attempt, "0.1.1"), NOW + 20, Some(&f.log), wait)
+    take_at(
+        &f.state,
+        (attempt, "0.1.1"),
+        &|| NOW + 20,
+        Some(&f.log),
+        wait,
+    )
 }
 
 fn take(f: &Fixture, running: &str) -> Option<Outcome> {
@@ -404,7 +410,7 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
         report_with(
             &f.state,
             (Some(ATTEMPT), running),
-            NOW + 20,
+            &|| NOW + 20,
             Some(&f.log),
             &mut || (),
             |name, text| logged.push((name.to_owned(), text.to_owned())),
@@ -422,7 +428,7 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
     report_with(
         &f.state,
         (Some(ATTEMPT), "0.1.1"),
-        NOW,
+        &|| NOW,
         None,
         &mut || (),
         |_, _| panic!(),
@@ -469,6 +475,42 @@ fn removing_an_expired_attempt_never_touches_a_fresh_one() {
 }
 
 #[test]
+fn cleanup_never_removes_an_attempt_published_while_it_scans() {
+    let f = fixture("");
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    // Cleanup sampled the clock at NOW; Restart now publishes 61 s later,
+    // before the scan reads the file.
+    arm_with(&f, "fresh", NOW + 61);
+    let samples = std::cell::Cell::new(0);
+    let clock = || {
+        samples.set(samples.get() + 1);
+        if samples.get() == 1 {
+            NOW
+        } else {
+            NOW + 61
+        }
+    };
+    let wait = &mut || ();
+    assert_eq!(
+        take_at(&f.state, (None, "0.1.1"), &clock, Some(&f.log), wait),
+        None
+    );
+    // Even a stale sample never deletes a record from its future.
+    assert_eq!(
+        take_at(&f.state, (None, "0.1.1"), &|| NOW, Some(&f.log), wait),
+        None
+    );
+    assert!(published(&f, "fresh"));
+    let launch = (Some("fresh"), "0.1.1");
+    let outcome = take_at(&f.state, launch, &|| NOW + 70, Some(&f.log), wait).unwrap();
+    assert_eq!(outcome.name(), "not_installed");
+    assert_eq!(
+        take_at(&f.state, launch, &|| NOW + 70, Some(&f.log), wait),
+        None
+    );
+}
+
+#[test]
 fn the_restart_arguments_name_the_published_record() {
     let f = fixture("");
     let pending = prepare(&f.state, "0.1.1", "0.1.2", "Example.App").unwrap();
@@ -479,7 +521,7 @@ fn the_restart_arguments_name_the_published_record() {
     assert!(published(&f, &attempt));
     let wait = &mut || ();
     let launch = (Some(attempt.as_str()), "0.1.2");
-    let outcome = take_at(&f.state, launch, now(), None, wait).unwrap();
+    let outcome = take_at(&f.state, launch, &now, None, wait).unwrap();
     assert_eq!(outcome.name(), "installed");
     // Ids that could name another file are refused.
     for bad in ["", "../x", "a-b", "a.b", &"a".repeat(65)] {

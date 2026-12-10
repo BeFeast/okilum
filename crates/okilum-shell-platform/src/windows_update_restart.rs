@@ -262,20 +262,20 @@ pub fn report_in_background(
             let velopack = local_velopack_log(&app_id);
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
             let launch = (attempt.as_deref(), running.as_str());
-            report_with(&state, launch, now(), velopack.as_deref(), wait, log, show);
+            report_with(&state, launch, &now, velopack.as_deref(), wait, log, show);
         });
 }
 
 fn report_with(
     state: &Path,
     launch: (Option<&str>, &str),
-    now: u64,
+    clock: &dyn Fn() -> u64,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
     log: impl FnOnce(&str, &str),
     show: impl FnOnce(String),
 ) {
-    if let Some(outcome) = take_at(state, launch, now, velopack, wait) {
+    if let Some(outcome) = take_at(state, launch, clock, velopack, wait) {
         log(outcome.name(), &outcome.diagnostic());
         if let Some(message) = outcome.message() {
             show(message);
@@ -330,9 +330,11 @@ fn expired(record: &Record, now: u64) -> bool {
     now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
 }
 
-/// Removes every published record that reads as expired; reports the first.
-/// Only files read as expired are claimed, so a fresh attempt is never lost.
-fn remove_expired(state: &Path, now: u64) -> Option<Outcome> {
+/// Removes every published record that reads as past `LIFETIME`; reports the
+/// first. The clock is read after each file, so a record published while the
+/// scan runs is never older than it; a future-dated one is left to the age
+/// sweep at the next arming. A fresh attempt is therefore never lost.
+fn remove_expired(state: &Path, clock: &dyn Fn() -> u64) -> Option<Outcome> {
     let (mut first, prefix) = (None, format!("{RECORD}-"));
     for entry in std::fs::read_dir(state).ok()?.flatten() {
         if !entry.file_name().to_string_lossy().starts_with(&prefix) {
@@ -341,7 +343,7 @@ fn remove_expired(state: &Path, now: u64) -> Option<Outcome> {
         let stale = std::fs::read_to_string(entry.path())
             .ok()
             .and_then(|text| parse(&text))
-            .is_some_and(|record| expired(&record, now));
+            .is_some_and(|record| clock().saturating_sub(record.armed_at) > LIFETIME.as_secs());
         if let Some(record) = stale.then(|| claim(state, &entry.path())).flatten() {
             let (from, to) = (record.from, record.to);
             first.get_or_insert(Outcome::Expired { from, to });
@@ -357,7 +359,7 @@ fn remove_expired(state: &Path, now: u64) -> Option<Outcome> {
 fn take_at(
     state: &Path,
     launch: (Option<&str>, &str),
-    now: u64,
+    clock: &dyn Fn() -> u64,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
 ) -> Option<Outcome> {
@@ -367,9 +369,9 @@ fn take_at(
         .and_then(|path| claim(state, &path))
         .filter(|record| Some(record.attempt.as_str()) == attempt);
     let Some(record) = own else {
-        return remove_expired(state, now);
+        return remove_expired(state, clock);
     };
-    if expired(&record, now) {
+    if expired(&record, clock()) {
         let (from, to) = (record.from, record.to);
         return Some(Outcome::Expired { from, to });
     }
