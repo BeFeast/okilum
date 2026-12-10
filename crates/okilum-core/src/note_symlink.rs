@@ -235,7 +235,7 @@ pub struct OutsideNoteLinks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OutsideNote {
     revision: LinkRevision,
-    link_target: PathBuf,
+    link_target: std::ffi::OsString,
     target: PathBuf,
     target_revision: TargetRevision,
 }
@@ -256,7 +256,7 @@ impl OutsideNoteLinks {
 
     fn capture(&self, path: &Path) -> std::io::Result<OutsideNote> {
         let revision = link_revision(path)?;
-        let link_target = fs::read_link(path)?;
+        let link_target = fs::read_link(path)?.into_os_string();
         let target = path.canonicalize()?;
         if target.starts_with(&self.root) {
             return Err(unavailable(UnavailableNoteLink::OutsideVault));
@@ -364,7 +364,7 @@ impl OutsideNoteLinks {
 impl OutsideNote {
     fn check_link(&self, path: &Path) -> std::io::Result<()> {
         if link_revision(path)? != self.revision
-            || fs::read_link(path)? != self.link_target
+            || fs::read_link(path)?.as_os_str() != self.link_target.as_os_str()
             || path.canonicalize()? != self.target
         {
             return Err(unavailable(UnavailableNoteLink::OutsideVault));

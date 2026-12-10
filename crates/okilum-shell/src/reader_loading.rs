@@ -2213,7 +2213,7 @@ impl Reader {
             return;
         }
         let Some(raw) = sources.get(&self.pane.current_rel) else {
-            if self.document_ready() {
+            if self.document_ready() && !self.pane.note_source.is_empty() {
                 self.link_notice = Some("The displayed document is no longer available; showing its last readable contents.".into());
             }
             self.refresh_link_preparation(cx);
