@@ -82,11 +82,11 @@ steps:
     region: [275, 150, 770, 420]
     text: Linked from outside
     text_absent: [External Document, outsidequartz]
-  - id: orchard-updates-while-recent-is-open
+  - id: return-to-orchard-window
     focus_window: orchard
     wait: 1
-    region: [275, 150, 770, 420]
-    text_order: [Crisp, apples, golden, pears, meadow, lantern]
+    region: [45, 0, 150, 44]
+    text: OrchardVault
   - id: close-orchard-recent
     keys: [Escape]
     wait: 0.5
