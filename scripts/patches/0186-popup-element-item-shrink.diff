@@ -1,0 +1,11 @@
+diff --git a/crates/component/src/menu/popup_menu.rs b/crates/component/src/menu/popup_menu.rs
+--- a/crates/component/src/menu/popup_menu.rs
++++ b/crates/component/src/menu/popup_menu.rs
+@@ -1244,6 +1244,7 @@ impl PopupMenu {
+                 .child(
+                     h_flex()
+                         .flex_1()
++                        .min_w_0()
+                         .min_h(item_height)
+                         .items_center()
+                         .gap_x_1()
