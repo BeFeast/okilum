@@ -217,10 +217,14 @@ fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> 
     let at = selection.start;
     let lstart = rope_text::line_start(text, at);
     let lend = rope_text::line_end(text, lstart);
-    let before = text.slice(lstart..at);
-    let prev = before.chars().next_back();
-    let after = text.slice(at..lend);
-    let next = after.chars().next().filter(|&c| c != '\r' && c != '\n');
+    let safe_at = at.min(lend);
+    let prev = rope_text::char_before(text, lstart, safe_at);
+    let next = text
+        .rope()
+        .slice(at..)
+        .chars()
+        .next()
+        .filter(|&c| c != '\r' && c != '\n');
     let over = TypedEdit {
         insert_typed: false,
         edits: Vec::new(),
@@ -229,7 +233,7 @@ fn typed_text(text: &Text, block: &Block, selection: Range<usize>, ch: char) -> 
     // Go raw strings have no escape sequences: a backslash before their
     // closing backtick must not prevent type-over. Other quotes/pairs keep
     // their existing escape handling.
-    let backslashes = before.chars().rev().take_while(|&c| c == '\\').count();
+    let backslashes = rope_text::run_before(text, safe_at, b'\\');
     let raw_go_quote = ch == '`' && block.language.as_deref() == Some("go");
     if backslashes % 2 == 1 && !raw_go_quote {
         return None;
@@ -332,6 +336,9 @@ fn enter_text(
         && block.language.as_deref() == Some("python")
         && python_code_colon(text, block, start + trimmed.len() - 1).unwrap_or(false);
     let deeper = matches!(opened, Some('{' | '(' | '[')) || python_opens;
+    // Always infer/pin the fence's indentation unit on Enter, matching main so a
+    // subsequent Tab after adding an indented line keeps the pinned 4-space unit.
+    let unit = unit();
     if !deeper {
         let insert = format!("{nl}{indent}");
         let caret = selection.start + insert.len();
@@ -341,7 +348,7 @@ fn enter_text(
             revert: None,
         });
     }
-    let unit = unit()?;
+    let unit = unit?;
     let after = text.slice(selection.end..line_end_offset);
     let inner = format!("{indent}{unit}");
     let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
@@ -1749,5 +1756,27 @@ mod tests {
                 "{key}: read-only"
             );
         }
+    }
+
+    #[test]
+    fn enter_pins_four_space_default_before_later_two_space_tab() {
+        let mut cache = Indentation::default();
+        let initial = "```rust\nlet a = 1;\n```\n";
+        let text0 = Text::from(initial);
+        let at0 = "```rust\nlet a = 1;".len();
+        let block0 = rope_text::block_at(&text0, at0).unwrap();
+        let enter_edit = enter_text(&text0, &block0, at0..at0, || {
+            Some(cache.resolve_text(1, &text0, &block0, None))
+        })
+        .expect("enter inside fence");
+        assert_eq!(enter_edit.edits, vec![(at0..at0, "\n".to_owned())]);
+
+        // After adding a 2-space-indented row, Tab inside the same fence still
+        // uses the pinned 4-space default because the fence's prefix/suffix stayed put.
+        let edited = "```rust\nlet a = 1;\n  let b = 2;\n```\n";
+        let text1 = Text::from(edited);
+        let at1 = "```rust\nlet a = 1;\n  let b = 2;".len();
+        let block1 = rope_text::block_at(&text1, at1).unwrap();
+        assert_eq!(cache.resolve_text(1, &text1, &block1, None), "    ");
     }
 }

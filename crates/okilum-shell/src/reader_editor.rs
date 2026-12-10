@@ -1427,10 +1427,12 @@ impl Reader {
                         // Save retires recovery ownership, not same-revision
                         // presentation preparation. New typing invalidates both.
                         let updated_context = prepared_context.is_some();
+                        let mut needs_live_prepare = false;
                         if let Some(prepared_context) = prepared_context {
                             *context.borrow_mut() = BlockNote::from_prepared(prepared_context);
                         } else if let Some(initial_context) = initial_context {
                             *context.borrow_mut() = BlockNote::initial(initial_context);
+                            needs_live_prepare = !plain_file && editing.live_preview.enabled;
                         }
                         if !plain_file {
                             editing.input.update(cx, |input, cx| {
@@ -1440,6 +1442,9 @@ impl Reader {
                             });
                         }
                         if editing.recovery_epoch != epoch {
+                            if needs_live_prepare {
+                                this.prepare_live_block_context(cx);
+                            }
                             return;
                         }
                         editing.protecting = false;
@@ -1452,6 +1457,9 @@ impl Reader {
                             editing.save_failed = false;
                             this.link_notice = None;
                             cx.notify();
+                        }
+                        if needs_live_prepare {
+                            this.prepare_live_block_context(cx);
                         }
                     });
                 });

@@ -470,8 +470,63 @@ impl Reader {
             input.set_projection_provider(provider, cx);
         });
         self.schedule_live_preview(cx);
+        if enabled {
+            self.prepare_live_block_context(cx);
+        }
         input.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// Prepare revision-exact Live Preview block context off the UI thread and
+    /// repaint once ready, keeping Source-mode recovery cheap while avoiding
+    /// unrepainted or UI-thread block extraction after toggling Source -> Live.
+    pub(super) fn prepare_live_block_context(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self
+            .pane
+            .editing
+            .as_ref()
+            .filter(|e| e.live_preview.enabled)
+        else {
+            return;
+        };
+        let pane = self.pane.id();
+        let input_id = editing.input.entity_id();
+        let snapshot = editing.input.read(cx).source_snapshot();
+        let source_stamp = snapshot.stamp;
+        let value =
+            okilum_core::source_projection::revision::Text::from_rope(snapshot.text.rope().clone());
+        let context = editing.block_context.clone();
+        let cache = editing.block_cache.clone();
+        cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let provider =
+                        crate::source_presentation::CachedProvider::classify(snapshot.clone());
+                    let prepared = BlockNote::prepare(value, provider.rendered_blocks(&snapshot));
+                    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.retain(|known| Arc::strong_count(known) > 1);
+                    cache.push(prepared.2.clone());
+                    prepared
+                })
+                .await;
+            let _ = this.update(cx, move |this, cx| {
+                this.run_for_pane_without_window(pane, cx, move |this, cx| {
+                    let Some(editing) = &mut this.pane.editing else {
+                        return;
+                    };
+                    if editing.input.entity_id() != input_id
+                        || editing.input.read(cx).source_stamp() != source_stamp
+                        || !editing.live_preview.enabled
+                    {
+                        return;
+                    }
+                    *context.borrow_mut() = BlockNote::from_prepared(prepared);
+                    editing.input.update(cx, |_, cx| cx.notify());
+                });
+            });
+        })
+        .detach();
     }
 
     /// Whether the open editor shows agent language marks (#1593).

@@ -123,18 +123,35 @@ pub fn typed_text(
     }
     let lstart = rope_text::line_start(text, at);
     let end = rope_text::line_end(text, lstart);
-    let after = text.slice(at..end);
+    let safe_at = at.min(end);
+    let after = text.slice(safe_at..end);
     if !after.trim().is_empty() {
         return None;
     }
-    // Prove the proposed opener without flattening content below this line.
-    let mut candidate = String::with_capacity(end + 1);
-    for chunk in text.rope().slice(0..at).chunks() {
-        candidate.push_str(chunk);
-    }
-    candidate.push(ch);
-    candidate.push_str(&after);
-    let opening = source_fences::opening_line(&candidate)?;
+    // Fast bounded path: a plain top-level fence line (0..=1 spaces + fence
+    // chars only) cannot belong to a blockquote, list item, footnote, or
+    // indented code block, so when `can_open_top_level_fence` rules out open
+    // frontmatter, HTML blocks, and open top-level fences, the opener depends
+    // solely on the current line (avoiding copying a multi-megabyte prefix).
+    let line_prefix = text.slice(lstart..safe_at);
+    let trimmed_prefix = line_prefix.trim_start_matches(' ');
+    let plain_top_level = line_prefix.len() - trimmed_prefix.len() <= 1
+        && trimmed_prefix.bytes().all(|b| b == ch as u8);
+    let opening = if plain_top_level && rope_text::can_open_top_level_fence(text, lstart) {
+        let mut line_candidate = String::with_capacity((end - lstart) + 1);
+        line_candidate.push_str(&line_prefix);
+        line_candidate.push(ch);
+        line_candidate.push_str(&after);
+        source_fences::opening_line(&line_candidate)?
+    } else {
+        let mut candidate = String::with_capacity(end + 1);
+        for chunk in text.rope().slice(0..safe_at).chunks() {
+            candidate.push_str(chunk);
+        }
+        candidate.push(ch);
+        candidate.push_str(&after);
+        source_fences::opening_line(&candidate)?
+    };
     if opening.character != ch || opening.length != run + 1 {
         return None;
     }
@@ -306,6 +323,39 @@ mod tests {
             let mut actual = lists::apply(&text, &edit.edits);
             actual.insert(edit.selection.start, '|');
             assert_eq!(actual, after);
+        }
+    }
+
+    #[test]
+    fn typed_text_matches_str_typed_across_containers_and_blocks() {
+        for (marked, ch) in [
+            ("``|", '`'),
+            (" ``|", '`'),
+            ("  ``|", '`'),
+            ("    ``|", '`'),
+            ("> ```\n> ``|", '`'),
+            ("- ```\n  ``|", '`'),
+            ("- item\n    ``|", '`'),
+            ("```foo`bar\n```\n``|", '`'),
+            ("<!--\n``|", '`'),
+            ("+++\ntitle = 'x'\n```\n+++\n``|", '`'),
+            ("+++\n``|", '`'),
+            ("---\n``|", '`'),
+            ("---\na: 1\n---\n``|", '`'),
+            ("```\ncode\n```\n``|", '`'),
+            ("~~~\ncode\n~~~\n~~|", '~'),
+            ("```\n``|", '`'),
+            ("> - ``|", '`'),
+            ("- [ ] Task\n  ``|", '`'),
+        ] {
+            let at = marked.find('|').unwrap();
+            let src = marked.replacen('|', "", 1);
+            let rope = okilum_core::source_projection::revision::Text::from("").replace(0..0, &src);
+            assert_eq!(
+                typed_text(&rope, at..at, ch),
+                typed(&src, at..at, ch),
+                "mismatch for {marked:?}"
+            );
         }
     }
 }

@@ -1,0 +1,195 @@
+//! Pure typed-autoformat pairing helpers over a persistent [`Text`] rope.
+use super::fences::{self, TypedEdit};
+use crate::reader_editor::rope_text;
+use okilum_core::source_projection::revision::Text;
+use std::ops::Range;
+
+/// Typed autoformat switches (Settings → Editor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    /// Code fences close independently of inline Markdown pairing (#1893).
+    pub fences: bool,
+    /// `(` `[` `{` `"` `'` `«` close themselves.
+    pub brackets: bool,
+    /// `*` `_` `` ` `` close themselves (off by default, as in Typora).
+    pub markdown: bool,
+}
+
+/// Typing one of these with a selection wraps it (always on).
+const WRAP: [char; 5] = ['*', '_', '~', '=', '`'];
+const MARKDOWN_PAIRS: [char; 3] = ['*', '_', '`'];
+
+/// The closing character of an auto-paired opening one.
+fn closer(open: char) -> Option<char> {
+    Some(match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '«' => '»',
+        '"' | '\'' | '*' | '_' | '`' => open,
+        _ => return None,
+    })
+}
+
+fn opener(close: char) -> Option<char> {
+    Some(match close {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        '»' => '«',
+        _ => return None,
+    })
+}
+
+/// Whether a typed character can start a typed autoformat at all: the
+/// hook's cheap first test, before it reads the note.
+pub fn may_format(ch: char, selected: bool, pairing: Pairing) -> bool {
+    if !selected && pairing.fences && matches!(ch, '`' | '~') {
+        return true;
+    }
+    if selected {
+        return WRAP.contains(&ch) || (pairing.brackets && closer(ch).is_some());
+    }
+    if MARKDOWN_PAIRS.contains(&ch) {
+        return pairing.markdown;
+    }
+    pairing.brackets && (closer(ch).is_some() || opener(ch).is_some())
+}
+
+/// What typing `ch` at `selection` does instead of plain typing, without
+/// flattening the rope or allocating the current line.
+pub fn typed_text(
+    text: &Text,
+    selection: Range<usize>,
+    ch: char,
+    pairing: Pairing,
+) -> Option<TypedEdit> {
+    let b = rope_text::bom(text);
+    let selection = selection.start.max(b)..selection.end.max(b);
+    if pairing.fences {
+        if let Some(edit) = fences::typed_text(text, selection.clone(), ch) {
+            return Some(edit);
+        }
+    }
+    let lstart = rope_text::line_start(text, selection.start);
+    if !may_format(ch, !selection.is_empty(), pairing) || rope_text::in_code(text, lstart) {
+        return None;
+    }
+    if !selection.is_empty() {
+        let close = if WRAP.contains(&ch) { ch } else { closer(ch)? };
+        let width = ch.len_utf8();
+        return Some(TypedEdit {
+            insert_typed: false,
+            edits: vec![
+                (selection.start..selection.start, ch.to_string()),
+                (selection.end..selection.end, close.to_string()),
+            ],
+            selection: selection.start + width..selection.end + width,
+        });
+    }
+    let at = selection.start;
+    let lend = rope_text::line_end(text, lstart);
+    let safe_at = at.min(lend);
+    let next = text.rope().slice(at..).chars().next();
+    typed_on_rope(text, lstart, safe_at, at, next, ch)
+}
+
+fn typed_on_rope(
+    text: &Text,
+    lstart: usize,
+    safe_at: usize,
+    at: usize,
+    next: Option<char>,
+    ch: char,
+) -> Option<TypedEdit> {
+    let width = ch.len_utf8();
+    let over = TypedEdit {
+        insert_typed: false,
+        edits: Vec::new(),
+        selection: at + width..at + width,
+    };
+    let pair = |close: char| TypedEdit {
+        insert_typed: true,
+        edits: vec![(at + width..at + width, close.to_string())],
+        selection: at + width..at + width,
+    };
+    // A pair closes only before a space, the line end or closing punctuation.
+    let free = next.is_none_or(|c| c.is_whitespace() || ")]}».,;:!?".contains(c));
+    if let Some(open) = opener(ch) {
+        if next != Some(ch) {
+            return None;
+        }
+        let mut opens = 0usize;
+        let mut closes = 0usize;
+        for chunk in text.rope().slice(lstart..safe_at).chunks() {
+            for c in chunk.chars() {
+                if c == open {
+                    opens += 1;
+                } else if c == ch {
+                    closes += 1;
+                }
+            }
+        }
+        return (opens > closes).then_some(over);
+    }
+    let prev = rope_text::char_before(text, lstart, safe_at);
+    if MARKDOWN_PAIRS.contains(&ch) {
+        let mark = ch as u8;
+        let left = rope_text::run_before(text, safe_at, mark);
+        let right = {
+            let mut n = 0usize;
+            for chunk in text.rope().slice(at..).chunks() {
+                let run = chunk.bytes().take_while(|&b| b == mark).count();
+                n += run;
+                if run < chunk.len() {
+                    break;
+                }
+            }
+            n
+        };
+        if right > 0 {
+            let outside = rope_text::char_before(text, lstart, safe_at.saturating_sub(left))
+                .is_none_or(|c| !c.is_alphanumeric());
+            if left == right && outside && ch != '`' {
+                return Some(pair(ch));
+            }
+            return (left <= right).then_some(over);
+        }
+        let start = text
+            .rope()
+            .slice(lstart..safe_at)
+            .chars()
+            .all(char::is_whitespace);
+        if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || (start && ch != '`') || !free {
+            return None;
+        }
+        return Some(pair(ch));
+    }
+    if ch == '"' || ch == '\'' {
+        if next == Some(ch) {
+            let mut count = 0usize;
+            let mut prev_alnum = false;
+            let mut iter = text.rope().slice(lstart..safe_at).chars().peekable();
+            while let Some(c) = iter.next() {
+                let next_alnum = iter
+                    .peek()
+                    .copied()
+                    .or(next)
+                    .is_some_and(char::is_alphanumeric);
+                if c == ch && !(prev_alnum && next_alnum) {
+                    count += 1;
+                }
+                prev_alnum = c.is_alphanumeric();
+            }
+            if count % 2 == 1 {
+                return Some(over);
+            }
+        }
+        if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || !free || next == Some(ch) {
+            return None;
+        }
+        return Some(pair(ch));
+    }
+    let close = closer(ch)?;
+    free.then(|| pair(close))
+}

@@ -322,7 +322,8 @@ fn try_unregistered_fenced_captures(
             return None;
         }
         let width = header.bytes().take_while(|&b| b == fence).count();
-        if width < 3 {
+        // tree-sitter-md 0.5.3 tracks fence length in `uint8_t`, so >=256 wraps.
+        if !(3..=255).contains(&width) {
             return None;
         }
         let info = header[width..].trim();
@@ -341,21 +342,34 @@ fn try_unregistered_fenced_captures(
                 return None;
             }
         }
+        let has_trailing_nl = raw.ends_with('\n')
+            || raw.ends_with('\r')
+            || matches!(source.text.as_bytes().get(block.end), Some(b'\n' | b'\r'));
         let body_trimmed = raw
             .strip_suffix('\n')
             .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
-        let closing = first_nl.and_then(|_| {
-            let last_nl = body_trimmed.rfind('\n')?;
-            let close_start = last_nl + 1;
-            let close_line = body_trimmed[close_start..].trim_end_matches([' ', '\t']);
-            let cindent = close_line.len() - close_line.trim_start_matches(' ').len();
-            let crest = &close_line[cindent..];
-            let cwidth = crest.bytes().take_while(|&b| b == fence).count();
-            (cindent < 4 && cwidth >= width && cwidth == crest.len()).then_some((
-                close_start,
-                close_start + cindent..close_start + cindent + cwidth,
-            ))
-        });
+        let mut closing = None;
+        if first_nl.is_some() {
+            if let Some(last_nl) = body_trimmed.rfind('\n') {
+                let close_start = last_nl + 1;
+                let close_line = body_trimmed[close_start..].trim_end_matches([' ', '\t']);
+                let cindent = close_line.len() - close_line.trim_start_matches(' ').len();
+                let crest = &close_line[cindent..];
+                let cwidth = crest.bytes().take_while(|&b| b == fence).count();
+                if cindent < 4 && cwidth >= width && cwidth == crest.len() {
+                    // tree-sitter-md 0.5.3 only recognizes a closing fence when
+                    // followed by CR or LF, and wraps lengths >= 256. Fall back
+                    // to the pinned grammar on either edge case.
+                    if !has_trailing_nl || cwidth > 255 {
+                        return None;
+                    }
+                    closing = Some((
+                        close_start,
+                        close_start + cindent..close_start + cindent + cwidth,
+                    ));
+                }
+            }
+        }
         let mut captures = Vec::with_capacity(4);
         let mut push = |r: Range<usize>, name: &SharedString| {
             if total_spans < source_classifier::MAX_STYLES_AND_REASONS {
@@ -716,6 +730,17 @@ mod tests {
             ),
             (
                 "# Registered\n\n```rust\nfn x() {}\n```\n".to_owned(),
+                false,
+            ),
+            (
+                "# EOF closer without trailing newline\n\n```text\nbody\n```".to_owned(),
+                false,
+            ),
+            (
+                format!(
+                    "# 256 backticks\n\n{f}text\nbody\n{f}\n",
+                    f = "`".repeat(256)
+                ),
                 false,
             ),
         ];

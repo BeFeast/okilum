@@ -974,6 +974,15 @@ fn is_list_barrier(
     if forbid_bom_lead && b == 0xEF {
         return false;
     }
+    if b >= 0x80
+        && text
+            .rope()
+            .slice(start..end)
+            .chars()
+            .all(char::is_whitespace)
+    {
+        return false;
+    }
     !matches!(b, b' ' | b'\t' | b'>' | b'-' | b'*' | b'+' | b'0'..=b'9')
 }
 

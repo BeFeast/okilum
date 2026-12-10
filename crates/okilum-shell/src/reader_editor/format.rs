@@ -19,7 +19,7 @@ use super::*;
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
 use okilum_core::source_classifier::{self, Style};
 use okilum_core::source_projection::Snapshot;
-use okilum_shell_editor::reader_editor::format::{fences, run_before};
+use okilum_shell_editor::reader_editor::format::run_before;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -537,57 +537,7 @@ fn heading_edit(text: &str, line: &lists::Line, level: usize) -> Option<Edit> {
     Some((base + common..base + marker, new[common..].to_string()))
 }
 
-/// Typed autoformat switches (Settings → Editor).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Pairing {
-    /// Code fences close independently of inline Markdown pairing (#1893).
-    pub fences: bool,
-    /// `(` `[` `{` `"` `'` `«` close themselves.
-    pub brackets: bool,
-    /// `*` `_` `` ` `` close themselves (off by default, as in Typora).
-    pub markdown: bool,
-}
-
-/// Typing one of these with a selection wraps it (always on).
-const WRAP: [char; 5] = ['*', '_', '~', '=', '`'];
-const MARKDOWN_PAIRS: [char; 3] = ['*', '_', '`'];
-
-/// The closing character of an auto-paired opening one.
-fn closer(open: char) -> Option<char> {
-    Some(match open {
-        '(' => ')',
-        '[' => ']',
-        '{' => '}',
-        '«' => '»',
-        '"' | '\'' | '*' | '_' | '`' => open,
-        _ => return None,
-    })
-}
-
-fn opener(close: char) -> Option<char> {
-    Some(match close {
-        ')' => '(',
-        ']' => '[',
-        '}' => '{',
-        '»' => '«',
-        _ => return None,
-    })
-}
-
-/// Whether a typed character can start a typed autoformat at all: the
-/// hook's cheap first test, before it reads the note.
-fn may_format(ch: char, selected: bool, pairing: Pairing) -> bool {
-    if !selected && pairing.fences && matches!(ch, '`' | '~') {
-        return true;
-    }
-    if selected {
-        return WRAP.contains(&ch) || (pairing.brackets && closer(ch).is_some());
-    }
-    if MARKDOWN_PAIRS.contains(&ch) {
-        return pairing.markdown;
-    }
-    pairing.brackets && (closer(ch).is_some() || opener(ch).is_some())
-}
+pub(crate) use okilum_shell_editor::reader_editor::format::pairs::Pairing;
 
 /// What typing `ch` at `selection` does instead of plain typing, if
 /// anything: wrap the selection, type over the closer a pair put there, or
@@ -599,23 +549,8 @@ pub(crate) fn typed(
     ch: char,
     pairing: Pairing,
 ) -> Option<TypedEdit> {
-    let selection = past_bom(text, selection);
-    if pairing.fences {
-        if let Some(edit) = fences::typed(text, selection.clone(), ch) {
-            return Some(TypedEdit {
-                insert_typed: edit.insert_typed,
-                edits: edit.edits,
-                selection: edit.selection,
-            });
-        }
-    }
-    let lstart = lists::line_start(text, selection.start);
-    if !may_format(ch, !selection.is_empty(), pairing) || lists::in_code(text, lstart) {
-        return None;
-    }
-    let at = selection.start;
-    let lend = lists::line_end(text, lstart);
-    typed_on_line(&text[lstart..at], &text[at..lend], selection, ch)
+    let rope = okilum_core::source_projection::revision::Text::from(text);
+    typed_text(&rope, selection, ch, pairing)
 }
 
 fn typed_text(
@@ -624,124 +559,14 @@ fn typed_text(
     ch: char,
     pairing: Pairing,
 ) -> Option<TypedEdit> {
-    use okilum_shell_editor::reader_editor::rope_text;
-    let b = rope_text::bom(text);
-    let selection = selection.start.max(b)..selection.end.max(b);
-    if pairing.fences {
-        if let Some(edit) = fences::typed_text(text, selection.clone(), ch) {
-            return Some(TypedEdit {
-                insert_typed: edit.insert_typed,
-                edits: edit.edits,
-                selection: edit.selection,
-            });
-        }
-    }
-    let lstart = rope_text::line_start(text, selection.start);
-    if !may_format(ch, !selection.is_empty(), pairing) || rope_text::in_code(text, lstart) {
-        return None;
-    }
-    if !selection.is_empty() {
-        return typed_on_line("", "", selection, ch);
-    }
-    let at = selection.start;
-    let lend = rope_text::line_end(text, lstart);
-    let before = text.slice(lstart..at);
-    let after = text.slice(at..lend);
-    typed_on_line(&before, &after, selection, ch)
-}
-
-fn typed_on_line(
-    before: &str,
-    after: &str,
-    selection: Range<usize>,
-    ch: char,
-) -> Option<TypedEdit> {
-    let width = ch.len_utf8();
-    if !selection.is_empty() {
-        let close = if WRAP.contains(&ch) { ch } else { closer(ch)? };
-        return Some(TypedEdit {
-            insert_typed: false,
-            edits: vec![
-                (selection.start..selection.start, ch.to_string()),
-                (selection.end..selection.end, close.to_string()),
-            ],
-            selection: selection.start + width..selection.end + width,
-        });
-    }
-    let at = selection.start;
-    let prev = before.chars().next_back();
-    let next = after.chars().next();
-    let over = TypedEdit {
-        insert_typed: false,
-        edits: Vec::new(),
-        selection: at + width..at + width,
-    };
-    let pair = |close: char| TypedEdit {
-        insert_typed: true,
-        edits: vec![(at + width..at + width, close.to_string())],
-        selection: at + width..at + width,
-    };
-    // A pair closes only before a space, the line end or closing punctuation.
-    let free = next.is_none_or(|c| c.is_whitespace() || ")]}».,;:!?".contains(c));
-    if let Some(open) = opener(ch) {
-        // A closing bracket types over the one its pair put there.
-        let unclosed = before.matches(open).count() > before.matches(ch).count();
-        return (next == Some(ch) && unclosed).then_some(over);
-    }
-    if MARKDOWN_PAIRS.contains(&ch) {
-        let mark = ch as u8;
-        let left = run_before(before, before.len(), mark);
-        let right = run_after(after, 0, mark);
-        if right > 0 {
-            // `*|*` + `*` → `**|**`; `*a|*` + `*` → `*a*|`.
-            let outside = before[..before.len() - left]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_alphanumeric());
-            if left == right && outside && ch != '`' {
-                return Some(pair(ch));
-            }
-            return (left <= right).then_some(over);
-        }
-        // Not after a letter (snake_case, 2*3), not a bullet or a fence.
-        let start = before.trim().is_empty();
-        if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || (start && ch != '`') || !free {
-            return None;
-        }
-        return Some(pair(ch));
-    }
-    if ch == '"' || ch == '\'' {
-        // Inside a quote, the closing one types over.
-        if next == Some(ch) && quotes(before, next, ch) % 2 == 1 {
-            return Some(over);
-        }
-        // An apostrophe in a word is not a quote.
-        if prev.is_some_and(|c| c.is_alphanumeric() || c == ch) || !free || next == Some(ch) {
-            return None;
-        }
-        return Some(pair(ch));
-    }
-    let close = closer(ch)?;
-    free.then(|| pair(close))
-}
-
-/// The quotes `ch` in `before` (the line up to the caret, `after` the
-/// character at it) that open or close a quotation. One inside a word is an
-/// apostrophe, a geresh or gershayim (it's, ג'ירפה, צה"ל): it pairs nothing.
-fn quotes(before: &str, after: Option<char>, ch: char) -> usize {
-    let chars: Vec<char> = before.chars().collect();
-    (0..chars.len())
-        .filter(|&ix| {
-            let in_word = ix > 0
-                && chars[ix - 1].is_alphanumeric()
-                && chars
-                    .get(ix + 1)
-                    .copied()
-                    .or(after)
-                    .is_some_and(char::is_alphanumeric);
-            chars[ix] == ch && !in_word
-        })
-        .count()
+    let edit = okilum_shell_editor::reader_editor::format::pairs::typed_text(
+        text, selection, ch, pairing,
+    )?;
+    Some(TypedEdit {
+        insert_typed: edit.insert_typed,
+        edits: edit.edits,
+        selection: edit.selection,
+    })
 }
 
 /// The typed-text hook of a Markdown note's editor.
@@ -770,7 +595,7 @@ pub(super) fn typed_hook() -> TypedTextHook {
                 .try_slice(at - 2..at)
                 .is_ok_and(|slice| slice == if ch == '`' { "``" } else { "~~" });
         if !fence_candidate
-            && !may_format(
+            && !okilum_shell_editor::reader_editor::format::pairs::may_format(
                 ch,
                 !input.selection.is_empty(),
                 Pairing {
@@ -1716,5 +1541,32 @@ mod key_tests {
         visual.run_until_parked();
         visual.simulate_input(" (");
         assert_eq!(shown(&note, visual), "ab漢 ( (|)", "after the settle");
+    }
+
+    #[test]
+    fn typed_text_handles_crlf_boundaries_and_ten_mib_single_line_without_copying() {
+        use okilum_core::source_projection::revision::{reset_work, take_work, Text};
+        let pairing = Pairing {
+            brackets: true,
+            markdown: true,
+            fences: true,
+        };
+        let crlf = Text::from("x\r\ny");
+        // Byte 1 (before \r) and byte 2 (between \r and \n) must match main's
+        // direct character lookahead without panicking on reverse slices.
+        let before_cr = typed_text(&crlf, 1..1, '(', pairing);
+        assert!(before_cr.is_some(), "caret before CR sees whitespace");
+        let between_crlf = typed_text(&crlf, 2..2, '(', pairing);
+        assert!(between_crlf.is_some(), "caret between CR and LF sees LF");
+        assert_eq!(between_crlf.unwrap().selection, 3..3);
+
+        // 10 MiB single-line note: typing '(' at EOF neither flattens nor copies the line.
+        let ten_mib = "a".repeat(10 * 1024 * 1024);
+        let rope = Text::from("").replace(0..0, &ten_mib);
+        let eof = rope.len();
+        reset_work();
+        let edit = typed_text(&rope, eof..eof, '(', pairing).expect("pair at EOF");
+        assert_eq!(edit.edits, vec![(eof + 1..eof + 1, ")".to_owned())]);
+        assert_eq!(take_work().flattened_bytes, 0);
     }
 }

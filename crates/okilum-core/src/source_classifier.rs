@@ -1033,9 +1033,8 @@ pub fn character_reference(text: &str) -> Option<(usize, String)> {
     let raw = &text[..end + 2];
     if let Some(number) = name.strip_prefix('#') {
         let codepoint = if let Some(hex) = number.strip_prefix(['x', 'X']) {
-            // Match comrak's `entity::unescape`, which accepts 1..=7 hex digits
-            // and clamps overflow to 0x11_0000 (decoded as U+FFFD).
-            if !(1..=7).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Preserve the editor's 1..=6 hex digit rule for parity with main.
+            if !(1..=6).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             let mut cp = 0u32;
@@ -1268,7 +1267,6 @@ mod entity_fast_path_tests {
             "&#x1F600;",
             "&#x10FFFF;",
             "&#x110000;",
-            "&#x1234567;",
             "&#x;",
         ];
         for raw in cases {
@@ -1292,5 +1290,12 @@ mod entity_fast_path_tests {
                 "cached character_reference mismatch for {raw:?}"
             );
         }
+        // Preserve main's 6-digit hex editor rule (7-digit hex stays authored).
+        assert_eq!(character_reference("&#x0002014;"), None);
+        assert_eq!(character_reference("&#x1234567;"), None);
+        assert_eq!(
+            character_reference("&#x2014;"),
+            Some((8, "\u{2014}".into()))
+        );
     }
 }

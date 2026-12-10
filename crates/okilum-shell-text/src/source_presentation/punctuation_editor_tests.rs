@@ -617,4 +617,168 @@ fn differential_ru_45k_and_raw_tail_60k_match_fresh_reference() {
         p_inc_p.as_ref(),
         p_fresh_p.as_ref(),
     );
+
+    // 3. Projection-layer parity for 6-digit vs 7-digit hex entity, plus
+    //    deletions, nonempty selections, and IME composition across marker/math seams.
+    let seam_doc = concat!(
+        "# Заголовок\n\n",
+        "Текст **жирный** и $x^2 + y^2$ и &#x2014; и &#x0002014; -- \"кавычки\".\n\n",
+        "- [x] задача с *курсивом* и `код`.\n",
+    );
+    let seam_snap = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7003,
+            generation: 1,
+        },
+        text: SourceText::from_rope(gpui_component::Rope::from_str(seam_doc)),
+    };
+    let seam_prov = CachedProvider::classify(seam_snap.clone());
+    let seam_proj = seam_prov
+        .compose_with_syntax(
+            &seam_snap,
+            &ActiveSource {
+                anchor: SourceByte(0),
+                head: SourceByte(0),
+                ..Default::default()
+            },
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .unwrap();
+    let proj_str = seam_proj.text().to_string();
+    assert!(proj_str.contains('\u{2014}'), "6-digit hex renders em dash");
+    assert!(
+        proj_str.contains("&#x0002014;"),
+        "7-digit hex stays authored at projection layer"
+    );
+
+    // Deletion, nonempty selection, and IME composition across bold & math seams.
+    let bold_at = seam_doc.find("**жирный**").unwrap();
+    let math_at = seam_doc.find("$x^2").unwrap();
+    for (label, active) in [
+        (
+            "selection across bold seam",
+            ActiveSource {
+                anchor: SourceByte(bold_at),
+                head: SourceByte(bold_at + "**жир".len()),
+                ..Default::default()
+            },
+        ),
+        (
+            "selection across math seam",
+            ActiveSource {
+                anchor: SourceByte(math_at),
+                head: SourceByte(math_at + "$x^2".len()),
+                ..Default::default()
+            },
+        ),
+        (
+            "ime composition at math seam",
+            ActiveSource {
+                anchor: SourceByte(math_at + 1),
+                head: SourceByte(math_at + 1),
+                composition: Some(SourceByte(math_at + 1)..SourceByte(math_at + 3)),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let inc = seam_prov
+            .compose_with_syntax(&seam_snap, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        let fresh = CachedProvider::classify(seam_snap.clone())
+            .compose_with_syntax(&seam_snap, &active, Some(colors), CODE_FONT, Some(&theme))
+            .unwrap();
+        assert_same_projection(label, inc.as_ref(), fresh.as_ref());
+    }
+    // Deletion in an earlier paragraph shifts the bold/math paragraph (exercises
+    // incremental `remap` + `MathOverlay` negative-delta shift) and must match fresh.
+    let head_del_start = "# ".len();
+    let head_del_end = "# За".len();
+    let mut head_del_rope = gpui_component::Rope::from_str(seam_doc);
+    head_del_rope.replace(head_del_start..head_del_end, "");
+    let head_del_snap = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7003,
+            generation: 2,
+        },
+        text: seam_snap
+            .text
+            .edited(head_del_rope, head_del_start..head_del_end, 0),
+    };
+    let head_del_active = ActiveSource {
+        anchor: SourceByte(head_del_start),
+        head: SourceByte(head_del_start),
+        ..Default::default()
+    };
+    let p_hdel_inc = seam_prov
+        .compose_with_syntax(
+            &head_del_snap,
+            &head_del_active,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .unwrap();
+    let p_hdel_fresh = CachedProvider::classify(head_del_snap.clone())
+        .compose_with_syntax(
+            &head_del_snap,
+            &head_del_active,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .unwrap();
+    assert_same_projection(
+        "deletion shifting bold and math paragraph",
+        p_hdel_inc.as_ref(),
+        p_hdel_fresh.as_ref(),
+    );
+
+    // Deletion directly inside a bold seam: reusing classification matches fresh.
+    let del_start = bold_at + 2;
+    let del_end = bold_at + 2 + "жир".len();
+    let mut del_rope = gpui_component::Rope::from_str(seam_doc);
+    del_rope.replace(del_start..del_end, "");
+    let del_snap = SourceSnapshot {
+        stamp: SourceStamp {
+            document: 7003,
+            generation: 3,
+        },
+        text: seam_snap.text.edited(del_rope, del_start..del_end, 0),
+    };
+    let del_active = ActiveSource {
+        anchor: SourceByte(del_start),
+        head: SourceByte(del_start),
+        ..Default::default()
+    };
+    let del_base = CachedProvider::classify(seam_snap.clone());
+    let del_reused = CachedProvider::from_links_reusing(
+        del_snap.clone(),
+        parse_links(&del_snap),
+        Some(&del_base),
+    );
+    let p_del_inc = del_reused
+        .compose_with_syntax(
+            &del_snap,
+            &del_active,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .unwrap();
+    let p_del_fresh = CachedProvider::classify(del_snap.clone())
+        .compose_with_syntax(
+            &del_snap,
+            &del_active,
+            Some(colors),
+            CODE_FONT,
+            Some(&theme),
+        )
+        .unwrap();
+    assert_same_projection(
+        "deletion inside bold seam",
+        p_del_inc.as_ref(),
+        p_del_fresh.as_ref(),
+    );
 }
