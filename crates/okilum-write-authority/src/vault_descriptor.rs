@@ -134,6 +134,17 @@ impl Lifecycle {
         }
     }
 
+    /// Whether `check_ancestors` refuses `directory` as a read-only archive:
+    /// the first non-writable lifecycle on it or an enclosing folder is an
+    /// archive. An unverifiable lifecycle is not an archive (#3764).
+    pub fn archived(directory: &Path) -> bool {
+        directory
+            .ancestors()
+            .map(Self::load)
+            .find(|lifecycle| *lifecycle != Self::Writable)
+            == Some(Self::Archive)
+    }
+
     /// Check lifecycle metadata on the directory and every enclosing folder.
     pub fn check_ancestors(directory: &Path) -> anyhow::Result<()> {
         for root in directory.ancestors() {
@@ -148,6 +159,38 @@ impl Lifecycle {
                 ),
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue3764_archived_matches_the_refusal_check_ancestors_reports() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let vault = root.path().join("vault");
+        let nested = vault.join("notes");
+        fs::create_dir_all(&nested)?;
+        assert!(!Lifecycle::archived(&nested), "writable control");
+        fs::create_dir(vault.join(DIRECTORY))?;
+        fs::write(
+            vault.join(DIRECTORY).join(FILE),
+            br#"{"lifecycle":{"state":"archive","read_only":true}}"#,
+        )?;
+        for directory in [&vault, &nested] {
+            assert!(Lifecycle::archived(directory));
+            let error = Lifecycle::check_ancestors(directory).unwrap_err();
+            assert!(error.to_string().contains("read-only archive"), "{error}");
+        }
+        // An unverifiable lifecycle still refuses writes, but not as an archive.
+        fs::write(vault.join(DIRECTORY).join(FILE), b"{not json")?;
+        assert!(!Lifecycle::archived(&nested));
+        assert!(Lifecycle::check_ancestors(&nested).is_err());
+        fs::remove_file(vault.join(DIRECTORY).join(FILE))?;
+        fs::write(vault.join(ARCHIVE_MARKER), b"")?;
+        assert!(Lifecycle::archived(&nested));
         Ok(())
     }
 }

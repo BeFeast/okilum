@@ -90,7 +90,9 @@ fn rules(text: &str) -> Vec<&str> {
 /// Okilum's own recorded local bytes may gain the include when every rule in
 /// them is already a rule of the synced policy: the include then adds only
 /// that policy and no local rule changes meaning. This covers the generated
-/// standard block and a receiver's copy of the source's policy (#3764).
+/// standard block and a receiver's copy of the source's policy (#3764),
+/// including a copy recorded before the staging rule existed: the validated
+/// policy supplies the standard exclusions it lacks.
 fn upgradable(local: &[u8], expected: &[u8], policy: &[u8]) -> bool {
     let (Ok(text), Ok(policy)) = (std::str::from_utf8(local), std::str::from_utf8(policy)) else {
         return false;
@@ -98,10 +100,13 @@ fn upgradable(local: &[u8], expected: &[u8], policy: &[u8]) -> bool {
     let (local_rules, policy) = (rules(text), rules(policy));
     local == expected
         && !text.contains('\r')
-        && create_ignores::lines()
-            .iter()
-            .all(|rule| local_rules.contains(&rule.as_str()))
+        && has_standard_rules(&policy)
         && local_rules.iter().all(|rule| policy.contains(rule))
+}
+fn has_standard_rules(policy: &[&str]) -> bool {
+    create_ignores::lines()
+        .iter()
+        .all(|rule| policy.contains(&rule.as_str()))
 }
 /// Legacy exclusions must never disappear when proposing a new fleet policy.
 /// Metadata inspection only; existing policies bypass template resolution.
@@ -354,6 +359,60 @@ impl Controller {
         Ok(Some(after))
     }
 }
+/// #3764 fixture: a source's device-local block recorded on a receiver before
+/// the staging rule existed (29 lines, LF, one trailing LF, no include).
+#[cfg(all(test, unix))]
+pub(super) fn pre_staging_copy() -> String {
+    [
+        "// Synced vault: Syncthing ignore rules, copied to every device.",
+        "// Edit the template, then copy it to every device.",
+        "",
+        "// Okilum: derived index and in-flight safe-save files stay per machine.",
+        ".okilum-index",
+        ".okilum-save-*",
+        "// Index of an older app. Never sync.",
+        ".legacy-index",
+        "",
+        "// Editor app state is not synced.",
+        "/.obsidian",
+        ".obsidian/workspace*.json",
+        "",
+        "// Agent worktrees and local settings stay per machine.",
+        "/.claude/worktrees",
+        "**/.claude/worktrees",
+        "/.claude/settings.local.json",
+        "",
+        "// Git metadata stays local.",
+        ".git",
+        "",
+        "// OS and sync artefacts",
+        "(?d).DS_Store",
+        "(?d)._*",
+        "*.icloud",
+        "*.sync-conflict-*",
+        "",
+        "// Large media stays per machine.",
+        "/media-cache",
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat()
+}
+/// #3764 fixture: the shared policy that carries every rule of that block.
+#[cfg(all(test, unix))]
+pub(super) fn shared_policy() -> String {
+    let mut policy = String::from("// Shared vault exclusions.\n\n");
+    for rule in create_ignores::lines()
+        .iter()
+        .map(String::as_str)
+        .chain(rules(&pre_staging_copy()))
+    {
+        if !policy.lines().any(|line| line == rule) {
+            policy.push_str(rule);
+            policy.push('\n');
+        }
+    }
+    policy
+}
 fn check_daemon(api: &okilum_sync::Syncthing, id: &str) -> Result<()> {
     let observed = api.ignores(id)?;
     ensure!(
@@ -408,9 +467,49 @@ mod tests {
             crlf.as_bytes(),
             policy.as_bytes()
         ));
+        // A copy recorded before the staging rule existed: the policy's own
+        // standard exclusions arrive with the include.
+        assert!(upgradable(
+            b"/private-a\n",
+            b"/private-a\n",
+            policy.as_bytes()
+        ));
+        let mut partial: Vec<_> = rules(&policy)
+            .into_iter()
+            .filter(|rule| *rule != create_ignores::STAGING)
+            .collect();
+        partial.push("/private-a");
+        let partial = format!("{}\n", partial.join("\n"));
+        assert!(
+            !upgradable(b"/private-a\n", b"/private-a\n", partial.as_bytes()),
+            "a policy without the standard exclusions never gains the include"
+        );
+        Ok(())
+    }
+    /// #3764: the exact shape of a received vault's local file: the source's
+    /// device-local block (comments, blank lines, no include) recorded before
+    /// the staging rule, next to a shared policy that has it.
+    #[test]
+    fn issue3764_pre_staging_received_copy_gains_the_shared_include() -> Result<()> {
+        let local = pre_staging_copy();
+        assert!(!local
+            .lines()
+            .any(|line| line == create_ignores::STAGING || line == "/worktrees"));
+        assert_eq!(local.lines().count(), 29);
+        let policy = shared_policy();
+        validate(&policy)?;
+        assert!(upgradable(
+            local.as_bytes(),
+            local.as_bytes(),
+            policy.as_bytes()
+        ));
+        let after = String::from_utf8(proposed(Some(local.as_bytes()))?)?;
+        assert!(after.starts_with(INCLUDE) && after.ends_with(&local));
+        // The exact recorded bytes only: one more local rule stays for review.
+        let custom = format!("{local}/local-only\n");
         assert!(!upgradable(
-            b"/private-a\n",
-            b"/private-a\n",
+            custom.as_bytes(),
+            custom.as_bytes(),
             policy.as_bytes()
         ));
         Ok(())

@@ -1296,6 +1296,12 @@ impl Controller {
             if transfer.legacy_hold() || !transfer.active || transfer.phase == Phase::Preparing {
                 continue;
             }
+            // #3764: a received read-only archive has no Okilum writer, and its
+            // admission refuses configuration. Leave its folder as configured
+            // instead of failing every other vault's refresh.
+            if crate::admission::read_only_archive(&transfer.path) {
+                continue;
+            }
             match self
                 .reconcile_one(&mut transfer)
                 .and_then(|()| self.introduce_share_peer(&transfer))
@@ -1653,10 +1659,12 @@ impl Controller {
     }
     pub(super) fn reconcile_transfer_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for mut transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase != Phase::Preparing)
-        {
+        for mut transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase != Phase::Preparing
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             if let Err(error) = self.apply_transfer_ignores(&mut transfer) {
                 warnings.push(PolicyWarning {
                     path: transfer.path.clone(),
@@ -1698,10 +1706,14 @@ impl Controller {
     }
     pub(super) fn reconcile_transfer_shared_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let transfers = self.shared.db.lock().unwrap().transfers.clone();
-        for transfer in transfers
-            .into_iter()
-            .filter(|t| t.active && !t.legacy_hold() && t.phase == Phase::Bidirectional)
-        {
+        // An interrupted staging-rule migration replays first (#3764).
+        for transfer in transfers.into_iter().filter(|t| {
+            t.active
+                && !t.legacy_hold()
+                && t.phase == Phase::Bidirectional
+                && !t.create_ignores.has_pending()
+                && !crate::admission::read_only_archive(&t.path)
+        }) {
             let result = (|| -> Result<Option<Vec<u8>>> {
                 let api = self.history_daemon(&transfer.daemon)?;
                 validate_owned(
@@ -1921,6 +1933,8 @@ pub(super) fn record_removed_membership(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod archive_tests;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
