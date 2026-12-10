@@ -179,11 +179,8 @@ Word geometry:
 
 ## Merge gate
 
-Rule as of 23.11 (pilot to 28.11 15:00; project area `AGENTS.md`, Oleg 21.11 and 23.11):
-
-- By day there is no CI wait. A PR merges as soon as
-  `cd ~/src/dev-pulse && python3 -m devctl gate okilum <pr>` says READY. The
-  gate owns the logic (mergeable head, risk classes, OLEG-OK, night-red hold);
+- A PR merges as soon as `devctl gate okilum <pr>` says READY. The gate owns
+  the logic (mergeable head, risk classes, OLEG-OK, night-red hold);
   do not restate or second-guess it here.
 - The session that wrote the PR merges it itself, at the exact head
   (`head_commit_id`), then confirms the install: M4 Sprint on the Mac via
