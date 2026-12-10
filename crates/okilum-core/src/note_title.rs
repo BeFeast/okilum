@@ -2,8 +2,17 @@
 use comrak::{nodes::NodeValue, parse_document, Arena, Options};
 
 pub fn from_bytes(source: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(source);
-    let body = crate::render::without_frontmatter(&text);
+    let (text, _) = crate::text_encoding::decode(source).ok()?;
+    from_text(&text)
+}
+
+pub fn from_prefix(source: &[u8]) -> Option<String> {
+    let (text, _) = crate::text_encoding::decode_prefix(source, true).ok()?;
+    from_text(&text)
+}
+
+fn from_text(text: &str) -> Option<String> {
+    let body = crate::render::without_frontmatter(text);
     // Fast path for the common cases: an unambiguous leading ATX `# Heading` or
     // a body that cannot contain any top-level H1 (ATX or Setext). Any inline
     // syntax, BOM, standalone CR, or later heading falls back to Comrak.
@@ -12,10 +21,10 @@ pub fn from_bytes(source: &[u8]) -> Option<String> {
             return Some(title);
         }
         if !may_contain_h1(body) {
-            return frontmatter_title(&text);
+            return frontmatter_title(text);
         }
     }
-    comrak_h1(body).or_else(|| frontmatter_title(&text))
+    comrak_h1(body).or_else(|| frontmatter_title(text))
 }
 
 fn comrak_h1(body: &str) -> Option<String> {
@@ -131,7 +140,7 @@ mod tests {
     use super::*;
 
     fn reference_from_bytes(source: &[u8]) -> Option<String> {
-        let text = String::from_utf8_lossy(source);
+        let (text, _) = crate::text_encoding::decode(source).ok()?;
         let body = crate::render::without_frontmatter(&text);
         comrak_h1(body).or_else(|| frontmatter_title(&text))
     }

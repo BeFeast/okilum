@@ -7,7 +7,7 @@ impl Reader {
         if self.read_only {
             return;
         }
-        if !self.note_encoding_damaged
+        if self.note_encoding != okilum_core::text_encoding::TextEncoding::DamagedUtf8
             || self.pane.current_rel.is_empty()
             || self.encoding_repair_pending.is_some()
             || self.move_applying
@@ -144,7 +144,7 @@ mod tests {
         reader.read_with(visual, |reader, _| {
             assert!(reader.document_ready());
             assert_eq!(reader.pane.current_rel, "Note.md");
-            assert!(!reader.note_encoding_damaged);
+            assert!(!reader.note_encoding.read_only());
             assert!(reader
                 .vault
                 .entries
@@ -220,7 +220,7 @@ mod tests {
         visual.simulate_resize(size(px(1400.), px(960.)));
         visual.run_until_parked();
         reader.update_in(visual, |r, window, cx| {
-            assert!(r.note_encoding_damaged);
+            assert!(r.note_encoding.read_only());
             r.toggle_source(window, cx);
             assert!(r.pane.editing.is_none());
         });
@@ -237,7 +237,7 @@ mod tests {
             String::from_utf8_lossy(original)
         );
         reader.update_in(visual, |r, window, cx| {
-            assert!(!r.note_encoding_damaged);
+            assert!(!r.note_encoding.read_only());
             assert!(r.encoding_repair_pending.is_none());
             r.toggle_source(window, cx);
             assert!(r.pane.editing.is_some(), "Repair unlocks the real editor");
@@ -262,7 +262,7 @@ mod tests {
             "History restores the same file byte for byte"
         );
         reader.update_in(visual, |r, window, cx| {
-            assert!(r.note_encoding_damaged);
+            assert!(r.note_encoding.read_only());
             r.toggle_source(window, cx);
             assert!(r.pane.editing.is_none());
         });

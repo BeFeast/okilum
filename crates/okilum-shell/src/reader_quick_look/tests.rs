@@ -16,7 +16,10 @@ fn large_quick_look_is_a_bounded_literal_prefix_and_does_not_change_source() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
     std::fs::write(&path, b"binary\0payload").unwrap();
-    assert_eq!(codec::load(&path).unwrap(), codec::Preview::Unsupported);
+    assert_eq!(
+        codec::load(&path).unwrap(),
+        codec::Preview::Unsupported(okilum_core::text_encoding::DecodeError::Unsupported)
+    );
     std::fs::remove_file(path).unwrap();
 }
 

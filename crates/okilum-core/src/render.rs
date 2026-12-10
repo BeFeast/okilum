@@ -799,10 +799,10 @@ pub fn reader_source(vault: &Vault, rel: &str) -> anyhow::Result<String> {
 /// authored embed syntax. Both values exclude the same leading frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderDocument {
-    /// Display source; exact UTF-8 only when `encoding_damaged` is false.
+    /// Display source; exact UTF-8 only for an editable encoding.
     pub canonical_source: std::sync::Arc<str>,
-    /// A lossy display is never eligible as canonical editor input.
-    pub encoding_damaged: bool,
+    /// The source encoding controls whether the note can be edited.
+    pub encoding: crate::text_encoding::TextEncoding,
     pub rendered: String,
     pub original_body: String,
     pub links: Vec<crate::document_links::prepared::LinkIdentity>,
@@ -814,12 +814,12 @@ pub struct ReaderDocument {
 /// This avoids pairing displayed input with a later external edit when copying.
 /// As with [`reader_source`], `rel` accepts vault-relative and absolute paths.
 pub fn reader_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocument> {
-    let (raw, from, encoding_damaged) = {
+    let (raw, from, encoding) = {
         let _phase = crate::open_diagnostics::phase("read_source");
         read_source(vault, rel)?
     };
     let mut document = reader_document_from_source(vault, from, &raw);
-    document.encoding_damaged = encoding_damaged;
+    document.encoding = encoding;
     Ok(document)
 }
 
@@ -828,10 +828,17 @@ pub fn reader_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocumen
 pub fn reader_document_from_source(vault: &Vault, from: &str, raw: &str) -> ReaderDocument {
     let body = without_frontmatter(raw);
     let mut links = Vec::new();
-    let rendered = process_source_collect(body, vault, from, true, true, &mut links);
+    let rendered = process_source_collect(
+        body.strip_prefix('\u{feff}').unwrap_or(body),
+        vault,
+        from,
+        true,
+        true,
+        &mut links,
+    );
     ReaderDocument {
         canonical_source: raw.into(),
-        encoding_damaged: vault.note_encoding_damaged(from),
+        encoding: vault.note_encoding(from),
         rendered,
         original_body: body.to_string(),
         links,
@@ -965,6 +972,20 @@ mod reader_document_tests {
     }
 
     #[test]
+    fn block_embed_title_survives_a_split_utf8_prefix() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut source = "# Кириллица\n\nQuoted passage. ^blk\n\n".to_owned();
+        source.push_str(&"a".repeat(16 * 1024 - 1 - source.len()));
+        source.push_str("я after the title prefix");
+        assert!(!source.is_char_boundary(16 * 1024));
+        std::fs::write(fixture.path().join("Target.md"), source).unwrap();
+        let vault = Vault::scan(fixture.path()).unwrap();
+        let rendered = reader_document_from_source(&vault, "note.md", "![[Target#^blk]]").rendered;
+        assert!(rendered.contains("Кириллица"), "{rendered}");
+        assert!(rendered.contains("Quoted passage"), "{rendered}");
+    }
+
+    #[test]
     fn pending_note_and_block_embeds_are_both_detected() {
         let vault = Vault::from_note_paths(["note.md".into(), "Target.md".into()]);
         for source in [
@@ -1080,11 +1101,14 @@ mod reader_document_tests {
     }
 }
 
-fn read_source<'a>(vault: &Vault, rel: &'a str) -> anyhow::Result<(String, &'a str, bool)> {
+fn read_source<'a>(
+    vault: &Vault,
+    rel: &'a str,
+) -> anyhow::Result<(String, &'a str, crate::text_encoding::TextEncoding)> {
     let path = std::path::Path::new(rel);
     let source = vault.read_note_display(rel)?;
     let from = if path.is_absolute() { "" } else { rel };
-    Ok((source.text, from, source.encoding_damaged))
+    Ok((source.text, from, source.encoding))
 }
 
 /// The rewrite pipeline for one note body, frontmatter already stripped.
@@ -1400,7 +1424,7 @@ fn expand_embeds_structure_cow<'a>(
                 } else {
                     match vault.read_note(&path) {
                         Ok(raw) => {
-                            info.title = crate::note_title::from_bytes(
+                            info.title = crate::note_title::from_prefix(
                                 &raw.as_bytes()[..raw.len().min(16 * 1024)],
                             )
                             .unwrap_or(info.title);

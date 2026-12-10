@@ -10,6 +10,13 @@ encodings are refused, never decoded lossily. Native undo/redo and the existing
 exact clipboard adapter apply. Cmd+S/Ctrl+S saves; leaving the note, losing focus,
 closing the window and quitting also attempt a save.
 
+The Reader and text/code viewers also display UTF-16 LE and BE files marked with
+a BOM (#3755). They remain read-only in Okilum. Unmarked input is read as UTF-8
+when valid text. Damaged UTF-8 without NUL bytes opens read-only with a Repair
+option that keeps the original in Note history. Unsupported encodings and malformed
+UTF-16 show an error. Opening and indexing a file preserve its original bytes. Markdown search and titles use the
+decoded text, while revision checks still use the original bytes.
+
 Typing coalesces canonical saves after one second idle, with a two-second ceiling
 for continuous input. Recovery keeps its separate 300 ms pause. Focus loss
 immediately hands pending recovery to a worker and requests canonical publication;

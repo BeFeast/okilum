@@ -18,7 +18,7 @@ pub fn read_text(root: &Path, rel: &str) -> anyhow::Result<String> {
         bytes.len() as u64 <= LIMIT,
         "File content exceeds the 64 MB copy limit"
     );
-    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("File content is not UTF-8 text"))
+    Ok(okilum_core::text_encoding::decode(&bytes)?.0.into_owned())
 }
 
 pub fn copy(text: String, window: &mut Window, cx: &mut App) {

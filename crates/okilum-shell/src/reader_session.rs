@@ -550,11 +550,12 @@ fn update(
     }
     for path in &batch.affected {
         if let Some(raw) = state.snapshot.source(path) {
-            let verified = !state
-                .vault
-                .unreadable
-                .iter()
-                .any(|entry| entry.path == state.vault.root.join(path))
+            let verified = !state.vault.note_encoding(path).read_only()
+                && !state
+                    .vault
+                    .unreadable
+                    .iter()
+                    .any(|entry| entry.path == state.vault.root.join(path))
                 && !state
                     .vault
                     .cloud_placeholders

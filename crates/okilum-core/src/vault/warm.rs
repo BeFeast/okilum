@@ -20,7 +20,10 @@ const LEGACY_SNAPSHOT_FILE: &str = "reader-snapshot.json";
 // v7 rebuilds graphs whose fallback edges were suppressed by unavailable symlinks.
 // v8 adds persisted display titles and moves the source bank to reader-snapshot.bin.
 // v9 discards sources, graph and index references made under the outside-link read policy.
-const SCHEMA: u32 = 9;
+// v10 rebuilds search, titles and graph from strictly decoded note text.
+// v11 restores the damaged UTF-8 recovery projection in search and backlinks.
+const SCHEMA: u32 = 11;
+const UTF16_NOTE: &str = "UTF-16 note";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,12 +258,14 @@ impl SharedBytes {
         &self.backing[self.range.clone()]
     }
 
-    fn to_cow_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.as_slice())
+    fn display_text(&self) -> String {
+        text_encoding::display(self.as_slice()).0.into_owned()
     }
 
-    fn to_lossy_string(&self) -> String {
-        self.to_cow_str().into_owned()
+    fn decoded_text(&self) -> Option<Cow<'_, str>> {
+        text_encoding::decode_note(self.as_slice())
+            .ok()
+            .map(|(text, _)| text)
     }
 }
 
@@ -408,6 +413,11 @@ fn cached_availability(vault: &Vault) -> Vec<CachedUnreadable> {
         .chain(vault.unavailable_links.iter().map(|path| CachedUnreadable {
             path: vault.root.join(path),
             operation: UNAVAILABLE_LINK_TARGET.into(),
+            error: String::new(),
+        }))
+        .chain(vault.utf16_notes.iter().map(|path| CachedUnreadable {
+            path: vault.root.join(path),
+            operation: UTF16_NOTE.into(),
             error: String::new(),
         }))
         .collect()
@@ -576,11 +586,19 @@ fn cached_vault(
         .filter(|item| super::is_cloud_placeholder_diagnostic(&item.operation, &item.error))
         .map(|item| item.path.clone())
         .collect();
+    vault.utf16_notes = unreadable
+        .iter()
+        .filter(|item| item.operation == UTF16_NOTE)
+        .filter_map(|item| item.path.strip_prefix(root).ok())
+        .map(super::note_path)
+        .collect();
     vault.unreadable = unreadable
         .iter()
         .filter(|item| {
-            item.operation != UNAVAILABLE_LINK_TARGET
-                && !super::is_cloud_placeholder_diagnostic(&item.operation, &item.error)
+            !matches!(
+                item.operation.as_str(),
+                UNAVAILABLE_LINK_TARGET | UTF16_NOTE
+            ) && !super::is_cloud_placeholder_diagnostic(&item.operation, &item.error)
         })
         .map(|item| {
             let operation = if super::is_note_encoding_diagnostic(&item.operation, &item.error) {
@@ -757,17 +775,7 @@ impl StartupSnapshot {
         );
         vault.nested_boundaries = self.nested_boundaries.clone().into();
         if let Some((path, source)) = self.latest.as_ref().or(self.primary.as_ref()) {
-            let absolute = self.root.join(path);
-            vault
-                .unreadable
-                .retain(|item| item.path != absolute || item.operation != super::DECODE_NOTE);
-            if std::str::from_utf8(source.bytes.as_slice()).is_err() {
-                vault.unreadable.push(UnreadableEntry {
-                    path: absolute,
-                    operation: super::DECODE_NOTE,
-                    error: "Invalid UTF-8; displayed with replacement characters".into(),
-                });
-            }
+            vault.record_note_encoding(path, source.bytes.as_slice());
         }
         vault
     }
@@ -782,7 +790,7 @@ impl StartupSnapshot {
             .as_ref()
             .filter(|(p, _)| p == path)
             .or_else(|| self.primary.as_ref().filter(|(p, _)| p == path))
-            .map(|(_, source)| source.bytes.to_lossy_string())
+            .map(|(_, source)| source.bytes.display_text())
             .or_else(|| self.previous.as_ref()?.source(path))
     }
 
@@ -1063,7 +1071,7 @@ impl Snapshot {
     }
 
     pub fn source_cow(&self, path: &str) -> Option<Cow<'_, str>> {
-        Some(self.sources.get(path)?.bytes.to_cow_str())
+        self.sources.get(path)?.bytes.decoded_text()
     }
 
     /// Cached display title extracted from the note's H1 or frontmatter `title:`.
@@ -1095,7 +1103,7 @@ impl Snapshot {
         use sha2::{Digest, Sha256};
         let mut fingerprint = compute_fingerprint.then(|| {
             let mut fingerprint = Sha256::new();
-            fingerprint.update(b"reader-search-v2");
+            fingerprint.update(b"reader-search-v4");
             fingerprint
         });
         let mut documents = Vec::with_capacity(notes.len());
@@ -1117,17 +1125,20 @@ impl Snapshot {
                 fingerprint.update(source.len().to_le_bytes());
                 fingerprint.update(source);
             }
+            let Ok((text, _)) = text_encoding::decode_note(source) else {
+                continue;
+            };
             documents.push(crate::search::SearchDocument {
                 path: note.path.clone(),
                 title: note.title.clone(),
-                text: String::from_utf8_lossy(source).into_owned(),
+                text: text.into_owned(),
             });
         }
         let generation = fingerprint.map(|fingerprint| format!("{:x}", fingerprint.finalize()));
         Ok((documents, generation))
     }
 
-    /// Collect lossy UTF-8 text for every note in `notes` that has cached bytes.
+    /// Collect display text for every note in `notes` that has cached bytes.
     pub fn note_sources(&self, notes: &[Note]) -> HashMap<String, String> {
         let mut out = HashMap::with_capacity(notes.len());
         for note in notes {
@@ -1173,9 +1184,9 @@ impl Snapshot {
         Some(self.sources.get(path)?.bytes.as_slice().to_vec())
     }
 
-    /// Return one note's lossy UTF-8 display text without Base64 decoding.
+    /// Return one note's display text or its encoding error.
     pub fn source(&self, path: &str) -> Option<String> {
-        Some(self.sources.get(path)?.bytes.to_lossy_string())
+        Some(self.sources.get(path)?.bytes.display_text())
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {
@@ -1507,11 +1518,13 @@ fn check_source(
     stats.read += 1;
     match read(&path) {
         Ok(bytes) => {
-            if let Err(error) = std::str::from_utf8(&bytes) {
+            if let Some(error) =
+                text_encoding::note_encoding_warning(&text_encoding::decode_note(&bytes))
+            {
                 result.unreadable = Some(UnreadableEntry {
                     path: path.clone(),
-                    operation: "decode note",
-                    error: error.to_string(),
+                    operation: super::DECODE_NOTE,
+                    error: error.into(),
                 });
             }
             let after = SourceRevision::read_in_vault(root, &path).ok();
@@ -1583,6 +1596,20 @@ fn finish_reconcile(
     force_read: bool,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
+    let damaged: HashSet<_> = vault
+        .unreadable
+        .iter()
+        .filter(|item| super::is_note_encoding_diagnostic(item.operation, &item.error))
+        .map(|item| &item.path)
+        .collect();
+    vault.utf16_notes = sources
+        .iter()
+        .filter(|(path, source)| {
+            text_encoding::has_utf16_bom(source.bytes.as_slice())
+                && !damaged.contains(&vault.root.join(path))
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
     vault.finish_scan_report();
     // A reread is not necessarily a content change (replay/metadata may have
     // invalidated a stamp). Compare cached bytes in lockstep with O(1) Arc::ptr_eq
@@ -1652,7 +1679,7 @@ fn finish_reconcile(
         let mut names = std::collections::BTreeSet::new();
         for path in &affected {
             let before = vault.aliases.get(path).cloned().unwrap_or_default();
-            let raw = sources.get(path).map(|s| s.bytes.to_lossy_string());
+            let raw = sources.get(path).and_then(|s| s.bytes.decoded_text());
             if vault.update_aliases(path, raw.as_deref()) {
                 names.extend(before);
                 names.extend(vault.aliases.get(path).into_iter().flatten().cloned());
@@ -1713,14 +1740,14 @@ fn finish_reconcile(
         if !kept {
             checkpoint("Preparing backlinks", 0)?;
             vault.refresh_backlinks_from(&affected, checkpoint, |path| {
-                Some(sources.get(path)?.bytes.to_lossy_string())
+                Some(sources.get(path)?.bytes.decoded_text()?.into_owned())
             })?;
         }
         stats.affected = affected;
         kept.then(|| old_links.clone())
     } else {
         vault.build_backlinks_from(checkpoint, |path| {
-            Some(sources.get(path)?.bytes.to_lossy_string())
+            Some(sources.get(path)?.bytes.decoded_text()?.into_owned())
         })?;
         None
     };
@@ -1926,7 +1953,7 @@ mod tests {
         let diagnostic = snapshot.unreadable[0].error.clone();
         for _ in 0..8 {
             let restored = snapshot.vault();
-            assert!(restored.note_encoding_damaged("Damaged.md"));
+            assert!(restored.note_encoding("Damaged.md").read_only());
             assert_eq!(restored.unreadable[0].error, diagnostic);
             snapshot.unreadable = cached_availability(&restored);
             snapshot.save(&cache).unwrap();
@@ -1951,9 +1978,9 @@ mod tests {
         let display = snapshot.source("Damaged.md").unwrap();
         assert!(display.contains('\u{fffd}'));
         assert_eq!(snapshot.sources().unwrap()["Damaged.md"], bytes);
-        assert!(vault.note_encoding_damaged("Damaged.md"));
+        assert_eq!(vault.note_encoding("Damaged.md"), TextEncoding::DamagedUtf8);
         let document = crate::render::reader_document(&vault, "Damaged.md").unwrap();
-        assert!(document.encoding_damaged);
+        assert!(document.encoding.read_only());
         assert!(document.rendered.contains("encodingcanary"));
         assert!(document.rendered.contains('\u{fffd}'));
         let searcher = crate::Searcher::build(&vault, &temp.path().join("index")).unwrap();
@@ -1968,10 +1995,10 @@ mod tests {
             warning.operation = "previous scan".into();
             warning.error = "previous scan: decode note: invalid UTF-8".into();
         }
-        assert!(legacy.vault().note_encoding_damaged("Damaged.md"));
+        assert!(legacy.vault().note_encoding("Damaged.md").read_only());
         remember_primary(&cache, &root, "Damaged.md").unwrap();
         let startup = StartupSnapshot::load(&cache, &root).unwrap();
-        assert!(startup.vault().note_encoding_damaged("Damaged.md"));
+        assert!(startup.vault().note_encoding("Damaged.md").read_only());
         assert_eq!(startup.source("Damaged.md").unwrap(), display);
         assert!(
             super::super::read_source(&path).is_err(),
@@ -1986,11 +2013,12 @@ mod tests {
         // Repair to a valid literal replacement character: it must become editable.
         std::fs::write(&path, display.as_bytes()).unwrap();
         let (_, repaired, _) = reconcile(&root, Some(&saved), true, &mut |_, _| Ok(())).unwrap();
-        assert!(!repaired.vault().note_encoding_damaged("Damaged.md"));
+        assert!(!repaired.vault().note_encoding("Damaged.md").read_only());
         assert!(
             !crate::render::reader_document(&repaired.vault(), "Damaged.md")
                 .unwrap()
-                .encoding_damaged
+                .encoding
+                .read_only()
         );
         assert!(
             crate::file_editor::FileEditor::open(&path, &temp.path().join("valid-drafts")).is_ok()

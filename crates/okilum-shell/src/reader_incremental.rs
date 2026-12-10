@@ -171,7 +171,7 @@ impl Reader {
             let mut removed: Vec<_> = batch.removed.iter().cloned().collect();
             for path in &batch.affected {
                 if let Some(raw) = state.snapshot.source(path) {
-                    documents.push(okilum_core::search::SearchDocument { path: path.clone(), title: state.vault.note_title(path), text: raw.clone() });
+                    if state.vault.note_encoding(path) == okilum_core::text_encoding::TextEncoding::Unsupported { removed.push(path.clone()); } else { documents.push(okilum_core::search::SearchDocument { path: path.clone(), title: state.vault.note_title(path), text: raw.clone() }); }
                     let title = display_title_source(&raw).unwrap_or_else(|| state.vault.note_title(path));
                     titles.insert(path.clone(), title);
                     sources.insert(path.clone(), raw);
@@ -194,7 +194,7 @@ impl Reader {
             published.warm_attachment_index();
             let sources: reader_publication::Sources = sources.into_iter()
                 .map(|(path, raw)| {
-                    let verified = !state.vault.unreadable.iter().any(|entry| entry.path == state.vault.root.join(&path))
+                    let verified = !state.vault.note_encoding(&path).read_only() && !state.vault.unreadable.iter().any(|entry| entry.path == state.vault.root.join(&path))
                         && !state.vault.cloud_placeholders.iter().any(|entry| *entry == state.vault.root.join(&path));
                     (path, reader_publication::Source::new(raw, verified, 0))
                 }).collect();

@@ -247,7 +247,7 @@ impl Reader {
             perf_probe: reader_perf_probe::Probe::from_env(),
             sel_format,
             focus_handle: cx.focus_handle(),
-            note_encoding_damaged: false,
+            note_encoding: Default::default(),
             encoding_repair_pending: None,
             draft_outline: Default::default(),
             tree: reader_tree::Tree::default(),

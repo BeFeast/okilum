@@ -509,7 +509,7 @@ pub fn display_title(path: &Path) -> Option<String> {
         .take(16 * 1024)
         .read_to_end(&mut head)
         .ok()?;
-    okilum_core::note_title::from_bytes(&head)
+    okilum_core::note_title::from_prefix(&head)
 }
 
 /// Primary line (#645): the note title the backlinks panel uses (first H1,
@@ -536,7 +536,7 @@ pub fn result_title(root: &Path, titles: &HashMap<String, String>, hit: &SearchH
         .cloned()
         .or_else(|| {
             let head = okilum_core::vault::read_note_source_prefix(root, &path, 16 * 1024).ok()?;
-            okilum_core::note_title::from_bytes(&head)
+            okilum_core::note_title::from_prefix(&head)
         })
         .unwrap_or_else(|| hit.title.clone())
 }

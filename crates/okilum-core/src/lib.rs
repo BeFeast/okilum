@@ -100,6 +100,7 @@ pub mod syncthing_ignore;
 pub mod task_edit;
 pub mod tasks;
 pub mod tex;
+pub mod text_encoding;
 pub mod typed_view;
 pub mod vault;
 pub mod vault_link_identity;

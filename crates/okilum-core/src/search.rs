@@ -1470,9 +1470,12 @@ impl Searcher {
             Err(error)
                 if crate::note_symlink::unavailable_reason(&error)
                     == Some(crate::note_symlink::UnavailableNoteLink::OutsideVault)
-                    || error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                    || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                        )
+                    }) =>
             {
                 Ok(None)
             }

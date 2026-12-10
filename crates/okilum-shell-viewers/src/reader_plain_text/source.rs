@@ -1,16 +1,18 @@
-//! Bounded, lossless UTF-8 prefixes; no parsing or writes to canonical files.
+//! Bounded, strictly decoded text prefixes; no parsing or writes to canonical files.
 use std::{
     fs::File,
     io::{self, Read},
     path::Path,
 };
 
+use okilum_core::text_encoding::{self, DecodeError};
+
 pub const LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Preview {
     Content { text: String, partial: bool },
-    Unsupported,
+    Unsupported(DecodeError),
 }
 
 pub fn load(path: &Path) -> io::Result<Preview> {
@@ -34,18 +36,11 @@ fn read(reader: impl Read) -> io::Result<Preview> {
 fn decode(mut bytes: Vec<u8>) -> Preview {
     let partial = bytes.len() > LIMIT;
     bytes.truncate(LIMIT);
-    if bytes.contains(&0) {
-        return Preview::Unsupported;
-    }
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) if partial && error.error_len().is_none() => {
-            // A character split by our own bound is not an encoding error.
-            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid UTF-8 prefix")
-        }
-        Err(_) => return Preview::Unsupported,
+    let (text, _) = match text_encoding::decode_prefix(&bytes, partial) {
+        Ok(decoded) => decoded,
+        Err(error) => return Preview::Unsupported(error),
     };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Preview::Content {
         text: text.to_owned(),
         partial,
@@ -119,8 +114,11 @@ mod tests {
                 partial: false
             }
         );
-        for bytes in [b"a\0b".as_slice(), &[0xff, 0xfe], &[0xd0]] {
-            assert_eq!(read(Cursor::new(bytes)).unwrap(), Preview::Unsupported);
+        for bytes in [b"a\0b".as_slice(), &[0xff, 0xfd], &[0xd0]] {
+            assert_eq!(
+                read(Cursor::new(bytes)).unwrap(),
+                Preview::Unsupported(DecodeError::Unsupported)
+            );
         }
     }
 

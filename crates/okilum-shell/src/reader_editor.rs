@@ -875,8 +875,8 @@ impl Reader {
         if self.move_applying {
             return;
         }
-        if self.note_encoding_damaged && self.pane.file_preview.is_none() {
-            self.link_notice = Some(reader_loading::ENCODING_NOTICE.into());
+        if self.note_encoding.read_only() && self.pane.file_preview.is_none() {
+            self.link_notice = Some(self.note_encoding.notice().into());
             cx.notify();
             return;
         }

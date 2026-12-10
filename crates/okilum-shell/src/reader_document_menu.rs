@@ -94,7 +94,8 @@ impl Reader {
                     .into_any_element(),
             )
         } else {
-            self.note_encoding_damaged
+            self.note_encoding
+                .read_only()
                 .then(|| self.note_encoding_notice(cx))
         };
         let archive_notice = self.render_archive_lookup_banner(cx);
@@ -114,36 +115,13 @@ impl Reader {
 
     #[inline(never)]
     fn note_encoding_notice(&self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .debug_selector(|| "note-encoding-notice".into())
-            .px_4()
-            .py_1()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(reader_loading::ENCODING_NOTICE),
-            )
-            .child(
-                Button::new("note-encoding-repair")
-                    .debug_selector(|| "note-encoding-repair".into())
-                    .small()
-                    .label(if self.encoding_repair_pending.is_some() {
-                        "Repairing…"
-                    } else {
-                        "Repair"
-                    })
-                    .disabled(self.encoding_repair_pending.is_some() || self.move_applying)
-                    .on_click(
-                        cx.listener(|reader, _, window, cx| {
-                            reader.repair_note_encoding(window, cx)
-                        }),
-                    ),
-            )
-            .into_any_element()
+        okilum_shell_text::encoding_notice::render(
+            self.note_encoding,
+            self.encoding_repair_pending.is_some(),
+            self.move_applying,
+            cx.listener(|reader, _, window, cx| reader.repair_note_encoding(window, cx)),
+            cx,
+        )
     }
 
     // Keep Button's large debug temporaries out of the document-header frame.
@@ -166,7 +144,7 @@ impl Reader {
             .when(labels, |button| button.label(label))
             .accessibility_label(label)
             .tooltip(reader_shortcuts::hint(label, &ToggleSource, cx))
-            .disabled(self.note_encoding_damaged && self.pane.file_preview.is_none())
+            .disabled(self.note_encoding.read_only() && self.pane.file_preview.is_none())
             .debug_selector(move || id.into())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_source(window, cx);
@@ -705,7 +683,7 @@ impl Reader {
         self.pane.note_canonical_source = None;
         self.pane.outside_link = false;
         self.pane.built_in_document = false;
-        self.note_encoding_damaged = false;
+        self.note_encoding = Default::default();
         self.pane.file_preview = None;
         self.pane.editing = None;
         self.pane.table_overlay = None;

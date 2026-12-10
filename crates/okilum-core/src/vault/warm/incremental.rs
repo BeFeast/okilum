@@ -594,7 +594,13 @@ impl State {
                 // drops a source (#1933). A full reconcile reads the note
                 // again and leaves it out while it still cannot be read.
                 if let Some(source) = checked.source {
-                    let raw = source.bytes.to_lossy_string();
+                    let raw = source.bytes.decoded_text().unwrap_or_default();
+                    self.vault
+                        .record_note_encoding(&path, source.bytes.as_slice());
+                    for alias in &aliases {
+                        self.vault
+                            .record_note_encoding(alias, source.bytes.as_slice());
+                    }
                     let unchanged = self
                         .snapshot
                         .sources
@@ -639,6 +645,7 @@ impl State {
             } else {
                 std::sync::Arc::make_mut(&mut self.candidates).remove(&path);
                 self.snapshot.sources.remove(&path);
+                self.vault.utf16_notes.remove(&path);
                 removed.insert(path);
             }
         }
@@ -655,7 +662,7 @@ impl State {
         // Reparse those sources from the source bank; never reread the vault.
         for path in &touched {
             let before = old_aliases.get(path).cloned().unwrap_or_default();
-            let raw = self.snapshot.source(path);
+            let raw = self.snapshot.source_cow(path);
             if self.vault.update_aliases(path, raw.as_deref()) {
                 for name in before
                     .iter()
@@ -680,7 +687,9 @@ impl State {
         );
         let snapshot = &self.snapshot;
         self.vault
-            .refresh_backlinks_from(&affected, checkpoint, |path| snapshot.source(path))?;
+            .refresh_backlinks_from(&affected, checkpoint, |path| {
+                snapshot.source_cow(path).map(Cow::into_owned)
+            })?;
         self.vault.inventory_complete =
             self.vault.unreadable.is_empty() && self.vault.cloud_placeholders.is_empty();
         self.snapshot.entries = self.vault.entries.clone();

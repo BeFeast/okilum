@@ -524,12 +524,15 @@ fn code2809_readonly_status_is_last_and_invalid_wins_over_formatting(cx: &mut Te
 #[gpui::test]
 fn code2809_preview_message_states_offer_default_app(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::write(temp.path().join("binary.rs"), [0xff, 0xfe]).unwrap();
+    std::fs::write(temp.path().join("binary.rs"), [0xff, 0xfd]).unwrap();
     let huge = std::fs::File::create(temp.path().join("huge.rs")).unwrap();
     huge.set_len(MAX_BYTES + 1).unwrap();
     cx.update(crate::test_init);
     for (name, expected) in [
-        ("binary.rs", "This file cannot be previewed as text."),
+        (
+            "binary.rs",
+            okilum_core::text_encoding::DecodeError::Unsupported.message(),
+        ),
         ("missing.rs", "This file could not be read."),
         (
             "huge.rs",

@@ -280,9 +280,9 @@ struct NodeCopyKey {
 }
 
 enum Loaded {
-    Text(String),
+    Text(String, okilum_core::text_encoding::TextEncoding),
     TooLarge(u64),
-    Unsupported,
+    Unsupported(okilum_core::text_encoding::DecodeError),
 }
 
 /// Identifies a failure of the *document location*, not private recovery state.

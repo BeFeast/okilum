@@ -41,9 +41,9 @@ impl PlainTextPreview {
             source::load(&path).map(|preview| match preview {
                 source::Preview::Content { text, partial } => {
                     let rendered = source::fenced(&text);
-                    Some((text, rendered, partial))
+                    Ok((text, rendered, partial))
                 }
-                source::Preview::Unsupported => None,
+                source::Preview::Unsupported(error) => Err(error),
             })
         });
         // Each selection owns its own entity. A late read cannot overwrite a newer preview.
@@ -51,15 +51,15 @@ impl PlainTextPreview {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.state = match result {
-                    Ok(Some((text, _, _))) if text.is_empty() => State::Message("Empty file"),
-                    Ok(Some((text, rendered, partial))) => {
+                    Ok(Ok((text, _, _))) if text.is_empty() => State::Message("Empty file"),
+                    Ok(Ok((text, rendered, partial))) => {
                         let content = cx.new(|cx| TextViewState::markdown("", cx));
                         content.update(cx, |state, cx| {
                             state.set_text_with_source(&rendered, Some(text.into()), cx);
                         });
                         State::Content { content, partial }
                     }
-                    Ok(None) => State::Message("This file can’t be previewed as text."),
+                    Ok(Err(error)) => State::Message(error.message()),
                     Err(_) => State::Message("This file couldn’t be read."),
                 };
                 cx.notify();

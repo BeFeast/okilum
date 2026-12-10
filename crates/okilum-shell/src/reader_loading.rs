@@ -1,5 +1,4 @@
 //! Progressive Reader preparation. Workers own data, never GPUI entities.
-pub(super) const ENCODING_NOTICE: &str = "Some characters could not be read. This note is read-only. Repair saves UTF-8 and keeps the original in Note history.";
 use super::*;
 use anyhow::{bail, Context as _, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -636,7 +635,7 @@ fn prepare_first_existing_document(
                 Some(match saved {
                     Some(text) => okilum_core::vault::DisplayNote {
                         text,
-                        encoding_damaged: vault.note_encoding_damaged(&rel),
+                        encoding: vault.note_encoding(&rel),
                     },
                     None => match vault.read_note_display(&rel) {
                         Ok(display) => display,
@@ -652,9 +651,10 @@ fn prepare_first_existing_document(
                     },
                 })
             };
-            let damaged = display
+            let encoding = display
                 .as_ref()
-                .is_some_and(|source| source.encoding_damaged);
+                .map(|source| source.encoding)
+                .unwrap_or_default();
             let saved = display.map(|source| source.text);
             let mut document = if rel.is_empty() {
                 prepared_links::PreparedDocument::empty()
@@ -669,8 +669,8 @@ fn prepare_first_existing_document(
                 };
                 document.into()
             };
-            document.encoding_damaged = damaged;
-            if damaged {
+            document.encoding = encoding;
+            if encoding.read_only() {
                 document.canonical_source = None;
             }
             cancel.check()?;
@@ -1107,14 +1107,18 @@ fn prepare_rest_with_io_and_snapshot(
                             Some(okilum_core::search::SearchDocument {
                                 path: note.path.clone(),
                                 title: note.title.clone(),
-                                text: snapshot.source(&note.path)?,
+                                text: snapshot.source_cow(&note.path)?.into_owned(),
                             })
                         })
                         .collect();
                     let removed: Vec<_> = stats
                         .affected
                         .iter()
-                        .filter(|path| !snapshot.is_note_source(path))
+                        .filter(|path| {
+                            !snapshot.is_note_source(path)
+                                || vault.note_encoding(path)
+                                    == okilum_core::text_encoding::TextEncoding::Unsupported
+                        })
                         .cloned()
                         .collect();
                     match prepare_search_batch(vault, &updated, &removed, &base, &prior, cancel) {
@@ -2229,8 +2233,7 @@ impl Reader {
             .wrapping_add(1);
         if !render_depends_on_inventory(&self.pane.note_source)
             && self.pane.note_canonical_source.as_deref() == Some(raw.as_ref())
-            && self.note_encoding_damaged
-                == self.vault.note_encoding_damaged(&self.pane.current_rel)
+            && self.note_encoding == self.vault.note_encoding(&self.pane.current_rel)
         {
             self.refresh_link_preparation(cx);
             return;
@@ -2329,7 +2332,7 @@ impl Reader {
         let previous_canonical = self.pane.note_canonical_source.clone();
         let previous_rendered = self.pane.link_rendered_source.clone();
         let previous_original = self.pane.link_original_source.clone();
-        let previous_damaged = self.note_encoding_damaged;
+        let previous_encoding = self.note_encoding;
         let outside_notes = self.pane.outside_link.then(|| self.outside_notes.clone());
         cx.spawn_in(window, async move |this, cx| {
             let target = rel.clone();
@@ -2353,20 +2356,22 @@ impl Reader {
                         let generated = (target == okilum_core::ai_digest::VIEW_PATH)
                             .then(|| okilum_core::ai_digest::view_source(&vault.root))
                             .flatten();
-                        let (raw, encoding_damaged) = match (raw, generated.as_ref()) {
-                            (_, Some(source)) => (Arc::<str>::from(source.as_str()), false),
-                            (Some(raw), None) => (raw, vault.note_encoding_damaged(&target)),
+                        let (raw, encoding) = match (raw, generated.as_ref()) {
+                            (_, Some(source)) => {
+                                (Arc::<str>::from(source.as_str()), Default::default())
+                            }
+                            (Some(raw), None) => (raw, vault.note_encoding(&target)),
                             (None, None) => {
                                 anyhow::ensure!(
                                     vault.root.canonicalize()? == vault.root,
                                     "The opened folder has been redirected"
                                 );
                                 let display = vault.read_note_display(&target)?;
-                                (Arc::<str>::from(display.text), display.encoding_damaged)
+                                (Arc::<str>::from(display.text), display.encoding)
                             }
                         };
                         if previous_canonical.as_ref() == Some(&raw)
-                            && previous_damaged == encoding_damaged
+                            && previous_encoding == encoding
                             && previous_rendered
                                 .as_deref()
                                 .is_some_and(|source| !render_depends_on_inventory(source))
@@ -2383,10 +2388,13 @@ impl Reader {
                             okilum_core::render::reader_document_from_source(&vault, &target, &raw)
                                 .into()
                         };
-                        document.encoding_damaged = encoding_damaged;
+                        document.encoding = encoding;
+                        if encoding.read_only() {
+                            document.canonical_source = None;
+                        }
                         document.built_in = generated.is_some();
                         if document.canonical_source == previous_canonical
-                            && document.encoding_damaged == previous_damaged
+                            && document.encoding == previous_encoding
                             && Some(document.source.as_str()) == previous_rendered.as_deref()
                             && document.original.as_deref() == previous_original.as_deref()
                         {
@@ -3960,7 +3968,7 @@ mod tests {
             assert_eq!(r.pane.current_rel, "Damaged.md");
             assert!(r.pane.note_source.contains("encodingcanary"));
             assert!(r.pane.note_source.contains('\u{fffd}'));
-            assert!(r.note_encoding_damaged);
+            assert!(r.note_encoding.read_only());
             assert!(r.pane.note_canonical_source.is_none());
             assert_eq!(
                 r.searcher
@@ -3992,7 +4000,7 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |r, window, cx| {
             assert_eq!(r.pane.current_rel, "Valid.md");
-            assert!(!r.note_encoding_damaged);
+            assert!(!r.note_encoding.read_only());
             r.toggle_source(window, cx);
             assert!(r.pane.editing.is_some());
             assert!(r.save_source(cx));

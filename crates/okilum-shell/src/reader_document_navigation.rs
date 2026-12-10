@@ -152,7 +152,7 @@ impl Reader {
             outside_link,
             title,
             canonical_source,
-            encoding_damaged,
+            encoding,
             built_in,
             source,
             original: original_body,
@@ -335,7 +335,7 @@ impl Reader {
         self.pane.note_source = source;
         self.pane.note_canonical_source = canonical_source;
         self.pane.built_in_document = built_in;
-        self.note_encoding_damaged = encoding_damaged;
+        self.note_encoding = encoding;
         if !built_in && request.history_index.is_none() {
             self.quick_open.remember(rel);
         }
