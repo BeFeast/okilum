@@ -187,6 +187,14 @@ fn resolve_link_never_silently_picks_a_winner() {
 #[test]
 fn read_note_rewrites_links_and_backlinks_mark_ambiguity() {
     let v = fixture();
+    #[cfg(unix)]
+    let _outside = {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("private.md");
+        fs::write(&target, "# Private\n\noutsidequartz").unwrap();
+        std::os::unix::fs::symlink(target, v.join("linked.md")).unwrap();
+        outside
+    };
     let mut c = Client::spawn(&v);
     let src = c.tool("read_note", json!({"path": "demo.md"}));
     let text = src["content"][0]["text"].as_str().unwrap();
@@ -203,27 +211,17 @@ fn read_note_rewrites_links_and_backlinks_mark_ambiguity() {
     assert_eq!(from_demo.len(), 1, "one backlink per (source, line): {bl}");
     // The same line names notes/alpha.md precisely, so the mark is cleared.
     assert_eq!(from_demo[0]["ambiguous"], false);
-}
 
-#[cfg(unix)]
-#[test]
-fn outside_symlink_source_is_absent_from_mcp_read_and_search() {
-    let fixture = tempfile::tempdir().unwrap();
-    let v = fixture.path().join("vault");
-    fs::create_dir(&v).unwrap();
-    fs::write(v.join("inside.md"), "# Inside\n\npublicquartz").unwrap();
-    let outside = fixture.path().join("private.md");
-    fs::write(&outside, "# Private\n\noutsidequartz").unwrap();
-    std::os::unix::fs::symlink(outside, v.join("linked.md")).unwrap();
-
-    let mut c = Client::spawn(&v);
-    let public = c.tool("read_note", json!({"path": "inside.md"}));
-    assert!(public.to_string().contains("publicquartz"));
-    let linked = c.tool("read_note", json!({"path": "linked.md"}));
-    assert_eq!(linked["isError"], true, "{linked}");
-    assert!(!linked.to_string().contains("outsidequartz"));
-    let hits = c.tool_json("search", json!({"query": "outsidequartz"}));
-    assert_eq!(hits.as_array().map(Vec::len), Some(0), "{hits}");
+    #[cfg(unix)]
+    {
+        let linked = c.tool("read_note", json!({"path": "linked.md"}));
+        assert_eq!(linked["isError"], true, "{linked}");
+        assert!(!linked.to_string().contains("outsidequartz"));
+        let control = c.tool_json("search", json!({"query": "zarquon"}));
+        assert_eq!(control[0]["path"], "demo.md");
+        let hits = c.tool_json("search", json!({"query": "outsidequartz"}));
+        assert_eq!(hits.as_array().map(Vec::len), Some(0), "{hits}");
+    }
 }
 
 #[test]

@@ -7503,7 +7503,7 @@ mod autosave_tests {
                     let (_, other_visual) = sibling_cx.add_window_view(|window, cx| {
                         let view = cx.new(|cx| Reader::new(opts, window, cx));
                         view.update(cx, |r, cx| {
-                            r.attach_session(session, "note.md".into(), window, cx)
+                            r.attach_session(session, "note.md".into(), false, window, cx)
                         });
                         sibling = Some(view.clone());
                         Root::new(view, window, cx)

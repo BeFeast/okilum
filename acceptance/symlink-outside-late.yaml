@@ -14,7 +14,7 @@ wait_for_vault: 20
 steps:
   - id: create-link-after-vault-open
     vault_create_outside_symlink: Late.md
-    vault_symlink: {Late.md: true}
+    vault_symlink: {Late.md: still}
     wait: 2
   - id: open-name-search
     keys: [k]
